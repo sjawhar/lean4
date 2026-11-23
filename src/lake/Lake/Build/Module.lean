@@ -10,11 +10,23 @@ public import Lake.Config.FacetConfig
 public import Lake.Build.Job.Monad
 public import Lake.Build.Infos
 import Lean.Elab.ParseImportsFast
+import Lake.Build.UsageCutoff
+import Lake.Build.UsagePack
+import Lake.Util.BuildSlots
 import Lake.Util.Proc
 import Lake.Build.Job.Register
 import Lake.Build.Common
+import Lake.Build.InputLock
+import Lake.Build.RemoteExec
+import Lake.Build.RemoteCache
 import Lake.Build.Target
+import Lake.Build.StampStore
+import Std.Time.DateTime.Timestamp
 import Init.Omega
+import Init.Data.String.Legacy
+import Std.Sync.Mutex
+import Init.Data.String.Search
+import Init.Data.Iterators.Consumers
 
 /-! # Module Build Definitions -/
 
@@ -39,20 +51,152 @@ import's IR is loaded (see `Lean.importModulesCore`). When code generation is po
 `metaExportInfo` can report it.
 -/
 -- TODO: Do not always include IR
-@[inline] def Module.fetchExportInfo (self : Module) : FetchM (Job ModuleMetaExportInfo) :=
-  self.metaExportInfo.fetch
+@[inline] def Module.fetchExportInfo
+  (self : Module) (snap? : Option BuildStore := none)
+: FetchM (Job ModuleMetaExportInfo) :=
+  match snap? with
+  | some snap => fetchFrom snap self.metaExportInfo
+  | none => self.metaExportInfo.fetch
 
 /-! ## Facet Builds
 Build function definitions for a module's builtin facets.
 -/
 
+/-- A source's identity as its stamp (`Module.sourceStampFile`) records it. -/
+def sourceStampIdentity (m : IO.FS.Metadata) : String :=
+  s!"{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
+    {m.statusChanged.sec} {m.statusChanged.nsec}"
+
+/--
+A module header in a source stamp: `module` or an empty line, then one line per import, with its
+flags (`a`: `import all`, `e`: exported, `m`: `meta`, `-`: not set) and the imported module.
+-/
+def encodeStampHeader (header : ModuleHeader) : String :=
+  header.imports.foldl (init := if header.isModule then "module\n" else "\n") fun s imp =>
+    let flag (b : Bool) (c : String) := if b then c else "-"
+    s ++ s!"{flag imp.importAll "a"}{flag imp.isExported "e"}{flag imp.isMeta "m"} {imp.module}\n"
+
+/-- The header that `encodeStampHeader` encoded as `lines`. -/
+def decodeStampHeader? : List String → Option ModuleHeader
+  | kind :: imports => do
+    let isModule ← match kind with | "module" => some true | "" => some false | _ => none
+    let imports ← imports.toArray.mapM fun line => do
+      let [flags, mod] := line.split ' ' |>.toStringList | none
+      unless flags.length == 3 do none
+      let flag (i : Nat) (c : String) : Option Bool :=
+        let x := ((flags.drop i).take 1).toString
+        if x == c then some true else if x == "-" then some false else none
+      let module := mod.toName
+      if module.isAnonymous then none
+      return {module, importAll := ← flag 0 "a", isExported := ← flag 1 "e", isMeta := ← flag 2 "m"}
+    return {imports, isModule}
+  | [] => none
+
+/-- Nanoseconds since the Unix epoch. -/
+def systemTimeNanos (t : IO.FS.SystemTime) : Int :=
+  t.sec * 1000000000 + t.nsec.toNat
+
+/--
+A moment by the monotonic clock (`IO.monoNanosNow`) and by the wall clock, both in nanoseconds (the
+wall clock's since the Unix epoch).
+-/
+structure ClockReading where
+  mono : Nat
+  wall : Int
+
+/-- The current moment by both clocks. -/
+def ClockReading.now : IO ClockReading :=
+  return {mono := ← IO.monoNanosNow, wall := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val}
+
+/--
+The nanoseconds since `start` by the clock that counted more: the monotonic clock stops while the
+machine sleeps, and the wall clock can step.
+-/
+def ClockReading.elapsed (start : ClockReading) : IO Int := do
+  let now ← ClockReading.now
+  return max ((now.mono - start.mono : Nat) : Int) (now.wall - start.wall)
+
+/-- The hash and the header that the source stamp `stamp` records for the identity `ident`. -/
+def readSourceStamp? (stamp ident : String) : Option (Hash × ModuleHeader) := do
+  -- Checked before the split, so that a record of another identity costs no split of its header
+  unless (stamp.drop 16).startsWith s!" {ident}\n" do none
+  let first :: header := stamp.split '\n' |>.toStringList | none
+  unless stamp.endsWith "\n" && first.length == 17 + ident.length && first.endsWith s!" {ident}" do none
+  return (← Hash.ofHex? (first.take 16).toString, ← decodeStampHeader? header.dropLast)
+
+/--
+Whether every component of a module name is a string of ASCII characters that `Name.escapePart`
+leaves as it is; then `encodeStampHeader` writes the name as its components joined by dots
+(`Name.toString`) and `decodeStampHeader?` reads back the same components (`String.toName`).
+-/
+def plainStampName : Name → Bool
+  | .str p s => (p.isAnonymous || plainStampName p) && s.utf8ByteSize == s.length &&
+    Name.escapePart s == some s
+  | _ => false
+
+/--
+The source stamp of a source with the identity `ident` whose contents have the hash `hash` and the
+header `header`; none if the header does not decode back from the stamp's encoding of it
+(`encodeStampHeader`), which is decoded to check it unless every import's name is plain
+(`plainStampName`).
+-/
+def sourceStamp? (hash : Hash) (ident : String) (header : ModuleHeader) : Option String := do
+  let encoded := encodeStampHeader header
+  unless header.imports.all (plainStampName ·.module) do
+    let decoded ← decodeStampHeader? (encoded.split '\n' |>.toStringList).dropLast
+    guard (decoded.isModule == header.isModule && decoded.imports == header.imports)
+  return s!"{hash} {ident}\n{encoded}"
+
+/--
+Whether a stamp file whose metadata is `file` (taken when it was written) may record the identity
+of a source whose metadata `mdata` was read at `start`: the source is on the file's device, and its
+modification and status change times are at least 2 s before `start` by the clock of the file's
+filesystem (the file's modification time, less the time since `start`). An edit in the same clock
+tick could keep every part of the identity.
+-/
+def maySourceStamp (mdata : IO.FS.Metadata) (start : ClockReading) (file : IO.FS.Metadata) :
+    BaseIO Bool := do
+  let .ok elapsed ← start.elapsed.toBaseIO | return false
+  let before := systemTimeNanos file.modified - elapsed
+  let racy (t : IO.FS.SystemTime) := systemTimeNanos t + 2000000000 > before
+  return file.device == mdata.device && !racy mdata.modified && !racy mdata.statusChanged
+
+/--
+The hash and the parsed header of the source of `mod`, whose metadata `mdata` was read at `start`.
+
+Unless `--rehash` is set, a source stamp (in `Module.sourceStampFile`) that records the source's
+current identity gives both, and the source is not read. Otherwise the source is read, hashed and
+parsed, and unless the build is `--no-build` (which writes nothing to the build directory), the
+stamp of the current identity is set for a later write of the stamp queue (`setStamp`,
+`maySourceStamp`).
+-/
+def Module.fetchSourceInfo (mod : Module) (mdata : IO.FS.Metadata) (start : ClockReading) :
+    JobM (Hash × ModuleHeader) := do
+  let ident := sourceStampIdentity mdata
+  let key := mod.name.toString
+  if (← getTrustHash) then
+    if let some stamp ← (← getStamps).find? mod.sourceStampFile key then
+      if let some info := readSourceStamp? stamp ident then
+        return info
+  let path := mod.leanFile
+  let contents ← IO.FS.readFile path
+  let hash := Hash.ofText contents
+  let header ← Lean.parseImports' contents path.toString
+  unless (← getNoBuild) do
+    if let some stamp := sourceStamp? hash ident header then
+      setStamp mod.sourceStampFile key stamp (maySourceStamp mdata start)
+  return (hash, header)
+
 /-- Parse the header of a Lean file from its source. -/
 def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async do
   let path := mod.leanFile
-  let contents ← IO.FS.readFile path
-  let trace := {caption := path.toString, mtime := ← getMTime path, hash := .ofText contents}
+  -- The metadata, then the contents: a stamp never pairs an identity with older contents, and
+  -- `buildLean` compares the modification time after `lean` exits
+  let start ← ClockReading.now
+  let mdata ← path.metadata
+  let (hash, header) ← mod.fetchSourceInfo mdata start
+  let trace := {caption := path.toString, mtime := mdata.modified, hash}
   setTrace trace
-  let header ← Lean.parseImports' contents path.toString
   let imports ← header.imports.mapM fun imp => do
     return ⟨imp, (← findModule? imp.module)⟩
   return {path, header, imports, trace}
@@ -94,22 +238,33 @@ structure ModuleImportData where
   let imps ← imports.mapM fun imp => do
     let (includeSelf, transImports) ← f imp
     return {module := imp, transImports, includeSelf : ModuleImportData}
-  let task : JobTask OrdModuleSet := imps.foldl (init := .pure (.ok .empty {})) fun r imp =>
-    r.bind (sync := true) fun r =>
-    imp.transImports.task.map (sync := true) fun
-    | .ok transImps _ =>
-      match r with
-      | .ok impSet s =>
-        let impSet := impSet.appendArray transImps
-        let impSet := if imp.includeSelf then impSet.insert imp.module else impSet
-        .ok impSet s
-      | .error e s => .error e s
-    | .error _ _ =>
-      let entry := LogEntry.error s!"{fileName}: bad import '{imp.module.name}'"
-      match r with
-      | .ok _ s => .error 0 (s.logEntry entry)
-      | .error e s => .error e (s.logEntry entry)
-  return Job.ofTask <| task.map (sync := true) fun
+  -- One fold once every import is done (see `Job.zipWithAll`).
+  let tasks := imps.toList.map (·.transImports.task)
+  return Job.ofTask <| Task.mapList (sync := true) (tasks := tasks) fun rs =>
+    let r := (imps.toList.zip rs).foldl (init := (.ok .empty {} : JobResult OrdModuleSet)) fun r (imp, ri) =>
+      match ri with
+      | .ok transImps _ =>
+        match r with
+        | .ok impSet s =>
+          let impSet := impSet.appendArray transImps
+          let impSet := if imp.includeSelf then impSet.insert imp.module else impSet
+          .ok impSet s
+        | .error e s => .error e s
+      | .error _ si =>
+        -- A canceled import (`--fail-fast`) cancels the importer and is not a bad import, unless it
+        -- also failed: a result whose log holds an error is a failure (see `JobResult.isCanceled`).
+        -- The threshold is error level, not the monitor's `failLv`.
+        if si.canceled && !(si.log.maxLv ≥ .error) then
+          match r with
+          | .ok _ s => .error s.log.endPos
+            {s.logEntry (.trace "canceled after earlier build failure") with canceled := true}
+          | .error e s => .error e {s with canceled := true}
+        else
+          let entry := LogEntry.error s!"{fileName}: bad import '{imp.module.name}'"
+          match r with
+          | .ok _ s => .error 0 (s.logEntry entry)
+          | .error e s => .error e (s.logEntry entry)
+    match r with
     | .ok impSet s => .ok impSet.toArray s
     | .error e s => .error e s
 
@@ -266,14 +421,15 @@ structure TransImportEntry where
 partial def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
 : FetchM (NameMap ImportArtifacts) := do
+  let snap ← getBuildStoreSnapshot
   let q ← directImports.foldrM (init := #[]) fun imp q => do
     let some mod := imp.module? | return q
-    let input ← (← mod.input.fetch).await
+    let input ← (← fetchFrom snap mod.input).await
     let importAll := strictOr nonModule imp.importAll
     return enqueue importAll imp.isMeta input q
-  walk directArts {} {} q
+  walk snap directArts {} {} q
 where
-  walk s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
+  walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
     if h : 0 < q.size then
       let {mod, importAll, needsMeta} := q.back
       let q := q.pop
@@ -293,17 +449,17 @@ where
       -- newly-required dimension. Otherwise, leave it untouched (nothing new, or a non-module entry).
       if let some arts := existing? then
         unless arts.oleanServer?.isSome && (doAll || doMeta) do
-          return ← walk s allVisited metaVisited q
+          return ← walk snap s allVisited metaVisited q
       let allVisited := if importAll then allVisited.insert mod.name else allVisited
       let metaVisited := if needsMeta then metaVisited.insert mod.name else metaVisited
       -- Widest level seen so far, never below an existing entry's (no demotion).
       let wantAll := allVisited.contains mod.name || existing?.any (·.oleanPrivate?.isSome)
-      let info ← (← mod.fetchExportInfo).await
+      let info ← (← mod.fetchExportInfo snap).await
       let s := s.insert mod.name (if wantAll then info.allArts else info.arts)
-      let input ← (← mod.input.fetch).await
+      let input ← (← fetchFrom snap mod.input).await
       -- `import all`/`meta import` are transitive. Propagate both flags to children.
       let q := enqueue importAll needsMeta input q
-      walk s allVisited metaVisited q
+      walk snap s allVisited metaVisited q
     else
       return s
   enqueue importAll needsMeta input q :=
@@ -316,6 +472,58 @@ where
           q.push {mod, importAll, needsMeta}
         else q
       else q
+
+/-- The build's cell of `mod` (`ModuleCell`): the one `fresh` (made by this walk) or `facts` (the build's) holds, else
+one made now from the jobs `fetchTransImportArts` awaits for `mod`, added to `fresh`. -/
+def cellFor (snap : BuildStore) (facts : UsageFacts) (fresh : Std.HashMap Name ModuleCell) (mod : Module) :
+    FetchM (ModuleCell × Std.HashMap Name ModuleCell) := do
+  if let some c := fresh[mod.name]? then return (c, fresh)
+  if let some c := facts.cell? mod.name then return (c, fresh)
+  let info ← (← mod.fetchExportInfo snap).await
+  let input ← (← fetchFrom snap mod.input).await
+  let c : ModuleCell := {
+    allArts := info.allArts
+    children := input.imports.filterMap (·.module?)
+    outside := input.imports.filterMap fun i => if i.module?.isNone then some i.module else none
+    findable := (← findModule? mod.name).isSome
+  }
+  return (c, fresh.insert mod.name c)
+
+/--
+`fetchTransImportArts` of a non-`module` importer (`nonModule`) with the usage cutoff on (`mkModuleSetup`), from the
+build's cells of the modules it reaches (`ModuleCell`, `BuildContext.usageFacts`), each made once per build from the
+jobs that walk awaits. A non-`module` importer imports every module its imports reach, each at the private level
+(`allArts`): the map starts from `directArts`, and a module the walk reaches gets its cell's `allArts` and its imports
+are walked, unless the map holds it already with an entry that is not a `module` file's, as in `fetchTransImportArts`.
+So the map has the same entries, and the walk waits on the same jobs the first time it meets a module. The cells it
+made are published in one batch.
+-/
+def fetchNonModuleImportArts (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) :
+    FetchM (NameMap ImportArtifacts) := do
+  let snap ← getBuildStoreSnapshot
+  let facts ← usageFactsSnapshot
+  let mut fresh : Std.HashMap Name ModuleCell := {}
+  let mut q : Array Module := #[]
+  for imp in directImports do
+    let some mod := imp.module? | continue
+    let (c, f) ← cellFor snap facts fresh mod
+    fresh := f
+    q := q ++ c.children
+  let mut s := directArts
+  let mut visited : Std.HashSet Name := {}
+  while h : 0 < q.size do
+    let mod := q.back
+    q := q.pop
+    if let some arts := s.find? mod.name then
+      unless arts.oleanServer?.isSome do continue
+    if visited.contains mod.name then continue
+    visited := visited.insert mod.name
+    let (c, f) ← cellFor snap facts fresh mod
+    fresh := f
+    s := s.insert mod.name c.allArts
+    q := q ++ c.children
+  publishFacts { cells := fresh.toArray }
+  return s
 
 def ModuleImportInfo.nil (modName : Name) : ModuleImportInfo where
   directArts := {}
@@ -434,18 +642,55 @@ def Package.discriminant (self : Package) :=
   else
     s!"{self.prettyName}@{self.version}"
 
+/--
+Adds `imps`, single-package imports with the jobs of their export information, to the result of `s`
+in order. It is the same job as one `s.zipWith (sync := true) (·.addImport nonModule imp ·) job` per
+import, but it adds them in one task once all the jobs are done, which keeps the fold linear in the
+number of imports (see `Job.zipWithAll`).
+-/
+def ModuleImportInfo.addImports
+  (nonModule : Bool) (s : Job ModuleImportInfo) (imps : Array (Import × Job ModuleMetaExportInfo))
+: Job ModuleImportInfo :=
+  if imps.isEmpty then s else
+  let rs := Task.mapList (sync := true) id (imps.toList.map (·.2.task))
+  Job.ofTask <| s.task.bind (sync := true) fun r =>
+  rs.map (sync := true) fun rs =>
+    (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
+      Job.zipResults (·.addImport nonModule imp ·) r ri
+
 set_option linter.unusedVariables.funArgs false in
 def fetchImportInfo
   (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
   (allowNonModules : Bool := false)
 : FetchM (Job ModuleImportInfo) := do
   let nonModule := !header.isModule
+  -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
+  -- the headers of all the imports are read side by side instead of one after another. A header is fetched only
+  -- once its library's extra dependencies (`needs`, `extraDepTargets`) have finished, as `Module.recFetchPreSetup`
+  -- awaits them before it reads the source, and not at all when they failed, as then that does not read it either.
+  let mut libs : Array (Name × Name × Job Unit) := #[]
+  let mut mods : Array Module := #[]
+  for imp in header.imports do
+    unless modName = imp.module do
+      for mod in ← findModules imp.module do
+        mods := mods.push mod
+        unless libs.any fun (p, l, _) => p == mod.pkg.keyName && l == mod.lib.name do
+          libs := libs.push (mod.pkg.keyName, mod.lib.name, ← mod.lib.extraDep.fetch)
+  let mut ready : Array (Name × Name) := #[]
+  for (p, l, job) in libs do
+    if (← job.wait?).isSome then ready := ready.push (p, l)
+  for mod in mods do
+    if ready.contains (mod.pkg.keyName, mod.lib.name) then
+      discard mod.header.fetch
   let info := ModuleImportInfo.nil modName
   let impArtsJob : Job ModuleImportInfo := .pure info
-  header.imports.foldlM (init := impArtsJob) fun s imp => do
+  -- `s` holds the imports before `pending`, the single-package imports since, which
+  -- `ModuleImportInfo.addImports` adds in one task.
+  let init : Job ModuleImportInfo × Array (Import × Job ModuleMetaExportInfo) := (impArtsJob, #[])
+  let (s, pending) ← header.imports.foldlM (init := init) fun (s, pending) imp => do
     if modName = imp.module then
       logError s!"{fileName}: module imports itself"
-      return .error
+      return (.error, #[])
     let mods ← findModules imp.module
     if nonModule && !allowNonModules then
       if let some mod := mods.find? (·.requiresModuleSystem) then
@@ -458,7 +703,7 @@ def fetchImportInfo
             system; consider adding `module` to the start of this file"
     let n := mods.size
     if h : n = 0 then
-      return s
+      return (s, pending)
     else if n = 1 then -- common fast path
       let mod := mods[0]
       -- Remark: We've decided to disable this check for now
@@ -467,7 +712,7 @@ def fetchImportInfo
       --     the module `{imp.module}` from the package `{mod.pkg.discriminant}`"
       --   return .error
       let importJob ← mod.fetchExportInfo
-      return s.zipWith (sync := true) (·.addImport nonModule imp ·) importJob
+      return (s, pending.push (imp, importJob))
     else
       -- Remark: We've decided to disable this check for now
       -- let isImportable (mod) :=
@@ -486,22 +731,25 @@ def fetchImportInfo
       --       s!"{msg}\n  {mod.pkg.discriminant}"
       --   logError msg
       --   return .error
+      let s := ModuleImportInfo.addImports nonModule s pending
       let mods : Vector Module n := .mk mods rfl
       let expInfosJob ← Job.collectVector <$> mods.mapM (·.fetchExportInfo)
-      s.bindM (sync := true) fun impInfo => do
-      expInfosJob.mapM (sync := true) fun expInfos => do
-        let expInfo := expInfos[0]
-        let impHash := expInfo.disambiguationHash nonModule imp
-        let allEquiv := expInfos.toArray.all (start := 1) fun expInfo =>
-          impHash == expInfo.disambiguationHash nonModule imp
-        unless allEquiv do
-          let msg := s!"{fileName}: could not disambiguate the module `{imp.module}`; \
-            multiple packages provide distinct definitions:"
-          let msg := n.fold (init := msg) fun i h s =>
-            let hash := expInfos[i].disambiguationHash nonModule imp
-            s!"{s}\n  {mods[i].pkg.discriminant} (hash: {hash})"
-          error msg
-        return impInfo.addImport nonModule imp expInfo
+      let s ← s.bindM (sync := true) fun impInfo => do
+        expInfosJob.mapM (sync := true) fun expInfos => do
+          let expInfo := expInfos[0]
+          let impHash := expInfo.disambiguationHash nonModule imp
+          let allEquiv := expInfos.toArray.all (start := 1) fun expInfo =>
+            impHash == expInfo.disambiguationHash nonModule imp
+          unless allEquiv do
+            let msg := s!"{fileName}: could not disambiguate the module `{imp.module}`; \
+              multiple packages provide distinct definitions:"
+            let msg := n.fold (init := msg) fun i h s =>
+              let hash := expInfos[i].disambiguationHash nonModule imp
+              s!"{s}\n  {mods[i].pkg.discriminant} (hash: {hash})"
+            error msg
+          return impInfo.addImport nonModule imp expInfo
+      return (s, #[])
+  return ModuleImportInfo.addImports nonModule s pending
 
 /-- The `ModuleFacetConfig` for the builtin `importInfoFacet`. -/
 public def Module.importInfoFacetConfig : ModuleFacetConfig importInfoFacet :=
@@ -525,22 +773,69 @@ def noIRSigError :=
 def noCError :=
   "No `.c` generated. This may be a bug in Lean or Lake."
 
+/-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
+def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
+    ModuleExportInfo where
+  srcTrace
+  arts := ⟨#[#[olean.path]]⟩
+  artsTrace := BuildTrace.nil s!"{modName}:importArts" |>.mix olean.trace
+  transTrace := importInfo.transTrace
+
 /-- Computes the import artifacts and transitive import trace of a module's imports. -/
 def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := do
   (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
     let input ← (← mod.input.fetch).await
     let importInfo ← (← mod.importInfo.fetch).await
-    let artsTrace := BuildTrace.nil s!"{mod.name}:importArts"
-    return {
-      srcTrace := input.trace
-      arts := ⟨#[#[arts.olean.path]]⟩
-      artsTrace := artsTrace.mix arts.olean.trace
-      transTrace := importInfo.transTrace
-    }
+    return mkExportInfo mod.name input.trace arts.olean importInfo
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
 public def Module.exportInfoFacetConfig : ModuleFacetConfig exportInfoFacet :=
   mkFacetJobConfig computeExportInfo (buildable := false)
+
+/-- The export info with IR of the module `modName` from its export info `info`, its outputs with IR `arts` (`irArts`)
+and its import info. -/
+def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOutputArtifacts)
+    (importInfo : ModuleImportInfo) : Except String ModuleMetaExportInfo := do
+  let metaArtsTrace := BuildTrace.nil s!"{modName}:importArts (meta)"
+  let irSigArtsTrace := BuildTrace.nil s!"{modName}:importArts (leanir)"
+  let allArtsTrace := BuildTrace.nil s!"{modName}:importAllArts"
+  if arts.isModule then
+    let some oleanServer := arts.oleanServer?
+      | throw noServerOLeanError
+    let some oleanPrivate := arts.oleanPrivate?
+      | throw noPrivateOLeanError
+    let some irSig := arts.irSig?
+      | throw noIRSigError
+    let some ir := arts.ir?
+      | throw noIRError
+    return {info with
+      -- NOTE: always includes `.server` and full `.ir` as this data is used by the server and we
+      -- do not distinguish between it and cmdline build here (TODO: this is too dangerous!)
+      arts := .ofArrays #[#[arts.olean.path, oleanServer.path], #[irSig.path, ir.path]]
+      metaArtsTrace := metaArtsTrace.mix arts.olean.trace |>.mix irSig.trace |>.mix ir.trace
+      irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace |>.mix irSig.trace
+      allArts := .ofArrays #[#[arts.olean.path, oleanServer.path, oleanPrivate.path], #[irSig.path, ir.path]]
+      allArtsTrace := allArtsTrace.mix
+        arts.olean.trace |>.mix oleanServer.trace |>.mix oleanPrivate.trace
+        |>.mix irSig.trace |>.mix ir.trace
+      transTrace := importInfo.transTrace
+      metaTransTrace := importInfo.metaTransTrace
+      allTransTrace := importInfo.allTransTrace
+      legacyTransTrace := importInfo.legacyTransTrace
+      irSigTransTrace := importInfo.irSigTransTrace
+    }
+  else
+    return {info with
+      metaArtsTrace := metaArtsTrace.mix arts.olean.trace
+      irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace
+      allArts := ⟨#[#[arts.olean.path]]⟩
+      allArtsTrace:= allArtsTrace.mix arts.olean.trace
+      transTrace := importInfo.transTrace
+      metaTransTrace := importInfo.metaTransTrace
+      allTransTrace := importInfo.allTransTrace
+      legacyTransTrace := importInfo.legacyTransTrace
+      irSigTransTrace := importInfo.irSigTransTrace
+    }
 
 /-- Like `computeExportInfo`, but includes IR produced by a postponed code generation. -/
 def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportInfo) := do
@@ -549,46 +844,9 @@ def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportIn
   irJob.bindM (sync := true) fun arts =>
   expInfoJob.mapM (sync := true) fun info => do
     let importInfo ← (← mod.importInfo.fetch).await
-    let metaArtsTrace := BuildTrace.nil s!"{mod.name}:importArts (meta)"
-    let irSigArtsTrace := BuildTrace.nil s!"{mod.name}:importArts (leanir)"
-    let allArtsTrace := BuildTrace.nil s!"{mod.name}:importAllArts"
-    if arts.isModule then
-      let some oleanServer := arts.oleanServer?
-        | error noServerOLeanError
-      let some oleanPrivate := arts.oleanPrivate?
-        | error noPrivateOLeanError
-      let some irSig := arts.irSig?
-        | error noIRSigError
-      let some ir := arts.ir?
-        | error noIRError
-      return {info with
-        -- NOTE: always includes `.server` and full `.ir` as this data is used by the server and we
-        -- do not distinguish between it and cmdline build here (TODO: this is too dangerous!)
-        arts := .ofArrays #[#[arts.olean.path, oleanServer.path], #[irSig.path, ir.path]]
-        metaArtsTrace := metaArtsTrace.mix arts.olean.trace |>.mix irSig.trace |>.mix ir.trace
-        irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace |>.mix irSig.trace
-        allArts := .ofArrays #[#[arts.olean.path, oleanServer.path, oleanPrivate.path], #[irSig.path, ir.path]]
-        allArtsTrace := allArtsTrace.mix
-          arts.olean.trace |>.mix oleanServer.trace |>.mix oleanPrivate.trace
-          |>.mix irSig.trace |>.mix ir.trace
-        transTrace := importInfo.transTrace
-        metaTransTrace := importInfo.metaTransTrace
-        allTransTrace := importInfo.allTransTrace
-        legacyTransTrace := importInfo.legacyTransTrace
-        irSigTransTrace := importInfo.irSigTransTrace
-      }
-    else
-      return {info with
-        metaArtsTrace := metaArtsTrace.mix arts.olean.trace
-        irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace
-        allArts := ⟨#[#[arts.olean.path]]⟩
-        allArtsTrace:= allArtsTrace.mix arts.olean.trace
-        transTrace := importInfo.transTrace
-        metaTransTrace := importInfo.metaTransTrace
-        allTransTrace := importInfo.allTransTrace
-        legacyTransTrace := importInfo.legacyTransTrace
-        irSigTransTrace := importInfo.irSigTransTrace
-      }
+    match mkMetaExportInfo mod.name info arts importInfo with
+    | .ok info => return info
+    | .error e => error e
 
 /-- The `ModuleFacetConfig` for the builtin `metaExportInfoFacet`. -/
 public def Module.metaExportInfoFacetConfig : ModuleFacetConfig metaExportInfoFacet :=
@@ -605,6 +863,51 @@ public def Module.importAllArtsFacetConfig : ModuleFacetConfig importAllArtsFace
   mkFacetJobConfig fun mod =>
     return (← mod.metaExportInfo.fetch).mapOk (sync := true) fun i s =>
       .ok i.arts {s with trace := i.allArtsTrace}
+
+/--
+Whether usage cutoff is on (`Lake.Env.usageCutoff`). Only with it on does Lean write usage data
+(`Module.buildLean`), so the setting is part of every module's trace: the two settings never reuse
+each other's outputs (traces or cache entries, both keyed by the input hash), and a build that
+switches compiles each module again.
+-/
+@[inline] def usageCutoffEnabled [Functor m] [MonadLakeEnv m] : m Bool :=
+  (·.usageCutoff) <$> getLakeEnv
+
+/-- The usage-cutoff setting as a local input of a module, the last (`ModulePreSetup.localTrace`). -/
+def usageCutoffTrace (enabled : Bool) : BuildTrace := pureTrace enabled "usage cutoff"
+
+/-- The hash of the module's local trace with the usage-cutoff setting `enabled` in place of its own. -/
+def ModulePreSetup.localHashWithCutoff (self : ModulePreSetup) (enabled : Bool) : Hash :=
+  let inputs := self.localTrace.inputs.pop.push (usageCutoffTrace enabled)
+  (inputs.foldl (·.mix ·) (BuildTrace.nil "local") : BuildTrace).hash
+
+/-- The job of the module's imports whose shared libraries it loads (`Module.fetchLibJobs`): its transitive imports
+when it precompiles its imports, else its precompiled imports. -/
+def Module.fetchPrecompileImports (mod : Module) : FetchM (Job (Array Module)) :=
+  if mod.shouldPrecompileImports then mod.transImports.fetch else mod.precompileImports.fetch
+
+/-- The jobs of the shared libraries that a module loads (`Module.fetchLibJobs`), in groups, each with its trace's
+caption. -/
+structure ModuleLibJobs where
+  importLibs : String × Array (Job Dynlib)
+  externLibs : String × Array (Job Dynlib)
+  dynlibs : String × Array (Job Dynlib)
+  plugins : String × Array (Job Dynlib)
+
+/-- The groups in the order in which `recFetchPreSetup` mixes their traces into the module's library trace. -/
+def ModuleLibJobs.groups (jobs : ModuleLibJobs) : Array (String × Array (Job Dynlib)) :=
+  #[jobs.importLibs, jobs.externLibs, jobs.dynlibs, jobs.plugins]
+
+/-- The jobs of the shared libraries that the module loads, given the imports whose libraries it loads (`imps`,
+`Module.fetchPrecompileImports`). -/
+def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJobs :=
+  return {
+    importLibs := ("import dynlibs", ← mod.fetchImportLibs imps mod.shouldPrecompile mod.shouldPrecompileImports)
+    externLibs := ("package external libraries",
+      ← if mod.shouldPrecompileImports then mod.pkg.externLibs.mapM (·.dynlib.fetch) else pure #[])
+    dynlibs := ("module dynlibs", ← mod.dynlibs.mapM (·.fetchIn mod.pkg))
+    plugins := ("module plugins", ← mod.plugins.mapM (·.fetchIn mod.pkg))
+  }
 
 /--
 Recursively build a module's dependencies, including:
@@ -638,16 +941,13 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   Remark: It should be possible to avoid transitive imports here when the module
   itself is precompiled, but they are currently kept to preserve the "bad import" errors.
   -/
-  let precompileImports ← if mod.shouldPrecompileImports then
-    mod.transImports.fetch else mod.precompileImports.fetch
-  let precompileImports ← precompileImports.await
-  let impLibsJob ← Job.collectArray (traceCaption := "import dynlibs") <$>
-    mod.fetchImportLibs precompileImports mod.shouldPrecompile mod.shouldPrecompileImports
-
-  let externLibsJob ← Job.collectArray (traceCaption := "package external libraries") <$>
-    if mod.shouldPrecompileImports then mod.pkg.externLibs.mapM (·.dynlib.fetch) else pure #[]
-  let dynlibsJob ← mod.dynlibs.fetchIn mod.pkg "module dynlibs"
-  let pluginsJob ← mod.plugins.fetchIn mod.pkg "module plugins"
+  let precompileImports ← (← mod.fetchPrecompileImports).await
+  let libJobs ← mod.fetchLibJobs precompileImports
+  let collect (group : String × Array (Job Dynlib)) := Job.collectArray group.2 group.1
+  let impLibsJob := collect libJobs.importLibs
+  let externLibsJob := collect libJobs.externLibs
+  let dynlibsJob := collect libJobs.dynlibs
+  let pluginsJob := collect libJobs.plugins
 
   inputJob.bindM (sync := true) fun input => do
   impInfoJob.bindM (sync := true) fun info => do
@@ -667,24 +967,30 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       |>.mix (.nil "package external libraries")
       |>.mix (.nil "module dynlibs")
       |>.mix (.nil "module plugins")
-    match mod.platformIndependent with
-    | none => addTrace depTrace; addTrace libTrace
-    | some false => addTrace depTrace; addTrace libTrace; addPlatformTrace
-    | some true => addTrace depTrace; addTrace nilLibTrace
+    let libTraces := match mod.platformIndependent with
+      | none => #[libTrace]
+      | some false => #[libTrace, platformTrace]
+      | some true => #[nilLibTrace]
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
     let leanOptions := mod.leanOptions ++ extra
-    addLeanTrace
-    addTrace input.trace
-    addTrace <| traceOptions leanOptions "options"
-    addPureTrace input.header.isModule "isModule"
-    addPureTrace mod.name "Module.name"
-    addPureTrace mod.pkg.id? "Package.id?"
-    addPureTrace mod.leanArgs "Module.leanArgs"
+    -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
+    -- which `localTrace` mixes in separately), the usage-cutoff setting last (`ModulePreSetup.localHashWithCutoff`
+    -- swaps it).
+    let localInputs := libTraces ++ #[
+      ← getLeanTrace, input.trace, traceOptions leanOptions "options",
+      pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
+      pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
+      usageCutoffTrace (← usageCutoffEnabled)]
+    addTrace depTrace
+    localInputs.forM addTrace
+    let localTrace := localInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
     return {
       trace := ← getTrace
+      localTrace
       srcFile := input.path
       srcMTime := input.trace.mtime
+      srcHash := input.trace.hash
       isModule := input.header.isModule
       directImports := input.imports
       directImportArts := info.directArts
@@ -716,8 +1022,11 @@ public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
 def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
-  let importArts ← fetchTransImportArts
-    presetup.directImports presetup.directImportArts !presetup.isModule
+  -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
+  let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
+      fetchNonModuleImportArts presetup.directImports presetup.directImportArts
+    else
+      fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
   return {
     name := mod.name
     isModule := presetup.isModule
@@ -739,32 +1048,51 @@ def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob 
 public def Module.setupFacetConfig : ModuleFacetConfig setupFacet :=
   mkFacetJobConfig (buildable := false) recFetchSetup
 
-/-- Remove all existing artifacts produced by a Lean build of the module. -/
+/--
+Removes `file` and its `.hash` file. Lake trusts `.hash` files, so one left behind would describe
+whatever later replaces `file` (e.g., outputs unpacked from an archive) with the old contents' hash.
+-/
+def removeOutputFile (file : FilePath) : IO PUnit := do
+  removeFileIfExists file
+  clearFileHash file
+
+/--
+Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files. Lake owns the
+usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
+`Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild never leaves an earlier build's records
+beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
+-/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
   try
-    removeFileIfExists mod.ltarFile
-    removeFileIfExists mod.oleanFile
-    removeFileIfExists mod.oleanServerFile
-    removeFileIfExists mod.oleanPrivateFile
-    removeFileIfExists mod.ileanFile
-    removeFileIfExists mod.irSigFile
-    removeFileIfExists mod.irFile
-    removeFileIfExists mod.cFile
-    removeFileIfExists mod.bcFile
+    removeStamp mod.outputsStampFile mod.name.toString
+    removeOutputFile mod.ltarFile
+    removeOutputFile mod.oleanFile
+    removeOutputFile mod.oleanServerFile
+    removeOutputFile mod.oleanPrivateFile
+    removeOutputFile mod.ileanFile
+    removeOutputFile mod.irSigFile
+    removeOutputFile mod.irFile
+    removeOutputFile mod.cFile
+    removeOutputFile mod.bcFile
+    removeFileIfExists mod.usepackFile
+    removeOutputFile mod.usageFile
+    removeOutputFile mod.resolvedFile
+    removeOutputFile mod.usekeyFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
 
-/-- Remove all existing artifacts produced by a `leanir` build of the module. -/
+/-- Remove all existing artifacts produced by a `leanir` build of the module, and their `.hash` files. -/
 public def Module.clearIROutputArtifacts (mod : Module) : IO PUnit := do
   try
-    removeFileIfExists mod.ltarFile
-    removeFileIfExists mod.irSigFile
-    removeFileIfExists mod.irFile
-    removeFileIfExists mod.cFile
+    removeOutputFile mod.ltarFile
+    removeOutputFile mod.irSigFile
+    removeOutputFile mod.irFile
+    removeOutputFile mod.cFile
   catch e =>
     error s!"failed to remove IR output artifacts: {e}"
 
-/-- Remove any cached file hashes of the module build outputs (in `.hash` files). -/
+/-- Remove any cached file hashes of the module build outputs (in `.hash` files), the usage-cutoff sidecars' also with
+the cutoff off (`clearOutputArtifacts`). -/
 public def Module.clearOutputHashes (mod : Module) : IO PUnit := do
   try
     clearFileHash mod.ltarFile
@@ -776,6 +1104,9 @@ public def Module.clearOutputHashes (mod : Module) : IO PUnit := do
     clearFileHash mod.irFile
     clearFileHash mod.cFile
     clearFileHash mod.bcFile
+    clearFileHash mod.usageFile
+    clearFileHash mod.resolvedFile
+    clearFileHash mod.usekeyFile
   catch e =>
     error s!"failed to remove output hashes: {e}"
 
@@ -806,9 +1137,39 @@ public def Module.cacheOutputHashes (mod : Module) : IO PUnit := do
   catch e =>
     error s!"failed to save output hashes: {e}"
 
+/-- A module's usage-cutoff records as an entry names them: its pack (`Lake.UsagePack`), or, in an entry written before
+packs, its three files. -/
+structure UsageRecords where
+  usepack? : Option Artifact := none
+  usage? : Option Artifact := none
+  resolved? : Option Artifact := none
+  usekey? : Option Artifact := none
+
+/--
+Resolves module outputs' usage-cutoff records: the pack (`Lake.UsagePack`), or the three files of an entry written
+before packs. A record the entry names that does not resolve
+(e.g., pruned from the cache) fails, so the entry is a miss: the module rebuilds and writes its
+records again, and its dependents, which read only its `.usekey` and accept it only for its `.olean`
+(`importUsage?`), keep skipping.
+-/
+def ModuleOutputDescrs.resolveRecords
+  (descrs : ModuleOutputDescrs) (service? : Option CacheServiceName) (scope? : Option CacheServiceScope)
+  (sha256? : Option Sha256Map := none)
+: JobM UsageRecords := do
+  return {
+    usepack? := ← descrs.usepack?.mapM resolve
+    usage? := ← descrs.usage?.mapM resolve
+    resolved? := ← descrs.resolved?.mapM resolve
+    usekey? := ← descrs.usekey?.mapM resolve
+  }
+where
+  @[inline] resolve descr := resolveArtifact descr service? scope? (sha256? := sha256?)
+
 def ModuleOutputDescrs.resolve
   (descrs : ModuleOutputDescrs) (service? : Option CacheServiceName) (scope? : Option CacheServiceScope)
+  (sha256? : Option Sha256Map := none)
 : JobM ModuleOutputArtifacts := do
+  let r ← descrs.resolveRecords service? scope? (sha256? := sha256?)
   let arts : ModuleOutputArtifacts := {
     isModule := descrs.isModule
     olean := ← resolve descrs.olean
@@ -819,6 +1180,8 @@ def ModuleOutputDescrs.resolve
     ilean := ← resolve descrs.ilean
     c? := ← descrs.c?.mapM resolve
     ltar? := ← descrs.ltar?.mapM resolve
+    usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
+    keptFrom? := descrs.keptFrom?
   }
   if Lean.Internal.hasLLVMBackend () then
     let some descr := descrs.bc?
@@ -826,26 +1189,39 @@ def ModuleOutputDescrs.resolve
     return {arts with bc? := some (← resolve descr)}
   else
     return arts
-where @[inline] resolve descr := resolveArtifact descr service? scope?
+where
+  @[inline] resolve descr := resolveArtifact descr service? scope? (sha256? := sha256?)
 
 def resolveModuleOutputArtifacts (out : CacheOutput) : JobM ModuleOutputArtifacts := do
   match fromJson? out.data with
-  | .ok (descrs : ModuleOutputDescrs) => descrs.resolve out.service? out.scope?
+  | .ok (descrs : ModuleOutputDescrs) =>
+    descrs.resolve out.service? out.scope? (sha256? := out.sha256?)
   | .error e => error s!"ill-formed module outputs:\n{out.data.render.pretty 80 2}\n{e}"
 
 instance : ResolveOutputs ModuleOutputArtifacts := ⟨resolveModuleOutputArtifacts⟩
 
 inductive ModuleOutputs
-| ltar (art : Artifact)
+/-- Only the archive, and the entry's usage-cutoff records, which the archive does not include. -/
+| ltar (art : Artifact) (records : UsageRecords)
 | arts (arts : ModuleOutputArtifacts)
 
 instance : Coe ModuleOutputArtifacts ModuleOutputs := ⟨.arts⟩
 
+/--
+Resolves a module's cached outputs: the archive alone (a string, or `{"l": <archive>, "kf": <hash>}`
+for kept outputs, as `lake build -o` records them), or the outputs' descriptions.
+-/
 def resolveModuleOutputs (out : CacheOutput) : JobM ModuleOutputs := do
-  if let .str descr := out.data then
+  let archive? := match out.data with
+    | .str descr => some descr
+    | data => if (data.getObjVal? "o").isOk then none else
+      match data.getObjVal? "l" with
+      | .ok (.str descr) => some descr
+      | _ => none
+  if let some descr := archive? then
     match ArtifactDescr.ofFilePath? descr with
     | .ok descr =>
-      return .ltar (← resolveArtifact descr out.service? out.scope?)
+      return .ltar (← resolveArtifact descr out.service? out.scope? (sha256? := out.sha256?)) {}
     | .error e =>
       error s!"ill-formed module archive output:\n{out.data.render.pretty 80 2}\n{e}"
   else
@@ -853,20 +1229,46 @@ def resolveModuleOutputs (out : CacheOutput) : JobM ModuleOutputs := do
     | .ok (descrs : ModuleOutputDescrs) =>
       if let some descr := descrs.ltar? then
         try
-          descrs.resolve out.service? out.scope?
+          descrs.resolve out.service? out.scope? (sha256? := out.sha256?)
         catch e =>
           dropLogFrom e
-          return .ltar (← resolveArtifact descr out.service? out.scope?)
+          let records ← descrs.resolveRecords out.service? out.scope? (sha256? := out.sha256?)
+          return .ltar (← resolveArtifact descr out.service? out.scope? (sha256? := out.sha256?)) records
       else
-        descrs.resolve out.service? out.scope?
+        descrs.resolve out.service? out.scope? (sha256? := out.sha256?)
     | .error e => error s!"ill-formed module outputs:\n{out.data.render.pretty 80 2}\n{e}"
 
 instance : ResolveOutputs ModuleOutputs := ⟨resolveModuleOutputs⟩
+
+/--
+Saves the module's usage-cutoff pack (`.usepack`, `Lake.UsagePack`), if it exists, to the local Lake cache as it is,
+with no `.hash` file: no trace describes it, but its header records the digest of each of its parts, its `.usekey`
+binds its `.usage` (its digest), which binds its `.resolved` (its digest), and the `.olean` (its hash), and Lake checks
+each wherever it reads them. Without a pack, saves the module's records in the layout before packs (a `.usage`,
+`.resolved` and `.usekey` file each), where they exist, as they were saved then (with their `.hash` files): a tree
+built then keeps them until the module compiles again.
+-/
+def Module.cacheUsageRecords (mod : Module) (useLocalFile : Bool) : JobM UsageRecords := do
+  if (← mod.usepackFile.pathExists) then
+    return {usepack? := some (← cacheArtifact mod.usepackFile UsagePack.ext (useLocalFile := useLocalFile)
+      (writeHash := false))}
+  return {
+    usage? := ← cacheIfExists mod.usageFile "usage"
+    resolved? := ← cacheIfExists mod.resolvedFile "resolved"
+    usekey? := ← cacheIfExists mod.usekeyFile "usekey"
+  }
+where
+  cacheIfExists file ext : JobM (Option Artifact) := do
+    if (← file.pathExists) then
+      return some (← cacheArtifact file ext (useLocalFile := useLocalFile))
+    else
+      return none
 
 /-- Save module build artifacts to the local Lake cache. -/
 def Module.cacheOutputArtifacts
   (mod : Module)  (isModule : Bool) (useLocalFile : Bool) (postponesCompile : Bool)
 : JobM ModuleOutputArtifacts := do
+  let r ← mod.cacheUsageRecords useLocalFile
   return {
     isModule
     olean := ← cache mod.oleanFile "olean"
@@ -878,6 +1280,7 @@ def Module.cacheOutputArtifacts
     c? := ← cacheIf? (!(isModule && postponesCompile)) mod.cFile "c"
     bc? := ← cacheIf? (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← cacheIf? (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
+    usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
   }
 where
   @[inline] cache file ext := do
@@ -885,6 +1288,61 @@ where
     cacheArtifact file ext (useLocalFile := useLocalFile)
   @[inline] cacheIf? c art ext := do
     if c then return some (← cache art ext) else return none
+
+/--
+Saves module build artifacts to the local Lake cache like `cacheOutputArtifacts`, checking each
+against the hash recorded for it (see `recacheArtifact?`): its descriptor in `descrs`, the saved
+trace's record of the module's outputs, or, for the module's `.ltar` (which a build trace does not
+describe), the `.hash` written when it was packed. Returns `none` if any of them does not match or
+has no recorded hash, after checking (and caching or quarantining) all. A `.ltar` without a
+recorded hash is removed instead (it is packed again when needed). The usage-cutoff records are
+cached by `cacheUsageRecords`.
+-/
+def Module.recacheOutputArtifacts?
+  (mod : Module) (isModule useLocalFile postponesCompile : Bool) (descrs : ModuleOutputDescrs)
+: JobM (Option ModuleOutputArtifacts) := do
+  let olean? ← recache mod.oleanFile "olean" descrs.olean.hash
+  let oleanServer? ← recacheIf isModule mod.oleanServerFile "olean.server" descrs.oleanServer?
+  let oleanPrivate? ← recacheIf isModule mod.oleanPrivateFile "olean.private" descrs.oleanPrivate?
+  let irSig? ← recacheIf (isModule && !postponesCompile) mod.irSigFile "ir.sig" descrs.irSig?
+  let ir? ← recacheIf (isModule && !postponesCompile) mod.irFile "ir" descrs.ir?
+  let ilean? ← recache mod.ileanFile "ilean" descrs.ilean.hash
+  let c? ← recacheIf (!(isModule && postponesCompile)) mod.cFile "c" descrs.c?
+  let bc? ← recacheIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc" descrs.bc?
+  let ltar? : Option (Option Artifact) ← id do
+    unless (← mod.ltarFile.pathExists) do return some none
+    match (← Hash.load? (mod.ltarFile.toString ++ ".hash")) with
+    | some hash => return (some ·) <$> (← recache mod.ltarFile "ltar" hash)
+    | none =>
+      removeFileIfExists mod.ltarFile
+      return some none
+  let r ← mod.cacheUsageRecords useLocalFile
+  let arts? : Option ModuleOutputArtifacts := do
+    return {
+      isModule
+      olean := ← olean?
+      oleanServer? := ← oleanServer?
+      oleanPrivate? := ← oleanPrivate?
+      irSig? := ← irSig?
+      ir? := ← ir?
+      ilean := ← ilean?
+      c? := ← c?
+      bc? := ← bc?
+      ltar? := ← ltar?
+      usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
+      keptFrom? := descrs.keptFrom?
+    }
+  return arts?
+where
+  @[inline] recache file ext (expected : Hash) : JobM (Option Artifact) :=
+    recacheArtifact? (some mod.name.toString) file expected ext (useLocalFile := useLocalFile)
+  recacheIf c file ext (descr? : Option ArtifactDescr) : JobM (Option (Option Artifact)) := do
+    if c then
+      match descr? with
+      | some descr => return (some ·) <$> (← recache file ext descr.hash)
+      | none => return none
+    else
+      return some none
 
 /--
 Some module build artifacts must be located in the build directory (e.g., ILeans).
@@ -907,9 +1365,59 @@ def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) :
     c? := ← restoreSome mod.cFile cached.c?
     bc? := ← restoreSome mod.bcFile cached.bc?
     ltar? := ← restoreSome mod.ltarFile cached.ltar?
+    usepack? := ← cached.usepack?.mapM (restoreArtifact mod.usepackFile · (writeHash := false))
+    usage? := ← restoreSome mod.usageFile cached.usage?
+    resolved? := ← restoreSome mod.resolvedFile cached.resolved?
+    usekey? := ← restoreSome mod.usekeyFile cached.usekey?
   }
 where
   @[inline] restoreSome file art? := art?.mapM (restoreArtifact file ·)
+
+/--
+Restores into the build directory the module's usage-cutoff records (its pack, `Lake.UsagePack`, or, for an entry
+written before packs, each of its `.usage`, `.resolved` and `.usekey` files) that the build directory lacks, if the
+cache's mapping of the input `inputHash` names them, describes the same `.olean` (`olean`, the hash of the module's),
+and the local cache holds an entry whose bytes have the hash the mapping names. A module's trace usually names no
+records (`fetchFromCache?` and a compile write it without them; a kept-module check's accept names them), so a
+restore through the trace brings none back, while the mapping, written when the outputs were cached, names those they
+had.
+
+A record that stays missing (the mapping names none or describes another compile, or the cache lost its entry or holds
+other bytes) is no error: the usage cutoff never skips the module on a record it cannot read (`Module.usageVerdict`),
+and an importer's check takes the module to have no usage record (`importUsage?`). A restored one is checked as any
+other: the `.usekey` binds the `.usage` and the `.olean`, and the `.usage` binds the `.resolved`.
+-/
+def Module.restoreMissingSidecars (mod : Module) (inputHash olean : Hash) : JobM Unit := do
+  if (← mod.usepackFile.pathExists) then return
+  if (← mod.usageFile.pathExists) && (← mod.resolvedFile.pathExists) && (← mod.usekeyFile.pathExists) then
+    return
+  let descrs? ← try
+      pure <| (← (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash).bind fun out =>
+        (fromJson? out.data : Except String ModuleOutputDescrs).toOption
+    catch e =>
+      dropLogFrom e
+      pure none
+  let some descrs := descrs? | return
+  -- Records of another compile would only be rejected where they are read
+  unless descrs.olean.hash == olean do return
+  if descrs.usepack?.isSome then
+    restore mod.usepackFile descrs.usepack? (writeHash := false)
+    return
+  restore mod.usageFile descrs.usage?
+  restore mod.resolvedFile descrs.resolved?
+  restore mod.usekeyFile descrs.usekey?
+where
+  restore (file : FilePath) (descr? : Option ArtifactDescr) (writeHash := true) : JobM Unit := do
+    let some descr := descr? | return
+    if (← file.pathExists) then return
+    -- Only the local cache (`resolveArtifact` downloads nothing without a cache service), and only an entry with the
+    -- bytes the mapping names: the file is then the record of the compile the mapping describes, and readable
+    try
+      let art ← resolveArtifact descr none none
+      unless Hash.ofByteArray (← IO.FS.readBinFile art.path) == descr.hash do return
+      discard <| restoreArtifact file art (writeHash := writeHash)
+    catch e =>
+      dropLogFrom e
 
 public def Module.checkArtifactsExist
   (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
@@ -1003,12 +1511,44 @@ where
     -- Note: Lean produces LF-only line endings for `.c` and `.ilean`, so no normalization.
     computeArtifact file ext (text := false)
 
+/--
+The module's existing `.ltar`, if it still has the hash recorded when it was packed (its `.hash`,
+which `--rehash` does not replace here). It is not read when it is the cache entry for that hash.
+An archive with no recorded hash or with other contents is removed, with its `.hash`, so that it is
+packed again from the module's own outputs when needed: an archive carries its own trace, so
+nothing else shows that it belongs to this module's input.
+-/
+def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
+  unless (← mod.ltarFile.pathExists) do return none
+  if let some hash ← Hash.load? (mod.ltarFile.toString ++ ".hash") then
+    let entry := (← getLakeCache).artifactDir / artifactPath hash "ltar"
+    let isEntry := (← (mod.ltarFile.isSameFile entry).toBaseIO) matches .ok true
+    -- `(← a) || (← b)` would run both: hash the archive only when it is not the entry
+    let intact ← if isEntry then pure true else do
+      pure ((← computeFileHash mod.ltarFile) == hash)
+    if intact then
+      let mtime := (← getMTime mod.ltarFile |>.toBaseIO).toOption.getD 0
+      let art : Artifact := {
+        descr := artifactWithExt hash "ltar"
+        name := mod.ltarFile.toString
+        path := mod.ltarFile
+        mtime
+      }
+      return some art
+    logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; \
+      discarding it"
+  removeFileIfExists mod.ltarFile
+  clearFileHash mod.ltarFile
+  return none
+
 def Module.computeArtifacts
-  (mod : Module) (isModule : Bool) (skipIR : Bool)
+  (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
 : FetchM ModuleOutputArtifacts :=
   return {
     isModule
-    olean := ← compute mod.oleanFile "olean"
+    olean := ← match oleanHash? with
+      | some hash => computeArtifactOfHash mod.oleanFile hash "olean"
+      | none => compute mod.oleanFile "olean"
     oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
     oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
     ilean := ← compute mod.ileanFile "ilean"
@@ -1016,7 +1556,7 @@ def Module.computeArtifacts
     ir? := ← computeIf (isModule && !skipIR) mod.irFile "ir"
     c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
     bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
-    ltar? :=  ← computeIf (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
+    ltar? := ← mod.verifiedLocalLtar?
   }
 where
   @[inline] compute file ext := do
@@ -1027,6 +1567,78 @@ where
 
 instance : ToOutputJson ModuleOutputArtifacts := ⟨(toJson ·.descrs)⟩
 
+/--
+Decodes a module's output descriptors (as recorded by `buildAction`/`writeFetchTrace`, see
+`ToOutputJson ModuleOutputArtifacts`) from a saved trace, if present and well-formed.
+-/
+def SavedTrace.moduleOutputDescrs? (self : SavedTrace) : Option ModuleOutputDescrs := do
+  let .ok data := self | none
+  let some outputs := data.outputs? | none
+  (ModuleOutputDescrs.fromJson? outputs).toOption
+
+/-- The `keptFrom?` recorded with a saved trace's module outputs. -/
+def SavedTrace.keptFrom? (self : SavedTrace) : Option Hash :=
+  self.moduleOutputDescrs?.bind (·.keptFrom?)
+
+/--
+The message `<file>: source file was modified during the build` if the module's source changed since `recFetchInput`
+read it: the input hash covers the source as read then, while `lean` reads it again and a usage skip keeps old outputs.
+-/
+def Module.sourceChanged? (mod : Module) (presetup : ModulePreSetup) : JobM (Option String) := do
+  -- A rewrite can keep the modification time (`cp -p`, `rsync -a`, or a read part-way through one
+  -- in-place `write`), so compare the contents too.
+  if (← getMTime presetup.srcFile) != presetup.srcMTime ||
+      Hash.ofText (← IO.FS.readFile presetup.srcFile) != presetup.srcHash then
+    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+    return some s!"{relSrcFile}: source file was modified during the build"
+  return none
+
+/-- Fails, discarding the module's outputs, if its source changed since `recFetchInput` read it
+(`Module.sourceChanged?`). -/
+def Module.checkSourceUnchanged (mod : Module) (presetup : ModulePreSetup) : JobM Unit := do
+  if let some msg ← mod.sourceChanged? presetup then
+    mod.clearOutputArtifacts
+    removeStamp mod.sourceStampFile mod.name.toString
+    error s!"{msg}; its outputs were discarded (build again to compile the current version)"
+
+/--
+The outputs that a module's archive (`.ltar`) holds after its trace, in archive order, each with
+the base directory it is relative to: `false` for the library directory (the `.olean` parts,
+`.ilean` and IR), `true` for the IR directory (the `.c` and `.bc`).
+-/
+public def ModuleOutputDescrs.ltarFiles
+  (descrs : ModuleOutputDescrs)
+: Except String (Array (ArtifactDescr × Bool)) := do
+  -- Note: oleans parts must be in the order of `.olean`, `.olean.server`, `.olean.private`
+  let mut files := descrs.oleanParts.map (·, false)
+  files := files.push (descrs.ilean, false)
+  if let some descr := descrs.irSig? then
+    files := files.push (descr, false)
+  if let some descr := descrs.ir? then
+    files := files.push (descr, false)
+  if let some descr := descrs.c? then
+    files := files.push (descr, true)
+  if Internal.hasLLVMBackend () then
+    let some descr := descrs.bc?
+      | throw "LLVM backend enabled but module outputs lack bitcode"
+    files := files.push (descr, true)
+  return files
+
+/--
+The `leantar` arguments that pack a module's outputs into the archive `ltar`: its trace,
+`fileName "trace"`, then the file `fileName ext` of each output of `files` (see `ltarFiles`),
+relative to `libDir` or `irDir`.
+
+`-s` strips the trace's `depHash`, so that the archive's bytes depend only on the files it holds.
+Consumers supply the hash again on unpack (see `Module.unpackLtar`).
+-/
+public def ltarPackArgs
+  (files : Array (ArtifactDescr × Bool)) (fileName : String → String) (libDir irDir ltar : FilePath)
+: Array String :=
+  let args := #["-s", "-C", libDir.toString, "-C", irDir.toString, ltar.toString, fileName "trace"]
+  files.foldl (init := args) fun args (descr, inIrDir) =>
+    args.push "-i" |>.push (if inIrDir then "1" else "0") |>.push (fileName descr.ext)
+
 def Module.packLtar
   (self : Module) (arts : ModuleOutputArtifacts)
 : JobM Artifact := do
@@ -1034,42 +1646,794 @@ def Module.packLtar
     if (← self.checkArtifactsExist arts.isModule arts.c?.isNone) then
       return arts
     else self.restoreAllArtifacts arts
-  let args ← id do
-    -- `-s` strips the `depHash` so archive bytes depend only on outputs.
-    -- Consumers reinject the hash on unpack (see `Module.unpackLtar`).
-    let mut args := #[
-      "-s",
-      "-C", self.leanLibDir.toString,
-      "-C", self.irDir.toString,
-      self.ltarFile.toString,
-      self.fileName "trace"
-    ]
-    let addArt args idx art :=
-      args.push "-i" |>.push idx |>.push (self.fileName art.ext)
-    -- Note: oleans parts must be in the order of `.olean`, `.olean.server`, `.olean.private`
-    args := addArt args "0" arts.olean
-    if let some art := arts.oleanServer? then
-      args := addArt args "0" art
-    if let some art := arts.oleanPrivate? then
-      args := addArt args "0" art
-    args := addArt args "0" arts.ilean
-    if let some art := arts.irSig? then
-      args := addArt args "0" art
-    if let some art := arts.ir? then
-      args := addArt args "0" art
-    if let some art := arts.c? then
-      args := addArt args "1" art
-    if Lean.Internal.hasLLVMBackend () then
-      let some art := arts.bc?
-        | error "LLVM backend enabled but module outputs lack bitcode"
-      args := addArt args "1" art
-    return args
-  proc (quiet := true) {cmd := (← getLeantar).toString, args}
+  let files ← match arts.descrs.ltarFiles with
+    | .ok files => pure files
+    | .error e => error e
+  let args := ltarPackArgs files self.fileName self.leanLibDir self.irDir self.ltarFile
+  withBuildSlot <| proc (quiet := true) (lend := true) {cmd := (← getLeantar).toString, args}
   if (← self.pkg.isArtifactCacheWritable) then
     cacheArtifact self.ltarFile "ltar" (useLocalFile := ← self.pkg.restoreAllArtifacts)
   else
     computeArtifact self.ltarFile "ltar"
 
+section RemoteExec
+/-! ## Build service (contract C2.1, C5.1)
+
+The parts of service mode that need this file's private helpers (`mkModuleSetup`,
+`computeArtifacts`): the per-module action's head, its `run` request, a module's promotion, and the
+fetch that replaces a local compile. The session, path rewriting, typed calls and the promotion of
+native artifacts are in `Lake.Build.RemoteExec`.
+-/
+
+/--
+The line of a module job in `LAKE_REMOTE_EXEC_LOG` (service mode, see `appendRemoteLog`). `outcome` is
+the line the job writes if it ends now: each step of the job sets it before it can fail, and each path
+sets its result. The job writes it once (`written`): at the end of `fetchCore`, or on the job's result
+when the job ended before `fetchCore` wrote it (`Module.writeUnwrittenLine`).
+-/
+structure ModuleLine where
+  /-- `LAKE_REMOTE_EXEC_LOG`, if set. -/
+  log? : Option FilePath
+  outcome : IO.Ref RemoteOutcome
+  /-- How the job found its outputs without a compile (a restore by `fetchFromCache?`, a replay). -/
+  found : IO.Ref (Option RemoteOutcome)
+  /-- When the job's work started. -/
+  start : IO.Ref (Option RemoteLogStart)
+  written : IO.Ref Bool
+
+def ModuleLine.new (log? : Option FilePath) : BaseIO ModuleLine :=
+  return {
+    log?, outcome := ← IO.mkRef (.error "setup"), found := ← IO.mkRef none, start := ← IO.mkRef none
+    written := ← IO.mkRef false }
+
+/-- Notes outputs found without a compile (`ModuleLine.found`): `bucket` when the shared remote cache's
+mapping named them, which is not the service, so with no record; else `local-cache` with `record?`. -/
+def ModuleLine.noteFound (line? : Option ModuleLine) (record? : Option RemoteExec.Record)
+    (fromRemoteCache := false) : BaseIO Unit := do
+  if let some line := line? then
+    line.found.set (some (if fromRemoteCache then .ofRecord "bucket" none else .ofRecord "local-cache" record?))
+
+/-- Notes a replay of the module's trace, with the trace's record, unless the job noted how it found
+the outputs that the trace describes (an archive it unpacked, `fetchFromCache?`). -/
+def ModuleLine.noteReplay (line? : Option ModuleLine) (record? : Option RemoteExec.Record) : BaseIO Unit := do
+  if let some line := line? then
+    line.found.modify fun found? => found? <|> some (.ofRecord "local-cache" record?)
+
+/-- Writes the job's line `o`, unless the job wrote its line already. -/
+def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
+  let some log := line.log? | return
+  if ← line.written.swap true then return
+  let start ← match ← line.start.get with
+    | some s => pure s
+    | none => RemoteLogStart.now
+  appendRemoteLog log "lean" mod.name.toString start o
+
+/--
+Writes the line of a module job that ended before `fetchCore` wrote one: its presetup failed, so
+`Job.bindM` never ran the job's work, or `--fail-fast` canceled the job before or between its runs. The
+line is `import-failed` when a job of one of the module's direct imports that the presetup waits on
+failed (an import that was only canceled did not, as the presetup's import fold takes it): its
+`elabArts`, its presetup, or, while the build's cancellation token is unset, its `metaExportInfo`
+(`fetchImportInfo`), which also waits on its `irArts`. Else the line is `error` with code `canceled` for
+a canceled job, else `error` with code `setup`. It reads only jobs that have finished, and waits for
+none: an import's job whose failure failed the presetup has finished, or the import's presetup has (then
+that job fails too). The line is written before any reader sees the job's result. A module whose import
+failed is no failure of its own (`failedOnlyForService`), so the job logs no error; a line it cannot
+append is a warning in its log.
+-/
+def Module.writeUnwrittenLine (mod : Module) (line : ModuleLine) (job : Job ModuleOutputArtifacts) :
+    SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ store ctx _ =>
+  job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
+    let .error e s := r | return r
+    if ← line.written.get then return r
+    let snap ← store.get
+    let canceling ← match ctx.cancelTk? with
+      | some tk => tk.isSet
+      | none => pure false
+    -- The result of a job that the build started, if it has finished (read with no wait)
+    let finished? {α : Type} (job? : Option (Job α)) : BaseIO (Option (JobResult α)) := do
+      let some job := job? | return none
+      if ← IO.hasFinished job.task then return some job.task.get else return none
+    -- A failed job, but one that was only canceled (as the presetup's import fold takes it)
+    let failed {α : Type} (job? : Option (Job α)) : BaseIO Bool := do
+      return match ← finished? job? with
+        | some (.error _ si) => !si.canceled || si.log.maxLv ≥ .error
+        | _ => false
+    -- The direct imports, from the module's header if it was read: for each import, every package's
+    -- module of its name, as `fetchImportInfo` waits on each
+    let imports : Array Module := match (← finished? (snap.getInfo? mod.input)) with
+      | some (.ok input _) =>
+        -- Not a self-import: the module's own presetup, which it fails, would make the line
+        -- `import-failed`, not `error` with code `setup`
+        input.imports.filter (·.module != mod.name) |>.flatMap (ctx.workspace.findModules ·.module)
+      | _ => #[]
+    -- Once the cancellation token is set, an import's `metaExportInfo` also fails when the token canceled a
+    -- continuation it waits on (its `irArts`, after its `elabArts` succeeded), which the renewed state of a
+    -- registered job no longer says: so it counts only while the token is unset
+    let importFailed ← imports.anyM fun imp =>
+      failed (snap.getInfo? imp.elabArts) <||> failed (snap.getInfo? imp.presetup) <||>
+        (if canceling then pure false else failed (snap.getInfo? imp.metaExportInfo))
+    -- A job that failed with no error of its own logged once the build was canceled was canceled
+    -- too, as a fetch is (`isCanceledFetch`)
+    let canceled := s.canceled || (canceling && !(s.log.hasEntries && s.log.maxLv ≥ .error))
+    let o : RemoteOutcome :=
+      if importFailed then {result := "import-failed"}
+      else if canceled then .error "canceled"
+      else .error "setup"
+    let .error err ← (line.write mod o).toBaseIO | return r
+    return .error e <| s.logEntry <| .warning (remoteLineAppendFailure mod.name.toString err)
+
+/--
+The path part of a module's action (contract C2.1): plugins, dynlibs and `LEAN_PATH`, rewritten to input-root-relative
+form. A plugin or dynlib of the workspace goes in by the digest and executable bit of its output on the service when it
+has one (`nativeServiceOutput`, which first promotes a native artifact of this build that has no service record), so
+that neither its local bytes nor its mode enter the action; any other one of the workspace with a path in the input
+root (an `extern_lib`'s, or one that `buildNativeSharedLib` links on this machine) goes in by path.
+A toolchain plugin, one with a path below the local sysroot (`pathBelow?`), is named under the remote one. A plugin or
+dynlib with no path in the input root (`remoteBuildPath`) and none below the sysroot makes the request fail.
+-/
+def remoteHead (presetup : ModulePreSetup) (s : RemoteSession) : JobM (Except PromotionError RemoteHead) := do
+  let ws ← getWorkspace
+  let sysrootStr := s.sysroot.toString
+  let localSysroot := (← getLeanInstall).sysroot
+  let localSysrootReal ← (IO.FS.realPath localSysroot).catchExceptions fun _ => pure localSysroot
+  -- The file's name in the action, and whether it is the workspace's
+  let classify (isPlugin : Bool) (p : FilePath) : JobM (String × Bool) := do
+    for pkg in ws.packages do
+      if let some rel := remoteBuildPath pkg p then
+        return (rel, true)
+    if let some rel := (pathBelow? localSysroot p).orElse fun _ => pathBelow? localSysrootReal p then
+      return (s!"{sysrootStr}/{rel}", false)
+    let kind := if isPlugin then "plugin" else "dynlib"
+    error s!"{kind} {p} has no path in the action's input root"
+  let mut plugins := #[]
+  let mut dynlibs := #[]
+  let mut inputFiles := #[]
+  let mut digestInputs := #[]
+  for (isPlugin, lib) in presetup.plugins.map (true, ·) ++ presetup.dynlibs.map (false, ·) do
+    let (r, inWorkspace) ← classify isPlugin lib.path
+    if isPlugin then plugins := plugins.push r else dynlibs := dynlibs.push r
+    if inWorkspace then
+      match ← nativeServiceOutput s lib.path with
+      | .ok (some o) => digestInputs := digestInputs.push (lib.path, r, o)
+      | .ok none => inputFiles := inputFiles.push (lib.path, r)
+      | .error e => return .error e
+  -- In `Workspace.leanPath` order (`Config/Workspace.lean:356-357`), each package's dir rewritten.
+  let leanPath := String.intercalate ":" <|
+    ws.packages.foldl (fun dirs pkg => s!"lib/{pkg.keyName}" :: dirs) []
+  return .ok {sysroot := sysrootStr, leanPath, plugins, dynlibs, inputFiles, digestInputs}
+
+/-- A module's outputs as a service action takes them (`Module.serviceFor`): the service record that describes them
+and, when this process promoted the module (`Module.promote`, which can restore another process's promotion), its
+outputs since then, which hold the service's bytes and are the files that requests name. -/
+structure ModuleService where
+  record : RemoteExec.Record
+  promoted? : Option ModuleOutputArtifacts := none
+
+/-- The service outputs of this process's modules, each found or promoted once (`Module.serviceFor`). -/
+builtin_initialize modulePromotions :
+    Std.Mutex (Std.HashMap Name (IO.Promise (Except PromotionError ModuleService))) ← Std.Mutex.new {}
+
+/-- The outputs of the modules that this process promoted (`Module.promote`), by name: they hold the service's bytes in
+place of the outputs that the module's job hashed. -/
+builtin_initialize promotedModules : Std.Mutex (NameMap ModuleOutputArtifacts) ← Std.Mutex.new {}
+
+/-- For each module that its job built on the service (`Module.fetchRemote`) or that this process promoted
+(`Module.promote`), the hash of its trace and of its Lake cache entry (`RemoteBuild.depTrace`, `Module.retrace`), which
+its entry in the `-o` outputs file takes too (`recBuildIRArts`). -/
+builtin_initialize serviceInputHashes : Std.Mutex (NameMap Hash) ← Std.Mutex.new {}
+
+/-- The service record of the module's outputs `arts`, its job's result: its trace's, if the trace describes those
+outputs. -/
+def Module.serviceRecordOf? (mod : Module) (arts : ModuleOutputArtifacts) : JobM (Option RemoteExec.Record) := do
+  let savedTrace ← readTraceFile mod.traceFile
+  let some record := savedTrace.remote? | return none
+  let some traced := savedTrace.moduleOutputDescrs? | return none
+  let ds := arts.descrs
+  let same (a b : Option ArtifactDescr) := a.map (·.hash) == b.map (·.hash)
+  let describes := ds.olean.hash == traced.olean.hash && ds.ilean.hash == traced.ilean.hash &&
+    same ds.oleanServer? traced.oleanServer? && same ds.oleanPrivate? traced.oleanPrivate? &&
+    same ds.irSig? traced.irSig? && same ds.ir? traced.ir? && same ds.c? traced.c? && same ds.bc? traced.bc?
+  return if describes then some record else none
+
+/-- Each output of a module's service action: its path in the input root, its extension (its name in the service
+record) and its local file. -/
+def Module.remoteOutputFiles (mod : Module) : List (String × String × FilePath) := [
+  (remoteLibPath mod "olean", "olean", mod.oleanFile),
+  (remoteLibPath mod "olean.server", "olean.server", mod.oleanServerFile),
+  (remoteLibPath mod "olean.private", "olean.private", mod.oleanPrivateFile),
+  (remoteLibPath mod "ilean", "ilean", mod.ileanFile),
+  (remoteLibPath mod "ir.sig", "ir.sig", mod.irSigFile),
+  (remoteLibPath mod "ir", "ir", mod.irFile),
+  (remoteIrPath mod "c", "c", mod.cFile),
+  (remoteIrPath mod "bc", "bc", mod.bcFile)]
+
+/-- The import artifacts `old` of a module with the paths of its promoted outputs `arts` (`ModuleService.promoted?`). -/
+def ModuleOutputArtifacts.importArtifacts (arts : ModuleOutputArtifacts) (old : ImportArtifacts) : ImportArtifacts :=
+  .ofArrays <| old.toArrays.mapIdx fun i row => row.mapIdx fun j path =>
+    let promoted? := match importArtExts[i]![j]! with
+      | "olean" => some arts.olean
+      | "olean.server" => arts.oleanServer?
+      | "olean.private" => arts.oleanPrivate?
+      | "ir.sig" => arts.irSig?
+      | "ir" => arts.ir?
+      | _ => none
+    (promoted?.map (·.path)).getD path
+
+def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
+    (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) : JobM ModuleOutputArtifacts := do
+  unless (← mod.pkg.isArtifactCacheWritable) do return arts
+  try
+    let restore ← mod.pkg.restoreAllArtifacts
+    let cached ← withBuildSlot do
+      mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
+    unless cached.cacheSkipped do
+      (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
+        (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
+    return cached
+  catch e =>
+    let log ← takeLogFrom e
+    let details := log.entries.foldl (fun msg entry => s!"{msg}\n- {entry.message}") ""
+    logWarning s!"{mod.name}: could not save build-service outputs to the local cache; \
+      keeping the build outputs:{details}"
+    return arts
+
+/--
+Ends a promotion of the module (`Module.promote`, `Module.restorePromoted?`), whose files now hold the outputs `arts`
+with the service's bytes and whose trace is written under `depTrace`, the module's trace after the promotion of its
+inputs (`Module.retrace`): the trace of a `--no-build` run goes. When the old `.ltar` existed (`hadLtar`) or the build
+writes `-o` mappings, the archive is packed again from the outputs. Then, in one step after the last step that can
+fail, `serviceInputHashes` takes `depTrace`'s hash, the module's `-o` entry, which its job wrote before any promotion
+of the module (`trackOutputsIfEnabled`), becomes `depTrace`'s hash mapped to that archive, with no kept lineage, and
+`promotedModules` notes the outputs. Returns them.
+-/
+def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
+    (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  removeFileIfExists (mod.traceFile.addExtension "nobuild")
+  let outputsRef? ← Internal.getOutputsRef? mod.pkg
+  let mut arts := arts
+  if hadLtar || outputsRef?.isSome then
+    -- After the trace, which the archive holds
+    arts := {arts with ltar? := some (← mod.packLtar arts)}
+  -- The key of `trackOutputsIfEnabled` for a module that its job did not build on the service
+  let jobHash := (← mod.elabArts.fetch).getTrace.hash
+  -- `serviceInputHashes`, the `-o` entry and `promotedModules` change in one step, after the last step that can fail
+  serviceInputHashes.atomically (m := BaseIO) do
+    let oldHash := ((← get).find? mod.name).getD jobHash
+    modify (·.insert mod.name depTrace.hash)
+    if let (some ref, some ltar) := (outputsRef?, arts.ltar?) then
+      ref.replace oldHash depTrace.hash ltar.descr (mod.platformIndependent.getD false)
+    promotedModules.atomically (m := BaseIO) (modify (·.insert mod.name arts))
+  return arts
+
+/--
+Another Lake process's promotion of the module, if the Lake cache entry of `depTrace`, the module's trace after the
+promotion of its inputs (`Module.retrace`), has the service's record (`Module.promote` reads it under the input lock):
+restores the entry's outputs over the module's files, writes the trace as a promotion does, with that record, and ends
+the promotion as `Module.promote` does (`Module.notePromoted`).
+-/
+def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) :
+    JobM (Option ModuleService) := do
+  let out? ← try (← getLakeCache).readOutputs? mod.pkg.cacheScope depTrace.hash catch e => do
+    dropLogFrom e
+    pure none
+  let some out := out? | return none
+  let some record := out.remote? | return none
+  let arts? ← try some <$> resolveModuleOutputArtifacts (.ofData out.data) catch e => do
+    dropLogFrom e
+    pure none
+  let some arts := arts? | return none
+  let log := (← readTraceFile mod.traceFile).log
+  let hadLtar ← mod.ltarFile.pathExists
+  -- The files have the local build's bytes, which `restoreArtifact` would replace only with a warning; the `.ltar` and
+  -- the usage sidecars go too, as in a promotion
+  mod.clearOutputArtifacts
+  mod.clearOutputHashes
+  let arts ← mod.restoreAllArtifacts arts
+  writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) log (remote? := some record)
+  let arts ← mod.notePromoted depTrace hadLtar arts
+  return some {record, promoted? := some arts}
+
+/-- The value of `job`, a job of the build that ended; else why there is none, naming `what` the job made. -/
+def awaitBuilt (what : String) (job : Job α) : ExceptT String JobM α := do
+  let some a ← job.wait? | throwThe String s!"the job of {what} failed"
+  return a
+
+/-- The monad of `Module.promotedExportInfo?`: each module's result, once computed, and why a result cannot be computed
+(`Module.retrace` then keeps the module's trace). -/
+abbrev PromotedExportInfoM := StateT (NameMap (Option ModuleMetaExportInfo)) (ExceptT String JobM)
+
+/--
+The import info (`importInfo`) of the module `modName`, whose direct imports are `imports` (`ModuleInput.imports`), as
+`fetchImportInfo` makes it from the export infos of the imports: for each import, the one that `expInfo?` gives, else
+the build's (`metaExportInfo`). Also whether `expInfo?` gave any.
+-/
+def mixImportInfo (modName : Name) (isModule : Bool) (imports : Array ModuleImport)
+    (expInfo? : Module → PromotedExportInfoM (Option ModuleMetaExportInfo)) :
+    PromotedExportInfoM (ModuleImportInfo × Bool) := do
+  let nonModule := !isModule
+  let mut info := ModuleImportInfo.nil modName
+  let mut changed := false
+  for imp in imports do
+    -- The first module of the name, as `fetchImportInfo` takes it
+    let some mod := imp.module? | continue
+    match ← expInfo? mod with
+    | some expInfo =>
+      changed := true
+      info := info.addImport nonModule imp.toImport expInfo
+    | none =>
+      info := info.addImport nonModule imp.toImport (← awaitBuilt mod.name.toString (← mod.metaExportInfo.fetch))
+  return (info, changed)
+
+mutual
+
+/--
+The export info of `mod` (`metaExportInfo`) as the next build computes it once the promotions `promoted`
+(`promotedModules`) are in place: from the outputs of its promotion if `mod` was promoted, and from the import info that
+its imports' export infos then give (`promotedImportInfo?`), as `computeExportInfo` and `computeMetaExportInfo` make it.
+It is `none` when the export info is the build's: neither `mod` nor a module that it imports, directly or not, was
+promoted.
+-/
+partial def Module.promotedExportInfo? (promoted : NameMap ModuleOutputArtifacts) (mod : Module) :
+    PromotedExportInfoM (Option ModuleMetaExportInfo) := do
+  if let some info? := (← get).find? mod.name then return info?
+  let input ← awaitBuilt mod.name.toString (← mod.input.fetch)
+  let importInfo? ← promotedImportInfo? promoted mod.name input.header.isModule input.imports
+  let own? := promoted.find? mod.name
+  let info? ← if own?.isNone && importInfo?.isNone then pure none else some <$> do
+    let elabArts ← match own? with
+      | some arts => pure arts
+      | none => do awaitBuilt mod.name.toString (← mod.elabArts.fetch)
+    -- As in `recBuildIRArts`: the IR is the elaboration's unless code generation was postponed
+    let irArts ← awaitBuilt mod.name.toString (← mod.irArts.fetch)
+    let irArts := match own? with
+      | some arts =>
+        if arts.c?.isSome then arts
+        else {irArts with olean := arts.olean, oleanServer? := arts.oleanServer?, oleanPrivate? := arts.oleanPrivate?}
+      | none => irArts
+    let importInfo ← match importInfo? with
+      | some info => pure info
+      | none => do awaitBuilt mod.name.toString (← mod.importInfo.fetch)
+    let info := mkExportInfo mod.name input.trace elabArts.olean importInfo
+    match mkMetaExportInfo mod.name info irArts importInfo with
+    | .ok info => pure info
+    | .error e => throwThe String s!"{mod.name}: {e}"
+  modify (·.insert mod.name info?)
+  return info?
+
+/--
+The import info (`importInfo`) of the module `modName`, whose direct imports are `imports` (`ModuleInput.imports`), as
+the next build computes it once the promotions `promoted` are in place (`Module.promotedExportInfo?`, `mixImportInfo`);
+`none` when the export info of no import changed.
+-/
+partial def promotedImportInfo? (promoted : NameMap ModuleOutputArtifacts) (modName : Name) (isModule : Bool)
+    (imports : Array ModuleImport) : PromotedExportInfoM (Option ModuleImportInfo) := do
+  let (info, changed) ← mixImportInfo modName isModule imports (·.promotedExportInfo? promoted)
+  return if changed then some info else none
+
+end
+
+/--
+The module's library trace (the first of its local inputs, `recFetchPreSetup`) mixed again from the same jobs
+(`Module.fetchLibJobs`) with the hash of the service's output for each plugin or dynlib that this process promoted
+(`NativeArtifact.promotedHash?`); `none` when the module loads none that it promoted, or its trace takes no library
+trace (`platformIndependent`). Its error says why when those jobs do not give the library trace of the module's setup.
+-/
+def Module.promotedLibTrace? (mod : Module) (presetup : ModulePreSetup) : ExceptT String JobM (Option BuildTrace) := do
+  if mod.platformIndependent == some true then return none
+  let promoted ← (presetup.plugins ++ presetup.dynlibs).anyM fun lib =>
+    return (← nativeArtifact? lib.path).any (·.promotedHash?.isSome)
+  unless promoted do return none
+  let imps ← awaitBuilt mod.name.toString (← mod.fetchPrecompileImports)
+  let mut built := BuildTrace.nil "libs"
+  let mut libTrace := BuildTrace.nil "libs"
+  for (caption, jobs) in (← mod.fetchLibJobs imps).groups do
+    let mut builtGroup := BuildTrace.nil caption
+    let mut group := BuildTrace.nil caption
+    for job in jobs do
+      let lib ← awaitBuilt caption job
+      let trace := job.getTrace
+      builtGroup := builtGroup.mix trace
+      group := group.mix <| match (← nativeArtifact? lib.path).bind (·.promotedHash?) with
+        | some hash => {trace with hash}
+        | none => trace
+    built := built.mix builtGroup
+    libTrace := libTrace.mix group
+  unless presetup.trace.inputs[1]?.map (·.hash) == some built.hash do
+    throwThe String "its library trace is not the one that its setup made"
+  return some libTrace
+
+/--
+The trace of the module's action as the next build computes it from the files, with the timeout rule
+(`RemoteSession.mixTimeout`), for an action on the service whose request promoted inputs (`Module.fetchRemote`'s,
+`Module.promote`'s): the module's trace (`ModulePreSetup.trace`) with the imports' trace and the library trace mixed
+again from the hashes of the service's outputs that this process's promotions put in place of the outputs that the
+build's jobs hashed (`promotedImportInfo?`, `Module.promotedLibTrace?`). It is the module's trace when no promotion
+changed either, and also when the module's trace is not the mix that `recFetchPreSetup` makes, when the same mix with no
+promotion substituted does not give the imports' trace or the library trace of the module's setup, or when a job it
+reads failed: the action has run, and a trace that keeps the hash from before the promotion costs one more build of the
+module. A verbose line says so.
+-/
+def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) : JobM BuildTrace := do
+  let retrace : ExceptT String JobM BuildTrace := do
+    let promoted ← promotedModules.atomically (m := BaseIO) get
+    -- Only the promotion of a transitive import changes the module's import info
+    let importPromoted ← if promoted.isEmpty then pure false else do
+      let imps ← awaitBuilt mod.name.toString (← mod.transImports.fetch)
+      pure (imps.any (promoted.contains ·.name))
+    let info? ← if importPromoted then
+        (promotedImportInfo? promoted mod.name presetup.isModule presetup.directImports).run' {}
+      else pure none
+    let libTrace? ← mod.promotedLibTrace? presetup
+    if info?.isNone && libTrace?.isNone then return presetup.trace
+    let malformed := "its trace is not the one that its setup makes"
+    -- `recFetchPreSetup` mixes the imports' trace into the first input of the module's trace, after the library's
+    -- extra dependencies' trace, and the library trace is its second input
+    let mut inputs := presetup.trace.inputs
+    if let some info := info? then
+      let some deps := inputs[0]? | throwThe String malformed
+      let (built, _) ← (mixImportInfo mod.name presetup.isModule presetup.directImports fun _ => pure none).run' {}
+      unless deps.inputs[1]?.map (·.hash) == some built.trace.hash do
+        throwThe String "its imports' trace is not the one that its setup made"
+      let some deps := deps.withInput? 1 info.trace | throwThe String malformed
+      inputs := inputs.set! 0 deps
+    if let some libTrace := libTrace? then
+      inputs := inputs.set! 1 libTrace
+    let some trace := presetup.trace.withInputs? inputs | throwThe String malformed
+    return trace
+  match ← retrace.run with
+  | .ok trace => return s.mixTimeout trace
+  | .error why =>
+    logVerbose s!"{mod.name}: its trace keeps the hash from before the promotion of its inputs: {why}"
+    return s.mixTimeout presetup.trace
+
+mutual
+
+/--
+The module's outputs as a service action takes them, found once in this process (`promoteOnce`): its job's outputs
+with their service record if its trace has one that describes them (`Module.serviceRecordOf?`), else the outputs of
+its promotion (`Module.promote`).
+-/
+partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) :=
+  promoteOnce modulePromotions mod.name do
+    let some arts ← (← mod.elabArts.fetch).wait?
+      | return .error (.failed s!"{mod.name}: its build failed")
+    if let some record ← mod.serviceRecordOf? arts then
+      return .ok {record}
+    mod.promote s
+
+/--
+Promotes the module (see "Promotion of the inputs of service actions" in `Lake.Build.RemoteExec`): runs its own action
+on the service, its imports and plugins promoted first (`Module.remoteRunRequest`, `remoteHead`), and materializes the
+outputs over its files. The `.hash` files, the trace and the Lake cache entry (`cacheRemoteOutputs`) then follow the
+service's bytes, with the service's record, the trace and the entry under the hash of the module's inputs after their
+promotion (`Module.retrace`); the old `.ltar` (packed from the old outputs), the usage records (which only a local
+compile writes) and the trace of a `--no-build` run go, which also ends a kept lineage. When the old `.ltar` existed or
+the build writes `-o` mappings, the archive is packed again from the promoted outputs, and the module's `-o` entry, which
+its `irArts` job wrote before any promotion of the module (`trackOutputsIfEnabled`), becomes the hash of the trace
+mapped to that archive (`Module.notePromoted`). The run, the materialize and the writes hold the input lock of the
+module's input under the hash from before that promotion, which the module's build takes (`promotionRun`); under it, a
+cache entry that has the service's record (another process promoted the module) is restored instead, with no request,
+and leaves the same records (`Module.restorePromoted?`). The module's job wrote its one line already, and the promotion
+replays none of Lean's messages and counts in no statistic. When the module's source changed since the build hashed it
+(`Module.sourceChanged?`), the run may have read the new source, so the promotion fails with that message and writes
+nothing.
+-/
+partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
+  let some presetup ← (← mod.presetup.fetch).wait?
+    | return .error (.failed s!"{mod.name}: its setup failed")
+  let msg (what : String) := s!"promoting {mod.name}: {what}"
+  promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash (mod.serviceRequest presetup s)
+    (some (do mod.restorePromoted? (← mod.retrace presetup s))) fun result => do
+  -- The request takes the source by path
+  if let some changed ← mod.sourceChanged? presetup then
+    return .error (.failed (msg
+      s!"{changed}; the promotion wrote nothing (build again to compile the current version)"))
+  let outputFiles := mod.remoteOutputFiles
+  let mut found := #[]
+  for o in result.outputs do
+    let some (_, ext, file) := outputFiles.find? (·.1 == o.rel)
+      | return .error (.failed (msg s!"the build service returned an unexpected output {o.rel}"))
+    found := found.push (ext, o.digest, file, o.executable)
+  let materializeEpoch ← remoteEpoch
+  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
+  -- The files can hold other bytes now
+  mod.clearOutputHashes
+  if let .error e := materialized then
+    return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+  let hadLtar ← mod.ltarFile.pathExists
+  removeFileIfExists mod.ltarFile
+  removeFileIfExists mod.usepackFile
+  removeFileIfExists mod.usageFile
+  removeFileIfExists mod.resolvedFile
+  removeFileIfExists mod.usekeyFile
+  let arts ← withBuildSlot do
+    mod.computeArtifacts presetup.isModule presetup.postponeCompile
+  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+  let depTrace ← mod.retrace presetup s
+  writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
+    (remote? := some record)
+  let arts ← mod.cacheRemoteOutputs presetup depTrace.hash arts record
+  let arts ← mod.notePromoted depTrace hadLtar arts
+  return .ok {record, promoted? := some arts}
+
+/-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
+that it takes by digest with its local path. -/
+partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) :
+    JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+  match ← remoteHead presetup s with
+  | .ok head => mod.remoteRunRequest presetup head s
+  | .error e => return .error e
+
+/--
+The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
+platform property, and the plugins and dynlibs of `head`. Each workspace import goes in by path with the outputs that
+its service record describes (`Module.serviceFor`, which promotes an import that has none first), so that no local
+output is an input. Returns the request and the inputs that it takes by digest, each with its local path. It fails
+when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
+module's or a package's name can make.
+-/
+partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
+    (s : RemoteSession) : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+  let setup ← mkModuleSetup mod presetup
+  let mut serviceArts := setup.importArts
+  for (n, a) in setup.importArts do
+    let some imp ← findModule? n | continue
+    match ← imp.serviceFor s with
+    | .ok {promoted? := some arts, ..} => serviceArts := serviceArts.insert n (arts.importArtifacts a)
+    | .ok _ => pure ()
+    | .error e => return .error e
+  let (importArts, importFiles) ← rewriteImportArts serviceArts
+  let newSetup : ModuleSetup := {setup with
+    importArts
+    dynlibs := head.dynlibs.map FilePath.mk
+    plugins := head.plugins.map fun p => Lean.Plugin.ofFilePath (FilePath.mk p)}
+  let setupJson := (toJson newSetup).compress
+  let srcRel := remoteSrcPath mod
+  let oleanRel := remoteLibPath mod "olean"
+  let ileanRel := remoteLibPath mod "ilean"
+  let cRel := remoteIrPath mod "c"
+  let bcRel := remoteIrPath mod "bc"
+  let hasLLVM := Lean.Internal.hasLLVMBackend ()
+  -- As `compileLeanModule` (`Build/Actions.lean`): code generation is postponed only for a module.
+  let postpone := presetup.isModule && presetup.postponeCompile
+  let mut argv := #[s!"{head.sysroot}/bin/lean"]
+  argv := argv ++ mod.weakLeanArgs ++ mod.leanArgs
+  argv := argv.push srcRel
+  argv := argv ++ #["-o", oleanRel, "-i", ileanRel]
+  unless postpone do
+    argv := argv ++ #["-c", cRel]
+  if hasLLVM then
+    argv := argv ++ #["-b", bcRel]
+  argv := argv ++ #["--setup", "setup.json", "--json"]
+  let mut outs := #[oleanRel, ileanRel]
+  if presetup.isModule then
+    outs := outs ++ #[remoteLibPath mod "olean.server", remoteLibPath mod "olean.private"]
+    unless postpone do
+      outs := outs ++ #[remoteLibPath mod "ir.sig", remoteLibPath mod "ir"]
+  unless postpone do
+    outs := outs.push cRel
+  if hasLLVM then
+    outs := outs.push bcRel
+  outs := outs.qsort (fun a b => compare a b == .lt)
+  let inputs := #[(presetup.srcFile, srcRel)] ++ importFiles ++ head.inputFiles
+  -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
+  let names := inputs.map (·.2) ++ head.digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
+  if let .error e := checkInputRootNames mod.name.toString names then
+    return .error e
+  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
+    head.digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
+  let params := Json.mkObj [
+    ("argv", (toJson argv : Json)),
+    ("env", Json.mkObj [("LEAN_PATH", head.leanPath)]),
+    ("workingDirectory", ""),
+    ("inputs", Json.arr inputsJson),
+    ("inputDirs", Json.arr #[]),
+    ("files", Json.arr #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]),
+    ("outputs", (toJson outs : Json)),
+    ("platform", s.platformJson),
+    ("timeoutSecs", (toJson s.cfg.timeoutSecs : Json)),
+    ("mnemonic", "LeanModule"),
+    ("target", mod.name.toString)]
+  return .ok (params, head.digestInputs.map fun (file, _, o) => (o.digest, file))
+
+end
+
+/-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
+service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
+(`Module.retrace`). -/
+structure RemoteBuild where
+  arts : ModuleOutputArtifacts
+  record : RemoteExec.Record
+  outcome : RemoteOutcome
+  depTrace : BuildTrace
+
+instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
+
+/--
+The build action of `fetchRemote`: `run` the module's action, replay Lean's output and fail on a bad
+exit, as a local compile does, then materialize the outputs and hash them, and compute the module's trace
+again from its inputs after their promotion (`Module.retrace`). The request's imports and
+plugins that have no service record are promoted first, and an input that the service lost is made
+again (`runRetryingLost`). A request that answers `UNAVAILABLE`, or a promotion whose request does,
+leaves through `remoteUnavailable`. The service's result counts once, when it is the
+module's: before Lean's output fails the module (a compile that failed on the service was executed
+there), once the outputs are here, or before `materialize` fails for another reason; not when the
+fallback is about to compile the module instead. Each step sets the line the module writes if it
+fails there (`outcome`).
+-/
+def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
+    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM RemoteBuild := do
+  let pos ← getLogPos
+  outcome.set (.error "request")
+  let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s) with
+    | .ok r => pure r
+    | .error e => e.leave s outcome why pos
+  let result ← match r with
+    | .ok r => pure r
+    | .error e => leaveRunError s outcome why pos runEpoch mod.name.toString recordRemoteModule e
+  let locMap := mod.remoteOutputFiles
+  let found ← result.outputs.mapM fun o =>
+    match locMap.find? (·.1 == o.rel) with
+    | some (_, ext, path) => pure (ext, o.digest, path, o.executable)
+    | none => do
+      outcome.set ((RemoteOutcome.ofRun result #[]).asError "undeclared-output")
+      error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
+  let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
+  mod.clearOutputArtifacts
+  mod.clearOutputHashes
+  -- Replay the compile's output and fail on a bad exit, as a local compile does.
+  let out : IO.Process.Output := {
+    exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
+    stdout := result.stdout, stderr := result.stderr}
+  try
+    withLogErrorPos <| logLeanOutput out (relPathFrom mod.pkg.dir presetup.srcFile)
+  catch e =>
+    recordRemoteModule result.cached
+    outcome.set run
+    throw e
+  -- From here on, a failure is the module's with the run's fields
+  outcome.set (run.asError "materialize")
+  materializeOrLeave s outcome why pos mod.name.toString recordRemoteModule result.cached
+    (found.map fun (_, d, p, x) => (d, p, x))
+  outcome.set (run.asError "source-changed")
+  mod.checkSourceUnchanged presetup
+  outcome.set (run.asError "materialize")
+  -- Hashing the outputs takes a build slot, as the read broker's check of a download does
+  -- (`ReadBroker.lean`): after a lent wait, more jobs run than the pool has workers.
+  let arts ← withBuildSlot do
+    mod.computeArtifacts presetup.isModule presetup.postponeCompile
+  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+  return {arts, record, outcome := run, depTrace := ← mod.retrace presetup s}
+
+/--
+Fetch a module's outputs from the build service (contract C5.1): replay an up-to-date trace with no request, else
+restore them from the local Lake cache with no request (`fromCache`), otherwise `run` the action (`buildRemote`), write
+the trace and save the outputs to the local Lake cache when the package writes it (`cacheRemoteOutputs`), both with the
+service's record and under the hash of the module's inputs after the request promoted them (`Module.retrace`); its `-o`
+entry takes that hash too (`serviceInputHashes`). Outputs with no service record go to the service instead of a replay
+or a restore when `needRecord` says so (its comment states the rule). Returns `none` when the fallback `local` applies
+(`useService`, `retryWhileUnavailable`): the caller then fetches the module on this machine (`fetchLocal`) and sets the
+module's line. Every other path sets the line (`line`).
+-/
+def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
+    (savedTrace : SavedTrace)
+    (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → JobM (Option ModuleOutputArtifacts)) :
+    JobM (Option ModuleOutputArtifacts) := do
+  let depTrace ← getTrace
+  let inputHash := depTrace.hash
+  -- A replay or a restore that fails did not bring the outputs into the tree
+  line.outcome.set (.error "materialize")
+  -- The outputs are checked before the saved log is replayed, so a module that is rebuilt because
+  -- an output went missing does not print its messages twice.
+  let outputsHere ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
+  let traced := match savedTrace with
+    | .ok data => data.depHash == inputHash
+    | _ => false
+  -- Whether outputs go to the service, given the record of those that the caller would use and whether they come
+  -- from an archive or carry its mark (`SavedTrace.fromArchive`, `fetchFromCache?`): with a record never; else, when
+  -- the build uses the service, those, and with the usage cutoff on all others, whose setting is an input of the
+  -- trace, so the build's setting is the outputs'.
+  let needRecord (remote? : Option RemoteExec.Record) (fromArchive : Bool) : JobM Bool := do
+    if remote?.isSome then return false
+    if fromArchive || (← usageCutoffEnabled) then buildUsesService s else pure false
+  let toService ← do
+    if !outputsHere || !traced then pure false else needRecord savedTrace.remote? savedTrace.fromArchive
+  unless toService do
+    if outputsHere then
+      if (← savedTrace.replayCachedIfUpToDate inputHash) then
+        let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+        line.outcome.set (.ofRecord "local-cache" savedTrace.remote?)
+        return some {arts with keptFrom? := savedTrace.keptFrom?}
+    line.found.set none
+    if let some arts ← fromCache savedTrace needRecord then
+      line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
+      return some arts
+  -- Under `--no-build` the action fails before any request (`buildAction`): no `hello`, no wait.
+  if (← getNoBuild) then
+    line.outcome.set (.error "no-build")
+  else if !(← useService s line.outcome) then
+    return none
+  let some b ← retryWhileUnavailable s line.outcome fun why =>
+      buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why)
+        (remote? := (some ·.record)) (finalTrace := (·.depTrace))
+    | return none
+  line.outcome.set b.outcome
+  serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+  return some (← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record)
+
+end RemoteExec
+
+
+/--
+The outputs the saved trace describes (`descrs`) that are not in the build directory with the bytes recorded for
+them, hashed as the cache hashes a module output (`computeBinFileHash`), each with the description recorded for it
+(`none` if `descrs` describes no such output). With `sidecars`, the usage-cutoff records count as outputs too: the
+pack (`.usepack`), or, for outputs described before packs, the `.usage`, `.resolved` and `.usekey`. Empty if every
+output matches.
+-/
+def Module.outputMismatches (mod : Module) (isModule postponesCompile : Bool) (descrs : ModuleOutputDescrs)
+    (sidecars := false) : JobM (Array (FilePath × Option ArtifactDescr)) := do
+  let records : Array (Bool × FilePath × Option ArtifactDescr) :=
+    if descrs.usepack?.isSome then #[(sidecars, mod.usepackFile, descrs.usepack?)] else #[
+      (sidecars, mod.usageFile, descrs.usage?),
+      (sidecars, mod.resolvedFile, descrs.resolved?),
+      (sidecars, mod.usekeyFile, descrs.usekey?)]
+  let required : Array (Bool × FilePath × Option ArtifactDescr) := #[
+    (true, mod.oleanFile, some descrs.olean),
+    (isModule, mod.oleanServerFile, descrs.oleanServer?),
+    (isModule, mod.oleanPrivateFile, descrs.oleanPrivate?),
+    (isModule && !postponesCompile, mod.irSigFile, descrs.irSig?),
+    (isModule && !postponesCompile, mod.irFile, descrs.ir?),
+    (true, mod.ileanFile, some descrs.ilean),
+    (!(isModule && postponesCompile), mod.cFile, descrs.c?),
+    (Lean.Internal.hasLLVMBackend (), mod.bcFile, descrs.bc?)] ++ records
+  let mut mismatches := #[]
+  for (c, file, descr?) in required do
+    unless c do continue
+    match descr? with
+    | none => mismatches := mismatches.push (file, none)
+    | some descr =>
+      match (← (computeBinFileHash file).toBaseIO) with
+      | .ok hash => unless hash == descr.hash do mismatches := mismatches.push (file, some descr)
+      | .error _ => mismatches := mismatches.push (file, some descr)
+  return mismatches
+
+/--
+Keeps the module's outputs for a build that does not compile it, if each is still what the saved trace describes
+(`descrs?`): with `cacheWith? = some useLocalFile`, saves them to the cache, checking each while saving
+(`recacheOutputArtifacts?`); otherwise checks their bytes (`outputMismatches`). Either way the outputs keep the
+lineage the trace records (`ModuleOutputDescrs.keptFrom?`), so kept outputs stay kept wherever they are recorded
+next (a trace, a cache mapping, an `-o` entry). Returns `none` if the trace records no outputs or any output differs,
+so that the caller builds. Every path that keeps outputs it then vouches for under a new input hash, or caches, goes
+through here: an up-to-date replay that caches its outputs, a usage skip (`Module.skipOrBuild`), and a kept-module
+check's accept (`acceptKept`). (Outputs restored from the usage index, which come from the cache, are checked as
+they are restored, `Module.restoreFromUsageIndex?`.)
+-/
+def Module.keepOutputs? (mod : Module) (isModule postponesCompile : Bool) (descrs? : Option ModuleOutputDescrs)
+    (cacheWith? : Option Bool) : JobM (Option ModuleOutputArtifacts) := do
+  let some descrs := descrs? | return none
+  match cacheWith? with
+  | some useLocalFile => mod.recacheOutputArtifacts? isModule useLocalFile postponesCompile descrs
+  | none =>
+    unless (← mod.outputMismatches isModule postponesCompile descrs).isEmpty do return none
+    return some {(← mod.computeArtifacts isModule postponesCompile) with keptFrom? := descrs.keptFrom?}
+
+
+/--
+Gives `arts` the `keptFrom?` that the module's trace file records: outputs described again from the
+build directory lack it, while the trace written for them (by a compile, a kept-module check, or a
+restore) records it.
+-/
+def Module.withSavedKeptFrom (mod : Module) (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  if arts.keptFrom?.isSome then return arts
+  return {arts with keptFrom? := (← readTraceFile mod.traceFile).keptFrom?}
+
+/--
+Unpacks `ltar`, an archive of the module's outputs, into the build directory, with the archive's trace. In service
+mode (`LAKE_REMOTE_EXEC` set, whether or not the service answers), it adds the archive mark, the one key `fromArchive`,
+to that trace (`BuildMetadata.fromArchive`). Otherwise the trace stays as leantar wrote it.
+-/
 def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : JobM Unit := do
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
   let input := Json.arr #[Json.mkObj [
@@ -1081,11 +2445,136 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
     "-C", self.irDir.toString,
     "-x", "-j", "-"
   ]
-  proc (quiet := true) (input? := input.compress) {cmd := (← getLeantar).toString, args}
+  withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
+    {cmd := (← getLeantar).toString, args}
+  unless (← getLakeEnv).remoteExec?.isSome do return
+  -- Only the one key changes, not through `BuildMetadata.writeFile`: its `toJson` always adds `inputs` and `synthetic`,
+  -- whose absence a reader outside Lake takes as an archive restore. A trace that is no JSON object is left as it is,
+  -- for its reader to report
+  if let .ok contents ← (IO.FS.readFile self.traceFile).toBaseIO then
+    if let .ok trace@(.obj _) := Json.parse contents then
+      IO.FS.writeFile self.traceFile (trace.setObjVal! "fromArchive" true).pretty
+
+/--
+The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build
+that met one compiles the module and does not restore that input's archive again (see
+`Module.rejectArchive`).
+-/
+builtin_initialize rejectedArchives : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
+
+/-- The key of `mod`'s input `inputHash` in `rejectedArchives`. -/
+def Module.archiveKey (mod : Module) (inputHash : Hash) : String :=
+  s!"{mod.pkg.cacheScope}/{inputHash}"
+
+/--
+Whether this process has removed the witnesses (see `Module.rejectArchive`) that killed builds
+left in the cache's quarantine directory (see `reapWitnesses`).
+-/
+builtin_initialize witnessesReaped : IO.Ref Bool ← IO.mkRef false
+
+/-- The day of the Unix epoch of `secs` seconds, which a witness's name holds. -/
+def witnessDay (secs : Int) : Int := secs / (24 * 60 * 60)
+
+/--
+Removes, once per process, the witnesses in `cache`'s quarantine directory that were made before
+yesterday: a build removes each witness it makes after the unpack, so these are the ones of
+builds killed during an unpack. Each would keep its archive's bytes on disk after the cache
+removed the archive. A witness's name holds the day it was made (`witness.<day>.…`, see
+`witnessDay`), as its modification time is the archive's (it is a hard link). No unpack takes a
+day, so a witness in use is never removed.
+-/
+def reapWitnesses (cache : Cache) : BaseIO Unit := do
+  if ← witnessesReaped.modifyGet (fun done => (done, true)) then
+    return
+  let .ok entries ← cache.quarantineDir.readDir.toBaseIO
+    | return
+  let .ok now ← wallClockSecs.toBaseIO
+    | return
+  let today := s!"witness.{witnessDay now}."
+  let yesterday := s!"witness.{witnessDay now - 1}."
+  for entry in entries do
+    let name := entry.fileName
+    if name.startsWith "witness." && !name.startsWith today && !name.startsWith yesterday then
+      discard <| (IO.FS.removeFile entry.path).toBaseIO
+
+/-- Unpacks `ltar` (see `Module.unpackLtar`), and returns the messages of its log if it failed. -/
+def Module.tryUnpackLtar (mod : Module) (ltar : FilePath) (inputHash : Hash) :
+    JobM (Except Log Unit) := do
+  try
+    mod.unpackLtar ltar inputHash
+    return .ok ()
+  catch e =>
+    return .error (← takeLogFrom e)
+
+/--
+Handles a cached archive of `mod`'s input that did not unpack (`log` is the failure), though its
+digests matched: the build treats it as a cache miss and compiles. It removes what the unpack left
+(the outputs and the trace), takes the archive out of the cache, records the failure in the read
+status (see `RemoteReadStatus`) at verbose level, and does not restore this input's archive again
+in this process.
+
+As the push does with an entry it found wrong (see `Lake.quarantineUnlessReplaced`), it takes the
+archive away from its name only by renaming it into the cache's quarantine directory, which
+captures exactly the file that is there, and then checks that it took the file that did not
+unpack: `witness?` is a hard link to that file, made before the unpack, and
+`System.FilePath.isSameFile` compares the device and inode, so a file that another process
+installed in the meantime differs however it was written (a size and a modification time cannot
+tell a same-size replacement written within one kernel tick from the original). Such a file goes
+back to its name, so this build removes only the bytes it tested. Without a witness (a cache
+this package does not write, or the link failed) the archive stays where it is: this build could
+not tell it from a replacement, and this process does not restore it again. The archive is also
+left where it is when it is not in this cache's artifacts.
+-/
+def Module.rejectArchive
+  (mod : Module) (inputHash : Hash) (ltar : FilePath) (witness? : Option FilePath)
+  (log : Log)
+: JobM Unit := do
+  rejectedArchives.atomically (modify (·.insert (mod.archiveKey inputHash)))
+  discard <| mod.clearOutputArtifacts.toBaseIO
+  discard <| (removeFileIfExists mod.traceFile).toBaseIO
+  let cache ← getLakeCache
+  let moved ←
+    if !ltar.toString.startsWith (cache.artifactDir.toString ++ "/") then
+      pure "it is not in the cache"
+    else if let some witness := witness? then
+      let take : IO String := do
+        IO.FS.createDirAll cache.quarantineDir
+        let name := ltar.fileName.getD "archive.ltar"
+        let captured ← uniqueTmpPath (cache.quarantineDir / name)
+        try
+          IO.FS.rename ltar captured
+        catch
+          | .noFileOrDirectory .. => return "another process moved it away first"
+          | e => throw e
+        let tested ← (· matches .ok true) <$> (captured.isSameFile witness).toBaseIO
+        unless tested do
+          -- Another process installed an archive after the unpack failed: it is not this
+          -- build's to remove
+          discard <| (IO.FS.rename captured ltar).toBaseIO
+          return "another process replaced it, which this build kept"
+        match (← (cache.quarantine captured name).toBaseIO) with
+        | .ok (some dest) => return s!"moved it to: {dest}"
+        | .ok none => return s!"moved it to: {captured}"
+        | .error e => return s!"moved it to: {captured} ({e})"
+      match (← take.toBaseIO) with
+      | .ok msg => pure msg
+      | .error e => pure s!"could not move it into quarantine: {e}"
+    else
+      pure "left where it is: this build has no link to tell it from a replacement"
+  let why := log.entries.foldl (init := "") fun msg entry =>
+    if msg.isEmpty then entry.message else s!"{msg}\n- {entry.message}"
+  let msg := s!"{mod.name}: the cached archive {ltar} did not unpack ({moved}); \
+    compiling the module instead:\n{why}"
+  let status := (← getBuildContext).remoteReadStatus
+  liftM (m := BaseIO) <| status.modify (·.add msg)
+  -- A cache failure, not a build failure: verbose, so `--wfail` builds still compile
+  logVerbose msg
 
 def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
   withRegisterJob s!"{self.name}:ltar" <| withCurrPackage self.pkg do
   (← self.irArts.fetch).mapM fun arts => do
+    -- A promotion replaced the outputs that the module's job made
+    let arts := (← promotedModules.atomically (m := BaseIO) (return (← get).find? self.name)).getD arts
     let art ← arts.ltar?.getDM do
       if (← getNoBuild) then
         modify ({· with wantsRebuild := true})
@@ -1101,18 +2590,429 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
 public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
+
+
+/--
+Packs the usage-cutoff records of the module's compile into its `.usepack` (`Lake.UsagePack`): the `.usage` and the
+`.resolved` that Lean just wrote beside the `.olean`, and `usekey?`, the `.usekey` that `Module.writeUsekey` made of
+them (none if it made none). Then removes the two files Lean wrote, so that the module keeps one file of records. Writes
+nothing if there is no record at all.
+-/
+def Module.packUsageRecords (mod : Module) (usekey? : Option ByteArray) : IO Unit := do
+  let usage? ← readIfExists mod.usageFile
+  let resolved? ← readIfExists mod.resolvedFile
+  if usekey?.isNone && usage?.isNone && resolved?.isNone then return
+  UsagePack.write mod.usepackFile usekey? usage? resolved?
+  removeFileIfExists mod.usageFile
+  removeFileIfExists mod.resolvedFile
+where
+  readIfExists (file : FilePath) : IO (Option ByteArray) := do
+    match (← (IO.FS.readBinFile file).toBaseIO) with
+    | .ok bytes => return some bytes
+    | .error (.noFileOrDirectory ..) => return none
+    | .error e => throw e
+
+/--
+Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
+(`Module.skipOrBuild`); otherwise it is computed here. Only with usage cutoff enabled does Lean
+record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`) and Lake make the `.usekey`; Lake
+then packs the three into the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the
+key compares with the closure's after the compile is taken from `hashes?`, the module's decision before the compile
+(`Module.skipOrBuild`), if given: the files it hashed were read before the compile, which makes the comparison
+stricter (`usekeyBefore`).
+-/
 def Module.buildLean
-  (mod : Module) (presetup : ModulePreSetup)
-: JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
+  (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
+  (hashes? : Option ContentHashes := none)
+: JobM ModuleOutputArtifacts := do
+  let depTrace ← getTrace
+  buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
+  let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
+  let args := if usage then args.push s!"--usage={mod.usageFile}" else args
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-  let setup ← mkModuleSetup mod presetup
-  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+  let setup ← setup?.getDM (mkModuleSetup mod presetup)
+  let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
-  mod.clearOutputHashes
-  compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
-    (← getLeanPath) (← getLean)
-  mod.computeArtifacts setup.isModule presetup.postponeCompile
+  let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+  withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
+    (← getLeanPath) (← getLean) (takeSlot := false)
+  mod.checkSourceUnchanged presetup
+  -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
+  -- outputs record are the bytes the key binds.
+  let olean? ← if usage then some <$> IO.FS.readBinFile mod.oleanFile else pure none
+  let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
+  if let some (modsysBefore, untrustedBefore?) := before? then
+    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
+    let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
+      (← mod.pkg.restoreAllArtifacts)
+    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
+      (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
+      (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
+    mod.packUsageRecords key?
+  return arts
+
+/--
+Reads a usage-index file (`Cache.writeUsageIndex`): the module outputs it records and the log of their compile, or
+`none` if it cannot be read or parsed (e.g., another process removed it).
+-/
+def readUsageIndexEntry? (file : FilePath) : BaseIO (Option (ModuleOutputDescrs × Log)) := do
+  let .ok contents ← (IO.FS.readFile file).toBaseIO | return none
+  let .ok (out : CacheOutput) := Json.parse contents >>= fromJson? | return none
+  let .ok descrs := ModuleOutputDescrs.fromJson? out.data | return none
+  return some (descrs, out.log?.getD {})
+
+/--
+Whether the cache entry `art` still has the bytes its name records (`computeBinFileHash`). If not, it changed in
+place: it is moved into the cache's quarantine directory, with a warning, so that no build restores it again.
+-/
+def checkUsageIndexEntry (art : Artifact) : JobM Bool := do
+  if let .ok hash ← (computeBinFileHash art.path).toBaseIO then
+    if hash == art.hash then return true
+  logWarning s!"usage index: {art.path}: its bytes are not those its name records; {← quarantineEntry art}"
+  return false
+
+/--
+Looks in the usage index (`Cache.usageCandidates`) for a compile of the module, with its local inputs
+(`ModulePreSetup.localTrace`), whose outputs pass the usage cutoff's check against the module's current imports
+(`importArts`). Each candidate, most recently written first, is resolved against the local cache only (no artifact is
+downloaded), pre-filtered (`usagePrefilter`), and decided by the cutoff's own check (`Module.usageVerdict`) on its
+cache files, which reads them in `hashes`, the module's decision. A candidate that passes goes to `accept`, with its
+name (`usageIndexName`), its outputs in the cache and the log of its compile; the first one `accept` takes
+ends the lookup. A candidate whose outputs a kept-module check accepted (`ModuleOutputDescrs.keptFrom?`) is offered
+only if no compile passes: a compile of the same `.olean` passes whenever the kept outputs do, and a kept key makes
+the module's importers distrust its digests (`importUsage?`). A candidate that cannot be read or resolved, that is a
+module-system file's (`m`), that names no `.usage` or `.usekey`, or, unless `kept`, whose outputs were kept, is
+skipped, and so is one whose cached files cannot be read during its check (e.g., another process removed an entry
+after the resolve). A candidate whose check found its `.olean` is not the one its key records has that cache entry
+checked (`checkUsageIndexEntry`).
+
+Before it reads a candidate's entry, the lookup compares its record's header with what the pre-filter found current
+for earlier candidates since the last check (`headerRejects`, `UsageMemo`), and rejects there a candidate whose header
+has `noskip`, `digested` names that do not cover the closure, or other digests for a used module an earlier
+pre-filter compared. A check can bind importees, so the memo starts again after each one.
+
+A lookup that found any candidate logs one verbose line: `usage index: restored <name> (...) at rank <r>` or
+`usage index: no match (...)`, where `(...)` counts the candidates, those whose usage record the pre-filter read (its
+compact record or its `.usage`, `readCandidateUsage?`, or the record's header alone; `parsed`) and those that reached
+the check (`fully checked`), with the wall and current-thread CPU time the pre-filter took apart from reading views,
+the views this lookup added (`UsageView`) and their wall and CPU read times, the importees the checks bound
+(`ContentHashes.imports`) that the module's same-tree check had not, with their wall and CPU check times, and the
+candidates rejected by their record's header; `<r>` is the restored candidate's position among the candidates, most
+recent first (from 1), which shows how many of them a lookup needs.
+-/
+def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
+    (hashes : ContentHashes) (kept : Bool)
+    (accept : String → ModuleOutputArtifacts → Log → JobM (Option α)) :
+    JobM (Option α) := do
+  let candidates ← (← getLakeCache).usageCandidates mod.pkg.cacheScope presetup.localTrace.hash
+  if candidates.isEmpty then return none
+  -- The views this lookup added, with wall and current-thread CPU nanoseconds spent reading them
+  let views ← IO.mkRef ((0, 0, 0) : Nat × Nat × Nat)
+  let memo ← IO.mkRef ({} : UsageMemo)
+  let headerRejected ← IO.mkRef 0
+  let boundBefore := (← hashes.imports.get).size
+  -- An importee as the module's decision bound it, if it did, else as the build's view of it
+  let importee? (m : Name) : JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
+    if let some read := (← hashes.imports.get)[m]? then
+      let .ok (some (olean, imp)) := read.2 | return none
+      if (importArts.find? m).any (·.oleanServer?.isSome) then return some (none, imp)
+      return some (← hashes.find? olean, imp)
+    let start ← IO.monoNanosNow
+    let cpuStart ← IO.threadCpuNanosNow
+    let (view, read) ← usageView? importArts m
+    if read then
+      let stop ← IO.monoNanosNow
+      let cpuStop ← IO.threadCpuNanosNow
+      views.modify fun (n, ns, cpuNs) => (n + 1, ns + (stop - start), cpuNs + (cpuStop - cpuStart))
+    return view
+  -- The candidate's outputs, the log of its compile, files and its key's `.olean` hash if it passes the pre-filter,
+  -- and whether its usage record was read
+  let prefilter (file : FilePath) :
+      JobM (Option (ModuleOutputArtifacts × Log × UsageFiles × ModuleUsage.Digest) × Bool) := do
+    if ← headerRejects (Cache.usageIndexCompactFile file) (← memo.get) then
+      headerRejected.modify (· + 1)
+      return (none, true)
+    let some (descrs, log) ← readUsageIndexEntry? file | return (none, false)
+    if descrs.isModule || (!kept && descrs.keptFrom?.isSome) then return (none, false)
+    let arts? : Option ModuleOutputArtifacts ← id do
+      try
+        return some (← descrs.resolve none none)
+      catch e =>
+        dropLogFrom e
+        return none
+    let some arts := arts? | return (none, false)
+    let (some usage, some usekey) := (arts.usagePath?, arts.usekeyPath?) | return (none, false)
+    match (← usagePrefilter presetup importArts hashes importee? usekey usage
+        (Cache.usageIndexCompactFile file) memo) with
+    | .key => return (none, false)
+    | .usage => return (none, true)
+    | .passed keyOlean =>
+      return (some (arts, log, {
+        usekey
+        usage
+        olean := arts.olean.path
+        resolved? := arts.resolvedPath?
+      }, keyOlean), true)
+  let stats (parsed checked prefilterNs prefilterCpuNs checkNs checkCpuNs : Nat) : JobM String := do
+    let (viewsRead, viewsNs, viewsCpuNs) ← views.get
+    let bound := (← hashes.imports.get).size - boundBefore
+    return s!"{candidates.size} candidates, {parsed} parsed, {checked} fully checked; \
+      prefilter {(prefilterNs - viewsNs) / 1000} µs ({(prefilterCpuNs - viewsCpuNs) / 1000} CPU µs); \
+      {viewsRead} views read in {viewsNs / 1000} µs ({viewsCpuNs / 1000} CPU µs); \
+      {bound} importees bound in {checkNs / 1000} µs ({checkCpuNs / 1000} CPU µs); \
+      {← headerRejected.get} rejected by their record's header"
+  let mut parsed := 0
+  let mut checked := 0
+  let mut prefilterNs := 0
+  let mut prefilterCpuNs := 0
+  let mut checkNs := 0
+  let mut checkCpuNs := 0
+  -- Kept outputs that passed, in the order they passed, offered once no compile has been taken
+  let mut keptPassed : Array (String × ModuleOutputArtifacts × Log × Nat) := #[]
+  let mut rank := 0
+  for file in candidates do
+    rank := rank + 1
+    let start ← IO.monoNanosNow
+    let cpuStart ← IO.threadCpuNanosNow
+    let (passed?, read) ← prefilter file
+    let filtered ← IO.monoNanosNow
+    let cpuFiltered ← IO.threadCpuNanosNow
+    prefilterNs := prefilterNs + (filtered - start)
+    prefilterCpuNs := prefilterCpuNs + (cpuFiltered - cpuStart)
+    if read then parsed := parsed + 1
+    let some (arts, log, files, keyOlean) := passed? | continue
+    checked := checked + 1
+    let checkCpuStart ← IO.threadCpuNanosNow
+    let verdict ← id do
+      try
+        mod.usageVerdict presetup importArts hashes files
+      catch e =>
+        let log ← takeLogFrom e
+        logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}")
+          s!"usage index: could not read the cached files of {file.fileStem.getD file.toString}:"
+        return .compile "its cached files could not be read"
+    memo.set {}
+    unless verdict matches .upToDate do
+      if let some hash ← hashes.find? arts.olean.path then
+        if hash != keyOlean then discard <| checkUsageIndexEntry arts.olean
+    checkNs := checkNs + ((← IO.monoNanosNow) - filtered)
+    checkCpuNs := checkCpuNs + ((← IO.threadCpuNanosNow) - checkCpuStart)
+    unless verdict matches .upToDate do continue
+    let name := file.fileStem.getD file.toString
+    if arts.keptFrom?.isSome then
+      keptPassed := keptPassed.push (name, arts, log, rank)
+      continue
+    if let some result ← accept name arts log then
+      logVerbose s!"usage index: restored {name} \
+        ({← stats parsed checked prefilterNs prefilterCpuNs checkNs checkCpuNs}) at rank {rank}"
+      return some result
+  for (name, arts, log, keptRank) in keptPassed do
+    if let some result ← accept name arts log then
+      logVerbose s!"usage index: restored {name} \
+        ({← stats parsed checked prefilterNs prefilterCpuNs checkNs checkCpuNs}) at rank {keptRank}"
+      return some result
+  logVerbose s!"usage index: no match \
+    ({← stats parsed checked prefilterNs prefilterCpuNs checkNs checkCpuNs})"
+  return none
+
+/--
+Restores the outputs of a compile of the module that the usage index offers (`Module.lookupUsageIndex`), when its
+build missed the cache by input hash, instead of compiling it: a candidate that passes the usage cutoff's check
+against the module's current imports (`importArts`, in `hashes`, the module's decision), the most recent compile
+before any kept outputs, replaces the module's outputs and trace, if every file restored, sidecars included, has the
+bytes its description records. A file that does not has its cache entry checked (`checkUsageIndexEntry`), and the
+next candidate is taken, as it is when the restore fails (e.g., an entry was pruned meanwhile). If its check passed and
+the restore then fails, the module's own outputs are already gone, so the module is compiled even if a kept-module
+check could have accepted them. Outputs a kept-module check accepted keep that lineage
+(`ModuleOutputDescrs.keptFrom?`); a module excluded from kept checks takes none of them. Fails, as a usage skip does,
+if the module's source changed during the build (`Module.checkSourceUnchanged`). Replays the log of the restored
+compile and writes the module's trace with it and `depTrace`, as a restore from the cache by input hash does
+(`writeFetchTrace`), and returns the outputs, which are in the cache; the caller records them under the module's
+input hash with that log.
+-/
+def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) : JobM (Option ModuleOutputArtifacts) := do
+  let kept := !(← getBuildContext).keptExclude.contains mod.name
+  mod.lookupUsageIndex presetup importArts hashes kept fun name cached log => do
+    -- The trace goes first, so that no outputs that are not the ones it describes are ever next to it
+    removeFileIfExists mod.traceFile
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    let restored? : Option ModuleOutputArtifacts ← id do
+      try
+        return some (← mod.restoreAllArtifacts cached)
+      catch e =>
+        let log ← takeLogFrom e
+        logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}") s!"usage index: could not restore {name}:"
+        mod.clearOutputArtifacts
+        mod.clearOutputHashes
+        return none
+    let some arts := restored? | return none
+    let mismatches ← mod.outputMismatches presetup.isModule presetup.postponeCompile arts.descrs (sidecars := true)
+    unless mismatches.isEmpty do
+      let cache ← getLakeCache
+      for (_, descr?) in mismatches do
+        if let some descr := descr? then
+          discard <| checkUsageIndexEntry {descr, path := cache.artifactDir / descr.relPath, mtime := 0}
+      mod.clearOutputArtifacts
+      mod.clearOutputHashes
+      return none
+    mod.checkSourceUnchanged presetup
+    writeFetchTrace mod.traceFile depTrace.hash
+      (toJson {arts.descrs.withoutRecords with ltar? := none}) log
+      (some presetup.localTrace.hash)
+    return some arts
+
+/--
+Whether usage cutoff can apply to the module: cutoff is enabled, and the module is neither a module-system file nor
+part of a `precompileModules` library. Such a module's compiles are recorded in the usage index
+(`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
+-/
+def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
+  if presetup.isModule || mod.shouldPrecompile then return false
+  usageCutoffEnabled
+
+/--
+Whether usage cutoff applies to the module: it can (`Module.usageIndexApplies`), and its artifacts exist.
+-/
+def Module.usageCutoffApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
+  unless (← mod.usageIndexApplies presetup) do return false
+  mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
+
+/--
+The name of the usage-index file (`Cache.usageIndexFile`) of the compile whose `.usekey` record is at `path`
+(`Lake.UsagePack`) and whose key's own bytes (packed or, before packs, a file) have the
+content hash `hash`: the hash of the key without its `input`. Compiles of one dependency state under other input
+hashes (after an edit that no constant the module uses sees) differ only there, so they share one file, and the index
+keeps more states. `hash` if the key cannot be read or records no `input`.
+-/
+def usageIndexName (path : FilePath) (hash : Hash) : BaseIO Hash := do
+  let .ok (some bytes) ← (UsagePack.readSidecarBytes? path).toBaseIO | return hash
+  let some s := String.fromUTF8? bytes | return hash
+  let .ok (.obj kvs) := Json.parse s | return hash
+  unless kvs.contains "input" do return hash
+  return Hash.ofString (Json.obj (kvs.erase "input")).compress
+
+/--
+Records the module's outputs, `arts`, which are in the cache, in the usage index (`Cache.writeUsageIndex`) if a
+lookup can read them: they name a `.usekey` (in their pack, or as a file before packs), the build restores artifacts
+(`restore`), as a lookup requires, and usage
+cutoff can apply to the module. The entry has no archive, and holds `log`, the log of the outputs' build, which a
+lookup that restores them replays. With it goes the compact record of its `.usage` that the
+pre-filter reads (`compactUsage?`), unless the index has a usable one already (`hasCompactUsage`: it has the current
+format, decodes and was made from the `.usage` the key names). The entry is named by its dependency state
+(`usageIndexName`); a record that is not usable is written again here.
+-/
+def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (restore : Bool)
+    (log : Log) : JobM Unit := do
+  unless restore do return
+  let some usekey := arts.usekeyPath? | return
+  -- The key's own content hash, the name's fallback, as it was when the key was a file of its own; a pack whose
+  -- compile made no key names none, as outputs without a `.usekey` file did before packs
+  let keyHash ← match arts.usepack?, arts.usekey? with
+    | some _, _ =>
+      let .ok (some bytes) ← (UsagePack.readSidecarBytes? usekey).toBaseIO | return
+      pure (Hash.ofByteArray bytes)
+    | none, some key => pure key.hash
+    | none, none => return
+  unless (← mod.usageIndexApplies presetup) do return
+  let cache ← getLakeCache
+  let name ← usageIndexName usekey keyHash
+  let compact := Cache.usageIndexCompactFile <|
+    cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash name
+  let compact? ← id do
+    let some usage := arts.usagePath? | return none
+    let some usageArt := arts.usepack? <|> arts.usage? | return none
+    -- the record of the `.usage` this process's compile parsed, if it did (`takeCompactUsage?`)
+    let made? ← takeCompactUsage? usageArt.hash
+    if (← hasCompactUsage compact usekey) then return none
+    if let some made := made? then return made
+    compactUsage? usage
+  cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
+    (toJson {arts.descrs with ltar? := none}) log compact?
+
+/-- `Module.skipOrBuild` before it gives back the decision's memory: when it returns, nothing holds the decision's
+`ContentHashes`. -/
+def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+    (depTrace : BuildTrace) (cacheWith? : Option Bool := none)
+    (compile : Option (UsageVerdict × ModuleSetup) → ContentHashes → JobM (ModuleOutputArtifacts × Bool) :=
+      fun d? hashes => return (← mod.buildLean presetup (d?.map (·.2)) hashes, false)) :
+    JobM ModuleOutputArtifacts := do
+  let hashes ← ContentHashes.new
+  let build (decided? : Option (UsageVerdict × ModuleSetup)) : JobM ModuleOutputArtifacts := do
+    let (arts, cached) ← compile decided? hashes
+    match cacheWith? with
+    | some useLocalFile =>
+      if cached then return arts
+      mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
+    | none => return arts
+  let indexed := cacheWith? == some true && (← mod.usageIndexApplies presetup)
+  let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobM ModuleOutputArtifacts := do
+    if indexed then
+      if let some arts ← mod.restoreFromUsageIndex? presetup depTrace decided.2.importArts hashes then
+        return arts
+    build (some decided)
+  -- Without a verdict of its own, the lookup's setup still goes to the compile
+  let noVerdict (reason : String) : JobM ModuleOutputArtifacts := do
+    if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
+  let .ok data := savedTrace | noVerdict "it has no trace"
+  unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
+  -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
+  -- come from the mapping of the input the trace records, before the decision reads them
+  if cacheWith? == some true then
+    if let some descrs := savedTrace.moduleOutputDescrs? then
+      mod.restoreMissingSidecars data.depHash descrs.olean.hash
+  let setup ← mkModuleSetup mod presetup
+  let verdict ← mod.usageVerdict presetup setup.importArts hashes
+  -- The decision, and the importees whose records it took
+  if ← logsUsageCutoffRecords then
+    let listed (ms : Array Name) :=
+      String.intercalate "," (ms.map (·.toString) |>.qsort (fun a b => compare a b == .lt)).toList
+    logVerbose s!"usage cutoff: decision {mod.name}"
+    let imports := (← hashes.facts.get).toArray.map (·.1)
+    unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
+    let arts := (← hashes.arts.get).toArray.map (·.1)
+    unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
+  unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
+  let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
+      cacheWith?
+    | lookupOrBuild (.compile "its outputs are not what its trace describes", setup)
+  mod.checkSourceUnchanged presetup
+  updateAction .replay
+  data.log.replay
+  unless (← getNoBuild) do
+    writeBuildTrace mod.traceFile depTrace (data.outputs?.getD .null) data.log
+      (some presetup.localTrace.hash)
+    removeFileIfExists (mod.traceFile.addExtension "nobuild")
+  return arts
+
+/--
+Skips compiling a module whose trace is stale if usage cutoff applies to it
+(`Module.usageCutoffApplies`), its verdict (`Module.usageVerdict`) is `upToDate`, and its outputs are still what
+the saved trace describes (`Module.keepOutputs?`): replays its saved log and rewrites its trace with `depTrace`,
+which vouches for those outputs under the new input hash. Otherwise, with a writable cache that restores artifacts
+(`cacheWith? = some true`), restores a compile of the module the usage index offers that passes the same check
+(`Module.restoreFromUsageIndex?`), if usage cutoff can apply to the module (`Module.usageIndexApplies`): its build
+directory need not hold outputs. Otherwise, builds it with `compile`, passing the verdict
+and the module setup the check computed, if the cutoff applies, and what the module's decision read
+(`ContentHashes`). With `cacheWith? = some useLocalFile`, the outputs
+it returns are in the cache: kept ones were checked while saving them (`recacheOutputArtifacts?`), as were outputs
+`compile` reports it kept and cached (a kept-module check's accept), restored ones come from it, and built ones are
+saved after the build.
+
+Then, if usage cutoff can apply to the module, gives the thread's empty memory pages back
+(`Lean.ModuleUsage.releaseThreadMemory`): a decision makes many short-lived maps and arrays, and the thread that made
+them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait.
+-/
+def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+    (depTrace : BuildTrace) (cacheWith? : Option Bool := none)
+    (compile : Option (UsageVerdict × ModuleSetup) → ContentHashes → JobM (ModuleOutputArtifacts × Bool) :=
+      fun d? hashes => return (← mod.buildLean presetup (d?.map (·.2)) hashes, false)) :
+    JobM ModuleOutputArtifacts := do
+  let arts ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? compile
+  if ← mod.usageIndexApplies presetup then ModuleUsage.releaseThreadMemory
+  return arts
 
 def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM ModuleOutputArtifacts := do
   match (← getMTime traceFile |>.toBaseIO) with
@@ -1128,6 +3028,123 @@ inductive ModuleFetchState
 | incomplete (savedTrace : SavedTrace) (ltar? : Option Artifact)
 
 /--
+The artifacts of the module's outputs that `descrs` describes, each at its file in the module's
+build directory with the modification time that `mtime` gives for its position, and the
+descriptions and files in that order.
+-/
+def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime) :
+    ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
+  let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
+    modifyGet fun files =>
+      ({descr, name := path.toString, path, mtime := mtime files.size}, files.push (descr, path))
+  StateT.run (s := #[]) do return {
+    isModule := descrs.isModule
+    olean := ← art descrs.olean mod.oleanFile
+    oleanServer? := ← descrs.oleanServer?.mapM (art · mod.oleanServerFile)
+    oleanPrivate? := ← descrs.oleanPrivate?.mapM (art · mod.oleanPrivateFile)
+    ilean := ← art descrs.ilean mod.ileanFile
+    irSig? := ← descrs.irSig?.mapM (art · mod.irSigFile)
+    ir? := ← descrs.ir?.mapM (art · mod.irFile)
+    c? := ← descrs.c?.mapM (art · mod.cFile)
+    bc? := ← descrs.bc?.mapM (art · mod.bcFile)
+    ltar? := ← descrs.ltar?.mapM (art · mod.ltarFile)
+    usepack? := ← descrs.usepack?.mapM (art · mod.usepackFile)
+    usage? := ← descrs.usage?.mapM (art · mod.usageFile)
+    resolved? := ← descrs.resolved?.mapM (art · mod.resolvedFile)
+    usekey? := ← descrs.usekey?.mapM (art · mod.usekeyFile)
+  }
+
+/--
+The outputs stamp (`Module.outputsStampFile`) of the module's outputs that `descrs` describes, as
+their files in the build directory are now (each file's device, inode, size and modification time),
+and each file's description and metadata; or none if `ok` rejects a file or a file cannot be read.
+-/
+def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
+    (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) :
+    JobM (Option (String × Array (ArtifactDescr × IO.FS.Metadata))) := do
+  let mut stamp := ""
+  let mut files := #[]
+  for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
+    let .ok m ← path.metadata.toBaseIO | return none
+    unless (← ok descr m) do return none
+    stamp := stamp ++ s!"{descr.relPath} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec}\n"
+    files := files.push (descr, m)
+  return some (stamp, files)
+
+/-- Whether the file whose metadata is `m` is the artifact cache's entry of `descr` (the same device and inode). -/
+def isCacheEntry (cache : Cache) (descr : ArtifactDescr) (m : IO.FS.Metadata) : BaseIO Bool := do
+  let .ok e ← (cache.artifactDir / descr.relPath).metadata.toBaseIO | return false
+  return m.device == e.device && m.inode == e.inode
+
+/--
+The module's outputs at their files in its build directory, found without the full path's restore
+from the artifact cache: its saved trace describes them for `inputHash`, each file has a second link,
+and each is unchanged since a build found it to be the cache's entry (it has the identity that the
+module's outputs stamp, in `Module.outputsStampFile`, records) or, where the stamp records other
+identities or none (as in a copy of the tree and its cache), is the cache's entry now; its stamp is
+then set again, unless under `--no-build`. The module's cache mapping must exist, so that a cache
+that lost it, or was removed, gets it again on the full path. Replays the trace's log and takes a
+local archive that the trace does not name, as the full path does. Not under `--rehash`, nor in a
+build that records the package's outputs (`-o`), which needs the entries.
+-/
+def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash : Hash) :
+    JobM (Option ModuleOutputArtifacts) := do
+  unless (← getTrustHash) do return none
+  if (← Internal.getOutputsRef? mod.pkg).isSome then return none
+  let .ok data := savedTrace | return none
+  unless data.depHash == inputHash do return none
+  let some descrs := savedTrace.moduleOutputDescrs? | return none
+  -- Outputs that a kept-module check accepted take the full path, which applies the supersede rule to them
+  if descrs.keptFrom?.isSome then return none
+  let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
+  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) | return none
+  let cache ← getLakeCache
+  unless (← (cache.outputsFile mod.pkg.cacheScope inputHash).pathExists) do return none
+  if stamp? != some now then
+    -- Without a matching stamp, a file is reused only if it is the cache entry its trace names itself
+    -- (the same device and inode), which is what a stamp records; any other file takes the full path
+    unless (← files.allM fun (descr, m) => isCacheEntry cache descr m) do return none
+    unless (← getNoBuild) do
+      setStamp mod.outputsStampFile mod.name.toString now
+  -- The trace is current (checked above), so this replays its log
+  discard <| savedTrace.replayCachedIfUpToDate inputHash
+  let arts := (mod.outputArtifacts descrs fun i => files[i]?.map (·.2.modified) |>.getD default).1
+  if arts.ltar?.isNone then
+    if let some ltar ← mod.verifiedLocalLtar? then
+      return some {arts with ltar? := some ltar}
+  return some arts
+
+/--
+Records the module's outputs that its trace describes (those that `unchangedOutputs?` compares) in
+its outputs stamp (in `Module.outputsStampFile`, set for a later write of the stamp queue:
+`setStamp`) when each build-directory file is the artifact cache's entry (the same device and
+inode). Otherwise, and under `--no-build`, it records no stamp for the module.
+
+`savedTrace` is the trace that the build read before its cache fetch for `inputHash`. When it is
+current for `inputHash`, its descriptions are the stamp's: the fetch then writes no trace unless it
+unpacks an archive, and a stamp of other descriptions only fails to match later. Otherwise the trace
+file is read again.
+-/
+def Module.stampOutputs (mod : Module) (savedTrace : SavedTrace) (inputHash : Hash) : JobM Unit := do
+  if (← getNoBuild) then return
+  let current := match savedTrace with | .ok data => data.depHash == inputHash | _ => false
+  let trace ← if current then pure savedTrace else readTraceFile mod.traceFile
+  let some descrs := trace.moduleOutputDescrs? | return
+  if descrs.keptFrom?.isSome then return
+  let cache ← getLakeCache
+  let some (stamp, _) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) | return
+  setStamp mod.outputsStampFile mod.name.toString stamp
+
+/--
+A kept-module check that runs without its compile's input lock (`withLock` in `fetchLocal`).
+-/
+structure KeptCheckRelock where
+  /-- Runs the checker with the input lock released, and takes the lock again after it. -/
+  unlocked : JobM KeptVerdict → JobM KeptVerdict
+  /-- Under the lock, the outputs of the input that another Lake process cached, if any. -/
+  reread : JobM (Option ModuleOutputArtifacts)
+
+/--
 Recursively build a Lean module.
 Fetch its dependencies and then elaborate the Lean source file, producing
 all possible artifacts (e.g., `.olean`, `.ilean`, `.c`, `.bc`).
@@ -1140,34 +3157,139 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -/
   withRegisterJob mod.name.toString do
   let presetupJob ← mod.presetup.fetch
-  presetupJob.mapM fun presetup => do
+  let moduleTimes? ← getModuleTimes?
+  let prio := moduleTimes?.map (·.prio mod.name) |>.getD Task.Priority.default
+  -- In service mode, the job writes one line to `LAKE_REMOTE_EXEC_LOG`, on every path (`ModuleLine`)
+  let line? ← (← getLakeEnv).remoteExec?.mapM (ModuleLine.new ·.log?)
+  -- While another build holds the claim of the module's input, the job waits without a thread,
+  -- and then fetches again (see `runWithClaimWaits`)
+  let job ← presetupJob.bindM (prio := prio) fun presetup => do
     setTrace presetup.trace
-    let arts ← fetchCore presetup
-    let arts ← adjustMTime arts mod.traceFile
-    return arts
+    -- Its presetup read the source, so the record keeps this module's line without checking it.
+    if let some mt := moduleTimes? then mt.markSeen mod.name
+    if let some line := line? then
+      line.start.set (some (← RemoteLogStart.now))
+    runWithClaimWaits fun sawDone => do
+      let before := (← getThe JobState).buildTime
+      let compiled ← trackBuilds
+      match ← fetchCore presetup sawDone line? with
+      | .done arts =>
+        if let some mt := moduleTimes? then
+          -- Only a compile (a `.build` action) records its time: a skip, a cache restore and a kept-module
+          -- check's accept (a `.check` action, which `buildAction` times too) record nothing.
+          let ms := (← getThe JobState).buildTime - before
+          if (← compiled) && ms > 0 then
+            let imports := presetup.directImports.filterMap (·.module?.map (·.name))
+            mt.record {name := mod.name, ms, imports}
+        return .done (← adjustMTime arts mod.traceFile)
+      | .wait wait => return .wait wait
+  if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
-  fetchFromCache? presetup savedTrace restoreAll : JobM ModuleFetchState := do
-    let inputHash := (← getTrace).hash
-    let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
+  /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
+  `true` for the hit's service record and whether it is an archive or has the mark (`CacheHit.fromArchive`; an archive
+  hit has no record): then it restores nothing, so that the caller builds the module. The trace of a restored entry,
+  and the entry of an unpacked archive, keep the mark of the entry or of the unpacked trace (`Module.unpackLtar`). -/
+  fetchFromCache? presetup savedTrace restoreAll (line? : Option ModuleLine) (inputHash? : Option Hash := none)
+      (remoteRead := true) (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
+      JobM ModuleFetchState := do
+    let inputHash := inputHash?.getD (← getTrace).hash
+    -- An archive of this input that this process could not unpack is not tried again.
+    if (← rejectedArchives.atomically (return (← get).contains (mod.archiveKey inputHash)) : Bool) then
+      return .incomplete savedTrace none
+    -- A module excluded from kept checks takes no kept outputs from the cache, and under `--no-build` it unpacks no
+    -- archive to find out what it holds: it just needs a build, and no output changes.
+    if (← isKeptExcluded) then
+      if let some out ← cachedOutputs? inputHash then
+        if (out.getObjVal? "kf").isOk || ((← getNoBuild) && !(out.getObjVal? "o").isOk) then
+          return .incomplete savedTrace none
+    let some (hit : CacheHit ModuleOutputs) ←
+      getArtifacts? inputHash savedTrace mod.pkg mod.name.toString (some presetup.srcHash) remoteRead
       | return .incomplete savedTrace none
-    match (ltarOrArts : ModuleOutputs) with
-    | .ltar ltar =>
+    let archive := hit.arts matches .ltar ..
+    if (← needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive)) then
+      return .incomplete savedTrace none
+    match hit.arts with
+    | .ltar ltar records =>
       updateAction .unpack
+      -- The archive's outputs, and its trace, replace the module's: the `.hash` files of the old
+      -- outputs go too, or they would describe the new ones (`fetchFileHash` trusts them)
       mod.clearOutputArtifacts
-      mod.unpackLtar ltar.path inputHash
+      mod.clearOutputHashes
+      removeFileIfExists mod.traceFile
+      -- A cached archive whose digests match but which does not unpack is a cache miss: the
+      -- module compiles, and this process does not restore that archive again. A hard link made
+      -- now names the exact file that the unpack reads, whatever another process later puts at
+      -- the entry's name (see `Module.rejectArchive`). Only an archive in the cache's artifacts
+      -- can be taken out of the cache, and only a cache this package writes gets a link (by
+      -- default the artifact cache is read and not written): any failure leaves no witness, and
+      -- the unpack goes on.
+      let cache ← getLakeCache
+      let witness? ← do
+        if (← mod.pkg.isArtifactCacheWritable) &&
+            ltar.path.toString.startsWith (cache.artifactDir.toString ++ "/") then
+          let make : IO FilePath := do
+            let day := witnessDay (← wallClockSecs)
+            let witness ← uniqueTmpPath (cache.quarantineDir / s!"witness.{day}")
+            createParentDirs witness
+            reapWitnesses cache
+            IO.FS.hardLink ltar.path witness
+            return witness
+          pure (← make.toBaseIO).toOption
+        else
+          pure none
+      if let .error log ← mod.tryUnpackLtar ltar.path inputHash then
+        mod.rejectArchive inputHash ltar.path witness? log
+        discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
+        return .incomplete .missing none
+      discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
+      -- An archive of `lake build -o` ships no usage-cutoff records, so the entry's go to the build directory, from
+      -- which the entry below is rewritten. (An archive that `lake cache push` packed holds them itself, its pack or,
+      -- before packs, its three files, and its entry names none.)
+      if let some art := records.usepack? then discard <| restoreArtifact mod.usepackFile art (writeHash := false)
+      if let some art := records.usage? then discard <| restoreArtifact mod.usageFile art
+      if let some art := records.resolved? then discard <| restoreArtifact mod.resolvedFile art
+      if let some art := records.usekey? then discard <| restoreArtifact mod.usekeyFile art
+      -- The `.usekey` of a compile records its input hash. A pushed archive whose key records another
+      -- input carries some other compile's records: the module then keeps no key, so nothing keeps it
+      -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
+      if (← usageCutoffEnabled) && records.usepack?.isNone && records.usage?.isNone && records.resolved?.isNone &&
+          records.usekey?.isNone then
+        if let some recorded ← usekeyInputHash? mod.usekeyFile then
+          if recorded != inputHash then
+            logVerbose s!"{← UsagePack.sidecarFile mod.usekeyFile}: records input {recorded}, not {inputHash}; \
+              dropping it"
+            for file in #[mod.usepackFile, mod.usageFile, mod.resolvedFile, mod.usekeyFile] do
+              removeFileIfExists file
       -- Note: This branch implies that only the ltar output is (validly) cached.
       -- Thus, we use only the new trace unpacked from the ltar to resolve further artifacts.
       let savedTrace ← readTraceFile mod.traceFile
+      -- An excluded module takes no kept outputs from an archive either. The unpacked trace says
+      -- whether they are kept: a mapping that names the archive alone does not
+      if (← isKeptExcluded) && savedTrace.keptFrom?.isSome then
+        mod.clearOutputArtifacts
+        mod.clearOutputHashes
+        removeFileIfExists mod.traceFile
+        return .incomplete .missing none
+      -- The unpacked outputs are the module's, whether they restore here or the caller replays the
+      -- unpacked trace; an archive keeps no service record
+      ModuleLine.noteFound line? none hit.fromRemoteCache
       let arts? ← getArtifactsUsingTrace? inputHash savedTrace mod.pkg
       if let some (arts : ModuleOutputArtifacts) := arts? then
+        -- The archive's trace holds the log of the module's build
+        savedTrace.log.replay
         -- On initial unpack from cache ensure all artifacts uniformly
         -- end up in the build directory and, if writable, the cache
         let arts ← mod.restoreAllArtifacts {arts with ltar? := some ltar}
         if (← mod.pkg.isArtifactCacheWritable) then
+          let keptFrom? := arts.keptFrom?
           let arts ← mod.cacheOutputArtifacts presetup.isModule restoreAll presetup.postponeCompile
+          let arts := {arts with keptFrom?}
           -- Note: Cache service metadata is not preserved on an output update because it would
           -- result in downloading module outputs that are not available on the remote.
-          (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (overwrite := true)
+          unless arts.cacheSkipped do
+            (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
+              (log := savedTrace.log) (overwrite := true) (fromArchive := savedTrace.fromArchive)
+          mod.indexUsage presetup arts restoreAll savedTrace.log
           return .complete arts
         else
           return .complete arts
@@ -1177,72 +3299,528 @@ where
     | .arts arts =>
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
         mod.clearOutputArtifacts
-        writeFetchTrace mod.traceFile inputHash (toJson arts.descrs)
+        -- The usage-cutoff records stay out of the trace, which the archives of `lake build -o` include, so that
+        -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
+        -- The local hash is this build's only for this build's own input.
+        writeFetchTrace mod.traceFile inputHash
+          (toJson arts.descrs.withoutRecords) hit.log
+          (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
+          (fromArchive := hit.fromArchive)
+      ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
       let arts ←
         if restoreAll then
           mod.restoreAllArtifacts arts
         else
           mod.restoreNeededArtifacts arts
-      -- Reuse a previously packed ltar if one exists
+      -- Reuse a previously packed ltar if one exists and still is the one packed
       if arts.ltar?.isNone then
-        if (← mod.ltarFile.pathExists) then
-          let ltar ← computeArtifact mod.ltarFile "ltar"
+        if let some ltar ← mod.verifiedLocalLtar? then
           return .complete {arts with ltar? := some ltar}
       return .complete arts
-  fetchCore (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := do
+  /-
+  A tree with no previous build of a module that usage cutoff can apply to takes, as its previous
+  build, the compile whose outputs a writer of the shared remote cache kept for this input, if the
+  remote cache has the alias of the input (`readRemoteAlias?`): it restores that compile, under
+  that compile's own input hash, as a restore from the cache does. The cutoff's same-tree decision
+  (`Module.skipOrBuild`) then checks it against the module's current imports, so the alias vouches
+  for nothing. Not with `--old`, which would take the restored files as up to date by their
+  modification times, and not unless the build restores artifacts, which the check needs in the
+  build directory (as the usage index needs, `Module.skipOrBuild`). Returns the saved trace and
+  archive to go on with, and, if the compile is now the module's previous build, its input hash.
+  -/
+  aliasedPrevious? (presetup : ModulePreSetup) (savedTrace : SavedTrace) (ltar? : Option Artifact)
+      (restore : Bool) (depTrace : BuildTrace) :
+      JobM (SavedTrace × Option Artifact × Option Hash) := do
+    let skip := return (savedTrace, ltar?, none)
+    if (← getLakeEnv).remoteCache?.isNone || (← getNoBuild) || (← getIsOldMode) || !restore then
+      return ← skip
+    unless (← mod.usageIndexApplies presetup) do return ← skip
+    if savedTrace matches .ok _ then
+      if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then return ← skip
+    let some compiledFor ← readRemoteAlias? depTrace.hash mod.pkg mod.name.toString presetup.srcHash
+      | skip
+    -- The read gave this job's worker up, in which another job's failure can have ended the build
+    cancelIfBuildCanceled
+    if compiledFor == depTrace.hash then return ← skip
+    -- A restore of an archive that leaves its outputs in the build directory with the trace it
+    -- unpacked ends `incomplete`, as a restore by input hash does before its replay: either way the
+    -- build directory now holds the compile, if its trace names it. A restore replays the
+    -- compile's log, the log of another input: only the decision that keeps it replays that log
+    let logPos ← getLogPos
+    -- The candidate is not the module's outputs yet, so the restore notes nothing for its line
+    discard <| fetchFromCache? presetup savedTrace restore none (inputHash? := some compiledFor)
+    for entry in (← takeLogFrom logPos).entries do
+      if entry.level == .trace then logEntry entry
+    -- The candidate is the named compile of this module only if its `.usekey` says so: a local
+    -- mapping of `compiledFor` is read without the remote mapping's module and source checks
+    let candidate ← readTraceFile mod.traceFile
+    if let .ok data := candidate then
+      if candidate.moduleOutputDescrs?.isSome && data.depHash == compiledFor &&
+          (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) &&
+          (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some compiledFor) then
+        return (candidate, none, some compiledFor)
+    logVerbose s!"remote cache alias: input {depTrace.hash} names input {compiledFor}, \
+      which could not be restored"
+    -- Whatever the restore left is not this module's previous build
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    removeFileIfExists mod.traceFile
+    removeFileIfExists mod.ltarFile
+    clearFileHash mod.ltarFile
+    return (.missing, none, none)
+  /-
+  Queues the alias of the module's outputs `arts`, which this build kept for the input `inputHash`
+  without compiling them (a usage skip or a restore from the usage index): the input hash of the
+  compile that made them, which their `.usekey` records (`usekeyInputHash?`). Outputs that a
+  kept-module check accepted get none: they are not the compile of any input.
+  -/
+  queueKeptAlias (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (inputHash : Hash) : JobM Unit := do
+    unless (← getLakeEnv).remoteCacheAliases do return
+    if arts.keptFrom?.isSome then return
+    unless (← mod.usageIndexApplies presetup) do return
+    let some usekey := arts.usekeyPath? | return
+    let some compiledFor ← usekeyInputHash? usekey | return
+    if compiledFor == inputHash then return
+    queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
+  fromLocalCache (presetup : ModulePreSetup) (line : ModuleLine) (savedTrace : SavedTrace)
+      (needRecord : Option RemoteExec.Record → Bool → JobM Bool) : JobM (Option ModuleOutputArtifacts) := do
+    let restore? : Option Bool ←
+      if (← mod.pkg.isArtifactCacheWritable) then some <$> mod.pkg.restoreAllArtifacts
+      else if (← mod.pkg.isArtifactCacheReadable) then pure (some true)
+      else pure none
+    let some restore := restore? | return none
+    match ← fetchFromCache? presetup savedTrace restore (some line) (remoteRead := false)
+        (needRecord := needRecord) with
+    | .complete arts => return some arts
+    | .incomplete savedTrace (some ltar) =>
+      -- An archive can contain every output without separate cache entries. Its trace and bytes
+      -- must still verify before those unpacked outputs can be reused.
+      let .ok data := savedTrace | return none
+      let inputHash := (← getTrace).hash
+      unless data.depHash == inputHash do return none
+      let writable ← mod.pkg.isArtifactCacheWritable
+      let cacheWith? := if writable then some restore else none
+      let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
+          savedTrace.moduleOutputDescrs? cacheWith?
+        | return none
+      line.outcome.set (.error "source-changed")
+      mod.checkSourceUnchanged presetup
+      line.outcome.set (.error "materialize")
+      data.log.replay
+      let arts := {arts with ltar? := some ltar}
+      if writable then
+        unless arts.cacheSkipped do
+          (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := data.log)
+            (fromArchive := data.fromArchive)
+        mod.indexUsage presetup arts restore data.log
+      return some arts
+    | .incomplete _ none => return none
+  /- In service mode (`line?`), fetches through the service, and writes the job's line when the job is
+  done or fails here; a run that waits for a claim writes none. -/
+  fetchCore (presetup : ModulePreSetup) (sawDone : Bool) (line? : Option ModuleLine) :
+      JobM (ClaimLoop ModuleOutputArtifacts) := do
+    let some line := line? | fetchLocal presetup sawDone none
+    let some s ← remoteSession? | fetchLocal presetup sawDone none
+    modifyTrace s.mixTimeout
+    withRemoteLine mod.name.toString (line.write mod) line.outcome (fetchService presetup sawDone s line)
+      (done := (· matches .done _))
+  fetchService (presetup : ModulePreSetup) (sawDone : Bool) (s : RemoteSession) (line : ModuleLine) :
+      JobM (ClaimLoop ModuleOutputArtifacts) := do
+    line.outcome.set (.error "setup")
+    let (savedTrace, setAside) ← reviewKept (← readTraceFile mod.traceFile)
+    if setAside && (← getNoBuild) then
+      line.outcome.set (.error "no-build")
+      return .done (← mod.buildLean presetup)
+    if let some arts ← mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line) then
+      return .done arts
+    let result ← fallbackResult
+    -- A fallback compile that fails gives the line no exit code
+    line.outcome.set {result}
+    line.found.set none
+    let compiled ← trackBuilds
+    let r ← fetchLocal presetup sawDone (some line)
+    if r matches .done _ then
+      if (← compiled) then
+        recordRemoteLocal
+        line.outcome.set {result, exitCode? := some 0}
+      else
+        line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
+    return r
+  fetchLocal (presetup : ModulePreSetup) (sawDone : Bool) (line? : Option ModuleLine) :
+      JobM (ClaimLoop ModuleOutputArtifacts) := do
+    -- Whether this call compiles the module (not an earlier action of the job it continues)
+    let compiledHere ← trackBuilds
     let depTrace ← getTrace
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
-    let savedTrace ← readTraceFile mod.traceFile
+    let (savedTrace, setAside) ← reviewKept (← readTraceFile mod.traceFile)
+    -- Under `--no-build` (and `lake shake`), a set-aside module keeps its files and only reports
+    -- that it needs a build: neither `--old`'s modification-time check nor the cache restores it.
+    if setAside && (← getNoBuild) then
+      return .done (← mod.buildLean presetup)
     if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
-      match (← fetchFromCache? presetup savedTrace restore) with
+      if restore && !setAside then
+        if let some arts ← mod.unchangedOutputs? savedTrace depTrace.hash then
+          ModuleLine.noteReplay line? savedTrace.remote?
+          return .done arts
+      match (← fetchFromCache? presetup savedTrace restore line?) with
       | .complete arts =>
-        return arts
+        if restore then mod.stampOutputs savedTrace depTrace.hash
+        return .done arts
       | .incomplete savedTrace ltar? =>
+        let (savedTrace, ltar?, alias?) ← aliasedPrevious? presetup savedTrace ltar? restore depTrace
+        let logPos ← getLogPos
         let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
-        if status.isUpToDate then
-          unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
-            -- Restoring from the archive stamps the trace with the current input
-            -- hash, so only do it on a verified hash match. An mtime-only match
-            -- leaves the hash unconfirmed, so rebuild instead.
-            if status == .hashUpToDate then
-              mod.unpackLtar mod.ltarFile depTrace.hash
-            else
-              discard <| mod.buildLean presetup
-        else
-          discard <| mod.buildLean presetup
-        if status.isCacheable then
-          let arts ← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
-          let arts := {arts with ltar? := arts.ltar? <|> ltar?}
-          (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs
-          return arts
-        else
+        let replayEnd ← getLogPos
+        -- The input lock while `withLock` holds it
+        let held ← IO.mkRef (none : Option InputLock)
+        /-
+        Runs `build`, which may compile or unpack the outputs, with the trace and archive to go on
+        with, holding the input lock unless it is off (`acquireInputLock?`). Under the lock the local
+        cache is read again: another Lake process may have cached the outputs meanwhile, and their
+        restore replaces the replay above (what was logged after the replay stays).
+        -/
+        let withLock (build : SavedTrace → Option Artifact → JobM (ClaimLoop ModuleOutputArtifacts)) :
+            JobM (ClaimLoop ModuleOutputArtifacts) := do
+          let some lock ← acquireInputLock? mod.pkg.cacheScope depTrace.hash
+            | build savedTrace ltar?
+          held.set (some lock)
+          try
+            match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false)) with
+            | .complete arts =>
+              modifyThe Log fun log => log.dropFrom logPos ++ log.takeFrom replayEnd
+              if restore then mod.stampOutputs savedTrace depTrace.hash
+              return .done arts
+            | .incomplete savedTrace ltar? => build savedTrace ltar?
+          finally
+            if let some lock ← held.swap none then lock.release
+        -- Maps the input to the cached outputs `arts`; `skippedOrBuilt` if a usage skip or build gave them
+        let cacheOutputs (arts : ModuleOutputArtifacts) (ltar? : Option Artifact)
+            (claim? : Option HeldClaim) (skippedOrBuilt : Bool) :
+            JobM (ClaimLoop ModuleOutputArtifacts) := do
+          let arts ← mod.withSavedKeptFrom arts
+          -- An archive from the cache describes the mapping's outputs, which accepted ones are not.
+          let arts := if arts.keptFrom?.isSome then arts else {arts with ltar? := arts.ltar? <|> ltar?}
+          -- The trace holds the log of the action that produced the outputs (their replay, restore
+          -- by input hash or from the usage index, unpack, kept-module check's accept or build), and
+          -- their archive mark
+          let current ← readTraceFile mod.traceFile
+          let log := current.log
+          -- Queued before the local mapping is written: a build that finds the mapping never
+          -- compiles (or queues) this input. After a crash between the two, the next build
+          -- restores the outputs through the trace without queueing them, so they stay queued once.
+          -- A queue line or a mapping would name artifacts that the cache does not hold. The supersede
+          -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
+          unless arts.cacheSkipped do
+            if (← compiledHere) then
+              -- `lake cache push` packs the per-file outputs into the archive it uploads
+              queueCompiledOutputs claim? mod.pkg depTrace.hash mod.name.toString
+                (some presetup.srcHash) (toJson {arts.descrs with ltar? := none}) log
+            else if skippedOrBuilt && alias?.isNone then
+              queueKeptAlias presetup arts depTrace.hash
+            (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
+              (fromArchive := current.fromArchive)
+          mod.indexUsage presetup arts restore log
+          return .done arts
+        let uncacheable (ltar? : Option Artifact) : JobM (ClaimLoop ModuleOutputArtifacts) := do
           let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-          return {arts with ltar? := arts.ltar? <|> ltar?}
-    else
+          return .done (← mod.withSavedKeptFrom {arts with ltar? := arts.ltar? <|> ltar?})
+        if !status.isUpToDate then
+          -- Before it compiles, a build that writes the shared remote cache claims the input.
+          -- While another build holds the claim, the job waits, then fetches again. `withLock`
+          -- releases the input lock before the wait: the run after it takes the lock again.
+          withLock fun savedTrace ltar? => do
+            match ← claimInput mod.pkg depTrace.hash sawDone with
+            | .wait wait => return .wait wait
+            | .compile claim? =>
+              withClaim claim? do
+                -- Whether `reread` gave the outputs, in place of a compile
+                let restored ← IO.mkRef false
+                -- The checker's wait does not hold up another process's compile of the input; a
+                -- compile after the check first reads the local cache again
+                let relock : KeptCheckRelock := {
+                  unlocked := fun check => do
+                    let some lock ← held.swap none | check
+                    lock.release
+                    let verdict ← check
+                    held.set (← acquireInputLock? mod.pkg.cacheScope depTrace.hash)
+                    return verdict
+                  reread := do
+                    unless (← held.get).isSome do return none
+                    match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false)) with
+                    | .complete arts =>
+                      restored.set true
+                      return some arts
+                    | .incomplete .. => return none
+                }
+                -- The outputs of a usage skip or build, already in the cache.
+                let arts ← mod.skipOrBuild presetup savedTrace depTrace (cacheWith? := some restore)
+                  (compile := checkOrBuild presetup savedTrace (some restore) (relock? := some relock))
+                if (← restored.get) then
+                  if restore then mod.stampOutputs savedTrace depTrace.hash
+                  return .done arts
+                if let some compiledFor := alias? then
+                  -- The outputs are the alias's compile only if no other decision gave them: not a compile,
+                  -- not the kept-module checker's accept, and not another compile from the usage index (each
+                  -- compile's `.usekey` records its own input hash)
+                  let usekeyInput? ← match arts.usekeyPath? with
+                    | some usekey => usekeyInputHash? usekey
+                    | none => pure none
+                  if !(← compiledHere) && arts.keptFrom?.isNone && usekeyInput? == some compiledFor then
+                    logVerbose s!"remote cache alias: restored the compile of input {compiledFor} \
+                      for input {depTrace.hash}"
+                  else
+                    logVerbose s!"remote cache alias: the compile of input {compiledFor} does not pass \
+                      for input {depTrace.hash}"
+                cacheOutputs arts ltar? claim? true
+        else
+          -- Whether the build directory holds the outputs the saved trace describes
+          let exist ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
+          if exist then
+            ModuleLine.noteReplay line? savedTrace.remote?
+            let kept? ← withClaim none do
+              unless status.isCacheable do return some (← uncacheable ltar?)
+              let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
+                  savedTrace.moduleOutputDescrs? (cacheWith? := some restore)
+                | return none
+              some <$> cacheOutputs arts ltar? none false
+            if let some r := kept? then return r
+          -- The unpack or rebuild and the caching count as a running compile (`withClaim`); the
+          -- wait for the input lock does not
+          withLock fun _ ltar? => withClaim none do
+            -- Restoring from the archive stamps the trace with the current input hash, so only
+            -- missing outputs after a verified hash match are restored
+            if !exist && status == .hashUpToDate then
+              unless (← unpackLocalLtar depTrace.hash) do
+                discard <| mod.buildLean presetup
+            else
+              -- Rebuilds outputs that exist, which `keepOutputs?` rejected, and missing ones after
+              -- an mtime-only match, which leaves the hash unconfirmed
+              discard <| mod.buildLean presetup
+            if status.isCacheable then
+              cacheOutputs (← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile)
+                ltar? none false
+            else
+              uncacheable ltar?
+    else .done <$> do
       let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
       if status.isUpToDate then
-        unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
-          -- As above: restore on a hash match and rebuild on a mtime match.
-          if status == .hashUpToDate then
-            mod.unpackLtar mod.ltarFile depTrace.hash
-          else
+        if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then
+          ModuleLine.noteReplay line? savedTrace.remote?
+          let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+          return {arts with keptFrom? := savedTrace.keptFrom?}
+        -- As above: restore on a hash match and rebuild on a mtime match.
+        if status == .hashUpToDate then
+          unless (← unpackLocalLtar depTrace.hash) do
             discard <| mod.buildLean presetup
-        mod.computeArtifacts presetup.isModule presetup.postponeCompile
+        else
+          discard <| mod.buildLean presetup
+        mod.withSavedKeptFrom (← mod.computeArtifacts presetup.isModule presetup.postponeCompile)
       else
         if (← mod.pkg.isArtifactCacheReadable) then
-          match (← fetchFromCache? presetup savedTrace true) with
+          match (← fetchFromCache? presetup savedTrace true line?) with
           | .complete arts =>
               return arts
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
+              ModuleLine.noteReplay line? savedTrace.remote?
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-              return {arts with ltar? := arts.ltar? <|> ltar?}
+              mod.withSavedKeptFrom {arts with ltar? := arts.ltar? <|> ltar?}
             else
-              mod.buildLean presetup
+              mod.skipOrBuild presetup savedTrace depTrace (compile := checkOrBuild presetup savedTrace none)
         else
-          mod.buildLean presetup
+          mod.skipOrBuild presetup savedTrace depTrace (compile := checkOrBuild presetup savedTrace none)
+  isKeptExcluded : JobM Bool :=
+    return (← getBuildContext).keptExclude.contains mod.name
+  /-
+  A saved trace of outputs that a kept-module check accepted is set aside, together with those
+  outputs (so that no mode of the build replays them, `--old` included), and the module is decided
+  again: when the module is excluded from kept checks, or when the cache maps the same input to
+  anything but accepted outputs, in any of the forms Lake writes or installs: outputs compiled from
+  source, which replace the kept ones, or an archive (the `-o` and `lake cache add`/`get` form),
+  whose own trace then decides the module's lineage when it is unpacked. Returns whether it set the
+  trace aside; a `--no-build` build changes no output, and the module just needs a build.
+  -/
+  reviewKept (savedTrace : SavedTrace) : JobM (SavedTrace × Bool) := do
+    unless savedTrace.keptFrom?.isSome do return (savedTrace, false)
+    if (← isKeptExcluded) then return ← setAside
+    let .ok data := savedTrace | return (savedTrace, false)
+    unless data.depHash == (← getTrace).hash && (← mod.pkg.isArtifactCacheReadable) do
+      return (savedTrace, false)
+    let some out ← cachedOutputs? data.depHash | return (savedTrace, false)
+    if (out.getObjVal? "kf").isOk then return (savedTrace, false)
+    setAside
+  setAside : JobM (SavedTrace × Bool) := do
+    unless (← getNoBuild) do
+      mod.clearOutputArtifacts
+      mod.clearOutputHashes
+      removeFileIfExists mod.traceFile
+    return (.missing, true)
+  cachedOutputs? (inputHash : Hash) : JobM (Option Json) := do
+    try
+      return (← (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash).map (·.data)
+    catch e =>
+      dropLogFrom e
+      return none
+  /-
+  Compiles the module (with its `ModuleSetup`, if the caller computed it), unless its existing
+  outputs are a kept candidate (`keptCandidate?`) and the kept-module checker accepts them for the
+  module's current imports. `Module.skipOrBuild` calls it for a module the usage cutoff does not skip,
+  with the module's verdict when the cutoff applies, and what the module's decision read (`hashes`), which the
+  compile takes its `modsysHash` from. With `cacheWith?`, accepted outputs are saved to
+  the cache as a skip saves its outputs (`Module.keepOutputs?`). Returns the outputs and whether
+  they were kept and cached. With `relock?`, the checker runs without the input lock, and a compile
+  after the check is replaced by the outputs its `reread` gives, if any (which are in the cache).
+  -/
+  checkOrBuild (presetup : ModulePreSetup) (savedTrace : SavedTrace) (cacheWith? : Option Bool)
+    (relock? : Option KeptCheckRelock := none)
+    (decided? : Option (UsageVerdict × ModuleSetup)) (hashes : ContentHashes)
+  : JobM (ModuleOutputArtifacts × Bool) := do
+    if let some checker := (← getBuildContext).keptChecker? then
+      if let some (data, descrs, setup) ← keptCandidate? presetup savedTrace decided? then
+        let cwd ← IO.currentDir
+        let abs (f : FilePath) := if f.isAbsolute then f else cwd / f
+        let check : JobM KeptVerdict :=
+          checker.check mod.name (abs mod.oleanFile) (abs presetup.srcFile) (toJson setup)
+        let verdict ← match relock? with
+          | some relock => relock.unlocked check
+          | none => check
+        let mut why := ""
+        match verdict with
+        | .accepted hash =>
+          if hash != descrs.olean.hash then
+            why := s!"the checker read an .olean with hash {hash}, \
+              not {descrs.olean.hash} as recorded in the module's trace"
+          else if let some arts ← acceptKept presetup setup data descrs cacheWith? then
+            return (arts, cacheWith?.isSome)
+          else
+            why := "the module's outputs changed while the checker checked them"
+        | .rejected reason =>
+          why := reason
+        if let some relock := relock? then
+          if let some arts ← relock.reread then
+            return (arts, true)
+        logInfo s!"kept-module check: {why}; compiling"
+    return (← mod.buildLean presetup (decided?.map (·.2)) hashes, false)
+  /-
+  The saved trace, its output descriptions and the module's setup if the module's existing outputs
+  may be kept for its current input: they were produced from the same local inputs
+  (`ModulePreSetup.localTrace`), so only the module's imports differ, the files are the ones the
+  trace describes (`Module.outputMismatches`, as for a skip), and the usage cutoff's verdict is
+  `recheck`. That verdict is the rule for kept modules: when the machinery the module used while
+  elaborating is unchanged, re-checking its proofs is enough; when it changed, or the records cannot
+  tell, the module compiles. Without the cutoff's verdict there is no candidate, nor are outputs whose
+  local inputs differ only in the cutoff's setting (a build without the cutoff wrote them): the build
+  says so. A `module` file, a module linked into a shared library (`precompileModules`), and a module
+  excluded from kept checks are never candidates, nor is any module of a `--no-build` build.
+  -/
+  keptCandidate? (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+    (decided? : Option (UsageVerdict × ModuleSetup))
+  : JobM (Option (BuildMetadata × ModuleOutputDescrs × ModuleSetup)) := do
+    if (← getNoBuild) || presetup.isModule || mod.shouldPrecompile || (← isKeptExcluded) then
+      return none
+    let .ok data := savedTrace | return none
+    let some descrs := savedTrace.moduleOutputDescrs? | return none
+    unless data.localHash? == some presetup.localTrace.hash do
+      -- an edited module's own change says why it compiles; a change of the setting alone does not
+      if data.localHash? == some (presetup.localHashWithCutoff false) then
+        logInfo "kept-module check: not asked: its outputs were built without the usage cutoff; \
+          compiling"
+      return none
+    unless (← mod.outputMismatches presetup.isModule presetup.postponeCompile descrs).isEmpty do return none
+    match decided? with
+    | some (.recheck, setup) => return some (data, descrs, setup)
+    | some (.compile reason, _) =>
+      logInfo s!"kept-module check: not asked: {reason}; compiling"
+      return none
+    | _ => return none
+  /-
+  Records the module's existing outputs, which the kept-module checker accepted, as the outputs of
+  its current input, if they still are what the trace describes: they go through the skip path's
+  check (`Module.keepOutputs?`, which with `cacheWith?` also saves them to the cache), as the
+  checker may have taken minutes. Returns `none` if they are not (the caller compiles). Their
+  `.hash` files are rewritten from the trace's descriptions. The module's `.ltar` was packed with
+  the previous trace, so it is removed. Its usage key is marked kept (`UsekeySidecar.kept`) before
+  the outputs are saved: the `.usage` describes its constants as Lean compiled them, and a constant
+  they mention may mean something new now, so its importers, here or after a restore from the cache,
+  must not trust its digests (`importUsage?`). A key that cannot be read is removed instead. The key is
+  rewritten where it is: in the module's pack (`Lake.UsagePack`), which is written again with its other parts, or,
+  in a tree built before packs, in its own `.usekey` file.
+  -/
+  acceptKept (presetup : ModulePreSetup) (setup : ModuleSetup) (data : BuildMetadata)
+    (descrs : ModuleOutputDescrs) (cacheWith? : Option Bool)
+  : JobM (Option ModuleOutputArtifacts) := do
+    writeFileHash mod.oleanFile descrs.olean.hash
+    writeFileHash mod.ileanFile descrs.ilean.hash
+    if let some c := descrs.c? then writeFileHash mod.cFile c.hash
+    if let some bc := descrs.bc? then writeFileHash mod.bcFile bc.hash
+    removeFileIfExists mod.ltarFile
+    clearFileHash mod.ltarFile
+    if (← mod.usepackFile.pathExists) then
+      let read (file : FilePath) : BaseIO (Option ByteArray) := do
+        return (← (UsagePack.readSidecarBytes? file).toBaseIO).toOption.join
+      let key? ← read mod.usekeyFile
+      let usage? ← read mod.usageFile
+      let resolved? ← read mod.resolvedFile
+      let kept? : Option ByteArray := do
+        let contents ← String.fromUTF8? (← key?)
+        match Json.parse contents with
+        | .ok key@(.obj _) => some (key.setObjVal! "kept" true).compress.toUTF8
+        | _ => none
+      -- under an artifact cache the pack is a read-only link: it is replaced, never written through
+      if kept?.isSome || usage?.isSome || resolved?.isSome then
+        UsagePack.write mod.usepackFile kept? usage? resolved?
+      else
+        removeFileIfExists mod.usepackFile
+    else
+      let key? ← (IO.FS.readFile mod.usekeyFile).toBaseIO
+      -- under an artifact cache the key is a read-only link: it is replaced, never written through
+      removeFileIfExists mod.usekeyFile
+      clearFileHash mod.usekeyFile
+      if let .ok contents := key? then
+        if let .ok key@(.obj _) := Json.parse contents then
+          IO.FS.writeFile mod.usekeyFile (key.setObjVal! "kept" true).compress
+    match (← mod.keepOutputs? presetup.isModule presetup.postponeCompile (some descrs) cacheWith?) with
+    | none =>
+      mod.clearOutputHashes
+      return none
+    | some arts =>
+      some <$> buildAction (← getTrace) mod.traceFile (action := .check)
+          (localHash? := some presetup.localTrace.hash) do
+        data.log.replay
+        createParentDirs mod.setupFile
+        IO.FS.writeFile mod.setupFile (toJson setup).pretty
+        return {arts with keptFrom? := descrs.keptFrom? <|> some data.depHash}
+  -- Unpacks the module's own `.ltar` (stamped with `inputHash`) into the build directory and
+  -- returns whether it did. The archive carries its own trace, which vouches only for the archive,
+  -- so it must still have the hash recorded when it was packed; if it does not, or none is
+  -- recorded, it is removed instead (the caller then rebuilds). The old trace and outputs (but not
+  -- the archive) are removed first: leantar skips members that already exist when the trace's
+  -- input hash matches, and an unpack that is killed must not leave outputs that are not the
+  -- archive's next to its trace. The usage-cutoff sidecars stay, because only an archive that
+  -- `lake cache push` packed holds them: a killed unpack can leave old ones, which then do not bind
+  -- the unpacked `.olean` (`.usekey`), so the cutoff compiles the module. If the unpack fails, the
+  -- module's outputs, their `.hash` files and its trace are removed, so that a retry cannot replay
+  -- a partial result.
+  unpackLocalLtar (inputHash : Hash) : JobM Bool := do
+    let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
+    unless expected? == some (← computeFileHash mod.ltarFile) do
+      logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
+      removeFileIfExists mod.ltarFile
+      clearFileHash mod.ltarFile
+      return false
+    removeFileIfExists mod.traceFile
+    for file in #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.ileanFile,
+        mod.irSigFile, mod.irFile, mod.cFile, mod.bcFile] do
+      removeFileIfExists file
+      clearFileHash file
+    try mod.unpackLtar mod.ltarFile inputHash catch e =>
+      mod.clearOutputArtifacts
+      mod.clearOutputHashes
+      removeFileIfExists mod.traceFile
+      throw e
+    return true
 
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/
 public def Module.elabArtsFacetConfig : ModuleFacetConfig elabArtsFacet :=
@@ -1303,10 +3881,13 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
   elabJob.mapM fun elabArts => do
     -- Already complete because `elabArts` waits on it
     let presetup ← (← mod.presetup.fetch).await
-    -- Use the same trace as `elabArts` to maintain compatibility
+    -- The setup's trace, which the `elabArts` job's is too before `fetchCore` mixes the timeout rule into it
     setTrace presetup.trace
+    -- The hash of the module's trace and Lake cache entry when its job did not build it on the service: the
+    -- `elabArts` job's, into which `fetchCore` mixes the timeout rule
+    let jobHash := elabJob.getTrace.hash
     unless elabArts.c?.isNone do
-      let elabArts ← trackOutputsIfEnabled elabArts
+      let elabArts ← trackOutputsIfEnabled jobHash elabArts
       return elabArts
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
@@ -1315,11 +3896,10 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       let irSetup ← mkModuleSetup mod presetup
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
       mod.clearIROutputArtifacts
-      mod.clearIROutputHashes
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
     let arts ← mod.computeIRArtifacts elabArts upToDate
     let arts ← adjustMTime arts mod.irTraceFile
-    let arts ← trackOutputsIfEnabled arts
+    let arts ← trackOutputsIfEnabled jobHash arts
     return arts
 where
   importAllTrace arts := do
@@ -1333,16 +3913,27 @@ where
           arts.olean.trace |>.mix oleanServer.trace |>.mix oleanPrivate.trace
     else
       return allArtsTrace.mix arts.olean.trace
-  trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
+  /-
+  Records the module's archive in the `-o` outputs file, under the hash of the trace and the Lake
+  cache entry that its job's service action wrote (`serviceInputHashes`), else under `jobHash`.
+  The entry of a module whose outputs a kept-module check accepted also carries their lineage
+  (`{"l": <archive>, "kf": <hash>}`), so that a cache installing the file applies the supersede
+  rule to it (`Cache.writeOutputsCore`). A later promotion of the module replaces the entry
+  (`Module.promote`).
+  -/
+  trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
     if let some ref ← Internal.getOutputsRef? mod.pkg then
-      let inputHash := (← getTrace).hash
-      if let some ltar := arts.ltar? then
-        ref.insert inputHash ltar.descr (mod.platformIndependent.getD false)
-        return arts
-      else
+      let inputHash := (← serviceInputHashes.atomically (m := BaseIO) (return (← get).find? mod.name)).getD
+        jobHash
+      let (arts, ltar) ← id do
+        if let some ltar := arts.ltar? then pure (arts, ltar) else
         let ltar ← mod.packLtar arts
-        ref.insert inputHash ltar.descr (mod.platformIndependent.getD false)
-        return {arts with ltar? := some ltar}
+        pure ({arts with ltar? := some ltar}, ltar)
+      let entry := match arts.keptFrom? with
+        | some hash => Json.mkObj [("l", toJson ltar.descr), ("kf", toJson hash)]
+        | none => toJson ltar.descr
+      ref.insert inputHash entry (mod.platformIndependent.getD false)
+      return arts
     return arts
 
 /-- The `ModuleFacetConfig` for the builtin `irArtsFacet`. -/
@@ -1410,9 +4001,15 @@ public def Module.bcFacetConfig : ModuleFacetConfig bcFacet :=
         error "failed to fetch trace of the Lean include directory"
   else return none
 
+/-- Gives the module a service record before the service takes its C file (`Module.serviceFor`), and returns its C
+file after a promotion of this process. -/
+def Module.serviceC? (mod : Module) (s : RemoteSession) : JobM (Except PromotionError (Option Artifact)) :=
+  return (← mod.serviceFor s).map (·.promoted?.bind (·.c?))
+
 /--
 Recursively build the module's object file from its C file produced by `lean`
 with `-DLEAN_EXPORTING` set, which exports Lean symbols defined within the C files.
+In service mode, `buildModuleO` builds it (`CCompile`).
 -/
 def Module.recBuildLeanCToOExport (self : Module) : FetchM (Job FilePath) := do
   let suffix := if (← getIsVerbose) then " (with exports)" else ""
@@ -1420,7 +4017,8 @@ def Module.recBuildLeanCToOExport (self : Module) : FetchM (Job FilePath) := do
   -- TODO: add option to pass a target triplet for cross compilation
   let leancArgs := self.leancArgs ++ #["-DLEAN_EXPORTING"]
   let leanIncludeDir? ← self.pkg.getLeanIncludeDir?
-  Internal.buildLeanO self.coExportFile (← self.c.fetch) self.weakLeancArgs leancArgs leanIncludeDir?
+  buildModuleO self "c.o.export" self.coExportFile (← self.c.fetch) self.weakLeancArgs leancArgs
+    leanIncludeDir? (srcName? := self.cFile) (promote := self.serviceC?)
 
 /-- The `ModuleFacetConfig` for the builtin `coExportFacet`. -/
 public def Module.coExportFacetConfig : ModuleFacetConfig coExportFacet :=
@@ -1429,13 +4027,15 @@ public def Module.coExportFacetConfig : ModuleFacetConfig coExportFacet :=
 /--
 Recursively build the module's object file from its C file produced by `lean`.
 This version does not export any Lean symbols.
+In service mode, `buildModuleO` builds it (`CCompile`).
 -/
 def Module.recBuildLeanCToONoExport (self : Module) : FetchM (Job FilePath) := do
   let suffix := if (← getIsVerbose) then " (without exports)" else ""
   withRegisterJob s!"{self.name}:c.o{suffix}" <| withCurrPackage self.pkg do
   -- TODO: add option to pass a target triplet for cross compilation
   let leanIncludeDir? ← self.pkg.getLeanIncludeDir?
-  Internal.buildLeanO self.coNoExportFile (← self.c.fetch) self.weakLeancArgs self.leancArgs leanIncludeDir?
+  buildModuleO self "c.o.noexport" self.coNoExportFile (← self.c.fetch) self.weakLeancArgs
+    self.leancArgs leanIncludeDir? (srcName? := self.cFile) (promote := self.serviceC?)
 
 /-- The `ModuleFacetConfig` for the builtin `coNoExportFacet`. -/
 public def Module.coNoExportFacetConfig : ModuleFacetConfig coNoExportFacet :=
@@ -1528,6 +4128,7 @@ public def Module.linkInfoNoExportFacetConfig : ModuleFacetConfig linkInfoNoExpo
 /--
 Recursively build the shared library of a module
 (e.g., for `--load-dynlib` or `--plugin`).
+In service mode, `buildNativeSharedLib` decides whether the build service links it (`LinkShared`).
 -/
 def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
   withRegisterJob s!"{mod.name}:dynlib" <| withCurrPackage mod.pkg do
@@ -1549,8 +4150,8 @@ def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
     let libJobs ← mod.pkg.externLibs.foldlM
       (·.push <$> ·.dynlib.fetch) libJobs
     return libJobs
-  buildLeanSharedLib mod.dynlibName mod.dynlibFile objJobs libJobs
-    mod.weakLinkArgs mod.linkArgs (plugin := true)
+  buildNativeSharedLib .linkShared s!"{mod.name}:dynlib" (remoteBuildPath mod.pkg mod.dynlibFile)
+    mod.dynlibName mod.dynlibFile objJobs libJobs mod.weakLinkArgs mod.linkArgs (plugin := true)
 
 /-- The `ModuleFacetConfig` for the builtin `dynlibFacet`. -/
 public def Module.dynlibFacetConfig : ModuleFacetConfig dynlibFacet :=
