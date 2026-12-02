@@ -194,33 +194,10 @@ lean_external_class * get_cache_class() {
 }
 }
 
-/* Looks `n` up in the view `root` through the cache `c`, computing a miss with `core`: returns the
-   entry, with a reference for the caller, and sets `*e_out` to the cache entry holding it, or to null
-   if the cache does not keep it. Specialized per `owned` and inlined into `find_cached`: a shared
-   out-of-line copy measurably slows down the hot path. */
 template <bool owned>
-static inline __attribute__((always_inline)) lean_obj_res find_cached_in(cache & c,
-        b_lean_obj_arg root, b_lean_obj_arg n, lean_object * (*core)(lean_obj_arg, lean_obj_arg),
-        entry ** e_out) {
-    table * t = c.m_table.load(std::memory_order_acquire);
-    uint64_t h = entry_hash(root, n);
-    size_t slot = static_cast<size_t>(h) & (t->m_num_slots - 1);
-    size_t empty = t->m_num_slots;
-    for (size_t i = 0; i < probe_window; i++) {
-        size_t s = (slot + i) & (t->m_num_slots - 1);
-        entry * e = t->m_slots[s].load(std::memory_order_acquire);
-        if (!e) {
-            empty = s;
-            // entries are only inserted at the window's first empty slot, so stop searching
-            break;
-        }
-        if (e->m_root == root && lean_name_eq(e->m_key, n)) {
-            // the value is pinned by the entry and persistent or multi-threaded
-            lean_inc(e->m_val);
-            *e_out = e;
-            return e->m_val;
-        }
-    }
+static __attribute__((noinline)) lean_obj_res find_cached_miss(cache & c, table * t, uint64_t h,
+        size_t empty, b_lean_obj_arg root, b_lean_obj_arg n,
+        lean_object * (*core)(lean_obj_arg, lean_obj_arg), entry ** e_out) {
     // not counted, see above
     uint64_t heartbeats = get_num_heartbeats();
     lean_inc(root); lean_inc(n);
@@ -267,6 +244,36 @@ static inline __attribute__((always_inline)) lean_obj_res find_cached_in(cache &
     if (2 * (t->m_num_entries.fetch_add(1, std::memory_order_relaxed) + 1) >= t->m_num_slots)
         grow(c, t);
     return r;
+}
+
+/* Looks `n` up in the view `root` through the cache `c`, computing a miss with `core`: returns the
+   entry, with a reference for the caller, and sets `*e_out` to the cache entry holding it, or to null
+   if the cache does not keep it. Specialized per `owned`, with the hit path inlined into `find_cached`:
+   a shared out-of-line copy measurably slows down the hot path. */
+template <bool owned>
+static inline __attribute__((always_inline)) lean_obj_res find_cached_in(cache & c,
+        b_lean_obj_arg root, b_lean_obj_arg n, lean_object * (*core)(lean_obj_arg, lean_obj_arg),
+        entry ** e_out) {
+    table * t = c.m_table.load(std::memory_order_acquire);
+    uint64_t h = entry_hash(root, n);
+    size_t slot = static_cast<size_t>(h) & (t->m_num_slots - 1);
+    size_t empty = t->m_num_slots;
+    for (size_t i = 0; i < probe_window; i++) {
+        size_t s = (slot + i) & (t->m_num_slots - 1);
+        entry * e = t->m_slots[s].load(std::memory_order_acquire);
+        if (!e) {
+            empty = s;
+            // entries are only inserted at the window's first empty slot, so stop searching
+            break;
+        }
+        if (e->m_root == root && lean_name_eq(e->m_key, n)) {
+            // the value is pinned by the entry and persistent or multi-threaded
+            lean_inc(e->m_val);
+            *e_out = e;
+            return e->m_val;
+        }
+    }
+    return find_cached_miss<owned>(c, t, h, empty, root, n, core, e_out);
 }
 
 /* The `Option LookupCache` field of a `cached` root; `dropCache` may concurrently empty it. */
