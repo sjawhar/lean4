@@ -288,7 +288,7 @@ static bool has_own_cache(b_lean_obj_arg root) {
     return own_cache(root) != nullptr;
 }
 
-static lean_obj_res find_cached(b_lean_obj_arg root, b_lean_obj_arg n,
+static __attribute__((noinline)) lean_obj_res find_cached(b_lean_obj_arg root, b_lean_obj_arg n,
         lean_object * (*core)(lean_obj_arg, lean_obj_arg), entry ** e_out) {
     if (cache * c = own_cache(root))
         return find_cached_in<true>(*c, root, n, core, e_out);
