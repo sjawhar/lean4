@@ -413,6 +413,8 @@ structure UsekeySidecar where
   skipped while it is kept, and none compiled meanwhile gets a key (`untrustedClosureModule?`).
   -/
   kept : Bool := false
+  /-- The input hash of the compile that wrote the key (`input`), if it records one (`Module.writeUsekey`). -/
+  input? : Option Hash := none
   deriving TypeName
 
 instance : FromJson UsekeySidecar where
@@ -426,6 +428,7 @@ instance : FromJson UsekeySidecar where
       extra := ← nameDigestPairs (← j.getObjVal? "extra")
       importer := ← j.getObjValAs? UsageImport "importer"
       kept := (j.getObjValAs? Bool "kept").toOption.getD false
+      input? := (j.getObjValAs? Hash "input").toOption
     }
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
@@ -519,6 +522,21 @@ one recorded with that parse.
 def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
+
+/--
+The input hash of the compile that wrote the `.usekey` at `path` (its `input`, which `Module.writeUsekey` records), if
+it exists, has this format version and records one. Reads it as `readUsageSidecar` does, so a key that the cutoff's
+check read is not parsed again.
+-/
+public def usekeyInputHash? (path : FilePath) : JobM (Option Hash) :=
+  return (← readUsageSidecar UsekeySidecar usekeyVersion path).bind (·.input?)
+
+/--
+The local-input hash and the input hash (`input`, if it records one) of the compile that wrote the `.usekey` at
+`path`, if it exists and has this format version, read as `readUsageSidecar` does.
+-/
+public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
+  return (← readUsageSidecar UsekeySidecar usekeyVersion path).map fun key => (key.localHash, key.input?)
 
 /--
 Reads a module's own `.usage` as `readUsageSidecar` does, but parses it on every read and keeps no parse: only the
@@ -1914,14 +1932,16 @@ the direct imports and the `extra` modules) — gets no key, and it compiles the
 read twice: `untrustedBefore?` is its result as the compile started, and it is run again here. Another workspace can
 rebuild a kept dependency normally while this module compiles, so a module untrusted when the compile read it can
 have an ordinary key by the time the compile ends; the key is written only when neither the state the compile read
-nor the state now has an untrusted closure module. Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
+nor the state now has an untrusted closure module. The key also records `inputHash?`, the input hash of the compile,
+so that a build that later keeps these outputs for another input can name the compile that made them
+(`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it writes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
-    (oleanDigest? : Option ModuleUsage.Digest := none) (usageArt? : Option Hash := none) : JobM Unit :=
-    countedInFlight do
+    (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
+    (usageArt? : Option Hash := none) : JobM Unit := countedInFlight do
   let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return
   unless usage.coversClosure importArts do return
   let hashes ← ContentHashes.new
@@ -1941,7 +1961,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     unless usage.importedDigests.find? m == some imp.moduleDigest do return
     extra := extra.push <|
       Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean), toJson imp.moduleDigest]
-  let key := Json.mkObj [
+  let fields : List (String × Json) := [
     ("version", usekeyVersion),
     ("usage", toJson usageDigest),
     ("local", toJson presetup.localTrace.hash.hex),
@@ -1951,6 +1971,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("extra", Json.arr extra),
     ("importer", usage.importerJson)
   ]
+  let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
   ModuleUsage.writeFileReplacing mod.usekeyFile key.compress.toUTF8
   if let some art := usageArt? then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or

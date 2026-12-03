@@ -1688,7 +1688,7 @@ The `leantar` arguments that pack a module's outputs into the archive `ltar`: it
 `fileName "trace"`, then the file `fileName ext` of each output of `files` (see `ltarFiles`),
 relative to `libDir` or `irDir`.
 
-`-s` strips the trace's `depHash`, so that the archive's bytes depend only on the outputs.
+`-s` strips the trace's `depHash`, so that the archive's bytes depend only on the files it holds.
 Consumers supply the hash again on unpack (see `Module.unpackLtar`).
 -/
 public def ltarPackArgs
@@ -1876,7 +1876,8 @@ def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
   (hashes? : Option ContentHashes := none)
 : JobM ModuleOutputArtifacts := do
-  buildAction (← getTrace) mod.traceFile (localHash? := some presetup.localTrace.hash) do
+  let depTrace ← getTrace
+  buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
   let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
   let args := if usage then args.push s!"--usage={mod.usageFile}" else args
@@ -1898,7 +1899,8 @@ def Module.buildLean
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
     mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
-      (olean?.map ModuleUsage.fileDigestOfBytes) (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
+      (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
+      (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
   return arts
 
 /--
@@ -1927,7 +1929,7 @@ Looks in the usage index (`Cache.usageCandidates`) for a compile of the module, 
 (`importArts`). Each candidate, most recently written first, is resolved against the local cache only (no artifact is
 downloaded), pre-filtered (`usagePrefilter`), and decided by the cutoff's own check (`Module.usageVerdict`) on its
 cache files, which reads them in `hashes`, the module's decision. A candidate that passes goes to `accept`, with its
-name (the hash of its `.usekey`), its outputs in the cache and the log of its compile; the first one `accept` takes
+name (`usageIndexName`), its outputs in the cache and the log of its compile; the first one `accept` takes
 ends the lookup. A candidate whose outputs a kept-module check accepted (`ModuleOutputDescrs.keptFrom?`) is offered
 only if no compile passes: a compile of the same `.olean` passes whenever the kept outputs do, and a kept key makes
 the module's importers distrust its digests (`importUsage?`). A candidate that cannot be read or resolved, that is a
@@ -2130,6 +2132,18 @@ def Module.usageCutoffApplies (mod : Module) (presetup : ModulePreSetup) : JobM 
   mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
 
 /--
+The name of the usage-index file (`Cache.usageIndexFile`) of the compile whose `.usekey` is at `path` and has the
+content hash `hash`: the hash of the key without its `input`. Compiles of one dependency state under other input
+hashes (after an edit that no constant the module uses sees) differ only there, so they share one file, and the index
+keeps more states. `hash` if the key cannot be read or records no `input`.
+-/
+def usageIndexName (path : FilePath) (hash : Hash) : BaseIO Hash := do
+  let .ok s ← (IO.FS.readFile path).toBaseIO | return hash
+  let .ok (.obj kvs) := Json.parse s | return hash
+  unless kvs.contains "input" do return hash
+  return Hash.ofString (Json.obj (kvs.erase "input")).compress
+
+/--
 Records the module's outputs, `arts`, which are in the cache, in the usage index (`Cache.writeUsageIndex`) if a
 lookup can read them: they name a `.usekey`, the build restores artifacts (`restore`), as a lookup requires, and usage
 cutoff can apply to the module. The entry has no archive, and holds `log`, the log of the outputs' build, which a
@@ -2144,8 +2158,9 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
   let some usekey := arts.usekey? | return
   unless (← mod.usageIndexApplies presetup) do return
   let cache ← getLakeCache
+  let name ← usageIndexName usekey.path usekey.hash
   let compact := Cache.usageIndexCompactFile <|
-    cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash usekey.hash
+    cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash name
   let compact? ← id do
     let some usage := arts.usage? | return none
     -- the record of the `.usage` this process's compile parsed, if it did (`takeCompactUsage?`)
@@ -2153,7 +2168,7 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
     if (← hasCompactUsage compact usekey.path) then return none
     if let some made := made? then return made
     compactUsage? usage.path
-  cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash usekey.hash
+  cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact?
 
 /-- `Module.skipOrBuild` before it gives back the decision's memory: when it returns, nothing holds the decision's
@@ -2273,8 +2288,9 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
       | .done arts => return .done (← adjustMTime arts mod.traceFile)
       | .wait wait => return .wait wait
 where
-  fetchFromCache? presetup savedTrace restoreAll (remoteRead := true) : JobM ModuleFetchState := do
-    let inputHash := (← getTrace).hash
+  fetchFromCache? presetup savedTrace restoreAll (inputHash? : Option Hash := none)
+      (remoteRead := true) : JobM ModuleFetchState := do
+    let inputHash := inputHash?.getD (← getTrace).hash
     -- An archive of this input that this process could not unpack is not tried again.
     if (← rejectedArchives.atomically (return (← get).contains (mod.archiveKey inputHash)) : Bool) then
       return .incomplete savedTrace none
@@ -2321,11 +2337,21 @@ where
         discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
         return .incomplete .missing none
       discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
-      -- The archive ships no sidecars, so the entry's go to the build directory, from which the entry
-      -- below is rewritten.
+      -- An archive of `lake build -o` ships no sidecars, so the entry's go to the build directory,
+      -- from which the entry below is rewritten. (An archive that `lake cache push` packed holds
+      -- them itself, and its entry names none.)
       if let some art := usage? then discard <| restoreArtifact mod.usageFile art
       if let some art := resolved? then discard <| restoreArtifact mod.resolvedFile art
       if let some art := usekey? then discard <| restoreArtifact mod.usekeyFile art
+      -- The `.usekey` of a compile records its input hash. A pushed archive whose key records another
+      -- input carries some other compile's records: the module then keeps no key, so nothing keeps it
+      -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
+      if (← usageCutoffEnabled) && usage?.isNone && resolved?.isNone && usekey?.isNone then
+        if let some recorded ← usekeyInputHash? mod.usekeyFile then
+          if recorded != inputHash then
+            logVerbose s!"{mod.usekeyFile}: records input {recorded}, not {inputHash}; dropping it"
+            for file in #[mod.usageFile, mod.resolvedFile, mod.usekeyFile] do
+              removeFileIfExists file
       -- Note: This branch implies that only the ltar output is (validly) cached.
       -- Thus, we use only the new trace unpacked from the ltar to resolve further artifacts.
       let savedTrace ← readTraceFile mod.traceFile
@@ -2362,11 +2388,12 @@ where
     | .arts arts =>
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
         mod.clearOutputArtifacts
-        -- The sidecars stay out of the trace, which `.ltar` archives include: a `.usekey` records
-        -- an input hash, and an archive depends only on outputs.
+        -- The sidecars stay out of the trace, which the archives of `lake build -o` include, so that
+        -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
+        -- The local hash is this build's only for this build's own input.
         writeFetchTrace mod.traceFile inputHash
           (toJson {arts.descrs with usage? := none, resolved? := none, usekey? := none}) log
-          (some presetup.localTrace.hash)
+          (if inputHash?.isNone then some presetup.localTrace.hash else none)
       let arts ←
         if restoreAll then
           mod.restoreAllArtifacts arts
@@ -2377,6 +2404,70 @@ where
         if let some ltar ← mod.verifiedLocalLtar? then
           return .complete {arts with ltar? := some ltar}
       return .complete arts
+  /-
+  A tree with no previous build of a module that usage cutoff can apply to takes, as its previous
+  build, the compile whose outputs a writer of the shared remote cache kept for this input, if the
+  remote cache has the alias of the input (`readRemoteAlias?`): it restores that compile, under
+  that compile's own input hash, as a restore from the cache does. The cutoff's same-tree decision
+  (`Module.skipOrBuild`) then checks it against the module's current imports, so the alias vouches
+  for nothing. Not with `--old`, which would take the restored files as up to date by their
+  modification times, and not unless the build restores artifacts, which the check needs in the
+  build directory (as the usage index needs, `Module.skipOrBuild`). Returns the saved trace and
+  archive to go on with, and, if the compile is now the module's previous build, its input hash.
+  -/
+  aliasedPrevious? (presetup : ModulePreSetup) (savedTrace : SavedTrace) (ltar? : Option Artifact)
+      (restore : Bool) (depTrace : BuildTrace) :
+      JobM (SavedTrace × Option Artifact × Option Hash) := do
+    let skip := return (savedTrace, ltar?, none)
+    if (← getLakeEnv).remoteCache?.isNone || (← getNoBuild) || (← getIsOldMode) || !restore then
+      return ← skip
+    unless (← mod.usageIndexApplies presetup) do return ← skip
+    if savedTrace matches .ok _ then
+      if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then return ← skip
+    let some compiledFor ← readRemoteAlias? depTrace.hash mod.pkg mod.name.toString presetup.srcHash
+      | skip
+    -- The read gave this job's worker up, in which another job's failure can have ended the build
+    cancelIfBuildCanceled
+    if compiledFor == depTrace.hash then return ← skip
+    -- A restore of an archive that leaves its outputs in the build directory with the trace it
+    -- unpacked ends `incomplete`, as a restore by input hash does before its replay: either way the
+    -- build directory now holds the compile, if its trace names it. A restore replays the
+    -- compile's log, the log of another input: only the decision that keeps it replays that log
+    let logPos ← getLogPos
+    discard <| fetchFromCache? presetup savedTrace restore (inputHash? := some compiledFor)
+    for entry in (← takeLogFrom logPos).entries do
+      if entry.level == .trace then logEntry entry
+    -- The candidate is the named compile of this module only if its `.usekey` says so: a local
+    -- mapping of `compiledFor` is read without the remote mapping's module and source checks
+    let candidate ← readTraceFile mod.traceFile
+    if let .ok data := candidate then
+      if candidate.moduleOutputDescrs?.isSome && data.depHash == compiledFor &&
+          (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) &&
+          (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some compiledFor) then
+        return (candidate, none, some compiledFor)
+    logVerbose s!"remote cache alias: input {depTrace.hash} names input {compiledFor}, \
+      which could not be restored"
+    -- Whatever the restore left is not this module's previous build
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    removeFileIfExists mod.traceFile
+    removeFileIfExists mod.ltarFile
+    clearFileHash mod.ltarFile
+    return (.missing, none, none)
+  /-
+  Queues the alias of the module's outputs `arts`, which this build kept for the input `inputHash`
+  without compiling them (a usage skip or a restore from the usage index): the input hash of the
+  compile that made them, which their `.usekey` records (`usekeyInputHash?`). Outputs that a
+  kept-module check accepted get none: they are not the compile of any input.
+  -/
+  queueKeptAlias (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (inputHash : Hash) : JobM Unit := do
+    unless (← getLakeEnv).remoteCacheAliases do return
+    if arts.keptFrom?.isSome then return
+    unless (← mod.usageIndexApplies presetup) do return
+    let some usekey := arts.usekey? | return
+    let some compiledFor ← usekeyInputHash? usekey.path | return
+    if compiledFor == inputHash then return
+    queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
   fromLocalCache (presetup : ModulePreSetup) (savedTrace : SavedTrace) :
       JobM (Option ModuleOutputArtifacts) := do
     let restore? : Option Bool ←
@@ -2442,6 +2533,7 @@ where
       | .complete arts =>
         return .done arts
       | .incomplete savedTrace ltar? =>
+        let (savedTrace, ltar?, alias?) ← aliasedPrevious? presetup savedTrace ltar? restore depTrace
         let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
         -- Whether the build directory holds the outputs the saved trace describes
         let mut replayed := false
@@ -2469,6 +2561,19 @@ where
           let cached? ← if status.isUpToDate then pure none else
             some <$> mod.skipOrBuild presetup savedTrace depTrace (cacheWith? := some restore)
               (compile := checkOrBuild presetup savedTrace (some restore))
+          if let (some compiledFor, some arts) := (alias?, cached?) then
+            -- The outputs are the alias's compile only if no other decision gave them: not a compile,
+            -- not the kept-module checker's accept, and not another compile from the usage index (each
+            -- compile's `.usekey` records its own input hash)
+            let usekeyInput? ← match arts.usekey? with
+              | some usekey => usekeyInputHash? usekey.path
+              | none => pure none
+            if !(← compiledHere) && arts.keptFrom?.isNone && usekeyInput? == some compiledFor then
+              logVerbose s!"remote cache alias: restored the compile of input {compiledFor} \
+                for input {depTrace.hash}"
+            else
+              logVerbose s!"remote cache alias: the compile of input {compiledFor} does not pass \
+                for input {depTrace.hash}"
           if status.isCacheable then
             let arts ← id do
               if let some arts := cached? then return arts
@@ -2487,12 +2592,15 @@ where
             -- Queued before the local mapping is written: a build that finds the mapping never
             -- compiles (or queues) this input. After a crash between the two, the next build
             -- restores the outputs through the trace without queueing them, so they stay queued once.
-            -- The supersede rule (`Cache.writeOutputsCore`): accepted outputs never replace a mapping.
+            -- A queue line or a mapping would name artifacts that the cache does not hold. The supersede
+            -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
             unless arts.cacheSkipped do
               if (← compiledHere) then
                 -- `lake cache push` packs the per-file outputs into the archive it uploads
                 queueCompiledOutputs claim? mod.pkg depTrace.hash mod.name.toString
                   (some presetup.srcHash) (toJson {arts.descrs with ltar? := none}) log
+              else if cached?.isSome && alias?.isNone then
+                queueKeptAlias presetup arts depTrace.hash
               (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
             mod.indexUsage presetup arts restore log
             return .done arts
@@ -2662,8 +2770,11 @@ where
   -- recorded, it is removed instead (the caller then rebuilds). The old trace and outputs (but not
   -- the archive) are removed first: leantar skips members that already exist when the trace's
   -- input hash matches, and an unpack that is killed must not leave outputs that are not the
-  -- archive's next to its trace. If the unpack fails, the module's outputs, their `.hash` files and
-  -- its trace are removed, so that a retry cannot replay a partial result.
+  -- archive's next to its trace. The usage-cutoff sidecars stay, because only an archive that
+  -- `lake cache push` packed holds them: a killed unpack can leave old ones, which then do not bind
+  -- the unpacked `.olean` (`.usekey`), so the cutoff compiles the module. If the unpack fails, the
+  -- module's outputs, their `.hash` files and its trace are removed, so that a retry cannot replay
+  -- a partial result.
   unpackLocalLtar (inputHash : Hash) : JobM Bool := do
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
     unless expected? == some (← computeFileHash mod.ltarFile) do
