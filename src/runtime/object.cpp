@@ -1346,8 +1346,26 @@ extern "C" LEAN_EXPORT obj_res lean_io_promise_result_opt(b_obj_arg promise) {
 }
 
 void deactivate_promise(lean_promise_object * promise) {
-    g_task_manager->resolve(promise->m_result, mk_option_none());
-    lean_dec_ref((lean_object *)promise->m_result);
+    lean_task_object * t = promise->m_result;
+    if (g_task_manager) {
+        g_task_manager->resolve(t, mk_option_none());
+    } else if (!t->m_value) {
+        // `lean_finalize_task_manager` has run. Finish the result as `resolve` would, so that `deactivate_task` can
+        // free it without the task manager. No worker is left to run a task that waits for the result; a deactivated
+        // one is freed, as `handle_finished` frees it.
+        t->m_value = mk_option_none();
+        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
+        for (lean_task_object * it = imp->m_head_dep; it;) {
+            lean_task_imp * it_imp = it->m_imp.load(std::memory_order_relaxed);
+            lean_task_object * next_it = it_imp->m_next_dep;
+            it_imp->m_next_dep = nullptr;
+            if (it_imp->m_deleted)
+                free_task(it);
+            it = next_it;
+        }
+        free_task_imp(imp);
+    }
+    lean_dec_ref((lean_object *)t);
     lean_free_small_object((lean_object *)promise);
 }
 
