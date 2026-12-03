@@ -1326,8 +1326,9 @@ obj_res lean_promise_new() {
 }
 
 /* After `lean_finalize_task_manager`, finishes the promise result `t` with `v` as `task_manager::resolve` would, so that
-   `deactivate_task` can free it without the task manager. Taking `m_imp` decides which call finishes `t`. No worker is
-   left to run a task that waits for `t`; a deactivated one is freed, as `handle_finished` frees it. */
+   `deactivate_task` can free it without the task manager. Taking `m_imp` decides which call finishes `t`. A task that
+   waits for `t` cannot run, not even a `(sync := true)` one, because running it needs the deleted task manager; a
+   deactivated one is freed, as `handle_finished` frees it. */
 static void resolve_without_task_manager(lean_task_object * t, object * v) {
     lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_acq_rel);
     if (!imp) {
