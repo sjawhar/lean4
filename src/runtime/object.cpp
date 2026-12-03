@@ -1325,8 +1325,35 @@ obj_res lean_promise_new() {
     return (lean_object *) o;
 }
 
+/* After `lean_finalize_task_manager`, finishes the promise result `t` with `v` as `task_manager::resolve` would, so that
+   `deactivate_task` can free it without the task manager. Taking `m_imp` decides which call finishes `t`. No worker is
+   left to run a task that waits for `t`; a deactivated one is freed, as `handle_finished` frees it. */
+static void resolve_without_task_manager(lean_task_object * t, object * v) {
+    lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_acq_rel);
+    if (!imp) {
+        // `t` is finished already.
+        dec(v);
+        return;
+    }
+    mark_mt(v);
+    t->m_value = v;
+    for (lean_task_object * it = imp->m_head_dep; it;) {
+        lean_task_imp * it_imp = it->m_imp.load(std::memory_order_relaxed);
+        lean_task_object * next_it = it_imp->m_next_dep;
+        it_imp->m_next_dep = nullptr;
+        if (it_imp->m_deleted)
+            free_task(it);
+        it = next_it;
+    }
+    free_task_imp(imp);
+}
+
 void lean_promise_resolve(obj_arg value, b_obj_arg promise) {
-    g_task_manager->resolve(lean_to_promise(promise)->m_result, mk_option_some(value));
+    lean_task_object * t = lean_to_promise(promise)->m_result;
+    if (g_task_manager)
+        g_task_manager->resolve(t, mk_option_some(value));
+    else
+        resolve_without_task_manager(t, mk_option_some(value));
 }
 
 extern "C" LEAN_EXPORT obj_res lean_io_promise_new() {
@@ -1347,24 +1374,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_promise_result_opt(b_obj_arg promise) {
 
 void deactivate_promise(lean_promise_object * promise) {
     lean_task_object * t = promise->m_result;
-    if (g_task_manager) {
+    if (g_task_manager)
         g_task_manager->resolve(t, mk_option_none());
-    } else if (!t->m_value) {
-        // `lean_finalize_task_manager` has run. Finish the result as `resolve` would, so that `deactivate_task` can
-        // free it without the task manager. No worker is left to run a task that waits for the result; a deactivated
-        // one is freed, as `handle_finished` frees it.
-        t->m_value = mk_option_none();
-        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
-        for (lean_task_object * it = imp->m_head_dep; it;) {
-            lean_task_imp * it_imp = it->m_imp.load(std::memory_order_relaxed);
-            lean_task_object * next_it = it_imp->m_next_dep;
-            it_imp->m_next_dep = nullptr;
-            if (it_imp->m_deleted)
-                free_task(it);
-            it = next_it;
-        }
-        free_task_imp(imp);
-    }
+    else
+        resolve_without_task_manager(t, mk_option_none());
     lean_dec_ref((lean_object *)t);
     lean_free_small_object((lean_object *)promise);
 }
