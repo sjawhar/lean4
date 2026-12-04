@@ -395,8 +395,8 @@ The build's input trace (`depTrace`, or the trace that `finalTrace` gives for th
 whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
 result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
 record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
-(i.e., it does not `throw`). Then, for an action of kind `.build`, it sets the job's `JobState.built`: set after `build`
-returns, so a site within `build` that clears the flag cannot clear it for this action.
+and `saveTrace` accepts the result. For an action of kind `.build`, it then sets `JobState.built`, even if no trace
+was saved.
 -/
 @[specialize] public def buildAction
   [ToOutputJson α]
@@ -404,6 +404,7 @@ returns, so a site within `build` that clears the flag cannot clear it for this 
   (action : JobAction := .build) (localHash? : Option Hash := none)
   (remote? : α → Option RemoteExec.Record := fun _ => none)
   (finalTrace : α → BuildTrace := fun _ => depTrace)
+  (saveTrace : α → Bool := fun _ => true)
 : JobM α := do
   updateAction action
   let noBuildTraceFile := traceFile.addExtension "nobuild"
@@ -418,8 +419,9 @@ returns, so a site within `build` that clears the flag cannot clear it for this 
     try
       let iniPos ← getLogPos
       let a ← build -- fatal errors will abort here
-      let log := (← getLog).takeFrom iniPos
-      writeBuildTrace traceFile (finalTrace a) (toOutputJson a) log localHash? (remote? a)
+      if saveTrace a then
+        let log := (← getLog).takeFrom iniPos
+        writeBuildTrace traceFile (finalTrace a) (toOutputJson a) log localHash? (remote? a)
       removeFileIfExists noBuildTraceFile
       if action matches .build then
         modify ({· with built := true})

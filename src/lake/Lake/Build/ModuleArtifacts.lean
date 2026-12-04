@@ -127,6 +127,8 @@ public structure ModuleOutputArtifacts where
   usekey? : Option Artifact := none
   /-- See `ModuleOutputDescrs.keptFrom?`. -/
   keptFrom? : Option Hash := none
+  /-- The service read the source by path with usage cutoff enabled. Do not publish these outputs. -/
+  untraced : Bool := false
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
