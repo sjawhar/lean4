@@ -3,14 +3,16 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# R6: use the same C compiler and linker for the local and service builds, since
-# the importer's input hash includes the bytes of the precompiled shared library.
+# R6: the local build runs LAKE_REMOTE_EXEC_CC as the fake does, with only PATH=$LAKE_REMOTE_EXEC_PATH. The importer's
+# input hash includes the shared library's bytes, and CI's Nix `cc` wrapper links other bytes under the test's environment.
 LAKE_REMOTE_EXEC_CC=$(command -v cc)
 export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin
 if lld=$(command -v ld.lld); then
   LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):$LAKE_REMOTE_EXEC_PATH"
 fi
-export LEAN_CC="$LAKE_REMOTE_EXEC_CC"
+printf '#!/bin/sh\nexec env -i PATH="$LAKE_REMOTE_EXEC_PATH" "$LAKE_REMOTE_EXEC_CC" "$@"\n' > "$W/cc"
+chmod +x "$W/cc"
+export LEAN_CC="$W/cc"
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 
 make_precompiled() {

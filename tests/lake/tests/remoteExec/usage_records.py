@@ -166,7 +166,12 @@ def compare_records(tree, parts, reference, reference_parts, modules):
         key, other = parts / f'{target}.k', reference_parts / f'{target}.k'
         assert key.exists() == other.exists(), (key, other)
         if key.exists():
-            assert read_json(key) == read_json(other), (key, other)
+            record, reference_record = read_json(key), read_json(other)
+            assert record == reference_record, (key, other, {
+                field: (record.get(field), reference_record.get(field))
+                for field in sorted(record.keys() | reference_record.keys())
+                if field not in record or field not in reference_record
+                or record[field] != reference_record[field]})
         pairs = [(stem(tree, target).with_suffix('.olean'), stem(reference, target).with_suffix('.olean'))]
         pairs += [(parts / f'{target}.{part}', reference_parts / f'{target}.{part}') for part in ('u', 'v')]
         for produced, expected in pairs:
