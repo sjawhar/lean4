@@ -6,8 +6,10 @@ source ../remoteExec/usage-cutoff.sh
 # R6: use the same C compiler and linker for the local and service builds, since
 # the importer's input hash includes the bytes of the precompiled shared library.
 LAKE_REMOTE_EXEC_CC=$(command -v cc)
-lld=$(command -v ld.lld)
-export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bin"
+export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin
+if lld=$(command -v ld.lld); then
+  LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):$LAKE_REMOTE_EXEC_PATH"
+fi
 export LEAN_CC="$LAKE_REMOTE_EXEC_CC"
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 

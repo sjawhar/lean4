@@ -1885,6 +1885,15 @@ def ModuleOutputArtifacts.importArtifacts (arts : ModuleOutputArtifacts) (old : 
       | _ => none
     (promoted?.map (·.path)).getD path
 
+/-- Whether a promotion replaced any artifact that this setup takes with different bytes. -/
+def ModuleOutputArtifacts.changedImports (old new : ModuleOutputArtifacts) (imports : ImportArtifacts) : Bool :=
+  let changed (before after : Option Artifact) := after.any fun a => !(before.any (·.hash == a.hash))
+  (imports.olean?.isSome && old.olean.hash != new.olean.hash) ||
+    (imports.oleanServer?.isSome && changed old.oleanServer? new.oleanServer?) ||
+    (imports.oleanPrivate?.isSome && changed old.oleanPrivate? new.oleanPrivate?) ||
+    (imports.irSig?.isSome && changed old.irSig? new.irSig?) ||
+    (imports.ir?.isSome && changed old.ir? new.ir?)
+
 /--
 Publishes `arts` to this build's importers after a promotion and removes the `--no-build` trace. For traced
 outputs, repacks an existing archive or an archive required by `-o`, then replaces the module's export with
@@ -2054,45 +2063,41 @@ def Module.promotedLibTrace? (mod : Module) (presetup : ModulePreSetup) : Except
   return some libTrace
 
 /--
-The trace of the module's action as the next build computes it from the files, with the timeout rule
-(`RemoteSession.mixTimeout`), for an action on the service whose request promoted inputs (`Module.fetchRemote`'s,
-`Module.promote`'s): the module's trace (`ModulePreSetup.trace`) with the imports' trace and the library trace mixed
-again from the hashes of the service's outputs that this process's promotions put in place of the outputs that the
-build's jobs hashed (`promotedImportInfo?`, `Module.promotedLibTrace?`). It is the module's trace when no promotion
-changed either, and also when the module's trace is not the mix that `recFetchPreSetup` makes, when the same mix with no
-promotion substituted does not give the imports' trace or the library trace of the module's setup, or when a job it
-reads failed: the action has run, and a trace that keeps the hash from before the promotion costs one more build of the
-module. A verbose line says so.
+Recomputes the trace from the promoted imports and libraries. An error means that the
+original trace cannot establish equality with the service inputs.
 -/
+def Module.retraceInputs (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) :
+    JobM (Except String BuildTrace) := ExceptT.run do
+  let promoted ← promotedModules.atomically (m := BaseIO) get
+  -- Only the promotion of a transitive import changes the module's import info
+  let importPromoted ← if promoted.isEmpty then pure false else do
+    let imps ← awaitBuilt mod.name.toString (← mod.transImports.fetch)
+    pure (imps.any (promoted.contains ·.name))
+  let info? ← if importPromoted then
+      (promotedImportInfo? promoted mod.name presetup.isModule presetup.directImports).run' {}
+    else pure none
+  let libTrace? ← mod.promotedLibTrace? presetup
+  if info?.isNone && libTrace?.isNone then return s.mixTimeout presetup.trace
+  let malformed := "its trace is not the one that its setup makes"
+  -- `recFetchPreSetup` mixes the imports' trace into the first input of the module's trace, after the library's
+  -- extra dependencies' trace, and the library trace is its second input
+  let mut inputs := presetup.trace.inputs
+  if let some info := info? then
+    let some deps := inputs[0]? | throwThe String malformed
+    let (built, _) ← (mixImportInfo mod.name presetup.isModule presetup.directImports fun _ => pure none).run' {}
+    unless deps.inputs[1]?.map (·.hash) == some built.trace.hash do
+      throwThe String "its imports' trace is not the one that its setup made"
+    let some deps := deps.withInput? 1 info.trace | throwThe String malformed
+    inputs := inputs.set! 0 deps
+  if let some libTrace := libTrace? then
+    inputs := inputs.set! 1 libTrace
+  let some trace := presetup.trace.withInputs? inputs | throwThe String malformed
+  return s.mixTimeout trace
+
+/-- Falls back to the original trace when it cannot account for a promotion. -/
 def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) : JobM BuildTrace := do
-  let retrace : ExceptT String JobM BuildTrace := do
-    let promoted ← promotedModules.atomically (m := BaseIO) get
-    -- Only the promotion of a transitive import changes the module's import info
-    let importPromoted ← if promoted.isEmpty then pure false else do
-      let imps ← awaitBuilt mod.name.toString (← mod.transImports.fetch)
-      pure (imps.any (promoted.contains ·.name))
-    let info? ← if importPromoted then
-        (promotedImportInfo? promoted mod.name presetup.isModule presetup.directImports).run' {}
-      else pure none
-    let libTrace? ← mod.promotedLibTrace? presetup
-    if info?.isNone && libTrace?.isNone then return presetup.trace
-    let malformed := "its trace is not the one that its setup makes"
-    -- `recFetchPreSetup` mixes the imports' trace into the first input of the module's trace, after the library's
-    -- extra dependencies' trace, and the library trace is its second input
-    let mut inputs := presetup.trace.inputs
-    if let some info := info? then
-      let some deps := inputs[0]? | throwThe String malformed
-      let (built, _) ← (mixImportInfo mod.name presetup.isModule presetup.directImports fun _ => pure none).run' {}
-      unless deps.inputs[1]?.map (·.hash) == some built.trace.hash do
-        throwThe String "its imports' trace is not the one that its setup made"
-      let some deps := deps.withInput? 1 info.trace | throwThe String malformed
-      inputs := inputs.set! 0 deps
-    if let some libTrace := libTrace? then
-      inputs := inputs.set! 1 libTrace
-    let some trace := presetup.trace.withInputs? inputs | throwThe String malformed
-    return trace
-  match ← retrace.run with
-  | .ok trace => return s.mixTimeout trace
+  match ← mod.retraceInputs presetup s with
+  | .ok trace => return trace
   | .error why =>
     logVerbose s!"{mod.name}: its trace keeps the hash from before the promotion of its inputs: {why}"
     return s.mixTimeout presetup.trace
@@ -2856,24 +2861,30 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let oleanDigest? := if inputs?.isSome && matchesDigest "olean" olean then
       some (ModuleUsage.fileDigestOfBytes olean) else none
     return (arts, oleanDigest?)
-  let depTrace ← mod.retrace presetup s
+  let (depTrace, traced) ← match ← mod.retraceInputs presetup s with
+    | .ok trace => pure (trace, true)
+    | .error why => do
+      logVerbose s!"{mod.name}: not tracing its service outputs: {why}"
+      removeFileIfExists mod.traceFile
+      pure (s.mixTimeout presetup.trace, false)
   let usageBytes ← IO.FS.readBinFile mod.usageFile
   let resolvedBytes ← IO.FS.readBinFile mod.resolvedFile
   let key? : Option ByteArray ← id do
+    unless traced do return none
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
       (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash)) (usageBytes? := some usageBytes)
   mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
-  return ({arts with untraced := inputs?.isNone}, depTrace)
+  return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
 mutual
 
 /--
-The module's outputs as a service action takes them, found once in this process (`promoteOnce`): its job's outputs
-with their service record if its trace has one that describes them (`Module.serviceRecordOf?`), else the outputs of
-its promotion (`Module.promote`).
+The module's service outputs, selected once across its importers (`promoteOnce`). A saved record
+describes the module's outputs, not the imports against which its job reused them. Settle those
+imports before deciding whether to reuse the record. A service compile in this build already did so.
 -/
 partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) :=
   promoteOnce modulePromotions mod.name do
@@ -2883,28 +2894,56 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
       if let some record ← untracedServiceRecords.atomically (m := BaseIO) (return (← get).find? mod.name) then
         return .ok {record}
     if let some record ← mod.serviceRecordOf? arts then
-      return .ok {record}
+      unless (← usageCutoffEnabled) do return .ok {record}
+      if ← serviceInputHashes.atomically (m := BaseIO) (return (← get).contains mod.name) then
+        return .ok {record}
+      let some presetup ← (← mod.presetup.fetch).wait?
+        | return .error (.failed s!"{mod.name}: its setup failed")
+      let setup ← mkModuleSetup mod presetup
+      let compatible ← match ← serviceImportsUnchanged setup.importArts s with
+        | .ok same => pure same
+        | .error e => return .error e
+      if compatible then
+        if presetup.plugins.isEmpty && presetup.dynlibs.isEmpty then
+          return .ok {record}
+        if let .error e ← remoteHead presetup s then return .error e
+        match ← (mod.promotedLibTrace? presetup).run with
+        | .ok none => return .ok {record}
+        | .ok (some libs) =>
+          if presetup.trace.inputs[1]?.any (·.hash == libs.hash) then return .ok {record}
+        | .error _ => pure ()
+      return ← mod.promote s (some setup)
     mod.promote s
 
 /--
 Runs the module's service action with its imports and plugins promoted first, then materializes its outputs over
 the local files. Cutoff builds pack fresh usage records and write a key only with evidence from the accepted
 inline request. By-path results replace the local files but cannot be traced, cached, indexed or archived.
-Otherwise the trace, mapping and any new archive use the promoted inputs' hash (`Module.retrace`).
+When the promoted inputs' hash cannot be established, the outputs are also untraced.
 
-`promotionRun` holds the input lock from before the inputs' promotion and can restore another process's
+`incompatibleSetup?` supplies the setup when the previous outputs failed validation;
+do not reuse a Lake cache mapping for that promotion.
+
+`promotionRun` locks the input after the imports' promotions and can restore another process's
 promotion instead. A promotion writes no job row and replays none of Lean's messages. If the source changed
 and did not return to its original contents and modification time, the promotion fails before materialization.
 -/
-partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
+partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup? : Option ModuleSetup := none) :
+    JobM (Except PromotionError ModuleService) := do
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
   let msg (what : String) := s!"promoting {mod.name}: {what}"
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
   let localHash? := if usage then some presetup.localTrace.hash else none
-  promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash (mod.serviceRequest presetup s usage source?)
-    (some (do mod.restorePromoted? (← mod.retrace presetup s) localHash?))
+  let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
+    if usage then
+      let .ok trace ← mod.retraceInputs presetup s | return none
+      mod.restorePromoted? trace localHash?
+    else
+      mod.restorePromoted? (← mod.retrace presetup s) localHash?
+  promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
+    (mod.serviceRequest presetup s usage source? incompatibleSetup?) restore?
     (retryInvalid? := source?.map (mod.retrySourceByPath presetup)) fun result => do
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
@@ -2950,6 +2989,23 @@ partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s 
   match ← remoteHead presetup s with
   | .ok head => mod.remoteRunRequest presetup head s usage source? setup?
   | .error e => return .error e
+
+/--
+Settles the imports before reusing a record. Compare with the artifacts the job saw, not the older
+action that made its outputs. Paths alone cannot show a change: promotion can replace a file in place.
+-/
+partial def serviceImportsUnchanged (importArts : NameMap ImportArtifacts) (s : RemoteSession) :
+    JobM (Except PromotionError Bool) := do
+  for (n, a) in importArts do
+    let some imp ← findModule? n | continue
+    match ← imp.serviceFor s with
+    | .ok {promoted? := some arts, ..} =>
+      let some old ← (← imp.elabArts.fetch).wait?
+        | return .error (.failed s!"{imp.name}: its build failed")
+      if old.changedImports arts a then return .ok false
+    | .ok _ => pure ()
+    | .error e => return .error e
+  return .ok true
 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
@@ -3190,11 +3246,15 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       return none
     let source? ← if usage && !noBuild then presetup.inlineSource? else pure none
     let localHash? := if usage then some presetup.localTrace.hash else none
+    let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
     let some b ← retryWhileUnavailable s line.outcome fun why =>
         buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup?)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (saveTrace := fun b => !b.arts.untraced)
-      | return none
+      | do
+        -- Do not let the abandoned service attempt mask a replay in the fallback.
+        if usage then modify fun st => {st with action := prevAction}
+        return none
     line.outcome.set b.outcome
     if b.arts.untraced then
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))

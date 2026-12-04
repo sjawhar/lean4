@@ -238,7 +238,7 @@ for edit in unused used; do (
   FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.Slow \
     remote_build "race-$edit" "$shared/first" -v T.M &
   pid=$!
-  trap 'touch "$barrier.go"' EXIT
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
   await_marker "$pid" "race-$edit" test -f "$barrier.ready"
   test_cmd_eq $'T.E\nT.Slow' run_targets "race-$edit"
   usepack_has "$shared/first/$OUT/E.usepack" k
@@ -251,6 +251,7 @@ for edit in unused used; do (
   touch "$barrier.go"
   status=0
   wait "$pid" || status=$?
+  trap - EXIT
   if [ "$edit" = unused ]; then
     test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow' run_targets race-unused
@@ -280,13 +281,14 @@ for edit in unused used; do (
   barrier="$W/race-key.input"
   FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M remote_build race-key "$shared/first" T.M &
   pid=$!
-  trap 'touch "$barrier.go"' EXIT
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
   await_marker "$pid" race-key test -f "$barrier.ready"
   test_cmd_eq T.M run_targets race-key
   printf 'module\n/-! The replacement shared input. -/\npublic def sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
   remote_build race-key-dep "$shared/second" D
   touch "$barrier.go"
   wait "$pid"
+  trap - EXIT
   test_cmd_eq 'executed T.M' remote_results race-key executed
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
@@ -323,10 +325,16 @@ for part in k u v; do usepack_has "$W/fallback/$OUT/B.usepack" "$part"; done
   LAKE_REMOTE_EXEC_FALLBACK=wait LAKE_USAGE_CUTOFF_TRACE=1 FAKE_DOWN_AT_TARGET=T.B FAKE_DOWN_FILE="$W/down" \
     remote_build wait "$W/wait" -v T.B &
   pid=$!
-  trap 'rm -f "$W/down"' EXIT
+  trap '
+    # A failed marker wait can exit before the service trips the outage.
+    while [ ! -e "$W/down" ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    rm -f "$W/down"
+    wait "$pid" || true
+  ' EXIT
   await_marker "$pid" wait grep -q '"answer": "hello".*"reachable": false' "$W/wait.requests"
   rm -f "$W/down"
   wait "$pid"
+  trap - EXIT
   test_cmd "$PYTHON" "$HERE/../remoteExec/fallback_check.py" retry "$W/wait.requests" 0 T.B
   test_cmd_eq $'T.A\nT.B\nT.B' run_targets wait
   test_cmd_eq $'executed T.A\nexecuted T.B' remote_results wait

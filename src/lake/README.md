@@ -793,7 +793,9 @@ Before Lake sends a module to the service, it reads no shared cache service: a r
 
 When the cutoff is on and replay and cache restore cannot supply a current output, Lake checks for a usage keep before sending the action, including under `--no-build` and when the service is unavailable. A stale trace with no service record is not eligible for this check in service mode. A missing trace can still use the usage index. The local fallback uses the local cutoff rules, and a decision to re-check a module instead of keeping it does not prevent a service compile.
 
-Set `LAKE_USAGE_CUTOFF_KEEP=false` to record usage without skipping any compile through the cutoff, the usage index, shared-cache aliases, or the kept-module checker. Ordinary replay and restore by input hash are unchanged. The switch is on by default, does not change action digests, and has no effect on builds with the cutoff off. Lake accepts the usual case-insensitive boolean values (`y`, `yes`, `t`, `true`, `on`, `1`, `n`, `no`, `f`, `false`, `off`, `0`).
+Set `LAKE_USAGE_CUTOFF_KEEP=false` to record usage without skipping any compile through the cutoff, the usage index, shared-cache aliases, or the kept-module checker. The switch is on by default and does not change action digests. Valid values do not change builds with the cutoff off. Lake accepts case-insensitive boolean values (`y`, `yes`, `t`, `true`, `on`, `1`, `n`, `no`, `f`, `false`, `off`, `0`) and rejects invalid values even with the cutoff off.
+
+To prime the cache in record-only mode, start with a fresh build tree and an artifact cache that keep-on builds have not populated. Lake still replays current traces and restores cache entries by input hash. Either can reuse outputs that a keep-on build kept for those inputs instead of compiling them and recording fresh usage.
 
 ### The Archive Mark
 
