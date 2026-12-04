@@ -188,14 +188,17 @@ def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async 
   -- The metadata, then the contents: a stamp never pairs an identity with older contents, and
   -- `buildLean` compares the modification time after `lean` exits
   let start ← ClockReading.now
-  let mdata ← path.metadata
+  let keyMetadata? ← if (← getLakeEnv).usageCutoff then sourceKeyMetadata? path else pure none
+  let mdata ← match keyMetadata? with
+    | some mdata => pure mdata
+    | none => path.metadata
   let ident := sourceStampIdentity mdata
   let (hash, header) ← mod.fetchSourceInfo mdata start ident
   let trace := {caption := path.toString, mtime := mdata.modified, hash}
   setTrace trace
   let imports ← header.imports.mapM fun imp => do
     return ⟨imp, (← findModule? imp.module)⟩
-  let srcStamp? := if (← getLakeEnv).usageCutoff then some ident else none
+  let srcStamp? := if keyMetadata?.isSome then some ident else none
   return {path, header, imports, trace, srcStamp?}
 
 /-- The `ModuleFacetConfig` for the builtin `inputFacet`. -/
@@ -2867,8 +2870,8 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       logVerbose s!"{mod.name}: not tracing its service outputs: {why}"
       removeFileIfExists mod.traceFile
       pure (s.mixTimeout presetup.trace, false)
-  let usageBytes ← IO.FS.readBinFile mod.usageFile
-  let resolvedBytes ← IO.FS.readBinFile mod.resolvedFile
+  let (usageBytes, _) ← ModuleUsage.readFileStamped mod.usageFile
+  let (resolvedBytes, _) ← ModuleUsage.readFileStamped mod.resolvedFile
   let key? : Option ByteArray ← id do
     unless traced do return none
     let some inputs := inputs? | return none
@@ -3060,7 +3063,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if hasLLVM then
     outs := outs.push bcRel
   if usage then
-    outs := outs ++ #[remoteLibPath mod "usage", remoteLibPath mod "resolved"]
+    outs := outs ++ (mod.remoteUsageFiles.map (·.1)).toArray
   outs := outs.qsort (fun a b => compare a b == .lt)
   let inline? : Option InlineModuleSource ← id do
     let some source := source? | return none
