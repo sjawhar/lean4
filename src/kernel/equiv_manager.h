@@ -20,12 +20,12 @@ class equiv_manager {
 
     std::vector<node>  m_nodes;
     expr_map<node_ref> m_to_node;
-    /* A filter of the hashes of the terms whose class has more than one member: the bit of each such hash (a mix of
-       it, masked to the filter's size) is set, and possibly others (see `join`). The class of a term whose bit is
-       clear is its node alone, so `same_class` looks a pair up in `m_to_node` only when both bits are set. The filter
-       has at least eight bits for each hash in `m_joined_hashes`, so few other hashes find their bit set.
-       `same_class` runs at each level of the walk, and in a profile the lookups of a node-based
-       `std::unordered_set` here took most of the closure's time; a bit test takes one load. */
+    /* A filter of the hashes of the terms whose class has more than one member: the two bits of each such hash in its
+       word (see `joined_mix` in the .cpp) are set, and possibly others (see `join`). The class of a term whose two
+       bits are not both set is its node alone, so `same_class` looks a pair up in `m_to_node` only when the bits of
+       both hashes are set. The filter has at least 32 bits for each hash in `m_joined_hashes`, so few other hashes
+       find both of their bits set. `same_class` runs at each level of the walk, and in a profile the lookups of a
+       node-based `std::unordered_set` here took most of the closure's time; the filter's test takes one load. */
     std::vector<uint64_t> m_joined;
     /* Each hash that `join` recorded in the filter, to fill a larger one. */
     std::vector<unsigned> m_joined_hashes;
