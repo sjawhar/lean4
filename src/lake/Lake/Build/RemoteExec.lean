@@ -1327,6 +1327,21 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
     let some trace := depTrace.withInputs? ((depTrace.inputs.set! 0 objs).set! 1 libs) | keep
     return trace
 
+/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can replace an inline source with its path
+without rebuilding the request or promoting its inputs again. -/
+def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
+    (retryInvalid? : Option (Json → JobM (Option Json))) :
+    JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
+  let epoch ← remoteEpoch
+  let answer ← runAction s epoch params lost
+  if let some retry := retryInvalid? then
+    if let .error e := answer then
+      if e.code == .invalid then
+        if let some params ← retry params then
+          let epoch ← remoteEpoch
+          return (epoch, ← runAction s epoch params lost)
+  return (epoch, answer)
+
 mutual
 
 /--
@@ -1386,21 +1401,6 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   if let .error e := checkInputRootNames act.target names then
     return .error e
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
-
-/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can replace an inline source with its path
-without rebuilding the request or promoting its inputs again. -/
-def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
-    (retryInvalid? : Option (Json → JobM (Option Json))) :
-    JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
-  let epoch ← remoteEpoch
-  let answer ← runAction s epoch params lost
-  if let some retry := retryInvalid? then
-    if let .error e := answer then
-      if e.code == .invalid then
-        if let some params ← retry params then
-          let epoch ← remoteEpoch
-          return (epoch, ← runAction s epoch params lost)
-  return (epoch, answer)
 
 /--
 Sends the `run` request that `build` makes (its params, and each input that it takes by digest with the local path of
