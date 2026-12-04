@@ -64,12 +64,19 @@ data_type input_dir : InputDir
 public structure ModuleImport extends Import where
   module? : Option Module
 
+/-- A source file's identity, including the status-change time (for `Module.sourceStampFile`). -/
+public def sourceStampIdentity (m : IO.FS.Metadata) : String :=
+  s!"{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
+    {m.statusChanged.sec} {m.statusChanged.nsec}"
+
 /-- A module's source file path plus its parsed header. -/
 public structure ModuleInput where
   path : FilePath
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
+  /-- The identity of the source file before Lake hashed it, when the usage cutoff is enabled. -/
+  srcStamp? : Option String := none
 
 /--
 The module's processed Lean source file.
@@ -96,6 +103,8 @@ public structure ModulePreSetup where
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
   srcFile : FilePath
+  /-- The source identity from `ModuleInput`, which can disqualify a compile's usage key. -/
+  srcStamp? : Option String := none
   isModule : Bool
   directImports : Array ModuleImport
   directImportArts : NameMap ImportArtifacts
