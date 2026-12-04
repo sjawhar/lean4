@@ -2859,7 +2859,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let depTrace ← mod.retrace presetup s
   let usageBytes ← IO.FS.readBinFile mod.usageFile
   let resolvedBytes ← IO.FS.readBinFile mod.resolvedFile
-  let key? ← do
+  let key? : Option ByteArray ← id do
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
@@ -3006,7 +3006,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if usage then
     outs := outs ++ #[remoteLibPath mod "usage", remoteLibPath mod "resolved"]
   outs := outs.qsort (fun a b => compare a b == .lt)
-  let inline? ← do
+  let inline? : Option InlineModuleSource ← id do
     let some source := source? | return none
     unless (← source.state.get) matches .inline _ do return none
     return some source
