@@ -16,10 +16,8 @@ trace: [simp] Diagnostics
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 ---
 trace: [diag] Diagnostics
-  [kernel] unfolded declarations (max: 176, num: 3):
-    [kernel] OfNat.ofNat ↦ 176
-    [kernel] Add.add ↦ 60
-    [kernel] HAdd.hAdd ↦ 60
+  [kernel] unfolded declarations (max: 85, num: 1):
+    [kernel] OfNat.ofNat ↦ 85
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 -/
 #guard_msgs in
@@ -42,10 +40,8 @@ trace: [simp] Diagnostics
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 ---
 trace: [diag] Diagnostics
-  [kernel] unfolded declarations (max: 174, num: 3):
-    [kernel] OfNat.ofNat ↦ 174
-    [kernel] Add.add ↦ 58
-    [kernel] HAdd.hAdd ↦ 58
+  [kernel] unfolded declarations (max: 83, num: 1):
+    [kernel] OfNat.ofNat ↦ 83
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 -/
 #guard_msgs in
@@ -68,10 +64,8 @@ trace: [simp] Diagnostics
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 ---
 trace: [diag] Diagnostics
-  [kernel] unfolded declarations (max: 174, num: 3):
-    [kernel] OfNat.ofNat ↦ 174
-    [kernel] Add.add ↦ 58
-    [kernel] HAdd.hAdd ↦ 58
+  [kernel] unfolded declarations (max: 83, num: 1):
+    [kernel] OfNat.ofNat ↦ 83
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 -/
 #guard_msgs in
@@ -91,10 +85,8 @@ trace: [simp] Diagnostics
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 ---
 trace: [diag] Diagnostics
-  [kernel] unfolded declarations (max: 174, num: 3):
-    [kernel] OfNat.ofNat ↦ 174
-    [kernel] Add.add ↦ 58
-    [kernel] HAdd.hAdd ↦ 58
+  [kernel] unfolded declarations (max: 83, num: 1):
+    [kernel] OfNat.ofNat ↦ 83
   use `set_option diagnostics.threshold <num>` to control threshold for reporting counters
 -/
 #guard_msgs in
