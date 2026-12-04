@@ -98,7 +98,9 @@ for mode in remove blocked; do (
   fi
   write_a "$tree" 2
   status=0
-  LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM remote_build "$label" "$tree" T.A:elabArts || status=$?
+  # Record-only mode sends the action without reading the old pack for a keep.
+  LAKE_USAGE_CUTOFF_KEEP=false LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM \
+    remote_build "$label" "$tree" T.A:elabArts || status=$?
   test_exp "$status" = 1
   test_cmd_eq T.A run_targets "$label"
   test_cmd_eq 'oom T.A' remote_results "$label"

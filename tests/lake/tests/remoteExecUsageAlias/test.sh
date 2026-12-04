@@ -30,7 +30,8 @@ import json, sys
 from pathlib import Path
 
 path, new, compiled = sys.argv[1:]
-b, = (r for r in map(json.loads, Path(path).read_text().splitlines()) if r['target'] == 'T.B')
+rows = (json.loads(line) for line in Path(path).read_text().splitlines() if line.strip())
+b, = (r for r in rows if r['target'] == 'T.B')
 assert b['inputHash'] == new and b['compiledFor'] == compiled and b['data'] is None, b
 PY
 
