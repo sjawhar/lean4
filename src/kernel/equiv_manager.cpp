@@ -53,11 +53,49 @@ auto equiv_manager::to_node(expr const & e) -> node_ref {
     return r;
 }
 
-/* Whether `a` and `b` are in one class. The class of a term whose hash is not in `m_joined` is its node alone, and
+/* The bit of hash `h` in a filter of `words` 64-bit words (a power of two). The hash is mixed first, so that hashes
+   that differ only in their high bits do not share a bit. */
+static size_t joined_bit(unsigned h, size_t words) {
+    uint32_t x = h * 0x9E3779B1u;
+    x ^= x >> 16;
+    return x & (64 * words - 1);
+}
+
+static void set_bit(std::vector<uint64_t> & bits, unsigned h) {
+    size_t i = joined_bit(h, bits.size());
+    bits[i / 64] |= uint64_t(1) << (i % 64);
+}
+
+bool equiv_manager::maybe_joined(unsigned h) const {
+    if (m_joined.empty())
+        return false;
+    size_t i = joined_bit(h, m_joined.size());
+    return (m_joined[i / 64] >> (i % 64)) & 1;
+}
+
+/* Set the bit of `h` in the filter, and first double the filter until it has eight bits for each recorded hash. The
+   larger filter is filled before it replaces the old one, so a throw leaves the filter as it was, or, from the
+   `push_back`, a bit that no recorded hash needs, which costs only a lookup. */
+void equiv_manager::record_joined(unsigned h) {
+    size_t want = 8 * (m_joined_hashes.size() + 1);
+    if (64 * m_joined.size() < want) {
+        size_t words = m_joined.empty() ? 64 : 2 * m_joined.size();
+        while (64 * words < want)
+            words *= 2;
+        std::vector<uint64_t> bits(words, 0);
+        for (unsigned k : m_joined_hashes)
+            set_bit(bits, k);
+        m_joined.swap(bits);
+    }
+    set_bit(m_joined, h);
+    m_joined_hashes.push_back(h);
+}
+
+/* Whether `a` and `b` are in one class. The class of a term whose bit is clear in `m_joined` is its node alone, and
    that node is shared only by the terms `==` to it, which `is_equiv_core` finds without a lookup. So the pair is
-   looked up only when both hashes are in `m_joined`, and the lookup adds no node. */
+   looked up only when both bits are set, and the lookup adds no node. */
 bool equiv_manager::same_class(expr const & a, expr const & b) {
-    if (m_joined.find(hash(a)) == m_joined.end() || m_joined.find(hash(b)) == m_joined.end())
+    if (!maybe_joined(hash(a)) || !maybe_joined(hash(b)))
         return false;
     auto it_a = m_to_node.find(a);
     if (it_a == m_to_node.end())
@@ -66,17 +104,16 @@ bool equiv_manager::same_class(expr const & a, expr const & b) {
     return it_b != m_to_node.end() && find(it_a->second) == find(it_b->second);
 }
 
-/* Merge the classes of `a` and `b`. Each term of a class of more than one member already has its hash in
-   `m_joined`, so the hashes of `a` and `b` are the only ones a merge can add. They go in before the merge: an insert
-   that throws then leaves no class of more than one member without its hashes, and an extra hash costs only a
-   lookup. */
+/* Merge the classes of `a` and `b`. Each term of a class of more than one member already has its bit set in
+   `m_joined`, so the bits of `a` and `b` are the only ones a merge needs. They are recorded before the merge: a throw
+   then leaves no class of more than one member without its bits, and an extra bit costs only a lookup. */
 void equiv_manager::join(expr const & a, expr const & b) {
     node_ref r1 = find(to_node(a));
     node_ref r2 = find(to_node(b));
     if (r1 == r2)
         return;
-    m_joined.insert(hash(a));
-    m_joined.insert(hash(b));
+    record_joined(hash(a));
+    record_joined(hash(b));
     merge(r1, r2);
 }
 
