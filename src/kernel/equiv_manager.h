@@ -20,9 +20,9 @@ class equiv_manager {
 
     std::vector<node>  m_nodes;
     expr_map<node_ref> m_to_node;
-    /* The hash of each term whose class has more than one member (see `join`). The class of a term whose hash is
-       not in this set is its node alone, so `same_class` looks a pair up in `m_to_node` only when both hashes are in
-       it. */
+    /* The hash of each term whose class has more than one member, and possibly others (see `join`). The class of a
+       term whose hash is not in this set is its node alone, so `same_class` looks a pair up in `m_to_node` only when
+       both hashes are in it. */
     lean::unordered_set<unsigned> m_joined;
     bool               m_use_hash;
 

@@ -67,15 +67,17 @@ bool equiv_manager::same_class(expr const & a, expr const & b) {
 }
 
 /* Merge the classes of `a` and `b`. Each term of a class of more than one member already has its hash in
-   `m_joined`, so the hashes of `a` and `b` are the only ones a merge can add. */
+   `m_joined`, so the hashes of `a` and `b` are the only ones a merge can add. They go in before the merge: an insert
+   that throws then leaves no class of more than one member without its hashes, and an extra hash costs only a
+   lookup. */
 void equiv_manager::join(expr const & a, expr const & b) {
     node_ref r1 = find(to_node(a));
     node_ref r2 = find(to_node(b));
     if (r1 == r2)
         return;
-    merge(r1, r2);
     m_joined.insert(hash(a));
     m_joined.insert(hash(b));
+    merge(r1, r2);
 }
 
 /* The walk gives the answers of upstream's walk before #14806 with two changes. The classes are looked up before
