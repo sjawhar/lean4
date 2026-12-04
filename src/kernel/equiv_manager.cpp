@@ -53,14 +53,44 @@ auto equiv_manager::to_node(expr const & e) -> node_ref {
     return r;
 }
 
-bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
-    if (is_eqp(a, b))                      return true;
-    if (m_use_hash && hash(a) != hash(b))  return false;
-    if (is_bvar(a) && is_bvar(b))          return bvar_idx(a) == bvar_idx(b);
+/* Whether `a` and `b` are in one class. The class of a term whose hash is not in `m_joined` is its node alone, and
+   that node is shared only by the terms `==` to it, which `is_equiv_core` finds without a lookup. So the pair is
+   looked up only when both hashes are in `m_joined`, and the lookup adds no node. */
+bool equiv_manager::same_class(expr const & a, expr const & b) {
+    if (m_joined.find(hash(a)) == m_joined.end() || m_joined.find(hash(b)) == m_joined.end())
+        return false;
+    auto it_a = m_to_node.find(a);
+    if (it_a == m_to_node.end())
+        return false;
+    auto it_b = m_to_node.find(b);
+    return it_b != m_to_node.end() && find(it_a->second) == find(it_b->second);
+}
+
+/* Merge the classes of `a` and `b`. Each term of a class of more than one member already has its hash in
+   `m_joined`, so the hashes of `a` and `b` are the only ones a merge can add. */
+void equiv_manager::join(expr const & a, expr const & b) {
     node_ref r1 = find(to_node(a));
     node_ref r2 = find(to_node(b));
     if (r1 == r2)
-        return true;
+        return;
+    merge(r1, r2);
+    m_joined.insert(hash(a));
+    m_joined.insert(hash(b));
+}
+
+/* The walk gives the answers of upstream's walk before #14806 with two changes. The classes are looked up before
+   the hash test, so a pair that `is_def_eq` proved is found also when its terms hash differently. And a subterm gets
+   a node only when the walk merges it: a pair of equal hashes is first compared with `==`, which is what sharing one
+   node meant, and a pair is looked up only through `same_class`. */
+bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
+    if (is_eqp(a, b))                      return true;
+    if (is_bvar(a) && is_bvar(b))          return bvar_idx(a) == bvar_idx(b);
+    if (same_class(a, b))                  return true;
+    if (hash(a) == hash(b)) {
+        if (a == b)                        return true;
+    } else if (m_use_hash) {
+        return false;
+    }
     // fall back to structural equality
     if (a.kind() != b.kind())
         return false;
@@ -111,7 +141,7 @@ bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
         break;
     }
     if (result)
-        merge(r1, r2);
+        join(a, b);
     return result;
 }
 
@@ -120,9 +150,11 @@ bool equiv_manager::is_equiv(expr const & a, expr const & b, bool use_hash) {
     return is_equiv_core(a, b);
 }
 
+/* A pair of `==` terms already shares one node, so recording it would only add that node (`==` compares the
+   pointers and the hashes first). */
 void equiv_manager::add_equiv(expr const & e1, expr const & e2) {
-    node_ref r1 = to_node(e1);
-    node_ref r2 = to_node(e2);
-    merge(r1, r2);
+    if (e1 == e2)
+        return;
+    join(e1, e2);
 }
 }
