@@ -69,13 +69,22 @@ public def sourceStampIdentity (m : IO.FS.Metadata) : String :=
   s!"{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
     {m.statusChanged.sec} {m.statusChanged.nsec}"
 
+/--
+The source's own metadata for its usage-key stamp, if it is a regular file. A symbolic link gets
+`none`: the target's metadata cannot identify every link in its chain. Links in parent directories
+are not seen, and on Windows `symlinkMetadata` follows links.
+-/
+@[inline] public def sourceKeyMetadata? (path : FilePath) : BaseIO (Option IO.FS.Metadata) := do
+  let .ok mdata ← path.symlinkMetadata.toBaseIO | return none
+  return if mdata.type == .file then some mdata else none
+
 /-- A module's source file path plus its parsed header. -/
 public structure ModuleInput where
   path : FilePath
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
-  /-- The identity of the source file before Lake hashed it, when the usage cutoff is enabled. -/
+  /-- The source identity before hashing, if available for the usage key. -/
   srcStamp? : Option String := none
 
 /--
@@ -103,7 +112,7 @@ public structure ModulePreSetup where
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
   srcFile : FilePath
-  /-- The source identity from `ModuleInput`, which can disqualify a compile's usage key. -/
+  /-- The source identity from `ModuleInput`; without it a compile cannot write a usage key. -/
   srcStamp? : Option String := none
   isModule : Bool
   directImports : Array ModuleImport

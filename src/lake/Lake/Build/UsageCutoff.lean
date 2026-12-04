@@ -1952,8 +1952,9 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
-`usageBytes?` supplies the exact bytes already checked against the service's digest. A change to the source's
-metadata since Lake read it before hashing the source disqualifies the key, even if the old bytes were restored.
+`usageBytes?` supplies the exact bytes already checked against the service's digest. The key
+requires matching source stamps from before the source was hashed and after the compile
+(`sourceKeyMetadata?`), even if the old bytes were restored.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
@@ -1961,9 +1962,9 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
     (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
     JobM (Option ByteArray) := countedInFlight do
-  if let some stamp := presetup.srcStamp? then
-    let .ok mdata ← presetup.srcFile.metadata.toBaseIO | return none
-    unless sourceStampIdentity mdata == stamp do return none
+  let some stamp := presetup.srcStamp? | return none
+  let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
+  unless sourceStampIdentity mdata == stamp do return none
   let read := match usageBytes? with
     | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
     | none => readOwnUsage mod.usageFile
