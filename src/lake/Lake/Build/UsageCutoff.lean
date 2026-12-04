@@ -546,6 +546,15 @@ The local-input hash and the input hash (`input`, if it records one) of the comp
 public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
   return (← readUsageSidecar UsekeySidecar usekeyVersion path).map fun key => (key.localHash, key.input?)
 
+def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) :
+    JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
+  match UsageSidecar.parse? bytes with
+  | .ok (some usage) => return some (usage, digest)
+  | .ok none => return none
+  | .error e =>
+    logWarning s!"{path}: {e}"
+    return none
+
 /--
 Reads a module's own `.usage` as `readUsageSidecar` does, but parses it on every read and keeps no parse: only the
 module's own checks read all of it, and its importers read its `.usekey` instead (`importUsage?`). Returns it with
@@ -554,12 +563,7 @@ the digest of its bytes.
 def readOwnUsage (path : FilePath) (expected? : Option ModuleUsage.Digest := none) :
     JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
   let some (bytes, digest, _) ← readSidecarBytes? path expected? | return none
-  match UsageSidecar.parse? bytes with
-  | .ok (some usage) => return some (usage, digest)
-  | .ok none => return none
-  | .error e =>
-    logWarning s!"{path}: {e}"
-    return none
+  parseUsageBytes path bytes digest
 
 /-- A run of a `JobM` action on its own: the entries it logged, and its value or the position in those entries of the
 error it threw. -/
@@ -1948,13 +1952,22 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+`usageBytes?` supplies the exact bytes already checked against the service's digest. A change to the source's
+metadata since Lake read it before hashing the source disqualifies the key, even if the old bytes were restored.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
-  let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    JobM (Option ByteArray) := countedInFlight do
+  if let some stamp := presetup.srcStamp? then
+    let .ok mdata ← presetup.srcFile.metadata.toBaseIO | return none
+    unless sourceStampIdentity mdata == stamp do return none
+  let read := match usageBytes? with
+    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage mod.usageFile
+  let some (usage, usageDigest) ← read | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts

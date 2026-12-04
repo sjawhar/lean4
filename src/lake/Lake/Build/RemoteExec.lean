@@ -501,8 +501,8 @@ public def recordUnavailableFailure : JobM Unit := do
 
 /-- One line of `LAKE_REMOTE_EXEC_LOG` but its `kind`, `target` and times (see `appendRemoteLog`). -/
 public structure RemoteOutcome where
-  /-- `cached`, `executed`, `local-cache`, `local`, `toolchain-mismatch`, `bucket`, `import-failed`,
-  `timeout`, `oom`, `disk-limit` or `error`. -/
+  /-- `cached`, `executed`, `local-cache`, `kept`, `local`, `toolchain-mismatch`, `bucket`,
+  `import-failed`, `timeout`, `oom`, `disk-limit` or `error`. -/
   result : String
   action? : Option String := none
   outputs? : Option (Array (String × RemoteExec.Digest)) := none
@@ -554,8 +554,8 @@ public def ofError (e : RemoteExec.Error) : RemoteOutcome :=
   | .diskLimit => killed "disk-limit"
   | _ => error e.codeText
 
-/-- The line of outputs found without a compile (`local-cache`, `bucket`), with the action and
-outputs of their service record, if any. -/
+/-- The line of outputs found without a compile (`local-cache`, `bucket`, `kept`), with the action
+and outputs of their service record, if any. This can be the action of an older input. -/
 public def ofRecord (result : String) (record? : Option RemoteExec.Record) : RemoteOutcome where
   result
   action? := record?.bind fun r => if r.action.isEmpty then none else some r.action
@@ -584,6 +584,7 @@ builtin_initialize remoteLogLock : Std.Mutex Unit ← Std.Mutex.new ()
 Appends one line to the log at `path` (`LAKE_REMOTE_EXEC_LOG`): a JSON object with every field, `null`
 for a field with no value; `wallMs` runs from `start` to now. Jobs write their lines at once, so each
 line goes out under a process-wide lock, as one write of the line and its newline.
+`kept` rows describe the outputs' original service action, when there is one.
 -/
 public def appendRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
     (o : RemoteOutcome) : IO Unit := do
@@ -772,6 +773,10 @@ public def recordRemoteModule (cached : Bool) : JobM Unit := do
 /-- Records one Lean module that the fallback `local` compiled on this machine. -/
 public def recordRemoteLocal : JobM Unit := do
   (← getRemoteStats).modify (·.addLeanLocal)
+
+/-- Records one Lean module kept by the usage cutoff or the kept-module checker. -/
+public def recordRemoteKept : JobM Unit := do
+  (← getRemoteStats).modify (·.addKept)
 
 /-- Records one result of the service for a C object or a shared library. -/
 public def recordRemoteNative (cached : Bool) : JobM Unit := do
@@ -1000,6 +1005,11 @@ with no record that goes to the service in its own job is not promoted here (`Na
 writes its trace, and its Lake cache entry and its `-o` entry where it writes them, under the hash of its inputs after
 the promotion, which the next build computes from the files (`Module.retrace`, `NativeAction.retrace`). Another job of
 the build that took the hash of an output before its promotion keeps that hash.
+
+With the usage cutoff on, a module promotion records usage just as a module's own service compile
+does. If it takes the source by path, Lake uses the outputs only in this build and does not leave a
+trace, cache mapping, usage-index entry or archive for them. A usage keep of outputs already made
+by the service preserves their original record, so their importers need no promotion.
 
 Where the input's package writes the artifact cache, a promotion holds the input lock of its input (`acquireInputLock?`,
 under the hash from before the promotion of the input's own inputs, as a module's build takes it) over its run, the
@@ -1377,6 +1387,21 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
     return .error e
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
+/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can replace an inline source with its path
+without rebuilding the request or promoting its inputs again. -/
+def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
+    (retryInvalid? : Option (Json → JobM (Option Json))) :
+    JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
+  let epoch ← remoteEpoch
+  let answer ← runAction s epoch params lost
+  if let some retry := retryInvalid? then
+    if let .error e := answer then
+      if e.code == .invalid then
+        if let some params ← retry params then
+          let epoch ← remoteEpoch
+          return (epoch, ← runAction s epoch params lost)
+  return (epoch, answer)
+
 /--
 Sends the `run` request that `build` makes (its params, and each input that it takes by digest with the local path of
 the native artifact of this process that made it), and returns the answer with `remoteEpoch`, read before the request
@@ -1385,20 +1410,19 @@ was sent. When the answer is `UNAVAILABLE` with `missing` naming one of those di
 again (`remakeLost`), which is sent once more; that answer is the result.
 -/
 public partial def runRetryingLost (s : RemoteSession)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
+    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
+    (retryInvalid? : Option (Json → JobM (Option Json)) := none) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
     | .error e => return .error e
-  let epoch ← remoteEpoch
-  let r ← runAction s epoch params (lost := byDigest.map (·.1))
+  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
   let lost := lostInputs r byDigest
   if lost.isEmpty then return .ok (epoch, r)
   let (params, _) ← match ← remakeLost s lost build with
     | .ok r => pure r
     | .error e => return .error e
-  let epoch ← remoteEpoch
-  return .ok (epoch, ← runAction s epoch params)
+  return .ok (← runPreparedAction s params #[] retryInvalid?)
 
 /-- Runs once more each native action that made a `lost` input of a request (`rerunLostBlob`), then makes the request
 again with `build`. -/
@@ -1428,7 +1452,8 @@ is taken after `build`, which promotes the request's inputs, and released while 
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α)) :
+    (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
+    (retryInvalid? : Option (Json → JobM (Option Json)) := none) :
     JobM (Except PromotionError α) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
@@ -1444,8 +1469,9 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     if let some l ← held.swap none then l.release
   try
     if let some a ← lock then return .ok a
-    let mut epoch ← remoteEpoch
-    let mut answer ← runAction s epoch params (lost := byDigest.map (·.1))
+    let (firstEpoch, firstAnswer) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+    let mut epoch := firstEpoch
+    let mut answer := firstAnswer
     let lost := lostInputs answer byDigest
     unless lost.isEmpty do
       unlock
@@ -1453,8 +1479,9 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
         | .ok r => pure r
         | .error e => return .error e
       if let some a ← lock then return .ok a
-      epoch ← remoteEpoch
-      answer ← runAction s epoch params
+      let (nextEpoch, nextAnswer) ← runPreparedAction s params #[] retryInvalid?
+      epoch := nextEpoch
+      answer := nextAnswer
     let result ← match answer with
       | .ok r => pure r
       | .error e => return .error (.ofError e epoch (msg s!"the build service's run failed: {e.message}"))
