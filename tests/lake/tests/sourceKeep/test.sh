@@ -247,11 +247,14 @@ k15() {
   build_edit T.A
   check_keep
   check_no_build A
-  local input local_hash mod restored
+  local input local_hash mod restored usage_entry=
   input=$(json_field depHash < "$LIB/B.trace")
   local_hash=$(json_field localHash < "$LIB/B.trace")
   check test -s "$LAKE_CACHE_DIR/outputs/test/$input.json"
-  check compgen -G "$LAKE_CACHE_DIR/usage-index/test/$local_hash/*.json"
+  for usage_entry in "$LAKE_CACHE_DIR/usage-index/test/$local_hash"/*.json; do
+    if [[ -f "$usage_entry" ]]; then break; fi
+  done
+  check test -f "$usage_entry"
   compare_fresh T.A
   mkdir "$CASE/restored"
   cp -r T lakefile.toml Check.lean "$CASE/restored/"
