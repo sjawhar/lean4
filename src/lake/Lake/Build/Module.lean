@@ -2996,9 +2996,12 @@ A kept module's outputs go through `keepOutputs?`, as a usage skip's do, and its
 is rewritten with the new local and input hashes (`Module.rebindSourceRecords`), its records are cached again, and its
 trace is written with the new input, the saved outputs, log and service record: the module is then what a compile of
 the new text would leave. With `LAKE_USAGE_CUTOFF_TRACE=1`, logs `source keep: decision <module> <kept | reason>` for
-every source edit that reaches the verdict. `none`, and the caller decides as it does without this keep, where the
-outputs are not kept, under `--no-build`, which writes nothing and keeps nothing, and where the file system gives no
-stamp of the source (Windows), which leaves no way to tell the file the decision read from one written over it.
+every source edit that reaches the verdict. For a stale saved trace that Lake can parse, a missing or unusable source
+hash or a missing local hash gives `no-record` unless the source or local inputs are known to be unchanged.
+A malformed `source` or `localHash` field invalidates the trace. Lake logs no source decision if the trace is missing
+or invalid, or under `--no-build`.
+Returns `none` when outputs are not kept, under `--no-build`, and when the file system gives no stamp of the source
+(Windows), which leaves no way to tell the file the decision read from one written over it.
 -/
 def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (hashes : ContentHashes) :
@@ -3006,8 +3009,11 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
   if ← getNoBuild then return none
   let some stamp := presetup.srcStamp? | return none
   let .ok data := savedTrace | return none
-  let some oldLocal := data.localHash? | return none
-  if oldLocal == presetup.localTrace.hash then return none
+  if let some oldLocal := data.localHash? then
+    if oldLocal == presetup.localTrace.hash then return none
+  else
+    if data.depHash == depTrace.hash then return none
+    unless (← logsUsageCutoffRecords) do return none
   -- the source among the trace's top-level inputs by the caption `recFetchInput` gives it, and only where one input
   -- has it: a service mode's timeout rule appends an input (`RemoteSession.mixTimeout`), so no fixed distance from
   -- the end of the inputs names the source. A nested input serializes as its own inputs, never as a hash. A trace with
@@ -3018,8 +3024,17 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     | #[src] => (fromJson? (α := Hash) src).toOption
     | #[] => data.source?.bind fun (path, hash) => if path == srcPath then some hash else none
     | _ => none
-  let some oldSource := oldSource? | return none
+  let logDecision (reason : String) : JobM PUnit := do
+    -- Without a local hash, the guard above already checked the trace flag.
+    if data.localHash?.isSome then
+      unless (← logsUsageCutoffRecords) do return
+    logVerbose s!"source keep: decision {mod.name} {reason}"
+  let noRecord : JobM (Option ModuleOutputArtifacts) := do
+    if data.depHash != depTrace.hash then logDecision "no-record"
+    return none
+  let some oldSource := oldSource? | noRecord
   if oldSource == presetup.srcHash then return none
+  let some oldLocal := data.localHash? | noRecord
   let keep : ExceptT String JobM ModuleOutputArtifacts := do
     unless presetup.localHashWithSource? oldSource == some oldLocal do
       throwThe String "changed non-source inputs"
@@ -3057,10 +3072,10 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     return arts
   match ← keep.run with
   | .error reason =>
-    if ← logsUsageCutoffRecords then logVerbose s!"source keep: decision {mod.name} {reason}"
+    logDecision reason
     return none
   | .ok arts =>
-    if ← logsUsageCutoffRecords then logVerbose s!"source keep: decision {mod.name} kept"
+    logDecision "kept"
     updateAction .replay
     data.log.replay
     return some arts

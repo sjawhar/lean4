@@ -273,7 +273,7 @@ k15() {
 }
 
 keep_after_restore() {
-  local kind=$1 ir=.lake/build/ir/T
+  local kind=$1 source_record=${2:-present} ir=.lake/build/ir/T
   keep_fixture
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   unset LAKE_REMOTE_CACHE
@@ -331,12 +331,31 @@ PY
   fi
   check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
   check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
+  if [[ $source_record == missing ]]; then
+    "$PYTHON" - "$LIB/B.trace" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+trace = json.loads(p.read_text())
+assert trace['localHash'] and not trace['inputs']
+del trace['source']
+p.write_text(json.dumps(trace))
+PY
+  fi
 
   # This cache was populated only for the original text.
   replace_once T/B.lean '-- red' '-- tan'
   build_edit T.A
   check test "$BUILD_RC" = 0
-  check_keep
+  if [[ $source_record == missing ]]; then
+    check_action Built
+    check test "$(grep -Eo 'source keep: decision T\.B .*' "$CASE/edit.log" || true)" \
+      = 'source keep: decision T.B no-record'
+  else
+    check_keep
+  fi
   check_no_build A
   check_answer 7
   compare_fresh T.A
@@ -537,6 +556,7 @@ run_row K-13 k13
 run_stamp_row K-14 k14
 run_row K-15 k15
 run_stamp_row keep-after-cache-restore keep_after_restore files
+run_stamp_row keep-after-cache-restore-no-source-record keep_after_restore files missing
 run_stamp_row keep-after-mapped-archive-restore keep_after_restore mapped-archive
 run_stamp_row keep-after-packed-archive-restore keep_after_restore packed-archive
 run_row K-16 trivia_edit '-- red' '-- tan'
