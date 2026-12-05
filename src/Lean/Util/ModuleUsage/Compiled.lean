@@ -312,7 +312,7 @@ structure LocalCompiled where
 def LocalCompiled.ofEnv (env : Environment) : LocalCompiled :=
   -- `getDecls` lists the module's IR declarations newest first; every entry is kept, in that order.
   { ir := (IR.getDecls env).foldl (init := {}) fun m d => m.alter d.name fun o => some ((o.getD #[]).push d)
-    insts := (Meta.instanceExtension.ext.getState env).newEntries.foldr (init := {}) fun e m =>
+    insts := (Meta.instanceExtension.ext.getStateRaw env).newEntries.foldr (init := {}) fun e m =>
       match e with
       | .global a | .scoped _ a => match a.globalName? with
         | some n => m.alter n fun o => some ((o.getD #[]).push e)
@@ -373,7 +373,7 @@ reducibility core extension (local and scoped reducibility live in `reducibility
 (`@[tagged_return]` changes only the declaration's own impure signature and IR, which `entriesEnc` covers.) -/
 def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
   let insts := lc.insts.getD x #[]
-  let red := (reducibilityCoreExt.getState (asyncDecl := x) env).find? x |>.getD .semireducible
+  let red := (reducibilityCoreExt.getStateRaw (asyncDecl := x) env).find? x |>.getD .semireducible
   let s := s.opt (getImplementedBy? env x) CEnc.decl
     |>.opt (getExternAttrData? env x) (fun s d => { s with e := externEnc s.e d })
     |>.bool (isNoncomputable env x)
@@ -426,11 +426,11 @@ def ctorLayoutEnc (s : CEnc) (l : LCNF.CtorLayout) : CEnc :=
 /-- The names of the current module with compiled entries. -/
 def compiledNames (env : Environment) (lc : LocalCompiled) : NameSet :=
   let s : NameSet := lc.ir.fold (fun s n _ => s.insert n) {}
-  let s := (LCNF.baseExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.monoExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.impureSigExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.specExtension.getState env).specInfo.foldl (fun s n _ => s.insert n) s
-  (LCNF.UnreachableBranches.functionSummariesExt.getState env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.baseExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.monoExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.impureSigExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.specExtension.getStateRaw env).specInfo.foldl (fun s n _ => s.insert n) s
+  (LCNF.UnreachableBranches.functionSummariesExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
 
 /-- The current module's compiled entries for `x`, which importers inline, specialize or call: its LCNF base
 and mono declarations, impure signature, IR declarations, specialization info and dead-branch summary, and the
@@ -439,13 +439,13 @@ trivial-structure info, impure trivial-structure info, IR type and constructor l
 type). The caches are computed with `Meta` at default transparency, so the module's local reducibility can change
 them. -/
 def entriesEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
-  let s := s.opt ((LCNF.baseExt.getState env).find? x) LCNFEnc.decl
-  let s := s.opt ((LCNF.monoExt.getState env).find? x) LCNFEnc.decl
-  let s := s.opt ((LCNF.impureSigExt.getState env).find? x) LCNFEnc.signature
+  let s := s.opt ((LCNF.baseExt.getStateRaw env).find? x) LCNFEnc.decl
+  let s := s.opt ((LCNF.monoExt.getStateRaw env).find? x) LCNFEnc.decl
+  let s := s.opt ((LCNF.impureSigExt.getStateRaw env).find? x) LCNFEnc.signature
   let ds := lc.ir.getD x #[]
   let s := ds.foldl IREnc.decl (s.nat ds.size)
-  let s := s.opt ((LCNF.specExtension.getState env).specInfo.find? x) specEntryEnc
-  let s := s.opt ((LCNF.UnreachableBranches.functionSummariesExt.getState env).find? x) summaryEnc
+  let s := s.opt ((LCNF.specExtension.getStateRaw env).specInfo.find? x) specEntryEnc
+  let s := s.opt ((LCNF.UnreachableBranches.functionSummariesExt.getStateRaw env).find? x) summaryEnc
   let s := s.opt (LCNF.findTrivialStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findTrivialImpureStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findImpureType? env x) CEnc.ty

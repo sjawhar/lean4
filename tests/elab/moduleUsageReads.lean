@@ -2,17 +2,21 @@ import Lean
 /-!
 LINUX-2693: compile real non-module-system imports with `--usage`, compare each imported-read
 record with its provider's own record, check public callbacks that read imported state without
-getters, and round-trip structural digests (including thunks, tasks and refs) through `.olean`.
+getters, round-trip scalar/deferred digests, and preserve serializable references with an unvouched fallback.
 All generated files live in a private temporary directory.
 
 The v15 JSON contract used here has flat rows, with the digest last:
 `found`: module/name/digest; `readDecls`: extension/module/name/digest;
 `readModules`: extension/module/digest; `readScopes`: extension/namespace/digest;
 `readStates`: extension/digest; `readInstances`: class/digest.
+`readHeaders`: module/header digest, independently of ordinary all-constant observations.
 Own rows are `extDecls`: extension/name/digest; `extMods`: extension/digest;
 `extScopes`: extension/namespace/digest; `extInsts`: class/digest.
-`foundAll` is null when unused, otherwise the digest of import-order module/digest pairs.
-The closure-valued records use that same pair encoding, restricted to modules with entries.
+`ownTheorems` holds exact, non-Merkle theorem kernel digests, including proof annotations.
+Theorem `found` rows combine semantic `own` and exact data; names in `used` keep the semantic rule.
+`foundAll` is null when unused, otherwise the digest of import-order module/observation pairs.
+Each module observation combines moduleDigest with ownTheorems when that table is nonempty.
+The other closure-valued records use the same pair encoding, restricted to modules with entries.
 -/
 open Lean ModuleUsage
 
@@ -58,6 +62,28 @@ def pairDigest (pairs : Array (Name × Json)) : IO Json := do
 def checkEqual (actual expected : Json) (label : String) : IO Unit :=
   require (actual == expected) s!"{label}: expected {expected.compress}, got {actual.compress}"
 
+def decodeName (j : Json) : IO Name := do
+  (← IO.ofExcept j.getArr?).foldlM (init := Name.anonymous) fun n c => do
+    match c with
+    | .str s => return n.str s
+    | _ => return n.num (← IO.ofExcept (fromJson? c))
+
+def decodeDigest (j : Json) : IO Digest := do
+  let s ← IO.ofExcept j.getStr?
+  let some d := Digest.ofHex? s | throw <| IO.userError s!"invalid digest {s}"
+  return d
+
+def theoremObservation (semantic exact : Json) : IO Json := do
+  return toJson <| (({} : Enc).digest (← decodeDigest semantic) |>.digest (← decodeDigest exact)).finish.hex
+
+def moduleObservation (j : Json) : IO Json := do
+  let semantic ← field j "moduleDigest"
+  let exact ← rows j "ownTheorems" 2
+  if exact.isEmpty then return semantic
+  let mut e := ({} : Enc).digest (← decodeDigest semantic) |>.nat exact.size
+  for row in exact do e := e.name (← decodeName row[0]!) |>.digest (← decodeDigest row[1]!)
+  return toJson e.finish.hex
+
 def attrs : String := r##"import Lean
 open Lean
 initialize declExt : MapDeclarationExtension Nat ← mkMapDeclarationExtension `declExt
@@ -78,6 +104,12 @@ initialize scopeExt : SimpleScopedEnvExtension Nat (Array Nat) ←
     name := `scopeExt
     initial := #[]
     addEntry := fun s n => s.push n
+  }
+initialize refScopeExt : SimpleScopedEnvExtension (Option (IO.Ref Nat)) (Array (Option (IO.Ref Nat))) ←
+  registerSimpleScopedEnvExtension {
+    name := `refScopeExt
+    initial := #[]
+    addEntry := fun s value => s.push value
   }
 initialize callbackExt : PersistentEnvExtension Nat Nat Nat ← registerPersistentEnvExtension {
   name := `callbackExt
@@ -128,18 +160,23 @@ def makePayload : IO Payload := do
     task := Task.spawn fun _ => (token.1, "task")
     ref
   }
+def plainPayload (p : Payload) :=
+  (p.string, p.name, p.nat, p.array, p.bytes, p.scalars, p.expr, p.thunk, p.task)
+def payloadDigestJson {α : Type} (value : α) : Json :=
+  toJson ((ModuleUsage.objDigest value).map (·.hex))
 def payloadDigests (p : Payload) : Json := Json.mkObj [
-  ("string", toJson (ModuleUsage.objDigest p.string).hex),
-  ("name", toJson (ModuleUsage.objDigest p.name).hex),
-  ("nat", toJson (ModuleUsage.objDigest p.nat).hex),
-  ("array", toJson (ModuleUsage.objDigest p.array).hex),
-  ("bytes", toJson (ModuleUsage.objDigest p.bytes).hex),
-  ("scalars", toJson (ModuleUsage.objDigest p.scalars).hex),
-  ("expr", toJson (ModuleUsage.objDigest p.expr).hex),
-  ("thunk", toJson (ModuleUsage.objDigest p.thunk).hex),
-  ("task", toJson (ModuleUsage.objDigest p.task).hex),
-  ("ref", toJson (ModuleUsage.objDigest p.ref).hex),
-  ("nested", toJson (ModuleUsage.objDigest p).hex)]
+  ("string", payloadDigestJson p.string),
+  ("name", payloadDigestJson p.name),
+  ("nat", payloadDigestJson p.nat),
+  ("array", payloadDigestJson p.array),
+  ("bytes", payloadDigestJson p.bytes),
+  ("scalars", payloadDigestJson p.scalars),
+  ("expr", payloadDigestJson p.expr),
+  ("thunk", payloadDigestJson p.thunk),
+  ("task", payloadDigestJson p.task),
+  ("ref", payloadDigestJson p.ref),
+  ("nested", payloadDigestJson (plainPayload p)),
+  ("withRef", payloadDigestJson p)]
 def checkChanges (p : Payload) : IO Bool := do
   let d {α : Type} (value : α) := ModuleUsage.objDigest value
   let token ← p.ref.get
@@ -159,9 +196,13 @@ def checkChanges (p : Payload) : IO Bool := do
     d p.scalars != d { p.scalars with flag := false } &&
     d p.scalars != d { p.scalars with tail := 198 } &&
     d p.expr != d (mkLambda `y .default (mkConst ``Nat) (.bvar 0)) &&
-    d p.thunk != d changedThunk && d p != d { p with thunk := changedThunk } &&
-    d p.task != d changedTask && d p != d { p with task := changedTask } &&
-    d p.ref != d changedRef && d p != d { p with ref := changedRef }
+    d p.thunk != d changedThunk &&
+      d (plainPayload p) != d (plainPayload { p with thunk := changedThunk }) &&
+    d p.task != d changedTask &&
+      d (plainPayload p) != d (plainPayload { p with task := changedTask }) &&
+    d p.ref == none && d changedRef == none && d p == none &&
+    d { p with ref := changedRef } == none &&
+    d (Thunk.mk fun _ => p.ref) == none && d (Task.spawn fun _ => p.ref) == none
 "##
 
 def provider : String := r##"import Attr
@@ -188,13 +229,16 @@ run_cmd do
   modifyEnv fun env => declExt.insert env `f 19
   modifyEnv fun env => stateExt.addEntry env 11
   modifyEnv fun env => scopeExt.addScopedEntry env `FixtureScope 17
+  let reference ← IO.mkRef 0
+  modifyEnv fun env => refScopeExt.addScopedEntry env `ReferenceScope (some reference)
+  modifyEnv fun env => refScopeExt.addScopedEntry env `PlainScope none
   modifyEnv fun env => callbackExt.addEntry env 13
-  let p ← liftIO makePayload
-  let independent ← liftIO makePayload
+  let p ← makePayload
+  let independent ← makePayload
   unless payloadDigests p == payloadDigests independent do
     throwError "independently allocated equal payloads have different digests"
-  unless ← liftIO <| checkChanges p do throwError "object digest ignores a changed field"
-  liftIO <| IO.FS.writeFile "A.objects.json" (payloadDigests p).compress
+  unless ← checkChanges p do throwError "object digest ignores a changed field"
+  IO.FS.writeFile "A.objects.json" (payloadDigests p).compress
   modifyEnv fun env => payloadExt.addEntry env p
 "##
 
@@ -215,6 +259,7 @@ def importer (body : String) : String := "import A\nopen Lean\n" ++ body
 
 def noCoarse (j : Json) : IO Unit := do
   checkEqual (← field j "foundAll") .null "unexpected all-declaration read"
+  checkEqual (← field j "readHeaders") (.arr #[]) "unexpected imported-header read"
   let states ← rows j "readStates" 2
   absent states #[name `Lean.Meta.instanceExtension]
   absent states #[name `Lean.classExtension]
@@ -231,16 +276,25 @@ def noCoarse (j : Json) : IO Unit := do
   let mods ← rows a "extMods" 2
   let scopes ← rows a "extScopes" 3
   let insts ← rows a "extInsts" 2
-  let aDigest ← field a "moduleDigest"
   let docExt := name `Lean.docStringExt
   let matcherExt := name `Lean.Meta.Match.Extension.extension
 
-  -- Import setup and audited output probes must not manufacture reads without user callbacks.
-  let _ ← compile dir "Trivial" "import Lean\n"
+  -- Only the real header diagnostic reads an import in an otherwise trivial compile.
+  let trivialProvider ← compile dir "Trivial" "import Lean\n"
   let trivial ← compile dir "B" "import Trivial\n"
   checkEqual (← field trivial "foundAll") .null "trivial importer foundAll"
-  for key in ["readDecls", "readModules", "readScopes", "readStates", "readInstances"] do
+  for key in ["readDecls", "readHeaders", "readScopes", "readInstances"] do
     checkEqual (← field trivial key) (.arr #[]) s!"trivial importer {key}"
+  -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
+  -- it runs read the linter sets and the missing-docs table: no other state, so import and `writeUsage` record none.
+  let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
+    `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt]
+  for row in (← rows trivial "readStates" 2) do
+    require (eoiStates.any (name · == row[0]!)) s!"trivial importer reads state {row[0]!.compress}"
+  let deprecatedDigest ← lookup (← rows trivialProvider "extMods" 2) #[name `Lean.deprecatedModuleExt]
+  checkEqual (← field trivial "readModules")
+    (.arr #[.arr #[name `Lean.deprecatedModuleExt, name `Trivial, deprecatedDigest]])
+    "only the imported-module deprecation check reads trivial imported data"
 
   -- K1: two cache hits by computed name have one kernel-data record, not a term use.
   let found ← compile dir "B" <| importer r##"run_cmd do
@@ -273,7 +327,23 @@ def noCoarse (j : Json) : IO Unit := do
 "##
   let attr ← IO.ofExcept <| Json.parse (← IO.FS.readFile (dir / "Attr.usage"))
   checkEqual (← field folded "foundAll")
-    (← pairDigest #[(`Attr, ← field attr "moduleDigest"), (`A, aDigest)]) "K3 closure digest"
+    (← pairDigest #[(`Attr, ← moduleObservation attr), (`A, ← moduleObservation a)]) "K3 closure digest"
+  checkEqual (← field folded "readHeaders") (.arr #[]) "ordinary folds do not observe headers"
+
+  let headers ← compile dir "B" <| importer r##"run_cmd do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let data := env.header.moduleData[i.toNat]!
+  let e := ({} : ModuleUsage.Enc).bool data.isModule |>.array data.imports fun e imp =>
+    e.name imp.module |>.bool imp.importAll |>.bool imp.isExported |>.bool imp.isMeta
+  let e := data.constNames.foldl (fun (e : ModuleUsage.Enc) n => e.u8 1 |>.name n) e
+  let digest := (e.u8 0 |>.array data.extraConstNames fun e n => e.name n).finish
+  IO.FS.writeFile "A.header" digest.hex
+"##
+  checkEqual (← lookup (← rows headers "readHeaders" 2) #[name `A])
+    (← field a "headerDigest") "header observation matches provider"
+  checkEqual (.str (← IO.FS.readFile (dir / "A.header"))) (← field a "headerDigest")
+    "header digest matches deserialized imports and name-array order"
 
   -- K4: hit and miss are keyed by the extension and defining module, not just the name.
   let byDecl ← compile dir "B" <| importer r##"run_cmd do
@@ -284,7 +354,7 @@ def noCoarse (j : Json) : IO Unit := do
   unless (declExt.find? env `g).isNone && (declExt.find? env `matcher).isNone do
     throwError "missing-entry lookup returned a value"
   let some ranges ← findDeclarationRanges? `f | throwError "missing declaration range"
-  unless ranges.range.pos.line == 5 do throwError "wrong declaration range"
+  unless ranges.selectionRange.pos.line == 5 do throwError "wrong declaration range"
   unless (getStructureInfo? env `Shape).any (fun info => info.getProjFn? 0 == some `Shape.field) do
     throwError "wrong imported structure information"
 "##
@@ -299,6 +369,7 @@ def noCoarse (j : Json) : IO Unit := do
   checkEqual (← lookup structReads #[name `A, name `Shape])
     (← lookup own #[name `Shape]) "digested per-declaration K1"
   noCoarse byDecl
+  checkEqual (← field byDecl "noskip") (.bool false) "unread reference-bearing exports do not disable cutoff"
 
   -- K5: compare the importer's load-time digest with the provider's private-level entries.
   let byModule ← compile dir "B" <| importer r##"run_cmd do
@@ -309,7 +380,7 @@ def noCoarse (j : Json) : IO Unit := do
   unless matchers.any (·.name == `matcher.match_1) do
     throwError "missing imported matcher entry"
   let some docs := getModuleDoc? env `A | throwError "missing module docs"
-  unless docs.size == 1 && docs[0]!.doc.contains "Provider module documentation." do
+  unless docs.size == 1 && docs.all (·.doc.contains "Provider module documentation.") do
     throwError "wrong module docs"
 "##
   let rm ← rows byModule "readModules" 3
@@ -432,28 +503,98 @@ run_cmd Elab.Command.liftTermElabM do
   noCoarse byClass
 
   -- A's entry is deserialized data, not a call to a definition that recreates it in B.
-  let _ ← compile dir "B" <| importer r##"run_cmd do
+  let withReference ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
   let some i := env.getModuleIdx? `A | throwError "missing A module"
   let #[p] := payloadExt.getModuleEntries env i | throwError "wrong payload count"
-  let independent ← liftIO makePayload
+  let independent ← makePayload
   unless p.string == independent.string && p.name == independent.name &&
       p.nat == independent.nat && p.array == independent.array &&
       p.bytes == independent.bytes && p.scalars.wide == independent.scalars.wide &&
       p.expr == independent.expr && p.thunk.get == (23, "thunk") &&
       p.task.get == (23, "task") && (← p.ref.get) == (23, "ref") do
     throwError "loaded payload changed value"
-  unless ← liftIO <| checkChanges p do throwError "loaded object digest ignores changed data"
+  unless ← checkChanges p do throwError "loaded object digest ignores changed data"
   let spare := p.array.foldl (fun a x => a.push x) (Array.mkEmpty 64)
   let spareBytes := p.bytes.data.foldl (fun a x => a.push x) (ByteArray.emptyWithCapacity 64)
   unless ModuleUsage.objDigest p.array == ModuleUsage.objDigest spare &&
       ModuleUsage.objDigest p.bytes == ModuleUsage.objDigest spareBytes do
     throwError "object digest includes spare capacity"
-  let before ← liftIO <| IO.FS.readFile "A.objects.json"
+  let before ← IO.FS.readFile "A.objects.json"
   let rebuilt := (payloadDigests independent).compress
   let loaded := (payloadDigests p).compress
   unless loaded == before && loaded == rebuilt do
     throwError "object digests differ across .olean serialization: {before} / {loaded} / {rebuilt}"
 "##
+  checkEqual (← field withReference "noskip") (.bool true) "reference-bearing module read is unvouched"
+  checkEqual (← lookup mods #[name `payloadExt]) (toJson unvouchedDigest.hex)
+    "provider marker for a serializable reference"
+
+  for body in [
+      "run_cmd do\n  unless (payloadExt.getState (← getEnv)).size == 1 do throwError \"wrong payload state\"\n",
+      "run_cmd do\n  let state := payloadExt.toEnvExtension.getState (← getEnv)\n  unless state.importedEntriesRaw.any (fun es => !es.isEmpty) do throwError \"missing wrapper entries\"\n",
+      "run_cmd modifyEnv fun env => refScopeExt.activateScoped env `ReferenceScope\n",
+      "run_cmd do\n  let env ← getEnv\n  let some i := env.getModuleIdx? `A | throwError \"missing A\"\n  unless !env.header.moduleData[i.toNat]!.entries.isEmpty do throwError \"missing module entries\"\n"] do
+    let usage ← compile dir "B" <| importer body
+    checkEqual (← field usage "noskip") (.bool true) "selected reference-bearing observation is unvouched"
+  let plain ← compile dir "B" <| importer
+    "run_cmd modifyEnv fun env => refScopeExt.activateScoped env `PlainScope\n"
+  checkEqual (← field plain "noskip") (.bool false) "unread reference in another namespace does not disable cutoff"
+
+/-- Controlled proof annotations must affect exact observations, not semantic own. -/
+def theoremProvider (binder kind : String) (marker : Nat) : String :=
+  (r##"import Lean
+open Lean
+run_cmd Lean.Elab.Command.liftCoreM do
+  let value := mkLambda `BINDER .KIND (mkConst ``Nat) (mkConst ``True.intro)
+  let value := mkMData (({} : KVMap).setNat `observation MARKER) value
+  addDecl <| .thmDecl {
+    name := `observed
+    levelParams := []
+    type := mkForall `n .default (mkConst ``Nat) (mkConst ``True)
+    value
+  }
+"##).replace "BINDER" binder |>.replace "KIND" kind |>.replace "MARKER" (toString marker)
+
+def theoremReader : String := r##"open Lean
+run_cmd do
+  let n := Name.str .anonymous ("observ" ++ "ed")
+  let some ci := (← getEnv).find? n | throwError "missing observed theorem"
+  let .thmInfo info := ci | throwError "expected a theorem"
+  let .mdata data (.lam binder _ _ kind) := info.value | throwError "missing proof annotations"
+  logInfo s!"proof annotation: {binder}, implicit={kind.isImplicit}, marker={data.getNat `observation}"
+  let some exact := ModuleUsage.objDigest ci | throwError "unexpected reference in theorem data"
+  IO.FS.writeFile "loaded.theorem" exact.hex
+"##
+
+#eval show IO Unit from IO.FS.withTempDir fun dir => do
+  let a0 ← compile dir "ProofA" (theoremProvider "left" "default" 0)
+  let semantic ← lookup (← rows a0 "own" 2) #[name `observed]
+  let initialExact ← lookup (← rows a0 "ownTheorems" 2) #[name `observed]
+  let mut previous := initialExact
+  for (binder, kind, marker) in [("left", "default", 0), ("right", "default", 0),
+      ("right", "implicit", 0), ("right", "implicit", 1)] do
+    let a ← compile dir "ProofA" (theoremProvider binder kind marker)
+    checkEqual (← lookup (← rows a "own" 2) #[name `observed]) semantic "semantic theorem own"
+    let exact ← lookup (← rows a "ownTheorems" 2) #[name `observed]
+    if binder != "left" then
+      require (exact != previous) "exact theorem digest ignored a changed proof annotation"
+    previous := exact
+    let b ← compile dir "ProofB" ("import ProofA\n" ++ theoremReader)
+    checkEqual (← lookup (← rows b "found" 3) #[name `ProofA, name `observed])
+      (← theoremObservation semantic exact) "K1 combined theorem observation"
+    checkEqual (.str (← IO.FS.readFile (dir / "loaded.theorem"))) exact "loaded exact theorem digest"
+    let folded ← compile dir "ProofB" r##"import ProofA
+open Lean
+run_cmd do
+  let n := Name.str .anonymous ("observ" ++ "ed")
+  let seen := (← getEnv).constants.fold (init := false) fun seen k _ => seen || k == n
+  unless seen do throwError "fold missed observed"
+"##
+    checkEqual (← field folded "foundAll")
+      (← pairDigest #[(`ProofA, ← moduleObservation a)]) "K3 exact theorem observation"
+  -- Spec v8 intentionally leaves proof annotations semantic for names also held by terms.
+  let used ← compile dir "ProofB" ("import ProofA\nexample : Nat → True := observed\n" ++ theoremReader)
+  absent (← rows used "found" 3) #[name `ProofA, name `observed]
 
 end ModuleUsageReads

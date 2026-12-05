@@ -15,8 +15,8 @@ def formats : List (Nat × List String) := [
     "own", "provides", "providesDigest", "resolvedAll", "resolvedDigest", "specKeys", "specLookups", "used",
     "version"]),
   (15, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
-    "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "provides", "providesDigest",
-    "readDecls", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
+    "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
+    "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
     "specKeys", "specLookups", "used", "version"])]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do

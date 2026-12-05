@@ -36,7 +36,9 @@ def UnificationHints.add (hints : UnificationHints) (e : UnificationHintEntry) :
   { hints with discrTree := hints.discrTree.insertKeyValue e.keys e.val }
 
 builtin_initialize unificationHintExtension : SimpleScopedEnvExtension UnificationHintEntry UnificationHints ←
-  registerSimpleScopedEnvExtension {
+  -- tableDigestM includes every exported hint.
+  registerSimpleScopedEnvExtension
+      (usagePolicy := { «scoped» := true, stateImports := false, moduleEntries := false }) {
     addEntry := UnificationHints.add
     initial  := {}
     trackGen := true

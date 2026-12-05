@@ -81,7 +81,7 @@ private abbrev findAtSorted? (decls : Array Decl) (declName : Name) : Option Dec
   decls.binSearch tmpDecl declLt
 
 builtin_initialize declMapExt : SimplePersistentEnvExtension Decl DeclMap ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addImportedFn := fun _ => {}
     addEntryFn    := fun s d => s.insert d.name d
     -- Store `meta` closure only in `.olean`, turn all other decls into opaque externs.
@@ -126,12 +126,12 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
   -- save all initializers independent of meta/private. Non-meta initializers will only be used when
   -- .ir is actually loaded, and private ones iff visible.
   let initDecls : Array (Name × Name) :=
-    (regularInitAttr.ext.exportEntriesFn env (regularInitAttr.ext.getState env)).private
+    (regularInitAttr.ext.exportEntriesFn env (regularInitAttr.ext.getStateRaw env)).private
   -- safety: cast to erased type
   let initDecls : Array EnvExtensionEntry := unsafe unsafeCast initDecls
 
   -- needed during initialization via interpreter
-  let modPkg : Array (Option PkgId) := (modPkgExt.exportEntriesFn env (modPkgExt.getState env)).private
+  let modPkg : Array (Option PkgId) := (modPkgExt.exportEntriesFn env (modPkgExt.getStateRaw env)).private
   -- safety: cast to erased type
   let modPkg : Array EnvExtensionEntry := unsafe unsafeCast modPkg
 
@@ -145,13 +145,13 @@ def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
 @[export lean_ir_find_env_decl]
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
   -- This function is never used in `leanir`, so no need for `findExtEntry?`
-  match env.getModuleIdxFor? declName with
+  match noteFound declName (env.getModuleIdxFor? declName) with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) declName <|>
-    -- (closure of) `meta def`; will report `.extern`s for other `def`s so needs to come second
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
-  | none => declMapExt.getState env |>.find? declName
+    findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) declName <|>
+    -- (closure of) `meta def`; opaque exports must come second
+    findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) declName
+  | none => declMapExt.getStateRaw env |>.find? declName
 
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
 @[export lean_ir_find_env_decl_boxed]
@@ -163,11 +163,11 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- latter's module index would be `none` and we may do an expensive blocking wait on the
   -- environment extension state even if in this situation we definitely know that `declName'` is
   -- not a local declaration.
-  match env.getModuleIdxFor? declName with
+  match noteFound boxed (env.getModuleIdxFor? declName) with
   | some modIdx =>
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) boxed <|>
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) boxed
-  | none => declMapExt.getState env |>.find? boxed
+    findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) boxed <|>
+    findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) boxed
+  | none => declMapExt.getStateRaw env |>.find? boxed
 
 @[export lean_has_compile_error]
 private def hasCompileError (env : Environment) (constName : Name) : Bool :=

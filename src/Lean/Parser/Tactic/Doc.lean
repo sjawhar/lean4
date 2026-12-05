@@ -33,7 +33,7 @@ existing tactics.
 -/
 builtin_initialize tacticAlternativeExt
     : PersistentEnvExtension (Name × Name) (Name × Name) (NameMap Name) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun as (src, tgt) => as.insert src tgt,
@@ -115,7 +115,7 @@ builtin_initialize knownTacticTagExt
         (Name × String × Option String)
         (Name × String × Option String)
         (NameMap (String × Option String)) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun as (src, tgt) => as.insert src tgt,
@@ -170,7 +170,7 @@ The first projection in each pair is the tactic name, and the second is the tag 
 -/
 builtin_initialize tacticTagExt
     : PersistentEnvExtension (Name × Name) (Name × Name) (NameMap NameSet) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun tags (decl, newTag) => tags.insert decl (tags.getD decl {} |>.insert newTag)
@@ -238,7 +238,7 @@ instance, new cases tried by `trivial`).
 -/
 builtin_initialize tacticDocExtExt
     : PersistentEnvExtension (Name × Array String) (Name × String) (NameMap (Array String)) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun es (x, ext) => es.insert x (es.getD x #[] |>.push ext),
@@ -282,7 +282,7 @@ builtin_initialize tacticNameExt
         (Name × String)
         (Name × String)
         (NameMap String) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun as (src, tgt) => as.insert src tgt,
