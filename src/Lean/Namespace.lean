@@ -54,7 +54,7 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
 namespace Environment
 
 /-- Records a read of namespace `n` alone, rather than of the whole imported state. -/
-private def noteNamespaceRead (env : Environment) (n : Name) : Environment :=
+def noteNamespaceRead (env : Environment) (n : Name) : Environment :=
   if usageReadsEnabled () then noteUsageScope namespacesExt.name n env else env
 
 /-- Register a new namespace in the environment. -/
