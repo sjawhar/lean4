@@ -67,6 +67,12 @@ initialize stateExt : SimplePersistentEnvExtension Nat (Array Nat) ←
     addEntryFn := fun s n => s.push n
     addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
   }
+initialize delayedExt : SimplePersistentEnvExtension (Thunk Nat) (Array (Thunk Nat)) ←
+  registerSimplePersistentEnvExtension {
+    name := `delayedExt
+    addEntryFn := fun s value => s.push value
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
 initialize scopeExt : SimpleScopedEnvExtension Nat (Array Nat) ←
   registerSimpleScopedEnvExtension {
     name := `scopeExt
@@ -229,8 +235,9 @@ def noCoarse (j : Json) : IO Unit := do
   let docExt := name `Lean.docStringExt
   let matcherExt := name `Lean.Meta.Match.Extension.extension
 
-  -- Import setup and the output writers must not turn a trivial import into a data read.
-  let trivial ← compile dir "B" "import A\n"
+  -- Import setup and audited output probes must not manufacture reads without user callbacks.
+  let _ ← compile dir "Trivial" "import Lean\n"
+  let trivial ← compile dir "B" "import Trivial\n"
   checkEqual (← field trivial "foundAll") .null "trivial importer foundAll"
   for key in ["readDecls", "readModules", "readScopes", "readStates", "readInstances"] do
     checkEqual (← field trivial key) (.arr #[]) s!"trivial importer {key}"
@@ -325,6 +332,31 @@ def noCoarse (j : Json) : IO Unit := do
     (← pairDigest #[(`A, ← lookup scopes #[name `scopeExt, name `FixtureScope])]) "K6 scope digest"
   absent rs #[docExt]
 
+  -- The full wrapper exposes imports even when the declaration map's sigma drops them.
+  let wrapperDigest ← pairDigest #[(`A, ← lookup mods #[name `declExt])]
+  let wrappers : List (String × String) := [
+    ("getState", r##"run_cmd do
+  let ⟨imported, _⟩ := declExt.toEnvExtension.getState (asyncMode := .local) (← getEnv)
+  let value : Nat := imported.foldl (fun sum entries =>
+    entries.foldl (fun sum entry => sum + entry.2) sum) 0
+  unless value == 19 do throwError "wrong wrapper entries"
+"##),
+    ("modifyState", r##"def result : Nat := 0
+run_cmd do
+  modifyEnv fun env =>
+    declExt.toEnvExtension.modifyState (asyncDecl := `result) env fun ⟨imported, state⟩ =>
+      let value : Nat := imported.foldl (fun sum entries =>
+        entries.foldl (fun sum entry => sum + entry.2) sum) 0
+      ⟨imported, state.insert `result value⟩
+  let state := declExt.toPersistentEnvExtension.getState (asyncMode := .local) (← getEnv)
+  unless state.find? `result == some 19 do throwError "wrong wrapper callback result"
+"##)]
+  for (label, body) in wrappers do
+    let usage ← compile dir "B" <| importer body
+    checkEqual (← lookup (← rows usage "readStates" 2) #[name `declExt])
+      wrapperDigest s!"K6 full wrapper {label}"
+    absent (← rows usage "readDecls" 4) #[name `declExt, name `A, name `f]
+
   -- K6 also covers a public callback's input, even when B never calls a state getter.
   let callbackDigest ← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]
   let callbacks : List (String × String × Nat) := [
@@ -347,6 +379,40 @@ def noCoarse (j : Json) : IO Unit := do
   unless callbackExt.getModuleEntries env i == #[{expected}] do
     throwError \"wrong callback result exported by B\"
 "
+
+  -- No command reads callbackExt in B. Its automatic exporter still consumes imported sigma.
+  let automatic ← compile dir "B" "import A\n"
+  checkEqual (← lookup (← rows automatic "readStates" 2) #[name `callbackExt])
+    callbackDigest "K6 automatic export callback input"
+  let _ ← compile dir "C" r##"import B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  unless callbackExt.getModuleEntries env b == #[13] do
+    throwError "wrong automatic summary owned by B"
+"##
+
+  -- The only declExt lookup is inside the thunk, after command elaboration has finished.
+  let deferred ← compile dir "B" <| importer r##"run_cmd do
+  let captured ← getEnv
+  let value := Thunk.mk fun _ =>
+    let n := Name.str .anonymous (String.singleton 'f')
+    (declExt.find? captured n).getD 0
+  modifyEnv fun env => delayedExt.addEntry env value
+"##
+  checkEqual (← lookup (← rows deferred "readDecls" 4) #[name `declExt, name `A, name `f])
+    (← lookup decls #[name `declExt, name `f]) "K4 deferred output-time entry read"
+  absent (← rows deferred "readStates" 2) #[name `declExt]
+  absent (← rows deferred "readModules" 3) #[name `declExt, name `A]
+  let _ ← compile dir "C" r##"import B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  let #[value] := delayedExt.getModuleEntries env b | throwError "expected B's single thunk"
+  unless value.get == 19 do throwError "wrong deserialized thunk value"
+"##
 
   -- K8: class-specific synthesis must not record a whole-state instance/class/matcher read.
   let classSource := importer r##"example : FixtureClass.token = 73 := rfl

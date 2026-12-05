@@ -274,6 +274,30 @@ rd_exported_entries_c_check() {
   rd_compiled && rd_message 'exported state: #\[1\]' 0 && rd_message 'exported state: #\[2\]'
 }
 
+# B has no commands: its exporter owns the summary computed from A's imported state.
+rd_auto_export_s0() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  printf 'import T.A\n' > T/B.lean
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some a := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  logInfo m!"automatic exports: A={repr (sharedState.getModuleEntries env a)}, B={repr (sharedState.getModuleEntries env b)}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_auto_export_s1() { rd_callback_a 2; }
+rd_auto_export_c_check() {
+  rd_compiled C &&
+    rd_message 'automatic exports: A=#\[1\], B=#\[1\]' 0 C &&
+    rd_message 'automatic exports: A=#\[2\], B=#\[2\]' 1 C &&
+    grep -qE 'Built T\.C( |$)' "$(rd_log 1)" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.C( |$)' "$(rd_log 1)"
+}
+
 rd_scoped_attr() {
   cat > T/Attr.lean <<'EOF'
 import Lean
@@ -614,6 +638,84 @@ EOF
 }
 rd_moddata_entries_s1() { rd_moddata_entries_a 2; }
 rd_moddata_entries_c_check() { rd_compiled && rd_message 'raw entries: 2'; }
+
+# The thunk captures B's environment. Only output serialization/digesting may force it in B.
+rd_deferred_thunk_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat >> T/Attr.lean <<'EOF'
+initialize delayed : SimplePersistentEnvExtension (Thunk Nat) (Array (Thunk Nat)) ←
+  registerSimplePersistentEnvExtension {
+    name := `delayed
+    addEntryFn := fun s value => s.push value
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+EOF
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let captured ← getEnv
+  let value := Thunk.mk fun _ =>
+    let n := Name.str .anonymous (String.singleton 'f')
+    (myMap.find? captured n).getD 0
+  modifyEnv fun env => delayed.addEntry env value
+EOF
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  let #[value] := delayed.getModuleEntries env b | throwError "expected B's single thunk"
+  logInfo m!"serialized thunk: {value.get}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_deferred_thunk_s1() { rd_moddata_entries_a 2; }
+rd_deferred_thunk_c_check() {
+  rd_compiled C && rd_message 'serialized thunk: 1' 0 C && rd_message 'serialized thunk: 2' 1 C &&
+    grep -qE 'Built T\.C( |$)' "$(rd_log 1)" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.C( |$)' "$(rd_log 1)"
+}
+
+# MapDeclarationExtension drops imports from sigma, not from the public persistent wrapper.
+rd_wrapper_state_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let ⟨imported, _⟩ := myMap.toEnvExtension.getState (asyncMode := .local) (← getEnv)
+  let value : Nat := imported.foldl (fun sum entries =>
+    entries.foldl (fun sum entry => sum + entry.2) sum) 0
+  logInfo m!"wrapper state: {value}"
+EOF
+}
+rd_wrapper_state_s1() { rd_moddata_entries_a 2; }
+rd_wrapper_state_c_check() {
+  rd_compiled && rd_message 'wrapper state: 1' 0 && rd_message 'wrapper state: 2'
+}
+
+rd_wrapper_modify_state_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+def result : Nat := 0
+run_cmd do
+  modifyEnv fun env =>
+    myMap.toEnvExtension.modifyState (asyncDecl := `result) env fun ⟨imported, state⟩ =>
+      let value : Nat := imported.foldl (fun sum entries =>
+        entries.foldl (fun sum entry => sum + entry.2) sum) 0
+      ⟨imported, state.insert `result value⟩
+  let state := myMap.toPersistentEnvExtension.getState (asyncMode := .local) (← getEnv)
+  logInfo m!"wrapper callback: {(state.find? `result).getD 0}"
+EOF
+}
+rd_wrapper_modify_state_s1() { rd_moddata_entries_a 2; }
+rd_wrapper_modify_state_c_check() {
+  rd_compiled && rd_message 'wrapper callback: 1' 0 && rd_message 'wrapper callback: 2'
+}
 
 rd_moddata_other_s0() { rd_package; rd_doc_a '/-- old -/'; rd_moddata_b; }
 rd_moddata_other_s1() { rd_doc_s1; }

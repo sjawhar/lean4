@@ -971,6 +971,8 @@ LINUX-2693: unlike the compiler-only census above, this census classifies every 
 extension after importing Lean and Lake. The expected table is independent of registration flags.
 It is shared with moduleUsageReadSites.lean by running this file, so there is one inventory.
 Names are the registered names, with only the private-name prefix removed.
+Recording stays active through user exporters and deferred-value forcing. Audited output probes use
+raw accessors, and the final snapshot follows own digests and module serialization.
 -/
 namespace ModuleUsageReadInventory
 
@@ -1105,7 +1107,8 @@ def digestedStateImports : List Name := [
   `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
   `Lean.exportedAxiomsExt]
 
-/-- Expected policy is independent of the policy installed by production registration. -/
+/-- Expected policy is independent of production registration. `stateImports` describes sigma,
+not the full persistent wrapper, whose imported entries remain public even when sigma drops them. -/
 def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
   declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
@@ -1160,7 +1163,7 @@ def checkExtensions : CoreM Unit := do
 
 inductive SiteClass where
   | recorder | recordsK1 | recordsK2 | recordsK3 | recordsK4 | recordsK5 | recordsK6 | recordsK8
-  | recordsSpec | usageInternal | importMachinery | noImportedData
+  | recordsSpec | usageInternal | outputCallbacks | importMachinery | noImportedData
   deriving BEq, Repr
 
 /-- Specializations copy the function before `_at_`, not the caller after it. Strip compiler
@@ -1324,23 +1327,26 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.recordsK6, "Environment.lean:2363-2368 gives the imported state to exportEntriesFn; this is \
       public metaprogramming API, not an output-writer exemption", [
     `Lean.PersistentEnvExtension.exportedEntries]),
+  (.outputCallbacks, "output drivers call user exporters or force deferred payloads with recording \
+      active; only their audited internal probes use raw paths", [
+    `Lean.ModuleUsage.setLocalDigests, `Lean.writeModule, `Lean.computeExtEntries,
+    `Lean.mkModuleData, `Lean.saveModuleData, `Lean.saveModuleDataParts]),
   (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
     `Lean.Meta.getInstances]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
-  (.usageInternal, "usage/output machinery runs with imported-read recording disabled", [
+  (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
     `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
     `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
     `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
-    `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.setLocalDigests, `Lean.ModuleUsage.specLookups,
+    `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.specLookups,
     `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
     `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
-    `Lean.writeModule, `Lean.computeExtEntries, `Lean.mkModuleData, `Lean.mkIRData, `Lean.ModuleData.setupTries,
-    `Lean.saveModuleData, `Lean.saveModuleDataParts]),
+    `Lean.mkIRData, `Lean.ModuleData.setupTries]),
   (.importMachinery, "header import/setup runs before imported-read recording is enabled", [
     `Lean.finalizeImport, `Lean.importModulesCore, `Lean.checkImportConflicts,
     `Lean.finalizePersistentExtensions, `Lean.setImportedEntries, `Lean.setImportedIREntries,
