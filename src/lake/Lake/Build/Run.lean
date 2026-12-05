@@ -600,7 +600,8 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
-  reportResult cfg mctx.out result
+  let logOk ← flushModuleLines mctx.logger
+  if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   if let some mt := bctx.moduleTimes? then
     -- The record only orders compiles, so failing to save it warns instead of failing the build.
@@ -646,6 +647,7 @@ def finalizeBuild
     bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
   match result.out with
   | .ok a =>
+    unless logOk do throw (IO.userError "build failed")
     return a
   | .error e =>
     if cfg.noBuild && result.wantsRebuild then
@@ -688,14 +690,10 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     buildLockHandle.set none
     h.unlock
 
-/--
-Run a build function in the Workspace's context using the provided configuration.
-Reports incremental build progress and build logs. In quiet mode, only reports
-failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
--/
-public def Workspace.runFetchM
+/-- Run a build function without acquiring the workspace lock. The caller must hold it. -/
+public def Workspace.runFetchMWithLockHeld
   (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
-: IO α := ws.withBuildLock do
+: IO α := do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
@@ -705,6 +703,15 @@ public def Workspace.runFetchM
   let result ← monitorJob mctx job
   if let some checker := bctx.keptChecker? then checker.close
   finalizeBuild cfg bctx mctx result
+
+/--
+Run a build function in the Workspace's context using the provided configuration.
+Reports incremental build progress and build logs. In quiet mode, only reports
+failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
+-/
+@[inline] public def Workspace.runFetchM
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
+: IO α := ws.withBuildLock (ws.runFetchMWithLockHeld build cfg caption)
 
 def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
   let result ← monitorJob mctx job

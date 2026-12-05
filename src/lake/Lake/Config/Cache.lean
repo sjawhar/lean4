@@ -356,7 +356,8 @@ public structure CacheOutput where
 namespace CacheOutput
 
 /-- **For internal use only.** -/
-@[inline] public def ofData (data : Json) : CacheOutput := {data}
+@[inline] public def ofData (data : Json) (remote? : Option RemoteExec.Record := none) : CacheOutput :=
+  {data, remote?}
 
 public protected def toJson (out : CacheOutput) : Json := Id.run do
   let mut obj :=

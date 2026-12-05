@@ -41,16 +41,22 @@ public def Package.unpack
   logInfo s!"unpacking {file}"
   untar file pkg.buildDir
 
-public def Package.uploadRelease
+/-- Upload the package's existing build archive without repacking it. -/
+public def Package.uploadReleaseArchive
   (pkg : Package) (tag : String)
 : LogIO Unit := do
-  pkg.pack
   logInfo s!"uploading {tag}:{pkg.buildArchive}"
   let mut args :=
     #["release", "upload", tag, pkg.buildArchiveFile.toString, "--clobber"]
   if let some repo := pkg.releaseRepo? then
     args := args.append #["-R", repo]
   proc {cmd := "gh", args}
+
+public def Package.uploadRelease
+  (pkg : Package) (tag : String)
+: LogIO Unit := do
+  pkg.pack
+  pkg.uploadReleaseArchive tag
 
 public def Package.resolveDriver
   (pkg : Package) (kind : String) (driver : String)
