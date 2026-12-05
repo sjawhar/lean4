@@ -47,7 +47,7 @@ public structure BuildSpec where
 @[inline] public protected def BuildSpec.fetch (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   maybeRegisterJob self.info.key.toSimpleString (← self.info.fetch)
 
-private def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String × Bool)
+def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String × Bool)
   | .facet (.packageModule ..) Module.facetKind data facetName => do
     let (ext, fromIR) ←
       if facetName == Module.oleanFacet then some ("olean", false)
@@ -62,7 +62,7 @@ private def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String
     return (ofFamily data, ext, fromIR)
   | _ => none
 
-private def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
+def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   let job ← self.info.fetch
   unless (← getLakeEnv).remoteExec?.any (·.lazy) do return job
   -- The archive job supplies `.ltar` itself. For service files, fetch only at the CLI boundary.

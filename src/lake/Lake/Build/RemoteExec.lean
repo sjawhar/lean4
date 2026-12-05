@@ -582,7 +582,7 @@ public def RemoteLogStart.now : BaseIO RemoteLogStart := do
 
 builtin_initialize remoteLogLock : Std.Mutex Unit ← Std.Mutex.new ()
 
-private def writeRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
+def writeRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
     (wallMs : Nat) (o : RemoteOutcome) : IO Unit := do
   let outputs? := o.outputs?.map fun outs => Json.mkObj (outs.toList.map fun (ext, d) => (ext, toJson d))
   let line := Json.mkObj [
@@ -607,12 +607,12 @@ public def appendRemoteLog (path : FilePath) (kind target : String) (start : Rem
 public def remoteLineAppendFailure (target : String) (e : IO.Error) : String :=
   s!"{target}: could not append its line to LAKE_REMOTE_EXEC_LOG: {e}"
 
-private structure DeferredModuleLine where
+structure DeferredModuleLine where
   start : RemoteLogStart
   wallMs : Nat
   outcome : RemoteOutcome
 
-private builtin_initialize deferredModuleLines :
+builtin_initialize deferredModuleLines :
     Std.Mutex (Std.HashMap (FilePath × String) DeferredModuleLine) ← Std.Mutex.new {}
 
 /-- A lazy module can finish before a dependent reader falls back to compiling it locally. -/
@@ -1633,7 +1633,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
       error msg
   return fetched.isSome
 
-private def lakeHashScript : String := r#"import Init
+def lakeHashScript : String := r#"import Init
 
 def main (args : List String) : IO Unit := do
   for rel in args do

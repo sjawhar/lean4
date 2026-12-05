@@ -87,7 +87,7 @@ where
       panic! s!"Failed to print `setup-file` error: {e}\nOriginal error:\n{msg}"
 
 /-- Visit modules with saved traces, including non-default targets, until `visit` returns true. -/
-private partial def Package.anyTracedModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+partial def Package.anyTracedModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
     (pkg : Package) (visit : Module → m Bool) : m Bool := do
   let root := pkg.leanLibDir
   let .ok {type := .dir, ..} ← root.symlinkMetadata.toBaseIO | return false

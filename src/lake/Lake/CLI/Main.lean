@@ -1125,7 +1125,7 @@ protected def update : CliM PUnit := do
   let toUpdate := (← getArgs).foldl (·.insert <| stringToLegalOrSimpleName ·) {}
   updateManifest config toUpdate
 
-private def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliStateM Unit := do
+def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliStateM Unit := do
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let pack : LogIO Unit := do
     let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
@@ -1312,7 +1312,7 @@ protected def clean : CliM PUnit := do
 
 -- Lean resolves the first component of an import before looking for the entire module.
 -- A held root `.olean` also claims its position in that search.
-@[inline] private def findWorkspaceImportPackage? [Monad m] [MonadLiftT BaseIO m]
+@[inline] def findWorkspaceImportPackage? [Monad m] [MonadLiftT BaseIO m]
     (packages : Array Package) (root : Lean.Name) (readTrace : FilePath → m SavedTrace) :
     m (Option Package) := do
   let rootDir := root.toString (escape := false)
@@ -1325,10 +1325,10 @@ protected def clean : CliM PUnit := do
         return some pkg
     return none
 
-private def externalLeanPath (ws : Workspace) : IO SearchPath := do
+def externalLeanPath (ws : Workspace) : IO SearchPath := do
   return ws.lakeEnv.leanPath ++ (← Lean.getBuiltinSearchPath ws.lakeEnv.lean.sysroot)
 
-@[inline] private def anyPathImportModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+@[inline] def anyPathImportModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
     (packages : Array Package) (externalPath : SearchPath) (roots : Array Lean.Name)
     (readTrace : FilePath → m SavedTrace)
     (visit : Module → m Bool) : m Bool := do
@@ -1358,7 +1358,7 @@ private def externalLeanPath (ws : Workspace) : IO SearchPath := do
       pending := pending ++ imports
   return false
 
-private def fetchPathImportFiles (ws : Workspace) (opts : LakeOptions) (externalPath : SearchPath)
+def fetchPathImportFiles (ws : Workspace) (opts : LakeOptions) (externalPath : SearchPath)
     (roots : Array Lean.Name) (context : OutputFetchContext) (caption : String) : IO Unit := do
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let readTrace (path : FilePath) : LogIO SavedTrace := do
@@ -1466,7 +1466,7 @@ protected def serve : CliM PUnit := do
   let config ← mkLoadConfig opts
   noArgsRem do exit <| ← serve config args
 
-private def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array String) : IO Unit := do
+def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array String) : IO Unit := do
   let mut imports := #[]
   for arg in args do
     let path := FilePath.mk arg

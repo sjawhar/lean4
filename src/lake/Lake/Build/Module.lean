@@ -1692,17 +1692,17 @@ def Module.checkArchivable (mod : Module) (arts : ModuleOutputArtifacts) : JobM 
   if arts.untraced then
     error s!"cannot archive {mod.name}: the build service compiled its source by path, so Lake did not write a trace"
 
-private structure RemoteModuleOutput where
+structure RemoteModuleOutput where
   ext : String
   localFile : Module → FilePath
   inIrDir : Bool := false
 
-private def RemoteModuleOutput.files (out : RemoteModuleOutput) (mod : Module) :
+def RemoteModuleOutput.files (out : RemoteModuleOutput) (mod : Module) :
     String × String × FilePath :=
   let rel := if out.inIrDir then remoteIrPath mod out.ext else remoteLibPath mod out.ext
   (rel, out.ext, out.localFile mod)
 
-private def remoteModuleOutputs : List RemoteModuleOutput := [
+def remoteModuleOutputs : List RemoteModuleOutput := [
   {ext := "olean", localFile := Module.oleanFile},
   {ext := "olean.server", localFile := Module.oleanServerFile},
   {ext := "olean.private", localFile := Module.oleanPrivateFile},
@@ -1712,11 +1712,11 @@ private def remoteModuleOutputs : List RemoteModuleOutput := [
   {ext := "c", localFile := Module.cFile, inIrDir := true},
   {ext := "bc", localFile := Module.bcFile, inIrDir := true}]
 
-private def remoteUsageOutputs : List RemoteModuleOutput := [
+def remoteUsageOutputs : List RemoteModuleOutput := [
   {ext := "usage", localFile := Module.usageFile},
   {ext := "resolved", localFile := Module.resolvedFile}]
 
-private def remoteModuleOutputsWithUsage : List RemoteModuleOutput :=
+def remoteModuleOutputsWithUsage : List RemoteModuleOutput :=
   remoteModuleOutputs ++ remoteUsageOutputs
 
 /-- The two cutoff records declared as outputs of a module's service action. -/
@@ -1746,7 +1746,7 @@ def Module.retireRecord (mod : Module) (record : RemoteExec.Record) : JobM Unit 
   if (trace.remote?.map (mod.rejectedRecordFile ·)) == some marker then
     removeFileIfExists mod.traceFile
 
-private def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : String) : Bool :=
+def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : String) : Bool :=
   (descrs.find? ext).any (·.ext == ext)
 
 def Module.usableRecord? (mod : Module) (savedTrace : SavedTrace) : JobM (Option RemoteExec.Record) := do
@@ -1764,7 +1764,7 @@ public inductive OutputFetchContext
   | env
   deriving DecidableEq, Inhabited
 
-@[inline] private def Module.foldMissingRecordedOutputs (mod : Module) (record : RemoteExec.Record)
+@[inline] def Module.foldMissingRecordedOutputs (mod : Module) (record : RemoteExec.Record)
     (select : String → Bool) (arts? : Option ModuleOutputArtifacts) (init : α)
     (visit : α → RemoteExec.RecordOutput → FilePath → String → ForInStep α) : BaseIO α := do
   let mut acc := init
@@ -5008,7 +5008,7 @@ public abbrev initModuleFacetConfigs := Module.initFacetConfigs
 Definitions to support `lake setup-file` and `lake lean` builds.
 -/
 
-private def importFileExts : Array String :=
+def importFileExts : Array String :=
   importArtExts.flatten
 
 /-- Whether a saved service record names an import file missing from the build directory. -/
@@ -5024,12 +5024,12 @@ public def Module.fetchImportFiles (mod : Module) (context : OutputFetchContext 
 public def Module.fetchAllOutputs (mod : Module) : JobM Unit :=
   mod.fetchOutputs ((mod.remoteOutputFiles true).toArray.map (·.2.1))
 
-private def fetchSetupImportFiles (imports : Array Module) : JobM Unit := do
+def fetchSetupImportFiles (imports : Array Module) : JobM Unit := do
   for imp in imports do
     let arts ← (← imp.elabArts.fetch).await
     imp.fetchImportFiles (arts? := some arts)
 
-private def fetchEditedImportFiles (fileName : String) (directImports : Array Module) : JobM Unit := do
+def fetchEditedImportFiles (fileName : String) (directImports : Array Module) : JobM Unit := do
   unless (← getLakeEnv).remoteExec?.any (·.lazy) do return
   fetchSetupImportFiles (← (← computeTransImportsAux fileName directImports).await)
 
