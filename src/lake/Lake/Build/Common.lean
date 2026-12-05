@@ -1705,6 +1705,10 @@ Additional arguments to the linker can be provided via `args`.
 
 If `plugin := true`, the resulting `Dynlib` will be marked as a Lean plugin.
 This means it is expected to have a `initialize_<libName>` symbol.
+
+With `recordsSourceReads := true`, the caller vouches that the library's own objects and arguments
+bring in no code but this toolchain's compile of Lean modules; the library is marked as recording
+the source bytes its code reads (`Dynlib.recordsSourceReads`) if every library it takes does too.
 -/
 public def buildLeanSharedLibSync
   (libName : String) (libFile : FilePath)
@@ -1712,13 +1716,17 @@ public def buildLeanSharedLibSync
   (args : Array String := #[]) (plugin := false)
   (linkDeps := Platform.isWindows)
   (macosxDeploymentTarget? : Option String := none)
+  (recordsSourceReads := false)
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
-  return {name := libName, path := art.path, deps := linkLibs, plugin}
+  return {
+    name := libName, path := art.path, deps := linkLibs, plugin
+    recordsSourceReads := recordsSourceReads && linkLibs.all (·.recordsSourceReads)
+  }
 
 /--
 Build a shared library linking Lean by using the Lean toolchain's linker.

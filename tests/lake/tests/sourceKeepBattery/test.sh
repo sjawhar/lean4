@@ -203,23 +203,50 @@ LEAN
   compare_fresh T.A
 }
 
-# Both rows exercise a library loaded across a library boundary, not a module-local dynlib.
+# The setup's `sourceWatchLibraries` against the libraries the setup loads (`plugins`, then `dynlibs`): with `all`,
+# it must name every one of them, in that order; with `without-native`, every one but the precompiled library of
+# this fixture, which a C object makes opaque to Lean's source watch.
+setup_watch() {
+  local setup=$1 mode=$2
+  "$PYTHON" - "$setup" "$mode" <<'PY'
+import json, os, sys
+setup, mode = sys.argv[1], sys.argv[2]
+s = json.load(open(setup))
+libs = [p["path"] if isinstance(p, dict) else p for p in (s.get("plugins") or [])]
+libs += list(s.get("dynlibs") or [])
+native = [l for l in libs if "Native" in os.path.basename(l)]
+if not native:
+    print("no precompiled library among %s" % libs)
+    sys.exit(1)
+want = libs if mode == "all" else [l for l in libs if l not in native]
+got = s.get("sourceWatchLibraries")
+if got != want:
+    print("sourceWatchLibraries is %s, expected %s" % (got, want))
+    sys.exit(1)
+PY
+}
+
+# Every row exercises a library loaded across a library boundary, not a module-local dynlib: one Lake builds from
+# Lean alone, one whose `moreLinkObjs` links a C object into it, and one whose modules a custom native facet gives a
+# C object, with no `moreLinkObjs` and no `leanc` or linker argument of the package's or the library's own.
 precompiled_import() {
   local linkage=$1 size
   fixture s
-  if [[ $linkage == lean ]]; then
-    cat >> lakefile.toml <<'TOML'
+  case $linkage in
+    lean)
+      cat >> lakefile.toml <<'TOML'
 [[lean_lib]]
 name = "Native"
 precompileModules = true
 TOML
-    cat > Native.lean <<'LEAN'
+      cat > Native.lean <<'LEAN'
 /-! LINUX-2676: Lake builds this precompiled library entirely from Lean. -/
 def Native.increment (n : UInt32) : UInt32 := n + 1
 LEAN
-  else
-    rm lakefile.toml
-    cat > lakefile.lean <<'LEAN'
+      ;;
+    c)
+      rm lakefile.toml
+      cat > lakefile.lean <<'LEAN'
 import Lake
 
 /-! LINUX-2676: Link a real C object into the precompiled library. -/
@@ -241,7 +268,7 @@ lean_lib Native where
   precompileModules := true
   moreLinkObjs := #[foreign.o]
 LEAN
-    cat > foreign.c <<'C'
+      cat > foreign.c <<'C'
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -251,12 +278,54 @@ uint32_t source_keep_increment(uint32_t n) {
   return n + 1;
 }
 C
-    cat > Native.lean <<'LEAN'
+      cat > Native.lean <<'LEAN'
 /-! LINUX-2676: This function has no Lean implementation. -/
 @[extern "source_keep_increment"]
 opaque Native.increment : UInt32 → UInt32
 LEAN
-  fi
+      ;;
+    facet)
+      rm lakefile.toml
+      cat > lakefile.lean <<'LEAN'
+import Lake
+
+/-! LINUX-2676: A custom native facet of the library's modules compiles a C object into the precompiled library.
+The library adds no object and no argument of its own: the facet alone brings the C code in. -/
+open Lake DSL System
+
+package test
+
+lean_lib T
+
+input_file foreign.c where
+  path := "foreign.c"
+  text := true
+
+module_facet foreign_o mod : FilePath := do
+  let src ← foreign.c.fetch
+  buildO (mod.pkg.buildDir / s!"{mod.name}-foreign.o") src #["-fPIC"]
+
+lean_lib Native where
+  precompileModules := true
+  nativeFacets := fun shouldExport =>
+    #[if shouldExport then Module.oExportFacet else Module.oFacet, `module.foreign_o]
+LEAN
+      cat > foreign.c <<'C'
+#include <stdint.h>
+
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+uint32_t source_keep_unused(uint32_t n) {
+  return n + 1;
+}
+C
+      cat > Native.lean <<'LEAN'
+/-! LINUX-2676: The library's Lean code; the C object of the custom facet is linked beside it. -/
+def Native.increment (n : UInt32) : UInt32 := n + 1
+LEAN
+      ;;
+  esac
   cat > T/B.lean <<'LEAN'
 import Native
 /-! LINUX-2676: Run the imported function during the build. -/
@@ -265,9 +334,19 @@ def s : UInt32 := 1
 #eval IO.println s!"native increment: {Native.increment s}"
 LEAN
   size=$(wc -c < T/B.lean)
+  if [[ $linkage == lean ]]; then
+    LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
+    match_text 'Built T.B' produced.out
+    setup_watch .lake/build/ir/T/B.setup.json all
+  fi
   seed T.A
   match_text "test_Native.$SHARED_LIB_EXT" .lake/build/ir/T/B.setup.json
   match_text 'native increment: 2' "$CASE/seed.log"
+  if [[ $linkage == lean ]]; then
+    check setup_watch .lake/build/ir/T/B.setup.json all
+  else
+    check setup_watch .lake/build/ir/T/B.setup.json without-native
+  fi
   replace_once T/B.lean '-- red' '-- tan'
   test "$(wc -c < T/B.lean)" = "$size"
   build_edit T.A
@@ -296,6 +375,7 @@ run_row S-10 sorry_move
 run_row S-11 header_reader
 run_row S-12-lean-library precompiled_import lean
 run_row S-13-c-linked-library precompiled_import c
+run_row S-14-c-object-facet precompiled_import facet
 run_row R-0-metadata metadata_reader metadata
 run_row R-0-symlinkMetadata metadata_reader symlinkMetadata
 finish_rows

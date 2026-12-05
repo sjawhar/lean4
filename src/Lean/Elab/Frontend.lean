@@ -289,27 +289,12 @@ private structure SourceTrace where
   tail? : Option Nat := none
 
 private def SourceTrace.addTrivia (trace : SourceTrace) (source : String) (start stop : Nat) :
-    SourceTrace := Id.run do
+    SourceTrace :=
   let byte (i : Nat) : UInt8 :=
-    if i < stop then
-      if h : (⟨i⟩ : String.Pos.Raw) < source.rawEndPos then sourceRecordByte source ⟨i⟩ h else 0
-    else 0
-  let mut i := start
-  while i < stop do
-    let c := byte i
-    if c != ' '.toUInt8 && c != '\n'.toUInt8 then break
-    i := i + 1
-  if i + 1 >= stop then return trace
-  let first := byte i
-  let second := byte (i + 1)
-  let line := first == '-'.toUInt8 && second == '-'.toUInt8
-  if !line then
-    if first != '/'.toUInt8 || second != '-'.toUInt8 then return trace
-    let third := byte (i + 2)
-    if third == '-'.toUInt8 || third == '!'.toUInt8 then return trace
-  let opener : ModuleUsage.SourceCommentOpener :=
-    if i != start then .whitespace else if line then .line else .block
-  return { trace with comments := { start, stop, opener } :: trace.comments }
+    if h : (⟨i⟩ : String.Pos.Raw) < source.rawEndPos then sourceRecordByte source ⟨i⟩ h else 0
+  match ModuleUsage.SourceCommentOpener.classify? byte start stop with
+  | none => trace
+  | some opener => { trace with comments := {start, stop, opener} :: trace.comments }
 
 private unsafe def collectSourceSyntax (source : String) (trace : SourceTrace) :
     Syntax → Option SourceTrace

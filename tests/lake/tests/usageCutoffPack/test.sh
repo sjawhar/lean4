@@ -170,9 +170,9 @@ done
 # take a `.usage` file the key did not record. After the proof edit, `P.C` compiles, with no warning.
 mkpkg stale
 test_run -d stale build P.C
-printf '{"version":14,"noskip":false,"moduleDigest":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","providesDigest":"00000000000000000000000000000000","provides":[[],[]],"indirect":[],"digested":[],"importedClosures":[],"importedDigests":[],"own":[],"used":[[[true],[]]],"resolvedAll":false,"resolvedDigest":"00000000000000000000000000000000","extra":[],"specKeys":[],"specLookups":[]}' > stale.usage
+printf '{"version":15,"noskip":false,"moduleDigest":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","providesDigest":"00000000000000000000000000000000","provides":[[],[]],"indirect":[],"digested":[],"importedClosures":[],"importedDigests":[],"own":[],"used":[[[true],[]]],"resolvedAll":false,"resolvedDigest":"00000000000000000000000000000000","extra":[],"source":null,"specKeys":[],"specLookups":[]}' > stale.usage
 test_cmd usepack_set "stale/$OUT/C.usepack" u stale.usage
-test_cmd_out '"version":14' usepack_part "stale/$OUT/C.usepack" u
+test_cmd_out '"version":15' usepack_part "stale/$OUT/C.usepack" u
 rebuilds_c stale
 no_match_text "warning" produced.out
 usepack_alone "stale/$OUT/C"

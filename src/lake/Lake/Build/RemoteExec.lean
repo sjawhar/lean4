@@ -1688,17 +1688,22 @@ Links a Lean shared library as `buildLeanSharedLib` does, with the same trace; i
 output has no path in the input root, or when it takes a file that a request cannot carry: an object that is no native
 artifact of the build (a library's `moreLinkObjs`, an LLVM object), or, on Windows, where the link takes its libraries
 as arguments (`linkDeps`), any library. This is the one rule for the shared libraries of modules and of libraries.
+
+`recordsSourceReads` is the caller's vouch that the link's own objects and arguments bring in no code but this
+toolchain's compile of Lean modules (`Dynlib.recordsSourceReads`).
 -/
 public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Option String) (libName : String)
     (libFile : FilePath) (linkObjs : Array (Job FilePath)) (linkLibs : Array (Job Dynlib))
-    (weakArgs traceArgs : Array String) (plugin : Bool) : SpawnM (Job Dynlib) :=
+    (weakArgs traceArgs : Array String) (plugin : Bool) (recordsSourceReads := false) : SpawnM (Job Dynlib) :=
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addPureTrace traceArgs "traceArgs"
     let args := weakArgs ++ traceArgs
+    let recorded := recordsSourceReads && libs.all (·.recordsSourceReads)
     -- The default `linkDeps` of `buildLeanSharedLibSync`: whether the link takes `libs` as arguments
     let linkDeps := System.Platform.isWindows
     let linkHere := buildLeanSharedLibSync libName libFile objs libs args plugin (linkDeps := linkDeps)
+      (recordsSourceReads := recordsSourceReads)
     let some s ← remoteSession?
       | linkHere
     let some rel := rel?
@@ -1710,6 +1715,6 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
     let act : NativeAction :=
       {kind, target, file := libFile, rel, inputs := .objects objs (libs.map (·.path)), args}
     let art ← buildNativeArtifact s act (Internal.linkLeanSharedLib libFile objs libs args (linkDeps := linkDeps))
-    return {name := libName, path := art.path, deps := libs, plugin}
+    return {name := libName, path := art.path, deps := libs, plugin, recordsSourceReads := recorded}
 
 end Lake

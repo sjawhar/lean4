@@ -10,6 +10,10 @@ service_edit() {
   W="$CASE"
   export LAKE_CACHE_DIR="$CASE/cache" FAKE_CAS="$CASE/cas"
   keep_fixture
+  # SR-3 builds with a timeout other than the default, which the service mixes into every trace it makes
+  # (`RemoteSession.mixTimeout` appends an input): the keep must still find the source among the trace's inputs by
+  # the path that captions it. Generous, so that no action of this row can reach it.
+  if [[ $edit == remote ]]; then export LAKE_REMOTE_EXEC_TIMEOUT=7200; fi
   if [[ $edit == cached ]]; then
     # A different Lake tree and cache supply the action cache entry only.
     mkdir "$CASE/prime"

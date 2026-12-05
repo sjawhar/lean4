@@ -12,6 +12,7 @@ public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Build.UsagePack
+import Lake.Build.SourceKeep
 
 /-!
 # Usage cutoff
@@ -61,6 +62,8 @@ structure UsageSidecar where
   /-- For each key the module looked up in the specialization cache, the digest of its providers in the closure
   (`Lean.ModuleUsage.specProviders`). -/
   specLookups : Array (ModuleUsage.Digest × ModuleUsage.Digest)
+  /-- The frontend's source observation record, if the compile watched its source. -/
+  source? : Option ModuleUsage.SourceRecord
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -136,6 +139,7 @@ instance : FromJson UsageSidecar where
       provides := ← providesOfJson (← j.getObjVal? "provides")
       indirect := ← namesOfJson (← j.getObjVal? "indirect")
       specKeys := specKeys.map fun (d, n) => (d, n.name)
+      source? := ← j.getObjValAs? (Option ModuleUsage.SourceRecord) "source"
       specLookups := ← j.getObjValAs? (Array (ModuleUsage.Digest × ModuleUsage.Digest)) "specLookups"
     }
 
@@ -264,6 +268,36 @@ def nameDigest? : ByteArray → Nat → Option ((Name × ModuleUsage.Digest) × 
   let (ps, j) ← arr? nameDigest? b i
   return (ps.foldl (init := {}) fun m (n, d) => m.insert n d, j)
 
+/-- A comment run in the source record, in the field order of `Json.compress`. -/
+def sourceComment? (b : ByteArray) (i : Nat) : Option (ModuleUsage.SourceComment × Nat) := do
+  let i ← lit? b i "{\"opener\":".toUTF8
+  let (opener, i) ←
+    if let some i := lit? b i "\"line\"".toUTF8 then some (.line, i)
+    else if let some i := lit? b i "\"block\"".toUTF8 then some (.block, i)
+    else ((.whitespace, ·) <$> lit? b i "\"whitespace\"".toUTF8)
+  let i ← lit? b i ",\"start\":".toUTF8
+  let (start, i) ← nat? b i
+  let i ← lit? b i ",\"stop\":".toUTF8
+  let (stop, i) ← nat? b i
+  guard (byteAt b i == 125)
+  return ({start, stop, opener}, i + 1)
+
+/-- The source record or `null` in the layout written by Lean. -/
+def source? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.SourceRecord × Nat) := do
+  if let some i := lit? b i "null".toUTF8 then return (none, i)
+  let i ← lit? b i "{\"bytes\":".toUTF8
+  let (bytes, i) ← nat? b i
+  let i ← lit? b i ",\"comments\":".toUTF8
+  let (comments, i) ← arr? sourceComment? b i
+  let i ← lit? b i ",\"reads\":".toUTF8
+  let (reads, i) ← arr? (pair? nat? nat?) b i
+  let i ← lit? b i ",\"tail\":".toUTF8
+  let (tail, i) ← nat? b i
+  let i ← lit? b i ",\"whole\":".toUTF8
+  let (whole, i) ← arr? str? b i
+  guard (byteAt b i == 125)
+  return (some {bytes, comments, reads, tail, whole}, i + 1)
+
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
@@ -297,6 +331,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (resolvedAll, i) ← bool? b i
   let i ← lit? b i ",\"resolvedDigest\":".toUTF8
   let (resolvedDigest, i) ← digest? b i
+  let i ← lit? b i ",\"source\":".toUTF8
+  let (source?, i) ← source? b i
   let i ← lit? b i ",\"specKeys\":".toUTF8
   let (specKeys, i) ← arr? (pair? digest? name?) b i
   let i ← lit? b i ",\"specLookups\":".toUTF8
@@ -310,7 +346,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   return some {
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
-    resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
+    resolvedDigest, resolvedAll, providesDigest, provides, indirect, source?, specKeys, specLookups
   }
 
 end UsageLayout
@@ -385,7 +421,7 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. -/
-def usekeyVersion : Nat := 16
+def usekeyVersion : Nat := 17
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
@@ -416,6 +452,8 @@ structure UsekeySidecar where
   kept : Bool := false
   /-- The input hash of the compile that wrote the key (`input`), if it records one (`Module.writeUsekey`). -/
   input? : Option Hash := none
+  /-- The normalized source hash with the compile's unread comment and tail bytes masked (`smask`). -/
+  sourceMask? : Option ModuleUsage.Digest := none
   deriving TypeName
 
 instance : FromJson UsekeySidecar where
@@ -430,6 +468,7 @@ instance : FromJson UsekeySidecar where
       importer := ← j.getObjValAs? UsageImport "importer"
       kept := (j.getObjValAs? Bool "kept").toOption.getD false
       input? := (j.getObjValAs? Hash "input").toOption
+      sourceMask? := (j.getObjValAs? ModuleUsage.Digest "smask").toOption
     }
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
@@ -1956,6 +1995,17 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
   let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
   unless usage.coversClosure importArts do return none
+  -- `smask` only where the compile watched its whole source and the text is still the one the input hash covers, in
+  -- the file `recFetchInput` read: the source verdict compares a new text's masked digest with it (`Lake.SourceKeep`).
+  -- Both stamps must be present; a file system that gives none (Windows) leaves two reads indistinguishable.
+  let sourceMask? ← id do
+    let some source := usage.source? | return none
+    unless source.whole.isEmpty && !usage.noskip do return none
+    let some stamp := presetup.srcStamp? | return none
+    let text := (← IO.FS.readFile presetup.srcFile).crlfToLf
+    unless Hash.ofString text == presetup.srcHash do return none
+    unless (← ModuleUsage.fileStamp presetup.srcFile) == some stamp do return none
+    return (SourceKeep.mask text source).toOption
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts
   unless modsys == modsysBefore do return none
@@ -1983,13 +2033,73 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("extra", Json.arr extra),
     ("importer", usage.importerJson)
   ]
-  let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
+  let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList ++
+    (sourceMask?.map fun digest => ("smask", toJson digest)).toList
   if let some art := usageArt? then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
     -- does not cache; an entry no build takes is dropped at the next insert past `maxParsedUsages`
     parsedUsages.atomically <| modify fun m =>
       (if m.size ≥ maxParsedUsages then {} else m).insert art (usage, usageDigest)
   return some key.compress.toUTF8
+
+/--
+The records of the compile whose outputs a source keep keeps, as the verdict read them: the bytes of its `.usekey`,
+of the `.usage` that key names, and of the `.resolved` that `.usage` names, and whether they are in the module's pack
+(`Lake.UsagePack`) rather than in files of the layout before packs. The keep writes these bytes again with the key
+rebound (`Module.rebindSourceRecords`), so no later read can put another revision of a record in their place.
+-/
+public structure SourceKeepRecords where
+  usekey : ByteArray
+  usage : ByteArray
+  resolved : ByteArray
+  packed : Bool
+
+/--
+Lake's source verdict for the module's new text (`text`, normalized as `Hash.ofText` reads it) against the records
+of the compile whose local-input hash is `localHash` and whose input hash is `inputHash`: the records to rebind to
+the new build (`Module.rebindSourceRecords`) where the verdict is `same`, else the reason it differs
+(`Lake.SourceKeep.check`'s, or `Lake.SourceKeep.wholeReason?`'s for a compile that read its source outside the runs
+it records, which gets no masked digest). `no-record` where the records do not describe that compile's source: no
+`.usekey` of this format version, one of another compile, a `.usage` that is not the one the key names, one of
+another toolchain, or one of a compile that watched no source.
+-/
+public def Module.sourceRecords (mod : Module) (localHash inputHash : Hash) (text : String) :
+    JobM (Except String SourceKeepRecords) := do
+  let noRecord : Except String SourceKeepRecords := .error "no-record"
+  let some (usekey, _, _) ← readSidecarBytes? mod.usekeyFile none | return noRecord
+  let some key ← parseUsageSidecar UsekeySidecar usekeyVersion mod.usekeyFile usekey | return noRecord
+  unless key.localHash == localHash && key.input? == some inputHash do return noRecord
+  let some (usageBytes, _, _) ← readSidecarBytes? mod.usageFile (some key.usage) | return noRecord
+  let .ok (some usage) := UsageSidecar.parse? usageBytes | return noRecord
+  let some source := usage.source? | return noRecord
+  -- the compile's own reason comes before the key: a compile that read outside its runs has no masked digest
+  if let some reason := SourceKeep.wholeReason? source then return .error reason
+  let some mask := key.sourceMask? | return noRecord
+  -- the `.resolved` the `.usage` names, which every compile writes, so that the keep writes one compile's records
+  let some (resolved, _, _) ← readSidecarBytes? mod.resolvedFile (some usage.resolvedDigest) | return noRecord
+  if let .error reason ← SourceKeep.check text source mask then return .error reason
+  return .ok {usekey, usage := usageBytes, resolved, packed := ← mod.usepackFile.pathExists}
+
+/--
+Writes the module's records again with `local` and `input` of the build that keeps its outputs in its `.usekey`, and
+every other field of every record as the compile wrote it (`SourceKeepRecords`, the bytes the verdict read), so that
+they are the records a compile of the new text would write. Writes them where they are: in the module's pack, written
+again with the same `.usage` and `.resolved`, or in a `.usekey` file of the layout before packs. Each is a new file
+renamed over the old one (`Lean.ModuleUsage.writeFileReplacing`, `Lake.UsagePack.write`), never a write through a
+path that can be a read-only link to a cache entry. `false`, and nothing written, if the key is not JSON this Lake
+can rewrite.
+-/
+public def Module.rebindSourceRecords (mod : Module) (records : SourceKeepRecords)
+    (localHash inputHash : Hash) : JobM Bool := do
+  let some contents := String.fromUTF8? records.usekey | return false
+  let .ok key@(.obj _) := Json.parse contents | return false
+  let key := (key.setObjVal! "local" (toJson localHash.hex)).setObjVal! "input" (toJson inputHash.hex)
+  let bytes := key.compress.toUTF8
+  if records.packed then
+    UsagePack.write mod.usepackFile (some bytes) (some records.usage) (some records.resolved)
+  else
+    ModuleUsage.writeFileReplacing mod.usekeyFile bytes
+  return true
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
 public inductive UsageVerdict
@@ -2049,13 +2159,14 @@ The records are `files`: by default the module's own, in its build directory; th
 (`countedInFlight`).
 -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
+    (localHash? : Option Hash := none) :
     JobM UsageVerdict := countedInFlight do
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
     | return .compile "it has no usage key"
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
   -- library's root, which imports every module) then never parses its `.usage`.
-  if key.localHash != presetup.localTrace.hash then return .compile "its local inputs changed"
+  if key.localHash != localHash?.getD presetup.localTrace.hash then return .compile "its local inputs changed"
   unless (← contentHash hashes files.olean) == key.olean do
     return .compile "its usage record describes another .olean"
   unless (← modsysHash hashes importArts) == key.modsys do

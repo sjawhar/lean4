@@ -1,6 +1,6 @@
 module
 import all Lake.Build.UsageCutoff
-import Lean.Util.ModuleUsage.Basic
+import Lean.Util.ModuleUsage
 /-!
 `UsageSidecar.parse?`, which reads a `.usage` in the layout `Lean.ModuleUsage.writeUsage` writes without the JSON tree,
 gives what `Json.parse` and `FromJson UsageSidecar` give (`parseUsageSidecar.parse`): on the `.usage` files named on the
@@ -10,12 +10,16 @@ version, and a number with a leading zero.
 -/
 open Lean Lake ModuleUsage
 
+def sameSource (a b : Option SourceRecord) : Bool :=
+  (toJson a).compress == (toJson b).compress
+
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups
+    a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
+    sameSource a.source? b.source?
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -78,6 +82,22 @@ def Gen.pairs (g : Gen) (k : Nat) : Array (Name × Digest) × Gen := Id.run do
     out := out.push (n, d)
   return (out, g)
 
+/-- The source record of a compile that watched its source: none for every third seed, else runs that cover the
+openers Lean records (`line` always, and `block` or `whitespace` by the seed's parity, which no seed without a record
+rules out), with reads inside them, and, for every fifth, a reason that rules the source out. -/
+def sourceOf (seed : UInt64) : Option SourceRecord :=
+  if seed % 3 == 0 then none else
+  let k := seed.toNat % 3
+  some {
+    bytes := 180 + k
+    comments := #[
+      {start := 12, stop := 19, opener := .line},
+      {start := 40, stop := 57, opener := if seed % 2 == 0 then .block else .whitespace}]
+    reads := #[(13, 15), (44, 45)]
+    tail := 120
+    whole := if seed % 5 == 0 then #["incomplete read bitmap", "incremental load"] else #[]
+  }
+
 /-- A text in the layout `writeUsage` writes, every list with one to four elements (with a component that needs an
 escape if `odd`), at format version `version`. -/
 def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
@@ -114,6 +134,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
+  out := out ++ ",\"source\":" ++ (toJson (sourceOf seed)).compress
   out := arrayJsonInto (out ++ ",\"specKeys\":") sk fun acc (n, d) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>

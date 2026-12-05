@@ -987,6 +987,34 @@ inductive SourceCommentOpener where
   | line | block | whitespace
   deriving BEq, Repr, ToJson, FromJson
 
+/--
+The opener of the first ordinary comment of the trivia range `[start, stop)`, or `none` if the range holds none: `line`
+for a comment that starts with two hyphens, `block` for one that starts with a slash followed by a hyphen and does not
+open a doc comment, and `whitespace` when space or newline bytes come before the comment. `byteAt` reads a byte of the
+range in the normalized text; the frontend passes a reader that does not
+count the byte as a source read, and Lake's source verdict one that reads the new text.
+-/
+def SourceCommentOpener.classify? (byteAt : Nat → UInt8) (start stop : Nat) : Option SourceCommentOpener :=
+  go start
+where
+  go (i : Nat) : Option SourceCommentOpener :=
+    if h : i < stop then
+      let c := byteAt i
+      if c == ' '.toUInt8 || c == '\n'.toUInt8 then go (i + 1)
+      else if i + 1 < stop then
+        let second := byteAt (i + 1)
+        let opener (here : SourceCommentOpener) := if i == start then here else .whitespace
+        if c == '-'.toUInt8 && second == '-'.toUInt8 then
+          some (opener .line)
+        else if c == '/'.toUInt8 && second == '-'.toUInt8 then
+          let third := if i + 2 < stop then byteAt (i + 2) else 0
+          if third == '-'.toUInt8 || third == '!'.toUInt8 then none else some (opener .block)
+        else none
+      else none
+    else none
+  termination_by stop - i
+  decreasing_by omega
+
 /-- A half-open trivia range containing a comment, in normalized UTF-8 bytes. -/
 structure SourceComment where
   start : Nat

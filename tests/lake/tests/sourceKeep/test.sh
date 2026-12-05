@@ -321,6 +321,21 @@ k18() {
   compare_fresh T.A
 }
 
+removed_comment() {
+  keep_fixture
+  seed T.A
+  # The leading newline and the lexer endpoint do not move, but this run
+  # no longer contains a comment and must disappear from the usage record.
+  replace_once T/B.lean '-- red' '      '
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Built
+  check_verdict 'relex at [0-9]+'
+  check_no_build A
+  check_answer 7
+  compare_fresh T.A
+}
+
 run_row K-1 k1_or_k2
 run_row K-2 k1_or_k2
 run_row K-3 trivia_edit '/- a /- red -/ b -/' '/- a /- tan -/ b -/'
@@ -340,4 +355,5 @@ run_row K-15 k15
 run_row K-16 trivia_edit '-- red' '-- tan'
 run_row K-17 k17
 run_row K-18 k18
+run_row removed-comment removed_comment
 finish_rows
