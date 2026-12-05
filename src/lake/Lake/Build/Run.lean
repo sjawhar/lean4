@@ -600,7 +600,8 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
-  reportResult cfg mctx.out result
+  let logOk ← flushModuleLines mctx.logger
+  if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   if let some mt := bctx.moduleTimes? then
     -- The record only orders compiles, so failing to save it warns instead of failing the build.
@@ -646,6 +647,7 @@ def finalizeBuild
     bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
   match result.out with
   | .ok a =>
+    unless logOk do throw (IO.userError "build failed")
     return a
   | .error e =>
     if cfg.noBuild && result.wantsRebuild then

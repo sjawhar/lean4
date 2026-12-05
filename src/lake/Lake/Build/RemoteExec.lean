@@ -582,30 +582,65 @@ public def RemoteLogStart.now : BaseIO RemoteLogStart := do
 
 builtin_initialize remoteLogLock : Std.Mutex Unit ← Std.Mutex.new ()
 
-/--
-Appends one line to the log at `path` (`LAKE_REMOTE_EXEC_LOG`): a JSON object with every field, `null`
-for a field with no value; `wallMs` runs from `start` to now. Jobs write their lines at once, so each
-line goes out under a process-wide lock, as one write of the line and its newline.
-`kept` rows describe the outputs' original service action, when there is one.
--/
-public def appendRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
-    (o : RemoteOutcome) : IO Unit := do
+private def writeRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
+    (wallMs : Nat) (o : RemoteOutcome) : IO Unit := do
   let outputs? := o.outputs?.map fun outs => Json.mkObj (outs.toList.map fun (ext, d) => (ext, toJson d))
   let line := Json.mkObj [
     ("kind", kind), ("target", target), ("result", o.result), ("action", toJson o.action?),
     ("outputs", toJson outputs?), ("exitCode", toJson o.exitCode?),
     ("terminationSignal", toJson o.terminationSignal?), ("stdoutDigest", toJson o.stdoutDigest?),
     ("stderrDigest", toJson o.stderrDigest?), ("code", toJson o.code?), ("limits", toJson o.limits?),
-    ("wallMs", toJson ((← IO.monoMsNow) - start.monoMs)), ("startMs", toJson start.epochMs)]
+    ("wallMs", toJson wallMs), ("startMs", toJson start.epochMs)]
   let text := line.compress.push '\n'
   remoteLogLock.atomically (m := IO) do
     let h ← IO.FS.Handle.mk path .append
     h.putStr text
     h.flush
 
+/-- Appends a complete line to `LAKE_REMOTE_EXEC_LOG` under the process-wide log lock.
+`kept` rows describe the outputs' original service action, when there is one. -/
+public def appendRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
+    (o : RemoteOutcome) : IO Unit := do
+  writeRemoteLog path kind target start ((← IO.monoMsNow) - start.monoMs) o
+
 /-- The message that the job for `target` could not append its line to `LAKE_REMOTE_EXEC_LOG` (`e`). -/
 public def remoteLineAppendFailure (target : String) (e : IO.Error) : String :=
   s!"{target}: could not append its line to LAKE_REMOTE_EXEC_LOG: {e}"
+
+private structure DeferredModuleLine where
+  start : RemoteLogStart
+  wallMs : Nat
+  outcome : RemoteOutcome
+
+private builtin_initialize deferredModuleLines :
+    Std.Mutex (Std.HashMap (FilePath × String) DeferredModuleLine) ← Std.Mutex.new {}
+
+/-- A lazy module can finish before a dependent reader falls back to compiling it locally. -/
+public def deferModuleLine (path : FilePath) (target : String) (start : RemoteLogStart)
+    (outcome : RemoteOutcome) : BaseIO Unit := do
+  let wallMs := (← IO.monoMsNow) - start.monoMs
+  deferredModuleLines.atomically <| modify (·.insert (path, target) {start, wallMs, outcome})
+
+/-- Replaces the module job's deferred result, or writes the row for a reader with no module job. -/
+public def writeLocalModuleLine (path : FilePath) (target : String) (start : RemoteLogStart) : IO Unit := do
+  let outcome : RemoteOutcome := {result := "local", exitCode? := some 0}
+  let now ← IO.monoMsNow
+  let key := (path, target)
+  let replaced ← deferredModuleLines.atomically (m := BaseIO) <| modifyGet fun lines =>
+    match lines[key]? with
+    | some row => (true, lines.insert key {row with wallMs := now - row.start.monoMs, outcome})
+    | none => (false, lines)
+  unless replaced do writeRemoteLog path "lean" target start (now - start.monoMs) outcome
+
+/-- Writes deferred module results once, after all readers in this build have finished. -/
+public def flushModuleLines (logger : MonadLog BaseIO) : BaseIO Bool := do
+  let lines ← deferredModuleLines.atomically <| modifyGet fun lines => (lines, {})
+  let mut ok := true
+  for ((path, target), row) in lines do
+    if let .error e ← (writeRemoteLog path "lean" target row.start row.wallMs row.outcome).toBaseIO then
+      logger.logEntry (.error (remoteLineAppendFailure target e))
+      ok := false
+  return ok
 
 /--
 Runs `act`, the work of a job for `target` that writes its one line of `LAKE_REMOTE_EXEC_LOG` with `write`: when `act`
@@ -975,26 +1010,17 @@ public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (w
   outcome.set (.ofError e)
   error msg
 
-/--
-Materializes `files`, the outputs of the service action for `target` whose build action started at the log position
-`pos`, and counts the service's result (`cached` or not) with `count`: once the outputs are here, or when `materialize`
-fails for another reason than `UNAVAILABLE`. An `UNAVAILABLE` answer leaves through `remoteUnavailable`, counted first
-under `fail`.
--/
+/-- Materializes a service action's outputs or leaves through the service's fallback policy. -/
 public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (target : String) (count : Bool → JobM Unit) (cached : Bool)
+    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
-  | .ok _ => count cached
+  | .ok _ => pure ()
   | .error e =>
     let msg := s!"materializing {target} from the build service failed: {e.message}"
     if e.code == .unavailable then
-      -- Under `fail` the service's result stays the job's; otherwise the fallback replaces it.
-      if s.cfg.fallback == .fail then
-        count cached
       remoteUnavailable s outcome why pos epoch msg
-    count cached
     error msg
 
 /-! ## Promotion of the inputs of service actions
@@ -1045,8 +1071,10 @@ public def PromotionError.ofError (e : RemoteExec.Error) (epoch : Nat) (msg : St
 public def isLostBlob (e : RemoteExec.Error) (digest : RemoteExec.Digest) : Bool :=
   (e.code == .unavailable || e.code == .notFound) && e.missing.contains digest
 
-/-- The producer selected for a module input, used to remake its exact blob without re-entering its build job. -/
-public abbrev BlobReplay := RemoteExec.Digest → JobM (Except PromotionError Unit)
+/-- The selected action that can remake a module output without re-entering its build job. -/
+public structure BlobReplay where
+  action : String
+  run : RemoteExec.Digest → JobM (Except PromotionError Unit)
 
 builtin_initialize moduleBlobProducers :
     Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) BlobReplay) ← Std.Mutex.new {}
@@ -1054,10 +1082,12 @@ builtin_initialize moduleBlobProducers :
 public def registerModuleBlobProducers (files : Array (FilePath × RemoteExec.Digest)) (replay : BlobReplay) :
     BaseIO Unit :=
   moduleBlobProducers.atomically <| modify fun producers =>
-    files.foldl (fun p file => if p.contains file then p else p.insert file replay) producers
+    files.foldl (fun p file =>
+      if p[file]?.any (·.action == replay.action) then p else p.insert file replay) producers
 
 builtin_initialize lostBlobRuns :
-    Std.Mutex (Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError Unit))) ← Std.Mutex.new {}
+    Std.Mutex (Std.HashMap (Option String × RemoteExec.Digest)
+      (IO.Promise (Except PromotionError Unit))) ← Std.Mutex.new {}
 
 /-- The error of `target`'s request when one of its `names` in the action's input root is absolute or has a `..`
 component, which could name a file outside the root. -/
@@ -1103,6 +1133,10 @@ public def promoteOnce [BEq κ] [Hashable κ]
     promises.atomically (m := BaseIO) (modify (·.erase key))
   promise.resolve r
   return r
+
+def BlobReplay.replay (replay : BlobReplay) (digest : RemoteExec.Digest) :
+    JobM (Except PromotionError Unit) :=
+  promoteOnce lostBlobRuns (some replay.action, digest) (replay.run digest)
 
 /-! ## Native actions (contract C3.1) -/
 
@@ -1458,10 +1492,10 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
   if (← getNoBuild) then
     return .error (.failed s!"{file}: its service blob is missing and --no-build forbids rebuilding its producer")
   if let some replay ← moduleBlobProducers.atomically (m := BaseIO) (return (← get)[(file, digest)]?) then
-    return ← promoteOnce lostBlobRuns digest (replay digest)
+    return ← replay.replay digest
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no job of this build made its service blob")
-  promoteOnce lostBlobRuns digest do
+  promoteOnce lostBlobRuns (none, digest) do
     return (← a.action.promote s (skipCacheLookup := true)).map fun _ => ()
 
 /--
@@ -1478,6 +1512,8 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
     (retryInvalid? : Option (Json → JobM (Option Json)) := none) :
     JobM (Except PromotionError α) := do
+  if (← getNoBuild) then
+    return .error (.failed (msg "--no-build forbids running the service action"))
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
     | .error e => return .error e
@@ -1556,9 +1592,11 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
 end
 
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
+`replay?` selects this reader's retry instead of using a registered producer.
 Returns `false` only when the `local` fallback must supply the files. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Bool := do
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none) :
+    JobM Bool := do
   if files.isEmpty then return true
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let fetched ← retryWhileUnavailable (α := Unit) s outcome fun why => do
@@ -1581,7 +1619,10 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
           let (digest, file, _) := missing[0]!
           error s!"{target}: {file} ({digest}) is missing from the build service; --no-build forbids rebuilding it"
         for (digest, file, _) in missing do
-          if let .error e ← rerunLostBlob s digest file then
+          let replayed ← match replay? with
+            | some replay => replay.replay digest
+            | none => rerunLostBlob s digest file
+          if let .error e := replayed then
             e.leave s outcome why pos
         let epoch ← remoteEpoch
         pure (epoch, ← materializeFiles s epoch files digests)
@@ -1696,8 +1737,10 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
       error s!"the build service's run of {act.target} made no output"
   removeFileIfExists act.file
   clearFileHash act.file
-  materializeOrLeave s outcome why pos act.target recordRemoteNative result.cached
-    #[(out.digest, act.file, out.executable)]
+  try
+    materializeOrLeave s outcome why pos act.target #[(out.digest, act.file, out.executable)]
+  finally
+    if (← why.get).isNone then recordRemoteNative result.cached
   let art ← computeArtifact act.file act.kind.cacheExt
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
