@@ -10,6 +10,7 @@ public import Lake.Build.Info
 public import Lake.Config.LeanExe
 public import Lake.Config.ExternLib
 public import Lake.Config.InputFile
+public import Lean.Util.ModuleUsage.Basic
 meta import all Lake.Build.Data
 
 /-!
@@ -70,6 +71,12 @@ public structure ModuleInput where
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
+  /--
+  What the file system recorded of the source before this read (`Lean.ModuleUsage.fileStamp`), with the usage cutoff
+  on: a later read of the same stamp read the same file, not one written over it. `none` without the cutoff and where
+  the file system gives no stamp.
+  -/
+  srcStamp? : Option ModuleUsage.FileStamp := none
 
 /--
 The module's processed Lean source file.
@@ -96,6 +103,8 @@ public structure ModulePreSetup where
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
   srcFile : FilePath
+  /-- The stamp of the source before Lake read it (`ModuleInput.srcStamp?`). -/
+  srcStamp? : Option ModuleUsage.FileStamp := none
   isModule : Bool
   directImports : Array ModuleImport
   directImportArts : NameMap ImportArtifacts

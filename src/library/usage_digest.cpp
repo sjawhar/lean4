@@ -23,6 +23,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #endif
 #include "runtime/io.h"
 #include "runtime/object_ref.h"
+#include "runtime/source_watch.h"
 #include "runtime/thread.h"
 #include "util/name.h"
 #include "kernel/expr.h"
@@ -539,6 +540,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_digest(b_obj_arg path) {
     obj_res err;
     FILE * f = open_for_digest(path, err);
     if (f == nullptr) return err;
+#if defined(LEAN_WINDOWS)
+    source_watch_note_fd(_fileno(f));
+#else
+    source_watch_note_fd(fileno(f));
+#endif
     object * d = digest_stream(f);
     int e = d == nullptr ? errno : 0;
     fclose(f);
@@ -622,6 +628,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_stamp(b_obj_arg path) {
     char const * fname = string_cstr(path);
     struct stat st;
     if (strlen(fname) != lean_string_size(path) - 1 || stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
+    source_watch_note_file(st.st_dev, st.st_ino);
     uint64_t s[stamp_fields];
     stamp_of(st, s);
     return io_result_mk_ok(mk_option_some(mk_stamp(s)));
@@ -637,6 +644,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_mode(b_obj_arg path) {
     char const * fname = string_cstr(path);
     struct stat st;
     if (strlen(fname) != lean_string_size(path) - 1 || stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
+    source_watch_note_file(st.st_dev, st.st_ino);
     return io_result_mk_ok(mk_option_some(lean_box_uint32(static_cast<uint32_t>(st.st_mode & 07777))));
 #endif
 }
@@ -671,8 +679,17 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_digest_stamped(b_obj_arg path) {
     struct timespec start;
     struct stat st;
     uint64_t before[stamp_fields];
-    bool have_before = clock_gettime(CLOCK_REALTIME, &start) == 0 && fstat(fileno(f), &st) == 0;
-    if (have_before) stamp_of(st, before);
+    int fd = fileno(f);
+    bool timed = clock_gettime(CLOCK_REALTIME, &start) == 0;
+    bool have_before = timed && fstat(fd, &st) == 0;
+    if (have_before) {
+        source_watch_note_file(st.st_dev, st.st_ino);
+        stamp_of(st, before);
+    } else if (!timed) {
+        source_watch_note_fd(fd);
+    }
+#else
+    source_watch_note_fd(_fileno(f));
 #endif
     object * d = digest_stream(f);
     int e = d == nullptr ? errno : 0;
@@ -714,15 +731,22 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
     struct timespec start;
     struct stat st;
     uint64_t before[stamp_fields];
-    bool have_before = clock_gettime(CLOCK_REALTIME, &start) == 0 && fstat(fileno(f), &st) == 0;
+    int fd = fileno(f);
+    bool timed = clock_gettime(CLOCK_REALTIME, &start) == 0;
+    bool have_before = timed && fstat(fd, &st) == 0;
     if (have_before) {
+        source_watch_note_file(st.st_dev, st.st_ino);
         stamp_of(st, before);
         expected = static_cast<size_t>(st.st_size);
+    } else if (!timed) {
+        source_watch_note_fd(fd);
     }
     if (expected > max_stamped_read) {
         fclose(f);
         return too_large_error();
     }
+#else
+    source_watch_note_fd(_fileno(f));
 #endif
     // One byte beyond the expected size, so that a file of that size is read to its end without growing the array.
     object * bytes = lean_alloc_sarray(1, 0, expected + 1);

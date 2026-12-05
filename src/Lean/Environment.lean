@@ -3094,15 +3094,19 @@ If `level` is `exported`, the module to be elaborated is assumed to be participa
 system and imports will be restricted accordingly. If it is `server`, the data for
 `getModuleEntries (includeServer := true)` is loaded as well. If it is `private`, all data is loaded
 as if no `module` annotations were present in the imports.
+
+If `loadPlugins?` is set, it runs before `plugins` in the same `withImporting` scope.
 -/
 def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
     (plugins : Array Plugin := #[]) (leakEnv := false) (loadExts := false)
     (level := OLeanLevel.private) (arts : NameMap ImportArtifacts := {})
+    (loadPlugins? : Option (IO Unit) := none)
     : IO Environment := profileitIO "import" opts do
   for imp in imports do
     if imp.module matches .anonymous then
       throw <| IO.userError "import failed, trying to import module with anonymous name"
   withImporting do
+    if let some loadPlugins := loadPlugins? then loadPlugins
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
     let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)

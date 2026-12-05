@@ -94,10 +94,10 @@ public def leanSharedDynlibs (sysroot : FilePath) : Array Dynlib :=
 where
   @[inline] winLib name deps :=
     -- On Windows, libraries are in `bin` and link to one another
-    {name, path := sysroot / "bin" / s!"lib{name}.dll", deps}
+    {name, path := sysroot / "bin" / s!"lib{name}.dll", deps, recordsSourceReads := true}
   @[inline] unixLib name _ :=
      -- On Unix, libraries are in `lean/lib` and are independent
-    {name, path := sysroot / "lib" / "lean" / s!"lib{name}.{sharedLibExt}"}
+    {name, path := sysroot / "lib" / "lean" / s!"lib{name}.{sharedLibExt}", recordsSourceReads := true}
   @[inline] libs f :=
     let init := f "Init_shared" #[]
     let lean1 := f "leanshared_1" #[init]
@@ -192,8 +192,14 @@ public structure LakeInstall where
 @[inline] public def LakeInstall.sharedLib (self : LakeInstall) : FilePath :=
   self.sharedDynlib.path
 
-/-- Construct a Lake installation co-located with the specified Lean installation. -/
-public def LakeInstall.ofLean (lean : LeanInstall) : LakeInstall where
+/--
+Construct a Lake installation co-located with the specified Lean installation.
+
+With `recordsSourceReads`, the caller vouches that this Lake's plugin is the one `lean.lean` was built with, so that
+the code it runs while that `lean` compiles a module records every source byte it reads (`Dynlib.recordsSourceReads`).
+A Lake from another toolchain than the selected `lean` (`LAKE_OVERRIDE_LEAN`) vouches for nothing.
+-/
+public def LakeInstall.ofLean (lean : LeanInstall) (recordsSourceReads := false) : LakeInstall where
   home := lean.sysroot
   srcDir := lean.srcDir / "lake"
   binDir := lean.binDir
@@ -202,6 +208,7 @@ public def LakeInstall.ofLean (lean : LeanInstall) : LakeInstall where
   sharedDynlib := {
     name := "Lake_shared"
     deps := lean.sharedDynlibs
+    recordsSourceReads
     path :=
       if Platform.isWindows then
         lean.binDir / "libLake_shared.dll"
@@ -425,7 +432,8 @@ public def findInstall? : BaseIO (Option ElanInstall × Option LeanInstall × Op
       return (elan?, ← findLeanInstall?, some lake)
     else
       let lean ← LeanInstall.get sysroot (collocated := true)
-      let lake := LakeInstall.ofLean lean
+      -- Lake's plugin is this `lean`'s own build: it records the source bytes its code reads while `lean` compiles
+      let lake := LakeInstall.ofLean lean (recordsSourceReads := true)
       return (elan?, some lean, some lake)
   else
     return (elan?, ← findLeanInstall?, ← findLakeInstall?)

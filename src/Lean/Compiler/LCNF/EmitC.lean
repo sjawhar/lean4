@@ -638,9 +638,9 @@ where
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
-    withEmitAssignment do
-      match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
-      | some (.standard _ fn) =>
+    match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
+    | some (.standard _ fn) =>
+      withEmitAssignment do
         let (_, args) :=
           ps.zip args
             |>.filter (fun (p, _) => !(p.type.isVoid || p.type.isErased))
@@ -650,9 +650,12 @@ where
           if i > 0 then emit ", "
           emit args[i]
         emit ")"
-      | some (.inline _ pat) =>
+    | some (.inline _ pat) =>
+      emitLn "lean_source_watch_note_opaque();"
+      withEmitAssignment do
         emit (expandExternPattern pat (← toStringArgs args))
-      | some .opaque | none =>
+    | some .opaque | none =>
+      withEmitAssignment do
         emitLeanFunReference decl.type fn
         if args.size > 0 then
           let (_, args) :=
@@ -660,7 +663,7 @@ where
               |>.filter (fun (p, _) => !p.type.isVoid)
               |>.unzip
           emit "("; emitArgs args; emit ")"
-      | _ => throwError s!"failed to emit extern application '{fn}'"
+    | _ => throwError s!"failed to emit extern application '{fn}'"
 
   emitPap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let some sig ← getImpureSignature? fn | unreachable!

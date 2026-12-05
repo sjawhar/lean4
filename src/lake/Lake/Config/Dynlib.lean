@@ -31,6 +31,14 @@ public structure Dynlib where
   to preload such dependencies for `lean` elaboration when precompiling.
   -/
   runtimeOnlyDeps : Array Dynlib := #[]
+  /--
+  Whether every byte of source that code in this library reads is a byte Lean records while it
+  watches a compile's source: Lake linked the library from Lean modules this toolchain compiled,
+  with no other object and no linker argument of its own, and every library it links or loads is
+  one too; or it is a library of this toolchain. Lake passes the paths of such libraries to Lean
+  (`Lean.ModuleSetup.sourceWatchLibraries?`), which loads them without marking the watch opaque.
+  -/
+  recordsSourceReads := false
   deriving Inhabited, Repr
 
 namespace Dynlib

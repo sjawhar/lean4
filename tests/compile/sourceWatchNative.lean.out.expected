@@ -1,0 +1,7 @@
+String.get: [1, 2]
+String.get': [1, 2]
+String.next: [1]
+String.next': [1]
+String.getUTF8Byte: [1]
+String.Internal.ugetUTF8Byte: [2]
+other String.get: []

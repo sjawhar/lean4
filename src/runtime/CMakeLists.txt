@@ -72,6 +72,7 @@ set(
   compact.cpp
   init_module.cpp
   io.cpp
+  source_watch.cpp
   hash.cpp
   byteslice.cpp
   platform.cpp
