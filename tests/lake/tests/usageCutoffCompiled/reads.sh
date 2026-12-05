@@ -191,7 +191,7 @@ rd_state_b() {
 import T.A
 open Lean
 #eval show CoreM Unit from do
-  logInfo m!"state: {myExt.getState (← getEnv)}"
+  logInfo m!"state: {repr (myExt.getState (← getEnv))}"
 EOF
 }
 rd_state_s0() { rd_package; rd_state_attr; rd_state_a 1; rd_state_b; }
@@ -224,7 +224,7 @@ import T.A
 open Lean
 open Foo
 #eval show CoreM Unit from do
-  logInfo m!"scoped: {myScoped.getState (← getEnv)}"
+  logInfo m!"scoped: {repr (myScoped.getState (← getEnv))}"
 EOF
 }
 rd_scoped_s1() { rd_scoped_a 2; }
@@ -274,6 +274,7 @@ rd_importmodules_s0() {
 import T.A
 open Lean
 #eval show CoreM Unit from do
+  unsafe enableInitializersExecution
   let env ← importModules #[{ module := `T.A }] {} (loadExts := true)
   logInfo m!"second env doc: {repr ((← findDocString? env `f).getD "<none>")}"
 EOF
@@ -289,7 +290,7 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
-  logInfo m!"entries: {myExt.getModuleEntries env i}"
+  logInfo m!"entries: {repr (myExt.getModuleEntries env i)}"
 EOF
 }
 rd_modentries_s1() { rd_state_a 2; }
@@ -627,7 +628,7 @@ rd_state_other_s0() {
 import T.A
 open Lean
 #eval show CoreM Unit from do
-  logInfo m!"state: {ext1.getState (← getEnv)}"
+  logInfo m!"state: {repr (ext1.getState (← getEnv))}"
 EOF
 }
 rd_state_other_s1() { rd_state_other_a 2; }
