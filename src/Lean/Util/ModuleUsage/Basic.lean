@@ -23,6 +23,46 @@ structure Digest where
   lo : UInt64
   deriving BEq, Hashable, Inhabited
 
+/-- An observation that cannot be vouched for, such as a value containing a reference. Only
+selecting this marker disables the cutoff; an unread provider entry does not. -/
+def unvouchedDigest : Digest := ⟨0xffffffffffffffff, 0xffffffffffffffff⟩
+
+/-- Equal, available observations. Two unvouched markers never justify keeping a module. -/
+def Digest.vouchedEq (a b : Digest) : Bool :=
+  a != unvouchedDigest && b != unvouchedDigest && a == b
+
+/-- Per-module observations persisted in the private olean, separate from semantic declaration,
+provides and cross-table closure digests. -/
+structure ImportReadDigests where
+  extMods : Array (Name × Digest) := #[]
+  extScopes : Array (Name × Name × Digest) := #[]
+  extInsts : Array (Name × Digest) := #[]
+  ownTheorems : Array (Name × Digest) := #[]
+  headerDigest : Digest := unvouchedDigest
+  deriving Inhabited, BEq
+
+/-- Own imported-read metadata in a usage sidecar. Declaration entries can be looked up in the
+olean itself by Lean, so only Lake needs their digests serialized separately. -/
+structure OwnReadDigests extends ImportReadDigests where
+  extDecls : Array (Name × Name × Digest) := #[]
+  deriving Inhabited, BEq
+
+/-- The order of the usage data's rows keyed by one name, such as `ownTheorems`: by name, each name once. -/
+def nameDigestLt (a b : Name × Digest) : Bool := Name.quickLt a.1 b.1
+
+/-- The order of the rows keyed by two names, such as `extDecls`: by the first, then the second, each pair once. -/
+def twoNameDigestLt (a b : Name × Name × Digest) : Bool :=
+  Name.quickLt a.1 b.1 || (a.1 == b.1 && Name.quickLt a.2.1 b.2.1)
+
+/-- The deterministic digest of an ordinary serializable Lean value, including all constructor
+scalar bytes. Deferred values are forced as in module compaction. A reference returns `none`:
+its observable identity, including aliases across separately stored entries, is not hashed. -/
+@[never_extract, extern "lean_usage_obj_digest"]
+opaque objDigest {α : Type} (value : @& α) : Option Digest
+
+/-- The fixed marker for an absent extension entry or an absent module entry array. -/
+def absentEntryDigest : Digest := ⟨0, 0⟩
+
 /-- The SHA-256 of `bytes`, truncated to a `Digest`. -/
 @[extern "lean_usage_digest_bytes"]
 opaque Digest.ofBytes (bytes : @& ByteArray) : Digest
@@ -192,6 +232,24 @@ def opt {α : Type} (e : Enc) (o : Option α) (f : Enc → α → Enc) : Enc :=
   | some a => f (e.u8 1) a
 def finish (e : Enc) : Digest := Digest.ofBytes e.buf
 end Enc
+
+/-- By-name theorem observations retain both the semantic interface and exact kernel data.
+Other declarations retain their existing semantic digest. -/
+def kernelReadDigest (semantic : Digest) (theorem? : Option Digest) : Digest :=
+  theorem?.elim semantic fun exact =>
+    if exact == unvouchedDigest then unvouchedDigest else
+      (({} : Enc).digest semantic |>.digest exact).finish
+
+/-- All-constant observations include exact own theorems without changing moduleDigest. -/
+def kernelModuleReadDigest (semantic : Digest) (theorems : Array (Name × Digest)) : Digest :=
+  if theorems.any (·.2 == unvouchedDigest) then unvouchedDigest else
+  if theorems.isEmpty then semantic else
+    (({} : Enc).digest semantic |>.array theorems fun e (n, d) => e.name n |>.digest d).finish
+
+/-- Closure observations propagate unvouched providers without changing the shape of their rows. -/
+def readClosureDigest (pairs : Array (Name × Digest)) : Digest :=
+  if pairs.any (·.2 == unvouchedDigest) then unvouchedDigest else
+    (({} : Enc).array pairs fun e (n, d) => e.name n |>.digest d).finish
 
 /-- What of a binder, besides its domain, an expression digest counts. -/
 inductive BinderMode where

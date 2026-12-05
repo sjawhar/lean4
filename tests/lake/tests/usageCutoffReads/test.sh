@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Imported-data read coverage and precision (LINUX-2693, approved plan 3.2).
+# V1 also runs on the whole r19 toolchain: rd_doc rd_range rd_tag rd_find rd_inst.
+export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
+  rd_param rd_enum rd_state rd_write_state rd_modify_state rd_modify_env_state rd_exported_entries
+  rd_auto_export rd_deferred_thunk rd_wrapper_state rd_wrapper_modify_state
+  rd_scoped rd_open_scoped rd_ns rd_ns_other rd_simp rd_importmodules
+  rd_modentries rd_impentries rd_moddoc rd_struct rd_find rd_inst rd_inst_other rd_class_other
+  rd_match rd_match_other rd_find_computed rd_find_async rd_contains rd_find_miss rd_fold
+  rd_thm_annotations rd_thm_fold rd_thm_unread
+  rd_suggestions rd_stored_suggestions rd_deprecated rd_init_modules
+  rd_ref_alias rd_ref_unread rd_header rd_header_decls
+  rd_moddata rd_moddata_entries rd_moddata_other rd_trace rd_doc_other rd_range_other
+  rd_tag_other rd_param_other rd_enum_other rd_find_other rd_moddoc_other rd_state_other
+  rd_none_doc rd_none_range rd_none_proof rd_none_tag rd_none_use
+  rd_doc:cache rd_find:cache rd_none_doc:cache"}
+export LAKE_USAGE_CUTOFF_TRACE=1
+source ../usageCutoffCompiled/harness.sh

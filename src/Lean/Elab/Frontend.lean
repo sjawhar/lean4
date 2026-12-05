@@ -289,7 +289,9 @@ def runFrontend
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
-  if oleanFileName?.isSome && usageFileName?.isSome then enableUsageRecording
+  if oleanFileName?.isSome && usageFileName?.isSome then
+    enableUsageRecording
+    ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
   -- except when full-snapshotting so that enough information for resumption is available
@@ -364,7 +366,7 @@ def runFrontend
   let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
       IO Unit := do
     let toSave : IncrSnapshot :=
-      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env }
+      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxsRaw env }
     -- lookup caches cannot be compacted; all environments in the snapshot share `env`'s views
     env.dropImportedLookupCaches
     let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
@@ -396,23 +398,29 @@ def runFrontend
     return none
 
   let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
-  let usage? ← oleanFileName?.bindM fun oleanFileName => do
-    let recorded ← recordedDeclConsts
-    -- the digests cover the exported axioms, so both take the stored ones
-    let env := if usageFileName?.isSome then storeExportedAxioms env else env
-    let usage? := usageFileName?.map fun usageFileName =>
-      let nodes := ModuleUsage.ownNodes env (ModuleUsage.ownConsts env recorded)
-      let own := ModuleUsage.localDigests env nodes
-      let provides := ModuleUsage.ownProvides env
-      let indirect := ModuleUsage.ownIndirect env
-      (usageFileName, nodes, own, ModuleUsage.closureDigest env own provides, provides, indirect)
-    profileitIO ".olean serialization" finalOpts do
-      let commandLints := collectCommandLints snaps none #[]
-      let env ← Linter.recordLints inputCtx.fileMap env commandLints
-      let env := usage?.elim env fun (_, _, own, closure, provides, indirect) =>
-        ModuleUsage.setLocalDigests env own closure provides indirect
-      writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
-    return usage?
+  let (written, usage?) ← match oleanFileName? with
+    | none => pure (env, none)
+    | some oleanFileName => do
+      let recorded ← recordedDeclConsts
+      -- the digests cover the exported axioms, so both take the stored ones
+      let stored := if usageFileName?.isSome then storeExportedAxioms env else env
+      let usage? := usageFileName?.map fun usageFileName =>
+        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
+        let own := ModuleUsage.localDigests stored nodes
+        let provides := ModuleUsage.ownProvides stored
+        let indirect := ModuleUsage.ownIndirect stored
+        (usageFileName, nodes, own, ModuleUsage.closureDigest stored own provides, provides, indirect)
+      let written ← profileitIO ".olean serialization" finalOpts do
+        let commandLints := collectCommandLints snaps none #[]
+        let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
+        let written ← match usage? with
+          | some (_, _, own, closure, provides, indirect) =>
+            ModuleUsage.setLocalDigests linted own closure provides indirect
+          | none => pure linted
+        writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) written oleanFileName
+        return written
+      pure (written, usage?)
+  env := written
 
   if let some ileanFileName := ileanFileName? then
     let references := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := false)
@@ -440,8 +448,9 @@ def runFrontend
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, closure, provides, indirect) := usage? then
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
-    ModuleUsage.writeUsage env nodes own closure provides indirect used (← lookedUpSpecKeys)
-      (incrLoaded := incrLoadFileName?.isSome) usageFileName
+    profileitIO "usage data" finalOpts do
+      ModuleUsage.writeUsage env nodes own closure provides indirect used (← lookedUpSpecKeys)
+        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

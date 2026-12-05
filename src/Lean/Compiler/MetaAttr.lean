@@ -34,7 +34,7 @@ derived decls such as `_boxed` versions. We store this set primarily to filter e
 `declMapExt`; we persist it in `.olean.private` for the benefit of `shake`.
 -/
 private builtin_initialize declMetaExt : SimplePersistentEnvExtension Name NameSet ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addImportedFn := fun _ => {}
     addEntryFn := fun s n => s.insert n
     asyncMode := .sync
@@ -57,9 +57,9 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
       | n               => n
     -- Check both imported entries and local state (same pattern as `LCNF.findExtEntry?`):
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
-    (env.getModuleIdxFor? declName |>.bind fun idx =>
-      guard <| declMetaExt.getModuleEntries env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
-    (declMetaExt.getState env).contains inferFor
+    (noteFound inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
+      guard <| declMetaExt.getModuleEntriesRaw env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
+    (declMetaExt.getStateRaw env).contains inferFor
 
 /-- Marks a declaration to be exported for interpretation. -/
 def setDeclMeta (env : Environment) (declName : Name) : Environment :=
@@ -72,12 +72,18 @@ def setDeclMeta (env : Environment) (declName : Name) : Environment :=
 def declMetaEntries (env : Environment) (i? : Option ModuleIdx) : Array Name :=
   match i? with
   | some i => declMetaExt.getModuleEntries env i
-  | none => (declMetaExt.getState env).toArray
+  | none => (declMetaExt.getStateRaw env).toArray
+
+/-- Audited output reader of the same module entries, without creating a K5 observation. -/
+def declMetaEntriesRaw (env : Environment) (i? : Option ModuleIdx) : Array Name :=
+  match i? with
+  | some i => declMetaExt.getModuleEntriesRaw env i
+  | none => (declMetaExt.getStateRaw env).toArray
 
 /-- The current module's `setDeclMeta` marks as its `.olean` exports them at the private level: what an importer
 reads as `declMetaEntries env (some i)` for it. -/
 def declMetaExportedEntries (env : Environment) : Array Name :=
-  (PersistentEnvExtension.exportedEntries declMetaExt env).«private»
+  (PersistentEnvExtension.exportedEntriesRaw declMetaExt env).«private»
 
 /--
 Returns the IR phases of the given declaration that should be considered accessible. Does not take

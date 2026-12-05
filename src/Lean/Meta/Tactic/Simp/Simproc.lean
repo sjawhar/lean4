@@ -47,7 +47,7 @@ def SimprocDecl.lt (decl₁ decl₂ : SimprocDecl) : Bool :=
   Name.quickLt decl₁.declName decl₂.declName
 
 builtin_initialize simprocDeclExt : PersistentEnvExtension SimprocDecl SimprocDecl SimprocDeclExtState ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial       := return { builtin := (← builtinSimprocDeclsRef.get).keys }
     addImportedFn   := fun _ => return { builtin := (← builtinSimprocDeclsRef.get).keys }
     addEntryFn      := fun s d => { s with newEntries := s.newEntries.insert d.declName d.keys }

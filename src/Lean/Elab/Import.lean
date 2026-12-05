@@ -164,6 +164,8 @@ def processHeaderCore
     let pos := inputCtx.fileMap.toPosition startPos
     pure (env, messages.add { fileName := inputCtx.fileName, data := toString e, pos := pos })
   let env := env.setMainModule mainModule |>.setModulePackage package?
+  -- Import initialization is complete; header diagnostics observe imported extension data.
+  if ← usageRecordingEnabled then enableUsageReads
   let messages := checkDeprecatedImports env imports opts inputCtx startPos messages headerStx? origHeaderStx?
   let messages := checkModuleNamePortability mainModule inputCtx startPos messages
   return (env, messages)

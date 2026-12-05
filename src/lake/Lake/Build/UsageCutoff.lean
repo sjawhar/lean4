@@ -27,7 +27,7 @@ open System Lean
 namespace Lake
 
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
-structure UsageSidecar where
+structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   noskip : Bool
   moduleDigest : ModuleUsage.Digest
   /-- A digest of the module's import closure (`Lean.ModuleUsage.closureDigest`). -/
@@ -61,6 +61,14 @@ structure UsageSidecar where
   /-- For each key the module looked up in the specialization cache, the digest of its providers in the closure
   (`Lean.ModuleUsage.specProviders`). -/
   specLookups : Array (ModuleUsage.Digest × ModuleUsage.Digest)
+  found : Array (Name × Name × ModuleUsage.Digest)
+  foundAll : Option ModuleUsage.Digest
+  readDecls : Array (Name × Name × Name × ModuleUsage.Digest)
+  readModules : Array (Name × Name × ModuleUsage.Digest)
+  readScopes : Array (Name × Name × ModuleUsage.Digest)
+  readStates : Array (Name × ModuleUsage.Digest)
+  readInstances : Array (Name × ModuleUsage.Digest)
+  readHeaders : Array (Name × ModuleUsage.Digest)
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -112,6 +120,47 @@ def providesOfJson (j : Json) : Except String (Array Name × Array Name) := do
   let #[k, e] ← j.getArr? | throw s!"expected a pair of name arrays, got {j.compress}"
   return (← namesOfJson k, ← namesOfJson e)
 
+/-- Flat rows keep all key names before the final digest in v15/v17. -/
+def twoNameDigestRows (j : Json) : Except String (Array (Name × Name × ModuleUsage.Digest)) := do
+  (← j.getArr?).mapM fun row => do
+    let #[a, b, d] ← row.getArr? | throw s!"expected two names and a digest, got {row.compress}"
+    return ((← fromJson? (α := SidecarName) a).name,
+      (← fromJson? (α := SidecarName) b).name, ← fromJson? d)
+
+def threeNameDigestRows (j : Json) : Except String (Array (Name × Name × Name × ModuleUsage.Digest)) := do
+  (← j.getArr?).mapM fun row => do
+    let #[a, b, c, d] ← row.getArr? | throw s!"expected three names and a digest, got {row.compress}"
+    return ((← fromJson? (α := SidecarName) a).name, (← fromJson? (α := SidecarName) b).name,
+      (← fromJson? (α := SidecarName) c).name, ← fromJson? d)
+
+def nameDigestRows (j : Json) : Except String (Array (Name × ModuleUsage.Digest)) :=
+  return (← fromJson? (α := Array (SidecarName × ModuleUsage.Digest)) j).map fun (n, d) => (n.name, d)
+
+def readDigestsOfJson (j : Json) : Except String ModuleUsage.OwnReadDigests := do
+  let extDecls ← twoNameDigestRows (← j.getObjVal? "extDecls")
+  let extInsts ← nameDigestRows (← j.getObjVal? "extInsts")
+  let extMods ← nameDigestRows (← j.getObjVal? "extMods")
+  let extScopes ← twoNameDigestRows (← j.getObjVal? "extScopes")
+  let ownTheorems ← nameDigestRows (← j.getObjVal? "ownTheorems")
+  let headerDigest ← j.getObjValAs? ModuleUsage.Digest "headerDigest"
+  return { extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest }
+
+def internReadDigests (d : ModuleUsage.OwnReadDigests) : NameIntern ModuleUsage.OwnReadDigests := do
+  return {
+    headerDigest := d.headerDigest
+    extDecls := ← d.extDecls.mapM fun (e, n, d) => return (← intern e, ← intern n, d)
+    extInsts := ← d.extInsts.mapM fun (n, d) => return (← intern n, d)
+    extMods := ← d.extMods.mapM fun (e, d) => return (← intern e, d)
+    extScopes := ← d.extScopes.mapM fun (e, n, d) => return (← intern e, ← intern n, d)
+    ownTheorems := ← d.ownTheorems.mapM fun (n, d) => return (← intern n, d)
+  }
+
+def twoNameDigestJson (rows : Array (Name × Name × ModuleUsage.Digest)) : Json :=
+  .arr <| rows.map fun (a, b, d) => .arr #[ModuleUsage.nameToJson a, ModuleUsage.nameToJson b, toJson d]
+
+def nameDigestJson (rows : Array (Name × ModuleUsage.Digest)) : Json :=
+  .arr <| rows.map fun (n, d) => .arr #[ModuleUsage.nameToJson n, toJson d]
+
 instance : FromJson UsageSidecar where
   fromJson? j := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
@@ -119,6 +168,15 @@ instance : FromJson UsageSidecar where
     let extra ← j.getObjValAs? (Array (SidecarName × Bool)) "extra"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
     return {
+      toOwnReadDigests := ← readDigestsOfJson j
+      found := ← twoNameDigestRows (← j.getObjVal? "found")
+      foundAll := ← j.getObjValAs? (Option ModuleUsage.Digest) "foundAll"
+      readDecls := ← threeNameDigestRows (← j.getObjVal? "readDecls")
+      readHeaders := ← nameDigestRows (← j.getObjVal? "readHeaders")
+      readModules := ← twoNameDigestRows (← j.getObjVal? "readModules")
+      readScopes := ← twoNameDigestRows (← j.getObjVal? "readScopes")
+      readStates := ← nameDigestRows (← j.getObjVal? "readStates")
+      readInstances := ← nameDigestRows (← j.getObjVal? "readInstances")
       noskip := ← j.getObjValAs? Bool "noskip"
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
@@ -264,6 +322,35 @@ def nameDigest? : ByteArray → Nat → Option ((Name × ModuleUsage.Digest) × 
   let (ps, j) ← arr? nameDigest? b i
   return (ps.foldl (init := {}) fun m (n, d) => m.insert n d, j)
 
+def twoNameDigest? (b : ByteArray) (i : Nat) :
+    Option ((Name × Name × ModuleUsage.Digest) × Nat) := do
+  guard (byteAt b i == 91)
+  let (a, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (c, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (d, i) ← digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((a, c, d), i + 1)
+
+def threeNameDigest? (b : ByteArray) (i : Nat) :
+    Option ((Name × Name × Name × ModuleUsage.Digest) × Nat) := do
+  guard (byteAt b i == 91)
+  let (a, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (c, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (e, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (d, i) ← digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((a, c, e, d), i + 1)
+
+def nullableDigest? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.Digest × Nat) :=
+  match lit? b i "null".toUTF8 with
+  | some i => some (none, i)
+  | none => (fun (d, i) => (some d, i)) <$> digest? b i
+
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
@@ -275,8 +362,22 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (closure, i) ← digest? b i
   let i ← lit? b i ",\"digested\":".toUTF8
   let (digested, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extDecls\":".toUTF8
+  let (extDecls, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extInsts\":".toUTF8
+  let (extInsts, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extMods\":".toUTF8
+  let (extMods, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extScopes\":".toUTF8
+  let (extScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"extra\":".toUTF8
   let (extra, i) ← arr? (pair? name? bool?) b i
+  let i ← lit? b i ",\"found\":".toUTF8
+  let (found, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"foundAll\":".toUTF8
+  let (foundAll, i) ← nullableDigest? b i
+  let i ← lit? b i ",\"headerDigest\":".toUTF8
+  let (headerDigest, i) ← digest? b i
   let i ← lit? b i ",\"importedClosures\":".toUTF8
   let (importedClosures, i) ← nameMap? b i
   let i ← lit? b i ",\"importedDigests\":".toUTF8
@@ -289,10 +390,24 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (noskip, i) ← bool? b i
   let i ← lit? b i ",\"own\":".toUTF8
   let (own, i) ← nameMap? b i
+  let i ← lit? b i ",\"ownTheorems\":".toUTF8
+  let (ownTheorems, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"provides\":".toUTF8
   let (provides, i) ← pair? (arr? name?) (arr? name?) b i
   let i ← lit? b i ",\"providesDigest\":".toUTF8
   let (providesDigest, i) ← digest? b i
+  let i ← lit? b i ",\"readDecls\":".toUTF8
+  let (readDecls, i) ← arr? threeNameDigest? b i
+  let i ← lit? b i ",\"readHeaders\":".toUTF8
+  let (readHeaders, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"readInstances\":".toUTF8
+  let (readInstances, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"readModules\":".toUTF8
+  let (readModules, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"readScopes\":".toUTF8
+  let (readScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"readStates\":".toUTF8
+  let (readStates, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"resolvedAll\":".toUTF8
   let (resolvedAll, i) ← bool? b i
   let i ← lit? b i ",\"resolvedDigest\":".toUTF8
@@ -308,6 +423,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   guard (byteAt b i == 125 && i + 1 == b.size)
   if version != ModuleUsage.usageVersion then return none
   return some {
+    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
+    readDecls, readHeaders, readInstances, readModules, readScopes, readStates
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
@@ -317,7 +434,7 @@ end UsageLayout
 
 /-- The parts of a module's `.usage` that its importers' checks read (`importUsage?`), which its `.usekey` carries
 (`UsekeySidecar.importer`): a `UsageSidecar` without the lists only the module's own checks read. -/
-public structure UsageImport where
+public structure UsageImport extends ModuleUsage.OwnReadDigests where
   moduleDigest : ModuleUsage.Digest
   closure : ModuleUsage.Digest
   /-- Each direct import's `closure` as the module's compile imported it (`UsageSidecar.importedClosures`):
@@ -346,12 +463,14 @@ instance : FromJson UsageImport where
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
     let (kernel, exported) ← providesOfJson (← j.getObjVal? "provides")
+    let extensions ← readDigestsOfJson j
     let indirect ← namesOfJson (← j.getObjVal? "indirect")
     let moduleDigest ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
     let closure ← j.getObjValAs? ModuleUsage.Digest "closure"
     let importedClosures ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures"
     let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
     let interned : NameIntern _ := do
+      let extensions ← internReadDigests extensions
       let kernel ← kernel.mapM intern
       let exported ← exported.mapM intern
       let own ← own.foldlM (init := ({} : NameMap ModuleUsage.Digest)) fun m (n, d) =>
@@ -359,9 +478,10 @@ instance : FromJson UsageImport where
       let indirect ← indirect.mapM intern
       let specKeys ← specKeys.mapM fun (d, n) => return (d, ← intern n.name)
       let importedClosures ← importedClosures.mapM fun (n, d) => return (← intern n.name, d)
-      return ((kernel, exported), own, indirect, specKeys, importedClosures)
-    let (provides, own, indirect, specKeys, importedClosures) := interned.run' {}
+      return ((kernel, exported), own, indirect, specKeys, importedClosures, extensions)
+    let (provides, own, indirect, specKeys, importedClosures, extensions) := interned.run' {}
     return {
+      toOwnReadDigests := extensions
       moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
@@ -374,18 +494,24 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
   let names (ns : Array Name) := Json.arr (ns.map ModuleUsage.nameToJson)
   Json.mkObj [
     ("closure", toJson u.closure),
+    ("extDecls", twoNameDigestJson u.extDecls),
+    ("extInsts", nameDigestJson u.extInsts),
+    ("extMods", nameDigestJson u.extMods),
+    ("extScopes", twoNameDigestJson u.extScopes),
+    ("headerDigest", toJson u.headerDigest),
     ("importedClosures", Json.arr <| u.importedClosures.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
     ("indirect", names u.indirect),
     ("moduleDigest", toJson u.moduleDigest),
     ("own", Json.arr <| u.own.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
+    ("ownTheorems", nameDigestJson u.ownTheorems),
     ("provides", Json.arr #[names u.provides.1, names u.provides.2]),
     ("providesDigest", toJson u.providesDigest),
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. -/
-def usekeyVersion : Nat := 16
+def usekeyVersion : Nat := 17
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
@@ -2032,6 +2158,17 @@ the same providers (`UsageSidecar.specProvidersUnchanged`), and no workspace mod
 (`untrustedClosureModule?`). Every `.olean` hash is of the file's bytes (`contentHash`), never read from a `.hash`
 file.
 
+Recorded reads of kernel data and extension entries must also agree: by declaration, by module,
+by namespace, over an extension's closure, or by instance class. These changes give `compile`,
+not a proof-only recheck. Missing v15/v17 fields or unavailable provider records cannot keep a
+module. Names already in `used` retain the existing recheck rule.
+By-name theorem observations outside `used` and all-constant observations also compare the
+provider's exact, non-Merkle `ownTheorems`, preserving proof binder names, infos and metadata
+beside semantic own. Names also in `used` intentionally keep only the semantic theorem check.
+A header observation compares ordered direct imports and flags and the constant/extra-name array
+order, independently of ordinary constant folds. A selected unvouched provider (including a
+reference-bearing entry) cannot justify a cutoff keep; ordinary unchanged-trace/cache reuse remains.
+
 Otherwise the rule for kept modules applies. The module compiles when the machinery it used while elaborating
 changed (an `extra` module: its tactics, macros, elaborators, simp lemmas or instances), when its closure changed,
 when a name whose defining module it looked up, used or referred to may resolve to another module now, and when its
@@ -2048,7 +2185,7 @@ The records are `files`: by default the module's own, in its build directory; th
 `hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
 (`countedInFlight`).
 -/
-public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
+def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
     JobM UsageVerdict := countedInFlight do
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
@@ -2090,6 +2227,74 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   -- a module of the closure is a workspace module as its cell says; any other is one if the workspace finds it
   let inWorkspace (m : Name) : JobM Bool :=
     if importArts.contains m then closureFindable snap m else return (ws.findModule? m).isSome
+  -- A kept import's record describes the `.olean` this module reads (`kept := true`); the kept module itself then
+  -- makes the verdict `recheck` below (`untrustedClosureModule?`).
+  let readUsage? (m : Name) := importUsage? hashes importArts m (kept := true)
+  for (m, n, recorded) in usage.found do
+    unless ← inWorkspace m do continue
+    let some (_, imp) ← readUsage? m
+      | return .compile s!"{m}, whose declaration {n} it read by name, has no current usage record"
+    let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
+    unless ((imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)).any (·.vouchedEq recorded) do
+      return .compile s!"a declaration it read by name, {n}, changed"
+  for (m, recorded) in usage.readHeaders do
+    unless ← inWorkspace m do continue
+    let some (_, imp) ← readUsage? m
+      | return .compile s!"{m}, whose header it read, has no current usage record"
+    unless imp.headerDigest.vouchedEq recorded do
+      return .compile s!"the ordered header of {m} that it read changed"
+  for (ext, m, n, recorded) in usage.readDecls do
+    unless ← inWorkspace m do continue
+    let some (_, imp) ← readUsage? m
+      | return .compile s!"{m}, whose {ext} entry of {n} it read, has no current usage record"
+    let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
+      |>.getD ModuleUsage.absentEntryDigest
+    unless current.vouchedEq recorded do
+      return .compile s!"the {ext} entry of {n} that it read changed"
+  for (ext, m, recorded) in usage.readModules do
+    unless ← inWorkspace m do continue
+    let some (_, imp) ← readUsage? m
+      | return .compile s!"{m}, whose {ext} entries it read, has no current usage record"
+    let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
+    unless current.vouchedEq recorded do
+      return .compile s!"the {ext} entries of {m} that it read changed"
+  if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
+      !usage.readInstances.isEmpty then
+    -- This facet is the same first-discovery, dependencies-before-importer order as Lean's
+    -- importModulesCore, restricted to workspace modules. NameMap order is not import order.
+    let ordered ← (← mod.transImports.fetch).await
+    let mut current : Array (Name × UsageImport) := #[]
+    let mut seen : NameSet := {}
+    for dep in ordered do
+      unless importArts.contains dep.name do continue
+      unless ← inWorkspace dep.name do continue
+      let some (_, imp) ← readUsage? dep.name
+        | return .compile s!"{dep.name}, whose imported data it read, has no current usage record"
+      current := current.push (dep.name, imp)
+      seen := seen.insert dep.name
+    for (m, _) in importArts do
+      if (← inWorkspace m) && !seen.contains m then
+        return .compile s!"the import order of {m}, whose imported data it read, is unavailable"
+    let digest := ModuleUsage.readClosureDigest
+    if let some recorded := usage.foundAll then
+      unless (digest (current.map fun (m, imp) =>
+          (m, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
+        return .compile "it read every imported declaration, and a module of its closure changed"
+    let closure (select : UsageImport → Option ModuleUsage.Digest) :=
+      digest <| current.filterMap fun (m, imp) => (m, ·) <$> select imp
+    for (ext, recorded) in usage.readStates do
+      let now := closure fun imp => (imp.extMods.find? (·.1 == ext)).map (·.2)
+      unless now.vouchedEq recorded do
+        return .compile s!"the {ext} entries of its closure changed"
+    let scopeRows := ModuleUsage.addScopeRows current (·.extScopes) <|
+      usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
+    for (ext, ns, recorded) in usage.readScopes do
+      unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
+        return .compile s!"the {ext} entries of namespace {ns} in its closure changed"
+    for (cls, recorded) in usage.readInstances do
+      let now := closure fun imp => (imp.extInsts.find? (·.1 == cls)).map (·.2)
+      unless now.vouchedEq recorded do
+        return .compile s!"the instances of {cls} in its closure changed"
   readImports hashes importArts <| ← usage.used.filterMapM fun (m, _) => do
     return if ← inWorkspace m then some m else none
   for (m, consts) in usage.used do
@@ -2101,6 +2306,20 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   -- `resolvedUnchanged` read every workspace module of the closure, so a module importers do not trust is kept
   if (← untrustedClosureModule? hashes importArts).isSome then return .recheck
   return .upToDate
+
+/-- Checks all recorded imported reads and logs the verdict, including every compile reason,
+under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
+public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    JobM UsageVerdict := do
+  let verdict ← mod.usageVerdictCore presetup importArts hashes files
+  if ← logsUsageCutoffRecords then
+    let result := match verdict with
+      | .compile reason => s!"compile: {reason}"
+      | .recheck => "recheck"
+      | .upToDate => "upToDate"
+    logVerbose s!"usage cutoff: decision {mod.name}: {result}"
+  return verdict
 
 /--
 What the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: `noskip`, the names of

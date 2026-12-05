@@ -25,6 +25,7 @@ extern "C" object* lean_kernel_record_unfold (object*, object*);
 extern "C" object* lean_kernel_get_diag(object*);
 extern "C" object* lean_kernel_set_diag(object*, object*);
 extern "C" uint8 lean_kernel_diag_is_enabled(object*);
+extern "C" void lean_usage_record_found(b_obj_arg n);
 
 void diagnostics::record_unfold(name const & decl_name) {
     m_obj = lean_kernel_record_unfold(m_obj, decl_name.to_obj_arg());
@@ -71,10 +72,12 @@ void environment::mark_quot_initialized() {
 }
 
 optional<constant_info> environment::find(name const & n) const {
+    lean_usage_record_found(n.to_obj_arg());
     return to_optional<constant_info>(lean_environment_find(to_obj_arg(), n.to_obj_arg()));
 }
 
 constant_info environment::get(name const & n) const {
+    lean_usage_record_found(n.to_obj_arg());
     object * o = lean_environment_find(to_obj_arg(), n.to_obj_arg());
     if (is_scalar(o))
         throw unknown_constant_exception(*this, n);

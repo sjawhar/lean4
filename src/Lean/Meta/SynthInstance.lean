@@ -213,13 +213,14 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
-      let globalInstances ← getGlobalInstancesIndex
+      let env := noteUsageInstance className (← getEnv)
+      let instances := instanceExtension.getStateRaw (genRecorded := true) env
+      let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
-      let erasedInstances ← getErasedInstances
-      let env ← getEnv
+      let erasedInstances := instances.erased
       let mut result ← result.filterMapM fun e => match e.val with
         | .const constName us =>
           if erasedInstances.contains constName then
