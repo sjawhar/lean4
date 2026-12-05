@@ -2,7 +2,8 @@
 # Imported-data read coverage and precision (LINUX-2693, approved plan 3.2).
 # V1 also runs on the whole r19 toolchain: rd_doc rd_range rd_tag rd_find rd_inst.
 export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
-  rd_param rd_enum rd_state rd_scoped rd_open_scoped rd_simp rd_importmodules
+  rd_param rd_enum rd_state rd_write_state rd_modify_state rd_modify_env_state rd_exported_entries
+  rd_scoped rd_open_scoped rd_simp rd_importmodules
   rd_modentries rd_impentries rd_moddoc rd_struct rd_find rd_inst rd_inst_other rd_class_other
   rd_match rd_match_other rd_find_computed rd_find_async rd_contains rd_find_miss rd_fold
   rd_moddata rd_moddata_entries rd_moddata_other rd_trace rd_doc_other rd_range_other

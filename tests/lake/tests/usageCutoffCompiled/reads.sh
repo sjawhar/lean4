@@ -11,17 +11,17 @@ rd_package() {
 # run_case calls checks in cut/NAME or cut/NAME_cache, before its clean rebuild.
 rd_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
 rd_message() {
-  grep -qE "^info: T/B[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
+  grep -qE "^info: T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
 }
 rd_compiled() {
-  local log n=${PWD##*/}
+  local log n=${PWD##*/} observer=${1:-B}
   log=$(rd_log 1)
   grep -q '^build: ok$' "../$n.obs" &&
     grep -qE 'Built T\.B( |$)' "$log" &&
     ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
     # A successful compile must actually observe different data, not just rerun the same message.
-    ! diff -q <(grep -E '^info: T/B\.lean:[0-9]+:[0-9]+: ' "$(rd_log 0)") \
-      <(grep -E '^info: T/B\.lean:[0-9]+:[0-9]+: ' "$log")
+    ! diff -q <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 0)") \
+      <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$log")
 }
 rd_kept() {
   local n=${PWD##*/} status=Replayed
@@ -197,6 +197,82 @@ EOF
 rd_state_s0() { rd_package; rd_state_attr; rd_state_a 1; rd_state_b; }
 rd_state_s1() { rd_state_a 2; }
 rd_state_c_check() { rd_compiled && rd_message 'state: #\[2\]'; }
+
+# The callback's imported input affects B's exported entries without any getter in B.
+rd_callback_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize sharedState : PersistentEnvExtension Nat Nat Nat ← registerPersistentEnvExtension {
+  name := `sharedState
+  mkInitial := pure 0
+  addImportedFn := fun ess => pure <| ess.foldl (fun n xs => xs.foldl (· + ·) n) 0
+  addEntryFn := (· + ·)
+  exportEntriesFn := fun n => #[n]
+}
+EOF
+}
+rd_callback_a() {
+  printf 'import T.Attr\nrun_cmd Lean.modifyEnv fun env => sharedState.addEntry env %s\n' "$1" > T/A.lean
+}
+rd_callback_chain() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"callback state: {sharedState.getState (← getEnv)}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_callback_c_check() {
+  local module log
+  log=$(rd_log 1)
+  rd_compiled C && rd_message 'callback state: 3' 0 C && rd_message 'callback state: 5' 1 C || return 1
+  for module in A C; do
+    grep -qE "Built T[.]$module( |$)" "$log" &&
+      ! grep -qE "(Replayed|Reused|Restored|Unpacked) T[.]$module( |$)" "$log" || return 1
+  done
+}
+rd_write_state_s0() {
+  rd_callback_chain
+  printf 'import T.A\nrun_cmd Lean.modifyEnv fun env => sharedState.addEntry env 1\n' > T/B.lean
+}
+rd_write_state_s1() { rd_callback_a 2; }
+rd_write_state_c_check() { rd_callback_c_check; }
+
+rd_modify_state_s0() {
+  rd_callback_chain
+  printf 'import T.A\nrun_cmd Lean.modifyEnv fun env => sharedState.modifyState env (· + 1)\n' > T/B.lean
+}
+rd_modify_state_s1() { rd_callback_a 2; }
+rd_modify_state_c_check() { rd_callback_c_check; }
+
+rd_modify_env_state_s0() {
+  rd_callback_chain
+  cat > T/B.lean <<'EOF'
+import T.A
+run_cmd Lean.modifyEnv fun env =>
+  sharedState.toEnvExtension.modifyState env fun s => { s with state := s.state + 1 }
+EOF
+}
+rd_modify_env_state_s1() { rd_callback_a 2; }
+rd_modify_env_state_c_check() { rd_callback_c_check; }
+
+rd_exported_entries_s0() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let entries := sharedState.exportedEntries (← getEnv)
+  logInfo m!"exported state: {repr entries.private}"
+EOF
+}
+rd_exported_entries_s1() { rd_callback_a 2; }
+rd_exported_entries_c_check() {
+  rd_compiled && rd_message 'exported state: #\[1\]' 0 && rd_message 'exported state: #\[2\]'
+}
 
 rd_scoped_attr() {
   cat > T/Attr.lean <<'EOF'

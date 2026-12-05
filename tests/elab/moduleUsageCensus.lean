@@ -1,4 +1,5 @@
 import Lean
+import Lake
 /-!
 Coverage net for Lake's "usage cutoff": Lake skips recompiling a module `M` when every imported
 name `M` used has an unchanged digest, keeping `M`'s old compiled code. For that to be sound, every
@@ -777,6 +778,7 @@ def prefixReaders : List (Name × Bool × String) := [
   (`Lean.Compiler.LCNF.mayReuse, false, "Compares two constructors' prefixes; no declaration is read.")]
 
 #eval show CoreM Unit from do
+  if (← IO.getEnv "MODULE_USAGE_READ_SITES_ONLY") == some "1" then return
   let env ← getEnv
   -- Roots: `compileDecls`, which every compile goes through, the LCNF/IR code-generation entry points, plus the
   -- Lean functions behind the bodiless `extern "C" lean_*` declarations of `src/library/ir_interpreter.cpp`
@@ -963,3 +965,665 @@ def prefixReaders : List (Name × Bool × String) := [
       errors := errors.push s!"`prefixReaders` names `{n}`, which is not a reached function taking a prefix"
   unless errors.isEmpty do
     throwError "moduleUsageCensus found {errors.size} issue(s) (of {registered.size} registered, {reachedExts.size} reachable extensions):\n{"\n".intercalate errors.toList}"
+
+/-!
+LINUX-2693: unlike the compiler-only census above, this census classifies every persistent
+extension after importing Lean and Lake. The expected table is independent of registration flags.
+It is shared with moduleUsageReadSites.lean by running this file, so there is one inventory.
+Names are the registered names, with only the private-name prefix removed.
+-/
+namespace ModuleUsageReadInventory
+
+inductive ReadClass where
+  | crossWhole | digested | coveredOtherwise | declKeyed | scoped | module | localOnly | usageInternal
+  deriving BEq, Repr
+
+def userName (n : Name) : Name := (privateToUserName? n).getD n
+
+/-- Explicit inventory from LINUX-2693/ext-inventory-md, checked against registration, not inferred
+from registration. A new extension must acquire an intentional row here. -/
+def extensionGroups : List (ReadClass × String × List Name) := [
+  (.crossWhole, "tableDigestM includes every entry, including entries about own declarations", [
+    `Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Compiler.LCNF.passManagerExt,
+    `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt, `Lean.Meta.unificationHintExtension]),
+  (.digested, "own declaration digest; public module/state reads still need K5/K6", [
+    `Lean.Compiler.implementedByAttr, `Lean.externAttr, `Lean.noncomputableExt, `Lean.exportAttr,
+    `Lean.regularInitAttr, `Lean.builtinInitAttr, `Lean.Compiler.inlineAttrs, `Lean.neverExtractAttr,
+    `Lean.matchPatternAttr, `reducibilityCore, `Lean.Meta.instanceExtension, `Lean.Compiler.specializeAttr,
+    `Lean.classExtension, `Lean.Compiler.nospecializeAttr, `Lean.Compiler.weakSpecializeAttr,
+    `Lean.metaExt, `Lean.declMetaExt, `Lean.structureExt, `Lean.Meta.Match.Extension.extension,
+    `Lean.noConfusionExt, `Lean.Meta.matcherLikeExt, `Lean.auxRecExt, `Lean.sparseCasesOnExt,
+    `Lean.projectionFnInfoExt, `Lean.auxParentProjInfoExt, `Lean.Elab.Structural.eqnInfoExt,
+    `Lean.privateConstKindsExt, `Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt,
+    `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt, `Lean.Compiler.LCNF.specExtension,
+    `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
+    `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
+    `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt,
+    `Lean.modPkgExt, `Lean.exportedAxiomsExt]),
+  (.coveredOtherwise, "specialization lookups are recorded per expression key", [
+    `Lean.Compiler.LCNF.Specialize.specCacheExt]),
+  (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input", [
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
+    `Lean.ModuleUsage.extDigestsExt]),
+  (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
+    `Lean.declRangeExt, `Lean.docStringExt, `Lean.inheritDocStringExt, `Lean.versoDocStringExt,
+    `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.WF.eqnInfoExt, `envLinterSnapshotExt,
+    `Lean.Meta.congrKindsExt, `Lean.Meta.eqnOptionsExt, `Lean.Meta.sparseCasesOnInfoExt,
+    `Lean.Meta.funIndInfoExt, `Lean.Server.userRpcProcedures,
+    `Lean.protectedExt, `Lean.Meta.completionBlackListExt, `recExt,
+    `Lean.backwardDefeqAttr, `Lean.defeqAttr, `Lean.IR.UnboxResult.unboxAttr,
+    `Lean.Compiler.LCNF.taggedReturnAttr, `Lean.Elab.Term.elabWithoutExpectedTypeAttr, `Lean.Elab.Term.elabAsElim,
+    `Lean.Elab.ComputedFields.computedFieldAttr, `Lean.Elab.incrementalAttr,
+    `Lean.Elab.Tactic.noFallbackAttr, `Lean.Elab.Tactic.Do.SpecAttr.specInvariantAttr,
+    `Lean.LibrarySuggestions.librarySuggestionsAttr, `Lean.Meta.coeDeclAttr,
+    `Lean.ppUsingAnonymousConstructorAttr, `Lean.ppNoDotAttr, `Lean.Linter.deprecatedAttr,
+    `Lean.Meta.methodSpecsAttr, `Lean.Meta.recursorAttribute]),
+  (.scoped, "scoped registration: extMods and per-namespace extScopes", [
+    `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Command.inductiveElabAttr,
+    `Lean.Elab.macroAttribute, `Lean.Elab.Do.doElemElabAttribute,
+    `Lean.Elab.Do.controlInfoElemAttribute, `Lean.Elab.Term.Quotation.precheckAttribute,
+    `Lean.Elab.Tactic.tacticElabAttribute, `Lean.Elab.Tactic.Try.tryTacticElabAttribute,
+    `Lean.Elab.Tactic.Grind.grindTacElabAttribute, `Lean.Elab.Tactic.Grind.symDSimprocElabAttribute,
+    `Lean.Elab.Tactic.Grind.symSimprocElabAttribute, `Lean.Elab.Tactic.Grind.symDischargerElabAttribute,
+    `Lean.Elab.Term.termElabAttribute, `Lean.PrettyPrinter.formatterAttribute,
+    `Lean.PrettyPrinter.parenthesizerAttribute, `Lean.PrettyPrinter.categoryParenthesizerAttribute,
+    `Lean.PrettyPrinter.Delaborator.delabAttribute, `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute,
+    `Lean.Doc.codeSuggestionExt, `Lean.Doc.codeBlockSuggestionExt, `Lean.Doc.docRoleExt,
+    `Lean.Doc.docCodeBlockExt, `Lean.Doc.docDirectiveExt, `Lean.Doc.docCommandExt,
+    `Lean.Meta.Monotonicity.monotoneExt, `Lean.Elab.Tactic.Try.trySuggestionExtension,
+    `specMap, `internalSpecMap, `Lean.Elab.Tactic.VCGen.frameProcExt,
+    `Lean.Meta.coeExt, `symDSimpVariantExtension, `symSimpVariantExtension,
+    `Lean.Meta.customEliminatorExt, `Lean.Meta.Ext.extExtension, `cbvEvalExt, `cbvSimprocExt,
+    `cbvOpaqueExt, `Lean.Meta.Grind.symbolPrioExt, `Lean.Meta.Grind.grindExt, `Lean.Meta.Grind.liaExt,
+    `Lean.Meta.Rfl.reflExt, `Lean.Meta.Symm.symmExt, `Lean.Meta.Grind.homoSourceTypesExt,
+    `Lean.Meta.Grind.homoPredExt, `Lean.Meta.congrExtension, `Lean.Meta.simpExtension,
+    `Lean.Meta.sevalSimpExtension, `Lean.Elab.WF.wfPreprocessSimpExtension,
+    `Lean.bool_to_prop, `Std.Internal.treeTacExt, `Lean.Elab.Tactic.Do.SpecAttr.mvcgenSimpExt,
+    `Lean.Elab.Tactic.Omega.bitvec_to_nat, `Lean.Meta.methodSpecsSimpExtension,
+    `Lean.Meta.NormCast.pushCastExt, `Lean.Meta.NormCast.normCastExt.up,
+    `Lean.Meta.NormCast.normCastExt.down, `Lean.Meta.NormCast.normCastExt.squash,
+    `Lean.Meta.Tactic.BVDecide.metaIntToBitVecExt, `Lean.Meta.Grind.normExt,
+    `Lean.Meta.Simp.simprocExtension, `Lean.Meta.Simp.simprocSEvalExtension,
+    `Lean.Parser.parserExtension, `Lean.Widget.panelWidgetsExt, `Lean.Meta.Sym.Simp.symSimpExtension,
+    `Lean.Meta.Tactic.BVDecide.bvNormalizeExt, `Lean.Meta.Tactic.BVDecide.symIntToBitVecExt,
+    `Lean.Meta.Grind.homoExt]),
+  (.module, "custom/module registration retains imported data: extMods and public state/module records", [
+    `Lean.attributeExtension, `Lean.namespacesExt,
+    `Lean.Doc.docInlineMdExt, `Lean.Doc.docBlockMdExt, `Lean.Linter.linterSetsExt,
+    `Lean.Linter.MissingDocs.missingDocsExt, `Lean.Linter.unusedVariablesIgnoreFnsExt,
+    `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt,
+    `Lean.errorExplanationExt, `Lean.indirectModUseExt, `Lean.Elab.Command.assertExistsExt,
+    `Lean.Elab.deprecatedArgExt, `Lean.Elab.deprecatedSyntaxExt, `Lean.Doc.DeferredCheck.handlerExt,
+    `Lean.Elab.Tactic.Grind.grindAnnotatedExt, `Lean.Elab.Tactic.Grind.skipExt,
+    `Lean.Elab.Tactic.Grind.skipSuffixExt, `Lean.Elab.Tactic.Grind.muteExt,
+    `Lean.LibrarySuggestions.moduleDenyListExt, `Lean.LibrarySuggestions.nameDenyListExt,
+    `Lean.LibrarySuggestions.typePrefixDenyListExt, `Lean.LibrarySuggestions.librarySuggestionsExt,
+    `Lean.LibrarySuggestions.SineQuaNon.triggerDenyListExt, `Lean.Linter.CodeQuality.packageCheckExt,
+    `Lean.aliasExtension, `Lean.Linter.EnvLinter.envLinterExt, `Lean.Meta.defaultInstanceExtension,
+    `Lean.PrettyPrinter.mkCombinatorFormatterAttribute, `Lean.PrettyPrinter.mkCombinatorParenthesizerAttribute,
+    `Lean.Server.codeActionProviderExt, `Lean.Widget.moduleRegistry]),
+  (.localOnly, "non-declaration-keyed state drops imports; importedEntries and K5 still need extMods", [
+    `Lean.Compiler.LCNF.postponedCompileDeclsExt, `Lean.extraModUses,
+    `Lean.Doc.deferredCheckExt, `Lean.Linter.lintLogExt, `Lean.Linter.codeQualityLogExt,
+    `Lean.Meta.Tactic.Cbv.cbvSimprocDeclExt, `Lean.Meta.Simp.simprocDeclExt,
+    `Lean.Parser.Tactic.Doc.tacticAlternativeExt, `Lean.Parser.Tactic.Doc.knownTacticTagExt,
+    `Lean.Parser.Tactic.Doc.tacticTagExt, `Lean.Parser.Tactic.Doc.tacticDocExtExt,
+    `Lean.Parser.Tactic.Doc.tacticNameExt, `Lean.Parser.Term.Doc.recommendedSpellingByNameExt,
+    `Lean.Parser.Term.Doc.recommendedSpellingExt, `Lean.identifierSuggestForAttr.existingToIncorrect,
+    `Lean.identifierSuggestForAttr.incorrectToExisting, `Lean.deprecatedModuleExt,
+    `Lean.isExtraRevModUseExt, `Lean.moduleDocExt, `Lean.versoModuleDocExt]),
+  (.declKeyed, "OrderedTagAttribute: declaration keys, local state, and separately readable importedEntries", [
+    `Lake.packageAttr, `Lake.packageDepAttr, `Lake.postUpdateAttr, `Lake.scriptAttr,
+    `Lake.defaultScriptAttr, `Lake.leanLibAttr, `Lake.leanExeAttr, `Lake.externLibAttr,
+    `Lake.inputFileAttr, `Lake.inputDirAttr, `Lake.targetAttr, `Lake.defaultTargetAttr,
+    `Lake.testDriverAttr, `Lake.lintDriverAttr, `Lake.moduleFacetAttr, `Lake.packageFacetAttr,
+    `Lake.libraryFacetAttr])]
+
+def extensionTable : List (Name × ReadClass × String) :=
+  extensionGroups.flatMap fun (cls, why, ns) => ns.map fun n => (n, cls, why)
+
+def crossWhole : List Name := [
+  `Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Compiler.LCNF.passManagerExt,
+  `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt, `Lean.Meta.unificationHintExtension]
+
+def filteredCross : List Name := [
+  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension, `Lean.declMetaExt]
+
+/-- Helper registrations used by the digested tables. Custom by-name tables intentionally are not
+in this list: their precise readers record K1 themselves. -/
+def digestedDeclKeyed : List Name := [
+  `Lean.Compiler.implementedByAttr, `Lean.externAttr, `Lean.noncomputableExt, `Lean.exportAttr,
+  `Lean.regularInitAttr, `Lean.builtinInitAttr, `Lean.Compiler.inlineAttrs, `Lean.neverExtractAttr,
+  `Lean.matchPatternAttr, `Lean.Compiler.specializeAttr, `Lean.Compiler.nospecializeAttr,
+  `Lean.Compiler.weakSpecializeAttr, `Lean.metaExt, `Lean.noConfusionExt, `Lean.Meta.matcherLikeExt,
+  `Lean.auxRecExt, `Lean.sparseCasesOnExt, `Lean.projectionFnInfoExt, `Lean.auxParentProjInfoExt,
+  `Lean.Elab.Structural.eqnInfoExt, `Lean.privateConstKindsExt,
+  `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
+  `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt]
+
+def digestedStateImports : List Name := [
+  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
+  `Lean.exportedAxiomsExt]
+
+/-- Expected policy is independent of the policy installed by production registration. -/
+def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
+  declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n
+  «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
+    [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
+  stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n
+  moduleEntries := cls != .crossWhole && cls != .coveredOtherwise && cls != .usageInternal
+}
+
+def checkExtensions : CoreM Unit := do
+  let exts ← persistentEnvExtensionsRef.get
+  let registered := exts.foldl (fun s e => s.insert (userName e.name)) ({} : NameSet)
+  let mut errors : Array String := #[]
+  let mut seen : NameSet := {}
+  for (n, _, why) in extensionTable do
+    if seen.contains n then errors := errors.push s!"duplicate all-import extension row: {n}"
+    seen := seen.insert n
+    if why.isEmpty then errors := errors.push s!"extension row has no reason: {n}"
+    unless registered.contains n do errors := errors.push s!"unregistered all-import extension row: {n}"
+  for e in exts do
+    unless seen.contains (userName e.name) do
+      errors := errors.push s!"unclassified persistent extension: {e.name}"
+    if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
+      let expected := expectedPolicy (userName e.name) cls
+      let actual := e.usagePolicy
+      unless actual.declKeyed == expected.declKeyed && actual.scoped == expected.scoped &&
+          actual.stateImports == expected.stateImports && actual.moduleEntries == expected.moduleEntries do
+        errors := errors.push s!"wrong import-read policy for {e.name}: expected \
+          declKeyed={expected.declKeyed}, scoped={expected.scoped}, \
+          stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}; got \
+          declKeyed={actual.declKeyed}, scoped={actual.scoped}, \
+          stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}"
+  let own := ModuleUsage.digestedOwnTables.map userName
+  let cross := ModuleUsage.digestedCrossTables.map userName
+  for (n, cls, _) in extensionTable do
+    let inLists := own.contains n || cross.contains n
+    if cls == .digested && !inLists && n != `Lean.exportedAxiomsExt then
+      errors := errors.push s!"digested extension is absent from the digest lists: {n}"
+    if cls == .crossWhole && (!cross.contains n || !crossWhole.contains n || filteredCross.contains n) then
+      errors := errors.push s!"crossWhole extension is absent or filtered: {n}"
+    if inLists && cls != .digested && cls != .crossWhole then
+      errors := errors.push s!"digest-list extension has the wrong all-import class: {n}"
+  for n in own ++ cross do
+    unless registered.contains n && seen.contains n do
+      errors := errors.push s!"digest-list extension is unregistered or unclassified: {n}"
+  for n in crossWhole do
+    unless cross.contains n do errors := errors.push s!"whole cross table disappeared: {n}"
+  for n in cross do
+    unless crossWhole.contains n || filteredCross.contains n do
+      errors := errors.push s!"cross table needs an explicit whole/filtered decision: {n}"
+  unless errors.isEmpty do
+    throwError "all-import extension census found {errors.size} issue(s):\n{"\n".intercalate errors.toList}"
+
+inductive SiteClass where
+  | recorder | recordsK1 | recordsK2 | recordsK3 | recordsK4 | recordsK5 | recordsK6 | recordsK8
+  | recordsSpec | usageInternal | importMachinery | noImportedData
+  deriving BEq, Repr
+
+/-- Specializations copy the function before `_at_`, not the caller after it. Strip compiler
+helpers only after making that distinction. Private module prefixes are not semantic names. -/
+def normalize (n : Name) : Name := Id.run do
+  let parts := (userName n).components
+  let copied := parts.takeWhile (· != `_at_)
+  let mut out := Name.anonymous
+  for part in copied do
+    let helper := match part with
+      | .str _ s => ["_lambda", "_lam_", "_elam_", "match_", "_match_", "_spec", "spec_",
+          "_closed", "_redArg", "_boxed", "_unsafe_rec", "_default_"].any (fun (pfx : String) => s.startsWith pfx)
+      | _ => false
+    if helper then break
+    out := Name.appendCore out part
+  return out
+
+#guard normalize `f._at_.caller.spec_0 == `f
+#guard normalize `f._at_.g._at_.caller.spec_0._lambda_1 == `f
+#guard normalize `f.match_1._lambda_2 == `f
+#guard normalize (mkPrivateNameCore `M `N.f._spec_1) == `N.f
+#guard normalize `Lean.Meta.getInstances == `Lean.Meta.getInstances
+
+/-- Each raw boundary has a reason. This is not a prefix exemption for its callers. Both the
+pre-cutover projections and renamed storage of the recording accessor pairs are covered. -/
+def rawAccessors : List (Name × String) := [
+  (`Lean.EnvExtension.getStateImpl, "erased extension-state array lookup"),
+  (`Lean.EnvExtension.modifyStateImpl, "erased state passed to a transformer, without a getter"),
+  (`Lean.EnvExtension.getStateUnsafe, "unsafe state lookup implementing the public accessor"),
+  (`Lean.EnvExtension.getStateRaw, "non-recording state lookup for audited internal callers"),
+  (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording"),
+  (`Lean.SimplePersistentEnvExtension.getStateRaw, "raw simple state for precise/internal readers"),
+  (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state for precise/internal readers"),
+  (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries for K4/K1 readers"),
+  (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries for K1 readers"),
+  (`Lean.PersistentEnvExtensionState.importedEntries, "all imported extension entries"),
+  (`Lean.PersistentEnvExtensionState.importedEntriesRaw, "renamed imported-entry storage"),
+  (`Lean.EnvironmentHeader.moduleData, "pre-cutover imported module-data projection"),
+  (`Lean.EnvironmentHeader.moduleDataRaw, "renamed imported module-data storage"),
+  (`Lean.ModuleData.entries, "pre-cutover extension-entry projection"),
+  (`Lean.ModuleData.entriesRaw, "renamed extension-entry storage"),
+  (`Lean.ModuleData.constNames, "all imported kernel names"),
+  (`Lean.ModuleData.constants, "all imported kernel values"),
+  (`Lean.ModuleData.constTrie, "unrecorded lookup or fold of a module's constants"),
+  (`Lean.ModuleData.extraConstNames, "all imported compiled names"),
+  (`Lean.ModuleData.extraConstTrie, "unrecorded lookup of compiled-name providers"),
+  (`Lean.Kernel.Environment.allImportedConsts, "pre-cutover full imported-constant view"),
+  (`Lean.Kernel.Environment.allImportedConstsRaw, "renamed full imported-constant view"),
+  (`Lean.ImportedConsts.root, "unrecorded imported trie storage"),
+  (`Lean.ImportedConsts.findEntry?, "uncached imported value and provider lookup"),
+  (`Lean.ImportedConsts.findEntryCached?, "cached imported value and provider lookup"),
+  (`Lean.ImportedConsts.findConstCached?, "cached imported kernel-value lookup"),
+  (`Lean.ImportedConsts.find?, "uncached imported value lookup"),
+  (`Lean.ImportedConsts.findValAux, "raw recursive imported-value trie walk"),
+  (`Lean.ImportedConsts.findEntryAux, "raw recursive value/provider trie walk"),
+  (`Lean.ImportedConsts.findModIdxAux, "raw recursive provider trie walk"),
+  (`Lean.ImportedConsts.findModIdxBelowAux, "raw bounded provider trie walk"),
+  (`Lean.ImportedConsts.foldlMAux, "raw traversal of imported values"),
+  (`Lean.ImportedConsts.foldlEntriesMAux, "raw traversal of imported values/providers"),
+  (`Lean.Environment.const2ModIdx, "whole imported resolver map"),
+  (`Lean.ExportedAxiomsState.importedModuleEntries, "axiom reader's private copy of imported entries")]
+
+def coarseAccessors : List Name := [
+  `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.PersistentEnvExtension.getState,
+  `Lean.SimplePersistentEnvExtension.getState, `Lean.ScopedEnvExtension.getState,
+  `Lean.SimpleScopedEnvExtension.getState, `Lean.PersistentEnvExtension.getModuleEntries,
+  `Lean.PersistentEnvExtension.getModuleIREntries, `Lean.Meta.getGlobalInstancesIndex,
+  `Lean.Meta.getErasedInstances,
+  `Lean.EnvExtension.modifyStateCore, `Lean.EnvExtension.modifyState,
+  `Lean.PersistentEnvExtension.addEntry, `Lean.PersistentEnvExtension.modifyState,
+  `Lean.PersistentEnvExtension.setState, `Lean.PersistentEnvExtension.exportedEntries,
+  `Lean.SimplePersistentEnvExtension.modifyState, `Lean.SimplePersistentEnvExtension.setState,
+  `Lean.ScopedEnvExtension.modifyState]
+
+/-- Reviewed boundaries. Existing compiler-writer rows below are also checked transitively. -/
+def siteGroups : List (SiteClass × String × List Name) := [
+  (.recorder, "recording primitive or audited raw half; every caller is inventoried separately", [
+    `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.EnvExtension.getStateRaw,
+    `Lean.PersistentEnvExtension.getState, `Lean.PersistentEnvExtension.getStateRaw,
+    `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
+    `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
+    `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
+    `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries,
+    `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
+    `Lean.MapDeclarationExtension.contains, `Lean.TagAttribute.hasTag,
+    `Lean.ParametricAttribute.getParamFromExt?, `Lean.EnumAttributes.getValue,
+    `Lean.ImportedConsts.findEntryCached?, `Lean.ImportedConsts.findEntry?,
+    `Lean.ImportedConsts.findConstCached?, `Lean.ImportedConsts.find?,
+    `Lean.ImportedConsts.contains, `Lean.ImportedConsts.instGetElem?,
+    `Lean.ConstMap.find?, `Lean.ConstMap.find?', `Lean.ConstMap.contains,
+    `Lean.Kernel.Environment.getModuleIdxFor?, `Lean.Environment.const2ModIdx,
+    `Lean.ImportedConsts.foldlM, `Lean.ImportedConsts.foldlEntriesM,
+    `Lean.ImportedConsts.foldl, `Lean.ImportedConsts.fold, `Lean.ImportedConsts.foldM,
+    `Lean.ImportedConsts.forM, `Lean.ImportedConsts.toList, `Lean.ImportedConsts.toArray,
+    `Lean.ImportedConsts.keys, `Lean.ImportedConsts.values, `Lean.ImportedConsts.size,
+    `Lean.ConstMap.fold, `Lean.ConstMap.foldM, `Lean.ConstMap.forM, `Lean.ConstMap.toList,
+    `Lean.ScopedEnvExtension.activateScoped]),
+  (.recordsK1, "digested declaration lookup reads raw entries without K5/K6", [
+    `Lean.getReducibilityStatusCore, `Lean.getStructureInfo?, `Lean.Environment.getProjectionFnInfo?,
+    `Lean.Environment.getAuxParentProjectionInfo?, `Lean.isClass, `Lean.getOutParamPositions?,
+    `Lean.getOutLevelParamPositions?, `Lean.Meta.isInstanceCore, `Lean.Meta.getInstancePriority?,
+    `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
+    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntry?, `Lean.Compiler.LCNF.getDeclCore?,
+    `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
+    `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
+    `Lean.Compiler.LCNF.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
+    `Lean.IR.findEnvDecl, `Lean.Compiler.LCNF.getBaseDecl?, `Lean.Compiler.LCNF.getMonoDecl?,
+    `Lean.Compiler.LCNF.getImpureSignature?, `Lean.getExportNameFor?, `Lean.getExternAttrData?,
+    `Lean.Compiler.getImplementedBy?, `Lean.Compiler.getInlineAttribute?, `Lean.Compiler.hasInlineAttrCore,
+    `Lean.getBuiltinInitFnNameFor?, `Lean.getRegularInitFnNameFor?,
+    `Lean.isIOUnitRegularInitFn, `Lean.isIOUnitBuiltinInitFn, `Lean.isNoncomputable,
+    `Lean.hasNeverExtractAttribute, `Lean.hasNeverExtractAttribute.visit,
+    `Lean.Compiler.getSpecializationArgs?, `Lean.Compiler.hasNospecializeAttribute,
+    `Lean.Compiler.hasWeakSpecializeAttribute, `Lean.isMarkedMeta, `Lean.isAuxRecursor,
+    `Lean.isSparseCasesOn, `Lean.isNoConfusion, `Lean.getNoConfusionInfo,
+    `Lean.Environment.isProjectionFn, `Lean.Meta.isMatcherLikeCore,
+    `Lean.Compiler.LCNF.findTrivialStructureInfo?, `Lean.Compiler.LCNF.findTrivialImpureStructureInfo?,
+    `Lean.Compiler.LCNF.findImpureType?, `Lean.Compiler.LCNF.getOtherDeclMonoType,
+    `Lean.Compiler.LCNF.getCtorLayout, `Lean.Compiler.LCNF.findCtorLayout?,
+    `Lean.Elab.Structural.getUnfoldFor?, `Lean.Elab.Structural.getStructuralRecArgPosImp?,
+    `Lean.Elab.Structural.getStructuralRecArgPosOfEnv?, `Lean.hasMatchPatternAttribute,
+    `Lean.Compiler.LCNF.hasTrivialImpureStructure?, `Lean.Compiler.LCNF.nameToImpureType]),
+  (.recordsK2, "presence/provider checks record resolution without kernel content", [
+    `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK3, "public all-import traversal records foundAll", [
+    `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
+    `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
+    `Lean.Environment.importPath, `Lean.Elab.Command.elabShowDeprecatedModules,
+    `Lean.formatDeprecatedModuleWarning]),
+  (.recordsK4, "declaration-keyed OrderedTagAttribute records hits and misses", [
+    `Lake.OrderedTagAttribute.hasTag]),
+  (.recordsK5, "public per-module reader, even when declaration entries are otherwise digested", [
+    `Lean.ModuleEnvExtension.getStateByIdx?, `Lean.Environment.getModulePackageByIdx?,
+    `Lean.getIndirectModUses, `Lean.getExtraModUses, `Lean.declMetaEntries,
+    `Lean.getModuleDoc?, `Lean.getVersoModuleDoc?, `Lean.isExtraRevModUse,
+    `Lean.Linter.getAllLints, `Lean.Linter.getAllCodeQualityEntries,
+    `Lean.Meta.Simp.getSimprocDeclKeys?, `Lean.Meta.Tactic.Cbv.getCbvSimprocDeclKeys?,
+    `Lean.Doc.DeferredCheck.collect, `Lean.Parser.Tactic.Doc.alternativeOfTactic,
+    `Lean.Parser.Tactic.Doc.tagInfo, `Lean.Parser.Tactic.Doc.customTacticName]),
+  (.recordsK6, "whole-state/importedEntries reader records its extension", [
+    `Lean.Meta.getGlobalInstancesIndex, `Lean.Meta.getErasedInstances,
+    `Lean.Meta.initFn, `Lean.Parser.Tactic.Doc.aliases, `Lean.Parser.Tactic.Doc.allTags,
+    `Lean.Parser.Tactic.Doc.allTagsWithInfo, `Lean.Parser.Tactic.Doc.getTacticExtensions,
+    `Lean.Parser.Term.Doc.getRecommendedSpellingsForName, `Lean.Elab.Term.Doc.allRecommendedSpellings,
+    `Lean.Elab.Tactic.Doc.firstTacticTokens, `Lean.Elab.Tactic.Doc.allTacticDocs,
+    `Lean.getSuggestions, `Lean.getStoredSuggestions,
+    `Lake.OrderedTagAttribute.getAllEntries]),
+  (.recordsK6, "Environment.lean:1742-1747,1798-1834 passes stored state to f; a public callback \
+      reads imports even without getState. EnvExtension callbacks receive the entire persistent \
+      wrapper, so dropping sigma's imports alone does not hide importedEntries from them. \
+      Persistent addEntry/modifyState pass state to addEntryFn/f (:2175-2181,2199-2203); \
+      EnvExtension.lean:85-87 and ScopedEnvExtension.lean:306-312 adapt public state callbacks", [
+    `Lean.EnvExtension.modifyStateCore, `Lean.EnvExtension.modifyState,
+    `Lean.PersistentEnvExtension.addEntry, `Lean.PersistentEnvExtension.modifyState,
+    `Lean.SimplePersistentEnvExtension.modifyState, `Lean.ScopedEnvExtension.modifyState]),
+  (.recordsK6, "conservative setter policy: Environment.lean:2194-2196 replaces sigma and preserves \
+      the imported-entry wrapper; PersistentEnvExtension.setState takes a value, not a user \
+      state-transform callback. EnvExtension.lean:82-83 also preserves the simple extension's \
+      local-entry list. Copying these wrappers does not itself inspect imported payloads", [
+    `Lean.PersistentEnvExtension.setState, `Lean.SimplePersistentEnvExtension.setState]),
+  (.recordsK6, "Environment.lean:2363-2368 gives the imported state to exportEntriesFn; this is \
+      public metaprogramming API, not an output-writer exemption", [
+    `Lean.PersistentEnvExtension.exportedEntries]),
+  (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
+    `Lean.Meta.getInstances]),
+  (.recordsSpec, "specialization cache lookup records its expression key", [
+    `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
+  (.usageInternal, "usage/output machinery runs with imported-read recording disabled", [
+    `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
+    `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
+    `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
+    `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.setLocalDigests, `Lean.ModuleUsage.specLookups,
+    `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
+    `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
+    `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
+    `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
+    `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
+    `Lean.writeModule, `Lean.computeExtEntries, `Lean.mkModuleData, `Lean.mkIRData, `Lean.ModuleData.setupTries,
+    `Lean.saveModuleData, `Lean.saveModuleDataParts]),
+  (.importMachinery, "header import/setup runs before imported-read recording is enabled", [
+    `Lean.finalizeImport, `Lean.importModulesCore, `Lean.checkImportConflicts,
+    `Lean.finalizePersistentExtensions, `Lean.setImportedEntries, `Lean.setImportedIREntries,
+    `Lean.ImportedModule.irData?, `Lean.ImportedModule.getData?, `Lean.ImportedModule.mainModule?,
+    `Lean.Environment.forceLazyImportedViews, `Lean.Environment.dropImportedLookupCaches,
+    `Lean.mkConst2ModIdx, `Lean.const2ModIdxMemo, `Lean.const2ModIdxMemoUnsafe,
+    `Lean.runInitAttrsForModules, `Lean.runInitAttrForMod, `Lean.runInitAttrs,
+    `Lean.getRegularInitAttrModIdxs]),
+  (.noImportedData, "raw trie implementation; its outer lookup/fold records the read", [
+    `Lean.ImportedConsts.findValAux, `Lean.ImportedConsts.findEntryAux,
+    `Lean.ImportedConsts.findModIdxAux, `Lean.ImportedConsts.findModIdxBelowAux,
+    `Lean.ImportedConsts.modIdxCore, `Lean.ImportedConsts.foldlMAux,
+    `Lean.ImportedConsts.foldlEntriesMAux, `Lean.ImportedConsts.withCache,
+    `Lean.ImportedConsts.modifyAt, `Lean.ImportedConsts.forceExpanded,
+    `Lean.ImportedConsts.mkMerged, `Lean.ImportedConsts.mergeModuleTreesLazy]),
+  (.noImportedData, "Environment.lean:1742-1747 only applies f; modifyStateCore owns the K6 boundary. \
+      Import setup may also call this raw transformer before recording starts", [
+    `Lean.EnvExtension.modifyStateImpl]),
+  (.noImportedData, "Environment.lean:1866-1868 replaces the entire state with a supplied value; \
+      its callback ignores the old state, unlike PersistentEnvExtension.setState", [
+    `Lean.EnvExtension.setState]),
+  (.noImportedData, "EnvExtension.lean:101,157 drops imported state at registration; tag/insert \
+      (:114-126,175-190) inspect only current-module state, never importedEntries", [
+    `Lean.TagDeclarationExtension.tag, `Lean.MapDeclarationExtension.insert]),
+  (.noImportedData, "ScopedEnvExtension.lean:199-236 only copies/restores the scope stack or changes \
+      delimiting flags; Classical.lean:24-29 brackets a local instance in those scopes. Later \
+      consumers record the state they actually read", [
+    `Lean.ScopedEnvExtension.pushScope, `Lean.ScopedEnvExtension.popScope,
+    `Lean.ScopedEnvExtension.modifyScopes, `Lean.ScopedEnvExtension.setDelimitsLocal,
+    `Lean.Elab.Tactic.classical]),
+  (.noImportedData, "EnvExtension.lean:50-55,72-74 keeps/exports a separate list of local entries. \
+      ExtraModUses.lean:26-35 ignores addEntry's imported-state input; :66-74 drops imported state", [
+    `Lean.SimplePersistentEnvExtension.getEntries, `Lean.recordIndirectModUse,
+    `Lean.copyExtraModUses, `Lean.recordExtraModUseCore, `Lean.getLocalExtraModUses]),
+  (.noImportedData, "Structure.lean:88-94 initializes state without imports; :111-131 accesses only \
+      those current-module structures", [
+    `Lean.registerStructure, `Lean.setStructureParents]),
+  (.noImportedData, "local compiler bookkeeping; the per-site walk stops below name the state evidence", [
+    `Lean.Compiler.LCNF.getLocalDeclAt?, `Lean.Compiler.LCNF.checkTemplateVisibility,
+    `Lean.IR.findLocalDecl, `Lean.IR.hasCompileError, `Lean.IR.getDecls,
+    `Lean.IR.exportIREntries, `Lean.Environment.getImportedKernelDuplicates,
+    `Lean.Environment.getModulePackage?, `Lean.Environment.setModulePackage])]
+
+def siteTable : List (Name × SiteClass × String) := Id.run do
+  let mut rows := siteGroups.flatMap fun (cls, why, ns) => ns.map fun n => (n, cls, why)
+  let mut seen : NameSet := .ofList (rows.map (·.1))
+  for (_, ws) in writers do
+    for (n, _, why) in ws do
+      unless seen.contains n do
+        rows := (n, .recordsK6, "state-transforming writer defaults to K6; its compiler-output \
+          classification is not proof that its callback ignores imports: " ++ why) :: rows
+        seen := seen.insert n
+  return rows
+
+/-- Stops concern specific data, never a namespace or every error path. -/
+def walkStops : List (Name × String) := [
+  (`Lean.ppExprWithInfos, "ppExt is a nonpersistent pretty-printer hook, without imported entries"),
+  (`Lean.ppConstNameWithInfos, "ppExt is a nonpersistent pretty-printer hook, without imported entries"),
+  (`Lean.ppTerm, "ppExt is a nonpersistent pretty-printer hook, without imported entries"),
+  (`Lean.ppLevel, "ppExt is a nonpersistent pretty-printer hook, without imported entries"),
+  (`Lean.ppGoal, "ppExt is a nonpersistent pretty-printer hook, without imported entries"),
+  (`Lean.recordExtraModUseCore, "extraModUses.addImportedFn discards imported entries"),
+  (`Lean.copyExtraModUses, "copies current-module extraModUses, never imported entries"),
+  (`Lean.registerStructure, "structureExt state contains only current-module structures"),
+  (`Lean.setStructureParents, "structureExt state contains only current-module structures"),
+  (`Lean.Compiler.LCNF.getLocalDeclAt?, "baseExt/monoExt states discard imported entries"),
+  (`Lean.IR.findLocalDecl, "declMapExt state discards imported entries"),
+  (`Lean.IR.hasCompileError, "only inspects local declMapExt after ruling out imported names"),
+  (`Lean.IR.getDecls, "declMapExt.getEntries returns only local IR"),
+  (`Lean.IR.exportIREntries, "exports local IR and local initialization entries"),
+  (`Lean.Compiler.LCNF.checkTemplateVisibility, "local baseExt state discards imports"),
+  (`Lean.Environment.getImportedKernelDuplicates, "fixed import-conflict metadata, not kernel values")]
+
+/-- Forwarding callers are explicit too, so a generic raw reader cannot accept an undigested
+extension without changing the inventory. -/
+def findExtReaders : List (Name × List Name × String) := [
+  (`Lean.Compiler.LCNF.getDeclCore?, [`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt],
+    "DeclExt forwarding; callers below bind the persistent DeclExt values"),
+  (`Lean.Compiler.LCNF.getSigCore?, [`Lean.Compiler.LCNF.impureSigExt],
+    "SigExt forwarding; getImpureSignature? binds the persistent signature table"),
+  (`Lean.Compiler.LCNF.getBaseDecl?, [`Lean.Compiler.LCNF.baseExt], "base-phase code"),
+  (`Lean.Compiler.LCNF.getMonoDecl?, [`Lean.Compiler.LCNF.monoExt], "mono-phase code"),
+  (`Lean.Compiler.LCNF.getImpureSignature?, [`Lean.Compiler.LCNF.impureSigExt], "impure signature"),
+  (`Lean.Compiler.LCNF.getFunctionSummary?, [`Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt],
+    "dead-branch summary"),
+  (`Lean.Compiler.LCNF.getSpecEntryCore?, [`Lean.Compiler.LCNF.specExtension], "specialization information"),
+  (`Lean.IR.findEnvDecl, [`Lean.IR.declMapExt], "IR code")]
+
+abbrev RefGraph := Std.HashMap Name NameSet
+
+def insertRefs (g : RefGraph) (source : Name) (refs : NameSet) : RefGraph :=
+  let source := normalize source
+  g.insert source <| refs.foldl (fun s n =>
+    let n := normalize n
+    if n == source then s else s.insert n) (g.getD source {})
+
+/-- Direct structure projections count too, even if no accessor constant remains in the value. -/
+def valueRefs (projections : Std.HashMap (Name × Nat) Name) (value : Expr) : NameSet := Id.run do
+  let mut stack := #[value]
+  let mut seen : Std.HashSet Expr := {}
+  let mut refs : NameSet := {}
+  while !stack.isEmpty do
+    let e := stack.back!
+    stack := stack.pop
+    if seen.contains e then continue
+    seen := seen.insert e
+    match e with
+    | .const n _ => refs := refs.insert n
+    | .proj n idx b =>
+      if let some p := projections[(n, idx)]? then refs := refs.insert p
+      stack := stack.push b
+    | .app f a => stack := stack.push f |>.push a
+    | .lam _ t b _ | .forallE _ t b _ => stack := stack.push t |>.push b
+    | .letE _ t v b _ => stack := stack.push t |>.push v |>.push b
+    | .mdata _ b => stack := stack.push b
+    | _ => pure ()
+  return refs
+
+/-- The cutover preserves these field positions. Discover their projection names by position too,
+so renaming private storage cannot silently remove a raw field from the inventory. -/
+def rawProjectionSlots : List (Name × Nat × String) := [
+  (`Lean.EnvironmentHeader, 9, "imported moduleData array"),
+  (`Lean.Kernel.Environment, 3, "allImportedConsts view"),
+  (`Lean.PersistentEnvExtensionState, 0, "imported extension entries"),
+  (`Lean.ImportedConsts, 0, "imported trie root"),
+  (`Lean.ModuleData, 2, "kernel names"), (`Lean.ModuleData, 3, "kernel values"),
+  (`Lean.ModuleData, 4, "compiled names"), (`Lean.ModuleData, 5, "extension entries"),
+  (`Lean.ModuleData, 6, "kernel trie"), (`Lean.ModuleData, 7, "compiled-name trie")]
+
+def rawProjections (env : Environment) (constants : List (Name × ConstantInfo)) :
+    Std.HashMap (Name × Nat) Name :=
+  constants.foldl (init := {}) fun m (n, _) =>
+    match env.getProjectionFnInfo? n with
+    | some p =>
+      match env.find? p.ctorName with
+      | some (.ctorInfo ctor) =>
+        if rawAccessors.any (fun (r, _) => r == userName n) ||
+            rawProjectionSlots.any (fun (s, i, _) => s == userName ctor.induct && i == p.i) then
+          m.insert (ctor.induct, p.i) n
+        else m
+      | _ => m
+    | none => m
+
+namespace CompiledRefs
+open Compiler.LCNF
+
+partial def code (projections : Std.HashMap (Name × Nat) Name) (c : Code pu)
+    (refs : NameSet := {}) : NameSet :=
+  match c with
+  | .let d k =>
+    let refs := match d.value with
+      | .const n .. | .fap n .. | .pap n .. => refs.insert n
+      | .proj s i _ _ =>
+        match projections[(s, i)]? with
+        | some n => refs.insert n
+        | none => refs
+      | _ => refs
+    code projections k refs
+  | .jp d k | .fun d k _ => code projections k (code projections d.value refs)
+  | .cases c =>
+    c.alts.foldl (init := refs) fun refs alt =>
+      match alt with
+      | .default k | .alt _ _ k _ | .ctorAlt _ k _ => code projections k refs
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ |
+      .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _ => code projections k refs
+  | .return _ | .jmp _ _ | .unreach _ => refs
+
+def decl (projections : Std.HashMap (Name × Nat) Name) (d : Decl pu) : NameSet :=
+  match d.value with
+  | .code c => code projections c
+  | .extern _ => {}
+
+end CompiledRefs
+
+/-- All imported constants, including opaque implementations and compiled-only IR helpers.
+Extern/export and implemented_by edges are the bridges used by the compiler census above. -/
+def referenceGraph (env : Environment) : RefGraph × Std.HashMap (Name × Nat) Name := Id.run do
+  let constants := env.constants.toList
+  let exporters : Std.HashMap Name Name := constants.foldl (fun m (n, _) =>
+    match getExportNameFor? env n with
+    | some sym => m.insert sym n
+    | none => m) {}
+  let projections := rawProjections env constants
+  let mut graph : RefGraph := {}
+  for (n, ci) in constants do
+    -- Exclude only this test's declarations, not any imported module or namespace.
+    unless (env.getModuleIdxFor? n).isSome do continue
+    let mut refs := ci.value? (allowOpaque := true) |>.map (valueRefs projections) |>.getD {}
+    if let some target := Compiler.getImplementedBy? env n then refs := refs.insert target
+    let unsafeRec := Compiler.mkUnsafeRecName n
+    if env.contains unsafeRec then refs := refs.insert unsafeRec
+    if let some data := getExternAttrData? env n then
+      for entry in data.entries do
+        if let .standard _ sym := entry then
+          if let some target := exporters[Name.mkSimple sym]? then refs := refs.insert target
+    graph := insertRefs graph n refs
+  for i in [:env.header.moduleNames.size] do
+    for d in IR.declMapExt.getModuleEntries env i do
+      let refs := (IR.collectUsedDecls env [d]).foldl (fun s n => s.insert n) ({} : NameSet)
+      graph := insertRefs graph d.name refs
+    for d in IR.declMapExt.getModuleIREntries env i do
+      let refs := (IR.collectUsedDecls env [d]).foldl (fun s n => s.insert n) ({} : NameSet)
+      graph := insertRefs graph d.name refs
+    for d in Compiler.LCNF.baseExt.getModuleEntries env i do
+      graph := insertRefs graph d.name (CompiledRefs.decl projections d)
+    for d in Compiler.LCNF.baseExt.getModuleIREntries env i do
+      graph := insertRefs graph d.name (CompiledRefs.decl projections d)
+    for d in Compiler.LCNF.monoExt.getModuleEntries env i do
+      graph := insertRefs graph d.name (CompiledRefs.decl projections d)
+    for d in Compiler.LCNF.monoExt.getModuleIREntries env i do
+      graph := insertRefs graph d.name (CompiledRefs.decl projections d)
+  return (graph, projections)
+
+def checkReadSites : CoreM Unit := do
+  let env ← getEnv
+  let (graph, projections) := referenceGraph env
+  let sites : NameMap (SiteClass × String) :=
+    siteTable.foldl (fun m (n, cls, why) => m.insert n (cls, why)) {}
+  let aliasMap := aliases.foldl (fun m (n, holder) => m.insert (userName n) (userName holder))
+    ({} : NameMap Name)
+  let sensitiveExtensions := extensionTable.foldl (fun s (n, cls, _) =>
+    if cls == .digested || cls == .coveredOtherwise || cls == .usageInternal || n == `Lean.indirectModUseExt then
+      s.insert ((aliasMap.find? n).getD n)
+    else s) ({} : NameSet)
+  let raw : NameSet := rawAccessors.foldl (fun s (n, _) => s.insert n) {}
+  let raw := projections.fold (init := raw) fun s _ n =>
+    s.insert (normalize n)
+  let watched := raw ++ sensitiveExtensions ++ NameSet.ofList [
+    `Lean.Meta.getGlobalInstancesIndex, `Lean.Meta.getErasedInstances,
+    `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries]
+  let mut errors : Array String := #[]
+  for (source, refs) in graph do
+    let targets := refs.toArray.filter watched.contains
+    unless targets.isEmpty || sites.contains source do
+      errors := errors.push s!"unlisted imported-data reader `{source}` -> {targets.toList}"
+  for (n, _, why) in siteTable do
+    if why.isEmpty then errors := errors.push s!"read-site row has no reason: {n}"
+  for (n, why) in rawAccessors ++ walkStops do
+    if why.isEmpty then errors := errors.push s!"raw accessor/walk stop has no reason: {n}"
+  for (structureName, index, why) in rawProjectionSlots do
+    if why.isEmpty then errors := errors.push s!"raw projection slot has no reason: {structureName}.{index}"
+    unless projections.contains (structureName, index) do
+      errors := errors.push s!"raw projection slot disappeared: {structureName}.{index} ({why})"
+  for (caller, allowed, why) in findExtReaders do
+    if why.isEmpty || allowed.isEmpty then errors := errors.push s!"unexplained findExtEntry? caller: {caller}"
+    for ext in allowed do
+      unless extensionTable.any (fun (n, cls, _) => n == ext && cls == .digested) do
+        errors := errors.push s!"findExtEntry? caller `{caller}` passes non-digested extension `{ext}`"
+    for passed in graph.getD caller {} do
+      if extensionTable.any (fun (n, _, _) => n == passed) && !allowed.contains passed then
+        errors := errors.push s!"findExtEntry? caller `{caller}` passes unlisted extension `{passed}`"
+  for (source, refs) in graph do
+    if refs.contains `Lean.Compiler.LCNF.findExtEntry? ||
+        refs.contains `Lean.Compiler.LCNF.getDeclCore? || refs.contains `Lean.Compiler.LCNF.getSigCore? then
+      unless source == `Lean.Compiler.LCNF.findExtEntry? || findExtReaders.any (·.1 == source) do
+        errors := errors.push s!"findExtEntry? caller lacks an extension argument row: {source}"
+  let stops : NameSet := walkStops.foldl (fun s (n, _) => s.insert n) {}
+  for (root, cls, _) in siteTable do
+    unless cls == .recordsK1 || cls == .recordsK8 || cls == .recordsSpec ||
+        cls == .usageInternal || cls == .noImportedData do continue
+    unless graph.contains root do continue
+    let mut queue := #[(root, [root])]
+    let mut seen : NameSet := {}
+    let mut i := 0
+    while h : i < queue.size do
+      let (n, path) := queue[i]
+      i := i + 1
+      if seen.contains n then continue
+      seen := seen.insert n
+      if coarseAccessors.contains n then
+        errors := errors.push s!"precise/internal reader reaches coarse recording: \
+          {" -> ".intercalate (path.reverse.map toString)}"
+        continue
+      if raw.contains n || stops.contains n || (sites.find? n).any (·.1 == .recorder) then continue
+      for next in graph.getD n {} do
+        unless seen.contains next do queue := queue.push (next, next :: path)
+  unless errors.isEmpty do
+    throwError "imported-data read-site inventory found {errors.size} issue(s):\n{"\n".intercalate errors.toList}"
+
+#eval show CoreM Unit from do
+  if (← IO.getEnv "MODULE_USAGE_READ_SITES_ONLY") == some "1" then
+    checkReadSites
+  else
+    checkExtensions
+
+end ModuleUsageReadInventory
