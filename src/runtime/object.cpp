@@ -2337,7 +2337,7 @@ object * mk_ascii_string_unchecked(std::string const & s) {
 
 std::string string_to_std(b_obj_arg o) {
     lean_assert(string_size(o) > 0);
-    return std::string(w_string_cstr(o), lean_string_size(o) - 1);
+    return std::string(lean_string_cstr(o), lean_string_size(o) - 1);
 }
 
 static size_t mk_capacity(size_t sz) {
@@ -2398,8 +2398,17 @@ extern "C" LEAN_EXPORT object * lean_string_append(object * s1, object * s2) {
     return r;
 }
 
+static char const * string_read_range(b_obj_arg s, size_t begin, size_t size) {
+    lean_source_watch_note_range(s, begin, begin + size);
+    return lean_string_cstr_raw(s) + begin;
+}
+
+static int string_memcmp(b_obj_arg s1, b_obj_arg s2, size_t start1, size_t start2, size_t size) {
+    return std::memcmp(string_read_range(s1, start1, size), string_read_range(s2, start2, size), size);
+}
+
 extern "C" LEAN_EXPORT bool lean_string_eq_cold(b_lean_obj_arg s1, b_lean_obj_arg s2) {
-    return std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), lean_string_size(s1)) == 0;
+    return string_memcmp(s1, s2, 0, 0, lean_string_size(s1)) == 0;
 }
 
 extern "C" LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -2410,7 +2419,7 @@ extern "C" LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_ar
 extern "C" LEAN_EXPORT bool lean_string_lt(object * s1, object * s2) {
     size_t sz1 = lean_string_size(s1) - 1; // ignore null char in the end
     size_t sz2 = lean_string_size(s2) - 1; // ignore null char in the end
-    int r      = std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), std::min(sz1, sz2));
+    int r      = string_memcmp(s1, s2, 0, 0, std::min(sz1, sz2));
     return r < 0 || (r == 0 && sz1 < sz2);
 }
 
@@ -2425,7 +2434,7 @@ extern "C" LEAN_EXPORT bool lean_byte_array_lt(object * a1, object * a2) {
 extern "C" LEAN_EXPORT uint8_t lean_string_compare(b_obj_arg s1, b_obj_arg s2) {
     size_t sz1 = lean_string_size(s1) - 1; // ignore null char in the end
     size_t sz2 = lean_string_size(s2) - 1; // ignore null char in the end
-    int r      = std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), std::min(sz1, sz2));
+    int r      = string_memcmp(s1, s2, 0, 0, std::min(sz1, sz2));
     if (r < 0) return 0;
     if (r > 0) return 2;
     if (sz1 < sz2) return 0;
@@ -2457,14 +2466,7 @@ extern "C" LEAN_EXPORT obj_res lean_string_mk(obj_arg cs) {
     return lean_mk_string_unchecked(s.data(), s.size(), len);
 }
 
-static bool lean_string_utf8_get_core(char const * str, usize size, usize i, uint32 & result) {
-    unsigned c = static_cast<unsigned char>(str[i]);
-    /* zero continuation (0 to 0x7F) */
-    if ((c & 0x80) == 0) {
-        result = c;
-        return true;
-    }
-
+static bool decode_utf8_continuation(char const * str, usize size, usize i, unsigned c, uint32 & result) {
     /* one continuation (0x80 to 0x7FF) */
     if ((c & 0xe0) == 0xc0 && i + 1 < size) {
         unsigned c1 = static_cast<unsigned char>(str[i+1]);
@@ -2499,7 +2501,20 @@ static bool lean_string_utf8_get_core(char const * str, usize size, usize i, uin
     return false;
 }
 
-extern "C" LEAN_EXPORT uint32 lean_string_utf8_get(b_obj_arg s, b_obj_arg i0) {
+template<bool Watch>
+static bool string_utf8_get_core(b_obj_arg s, usize size, usize i, uint32 & result) {
+    char const * str = lean_string_cstr_raw(s);
+    unsigned char c = static_cast<unsigned char>(str[i]);
+    if (Watch && lean_source_watch_matches(s)) lean_source_watch_note_utf8(s, i, size, c);
+    if ((c & 0x80) == 0) {
+        result = c;
+        return true;
+    }
+    return decode_utf8_continuation(str, size, i, c, result);
+}
+
+template<bool Watch>
+static uint32 string_utf8_get(b_obj_arg s, b_obj_arg i0) {
     if (!lean_is_scalar(i0)) {
         /* If `i0` is not a scalar, then it must be > LEAN_MAX_SMALL_NAT,
            and should not be a valid index.
@@ -2516,49 +2531,27 @@ extern "C" LEAN_EXPORT uint32 lean_string_utf8_get(b_obj_arg s, b_obj_arg i0) {
         return lean_char_default_value();
     }
     usize i = lean_unbox(i0);
-    char const * str = lean_string_cstr(s);
     usize size = lean_string_size(s) - 1;
-    if (i >= lean_string_size(s) - 1)
+    if (i >= size)
         return lean_char_default_value();
     uint32 result;
-    if (lean_string_utf8_get_core(str, size, i, result))
+    if (string_utf8_get_core<Watch>(s, size, i, result))
         return result;
     else
         return lean_char_default_value();
 }
 
+extern "C" LEAN_EXPORT uint32 lean_string_utf8_get(b_obj_arg s, b_obj_arg i) {
+    return string_utf8_get<true>(s, i);
+}
+
+extern "C" LEAN_EXPORT uint32 lean_source_watch_get_unnoted(b_obj_arg s, b_obj_arg i) {
+    return string_utf8_get<false>(s, i);
+}
+
 extern "C" LEAN_EXPORT uint32_t lean_string_utf8_get_fast_cold(char const * str, size_t i, size_t size, unsigned char c) {
-    /* one continuation (0x80 to 0x7FF) */
-    if ((c & 0xe0) == 0xc0 && i + 1 < size) {
-        unsigned c1 = static_cast<unsigned char>(str[i+1]);
-        uint32_t result = ((c & 0x1f) << 6) | (c1 & 0x3f);
-        if (result >= 0x80) {
-            return result;
-        }
-    }
-
-    /* two continuations (0x800 to 0xD7FF and 0xE000 to 0xFFFF) */
-    if ((c & 0xf0) == 0xe0 && i + 2 < size) {
-        unsigned c1 = static_cast<unsigned char>(str[i+1]);
-        unsigned c2 = static_cast<unsigned char>(str[i+2]);
-        uint32_t result = ((c & 0x0f) << 12) | ((c1 & 0x3f) << 6) | (c2 & 0x3f);
-        if (result >= 0x800 && (result < 0xD800 || result > 0xDFFF)) {
-            return result;
-        }
-    }
-
-    /* three continuations (0x10000 to 0x10FFFF) */
-    if ((c & 0xf8) == 0xf0 && i + 3 < size) {
-        unsigned c1 = static_cast<unsigned char>(str[i+1]);
-        unsigned c2 = static_cast<unsigned char>(str[i+2]);
-        unsigned c3 = static_cast<unsigned char>(str[i+3]);
-        uint32_t result = ((c & 0x07) << 18) | ((c1 & 0x3f) << 12) | ((c2 & 0x3f) << 6) | (c3 & 0x3f);
-        if (result >= 0x10000 && result <= 0x10FFFF) {
-            return result;
-        }
-    }
-  /* invalid UTF-8 encoded string */
-  return lean_char_default_value();
+    uint32 result;
+    return decode_utf8_continuation(str, size, i, c, result) ? result : lean_char_default_value();
 }
 
 extern "C" LEAN_EXPORT obj_res lean_string_utf8_get_opt(b_obj_arg s, b_obj_arg i0) {
@@ -2566,12 +2559,11 @@ extern "C" LEAN_EXPORT obj_res lean_string_utf8_get_opt(b_obj_arg s, b_obj_arg i
         return lean_box(0);
     }
     usize i = lean_unbox(i0);
-    char const * str = lean_string_cstr(s);
     usize size = lean_string_size(s) - 1;
-    if (i >= lean_string_size(s) - 1)
+    if (i >= size)
         return lean_box(0);
     uint32 result;
-    if (lean_string_utf8_get_core(str, size, i, result)) {
+    if (string_utf8_get_core<true>(s, size, i, result)) {
         obj_res new_r = lean_alloc_ctor(1, 1, 0);
         lean_ctor_set(new_r, 0, lean_box_uint32(result));
         return new_r;
@@ -2590,12 +2582,11 @@ extern "C" LEAN_EXPORT uint32 lean_string_utf8_get_bang(b_obj_arg s, b_obj_arg i
         return lean_string_utf8_get_panic();
     }
     usize i = lean_unbox(i0);
-    char const * str = lean_string_cstr(s);
     usize size = lean_string_size(s) - 1;
-    if (i >= lean_string_size(s) - 1)
+    if (i >= size)
         return lean_string_utf8_get_panic();
     uint32 result;
-    if (lean_string_utf8_get_core(str, size, i, result))
+    if (string_utf8_get_core<true>(s, size, i, result))
         return result;
     else
         return lean_string_utf8_get_panic();
@@ -2609,23 +2600,38 @@ extern "C" LEAN_EXPORT uint32 lean_string_utf8_get_bang(b_obj_arg s, b_obj_arg i
      p + c
    ```
 */
-extern "C" LEAN_EXPORT obj_res lean_string_utf8_next(b_obj_arg s, b_obj_arg i0) {
+template<bool Watch>
+static obj_res string_utf8_next(b_obj_arg s, b_obj_arg i0) {
     if (!lean_is_scalar(i0)) {
         /* See comment at string_utf8_get */
         return lean_nat_add(i0, lean_box(1));
     }
     usize i = lean_unbox(i0);
-    char const * str = lean_string_cstr(s);
     usize size       = lean_string_size(s) - 1;
     /* `c.utf8ByteSize` is 1 when `i` is not a valid position in the reference implementation. */
     if (i >= size) return lean_usize_to_nat(i+1);
-    unsigned c = static_cast<unsigned char>(str[i]);
+    unsigned c = static_cast<unsigned char>(lean_string_cstr_raw(s)[i]);
+    if (Watch) lean_source_watch_note_range(s, i, i + 1);
     if ((c & 0x80) == 0)    return lean_box(i+1);
     if ((c & 0xe0) == 0xc0) return lean_box(i+2);
     if ((c & 0xf0) == 0xe0) return lean_box(i+3);
     if ((c & 0xf8) == 0xf0) return lean_box(i+4);
     /* invalid UTF-8 encoded string */
     return lean_box(i+1);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_string_utf8_next(b_obj_arg s, b_obj_arg i) {
+    return string_utf8_next<true>(s, i);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_source_watch_next_unnoted(b_obj_arg s, b_obj_arg i) {
+    return string_utf8_next<false>(s, i);
+}
+
+// Only the parser's trivia scan and source-record collection may use these
+// unnoted readers. The byte index has the same bound as getUTF8Byte.
+extern "C" LEAN_EXPORT uint8_t lean_source_watch_get_byte_unnoted(b_obj_arg s, b_obj_arg i) {
+    return static_cast<uint8_t>(lean_string_cstr_raw(s)[lean_unbox(i)]);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_string_utf8_next_fast_cold(size_t i, unsigned char c) {
@@ -2649,8 +2655,7 @@ extern "C" LEAN_EXPORT uint8 lean_string_is_valid_pos(b_obj_arg s, b_obj_arg i0)
     usize sz = lean_string_size(s) - 1;
     if (i > sz) return false;
     if (i == sz) return true;
-    char const * str = lean_string_cstr(s);
-    return is_utf8_first_byte(str[i]);
+    return is_utf8_first_byte(lean_string_uget_byte_fast(s, i));
 }
 
 extern "C" LEAN_EXPORT obj_res lean_string_utf8_extract_fast(b_obj_arg s, b_obj_arg b0, b_obj_arg e0) {
@@ -2659,8 +2664,7 @@ extern "C" LEAN_EXPORT obj_res lean_string_utf8_extract_fast(b_obj_arg s, b_obj_
     lean_assert(b <= lean_string_size(s) - 1);
     lean_assert(e <= lean_string_size(s) - 1);
     if (b >= e) return lean_mk_string_unchecked("", 0, 0);
-    char const * str = lean_string_cstr(s);
-    return lean_mk_string_from_bytes_unchecked(str + b, e - b);
+    return lean_mk_string_from_bytes_unchecked(string_read_range(s, b, e - b), e - b);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_string_utf8_extract(b_obj_arg s, b_obj_arg b0, b_obj_arg e0) {
@@ -2669,21 +2673,36 @@ extern "C" LEAN_EXPORT obj_res lean_string_utf8_extract(b_obj_arg s, b_obj_arg b
     including SIZE_MAX, and values that are out of bounds all behave the same here */
     usize b = lean_is_scalar(b0) ? lean_unbox(b0) : SIZE_MAX;
     usize e = lean_is_scalar(e0) ? lean_unbox(e0) : SIZE_MAX;
-    char const * str = lean_string_cstr(s);
+    char const * str = lean_string_cstr_raw(s);
     usize sz = lean_string_size(s) - 1;
     if (b >= e || b >= sz) return lean_mk_string_unchecked("", 0, 0);
     /* In the reference implementation if `b` is not pointing to a valid UTF8
        character start position, the result is the empty string. */
-    if (!is_utf8_first_byte(str[b])) return lean_mk_string_unchecked("", 0, 0);
+    bool watched = lean_source_watch_matches(s);
+    if (!is_utf8_first_byte(str[b])) {
+        if (watched) lean_source_watch_note_range_cold(s, b, b + 1);
+        return lean_mk_string_unchecked("", 0, 0);
+    }
     if (e > sz) e = sz;
     lean_assert(b < e);
     lean_assert(e > 0);
     /* In the reference implementation if `e` is not pointing to a valid UTF8
        character start position, it is assumed to be at the end. */
-    if (e < sz && !is_utf8_first_byte(str[e])) e = sz;
+    if (e < sz) {
+        if (watched) {
+            // In valid UTF-8, the last code point on the left determines
+            // whether e is a boundary, without reading a byte past the slice.
+            usize last = e - 1;
+            while (last > b && !is_utf8_first_byte(str[last])) --last;
+            if (get_utf8_size(str[last]) != e - last) e = sz;
+        } else if (!is_utf8_first_byte(str[e])) {
+            e = sz;
+        }
+    }
     usize new_sz = e - b;
     lean_assert(new_sz > 0);
-    return lean_mk_string_from_bytes_unchecked(lean_string_cstr(s) + b, new_sz);
+    if (watched) lean_source_watch_note_range_cold(s, b, e);
+    return lean_mk_string_from_bytes_unchecked(str + b, new_sz);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_string_utf8_prev(b_obj_arg s, b_obj_arg i0) {
@@ -2696,11 +2715,12 @@ extern "C" LEAN_EXPORT obj_res lean_string_utf8_prev(b_obj_arg s, b_obj_arg i0) 
     if (i == 0) return lean_box(0);
     else if (i > sz) return lean_box(i - 1);
     i--;
-    char const * str = lean_string_cstr(s);
+    char const * str = lean_string_cstr_raw(s);
     while (!is_utf8_first_byte(str[i])) {
         lean_assert(i > 0);
         i--;
     }
+    lean_source_watch_note_range(s, i, lean_unbox(i0));
     return lean_box(i);
 }
 
@@ -2720,13 +2740,13 @@ extern "C" LEAN_EXPORT obj_res lean_string_utf8_set(obj_arg s, b_obj_arg i0, uin
     usize i  = lean_unbox(i0);
     usize sz = lean_string_size(s) - 1;
     if (i >= sz) return s;
-    char * str = w_string_cstr(s);
-    if (static_cast<unsigned char>(str[i]) < 128 && c < 128) {
+    unsigned char old = lean_string_uget_byte_fast(s, i);
+    if (old < 128 && c < 128) {
         object * r = lean_string_ensure_exclusive(s);
         w_string_cstr(r)[i] = c;
         return r;
     }
-    if (!is_utf8_first_byte(str[i])) return s;
+    if (!is_utf8_first_byte(old)) return s;
     /* TODO(Leo): improve performance of other special cases.
        Example: is_exclusive(s) and new and old characters have the same size; etc. */
     if (!lean_is_exclusive(s)) check_string_linearity(s);
@@ -2758,9 +2778,7 @@ extern "C" LEAN_EXPORT uint8_t lean_string_memcmp(b_obj_arg s1, b_obj_arg s2, b_
     lean_assert(lean_is_scalar(rstart));
     lean_assert(lean_is_scalar(len));
 
-    char const * lbase = lean_string_cstr(s1) + lean_unbox(lstart);
-    char const * rbase = lean_string_cstr(s2) + lean_unbox(rstart);
-    return std::memcmp(lbase, rbase, lean_unbox(len)) == 0;
+    return string_memcmp(s1, s2, lean_unbox(lstart), lean_unbox(rstart), lean_unbox(len)) == 0;
 }
 
 size_t lean_slice_size(b_obj_arg slice) {
@@ -2771,23 +2789,24 @@ size_t lean_slice_size(b_obj_arg slice) {
    return lean_unbox(end) - lean_unbox(start);
 }
 
-char const * lean_slice_base(b_obj_arg slice) {
+static char const * lean_slice_read(b_obj_arg slice, size_t size) {
    b_obj_res string = lean_ctor_get(slice, 0);
    b_obj_res offset = lean_ctor_get(slice, 1);
    lean_assert(lean_is_scalar(offset));
-   return lean_string_cstr(string) + lean_unbox(offset);
+   return string_read_range(string, lean_unbox(offset), size);
 }
 
 extern "C" LEAN_EXPORT uint64_t lean_slice_hash(b_obj_arg s) {
     size_t sz = lean_slice_size(s);
-    char const * str = lean_slice_base(s);
+    char const * str = lean_slice_read(s, sz);
     return hash_str(sz, (unsigned char const *) str, 11);
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_slice_dec_lt(object * s1, object * s2) {
     size_t sz1 = lean_slice_size(s1);
     size_t sz2 = lean_slice_size(s2);
-    int r = std::memcmp(lean_slice_base(s1), lean_slice_base(s2), std::min(sz1, sz2));
+    size_t common = std::min(sz1, sz2);
+    int r = std::memcmp(lean_slice_read(s1, common), lean_slice_read(s2, common), common);
     return r < 0 || (r == 0 && sz1 < sz2);
 }
 

@@ -1437,9 +1437,42 @@ LEAN_EXPORT lean_obj_res lean_mk_string_from_bytes(char const * s, size_t sz);
 LEAN_EXPORT lean_obj_res lean_mk_string_from_bytes_unchecked(char const * s, size_t sz);
 LEAN_EXPORT lean_obj_res lean_mk_ascii_string_unchecked(char const * s);
 LEAN_EXPORT lean_obj_res lean_mk_string(char const * s);
-static inline char const * lean_string_cstr(b_lean_obj_arg o) {
+/* The target is an identity test only. The recorder owns the reference and rechecks it under its lock. */
+#ifdef _WIN32
+/* The Windows static and DLL callers use the same function declaration, not a data import. */
+LEAN_EXPORT lean_object * lean_source_watch_target(void);
+#else
+LEAN_EXPORT extern _Atomic(lean_object *) lean_source_watch_current;
+static inline lean_object * lean_source_watch_target(void) {
+#ifdef __cplusplus
+    return lean_source_watch_current.load(std::memory_order_relaxed);
+#else
+    return atomic_load_explicit(&lean_source_watch_current, memory_order_relaxed);
+#endif
+}
+#endif
+LEAN_EXPORT void lean_source_watch_note_range_cold(b_lean_obj_arg s, size_t begin, size_t end);
+LEAN_EXPORT void lean_source_watch_note_utf8(b_lean_obj_arg s, size_t i, size_t limit, unsigned char c);
+
+static inline bool lean_source_watch_matches(b_lean_obj_arg s) {
+    return LEAN_UNLIKELY(lean_source_watch_target() == s);
+}
+static inline void lean_source_watch_note_range(b_lean_obj_arg s, size_t begin, size_t end) {
+    if (lean_source_watch_matches(s)) lean_source_watch_note_range_cold(s, begin, end);
+}
+static inline void lean_source_watch_note_whole(b_lean_obj_arg s) {
+    lean_source_watch_note_range(s, 0, SIZE_MAX);
+}
+
+/* Use the raw address when the caller records the exact interval itself. */
+static inline char const * lean_string_cstr_raw(b_lean_obj_arg o) {
     assert(lean_is_string(o));
     return lean_to_string(o)->m_data;
+}
+/* An escaping pointer may be read by code that cannot record an interval. */
+static inline char const * lean_string_cstr(b_lean_obj_arg o) {
+    lean_source_watch_note_whole(o);
+    return lean_string_cstr_raw(o);
 }
 static inline size_t lean_string_size(b_lean_obj_arg o) { return lean_to_string(o)->m_size; }
 static inline size_t lean_string_len(b_lean_obj_arg o) { return lean_to_string(o)->m_length; }
@@ -1516,26 +1549,27 @@ LEAN_EXPORT lean_obj_res lean_string_data(lean_obj_arg s);
 LEAN_EXPORT uint32_t  lean_string_utf8_get(b_lean_obj_arg s, b_lean_obj_arg i);
 LEAN_EXPORT uint32_t lean_string_utf8_get_fast_cold(char const * str, size_t i, size_t size, unsigned char c);
 static inline uint32_t lean_string_utf8_get_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
-  char const * str = lean_string_cstr(s);
+  char const * str = lean_string_cstr_raw(s);
   size_t idx = lean_unbox(i);
   unsigned char c = (unsigned char)(str[idx]);
+  if (lean_source_watch_matches(s)) lean_source_watch_note_utf8(s, idx, lean_string_size(s), c);
   if ((c & 0x80) == 0) return c;
   return lean_string_utf8_get_fast_cold(str, idx, lean_string_size(s), c);
 }
-static inline uint8_t lean_string_get_byte_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
-  char const * str = lean_string_cstr(s);
-  size_t idx = lean_unbox(i);
-  return str[idx];
-}
 static inline uint8_t lean_string_uget_byte_fast(b_lean_obj_arg s, size_t i) {
-  return (uint8_t)lean_string_cstr(s)[i];
+  lean_source_watch_note_range(s, i, i + 1);
+  return (uint8_t)lean_string_cstr_raw(s)[i];
+}
+static inline uint8_t lean_string_get_byte_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
+  return lean_string_uget_byte_fast(s, lean_unbox(i));
 }
 
 LEAN_EXPORT lean_obj_res lean_string_utf8_next(b_lean_obj_arg s, b_lean_obj_arg i);
 LEAN_EXPORT lean_obj_res lean_string_utf8_next_fast_cold(size_t i, unsigned char c);
 static inline lean_obj_res lean_string_utf8_next_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
-  char const * str = lean_string_cstr(s);
+  char const * str = lean_string_cstr_raw(s);
   size_t idx = lean_unbox(i);
+  lean_source_watch_note_range(s, idx, idx + 1);
   unsigned char c = (unsigned char)(str[idx]);
   if ((c & 0x80) == 0) return lean_box(idx+1);
   return lean_string_utf8_next_fast_cold(idx, c);

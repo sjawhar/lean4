@@ -8,6 +8,7 @@ Author: Leonardo de Moura, Mac Malone
 #include "runtime/object.h"
 #include "runtime/sstream.h"
 #include "runtime/exception.h"
+#include "runtime/source_watch.h"
 #include "library/dynlib.h"
 
 #ifdef LEAN_WINDOWS
@@ -65,13 +66,13 @@ static inline void * symbol_ptr(b_obj_arg sym) {
     return lean_get_external_data(sym);
 }
 
-/* Dynlib.load : System.FilePath -> IO Dynlib */
-extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
+static obj_res dynlib_load(b_obj_arg path) {
+    const char * filename = string_cstr(path);
 #ifdef LEAN_WINDOWS
-    HMODULE h = LoadLibrary(string_cstr(path));
+    HMODULE h = LoadLibrary(filename);
     if (!h) {
         return io_result_mk_error((sstream()
-            << "error loading library " << string_cstr(path) << ": " << GetLastError()).str());
+            << "error loading library " << filename << ": " << GetLastError()).str());
     }
     return io_result_mk_ok(wrap_dynlib(h));
 #else
@@ -81,13 +82,26 @@ extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
     // In either case, loading the same symbol twice (and thus e.g. running initializers
     // manipulating global `IO.Ref`s twice) should be avoided; the common module
     // should instead be factored out into a separate shared library
-    void *h = dlopen(string_cstr(path), RTLD_LAZY | RTLD_GLOBAL);
+    void *h = dlopen(filename, RTLD_LAZY | RTLD_GLOBAL);
     if (!h) {
         return io_result_mk_error((sstream()
             << "error loading library, " << dlerror()).str());
     }
     return io_result_mk_ok(wrap_dynlib(h));
 #endif
+}
+
+/* Dynlib.load : System.FilePath -> IO Dynlib */
+extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
+    source_watch_opaque_load opaque;
+    obj_res result = dynlib_load(path);
+    if (lean_io_result_is_ok(result)) opaque.loaded();
+    return result;
+}
+
+// Only the frontend, with Lake's proof of provenance, may use this loader.
+extern "C" LEAN_EXPORT obj_res lean_dynlib_load_recorded(b_obj_arg path) {
+    return dynlib_load(path);
 }
 
 /* Dynlib.get? : (dynlib : Dynlib) -> String -> dynlib.Symbol */

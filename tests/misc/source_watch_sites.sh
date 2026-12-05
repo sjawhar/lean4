@@ -13,11 +13,13 @@ for row in script.with_name('source_watch_sites.tsv').read_text().splitlines():
     if not row or row.startswith('#'):
         continue
     path, classification, reason, pattern = row.split('\t')
-    assert classification in {'range', 'whole', 'address', 'not-input'}, row
+    assert classification in {'range', 'whole', 'address', 'not-input', 'unnoted'}, row
     assert reason, row
     rows.append((path, classification, reason, re.compile(pattern)))
 
-access = re.compile(r'\b(?:lean_string_cstr|string_cstr|lean_string_data)\s*\(|\bm_data\b')
+access = re.compile(r'\b(?:lean_string_cstr(?:_raw)?|string_cstr|lean_string_data)\s*\(|\bm_data\b')
+# ShareCommon also reads string storage as part of an untyped object body.
+body_read = re.compile(r'\b(?:memcmp|hash_str)\(.*reinterpret_cast<.*header_sz')
 # These are typed array, scalar array, external or internal workspace fields, not strings.
 not_string = re.compile(r'\b(?:lean_to_array|lean_to_sarray|lean_to_external)\([^)]*\)->m_data')
 paths = [source / 'include/lean/lean.h']
@@ -29,7 +31,8 @@ for path in sorted(paths):
     rel = path.relative_to(source).as_posix()
     for number, line in enumerate(path.read_text().splitlines(), 1):
         code = line.strip()
-        if not access.search(code) or code.startswith(('//', '*', '/*')):
+        reads_body = rel == 'runtime/sharecommon.cpp' and body_read.search(code)
+        if not (access.search(code) or reads_body) or code.startswith(('//', '*', '/*')):
             continue
         if 'm_data' in code and not_string.search(code) and not re.search(r'\blean_to_string\(', code):
             continue
