@@ -85,7 +85,8 @@ template<
 // per call (one per `instantiate`, say) that most calls never fill: a default-constructed dense
 // table allocates its initial buckets, unlike `unordered_map/set`. The first insert sizes the table
 // for `InitialSize` elements, so small caches skip the regrowths from ankerl's 4 buckets (each a
-// rehash of every element and a move of the element vector). Supports `find`/`end`/`insert`.
+// rehash of every element and a move of the element vector). Supports `find`/`end`/`insert`, and
+// `begin`/`size` for reading it whole.
 template<class Table, unsigned InitialSize>
 class lazy_table {
     static_assert(std::is_empty_v<typename Table::hasher> && std::is_empty_v<typename Table::key_equal>,
@@ -93,8 +94,11 @@ class lazy_table {
     std::optional<Table> m_table;
 public:
     using iterator = typename Table::iterator;
+    using const_iterator = typename Table::const_iterator;
     iterator find(typename Table::key_type const & k) { return m_table ? m_table->find(k) : iterator(); }
     iterator end() { return m_table ? m_table->end() : iterator(); }
+    const_iterator begin() const { return m_table ? m_table->begin() : const_iterator(); }
+    size_t size() const { return m_table ? m_table->size() : 0; }
     template<class V> std::pair<iterator, bool> insert(V && v) {
         if (!m_table) m_table.emplace(InitialSize);
         return m_table->insert(std::forward<V>(v));
