@@ -597,7 +597,7 @@ Greet the entity with the given name. Otherwise, greet the whole world.
 
 ## Build-Service Mode
 
-With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote bridge`. The service also compiles the C code of the modules and links their shared libraries. Lake writes the outputs of each action into the build directory when the action ends. These variables configure service mode:
+With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote bridge`. The service also compiles the C code of the modules and links their shared libraries. By default, Lake writes the outputs of each action into the build directory when the action ends. These variables configure service mode:
 
 | Variable | Value |
 | --- | --- |
@@ -612,11 +612,28 @@ With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote 
 | `LAKE_REMOTE_EXEC_SOCKET` | The daemon socket that Lake passes to the bridge. |
 | `LAKE_REMOTE_EXEC_REPO` | A repository name. Lake sends it to the service as `repo` in its `hello`. Unset or empty, Lake sends none. |
 | `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1`, or unset (the default). With `1`, Lake sends `skipCache` as `true` in its `hello`; with any other value, as `false`. |
+| `LAKE_REMOTE_EXEC_LAZY` | A boolean, false by default. Keep module outputs on the service until a reader needs them. |
 | `LAKE_REMOTE_EXEC_FALLBACK` | `local` (the default), `wait` or `fail`: what Lake does when the service does not answer. |
 | `LAKE_REMOTE_EXEC_LOG` | A file. Lake appends one JSON line to it for each module of the build, and for each C object and shared library of a native action (see [Native Code on the Service](#native-code-on-the-service)). A shared library that stays on this machine, and a C object or shared library whose input failed, write no line (see [The Log](#the-log)). |
 | `LEAN_REMOTE_CLIENT_LABEL` | The client label that Lake reports to the service. |
 
 In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `local` publishes nothing.
+
+### Outputs the service holds
+
+With `LAKE_REMOTE_EXEC_LAZY=1`, Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads. The setting does not change trace hashes or action keys. Valid values have no effect outside service mode. Lake rejects invalid values even when no service is configured.
+
+These commands fetch held files they need:
+
+* `lake build` and `lake query` fetch explicitly named module output files (`:olean`, `:olean.server`, `:olean.private`, `:ilean`, `:ir`, `:ir.sig`, `:c`, `:bc`, and `:ltar`). The archive facet fetches the files it packs. A target that returns only build metadata does not fetch those files.
+* `lake setup-file` and `lake lean` fetch the file's transitive import artifacts. `lake setup-file` uses the editor's header when supplied. With `--no-build --no-cache`, it can still fetch a held file, but it cannot rebuild one the service lost.
+* `lake env` fetches the transitive import artifacts of arguments that name existing `.lean` files. It does not start a local compile if the service cannot supply a held file.
+* `lake serve` fetches held `.ilean` files before starting the language server. `lake shake` and builtin `lake lint` fetch the import artifacts they load.
+* `lake pack` and `lake upload` fetch held outputs of the package before archiving it.
+
+The builds that supply `lake check` and `lake comparator` exports use eager outputs. In their usual sandbox, the build service is unavailable and Lake rebuilds missing files locally. With `--inadvisably-no-sandbox`, the build can fetch a file recorded in a current trace instead of compiling again.
+
+Lake cannot detect arbitrary reads of build paths by programs such as scripts and test drivers. If a program reads files by path outside the commands above, set `LAKE_REMOTE_EXEC_LAZY=0` when building the targets it reads. In service mode, an eager build fetches missing outputs from current traces without running the compile action again.
 
 ### Native Code on the Service
 
@@ -712,7 +729,7 @@ In these cases Lake still runs the build, so that each module writes its line. A
 
 ### The Log
 
-With `LAKE_REMOTE_EXEC_LOG` set, the job of each module, and of each C object and shared library of a native action, appends one line to that file when the job ends, also when it fails. Each line is one JSON object with all of the fields below. A field with no value is `null`. Lines of jobs that end at the same time do not mix.
+With `LAKE_REMOTE_EXEC_LOG` set, Lake appends one line for each module, and for each C object and shared library of a native action. Lake also writes a line when a job fails. Jobs usually write when they end. With lazy outputs and local fallback, Lake can hold a module's line until the build ends, so it can report a later local compile without writing a second line. Each line is one JSON object with all of the fields below. A field with no value is `null`. Concurrent writes do not mix.
 
 | Field | Value |
 | --- | --- |

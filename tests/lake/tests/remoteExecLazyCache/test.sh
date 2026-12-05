@@ -42,11 +42,13 @@ for log in cached.out restore.out read.stderr pack-cached.stderr stage-cached.st
 done
 test_exp ! -e "$W/cached-cache/quarantine"
 
-# C-5: consume a mapping written by eager Lake, not the service action cache.
-make_chain "$W/mapping-from-eager"
-LAKE_REMOTE_EXEC_LAZY=1 LAKE_CACHE_DIR="$W/seed-cache" \
-  remote_build eager-map "$W/mapping-from-eager" T.C
-test_cmd_eq '' requests eager-map run materialize
-lazy_check trace-keys "$W/seed" "${chain[@]}" > "$W/eager.keys"
-lazy_check trace-keys "$W/mapping-from-eager" "${chain[@]}" > "$W/mapping.keys"
-test_cmd diff -u "$W/eager.keys" "$W/mapping.keys"
+# C-5: compare two restores of the same eager cache; a fresh build has different trace provenance.
+for mode in 0 1; do
+  label="eager-map-$mode"
+  make_chain "$W/$label"
+  LAKE_REMOTE_EXEC_LAZY=$mode LAKE_CACHE_DIR="$W/seed-cache" remote_build "$label" "$W/$label" T.C
+  test_cmd_eq '' requests "$label" run materialize
+  lazy_check trace-keys "$W/$label" "${chain[@]}" > "$W/$label.keys"
+done
+test_cmd diff -u "$W/eager-map-0.keys" "$W/eager-map-1.keys"
+lazy_check trace-payload "$W/seed" "$W/eager-map-1" "${chain[@]}"

@@ -1761,6 +1761,14 @@ private def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : St
       | .yield next => acc := next
   return acc
 
+/-- Whether the module's saved service record names a selected output missing from the build directory. -/
+public def Module.hasMissingRecordedOutputs (mod : Module) (select : String → Bool) : LogIO Bool := do
+  let trace ← readTraceFile mod.traceFile
+  let some record := trace.remote? | return false
+  let some descrs := trace.moduleOutputDescrs? | return false
+  mod.foldMissingRecordedOutputs record (fun ext => select ext && descrs.hasOutput ext)
+    none false fun _ _ _ _ => .done true
+
 /-- The missing files of a selected record. The bridge installs the recorded bytes and executable bit;
 the Lake hash is checked before those bytes can be saved under an artifact-cache name. -/
 def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
@@ -3261,9 +3269,9 @@ partial def serviceImportsUnchanged (importArts : NameMap ImportArtifacts) (s : 
 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
-platform property, and the plugins and dynlibs of `head`. Each workspace import goes in by path with the outputs that
-its service record describes (`Module.serviceFor`, which promotes an import that has none first), so that no local
-output is an input. Returns the request and the inputs that it takes by digest, each with its local path. It fails
+platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
+by digest; otherwise they go by path. `Module.serviceFor` promotes imports with no service record.
+Returns the request and the inputs that it takes by digest, each with its local path. It fails
 when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
 module's or a package's name can make.
 -/
@@ -4984,10 +4992,8 @@ private def importFileExts : Array String :=
   #["olean", "olean.server", "olean.private", "ir.sig", "ir"]
 
 /-- Whether a saved service record names an import file missing from the build directory. -/
-public def Module.hasMissingImportFiles (mod : Module) (record : RemoteExec.Record)
-    (descrs : ModuleOutputDescrs) : BaseIO Bool :=
-  mod.foldMissingRecordedOutputs record (fun ext => importFileExts.contains ext && descrs.hasOutput ext)
-    none false fun _ _ _ _ => .done true
+public def Module.hasMissingImportFiles (mod : Module) : LogIO Bool :=
+  mod.hasMissingRecordedOutputs importFileExts.contains
 
 /-- Fetch the parts of a module that Lean can load when importing it. -/
 public def Module.fetchImportFiles (mod : Module) (context : OutputFetchContext := .build)

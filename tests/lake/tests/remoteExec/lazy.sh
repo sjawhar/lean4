@@ -77,9 +77,9 @@ match_command() {
   test_cmd diff -u "$W/$1.stdout.norm" "$W/$3.stdout.norm"
 }
 
-# A sandbox child invokes Lake by its installed path. Put the tested Lake beside the toolchain.
+# Put the tested Lake beside Lean so it uses the toolchain's libraries.
 with_toolchain() {
-  local dir=$W/toolchain sysroot=$LAKE_REMOTE_EXEC_SYSROOT path
+  local dir=$W/${1:-toolchain} sysroot=$LAKE_REMOTE_EXEC_SYSROOT path
   mkdir -p "$dir/bin"
   for path in "$sysroot"/*; do [ "${path##*/}" = bin ] || ln -s "$path" "$dir/"; done
   for path in "$sysroot"/bin/*; do [ "${path##*/}" = lake ] || ln -s "$path" "$dir/bin/"; done

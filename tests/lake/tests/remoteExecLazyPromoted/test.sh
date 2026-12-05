@@ -38,6 +38,10 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
 
 # P-2 (remoteExec D13): one process promotes A while the other waits on A's input lock.
 # The waiting process restores the promoted outputs instead of sending another run of A.
+if [ "$UNAME" != Linux ] || [ ! -d "/proc/$$/fd" ]; then
+  printf '%s\n' 'SKIPPED: the promotion lock probe requires Linux procfs'
+  exit 0
+fi
 with_toolchain
 export LAKE_REMOTE_EXEC_FALLBACK=local FAKE_CAS="$W/d13-cas" LAKE_CACHE_DIR="$W/d13-cache"
 for name in a b; do

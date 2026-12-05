@@ -85,29 +85,78 @@ service_at lean-read "$W/lean-read" lean T/C.lean
 match_command lean-eager "$W/seed" lean-read "$W/lean-read"
 assert_imports lean-read
 
-for command in shake lint; do
-  clone_held "$command"
-  case $command in
-    shake) args=(--force T.C) ;;
-    lint) args=(--builtin-only T.C) ;;
-  esac
-  rc_eager=0 rc_lazy=0
-  LAKE_REMOTE_EXEC_LAZY=0 service_at "$command-eager" "$W/seed" "$command" "${args[@]}" || rc_eager=$?
-  service_at "$command" "$W/$command" "$command" "${args[@]}" || rc_lazy=$?
-  test_exp "$rc_eager" = 0
-  test_exp "$rc_lazy" = "$rc_eager"
-  match_command "$command-eager" "$W/seed" "$command" "$W/$command"
-  test_cmd_eq '' requests "$command" run
-  test_cmd_eq $'lib/lean/T/A.olean\nlib/lean/T/B.olean\nlib/lean/T/C.olean' materialized "$command"
-  files_match "$W/seed" "$W/$command" "${imports[@]}" T.C:olean
-  for mod in "${chain[@]}"; do held_only "$W/$command" "$mod" olean; done
-done
+clone_held lint
+LAKE_REMOTE_EXEC_LAZY=0 service_at lint-eager "$W/seed" lint --builtin-only T.C
+service_at lint "$W/lint" lint --builtin-only T.C
+match_command lint-eager "$W/seed" lint "$W/lint"
+test_cmd_eq '' requests lint run
+test_cmd_eq $'lib/lean/T/A.olean\nlib/lean/T/B.olean\nlib/lean/T/C.olean' materialized lint
+files_match "$W/seed" "$W/lint" "${imports[@]}" T.C:olean
+for mod in "${chain[@]}"; do held_only "$W/lint" "$mod" olean; done
 
-# Public file facets of build and query must write only the file the caller requested.
+# Shake accepts only module-system sources. It loads the root and its imports.
+for mode in 0 1; do
+  tree="$W/shake-$mode"
+  make_records "$tree"
+  printf '\n[[lean_lib]]\nname = "ShakeRoot"\n' >> "$tree/lakefile.toml"
+  printf 'module\nimport M\n/-! A module for Shake to inspect. -/\npublic def root : Nat := m\n' > "$tree/ShakeRoot.lean"
+  export LAKE_CACHE_DIR="$W/shake-$mode-cache"
+  LAKE_REMOTE_EXEC_LAZY=$mode remote_build "shake-seed-$mode" "$tree" ShakeRoot:elabArts
+  LAKE_REMOTE_EXEC_LAZY=$mode service_at "shake-$mode" "$tree" shake --force ShakeRoot
+done
+match_command shake-0 "$W/shake-0" shake-1 "$W/shake-1"
+test_cmd_eq '' requests shake-1 run
+shake_parts=("${module_imports[@]}" ShakeRoot:olean ShakeRoot:olean.server ShakeRoot:olean.private ShakeRoot:ir.sig ShakeRoot:ir)
+files_match "$W/shake-0" "$W/shake-1" "${shake_parts[@]}"
+for mod in M ShakeRoot; do held_only "$W/shake-1" "$mod" olean olean.server olean.private ir.sig ir; done
+
 make_records "$W/facet-seed"
 make_records "$W/facet-held"
 LAKE_REMOTE_EXEC_LAZY=0 remote_build facet-seed "$W/facet-seed" M:elabArts P:elabArts
 remote_build facet-held "$W/facet-held" M:elabArts P:elabArts
+
+# A compiled module outside the workspace imports a held workspace root. A second
+# copy of that root on LEAN_PATH must not take precedence over the held copy.
+external="$W/external-lean"
+mkdir "$external"
+cat > "$external/ReaderExternal.lean" <<'LEAN'
+module
+public import M
+/-! A module compiled outside Lake that uses a workspace import. -/
+public def externalValue : Nat := m
+LEAN
+printf 'module\npublic def m : Nat := 17\n' > "$external/M.lean"
+(
+  cd "$external"
+  LEAN_PATH="$W/facet-seed/.lake/build/lib/lean" test_cmd lean -o ReaderExternal.olean ReaderExternal.lean
+  test_cmd lean -o M.olean M.lean
+)
+for command in env shake; do
+  label="$command-external"
+  clone_held "$label" facet-held
+  tree="$W/$label"
+  if [ "$command" = env ]; then
+    printf 'module\nimport ReaderExternal\n#check externalValue\n' > "$tree/Read.lean"
+    LEAN_PATH="$external" service_at "$label" "$tree" env bash -c 'exec lean "$1"' bash Read.lean
+    match_text 'externalValue : Nat' "$W/$label.stdout"
+  else
+    LEAN_PATH="$external" LEAN_SRC_PATH="$external" \
+      service_at "$label" "$tree" shake --force --keep-public ReaderExternal
+  fi
+  test_cmd_eq '' requests "$label" run
+  test_cmd_eq $'lib/lean/M.ir\nlib/lean/M.ir.sig\nlib/lean/M.olean\nlib/lean/M.olean.private\nlib/lean/M.olean.server' \
+    materialized "$label"
+  files_match "$W/facet-seed" "$tree" "${module_imports[@]}"
+  held_only "$W/$label" M olean olean.server olean.private ir.sig ir
+  held_only "$W/$label" P
+done
+test_cmd rm -f "$W/shake-external/.lake/build.lock"
+LAKE_KEPT_CHECKER=true LEAN_PATH="$external" LEAN_SRC_PATH="$external" \
+  service_at shake-no-fetch "$W/shake-external" shake --force --keep-public ReaderExternal
+test_cmd_eq '' requests shake-no-fetch
+test_exp ! -e "$W/shake-external/.lake/build.lock"
+
+# Public file facets of build and query must write only the file the caller requested.
 while read -r kind facet reader; do
   [ "$kind" = module ] || continue
   ext=${facet#module.}
@@ -181,17 +230,34 @@ for command in build query; do
   held_only "$W/$label" P
 done
 clone_held pack
-LAKE_REMOTE_EXEC_LAZY=0 service_at pack-eager "$W/seed" pack "$W/eager.tar.gz"
+# Creating a real directory symlink from the shell is portable on Unix.
+if [ "$OS" != Windows_NT ]; then
+  test_cmd ln -s . "$W/pack/.lake/build/lib/lean/loop"
+fi
+LAKE_KEPT_CHECKER=true LAKE_REMOTE_EXEC_LAZY=0 service_at pack-eager "$W/seed" pack "$W/eager.tar.gz"
+test_cmd_eq '' requests pack-eager
 service_at pack "$W/pack" pack "$W/lazy.tar.gz"
 lazy_check all-fetched "$W/pack.requests" "$W/pack" "${chain[@]}"
 lazy_check same-outputs "$W/seed" "$W/pack" "${chain[@]}"
 mkdir "$W/eager-archive" "$W/lazy-archive"
 tar -xf "$W/eager.tar.gz" -C "$W/eager-archive"
 tar -xf "$W/lazy.tar.gz" -C "$W/lazy-archive"
+if [ "$OS" != Windows_NT ]; then
+  test_exp -L "$W/lazy-archive/lib/lean/loop"
+  test_cmd rm "$W/lazy-archive/lib/lean/loop"
+fi
+# Traces list the source path of the tree that built them; all other bytes must match.
+for entry in eager:seed lazy:held; do
+  for mod in "${chain[@]}"; do
+    trace="$W/${entry%:*}-archive/lib/lean/${mod//.//}.trace"
+    lazy_check text "$trace" "$W/${entry#*:}" "$LAKE_REMOTE_EXEC_SYSROOT" > "$trace.normalized"
+    test_cmd mv "$trace.normalized" "$trace"
+  done
+done
 test_cmd diff -r "$W/eager-archive/lib" "$W/lazy-archive/lib"
 clone_held upload
 mkdir "$W/bin"
-printf '%s\n' '#!/usr/bin/env bash' 'test "$1 $2 $3" = "release upload fixture-tag"' 'test -s "$4"' > "$W/bin/gh"
+printf '%s\n' '#!/usr/bin/env bash' 'test "$1 $2 $3" = "release upload fixture-tag" && test -s "$4"' > "$W/bin/gh"
 chmod +x "$W/bin/gh"
 PATH="$W/bin:$PATH" service_at upload "$W/upload" upload fixture-tag
 lazy_check all-fetched "$W/upload.requests" "$W/upload" "${chain[@]}"
@@ -224,7 +290,7 @@ for ext in c.o c.o.export c.o.noexport o o.export o.noexport dynlib linkInfoExpo
   clone_held "$label"
   service_at "$label" "$W/$label" query "+T.A:$ext"
   c_target=T.A:c.o.export
-  if [[ $ext = *.noexport || $ext = linkInfoNoExport || ( $OS = Windows_NT && ( $ext = c.o || $ext = o ) ) ]]; then
+  if [[ $ext = *.noexport || ( $OS = Windows_NT && ( $ext = c.o || $ext = o || $ext = linkInfoNoExport ) ) ]]; then
     c_target=T.A:c.o.noexport
   fi
   lazy_check by-digest "$W/$label.requests" "$W/$label" "$c_target" T.A c
@@ -248,15 +314,18 @@ fi
 
 # A module in a precompiled library supplies both module and native inputs to its importer.
 # Only native outputs need local paths here, not the precompiled module's Lean artifacts.
-with_toolchain
-for mode in 0 1; do
-  tree="$W/precompiled-$mode"
-  mkdir "$tree"
-  cp -r "$REMOTE_FIXTURES/native/." "$tree/"
-  chmod -R u+w "$tree"
-  LAKE_REMOTE_EXEC_LAZY=$mode LAKE_CACHE_DIR="$W/precompiled-$mode-cache" \
-    remote_build "precompiled-$mode" "$tree" Use2 Nat0:shared
-done
+(
+  # This fixture needs Lake's plugin to be under the Lean sysroot.
+  with_toolchain precompiled-toolchain
+  for mode in 0 1; do
+    tree="$W/precompiled-$mode"
+    mkdir "$tree"
+    cp -r "$REMOTE_FIXTURES/native/." "$tree/"
+    chmod -R u+w "$tree"
+    LAKE_REMOTE_EXEC_LAZY=$mode LAKE_CACHE_DIR="$W/precompiled-$mode-cache" \
+      remote_build "precompiled-$mode" "$tree" Use2 Nat0:shared
+  done
+)
 for mod in Nat0 Nat0.Tac Nat0.Use Use2; do held_only "$W/precompiled-1" "$mod"; done
 lazy_check by-digest "$W/precompiled-1.requests" "$W/precompiled-1" Use2 Nat0 olean
 
@@ -410,9 +479,11 @@ done
 
 # E-4: the real server sees all ileans when it starts, even though its stdin is already closed.
 # The wrapper checks the files at process entry, not just after `lake serve` returns.
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
-rm "$W/toolchain/bin/lean"
-cat > "$W/toolchain/bin/lean" <<'SH'
+(
+  with_toolchain server-toolchain
+  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
+  rm "$W/server-toolchain/bin/lean"
+  cat > "$W/server-toolchain/bin/lean" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1:-} = --server ]]; then
@@ -422,10 +493,16 @@ if [[ ${1:-} = --server ]]; then
 fi
 exec "$REAL_LEAN" "$@"
 SH
-chmod +x "$W/toolchain/bin/lean"
-clone_held serve
-LAKE_REMOTE_EXEC_LAZY=0 status_is 1 service_at serve-eager "$W/seed" serve </dev/null
-status_is 1 service_at serve "$W/serve" serve </dev/null
+  chmod +x "$W/server-toolchain/bin/lean"
+  clone_held serve
+  LAKE_REMOTE_EXEC_LAZY=0 status_is 1 service_at serve-eager "$W/seed" serve </dev/null
+  status_is 1 service_at serve "$W/serve" serve </dev/null
+  test_cmd rm -f "$W/serve/.lake/build.lock"
+  LAKE_KEPT_CHECKER=true status_is 1 service_at serve-no-fetch "$W/serve" serve </dev/null
+  match_text 'Watchdog error' "$W/serve-no-fetch.stderr"
+  test_cmd_eq '' requests serve-no-fetch
+  test_exp ! -e "$W/serve/.lake/build.lock"
+)
 match_text 'Watchdog error' "$W/serve.stderr"
 match_command serve-eager "$W/seed" serve "$W/serve"
 test_cmd_eq '' requests serve run
@@ -436,6 +513,7 @@ for mod in "${chain[@]}"; do held_only "$W/serve" "$mod" ilean; done
 # S-1/S-2/S-3: the sandbox drops the bridge environment. With no sandbox the
 # child replays eagerly, so the exporter sees files without another module run.
 if [ "$UNAME" = Linux ]; then
+  with_toolchain
   export COMPARATOR_BWRAP="$HERE/../fake-bwrap.sh"
   for command in check comparator; do
     if [ "$command" = check ]; then
@@ -445,7 +523,7 @@ if [ "$UNAME" = Linux ]; then
       fixture=challenge-def-hole args=(comparator --config config.json) targets=(Challenge Solution) modules=(Challenge Solution)
       verdict='Your solution is okay!'
     fi
-    for mode in eager sandbox unsandboxed; do
+    for mode in eager eager-unsandboxed sandbox unsandboxed; do
       label="$command-$mode"
       tree="$W/$label"
       mkdir "$tree"
@@ -453,15 +531,17 @@ if [ "$UNAME" = Linux ]; then
       if [ "$command" = comparator ]; then cp "$HERE/../$fixture/config.json" "$tree/"; fi
       lake_at "$label-manifest" "$tree" resolve-deps
       setting=1
-      [ "$mode" != eager ] || setting=0
+      [[ $mode != eager* ]] || setting=0
       LAKE_REMOTE_EXEC_LAZY=$setting remote_build "$label-build" "$tree" "${targets[@]}"
-      if [ "$mode" != eager ]; then assert_held "$label-build" "$tree" "${modules[@]}"; fi
+      [ "$setting" != 1 ] || assert_held "$label-build" "$tree" "${modules[@]}"
       extra=()
-      [ "$mode" != unsandboxed ] || extra=(--inadvisably-no-sandbox)
+      [[ $mode != *unsandboxed ]] || extra=(--inadvisably-no-sandbox)
       LAKE_REMOTE_EXEC_LAZY=$setting service_at "$label" "$tree" "${args[@]}" "${extra[@]}"
       match_text "$verdict" <(cat "$W/$label.stdout" "$W/$label.stderr")
-      if [ "$mode" != eager ]; then
-        lazy_check sandbox-result "$W/$command-eager" "$W/$label" "$W/$command-eager" "$tree" "$LAKE_REMOTE_EXEC_SYSROOT"
+      if [ "$setting" = 1 ]; then
+        reference="$W/$command-eager"
+        [ "$mode" != unsandboxed ] || reference="$reference-unsandboxed"
+        lazy_check sandbox-result "$reference" "$W/$label" "$reference" "$tree" "$LAKE_REMOTE_EXEC_SYSROOT"
         test_cmd_eq '' requests "$label" run
       fi
       if [ "$mode" = sandbox ]; then
@@ -472,7 +552,7 @@ if [ "$UNAME" = Linux ]; then
         done
       elif [ "$mode" = unsandboxed ]; then
         for mod in "${modules[@]}"; do match_text "lib/lean/$mod.olean" <(materialized "$label"); done
-        lazy_check same-outputs "$W/$command-eager" "$tree" "${modules[@]}"
+        lazy_check same-outputs "$reference" "$tree" "${modules[@]}"
       fi
     done
   done

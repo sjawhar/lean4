@@ -108,7 +108,8 @@ def no_write(tree, *modules):
     actual = {p for p in base.rglob('*') if p.is_file()}
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
-    unexpected = actual - required - {base / 'source.stamps'}
+    stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
+    unexpected = actual - required - stamps
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
@@ -182,6 +183,13 @@ def trace_keys(tree, *modules):
         saved.pop('log', None)
         norm = json.dumps(saved, sort_keys=True).replace(str(Path(tree).resolve()), '<TREE>').replace(tree, '<TREE>')
         print('KEYS', mod, saved['depHash'], sha(norm), saved['remote']['action'])
+
+
+def trace_payload(seed, tree, *modules):
+    for mod in modules:
+        before, after = trace(seed, mod), trace(tree, mod)
+        for field in ('depHash', 'outputs', 'remote'):
+            assert before[field] == after[field], (mod, field, before[field], after[field])
 
 
 def verdict(log, out, tree, sysroot, status):
@@ -327,7 +335,7 @@ def remote_digest(tree, module, ext):
 
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
-    hash_runs, action_cache, text, request_keys, trace_keys, verdict, fetch_once, mappings,
+    hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
     saved_artifacts, cutoff, same_record, service_files, promotion, setup_paths, all_fetched, sandbox_result,
 )}
 COMMANDS['digest'] = remote_digest
