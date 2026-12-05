@@ -1,0 +1,1 @@
+This test calls literal C externs and exercises the inline lean.h paths emitted by the native compiler.

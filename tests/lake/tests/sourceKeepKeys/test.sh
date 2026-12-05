@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# LINUX-2676 H-1: trace, input hash and local hash agree with a clean build.
+# Capture on r22's cut with the test patch applied and a built stage1 toolchain:
+#   SOURCE_KEEP_BASELINE=1 SOURCE_KEEP_REQUESTS=/absolute/path/base-requests.jsonl \
+#     ctest --test-dir build/release/stage1 -R '^tests/lake/tests/sourceKeepKeys/test[.]sh$' -V
+# Keep the fake's unmodified request log. Ignore only the executable directory
+# and Windows' .exe suffix in argv. Compare all other arguments and output names.
+source ../sourceKeep/compare.sh
+BASE_REQUESTS="$PWD/base-requests.jsonl"
+
+request_shape() {
+  "$PYTHON" - "$1" <<'PY'
+import json
+from pathlib import Path, PureWindowsPath
+import sys
+
+path = Path(sys.argv[1])
+runs = {}
+for line in path.read_text().splitlines():
+    row = json.loads(line)
+    if row.get('method') != 'run':
+        continue
+    params = row['params']
+    target = params['target']
+    assert target not in runs, f'{path}: multiple runs of {target}'
+    argv, outputs = params['argv'], params['outputs']
+    assert argv and outputs, (target, argv, outputs)
+    executable = PureWindowsPath(argv[0]).name
+    if sys.platform in ('win32', 'cygwin', 'msys') and executable.endswith('.exe'):
+        executable = executable[:-4]
+    runs[target] = {'argv': [executable, *argv[1:]], 'outputs': outputs}
+assert set(runs) == {'T.A', 'T.B'}, f'{path}: expected T.A and T.B, got {sorted(runs)}'
+print(json.dumps(runs, sort_keys=True, indent=2))
+PY
+}
+
+keys_requests() {
+  keep_fixture
+  replace_once T/B.lean '-- red' '-- tan'
+  configure_remote
+  # At the cut, service actions have no usage arguments even with the cutoff
+  # requested. Turn it off explicitly here so the comparison also works with #24.
+  LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
+  test -s "$LIB/B.olean"
+  request_shape "$FAKE_LOG" > "$CASE/current.json"
+  if [[ $BASELINE == 1 ]]; then
+    case ${SOURCE_KEEP_REQUESTS:-} in
+      /*) cp -- "$FAKE_LOG" "$SOURCE_KEEP_REQUESTS" ;;
+      *) echo 'H-1: SOURCE_KEEP_REQUESTS must be an absolute output path' >&2; return 2 ;;
+    esac
+    printf 'KEYS H-1 captured %s\n' "$SOURCE_KEEP_REQUESTS"
+  else
+    if [[ ! -s $BASE_REQUESTS ]]; then
+      echo "H-1: missing r22 request fixture: $BASE_REQUESTS" >&2
+      return 2
+    fi
+    request_shape "$BASE_REQUESTS" > "$CASE/base.json"
+    check diff -u "$CASE/base.json" "$CASE/current.json"
+    echo 'KEYS H-1 compared the argv and outputs for T.A and T.B'
+  fi
+}
+
+keys_trace() {
+  keep_fixture
+  seed T.A
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check_keep
+  check_no_build A
+  read_record "$LIB/B" k usekey > "$CASE/kept.usekey"
+  compare_fresh T.A
+  check "$PYTHON" - "$LIB/B.trace" "$CASE/clean.trace" "$CASE/kept.usekey" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+kept, fresh, key = [json.loads(Path(p).read_text()) for p in sys.argv[1:]]
+for field, key_field in [('depHash', 'input'), ('localHash', 'local')]:
+    print(f'KEYS H-1 {field}: incremental {kept[field]}, fresh {fresh[field]}, usekey {key[key_field]}')
+    assert kept[field] == fresh[field] == key[key_field], (field, kept, fresh, key)
+PY
+}
+
+run_row H-1-requests keys_requests
+run_row H-1-trace keys_trace
+finish_rows
