@@ -396,6 +396,7 @@ done < facets.txt
 # Local input and external-library facets do not use module artifacts.
 clone_held externals
 cp "$REMOTE_FIXTURES/ext/lakefile.lean" "$REMOTE_FIXTURES/ext/ext.c" "$W/externals/"
+chmod u+w "$W/externals/lakefile.lean"
 cat >> "$W/externals/lakefile.lean" <<'LEAN'
 
 input_file anInput where
