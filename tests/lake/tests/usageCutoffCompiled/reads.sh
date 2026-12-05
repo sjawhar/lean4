@@ -347,7 +347,8 @@ rd_open_scoped_s1() { rd_open_scoped_a 2; }
 rd_open_scoped_c_check() { rd_compiled && rd_message 'notation: 2'; }
 
 # B asks whether a name computed at run time is a namespace, which A then declares (`rd_ns`). In `rd_ns_other`, A
-# declares a namespace B never asks about, while B registers its own namespaces, opens one and asks about another.
+# declares a namespace B never asks about, while B registers its own namespaces `Foo` and `Bar`, opens `Foo` and asks
+# whether `Foo` is a namespace.
 rd_ns_a() { printf 'import Lean\n%s\n' "$1" > T/A.lean; }
 rd_ns_s0() {
   rd_package; rd_ns_a 'def f : Nat := 1'

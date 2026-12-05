@@ -2233,7 +2233,8 @@ namespace PersistentEnvExtension
 def usagePolicy (ext : PersistentEnvExtension α β σ) : ImportReadPolicy :=
   ((importReadMetadata? ext.toEnvExtension.idx).map (·.usagePolicy)).getD {}
 
-/-- The registration's declaration-key extractor, with the entry type restored. -/
+/-- The registration's entry-key extractor (declaration keys for `declKeyed`, namespace keys for
+`namespaceKeyed`), with the entry type restored. -/
 def entryKey? (ext : PersistentEnvExtension α β σ) : Option (α → Name) :=
   -- Only registration writes this slot, using this extension's exported entry type.
   unsafe unsafeCast ((importReadMetadata? ext.toEnvExtension.idx).bind (·.entryKey?))

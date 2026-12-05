@@ -703,6 +703,11 @@ private builtin_initialize extDigestsExt :
 private def entryDigest {α : Type} (value : α) : Digest :=
   (objDigest value).getD unvouchedDigest
 
+/-- The entries by key; the last entry of each key is kept. -/
+private def entriesByKey (key : EnvExtensionEntry → Name) (entries : Array EnvExtensionEntry) :
+    NameMap EnvExtensionEntry :=
+  entries.foldl (fun m entry => m.insert (key entry) entry) {}
+
 /-- Match private-level module output without allocating a second array of kernel names. -/
 private def ownHeaderDigest (env : Environment) : Digest :=
   let e := ({} : Enc).bool env.header.isModule |>.array env.header.imports fun e imp =>
@@ -734,13 +739,11 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
       out := { out with extMods := out.extMods.push (ext.name, entryDigest entries) }
       if policy.declKeyed && !digestedOwnTables.contains ext.name then
         if let some key := ext.entryKey? then
-          let decls := entries.foldl (fun m entry => m.insert (key entry) entry) ({} : NameMap EnvExtensionEntry)
-          for (n, entry) in decls do
+          for (n, entry) in entriesByKey key entries do
             out := { out with extDecls := out.extDecls.push (ext.name, n, entryDigest (some entry)) }
       if policy.namespaceKeyed then
         if let some key := ext.entryKey? then
-          let keyed := entries.foldl (fun m entry => m.insert (key entry) entry) ({} : NameMap EnvExtensionEntry)
-          for (ns, entry) in keyed do
+          for (ns, entry) in entriesByKey key entries do
             out := { out with extScopes := out.extScopes.push (ext.name, ns, entryDigest (some entry)) }
       if policy.scoped then
         for (ns, d) in scopeDigests entries do

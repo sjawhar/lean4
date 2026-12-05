@@ -1116,6 +1116,8 @@ def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
   moduleEntries := cls != .crossWhole && cls != .coveredOtherwise && cls != .usageInternal
 }
 
+deriving instance BEq for Lean.ImportReadPolicy
+
 def checkExtensions : CoreM Unit := do
   let env ← getEnv
   let exts ← persistentEnvExtensionsRef.get
@@ -1133,9 +1135,7 @@ def checkExtensions : CoreM Unit := do
     if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
       let expected := expectedPolicy (userName e.name) cls
       let actual := e.usagePolicy
-      unless actual.declKeyed == expected.declKeyed && actual.namespaceKeyed == expected.namespaceKeyed &&
-          actual.scoped == expected.scoped && actual.stateImports == expected.stateImports &&
-          actual.moduleEntries == expected.moduleEntries do
+      unless actual == expected do
         errors := errors.push s!"wrong import-read policy for {e.name}: expected \
           declKeyed={expected.declKeyed}, namespaceKeyed={expected.namespaceKeyed}, scoped={expected.scoped}, \
           stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}; got \
@@ -1492,8 +1492,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.emitMainFnIfNeeded.emitMainFn]),
   (.recordsK6, "reads each extension it reports through EnvExtension.getState, which records it", [
     `Lean.Environment.displayStats, `Lean.Elab.Tactic.Doc.elabPrintTacTags]),
-  (.recordsK6, "registers the declaration's namespace prefixes, each a K6 read of one namespace (Namespace.lean \
-      registerNamespace), and looks up its privateConstKindsExt entry by name (MapDeclarationExtension.find?)", [
+  (.recordsK6, "registers the declaration's namespace prefixes, each recorded as a read of that one namespace through \
+      noteUsageScope (Namespace.lean registerNamespace), and looks up its privateConstKindsExt entry by name \
+      (MapDeclarationExtension.find?)", [
     `Lean.addDeclCore]),
   (.recordsK6, "resolves the initializer's name, which reads aliasExtension through getState (ResolveName.lean \
       getAliases), which records it", [
