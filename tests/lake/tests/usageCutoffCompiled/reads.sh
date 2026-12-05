@@ -399,6 +399,8 @@ rd_modentries_c_check() { rd_compiled && rd_message 'entries: #\[2\]'; }
 rd_impentries_attr() {
   cat > T/Attr.lean <<'EOF'
 import Lean
+-- `findDocString?` appends the extensions to the tactic's own docstring, and returns nothing without one.
+/-- base -/
 syntax (name := myTac) "my_read_tactic" : tactic
 EOF
 }
@@ -878,3 +880,197 @@ EOF
 }
 rd_none_use_s1() { rd_none_a use; }
 rd_none_use_c_check() { rd_kept && rd_message 'realistic: 1, 7'; }
+
+# Exact theorem observations do not replace semantic own or penalize an unread theorem.
+rd_thm_a() {
+  printf 'import Lean\ntheorem p : ∀ x : Nat, x = x := fun %s => rfl\n' "$1" > T/A.lean
+}
+rd_thm_annotations_s0() {
+  rd_package; rd_thm_a a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := `p
+  let some (.thmInfo info) := (← getEnv).find? n | throwError "missing theorem"
+  let .lam binder _ _ _ := info.value.consumeMData | throwError "missing proof lambda"
+  logInfo m!"proof binder: {binder}"
+EOF
+}
+rd_thm_annotations_s1() { rd_thm_a b; }
+rd_thm_annotations_c_check() { rd_compiled && rd_message 'proof binder: b'; }
+
+rd_thm_fold_s0() {
+  rd_package; rd_thm_a a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := `p
+  let binder := (← getEnv).constants.fold (init := Name.anonymous) fun result k ci =>
+    if k != n then result else
+      match (ci.value? (allowOpaque := true)).map Expr.consumeMData with
+      | some (.lam binder _ _ _) => binder
+      | _ => result
+  logInfo m!"proof binder: {binder}"
+EOF
+}
+rd_thm_fold_s1() { rd_thm_a b; }
+rd_thm_fold_c_check() { rd_compiled && rd_message 'proof binder: b'; }
+
+rd_thm_unread_s0() {
+  rd_package; rd_thm_a a
+  printf 'import T.A\ndef stable : Nat := 1\n' > T/B.lean
+}
+rd_thm_unread_s1() { rd_thm_a b; }
+rd_thm_unread_c_check() { rd_kept; }
+
+rd_suggestions_a() {
+  printf 'import Lean\ndef corrected : Nat := 1\nattribute [suggest_for %s] corrected\n' "$1" > T/A.lean
+}
+rd_suggestions_s0() {
+  rd_package; rd_suggestions_a old_typo
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"suggestion: {(← getSuggestions `old_typo).contains `corrected}"
+EOF
+}
+rd_suggestions_s1() { rd_suggestions_a new_typo; }
+rd_suggestions_c_check() { rd_compiled && rd_message 'suggestion: true' 0 && rd_message 'suggestion: false'; }
+rd_stored_suggestions_s0() {
+  rd_package; rd_suggestions_a old_typo
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"stored: {(← getStoredSuggestions `corrected).contains `old_typo}"
+EOF
+}
+rd_stored_suggestions_s1() { rd_suggestions_a new_typo; }
+rd_stored_suggestions_c_check() { rd_compiled && rd_message 'stored: true' 0 && rd_message 'stored: false'; }
+
+rd_deprecated_a() {
+  printf 'import Lean\ndeprecated_module "%s deprecation" (since := "2026-03-19")\ndef f : Nat := 1\n' "$1" > T/A.lean
+}
+rd_deprecated_s0() {
+  rd_package; rd_deprecated_a old
+  printf 'import T.A\ndef stable : Nat := 1\n' > T/B.lean
+}
+rd_deprecated_s1() { rd_deprecated_a new; }
+rd_deprecated_c_check() {
+  local n=${PWD##*/} log
+  log=$(rd_log 1)
+  grep -q '^build: ok$' "../$n.obs" &&
+    grep -qE 'Built T\.B( |$)' "$log" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: old deprecation$' "$(rd_log 0)" &&
+    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: new deprecation$' "$log" &&
+    diff -u <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "../../fresh/$n.log") \
+      <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "$log")
+}
+
+rd_init_modules_s0() {
+  rd_package
+  printf 'import Lean\ndef f : Nat := 1\n' > T/A.lean
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"initializer: {(getRegularInitAttrModIdxs env).contains idx.toNat}"
+EOF
+}
+rd_init_modules_s1() { printf 'initialize warmup : IO.Ref Nat ← IO.mkRef 0\n' >> T/A.lean; }
+rd_init_modules_c_check() { rd_compiled && rd_message 'initializer: false' 0 && rd_message 'initializer: true'; }
+
+rd_ref_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize refEntries : MapDeclarationExtension (Nat × Option (IO.Ref Nat)) ←
+  mkMapDeclarationExtension `refEntries
+EOF
+}
+rd_ref_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+open Lean
+def f : Nat := 1
+def g : Nat := 2
+def h : Nat := 3
+run_cmd do
+  let first ← IO.mkRef 0
+  let second ← $1
+  modifyEnv fun env => refEntries.insert env \`f (7, some first)
+  modifyEnv fun env => refEntries.insert env \`g (7, some second)
+  modifyEnv fun env => refEntries.insert env \`h (7, none)
+EOF
+}
+rd_ref_alias_s0() {
+  rd_package; rd_ref_attr; rd_ref_a 'pure first'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some (_, some first) := refEntries.find? env `f | throwError "missing first reference"
+  let some (_, some second) := refEntries.find? env `g | throwError "missing second reference"
+  first.set 1
+  logInfo m!"alias: {← second.get}"
+EOF
+}
+rd_ref_alias_s1() { rd_ref_a 'IO.mkRef 0'; }
+rd_ref_alias_c_check() {
+  rd_compiled && rd_message 'alias: 1' 0 && rd_message 'alias: 0' &&
+    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":true'
+}
+rd_ref_unread_s0() {
+  rd_package; rd_ref_attr; rd_ref_a 'pure first'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some (value, none) := refEntries.find? (← getEnv) `h | throwError "wrong reference-free entry"
+  logInfo m!"ref-free: {value}"
+EOF
+}
+rd_ref_unread_s1() { rd_ref_alias_s1; }
+rd_ref_unread_c_check() {
+  rd_kept && rd_message 'ref-free: 7' &&
+    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":false'
+}
+
+rd_header_a() {
+  printf 'import T.X\n%sdef f : Nat := 1\n' "$1" > T/A.lean
+}
+rd_header_s0() {
+  rd_package
+  printf 'import Lean\ndef x : Nat := 0\n' > T/X.lean
+  rd_header_a ''
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"imports: {env.header.moduleData[idx.toNat]!.imports.size}"
+EOF
+}
+rd_header_s1() { rd_header_a $'import Lean\n'; }
+rd_header_c_check() { rd_compiled && rd_message 'imports: 3' 0 && rd_message 'imports: 4'; }
+rd_header_decls_s0() {
+  rd_header_s0
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let count := (← getEnv).constants.toList.foldl (init := (0 : Nat)) fun n (name, _) =>
+    if name == `f then n + 1 else n
+  logInfo m!"declarations: {count}"
+EOF
+}
+rd_header_decls_s1() { rd_header_s1; }
+rd_header_decls_c_check() { rd_kept && rd_message 'declarations: 1'; }
