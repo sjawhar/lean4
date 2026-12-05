@@ -53,14 +53,92 @@ auto equiv_manager::to_node(expr const & e) -> node_ref {
     return r;
 }
 
-bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
-    if (is_eqp(a, b))                      return true;
-    if (m_use_hash && hash(a) != hash(b))  return false;
-    if (is_bvar(a) && is_bvar(b))          return bvar_idx(a) == bvar_idx(b);
+/* The filter's place for hash `h`: its word is `x & (words - 1)` (`words` is a power of two), and its two bits in that
+   word are the top two 6-bit fields of `x`, where `x` is `h` mixed by MurmurHash3's 64-bit finalizer, so that every
+   field depends on every bit of `h`. */
+static uint64_t joined_mix(unsigned h) {
+    uint64_t x = h;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t joined_bits(uint64_t x) {
+    return (uint64_t(1) << (x >> 58)) | (uint64_t(1) << ((x >> 52) & 63));
+}
+
+static void set_joined(std::vector<uint64_t> & words, unsigned h) {
+    uint64_t x = joined_mix(h);
+    words[x & (words.size() - 1)] |= joined_bits(x);
+}
+
+bool equiv_manager::maybe_joined(unsigned h) const {
+    if (m_joined.empty())
+        return false;
+    uint64_t x = joined_mix(h);
+    uint64_t bits = joined_bits(x);
+    return (m_joined[x & (m_joined.size() - 1)] & bits) == bits;
+}
+
+/* Set the bits of `h` in the filter, and first double the filter when it would have fewer than 32 bits for each
+   recorded hash; one doubling is enough, since the filter had 32 bits for each before this call. The larger filter
+   is filled before it replaces the old one, so a throw leaves the filter as it was, or, from the `push_back`, bits
+   that no recorded hash needs. Out of line, so that its vector stays out of the frame of the walk that calls `join`. */
+__attribute__((noinline)) void equiv_manager::record_joined(unsigned h) {
+    if (64 * m_joined.size() < 32 * (m_joined_hashes.size() + 1)) {
+        std::vector<uint64_t> words(m_joined.empty() ? 64 : 2 * m_joined.size(), 0);
+        for (unsigned k : m_joined_hashes)
+            set_joined(words, k);
+        m_joined.swap(words);
+    }
+    set_joined(m_joined, h);
+    m_joined_hashes.push_back(h);
+}
+
+/* Whether `a` and `b` are in one class. The class of a term whose bits are not both set in `m_joined` is its node
+   alone, and that node is shared only by the terms `==` to it, which `is_equiv_core` finds without a lookup. So the
+   pair is looked up only when the bits of both hashes are set, and the lookup adds no node. A hash that was never
+   recorded finds both of its bits set rarely (a word holds the bits of at most two recorded hashes on average); the
+   pair then costs the lookups in `m_to_node`, which can compare a term with a key `==` to it. */
+bool equiv_manager::same_class(expr const & a, expr const & b) {
+    if (!maybe_joined(hash(a)) || !maybe_joined(hash(b)))
+        return false;
+    auto it_a = m_to_node.find(a);
+    if (it_a == m_to_node.end())
+        return false;
+    auto it_b = m_to_node.find(b);
+    return it_b != m_to_node.end() && find(it_a->second) == find(it_b->second);
+}
+
+/* Merge the classes of `a` and `b`. Each term of a class of more than one member already has its bits set in
+   `m_joined`, so the bits of `a` and `b` are the only ones a merge needs. They are recorded before the merge: a throw
+   then leaves no class of more than one member without its bits, and extra bits cost only lookups. */
+void equiv_manager::join(expr const & a, expr const & b) {
     node_ref r1 = find(to_node(a));
     node_ref r2 = find(to_node(b));
     if (r1 == r2)
-        return true;
+        return;
+    record_joined(hash(a));
+    record_joined(hash(b));
+    merge(r1, r2);
+}
+
+/* The walk gives the answers of upstream's walk before #14806 with two changes. The classes are looked up before
+   the hash test, so a pair that `is_def_eq` proved is found also when its terms hash differently. And a subterm gets
+   a node only when the walk merges it: a pair of equal hashes is first compared with `==`, which is what sharing one
+   node meant, and a pair is looked up only through `same_class`. */
+bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
+    if (is_eqp(a, b))                      return true;
+    if (is_bvar(a) && is_bvar(b))          return bvar_idx(a) == bvar_idx(b);
+    if (same_class(a, b))                  return true;
+    if (hash(a) == hash(b)) {
+        if (a == b)                        return true;
+    } else if (m_use_hash) {
+        return false;
+    }
     // fall back to structural equality
     if (a.kind() != b.kind())
         return false;
@@ -111,7 +189,7 @@ bool equiv_manager::is_equiv_core(expr const & a, expr const & b) {
         break;
     }
     if (result)
-        merge(r1, r2);
+        join(a, b);
     return result;
 }
 
@@ -120,9 +198,11 @@ bool equiv_manager::is_equiv(expr const & a, expr const & b, bool use_hash) {
     return is_equiv_core(a, b);
 }
 
+/* A pair of `==` terms already shares one node, so recording it would only add that node (`==` compares the
+   pointers and the hashes first). */
 void equiv_manager::add_equiv(expr const & e1, expr const & e2) {
-    node_ref r1 = to_node(e1);
-    node_ref r2 = to_node(e2);
-    merge(r1, r2);
+    if (e1 == e2)
+        return;
+    join(e1, e2);
 }
 }
