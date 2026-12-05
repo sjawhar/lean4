@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Declaration
 public import Lean.Data.PersistentHashMap
+public import Lean.Util.UsedByChecks
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 import Init.Data.Array.QSort
@@ -398,7 +399,7 @@ partial def findEntryAux : ImportedNode α → Array Name → Nat → Option (α
 /-- Finds the value for `n` together with the index of the first module declaring it. -/
 def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
   let path := prefixesOf n
-  findEntryAux t.root path path.size
+  noteFound n (findEntryAux t.root path path.size)
 
 /--
 `findEntry?` for the constants view, memoized in a lock-free cache: the one owned by a `cached`
@@ -409,6 +410,13 @@ on the view and key, and a miss walks the view natively, as `findEntry?` does.
 @[extern "lean_imported_consts_find_entry_cached"]
 opaque findEntryCached? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
     Option (ConstantInfo × Nat)
+
+/-- Audited bookkeeping lookup; unlike the public reader it creates no K1 observation. -/
+@[extern "lean_imported_consts_find_entry_cached_raw"]
+def findEntryCachedRaw? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
+    Option (ConstantInfo × Nat) :=
+  let path := prefixesOf n
+  findEntryAux t.root path path.size
 
 /-- `find?` for the constants view, memoized like `findEntryCached?`. -/
 @[inline]
@@ -479,12 +487,17 @@ hold them; clearing merely reopens their slots.
 @[extern "lean_imported_consts_cache_reset"]
 public opaque resetCache : IO Unit
 
-public def find? (t : ImportedConsts α) (n : Name) : Option α :=
+def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
   let path := prefixesOf n
   findValAux t.root path path.size
 
+public def find? (t : ImportedConsts α) (n : Name) : Option α :=
+  noteFound n (t.findRaw? n)
+
+@[extern "lean_imported_consts_contains"]
 public def contains (t : ImportedConsts α) (n : Name) : Bool :=
-  t.find? n |>.isSome
+  let path := prefixesOf n
+  noteResolved n (findModIdxAux t.root path path.size).isSome
 
 /-- A constant name declared by more than one module; see `collectDuplicates`. -/
 structure Duplicate (α : Type) where
@@ -658,7 +671,7 @@ partial def foldlMAux [Monad m] (t : ImportedNode α) (f : σ → Name → α �
   | .cached _ t => foldlMAux t f init
 
 public def foldlM [Monad m] (t : ImportedConsts α) (f : σ → Name → α → m σ) (init : σ) : m σ :=
-  foldlMAux t.root f init
+  foldlMAux t.root f (noteFoundAll init)
 
 public def foldl (t : ImportedConsts α) (f : σ → Name → α → σ) (init : σ) : σ :=
   t.foldlM (m := Id) f init
@@ -679,10 +692,15 @@ partial def foldlEntriesMAux [Monad m] (t : ImportedNode α) (f : σ → Name �
     (forceShared expanded).1.foldlM (fun s c => foldlEntriesMAux c f s) s
   | .cached _ t => foldlEntriesMAux t f init
 
+/-- Raw provider-map traversal for import and resolver bookkeeping. -/
+def foldlEntriesMRaw [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ)
+    (init : σ) : m σ :=
+  foldlEntriesMAux t.root f init
+
 /-- Like `foldlM`, but also passing the index of the first module declaring each name. -/
 def foldlEntriesM [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ) (init : σ) :
     m σ :=
-  foldlEntriesMAux t.root f init
+  foldlEntriesMAux t.root f (noteFoundAll init)
 
 public def forM [Monad m] (t : ImportedConsts α) (f : Name → α → m PUnit) : m PUnit :=
   t.foldlM (fun _ n v => f n v) ⟨⟩
@@ -750,7 +768,7 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   | none       => m.map₂.find? n
 
 public def contains (m : ConstMap) (n : Name) : Bool :=
-  m.map₂.contains n || (m.map₁.findConstCached? n).isSome
+  m.map₂.contains n || m.map₁.contains n
 
 public def insert (m : ConstMap) (n : Name) (v : ConstantInfo) : ConstMap :=
   { m with map₂ := m.map₂.insert n v }

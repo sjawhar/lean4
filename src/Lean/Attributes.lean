@@ -182,7 +182,8 @@ def registerTagAttribute (name : Name) (descr : String)
     (applicationTime := AttributeApplicationTime.afterTypeChecking)
     (asyncMode : EnvExtension.AsyncMode := .mainOnly)
     (logWrites : Bool := false) : IO TagAttribute := do
-  let ext : PersistentEnvExtension Name Name NameSet ← registerPersistentEnvExtension {
+  let ext : PersistentEnvExtension Name Name NameSet ← registerPersistentEnvExtension
+      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some id) {
     name            := ref
     logWrites       := logWrites
     mkInitial       := pure {}
@@ -230,8 +231,9 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
 
 def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
-  | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
-  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
+  | some modIdx => noteUsageDecl attr.ext.name decl <|
+    (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
+  | none        => (attr.ext.getStateRaw (asyncDecl := decl) env).contains decl
 
 end TagAttribute
 
@@ -267,7 +269,8 @@ def registerParametricAttributeExt (ref : Name) (preserveOrder : Bool := false)
       env.contains (skipRealize := false) n)
     (logWrites : Bool := false) :
     IO (PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α)) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension
+      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
     name            := ref
     logWrites       := logWrites
     mkInitial       := pure ([], {})
@@ -312,14 +315,14 @@ def getParamFromExt? [Inhabited α]
     (preserveOrder : Bool) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    let entry? := if preserveOrder then
-      (ext.getModuleEntries env modIdx).find? (·.1 == decl)
+    let entry? := noteUsageDecl ext.name decl <| if preserveOrder then
+      (ext.getModuleEntriesRaw env modIdx).find? (·.1 == decl)
     else
-      (ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
+      (ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
     match entry? with
     | some (_, val) => some val
     | none          => none
-  | none        => (ext.getState env).2.find? decl
+  | none        => (ext.getStateRaw env).2.find? decl
 
 def getParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment) (decl : Name) : Option α :=
   getParamFromExt? attr.ext attr.preserveOrder env decl
@@ -351,7 +354,8 @@ def registerEnumAttributes (attrDescrs : List (Name × String × α))
     (validate : Name → α → AttrM Unit := fun _ _ => pure ())
     (applicationTime := AttributeApplicationTime.afterTypeChecking)
     (ref : Name := by exact decl_name%) : IO (EnumAttributes α) := do
-  let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ← registerPersistentEnvExtension {
+  let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ← registerPersistentEnvExtension
+      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
     name            := ref
     mkInitial       := pure {}
     addImportedFn   := fun _ _ => pure {}
@@ -393,10 +397,11 @@ namespace EnumAttributes
 def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    match (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
+    match noteUsageDecl attr.ext.name decl <|
+        (attr.ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val
     | none          => none
-  | none        => (attr.ext.getState (asyncDecl := decl) env).find? decl
+  | none        => (attr.ext.getStateRaw (asyncDecl := decl) env).find? decl
 
 def setValue (attrs : EnumAttributes α) (env : Environment) (decl : Name) (val : α) : Except String Environment := do
   let pfx := s!"Internal error calling `{attrs.ext.name}.setValue` for `{decl}`"
@@ -473,7 +478,8 @@ private def addAttrEntry (s : AttributeExtensionState) (e : AttributeExtensionOL
   { s with map := s.map.insert e.2.name e.2, newEntries := e.1 :: s.newEntries }
 
 builtin_initialize attributeExtension : AttributeExtension ←
-  registerPersistentEnvExtension {
+  -- The exporter reads newEntries, not the imported attribute map.
+  registerPersistentEnvExtension (exportStateImports := false) {
     mkInitial       := AttributeExtension.mkInitial
     addImportedFn   := AttributeExtension.addImported
     addEntryFn      := addAttrEntry

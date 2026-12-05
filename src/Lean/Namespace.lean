@@ -21,7 +21,8 @@ abbrev State := SMap Name Environment.Visibility
 Environment extension for tracking all `namespace` declared by users.
 -/
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
-  registerPersistentEnvExtension {
+  -- The exporter reads only SMap.map₂, which addImportedFn leaves empty.
+  registerPersistentEnvExtension (exportStateImports := false) {
     mkInitial       := pure {}
     addImportedFn   := fun as => do
       let env := (← read).env

@@ -66,7 +66,7 @@ test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
 # a name component that is neither a string nor a number is corrupt input: warned, then not replayed
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 3\n' > Test/H.lean
-printf '{"version":16,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
+printf '{"version":17,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 test_out "expected a name component" build -v Test.HU
 built_or_restored Test.HU

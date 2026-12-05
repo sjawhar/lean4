@@ -64,7 +64,7 @@ public structure ExtraModUse where
 deriving BEq, Hashable, Repr
 
 builtin_initialize extraModUses : SimplePersistentEnvExtension ExtraModUse (PHashSet ExtraModUse) ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addEntryFn m k := m.insert k
     addImportedFn _ := {}
     exportEntriesFnEx? := some fun _ _ entries =>
@@ -131,11 +131,11 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    for modIdx in (indirectModUseExt.getState (asyncMode := .local) env)[declName]?.getD #[] do
+    for modIdx in (indirectModUseExt.getStateRaw (asyncMode := .local) env)[declName]?.getD #[] do
       recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addEntryFn s e := ()
     addImportedFn _ := ()
     asyncMode := .sync

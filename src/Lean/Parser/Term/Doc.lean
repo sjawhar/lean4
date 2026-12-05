@@ -32,7 +32,7 @@ declaration are easily accessible.
 builtin_initialize recommendedSpellingByNameExt
     : PersistentEnvExtension (Name × Array RecommendedSpelling) (RecommendedSpelling × Array Name)
         (NameMap (Array RecommendedSpelling)) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := fun es (rec, xs) => xs.foldl (init := es) fun es x => es.insert x (es.getD x #[] |>.push rec),
@@ -44,7 +44,7 @@ builtin_initialize recommendedSpellingByNameExt
 containing every recommended spelling exactly once. -/
 builtin_initialize recommendedSpellingExt
     : PersistentEnvExtension RecommendedSpelling RecommendedSpelling (Array RecommendedSpelling) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
     addEntryFn := Array.push,

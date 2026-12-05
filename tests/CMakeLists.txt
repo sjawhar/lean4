@@ -310,7 +310,7 @@ foreach(T ${LEANLAKETESTS})
                LAKE=lake ./test.sh"
     )
     # Each slice takes 8-11 min idle, so ctest's default 1500 s cuts it off on a loaded machine.
-    if(T_PATH MATCHES "^tests/lake/tests/usageCutoffCompiled/")
+    if(T_PATH MATCHES "^tests/lake/tests/(usageCutoffCompiled|usageCutoffReads)/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
     # Each takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.

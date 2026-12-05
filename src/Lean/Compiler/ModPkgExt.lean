@@ -19,7 +19,7 @@ namespace Lean
 public def registerModuleEnvExtension
   [Inhabited σ] (mkInitial : IO σ) (name : Name := by exact decl_name%)
 : IO (ModuleEnvExtension σ) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     name            := name
     mkInitial       := mkInitial
     addImportedFn   := fun _ _ => mkInitial
@@ -44,9 +44,13 @@ initialize modPkgExt : ModuleEnvExtension (Option PkgId) ←
 public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
   modPkgExt.getStateByIdx? env idx |>.join
 
+/-- Package metadata probe for import initialization, which is not a user observation. -/
+public def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
+  (modPkgExt.getModuleEntriesRaw env idx)[0]?.join
+
 /-- Returns the package (if any) of the current module. -/
 @[inline] public def Environment.getModulePackage? (env : Environment) : Option PkgId :=
-  modPkgExt.getState env
+  modPkgExt.getStateRaw env
 
 /-- Sets the package of the current module. -/
 @[inline] public def Environment.setModulePackage (pkg? : Option PkgId) (env : Environment) : Environment :=

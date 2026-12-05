@@ -76,11 +76,11 @@ builtin_initialize classExtension : SimplePersistentEnvExtension ClassEntry Clas
 
 /-- Return `true` if `n` is the name of type class in the given environment. -/
 def isClass (env : Environment) (n : Name) : Bool :=
-  (classExtension.getState env).outParamMap.contains n
+  noteFound n <| (classExtension.getStateRaw env).outParamMap.contains n
 
 /-- If `declName` is a class, return the position of its `outParams`. -/
 def getOutParamPositions? (env : Environment) (declName : Name) : Option (Array Nat) :=
-  (classExtension.getState env).outParamMap.find? declName
+  noteFound declName <| (classExtension.getStateRaw env).outParamMap.find? declName
 
 /-- Return `true` if the given `declName` is a type class with output parameters. -/
 def hasOutParams (env : Environment) (declName : Name) : Bool :=
@@ -90,7 +90,7 @@ def hasOutParams (env : Environment) (declName : Name) : Bool :=
 
 /-- If `declName` is a class, return the positions of universe level parameters that only appear in output parameter types. -/
 def getOutLevelParamPositions? (env : Environment) (declName : Name) : Option (Array Nat) :=
-  (classExtension.getState env).outLevelParamMap.find? declName
+  noteFound declName <| (classExtension.getStateRaw env).outLevelParamMap.find? declName
 
 /--
   Auxiliary function for collection the position class `outParams`, and

@@ -3,6 +3,7 @@
 # `SLICES`-th case from the Nth) in its own `work` directory, so that ctest runs the slices as separate tests;
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 
 rm -rf work
 mkdir -p work/cut work/fresh
