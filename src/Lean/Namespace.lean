@@ -22,7 +22,8 @@ Environment extension for tracking all `namespace` declared by users.
 -/
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
   -- The exporter reads only SMap.map₂, which addImportedFn leaves empty.
-  registerPersistentEnvExtension (exportStateImports := false) {
+  registerPersistentEnvExtension (exportStateImports := false)
+    (usagePolicy := { namespaceKeyed := true }) (entryKey? := some id) {
     mkInitial       := pure {}
     addImportedFn   := fun as => do
       let env := (← read).env
@@ -52,15 +53,20 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
 
 namespace Environment
 
+/-- Records a read of namespace `n` alone, rather than of the whole imported state. -/
+private def noteNamespaceRead (env : Environment) (n : Name) : Environment :=
+  if usageReadsEnabled () then noteUsageScope namespacesExt.name n env else env
+
 /-- Register a new namespace in the environment. -/
 public def registerNamespace (env : Environment) (n : Name) : Environment :=
+  let env := noteNamespaceRead env n
   -- Can only skip registering imported namespaces for public imports
-  if namespacesExt.getState env |>.find? n |>.any (· == .public) then env else
+  if namespacesExt.getStateRaw env |>.find? n |>.any (· == .public) then env else
     namespacesExt.addEntry env n
 
 /-- Return `true` if `n` is the name of a namespace in `env`. -/
 public def isNamespace (env : Environment) (n : Name) : Bool :=
-  namespacesExt.getState env |>.contains n
+  namespacesExt.getStateRaw (noteNamespaceRead env n) |>.contains n
 
 /-- Returns an iterator over all namespaces in `env`. -/
 public def getNamespaces (env : Environment) :=

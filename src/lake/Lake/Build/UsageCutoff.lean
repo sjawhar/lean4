@@ -2286,11 +2286,11 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       let now := closure fun imp => (imp.extMods.find? (·.1 == ext)).map (·.2)
       unless now.vouchedEq recorded do
         return .compile s!"the {ext} entries of its closure changed"
+    let scopeRows := ModuleUsage.addScopeRows current (·.extScopes) <|
+      usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
     for (ext, ns, recorded) in usage.readScopes do
-      let now := closure fun imp =>
-        (imp.extScopes.find? fun (e, n, _) => e == ext && n == ns).map (·.2.2)
-      unless now.vouchedEq recorded do
-        return .compile s!"the {ext} scoped entries of {ns} in its closure changed"
+      unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
+        return .compile s!"the {ext} entries of namespace {ns} in its closure changed"
     for (cls, recorded) in usage.readInstances do
       let now := closure fun imp => (imp.extInsts.find? (·.1 == cls)).map (·.2)
       unless now.vouchedEq recorded do

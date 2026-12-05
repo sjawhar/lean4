@@ -4,7 +4,7 @@
 export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
   rd_param rd_enum rd_state rd_write_state rd_modify_state rd_modify_env_state rd_exported_entries
   rd_auto_export rd_deferred_thunk rd_wrapper_state rd_wrapper_modify_state
-  rd_scoped rd_open_scoped rd_simp rd_importmodules
+  rd_scoped rd_open_scoped rd_ns rd_ns_other rd_simp rd_importmodules
   rd_modentries rd_impentries rd_moddoc rd_struct rd_find rd_inst rd_inst_other rd_class_other
   rd_match rd_match_other rd_find_computed rd_find_async rd_contains rd_find_miss rd_fold
   rd_thm_annotations rd_thm_fold rd_thm_unread

@@ -346,6 +346,37 @@ EOF
 rd_open_scoped_s1() { rd_open_scoped_a 2; }
 rd_open_scoped_c_check() { rd_compiled && rd_message 'notation: 2'; }
 
+# B asks whether a name computed at run time is a namespace, which A then declares (`rd_ns`). In `rd_ns_other`, A
+# declares a namespace B never asks about, while B registers its own namespaces, opens one and asks about another.
+rd_ns_a() { printf 'import Lean\n%s\n' "$1" > T/A.lean; }
+rd_ns_s0() {
+  rd_package; rd_ns_a 'def f : Nat := 1'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"ns: {(← getEnv).isNamespace (Name.str .anonymous "Other")}"
+EOF
+}
+rd_ns_s1() { printf 'structure Other where y : Nat\n' >> T/A.lean; }
+rd_ns_c_check() { rd_compiled && rd_message 'ns: true'; }
+
+rd_ns_other_s0() {
+  rd_package; rd_ns_a 'def Foo.x : Nat := 1'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+def Foo.y : Nat := Foo.x + 1
+def Bar.z : Nat := 3
+open Foo in
+def w : Nat := y + x
+#eval show CoreM Unit from do
+  logInfo m!"ns: {(← getEnv).isNamespace (Name.str .anonymous "Foo")}"
+EOF
+}
+rd_ns_other_s1() { rd_ns_s1; }
+rd_ns_other_c_check() { rd_kept && rd_message 'ns: true'; }
+
 # In state 0 simp uses only a core lemma; the later attribute changes its suggested proof.
 rd_simp_a() {
   printf 'import Lean\n%stheorem shortcut (n : Nat) : 0 + n = n := Nat.zero_add n\n' "$1" > T/A.lean

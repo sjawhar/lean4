@@ -1686,6 +1686,10 @@ def takeNewEntries (newEntries oldEntries : List α) : List α :=
 conservatively expose imported sigma and module entries. -/
 structure ImportReadPolicy where
   declKeyed : Bool := false
+  /-- Each exported entry is keyed by a namespace name (`entryKey?`): a read of one namespace
+  records `(extension, namespace)` and is compared with that key's `extScopes` row in each
+  import. -/
+  namespaceKeyed : Bool := false
   «scoped» : Bool := false
   stateImports : Bool := true
   moduleEntries : Bool := true
@@ -2395,9 +2399,9 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
   return pExt
 
 /-- Registers a persistent extension with imported-read metadata kept outside its native layout.
-`entryKey?` supplies declaration keys for `usagePolicy.declKeyed`. Set `exportStateImports` to
-false only when the exporter is proved not to inspect imported sigma; its own getter calls and
-deferred computations still record reads. -/
+`entryKey?` supplies declaration keys for `usagePolicy.declKeyed` and namespace keys for
+`usagePolicy.namespaceKeyed`. Set `exportStateImports` to false only when the exporter is proved not
+to inspect imported sigma; its own getter calls and deferred computations still record reads. -/
 @[implemented_by registerPersistentEnvExtensionUnsafe]
 opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ]
   (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})

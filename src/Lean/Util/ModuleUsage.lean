@@ -737,6 +737,11 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
           let decls := entries.foldl (fun m entry => m.insert (key entry) entry) ({} : NameMap EnvExtensionEntry)
           for (n, entry) in decls do
             out := { out with extDecls := out.extDecls.push (ext.name, n, entryDigest (some entry)) }
+      if policy.namespaceKeyed then
+        if let some key := ext.entryKey? then
+          let keyed := entries.foldl (fun m entry => m.insert (key entry) entry) ({} : NameMap EnvExtensionEntry)
+          for (ns, entry) in keyed do
+            out := { out with extScopes := out.extScopes.push (ext.name, ns, entryDigest (some entry)) }
       if policy.scoped then
         for (ns, d) in scopeDigests entries do
           out := { out with extScopes := out.extScopes.push (ext.name, ns, d) }
@@ -1138,6 +1143,16 @@ private def reachedByRefs (env : Environment) (s : State) (roots : NameSet) (tar
         left := left - 1
   return reached
 
+/-- `rows` with the `extScopes` rows of `modules`, in their order, appended to each `(extension, namespace)` key it
+holds: a module adds `(module, digest)` from its first row for the key. One pass over `modules`, whatever the number of
+keys; a reader of a key records `readClosureDigest` of the key's rows. `modules` names each module once. -/
+def addScopeRows {α : Type} (modules : Array (Name × α)) (extScopes : α → Array (Name × Name × Digest))
+    (rows : Std.HashMap (Name × Name) (Array (Name × Digest))) : Std.HashMap (Name × Name) (Array (Name × Digest)) :=
+  if rows.isEmpty then rows else
+  modules.foldl (init := rows) fun rows (m, a) =>
+    (extScopes a).foldl (init := rows) fun rows (e, n, d) =>
+      rows.modify (e, n) fun ms => if ms.back?.any (·.1 == m) then ms else ms.push (m, d)
+
 /-- Snapshot after exporters, deferred-value forcing and module serialization. All probes here
 are raw: they do not turn the writer's own bookkeeping into a module's imported reads. -/
 private def readDigests (env : Environment) (used : Array (Name × Array (Name × Digest))) (opts : Options) :
@@ -1206,9 +1221,11 @@ private def readDigests (env : Environment) (used : Array (Name × Array (Name �
   for extName in (← usageReadStates) do
     out := { out with readStates := out.readStates.push (extName,
       closure fun ds => (ds.extMods.find? (·.1 == extName)).map (·.2)) }
-  for (extName, ns) in (← usageReadScopes) do
+  let readScopes ← usageReadScopes
+  let scopeRows := addScopeRows imported (·.extScopes) <| readScopes.foldl (fun rows k => rows.insert k #[]) {}
+  for (extName, ns) in readScopes do
     out := { out with readScopes := out.readScopes.push (extName, ns,
-      closure fun ds => (ds.extScopes.find? fun (e, n, _) => e == extName && n == ns).map (·.2.2)) }
+      readClosureDigest (scopeRows.getD (extName, ns) #[])) }
   for cls in (← usageReadInstances) do
     out := { out with readInstances := out.readInstances.push (cls,
       closure fun ds => (ds.extInsts.find? (·.1 == cls)).map (·.2)) }

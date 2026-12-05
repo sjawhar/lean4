@@ -181,7 +181,8 @@ def noteUsageState {α : Type} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) 
 @[never_extract, extern "lean_usage_note_scope"]
 def noteUsageScopeNative {α : Type} (ext ns : @& Name) (x : α) : α := x
 
-/-- Records activation of one namespace of a scoped extension. -/
+/-- Records a read of one namespace's entries of an extension: a scoped extension's activation, or a query of
+one namespace of a `namespaceKeyed` extension. -/
 @[inline, never_extract]
 def noteUsageScope {α : Type} (ext ns : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageScopeNative ext ns x

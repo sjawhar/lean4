@@ -1109,6 +1109,7 @@ def digestedStateImports : List Name := [
 not the full persistent wrapper, whose imported entries remain public even when sigma drops them. -/
 def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
   declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n
+  namespaceKeyed := n == `Lean.namespacesExt
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
     [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
   stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n
@@ -1132,12 +1133,13 @@ def checkExtensions : CoreM Unit := do
     if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
       let expected := expectedPolicy (userName e.name) cls
       let actual := e.usagePolicy
-      unless actual.declKeyed == expected.declKeyed && actual.scoped == expected.scoped &&
-          actual.stateImports == expected.stateImports && actual.moduleEntries == expected.moduleEntries do
+      unless actual.declKeyed == expected.declKeyed && actual.namespaceKeyed == expected.namespaceKeyed &&
+          actual.scoped == expected.scoped && actual.stateImports == expected.stateImports &&
+          actual.moduleEntries == expected.moduleEntries do
         errors := errors.push s!"wrong import-read policy for {e.name}: expected \
-          declKeyed={expected.declKeyed}, scoped={expected.scoped}, \
+          declKeyed={expected.declKeyed}, namespaceKeyed={expected.namespaceKeyed}, scoped={expected.scoped}, \
           stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}; got \
-          declKeyed={actual.declKeyed}, scoped={actual.scoped}, \
+          declKeyed={actual.declKeyed}, namespaceKeyed={actual.namespaceKeyed}, scoped={actual.scoped}, \
           stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}"
     for (moduleName, i) in env.header.moduleNames.zipIdx do
       if (ModuleUsage.objDigest (e.getModuleEntriesRaw (level := .private) env i)).isNone then
@@ -1315,7 +1317,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.forM, `Lean.ImportedConsts.toList, `Lean.ImportedConsts.toArray,
     `Lean.ImportedConsts.keys, `Lean.ImportedConsts.values, `Lean.ImportedConsts.size,
     `Lean.ConstMap.fold, `Lean.ConstMap.foldM, `Lean.ConstMap.forM, `Lean.ConstMap.toList,
-    `Lean.ScopedEnvExtension.activateScoped, `Lean.noteUsageHeaders]),
+    `Lean.ScopedEnvExtension.activateScoped, `Lean.Environment.registerNamespace, `Lean.Environment.isNamespace,
+    `Lean.noteUsageHeaders]),
   (.recordsK1, "digested declaration lookup reads raw entries without K5/K6", [
     `Lean.getReducibilityStatusCore, `Lean.getStructureInfo?, `Lean.Environment.getProjectionFnInfo?,
     `Lean.Environment.getAuxParentProjectionInfo?, `Lean.isClass, `Lean.getOutParamPositions?,
@@ -1489,11 +1492,11 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.emitMainFnIfNeeded.emitMainFn]),
   (.recordsK6, "reads each extension it reports through EnvExtension.getState, which records it", [
     `Lean.Environment.displayStats, `Lean.Elab.Tactic.Doc.elabPrintTacTags]),
-  (.recordsK6, "registers the declaration's namespace prefixes, which reads namespacesExt, imported namespaces \
-      included, through getState (Namespace.lean registerNamespace), which records it", [
+  (.recordsK6, "registers the declaration's namespace prefixes, each a K6 read of one namespace (Namespace.lean \
+      registerNamespace), and looks up its privateConstKindsExt entry by name (MapDeclarationExtension.find?)", [
     `Lean.addDeclCore]),
-  (.recordsK6, "resolves the initializer's name, which reads aliasExtension and namespacesExt through getState \
-      (ResolveName.lean getAliases, Namespace.lean isNamespace), which records them", [
+  (.recordsK6, "resolves the initializer's name, which reads aliasExtension through getState (ResolveName.lean \
+      getAliases), which records it", [
     `Lean.registerInitAttrUnsafe]),
   (.recordsK6, "adds a declaration, whose linter-option snapshot reads linterSetsExt through getState \
       (AddDecl.lean snapshotEnvLinterOptions), which records it", [
