@@ -1681,7 +1681,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
       | return .error (.failed (bad s!"invalid hash for {rel}"))
     unless actual == rel.toSlice && n < 2^64 do
       return .error (.failed (bad s!"unexpected hash line for {rel}"))
-    hashes := hashes.push (Hash.mix Hash.nil (Hash.mk n.toUInt64))
+    hashes := hashes.push (Hash.ofHashable n.toUInt64)
   return .ok hashes
 
 /-- A native artifact that a service action made (`NativeAction.buildRemote`), with the service's record of it, the

@@ -1692,24 +1692,41 @@ def Module.checkArchivable (mod : Module) (arts : ModuleOutputArtifacts) : JobM 
   if arts.untraced then
     error s!"cannot archive {mod.name}: the build service compiled its source by path, so Lake did not write a trace"
 
+private structure RemoteModuleOutput where
+  ext : String
+  localFile : Module → FilePath
+  inIrDir : Bool := false
+
+private def RemoteModuleOutput.files (out : RemoteModuleOutput) (mod : Module) :
+    String × String × FilePath :=
+  let rel := if out.inIrDir then remoteIrPath mod out.ext else remoteLibPath mod out.ext
+  (rel, out.ext, out.localFile mod)
+
+private def remoteModuleOutputs : List RemoteModuleOutput := [
+  {ext := "olean", localFile := Module.oleanFile},
+  {ext := "olean.server", localFile := Module.oleanServerFile},
+  {ext := "olean.private", localFile := Module.oleanPrivateFile},
+  {ext := "ilean", localFile := Module.ileanFile},
+  {ext := "ir.sig", localFile := Module.irSigFile},
+  {ext := "ir", localFile := Module.irFile},
+  {ext := "c", localFile := Module.cFile, inIrDir := true},
+  {ext := "bc", localFile := Module.bcFile, inIrDir := true}]
+
+private def remoteUsageOutputs : List RemoteModuleOutput := [
+  {ext := "usage", localFile := Module.usageFile},
+  {ext := "resolved", localFile := Module.resolvedFile}]
+
+private def remoteModuleOutputsWithUsage : List RemoteModuleOutput :=
+  remoteModuleOutputs ++ remoteUsageOutputs
+
 /-- The two cutoff records declared as outputs of a module's service action. -/
-def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath) := [
-  (remoteLibPath mod "usage", "usage", mod.usageFile),
-  (remoteLibPath mod "resolved", "resolved", mod.resolvedFile)]
+def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath) :=
+  remoteUsageOutputs.map (·.files mod)
 
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
 def Module.remoteOutputFiles (mod : Module) (usage : Bool) : List (String × String × FilePath) :=
-  let files := [
-    (remoteLibPath mod "olean", "olean", mod.oleanFile),
-    (remoteLibPath mod "olean.server", "olean.server", mod.oleanServerFile),
-    (remoteLibPath mod "olean.private", "olean.private", mod.oleanPrivateFile),
-    (remoteLibPath mod "ilean", "ilean", mod.ileanFile),
-    (remoteLibPath mod "ir.sig", "ir.sig", mod.irSigFile),
-    (remoteLibPath mod "ir", "ir", mod.irFile),
-    (remoteIrPath mod "c", "c", mod.cFile),
-    (remoteIrPath mod "bc", "bc", mod.bcFile)]
-  if usage then files ++ mod.remoteUsageFiles else files
+  (if usage then remoteModuleOutputsWithUsage else remoteModuleOutputs).map (·.files mod)
 
 /- A workspace-local rejection leaves shared mappings untouched. Its key includes the whole record:
 an action that was rebuilt with different outputs must not be rejected with the old result. -/
@@ -1729,13 +1746,16 @@ def Module.retireRecord (mod : Module) (record : RemoteExec.Record) : JobM Unit 
   if (trace.remote?.map (mod.rejectedRecordFile ·)) == some marker then
     removeFileIfExists mod.traceFile
 
+private def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : String) : Bool :=
+  (descrs.find? ext).any (·.ext == ext)
+
 def Module.usableRecord? (mod : Module) (savedTrace : SavedTrace) : JobM (Option RemoteExec.Record) := do
   unless (← getLakeEnv).remoteExec?.isSome do return none
   let some descrs := savedTrace.moduleOutputDescrs? | return none
   let some record := savedTrace.remote? | return none
   if (← mod.recordRejected (some record)) || record.action.isEmpty then return none
   unless (mod.requiredOutputFiles descrs.isModule (descrs.isModule && descrs.c?.isNone)).all
-      (fun (ext, _) => (descrs.find? ext).any (·.ext == ext) && record.outputs.contains ext) do
+      (fun (ext, _) => descrs.hasOutput ext && record.outputs.contains ext) do
     return none
   return some record
 
@@ -1744,17 +1764,17 @@ public inductive OutputFetchContext
   | env
   deriving DecidableEq, Inhabited
 
-private def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : String) : Bool :=
-  (descrs.find? ext).any (·.ext == ext)
-
 @[inline] private def Module.foldMissingRecordedOutputs (mod : Module) (record : RemoteExec.Record)
     (select : String → Bool) (arts? : Option ModuleOutputArtifacts) (init : α)
     (visit : α → RemoteExec.RecordOutput → FilePath → String → ForInStep α) : BaseIO α := do
   let mut acc := init
-  for (_, ext, localFile) in mod.remoteOutputFiles true do
+  for out in remoteModuleOutputsWithUsage do
+    let ext := out.ext
     unless select ext do continue
     let some output := record.outputs.get? ext | continue
-    let file := (arts?.bind (·.find? ext)).map (·.path) |>.getD localFile
+    let file := match arts?.bind (·.find? ext) with
+      | some art => art.path
+      | none => out.localFile mod
     unless (← file.pathExists) do
       match visit acc output file ext with
       | .done result => return result
@@ -3113,7 +3133,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       error s!"{mod.name}: the build service materialized an .olean with the wrong digest"
     let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (some (Hash.ofByteArray olean))
       (some record) hashes
-    let oleanDigest? := if inputs?.isSome && matchesDigest "olean" olean then
+    let oleanDigest? := if inputs?.isSome && (verifyBlobs || matchesDigest "olean" olean) then
       some (ModuleUsage.fileDigestOfBytes olean) else none
     return (arts, oleanDigest?)
   let (depTrace, traced) ← match ← mod.retraceInputs presetup s with
@@ -3132,7 +3152,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     unless traced do return none
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
-    unless matchesDigest "usage" usageBytes do return none
+    unless verifyBlobs || matchesDigest "usage" usageBytes do return none
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
       (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash)) (usageBytes? := some usageBytes)
   mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
@@ -4989,7 +5009,7 @@ Definitions to support `lake setup-file` and `lake lean` builds.
 -/
 
 private def importFileExts : Array String :=
-  #["olean", "olean.server", "olean.private", "ir.sig", "ir"]
+  importArtExts.flatten
 
 /-- Whether a saved service record names an import file missing from the build directory. -/
 public def Module.hasMissingImportFiles (mod : Module) : LogIO Bool :=

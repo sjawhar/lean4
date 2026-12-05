@@ -162,8 +162,12 @@ def sha(data):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def normalize_tree(data, tree):
+    return data.replace(str(Path(tree).resolve()), '<TREE>').replace(tree, '<TREE>')
+
+
 def normalize(data, tree, sysroot):
-    return data.replace(str(Path(tree).resolve()), '<TREE>').replace(tree, '<TREE>').replace(sysroot, '<SYSROOT>')
+    return normalize_tree(data, tree).replace(sysroot, '<SYSROOT>')
 
 
 def text(file, tree, sysroot):
@@ -181,7 +185,7 @@ def trace_keys(tree, *modules):
     for mod in sorted(modules):
         saved = trace(tree, mod)
         saved.pop('log', None)
-        norm = json.dumps(saved, sort_keys=True).replace(str(Path(tree).resolve()), '<TREE>').replace(tree, '<TREE>')
+        norm = normalize_tree(json.dumps(saved, sort_keys=True), tree)
         print('KEYS', mod, saved['depHash'], sha(norm), saved['remote']['action'])
 
 
@@ -238,11 +242,21 @@ def mappings(seed, tree, seed_cache, cache, *modules):
 
 def saved_artifacts(cache, tree, *specs):
     artifacts = Path(cache) / 'artifacts'
-    actual = {digest(p.read_bytes()) for p in artifacts.rglob('*') if p.is_file()}
+    olean_parts = ('olean', 'olean.server', 'olean.private')
+    output_keys = {'ilean': 'i', 'ir.sig': 'rs', 'ir': 'r', 'c': 'c', 'bc': 'b',
+                   'usage': 'u', 'resolved': 'v'}
     for spec in specs:
         mod, ext = spec.split(':')
-        expected = trace(tree, mod)['remote']['outputs'][ext]['digest']
-        assert expected in actual, (spec, artifacts)
+        saved = trace(tree, mod)
+        outputs = saved['outputs']
+        if ext in olean_parts:
+            descr = outputs['o'][olean_parts.index(ext)]
+        else:
+            descr = outputs[output_keys[ext]]
+        path = artifacts / descr
+        expected = saved['remote']['outputs'][ext]['digest']
+        actual = digest(path.read_bytes())
+        assert actual == expected, (spec, path, expected, actual)
 
 
 def cutoff(tree, parts, *modules):
