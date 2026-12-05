@@ -127,8 +127,12 @@ k9() {
   compare_fresh T.A
 }
 
+imports_edit_followup() {
+  replace_once T/B.lean '-- tan' $'-- tan\n-- pad'
+}
+
 imports_edit() {
-  local used=$1
+  local edit=$1
   keep_fixture
   printf '%s\n' '/-! LINUX-2676: A used and an unused input. -/' 'def fromC := 3' 'def spare := 0' > T/C.lean
   { echo 'import T.C'; cat T/B.lean; } > T/B.tmp
@@ -137,27 +141,37 @@ imports_edit() {
   seed T.A
   cp "$LIB/C.olean" "$CASE/old-C.olean"
   replace_once T/B.lean '-- red' '-- tan'
-  if [[ $used == yes ]]; then
-    replace_once T/C.lean 'fromC := 3' 'fromC := 4'
-  else
-    # Change the syntax and ranges of an unused declaration, but not its
-    # digest. This isolates same-path output equality from changed usage records.
-    replace_once T/C.lean 'spare := 0' 'spare := (0)'
-  fi
+  case $edit in
+    used) replace_once T/C.lean 'fromC := 3' 'fromC := 4' ;;
+    added) printf '%s\n' 'def unusedByB := 0' >> T/C.lean ;;
+    same)
+      # The syntax and ranges change, but all of the digests stay the same.
+      replace_once T/C.lean 'spare := 0' 'spare := (0)' ;;
+  esac
   build_edit T.A
   check_action Built C
   if cmp -s "$CASE/old-C.olean" "$LIB/C.olean"; then check false; fi
-  if [[ $used == yes ]]; then
-    check_action Built
-    check_verdict 'recheck|imports changed|used digest changed'
-    check_action Built A
-    check_answer 8
-  else
-    check_keep
-    check_no_build A
-    check_answer 7
-  fi
-  compare_fresh T.A
+  case $edit in
+    used)
+      check_action Built
+      check_verdict 'recheck|imports changed|used digest changed'
+      check_action Built A
+      check_answer 8
+      compare_fresh T.A ;;
+    added)
+      check test "$BUILD_RC" = 0
+      check_action Built
+      check_verdict "imports changed: an import's provides digest changed"
+      check_no_build A
+      check_answer 7
+      # A can still replay via the ordinary import cutoff, retaining its old import digests.
+      compare_fresh --repeat-import-cutoff imports_edit_followup T.A ;;
+    same)
+      check_keep
+      check_no_build A
+      check_answer 7
+      compare_fresh T.A ;;
+  esac
 }
 
 k12() {
@@ -233,7 +247,7 @@ k15() {
   build_edit T.A
   check_keep
   check_no_build A
-  local input local_hash
+  local input local_hash mod restored
   input=$(json_field depHash < "$LIB/B.trace")
   local_hash=$(json_field localHash < "$LIB/B.trace")
   check test -s "$LAKE_CACHE_DIR/outputs/test/$input.json"
@@ -245,7 +259,9 @@ k15() {
   build_edit T.A
   check test "$BUILD_RC" = 0
   for mod in A B; do
-    check grep -Fx -- "trace: restored artifact from cache to: $PWD/$LIB/$mod.olean" "$CASE/edit.log"
+    restored="$PWD/$LIB/$mod.olean"
+    if [[ $OS == Windows_NT ]]; then restored=$(cygpath -w "$restored"); fi
+    check grep -Fx -- "trace: restored artifact from cache to: $restored" "$CASE/edit.log"
     check_no_build "$mod"
     check test -s "$LIB/$mod.olean"
   done
@@ -296,7 +312,7 @@ LEAN
   wait "$pid" || status=$?
   cat "$CASE/race.log"
   check test "$status" = 1
-  check match_text 'T/B.lean: source file was modified during the build' "$CASE/race.log"
+  check match_pat 'T[/\\]B\.lean: source file was modified during the build' "$CASE/race.log"
   check test ! -e "$LIB/B.usekey"
   if usepack_has "$LIB/B.usepack" k; then check false; fi
   build_edit T.A
@@ -336,6 +352,101 @@ removed_comment() {
   compare_fresh T.A
 }
 
+# Run a fixture hook after real Lean writes B's sidecars, before Lake reads them.
+wrap_lean() {
+  local sysroot
+  sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
+  export SOURCE_KEEP_REAL_LEAN="$sysroot/bin/lean" PYTHON
+  export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$CASE/sysroot"
+  mkdir -p "$LEAN_SYSROOT/bin"
+  ln -s "$sysroot/lib" "$LEAN_SYSROOT/lib"
+  cat > "$LEAN_SYSROOT/bin/lean" <<'BASH'
+#!/usr/bin/env bash
+if [[ -n ${SOURCE_KEEP_AFTER_COMPILE:-} ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --usage=*/T/B.usage)
+        "$SOURCE_KEEP_REAL_LEAN" "$@" || exit $?
+        exec "$PYTHON" "$SOURCE_KEEP_AFTER_COMPILE" "${arg#--usage=}"
+        ;;
+    esac
+  done
+fi
+exec "$SOURCE_KEEP_REAL_LEAN" "$@"
+BASH
+  chmod +x "$LEAN_SYSROOT/bin/lean"
+}
+
+mismatched_mask() {
+  keep_fixture
+  wrap_lean
+  # Change only Lean's recorded mask before Lake binds the actual .usage bytes to the key.
+  cat > "$CASE/wrong-mask.py" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+data = path.read_bytes()
+mask = json.loads(data)['source']['mask'].encode()
+assert len(mask) == 32
+wrong = (b'1' if mask[:1] == b'0' else b'0') + mask[1:]
+field = b'"mask":"' + mask + b'"'
+assert data.count(field) == 1
+path.write_bytes(data.replace(field, b'"mask":"' + wrong + b'"', 1))
+PY
+  SOURCE_KEEP_AFTER_COMPILE="$CASE/wrong-mask.py" seed T.A
+  read_record "$LIB/B" u usage > "$CASE/masked.usage"
+  read_record "$LIB/B" k usekey > "$CASE/masked.usekey"
+  check "$PYTHON" - "$CASE" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+usage = (root / 'masked.usage').read_bytes()
+key = json.loads((root / 'masked.usekey').read_bytes())
+assert key['usage'] == hashlib.sha256(usage).hexdigest()[:32]
+assert 'smask' not in key
+PY
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Built
+  check_verdict no-record
+  check_no_build A
+  check_answer 7
+  compare_fresh T.A
+}
+
+changed_mtime() {
+  keep_fixture
+  if [[ $OS == Windows_NT ]]; then
+    # Lean cannot run the shell wrapper as an executable on Windows.
+    printf '%s\n' '#eval IO.FS.writeBinFile "T/B.lean" ⟨#[255]⟩' >> T/B.lean
+    touch -t 200001010000 T/B.lean
+    build_edit T.A
+  else
+    wrap_lean
+    # The compiler succeeded; a subsequent rewrite with a known new mtime must discard its outputs.
+    cat > "$CASE/bad-source.py" <<'PY'
+import os
+from pathlib import Path
+
+path = Path('T/B.lean')
+old = path.stat()
+path.write_bytes(b'\xff')
+os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 5_000_000_000))
+PY
+    SOURCE_KEEP_AFTER_COMPILE="$CASE/bad-source.py" build_edit T.A
+  fi
+  check test "$BUILD_RC" = 1
+  check match_pat 'T[/\\]B\.lean: source file was modified during the build; its outputs were discarded' "$CASE/edit.log"
+  check test ! -e "$LIB/B.olean"
+  check test ! -e "$LIB/B.usepack"
+}
+
 run_row K-1 k1_or_k2
 run_row K-2 k1_or_k2
 run_row K-3 trivia_edit '/- a /- red -/ b -/' '/- a /- tan -/ b -/'
@@ -346,14 +457,17 @@ run_row K-7-spaces length_edit 'def first := 3   ' 'def first := 3'
 run_row K-7-blank length_edit '-- red' $'-- red\n'
 run_row K-8 k8
 run_row K-9 k9
-run_row K-10 imports_edit no
-run_row K-11 imports_edit yes
+run_row K-10 imports_edit same
+run_row K-11 imports_edit used
 run_row K-12 k12
 run_row K-13 k13
-run_row K-14 k14
+run_stamp_row K-14 k14
 run_row K-15 k15
 run_row K-16 trivia_edit '-- red' '-- tan'
 run_row K-17 k17
 run_row K-18 k18
 run_row removed-comment removed_comment
+run_row added-import-provides imports_edit added
+run_stamp_row mismatched-mask mismatched_mask
+run_row changed-mtime changed_mtime
 finish_rows

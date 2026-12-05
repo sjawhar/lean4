@@ -207,10 +207,17 @@ extern "C" LEAN_EXPORT void lean_source_watch_note_utf8(b_lean_obj_arg source, s
     lean_source_watch_note_range_cold(source, i, i + (width <= limit - i ? width : 1));
 }
 
-void source_watch_note_reason(source_watch_reason reason) {
-    if (!lean_source_watch_target()) return;
+static void note_reason(source_watch_reason reason) {
     std::lock_guard lock(g_watch_mutex);
     if (g_bitmap) g_flags |= reason_bit(reason);
+}
+
+void source_watch_note_reason(source_watch_reason reason) {
+    if (lean_source_watch_target()) note_reason(reason);
+}
+
+extern "C" LEAN_EXPORT void lean_source_watch_note_opaque_cold() {
+    note_reason(source_watch_reason::opaque_library);
 }
 
 void source_watch_note_compacted(b_lean_obj_arg source) {

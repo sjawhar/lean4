@@ -1088,6 +1088,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
     DWORD retval = GetFinalPathNameByHandle(handle, buffer, BufferSize, 0);
     CloseHandle(handle);
     if (retval == 0 || retval > BufferSize) {
+        source_watch_note_path(fname);
         return io_result_mk_ok(filename);
     } else {
         dec_ref(filename);
@@ -1107,12 +1108,14 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
         if (strlen(res) >= 2 && res[1] == ':') {
             res[0] = tolower(res[0]);
         }
+        source_watch_note_path(res);
         return io_result_mk_ok(mk_string(res));
     }
 #else
     char buffer[PATH_MAX];
     char * tmp = realpath(fname, buffer);
     if (tmp) {
+        source_watch_note_path(tmp);
         obj_res s = mk_string(tmp);
         dec_ref(filename);
         return io_result_mk_ok(s);

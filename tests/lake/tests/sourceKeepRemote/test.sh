@@ -6,7 +6,7 @@ source "$REMOTE_DIR/usage-cutoff.sh"
 export LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
 
 service_edit() {
-  local edit=$1
+  local edit=$1 targets
   W="$CASE"
   export LAKE_CACHE_DIR="$CASE/cache" FAKE_CAS="$CASE/cas"
   keep_fixture
@@ -26,7 +26,8 @@ service_edit() {
     cached) match_text 'cached T.B' <(remote_results seed) ;;
     remote)
       match_text 'executed T.B' <(remote_results seed)
-      test "$(run_targets seed | grep -cxF 'T.B')" = 1
+      targets=$(run_targets seed)
+      test "$(grep -cxF 'T.B' <<< "$targets")" = 1
       read_record "$LIB/B" u usage > "$CASE/seed.usage"
       test -s "$CASE/seed.usage" ;;
   esac
@@ -58,13 +59,13 @@ service_edit() {
       check match_text 'B-log: seven' "$CASE/edit.log" ;;
   esac
   # Read the complete list: duplicates and unexpected importer actions fail.
-  check test "$(run_targets edit)" = "$expected"
+  check test_cmd_eq "$expected" run_targets edit
   # Rebuild through the same service route, but not through the fake's action cache.
   LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$CASE/fresh.requests" FAKE_CAS="$CASE/fresh-cas" compare_fresh T.A
 }
 
-run_row SR-1 service_edit cached
+run_stamp_row SR-1 service_edit cached
 run_row SR-2 service_edit length
-run_row SR-3 service_edit remote
+run_stamp_row SR-3 service_edit remote
 run_row SR-4 service_edit disabled
 finish_rows

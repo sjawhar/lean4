@@ -20,8 +20,8 @@ for row in script.with_name('source_watch_sites.tsv').read_text().splitlines():
 access = re.compile(r'\b(?:lean_string_cstr(?:_raw)?|string_cstr|lean_string_data)\s*\(|\bm_data\b')
 # ShareCommon also reads string storage as part of an untyped object body.
 body_read = re.compile(r'\b(?:memcmp|hash_str)\(.*reinterpret_cast<.*header_sz')
-# These are typed array, scalar array, external or internal workspace fields, not strings.
-not_string = re.compile(r'\b(?:lean_to_array|lean_to_sarray|lean_to_external)\([^)]*\)->m_data')
+# Ignore only the field on known non-string receivers.
+not_string = re.compile(r'(\b(?:lean_to_array|lean_to_sarray|lean_to_external)\([^)]*\))->m_data\b')
 paths = [source / 'include/lean/lean.h']
 for tree in ('runtime', 'library'):
     paths.extend(p for p in (source / tree).rglob('*') if p.suffix in {'.c', '.cc', '.cpp', '.h', '.hpp'})
@@ -32,9 +32,8 @@ for path in sorted(paths):
     for number, line in enumerate(path.read_text().splitlines(), 1):
         code = line.strip()
         reads_body = rel == 'runtime/sharecommon.cpp' and body_read.search(code)
-        if not (access.search(code) or reads_body) or code.startswith(('//', '*', '/*')):
-            continue
-        if 'm_data' in code and not_string.search(code) and not re.search(r'\blean_to_string\(', code):
+        detection = not_string.sub(r'\1', code)
+        if code.startswith(('//', '*', '/*')) or not (access.search(detection) or reads_body):
             continue
         entries = [(kind, reason) for target, kind, reason, pat in rows if rel == target and pat.fullmatch(code)]
         if len(entries) != 1:

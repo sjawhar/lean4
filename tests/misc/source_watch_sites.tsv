@@ -12,7 +12,9 @@ include/lean/lean.h	range	Fast get and next paths record the bytes they access	c
 include/lean/lean.h	range	Fast unboxed byte accessor	return \(uint8_t\)lean_string_cstr_raw\(s\)\[i\];
 include/lean/lean.h	not-input	Other object types have a field with the same name	(?:lean_object \*|uint8_t|void \*)\s+m_data(?:\[\])?;
 include/lean/lean.h	not-input	Operations on external objects, not string storage	o(?:_new)?->m_data\s*=\s*data;
+runtime/compact.cpp	not-input	Copies scalar array storage, not string bytes	memcpy\(new_o->m_data, lean_to_sarray\(o\)->m_data, elem_sz\*sz\);
 runtime/compact.cpp	whole	The compactor records the bytes and sets the compacted reason	memcpy\(new_o->m_data, lean_to_string\(o\)->m_data, sz\);
+runtime/sharecommon.cpp	not-input	Copies scalar array storage, not string bytes	memcpy\(new_a->m_data, lean_to_sarray\(a\)->m_data, elem_sz\*sz\);
 runtime/sharecommon.cpp	whole	The sharing pass copies string bytes into new storage	memcpy\(new_a->m_data, lean_to_string\(a\)->m_data, sz\);
 runtime/sharecommon.cpp	whole	Generic comparison includes all bytes of strings with matching size and tag	return memcmp\(reinterpret_cast<char\*>\(o1\) \+ header_sz, reinterpret_cast<char\*>\(o2\) \+ header_sz, sz1 - header_sz\) == 0;
 runtime/sharecommon.cpp	whole	Generic hashing includes all string bytes	return hash_str\(sz - header_sz, reinterpret_cast<unsigned char const \*>\(o\) \+ header_sz, init\);

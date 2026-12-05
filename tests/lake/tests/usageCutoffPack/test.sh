@@ -165,12 +165,13 @@ for damage in flip cut huge big; do
   usepack_alone "$t/$OUT/C"
 done
 
-# (d) A pack whose `.usekey` is valid and whose `.usage` is not the one the key records (another JSON text, under a
-# header that records its digest): the pack reads as a pack, and the cutoff does not take that `.usage`, as it did not
-# take a `.usage` file the key did not record. After the proof edit, `P.C` compiles, with no warning.
+# (d) Refresh the pack header after adding a newline to `.usage`, but keep the
+# `.usekey` that binds the original bytes. The pack and usage JSON are still
+# valid; after the proof edit, `P.C` compiles without a warning.
 mkpkg stale
 test_run -d stale build P.C
-printf '{"version":15,"noskip":false,"moduleDigest":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","providesDigest":"00000000000000000000000000000000","provides":[[],[]],"indirect":[],"digested":[],"importedClosures":[],"importedDigests":[],"own":[],"used":[[[true],[]]],"resolvedAll":false,"resolvedDigest":"00000000000000000000000000000000","extra":[],"source":null,"specKeys":[],"specLookups":[]}' > stale.usage
+usepack_part "stale/$OUT/C.usepack" u > stale.usage
+printf '\n' >> stale.usage
 test_cmd usepack_set "stale/$OUT/C.usepack" u stale.usage
 test_cmd_out '"version":15' usepack_part "stale/$OUT/C.usepack" u
 rebuilds_c stale

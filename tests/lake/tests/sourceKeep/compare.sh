@@ -41,6 +41,14 @@ run_row() {
   if ((status)); then FAILURES+=("$name:$status"); fi
 }
 FAILURES=()
+run_stamp_row() {
+  if [[ $OS == Windows_NT ]]; then
+    echo "SKIP $1: source stamps are unavailable on Windows"
+  else
+    run_row "$@"
+  fi
+}
+
 finish_rows() {
   if ((${#FAILURES[@]})); then
     printf 'Failed rows (1: assertion, 2: invalid fixture): %s\n' "${FAILURES[*]}"
@@ -79,12 +87,18 @@ check_no_build() {
 
 check_verdict() {
   local reason=$1
-  if [[ $BASELINE != 1 ]]; then
+  if [[ $BASELINE != 1 && $OS != Windows_NT ]]; then
     check match_pat "source keep: decision T\\.B (${reason})([[:space:]:),]|$)" "$CASE/edit.log"
   fi
 }
 
 check_keep() {
+  # Windows has no source stamp, so an equal-width edit must compile the module.
+  if [[ $OS == Windows_NT ]]; then
+    check test "$BUILD_RC" = 0
+    check_action Built
+    return
+  fi
   if [[ $BASELINE == 1 && $BUILD_RC == 0 ]] && grep -qE 'Built T\.B([ :()]|$)' "$CASE/edit.log"; then
     echo "EXPECTED BASELINE FAILURE $ROW: T.B built instead of replaying"
     BASELINE_MISSES=1
@@ -241,7 +255,7 @@ compare_outputs() {
   done < <(for f in "${roots[@]}"; do
     if [[ -d $f ]]; then
       (cd "$f" && find . -type f \( -name '*.olean' -o -name '*.olean.private' -o -name '*.olean.server' \
-        -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \))
+        -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' -o -name '*.bc' \))
     fi
   done | LC_ALL=C sort -u)
   if [[ ! -d $fresh/lib/lean ]]; then return 0; fi

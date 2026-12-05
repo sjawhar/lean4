@@ -27,6 +27,7 @@ import Lean.Util.CollectAxioms
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
 import Init.Data.String.Iterate
+import Init.While
 public section
 
 /-!
@@ -1028,10 +1029,57 @@ unparsed tail. If `whole` is nonempty, the source is not eligible for replay. -/
 structure SourceRecord where
   bytes : Nat
   comments : Array SourceComment
+  /-- Digest of the compile input after masking its unread bytes (`SourceRecord.mask`), if eligible for reuse. -/
+  mask? : Option Digest := none
   reads : Array (Nat × Nat)
   tail : Nat
   whole : Array String
-  deriving Repr, ToJson, FromJson
+  deriving BEq, ToJson, FromJson
+
+/-- The reason for rejecting source reuse when a compile read outside the ranges it could record. -/
+def SourceRecord.wholeReason? (record : SourceRecord) : Option String :=
+  if record.whole.isEmpty then none else some s!"whole: {", ".intercalate record.whole.toList}"
+
+/--
+Hashes normalized source text after replacing unread code points in the recorded comments and unparsed tail
+with their classes. A newline stays a newline and every other unread code point becomes a marker of its
+UTF-8 width (which also determines its UTF-16 width). A code point any read touches is retained in full.
+
+Returns an error for a whole-source read, a different byte length, or invalid ranges.
+-/
+def SourceRecord.mask (record : SourceRecord) (source : String) : Except String Digest := do
+  if let some reason := record.wholeReason? then throw reason
+  unless record.bytes == source.utf8ByteSize do throw "length"
+  unless record.tail ≤ record.bytes do throw "no-record"
+  let mut readEnd := 0
+  for (first, last) in record.reads do
+    unless readEnd ≤ first && first < last && last ≤ record.bytes do throw "no-record"
+    readEnd := last
+  let mut bytes := source.toUTF8
+  let mut read := 0
+  let mut previous := 0
+  -- the comment runs in source order, then the unparsed tail
+  for k in [0:record.comments.size + 1] do
+    let run := record.comments[k]?
+    if let some c := run then
+      unless c.start < c.stop && c.stop ≤ record.tail do throw "no-record"
+    let start := run.map (·.start) |>.getD record.tail
+    let stop := run.map (·.stop) |>.getD record.bytes
+    unless previous ≤ start do throw "no-record"
+    previous := stop
+    let mut i := start
+    while i < stop do
+      -- a position inside a code point would read as the default character
+      unless bytes[i]! &&& 0xc0 != 0x80 do throw "no-record"
+      let c := (⟨i⟩ : String.Pos.Raw).get source
+      let width := c.utf8Size
+      unless i + width ≤ stop do throw "no-record"
+      while record.reads[read]?.any (·.2 ≤ i) do read := read + 1
+      unless record.reads[read]?.any (·.1 < i + width) do
+        bytes := bytes.set! i (if c == '\n' then '\n'.toUInt8 else width.toUInt8)
+        for j in [i + 1 : i + width] do bytes := bytes.set! j 0
+      i := i + width
+  return Digest.ofBytes bytes
 
 /-- Starts an isolated source watch for runtime tests. Cannot replace an active frontend watch. -/
 @[extern "lean_source_watch_start"]

@@ -365,7 +365,8 @@ where
     return out.push (start, stop)
 
 private def finishSourceRecord (stop : Array (Nat × Nat) → IO (ByteArray × UInt32))
-    (bytes : Nat) (incrLoaded : Bool) (trace : Option SourceTrace) : IO ModuleUsage.SourceRecord := do
+    (source : String) (incrLoaded : Bool) (trace : Option SourceTrace) : IO ModuleUsage.SourceRecord := do
+  let bytes := source.utf8ByteSize
   let evidence := trace.bind fun t => t.tail?.map fun tail => (t.comments.reverse.toArray, tail)
   let (comments, tail) := evidence.getD (#[], bytes)
   let ranges := comments.map fun c => (c.start, c.stop)
@@ -383,7 +384,9 @@ private def finishSourceRecord (stop : Array (Nat × Nat) → IO (ByteArray × U
     if bitmap.size == (bytes + 7) / 8 then sourceReadRuns bitmap (ranges.push (tail, bytes))
     else #[]
   if bitmap.size != (bytes + 7) / 8 then whole := whole.push "incomplete read bitmap"
-  return { bytes, comments, reads, tail, whole }
+  let record : ModuleUsage.SourceRecord := { bytes, comments, reads, tail, whole }
+  -- Compute the digest after stopping the watch so these reads do not become evidence.
+  return if whole.isEmpty then { record with mask? := (record.mask source).toOption } else record
 
 private def withFrontendSourceWatch (ctx : Parser.InputContext) (enabled : Bool)
     (act : (Array (Nat × Nat) → IO (ByteArray × UInt32)) → IO α) : IO α := do
@@ -591,8 +594,7 @@ def runFrontend
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
     let lookups ← lookedUpSpecKeys
     let trace ← trace?.elim (pure none) (·.get)
-    let source ← finishSourceRecord stopWatch inputCtx.inputString.utf8ByteSize
-      incrLoadFileName?.isSome trace
+    let source ← finishSourceRecord stopWatch inputCtx.inputString incrLoadFileName?.isSome trace
     ModuleUsage.writeUsage env nodes own closure provides indirect used lookups
       (incrLoaded := incrLoadFileName?.isSome) usageFileName (source := some source)
 

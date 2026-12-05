@@ -116,7 +116,7 @@ reader_edit() {
     include-str)
       observe "$CASE/old.obs"
       test "$(cat "$CASE/old.obs")" = false ;;
-    read-file|spawn) match_pat '^info: T/B\.lean:.*false' "$CASE/seed.log" ;;
+    read-file|spawn) match_pat '^info: T[/\\]B\.lean:.*false' "$CASE/seed.log" ;;
     compact)
       observe "$CASE/old.obs"
       test "$(cat "$CASE/old.obs")" = '(3 /- red -/ + 4)' ;;
@@ -144,7 +144,7 @@ reader_edit() {
   case $item in
     deprecated-import) check match_text 'deprecated-import reader' "$CASE/edit.log" ;;
     message) check match_text 'read-message: (3 /- tan -/ + 4)' "$CASE/edit.log" ;;
-    read-file|spawn) check match_pat '^info: T/B\.lean:.*true' "$CASE/edit.log" ;;
+    read-file|spawn) check match_pat '^info: T[/\\]B\.lean:.*true' "$CASE/edit.log" ;;
   esac
   if [[ $item == register-try ]]; then
     compare_fresh --repeat-import-cutoff register_try_followup T.A

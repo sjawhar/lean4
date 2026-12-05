@@ -365,7 +365,7 @@ structure SetupImportsResult where
   importArts : NameMap ImportArtifacts := {}
   /-- Lean plugins to load as part of the environment setup. -/
   plugins : Array Plugin := #[]
-  /-- Frontend plugin loader when setup provides native source-read provenance. -/
+  /-- Custom plugin loads run before `plugins`, in the same import scope. -/
   loadPlugins? : Option (IO Unit) := none
 
 /--
@@ -642,17 +642,11 @@ where
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
       let (headerEnv, msgLog) ← try
-        if let some loadPlugins := setup.loadPlugins? then
-          -- Importing sets the flags plugin initializers see, then clears them.
-          -- The module import that follows still needs the caller's initializer flag.
-          unless setup.imports.any (·.module.isAnonymous) do
-            let runInitializers ← isInitializerExecutionEnabled
-            withImporting loadPlugins
-            if runInitializers then unsafe enableInitializersExecution
         Elab.processHeaderCore (leakEnv := true)
           stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
           setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
           (headerStx? := stx) (origHeaderStx? := origStx)
+          (loadPlugins? := setup.loadPlugins?)
       catch e =>
         let env ← mkEmptyEnvironment
         let msg : Message := {

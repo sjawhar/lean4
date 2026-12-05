@@ -66,6 +66,15 @@ position_edit() {
     check_action Building
     check match_text 'fixture:' "$CASE/edit.log"
     check_verdict length
+  elif [[ $item == idbg ]]; then
+    # elabIdbgCore resolves its own source path to compute the debugger site ID,
+    # which marks the whole file as read.
+    check test "$BUILD_RC" = 0
+    check_action Built
+    check_verdict 'whole: own file'
+    if [[ $edit == a || $edit == b ]]; then
+      check_no_build I
+    fi
   else
     check test "$BUILD_RC" = 0
     if [[ $edit == b ]]; then
@@ -85,7 +94,7 @@ position_edit() {
   fi
   compare_fresh T.I
   if [[ $item == guard && $edit == a ]]; then
-    check match_pat '^error: T/B\.lean:[0-9]+:[0-9]+: ' "$CASE/fresh.log"
+    check match_pat '^error: T[/\\]B\.lean:[0-9]+:[0-9]+: ' "$CASE/fresh.log"
   fi
 }
 

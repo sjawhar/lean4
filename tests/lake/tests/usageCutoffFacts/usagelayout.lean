@@ -10,16 +10,13 @@ version, and a number with a leading zero.
 -/
 open Lean Lake ModuleUsage
 
-def sameSource (a b : Option SourceRecord) : Bool :=
-  (toJson a).compress == (toJson b).compress
-
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
-    sameSource a.source? b.source?
+    a.source? == b.source?
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -83,8 +80,8 @@ def Gen.pairs (g : Gen) (k : Nat) : Array (Name × Digest) × Gen := Id.run do
   return (out, g)
 
 /-- The source record of a compile that watched its source: none for every third seed, else runs that cover the
-openers Lean records (`line` always, and `block` or `whitespace` by the seed's parity, which no seed without a record
-rules out), with reads inside them, and, for every fifth, a reason that rules the source out. -/
+openers Lean records (`line` always, and `block` or `whitespace` by the seed's parity), with reads inside them and a
+masked digest. Every fifth seed instead gives a reason that rules the source out. -/
 def sourceOf (seed : UInt64) : Option SourceRecord :=
   if seed % 3 == 0 then none else
   let k := seed.toNat % 3
@@ -93,6 +90,7 @@ def sourceOf (seed : UInt64) : Option SourceRecord :=
     comments := #[
       {start := 12, stop := 19, opener := .line},
       {start := 40, stop := 57, opener := if seed % 2 == 0 then .block else .whitespace}]
+    mask? := if seed % 5 == 0 then none else some (Gen.digest ⟨seed⟩).1
     reads := #[(13, 15), (44, 45)]
     tail := 120
     whole := if seed % 5 == 0 then #["incomplete read bitmap", "incremental load"] else #[]

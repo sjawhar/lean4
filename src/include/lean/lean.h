@@ -1453,6 +1453,7 @@ static inline lean_object * lean_source_watch_target(void) {
 #endif
 LEAN_EXPORT void lean_source_watch_note_range_cold(b_lean_obj_arg s, size_t begin, size_t end);
 LEAN_EXPORT void lean_source_watch_note_utf8(b_lean_obj_arg s, size_t i, size_t limit, unsigned char c);
+LEAN_EXPORT void lean_source_watch_note_opaque_cold(void);
 
 static inline bool lean_source_watch_matches(b_lean_obj_arg s) {
     return LEAN_UNLIKELY(lean_source_watch_target() == s);
@@ -1462,6 +1463,11 @@ static inline void lean_source_watch_note_range(b_lean_obj_arg s, size_t begin, 
 }
 static inline void lean_source_watch_note_whole(b_lean_obj_arg s) {
     lean_source_watch_note_range(s, 0, SIZE_MAX);
+}
+
+/* Opaque native code can observe any part of the source, not just its arguments. */
+static inline void lean_source_watch_note_opaque(void) {
+    if (LEAN_UNLIKELY(lean_source_watch_target() != NULL)) lean_source_watch_note_opaque_cold();
 }
 
 /* Use the raw address when the caller records the exact interval itself. */

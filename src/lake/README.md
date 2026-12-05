@@ -793,6 +793,16 @@ In a build that uses the service, a module with no service record goes to the se
 
 Outputs with no mark, such as those that an unpack with `LAKE_REMOTE_EXEC` unset left, follow the rules of other outputs with no service record (see [Inputs of Service Actions](#inputs-of-service-actions)). With the cutoff off, Lake replays or restores them as `local-cache` with `null`, as it does a tree that an earlier release wrote, and promotes them when an action of an importer needs them. With the cutoff on, a build that uses the service sends them to the service.
 
+## Usage Cutoff
+
+With `LAKE_USAGE_CUTOFF=1`, Lake can skip recompiling a module when its imports change but the parts it uses do not. In a local build, it can also reuse a module's outputs after an edit to its own source. The cutoff is off by default.
+
+For example, replacing a word in a comment on its own line can reuse the outputs if the replacement has the same byte length and the compiler did not read the changed bytes. Lake checks the new text against the previous compile's record. It requires the same token bytes and offsets, the same endpoints and opener for each recorded run of comments and whitespace, and the same line breaks. Changed characters must keep their UTF-8 byte width. A documentation comment is a token: changing it requires a compile. Adding a line or moving a token also requires a compile.
+
+Before reusing a module after a source edit, Lake checks that the import digests in the previous compile's record still match. Lake compiles as usual when it cannot verify the record or outputs, when the file system gives no source stamp, or when the compiler could read the source without recording individual bytes. For example, loading a shared library whose code Lake cannot verify, executing an inline C expression, or opening or resolving the source file directly rules out this reuse. An eligible edit updates the existing trace and usage key under the new input hashes; it does not rewrite the compiler's outputs.
+
+To see the source decision, first build with `LAKE_USAGE_CUTOFF=1 lake build`. Edit a comment, then run `LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1 lake build -v`. A reuse prints `source keep: decision <module> kept` and reports the module as `Replayed`. If Lake checks a source edit and rejects reuse, it prints the reason, such as `no-record`, `length`, `changed retained bytes`, `relex at <byte>` (the comment scanner found a different end or opener), or `whole: <reason>` (the compile could not record individual reads). Lake can also compile without a source-decision line, for example when no previous trace or source stamp is available.
+
 ## Building and Running Lake from the Source
 
 If you already have a Lean installation with `lake` packaged with it, you can build a new `lake` by just running `lake build`.

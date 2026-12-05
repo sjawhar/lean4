@@ -55,9 +55,9 @@ comment_error() {
   check_action Building
   check_no_build A
   check_verdict 'relex at [0-9]+|changed retained bytes'
-  check match_pat '^error: T/B\.lean:[0-9]+:[0-9]+: .*unterminated comment' "$CASE/edit.log"
+  check match_pat '^error: T[/\\]B\.lean:[0-9]+:[0-9]+: .*unterminated comment' "$CASE/edit.log"
   compare_fresh T.A
-  check match_pat '^error: T/B\.lean:[0-9]+:[0-9]+: .*unterminated comment' "$CASE/fresh.log"
+  check match_pat '^error: T[/\\]B\.lean:[0-9]+:[0-9]+: .*unterminated comment' "$CASE/fresh.log"
 }
 
 trivia_macro() {
@@ -106,12 +106,8 @@ LEAN
 
 exit_edit() {
   fixture t
-  cat > T/B.lean <<'LEAN'
-/-! LINUX-2676: A stripping regex can confuse string data, comments and `#exit`. -/
-def s := "/-"
--- exit 
-def t := "-/"
-LEAN
+  printf '%s\n' '/-! LINUX-2676: A stripping regex can confuse string data, comments and `#exit`. -/' \
+    'def s := "/-"' '-- exit ' 'def t := "-/"' > T/B.lean
   seed T.A
   observe_value '-/' "$CASE/seed.obs"
   replace_once T/B.lean '-- exit ' '#exit   '
@@ -120,9 +116,9 @@ LEAN
   check_action Building A
   check test "$BUILD_RC" = 1
   check_verdict 'relex at [0-9]+|changed retained bytes'
-  check match_pat '^error: T/A\.lean:[0-9]+:[0-9]+: [Uu]nknown identifier .*t' "$CASE/edit.log"
+  check match_pat '^error: T[/\\]A\.lean:[0-9]+:[0-9]+: [Uu]nknown identifier .*t' "$CASE/edit.log"
   compare_fresh T.A
-  check match_pat '^error: T/A\.lean:[0-9]+:[0-9]+: [Uu]nknown identifier .*t' "$CASE/fresh.log"
+  check match_pat '^error: T[/\\]A\.lean:[0-9]+:[0-9]+: [Uu]nknown identifier .*t' "$CASE/fresh.log"
 }
 
 doc_read() {
@@ -169,7 +165,7 @@ header_reader() {
   build_edit T.A
   check_action Built
   check_verdict 'changed retained bytes'
-  check match_pat '^warning: T/B\.lean:[0-9]+:[0-9]+: source-keep deprecation marker$' "$CASE/edit.log"
+  check match_pat '^warning: T[/\\]B\.lean:[0-9]+:[0-9]+: source-keep deprecation marker$' "$CASE/edit.log"
   check_no_build A
   check observe_value 7 "$CASE/value.obs"
   compare_fresh T.A
@@ -203,6 +199,72 @@ LEAN
   compare_fresh T.A
 }
 
+realpath_reader() {
+  local size
+  # The watch must identify the resolved file, not just the path passed to Lean.
+  fixture s
+  cat > red.lean <<'LEAN'
+-- red
+import Lean
+/-! LINUX-2676: Save the canonical target of a symlink to this source. -/
+open Lean Elab Term in
+elab "target%" : term => do
+  let file ← IO.FS.realPath "source-alias"
+  return mkStrLit (file.fileStem.getD "")
+def s := target%
+LEAN
+  ln -s ../red.lean T/B.lean
+  ln -s T/B.lean source-alias
+  size=$(wc -c < T/B.lean)
+  seed T.A
+  observe_value red "$CASE/seed.obs"
+  # The service can reject symlinked source before it reaches a source verdict.
+  # Check the compile's observation directly, regardless of Lake's stamp policy.
+  read_record "$LIB/B" u usage > "$CASE/seed.usage"
+  check "$PYTHON" - "$CASE/seed.usage" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+record = json.loads(Path(sys.argv[1]).read_text())
+assert 'own file' in record['source']['whole'], record['source']
+PY
+  mv red.lean tan.lean
+  replace_once tan.lean '-- red' '-- tan'
+  ln -sfn ../tan.lean T/B.lean
+  test "$(wc -c < T/B.lean)" = "$size"
+  build_edit T.A
+  check_action Built
+  check_action Built A
+  check test "$BUILD_RC" = 0
+  check observe_value tan "$CASE/value.obs"
+  compare_fresh T.A
+}
+
+plugin_error() {
+  local plain_rc=0 watched_rc=0
+  printf '%s\n' '/-! LINUX-2676: Report plugin errors and module name errors together. -/' > T/B.lean
+  "$LAKE" setup-file T/B.lean > setup.json
+  "$PYTHON" - setup.json <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+setup = json.loads(path.read_text())
+setup.update(name='CON', plugins=['missing-plugin'], sourceWatchLibraries=['missing-plugin'])
+path.write_text(json.dumps(setup))
+PY
+  # Only the watched run selects the recorded loader.
+  "$LAKE" env lean --setup=setup.json T/B.lean > "$CASE/plain.log" 2>&1 || plain_rc=$?
+  "$LAKE" env lean --setup=setup.json --usage=B.usage T/B.lean > "$CASE/watch.log" 2>&1 || watched_rc=$?
+  check test "$plain_rc" = 1
+  check test "$watched_rc" = "$plain_rc"
+  check match_text 'file: missing-plugin' "$CASE/plain.log"
+  check match_text "module name 'CON' is not portable" "$CASE/plain.log"
+  check diff -u "$CASE/plain.log" "$CASE/watch.log"
+}
+
 # The setup's `sourceWatchLibraries` against the libraries the setup loads (`plugins`, then `dynlibs`): with `all`,
 # it must name every one of them, in that order; with `without-native`, every one but the precompiled library of
 # this fixture, which a C object makes opaque to Lean's source watch.
@@ -226,23 +288,39 @@ if got != want:
 PY
 }
 
-# Every row exercises a library loaded across a library boundary, not a module-local dynlib: one Lake builds from
-# Lean alone, one whose `moreLinkObjs` links a C object into it, and one whose modules a custom native facet gives a
-# C object, with no `moreLinkObjs` and no `leanc` or linker argument of the package's or the library's own.
+# Every row exercises a precompiled library across a library boundary, not a module-local dynlib.
+# The lean and inline rows use only Lake's built-in facets; the other rows link a custom C object.
 precompiled_import() {
-  local linkage=$1 size
+  local linkage=$1 size features
+  if [[ $linkage == inline ]]; then
+    features=$("$LAKE" env lean --features)
+    if [[ $features == *LLVM* ]]; then
+      echo 'Skipping inline C fixture: the LLVM emitter does not support C inline externs'
+      return 0
+    fi
+  fi
   fixture s
   case $linkage in
-    lean)
+    lean|inline)
       cat >> lakefile.toml <<'TOML'
 [[lean_lib]]
 name = "Native"
 precompileModules = true
 TOML
-      cat > Native.lean <<'LEAN'
+      if [[ $linkage == inline ]]; then
+        cat > Native.lean <<'LEAN'
+/-! LINUX-2676: An inline C expression in a library with only built-in Lake facets. -/
+@[extern c inline "#1 + 1u"]
+private opaque incrementInline : UInt32 → UInt32
+
+@[noinline] def Native.increment (n : UInt32) : UInt32 := incrementInline n
+LEAN
+      else
+        cat > Native.lean <<'LEAN'
 /-! LINUX-2676: Lake builds this precompiled library entirely from Lean. -/
 def Native.increment (n : UInt32) : UInt32 := n + 1
 LEAN
+      fi
       ;;
     c)
       rm lakefile.toml
@@ -331,18 +409,22 @@ import Native
 /-! LINUX-2676: Run the imported function during the build. -/
 def s : UInt32 := 1
 -- red
-#eval IO.println s!"native increment: {Native.increment s}"
+set_option interpreter.prefer_native true in
+#eval do
+  let _ ← IO.FS.realPath "Native.lean"
+  IO.println s!"native increment: {Native.increment s}"
 LEAN
   size=$(wc -c < T/B.lean)
-  if [[ $linkage == lean ]]; then
+  if [[ $linkage == lean || $linkage == inline ]]; then
     LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
     match_text 'Built T.B' produced.out
+    match_text 'native increment: 2' produced.out
     setup_watch .lake/build/ir/T/B.setup.json all
   fi
   seed T.A
   match_text "test_Native.$SHARED_LIB_EXT" .lake/build/ir/T/B.setup.json
   match_text 'native increment: 2' "$CASE/seed.log"
-  if [[ $linkage == lean ]]; then
+  if [[ $linkage == lean || $linkage == inline ]]; then
     check setup_watch .lake/build/ir/T/B.setup.json all
   else
     check setup_watch .lake/build/ir/T/B.setup.json without-native
@@ -376,6 +458,11 @@ run_row S-11 header_reader
 run_row S-12-lean-library precompiled_import lean
 run_row S-13-c-linked-library precompiled_import c
 run_row S-14-c-object-facet precompiled_import facet
+run_row S-15-inline-c-library precompiled_import inline
+run_row S-16-plugin-error plugin_error
 run_row R-0-metadata metadata_reader metadata
 run_row R-0-symlinkMetadata metadata_reader symlinkMetadata
+if [[ $OS != Windows_NT ]]; then
+  run_row R-0-realPath realpath_reader
+fi
 finish_rows

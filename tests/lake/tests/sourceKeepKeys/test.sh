@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # LINUX-2676 H-1: trace, input hash and local hash agree with a clean build.
-# Capture on r22's cut with the test patch applied and a built stage1 toolchain:
+# Capture on r22's cut with the test patch applied and a built non-LLVM stage1 toolchain:
 #   SOURCE_KEEP_BASELINE=1 SOURCE_KEEP_REQUESTS=/absolute/path/base-requests.jsonl \
 #     ctest --test-dir build/release/stage1 -R '^tests/lake/tests/sourceKeepKeys/test[.]sh$' -V
-# Keep the fake's unmodified request log. Ignore only the executable directory
-# and Windows' .exe suffix in argv. Compare all other arguments and output names.
+# Keep the fake's unmodified request log. Compare every argument and output name
+# except the executable directory and Windows' .exe suffix. Check LLVM's extra
+# argument pair and output separately before comparing with the non-LLVM capture.
 source ../sourceKeep/compare.sh
 BASE_REQUESTS="$PWD/base-requests.jsonl"
 
 request_shape() {
-  "$PYTHON" - "$1" <<'PY'
+  "$PYTHON" - "$1" "${2:-}" <<'PY'
 import json
 from pathlib import Path, PureWindowsPath
 import sys
 
 path = Path(sys.argv[1])
+llvm = 'LLVM' in sys.argv[2]
 runs = {}
 for line in path.read_text().splitlines():
     row = json.loads(line)
@@ -28,6 +30,12 @@ for line in path.read_text().splitlines():
     executable = PureWindowsPath(argv[0]).name
     if sys.platform in ('win32', 'cygwin', 'msys') and executable.endswith('.exe'):
         executable = executable[:-4]
+    if llvm:
+        bc = f"ir/test.0/{target.replace('.', '/')}.bc"
+        assert argv[-5:-3] == ['-b', bc], (path, target, argv)
+        assert outputs[0] == bc, (path, target, outputs)
+        argv = argv[:-5] + argv[-3:]
+        outputs = outputs[1:]
     runs[target] = {'argv': [executable, *argv[1:]], 'outputs': outputs}
 assert set(runs) == {'T.A', 'T.B'}, f'{path}: expected T.A and T.B, got {sorted(runs)}'
 print(json.dumps(runs, sort_keys=True, indent=2))
@@ -42,7 +50,9 @@ keys_requests() {
   # requested. Turn it off explicitly here so the comparison also works with #24.
   LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
   test -s "$LIB/B.olean"
-  request_shape "$FAKE_LOG" > "$CASE/current.json"
+  local features
+  features=$("$LAKE" env lean --features)
+  request_shape "$FAKE_LOG" "$features" > "$CASE/current.json"
   if [[ $BASELINE == 1 ]]; then
     case ${SOURCE_KEEP_REQUESTS:-} in
       /*) cp -- "$FAKE_LOG" "$SOURCE_KEEP_REQUESTS" ;;

@@ -2,7 +2,8 @@ import Lean
 /-! Each `ModuleUsage.usageVersion` names exactly one `.usage` format: the fields `writeUsage` writes at the current
 version must be the ones this table records for it, and no two versions in the table share a field set. A change to
 the fields must bump the version and add a row, so that two toolchains that write different formats never read each
-other's sidecars as their own. -/
+other's sidecars as their own. Also check the frontend's source evidence and masked digest. -/
+
 open Lean
 
 /-- Every `.usage` format with the top-level fields it writes. -/
@@ -76,11 +77,38 @@ private def compileUsage (dir : System.FilePath) (text : String) : IO Json := do
     ⟨tail - exitTrivia.utf8ByteSize, tail, .whitespace⟩]
   unless record.bytes == text.utf8ByteSize && record.tail == tail &&
       record.comments == expected && record.whole.isEmpty do
-    throw <| IO.userError s!"bad source evidence: {repr record}"
+    throw <| IO.userError s!"bad source evidence: {(toJson record).compress}"
   let readAt i := record.reads.any fun (a, b) => a ≤ i && i < b
   unless (List.range 13).all (fun i => readAt (probe + i)) && !readAt (probe - 1) &&
       !readAt (probe + 13) do
     throw <| IO.userError s!"alternate scan lost reads or recorded the full trivia: {repr record.reads}"
+  let some mask := record.mask? | throw <| IO.userError "watched source has no masked digest"
+  unless (record.mask text).toOption == some mask do
+    throw <| IO.userError "masked digest does not describe the normalized compile input"
+
+#eval show IO Unit from IO.FS.withTempDir fun dir => do
+  let text := "def a := 1 -- é\n#exit\nignored old\n"
+  let first ← compileUsage dir text
+  -- The frontend can read past `#exit`; the `o` is observed, but the following two letters are not.
+  let edited ← compileUsage dir "def a := 1 -- ø\n#exit\nignored oLD\n"
+  unless first.compress == edited.compress do
+    let fields ← IO.ofExcept first.getObj?
+    let changed := fields.foldl (fun acc k v => if (edited.getObjVal? k).toOption == some v then acc
+      else acc.push k) #[]
+    let firstSource ← IO.ofExcept <| first.getObjVal? "source"
+    let editedSource ← IO.ofExcept <| edited.getObjVal? "source"
+    throw <| IO.userError s!"editing unread bytes changed {changed}; source: {firstSource.compress} → {editedSource.compress}"
+  let mask (j : Json) : IO ModuleUsage.Digest := do
+    let record ← IO.ofExcept <| j.getObjValAs? ModuleUsage.SourceRecord "source"
+    let some digest := record.mask? | throw <| IO.userError "watched source has no masked digest"
+    return digest
+  let original ← mask first
+  for (what, changed) in [
+      ("command bytes", "def a := 2 -- é\n#exit\nignored old\n"),
+      ("unread character widths", "def a := 1 -- ab\n#exit\nignored old\n"),
+      ("observed tail bytes", "def a := 1 -- é\n#exit\nignored nld\n")] do
+    unless (← mask (← compileUsage dir changed)) != original do
+      throw <| IO.userError s!"masked digest did not distinguish {what}"
 
 #eval show IO Unit from do
   let old : ModuleSetup := { name := `A }

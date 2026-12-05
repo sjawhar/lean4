@@ -289,6 +289,10 @@ def source? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.SourceRecord 
   let (bytes, i) ← nat? b i
   let i ← lit? b i ",\"comments\":".toUTF8
   let (comments, i) ← arr? sourceComment? b i
+  let (mask?, i) ←
+    if let some i := lit? b i ",\"mask\":".toUTF8 then
+      (fun (mask, i) => (some mask, i)) <$> digest? b i
+    else some (none, i)
   let i ← lit? b i ",\"reads\":".toUTF8
   let (reads, i) ← arr? (pair? nat? nat?) b i
   let i ← lit? b i ",\"tail\":".toUTF8
@@ -296,7 +300,7 @@ def source? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.SourceRecord 
   let i ← lit? b i ",\"whole\":".toUTF8
   let (whole, i) ← arr? str? b i
   guard (byteAt b i == 125)
-  return (some {bytes, comments, reads, tail, whole}, i + 1)
+  return (some {bytes, comments, mask?, reads, tail, whole}, i + 1)
 
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
@@ -1918,9 +1922,12 @@ alone if the compile depended on its copy (`used` lists the name under it, as `m
 declarer, and `Module.usageVerdict` checks that copy's digest): the module provided the name then as a kernel
 constant, possibly also as a compiled name, and keeping or dropping a non-winner's provider cannot change the winner.
 A module-system module's provides are pinned by `modsysHash`, a toolchain module's by the Lean githash.
+With `requireSameProvides`, a changed digest rules out reuse even if no name's resolution changes, since a source
+keep would copy the previous `.usage` instead of recording the new digest.
 -/
 def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreSetup)
-    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
+    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts)
+    (requireSameProvides : Bool) : JobM Bool := do
   let (view, bound) ← boundKeyed hashes importArts (kept := true)
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
@@ -1936,7 +1943,7 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
     let some (_, recorded) := ds[i]?.filter (·.1 == m) | return false
     let some (_, imp) ← bound.usage? hashes importArts e | return false
     if imp.providesDigest == recorded then continue
-    if usage.resolvedAll then return false
+    if requireSameProvides || usage.resolvedAll then return false
     if table?.isNone then
       table? ← match resolvedFile? with
         | some resolvedFile => readResolvedSidecar usage resolvedFile
@@ -1995,17 +2002,18 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
   let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
   unless usage.coversClosure importArts do return none
-  -- `smask` only where the compile watched its whole source and the text is still the one the input hash covers, in
-  -- the file `recFetchInput` read: the source verdict compares a new text's masked digest with it (`Lake.SourceKeep`).
-  -- Both stamps must be present; a file system that gives none (Windows) leaves two reads indistinguishable.
+  -- The source must still match the input hash and stamp, and its mask must match the exact input Lean watched.
+  -- A file system that gives no stamp (Windows) leaves two reads indistinguishable.
   let sourceMask? ← id do
     let some source := usage.source? | return none
     unless source.whole.isEmpty && !usage.noskip do return none
+    let some recorded := source.mask? | return none
     let some stamp := presetup.srcStamp? | return none
     let text := (← IO.FS.readFile presetup.srcFile).crlfToLf
     unless Hash.ofString text == presetup.srcHash do return none
     unless (← ModuleUsage.fileStamp presetup.srcFile) == some stamp do return none
-    return (SourceKeep.mask text source).toOption
+    let .ok candidate := source.mask text | return none
+    return if candidate == recorded then some candidate else none
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts
   unless modsys == modsysBefore do return none
@@ -2058,10 +2066,9 @@ public structure SourceKeepRecords where
 Lake's source verdict for the module's new text (`text`, normalized as `Hash.ofText` reads it) against the records
 of the compile whose local-input hash is `localHash` and whose input hash is `inputHash`: the records to rebind to
 the new build (`Module.rebindSourceRecords`) where the verdict is `same`, else the reason it differs
-(`Lake.SourceKeep.check`'s, or `Lake.SourceKeep.wholeReason?`'s for a compile that read its source outside the runs
-it records, which gets no masked digest). `no-record` where the records do not describe that compile's source: no
-`.usekey` of this format version, one of another compile, a `.usage` that is not the one the key names, one of
-another toolchain, or one of a compile that watched no source.
+(`Lake.SourceKeep.check`, or `Lean.ModuleUsage.SourceRecord.wholeReason?` if the compile read outside its recorded
+runs). `no-record` where the key is missing or describes another compile, where the `.usage` is not the one the key
+names or has another format version, or where the source digests are missing or do not match.
 -/
 public def Module.sourceRecords (mod : Module) (localHash inputHash : Hash) (text : String) :
     JobM (Except String SourceKeepRecords) := do
@@ -2073,8 +2080,9 @@ public def Module.sourceRecords (mod : Module) (localHash inputHash : Hash) (tex
   let .ok (some usage) := UsageSidecar.parse? usageBytes | return noRecord
   let some source := usage.source? | return noRecord
   -- the compile's own reason comes before the key: a compile that read outside its runs has no masked digest
-  if let some reason := SourceKeep.wholeReason? source then return .error reason
+  if let some reason := source.wholeReason? then return .error reason
   let some mask := key.sourceMask? | return noRecord
+  unless source.mask? == some mask do return noRecord
   -- the `.resolved` the `.usage` names, which every compile writes, so that the keep writes one compile's records
   let some (resolved, _, _) ← readSidecarBytes? mod.resolvedFile (some usage.resolvedDigest) | return noRecord
   if let .error reason ← SourceKeep.check text source mask then return .error reason
@@ -2157,16 +2165,20 @@ The records are `files`: by default the module's own, in its build directory; th
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in
 `hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
 (`countedInFlight`).
+
+For a source keep, `sourceKeepLocalHash?` supplies the previous local hash and also requires equality of every
+recorded import provides digest (`UsageSidecar.resolvedUnchanged`), so that the kept `.usage` remains current.
 -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
-    (localHash? : Option Hash := none) :
+    (sourceKeepLocalHash? : Option Hash := none) :
     JobM UsageVerdict := countedInFlight do
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
     | return .compile "it has no usage key"
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
   -- library's root, which imports every module) then never parses its `.usage`.
-  if key.localHash != localHash?.getD presetup.localTrace.hash then return .compile "its local inputs changed"
+  if key.localHash != sourceKeepLocalHash?.getD presetup.localTrace.hash then
+    return .compile "its local inputs changed"
   unless (← contentHash hashes files.olean) == key.olean do
     return .compile "its usage record describes another .olean"
   unless (← modsysHash hashes importArts) == key.modsys do
@@ -2193,7 +2205,9 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
       return .compile s!"{m}, whose machinery it used, changed"
   unless (← closureEdgesCurrent hashes importArts) do
     return .compile "an import's closure changed after a module of its closure was compiled or kept"
-  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts) do
+  let requireSameProvides := sourceKeepLocalHash?.isSome
+  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts requireSameProvides) do
+    if requireSameProvides then return .compile "an import's provides digest changed or is missing"
     return .compile "a name it looked up, used or referred to may now resolve to another module"
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   let ws ← getWorkspace

@@ -1624,10 +1624,12 @@ def Module.sourceChanged? (mod : Module) (presetup : ModulePreSetup)
     (observedSource? : Option String := none) : JobM (Option String) := do
   -- A rewrite can keep the modification time (`cp -p`, `rsync -a`, or a read part-way through one
   -- in-place `write`), so compare the contents too.
-  let hash ← match observedSource? with
-    | some text => pure (Hash.ofString text)
-    | none => Hash.ofText <$> IO.FS.readFile presetup.srcFile
-  if (← getMTime presetup.srcFile) != presetup.srcMTime || hash != presetup.srcHash then
+  let changed ←
+    if (← getMTime presetup.srcFile) != presetup.srcMTime then pure true
+    else match observedSource? with
+      | some text => pure (Hash.ofString text != presetup.srcHash)
+      | none => do pure ((← computeTextFileHash presetup.srcFile) != presetup.srcHash)
+  if changed then
     let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
     return some s!"{relSrcFile}: source file was modified during the build"
   return none
@@ -2985,9 +2987,10 @@ The saved trace must name the source's hash under the path `recFetchInput` capti
 hash with that source hash in its place must be the saved local hash (`ModulePreSetup.localHashWithSource?`): every
 other local input is unchanged. Lake then reads the source once and takes two verdicts over that text: its source
 verdict against the records of that compile (`Module.sourceRecords`, which the `.usekey`'s `local` and `input` must
-name), and the usage cutoff's verdict with the saved local hash in place of the new one (`Module.usageVerdict`), so
-that the imports are decided as they are without this keep. The text must be the one the input hash covers
-(`Module.checkSourceUnchanged`) and the file the one `recFetchInput` read, before the decision and after it.
+name), and the usage verdict with the saved local hash in place of the new one (`Module.usageVerdict`). The source
+keep also requires import provides digests to match so the retained `.usage` still describes the imports. The text
+must be the one the input hash covers (`Module.checkSourceUnchanged`) and the file the one `recFetchInput` read, before and
+after the decision.
 
 A kept module's outputs go through `keepOutputs?`, as a usage skip's do, and its saved log is replayed. Its `.usekey`
 is rewritten with the new local and input hashes (`Module.rebindSourceRecords`), its records are cached again, and its
@@ -3025,7 +3028,7 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     unless (← sameFile) do throwThe String "source changed during the check"
     let records ← ExceptT.mk <| mod.sourceRecords oldLocal data.depHash text
     let setup ← mkModuleSetup mod presetup
-    match ← mod.usageVerdict presetup setup.importArts hashes (localHash? := some oldLocal) with
+    match ← mod.usageVerdict presetup setup.importArts hashes (sourceKeepLocalHash? := some oldLocal) with
     | .upToDate => pure ()
     | .recheck => throwThe String "recheck"
     | .compile reason => throwThe String s!"imports changed: {reason}"

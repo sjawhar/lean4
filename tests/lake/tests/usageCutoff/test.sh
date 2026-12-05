@@ -56,12 +56,12 @@ test_cmd_out '"extra":[[["Test","Rules"],"' usepack_part .lake/build/lib/lean/Te
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 0\n' > Test/H.lean
 test_not_out "warning" build -v Test.HU
 match_text "Replayed Test.HU" produced.out
-# the `.usekey` is read first, and only the `.usage` it was written from is accepted: any other `.usage` (here one of
-# the current format, which parses, whose digest is not the one the key names) leaves HU stale: not replayed (built,
-# or restored from the cache's usage index), no warning (a pack is rewritten by a rename, never through it: under an
-# artifact cache it is a read-only link)
+# The pack header accepts the changed bytes, but the `.usekey` still binds the
+# original `.usage`. A trailing newline changes its digest without changing the
+# parsed record, so HU must build or restore from the cache, not replay.
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 1\n' > Test/H.lean
-printf '{"version":15,"noskip":false,"moduleDigest":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","providesDigest":"00000000000000000000000000000000","provides":[[],[]],"indirect":[],"digested":[],"importedClosures":[],"importedDigests":[],"own":[],"used":[[[true],[]]],"resolvedAll":false,"resolvedDigest":"00000000000000000000000000000000","extra":[],"source":null,"specKeys":[],"specLookups":[]}' > HU.usage.tmp
+usepack_part .lake/build/lib/lean/Test/HU.usepack u > HU.usage.tmp
+printf '\n' >> HU.usage.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack u HU.usage.tmp
 test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
