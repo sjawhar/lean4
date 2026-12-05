@@ -938,13 +938,16 @@ bool type_checker::succeeded_before(expr const & t, expr const & s) const {
    `type_checker::state`) once its pair cache holds at least `CLOSURE_SWITCH_MIN_PAIRS` pairs and
    `CLOSURE_SWITCH_CORE_PER_PAIR` x pairs >= its entries into `is_def_eq_core` (`m_core_steps`), that is, at least one
    pair per 64 core calls on average. It counts the pairs in `state::m_success_pairs`, which lists the pairs of the
-   pair cache (see `use_equiv_closure`). The numbers come from the pair cache's growth, measured per declaration:
-   - The declarations that the closure made slower reuse their pairs: they kept at most 0.0015 pairs per core call,
-     10 times below 1/64 (about 0.0156), so they stay on the pair cache.
-   - lean-nix-bootstrapping's two modules, which need the closure, add about 0.27 to 0.33 pairs per core call, 17
-     times above 1/64, and reach 65,536 pairs between 131,072 and 262,144 core calls: at least 4 times before the
-     latest switch at which both passed (1,048,576 core calls). The size bound keeps small declarations on the pair
-     cache.
+   pair cache (see `use_equiv_closure`). The numbers come from the pair cache's growth, measured per declaration in
+   the diagnostic runs `l1736-count-a1-hqjs5` (pair cache only) and `l1736-threads-a1-7r4z4` (this rule; see
+   dispatch://LINUX-1736/comment/2beacaf8-37f4-4e03-8e13-3f6be7bc356c):
+   - Of the declarations that the closure made slower, three never hold 65,536 pairs (`snb0` 27,098,
+     `dnp_notifyInfo_eq` 4,611, `restH_keepX` 5,037), so the size bound keeps them on the pair cache.
+     `rcuSwRecsFrom_nil` holds 43,802 pairs after 67,108,864 core calls and 83,851 at its end, so from its 65,536th
+     pair on, 64 x pairs (at most 5,366,464) stays at least 12.5 times below its core count, and it never switches.
+   - In lean-nix-bootstrapping's two modules, which need the closure, every declaration that switches does so at its
+     65,536th pair, after 198,117 to 300,107 core calls: 0.22 to 0.33 pairs per core call, 13.9 to 21 times above
+     1/64, and at least 3.49 times before the latest switch at which both modules passed (1,048,576 core calls).
    Both numbers are counts, so a declaration switches at the same query on every machine. */
 static const size_t   CLOSURE_SWITCH_MIN_PAIRS     = 65536;
 static const uint64_t CLOSURE_SWITCH_CORE_PER_PAIR = 64;

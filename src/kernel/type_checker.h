@@ -41,7 +41,8 @@ public:
            not transitive, so taking a transitive closure of successful pairs would make its result
            depend on evaluation order. A checker uses the pair set `m_success` until it switches to
            `m_eqv_manager`, which only a checker that `use_equiv_closure` marked can do (see there); a
-           checker that never switches gives the pair set's answers at the pair set's cost. */
+           checker that never switches gives the pair set's answers at the pair set's cost, plus, while it may
+           switch, one append to `m_success_pairs` per new pair. */
         expr_pair_set             m_success;
         expr_pair_set             m_failure;
         expr_map<expr>            m_unfold;
@@ -171,7 +172,8 @@ public:
 
     /** \brief Let this checker switch, once, from the pair cache `m_success` to the union-find closure of
         successful `is_def_eq` queries (see `state::m_eqv_manager`), when its pair cache grows at a rate that
-        reuse does not explain. Until the switch, it gives the pair cache's answers at the pair cache's cost.
+        reuse does not explain. Until the switch, it gives the pair cache's answers, at the pair cache's cost plus
+        one append to `state::m_success_pairs` per new pair.
         Only for checking a definition, theorem or opaque constant, never while building an inductive type.
         Call it on a new checker, whose pair cache is empty (see type_checker.cpp). */
     void use_equiv_closure();
