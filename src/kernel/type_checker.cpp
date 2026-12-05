@@ -796,8 +796,8 @@ bool type_checker::is_def_eq(levels const & ls1, levels const & ls2) {
 
 /** \brief This is an auxiliary method for is_def_eq. It handles the "easy cases". */
 lbool type_checker::quick_is_def_eq(expr const & t, expr const & s, bool use_hash) {
-    /* Cheap structural check plus the positive `is_def_eq` cache: the union-find closure for a checker that
-       `use_equiv_closure` switched on (see `state::m_eqv_manager`), else the pair cache. */
+    /* Cheap structural check plus the positive `is_def_eq` cache: the union-find closure once this checker switched to
+       it (`switch_to_closure`; see `state::m_eqv_manager`), else the pair cache, with the pair cache's answers. */
     if (m_eqv_closure ? m_st->m_eqv_manager.is_equiv(t, s, use_hash) : (t == s || succeeded_before(t, s)))
         return l_true;
     if (t.kind() == s.kind()) {
@@ -933,11 +933,70 @@ bool type_checker::succeeded_before(expr const & t, expr const & s) const {
     }
 }
 
+/* Variant 4's rule (LINUX-1736, dispatch://LINUX-1736/comment/af9fbdb7-db74-4346-85ac-7890299960bc): a checker that
+   `use_equiv_closure` marked switches from the pair cache `m_success` to the closure `m_eqv_manager` (see
+   `type_checker::state`) once its pair cache holds at least `CLOSURE_SWITCH_MIN_PAIRS` pairs and
+   `CLOSURE_SWITCH_CORE_PER_PAIR` x pairs >= its entries into `is_def_eq_core` (`m_core_steps`), that is, at least one
+   pair per 64 core calls on average. It counts the pairs in `state::m_success_pairs`, which lists the pairs of the
+   pair cache (see `use_equiv_closure`). The numbers come from the pair cache's growth, measured per declaration in
+   the diagnostic runs `l1736-count-a1-hqjs5` (pair cache only) and `l1736-threads-a1-7r4z4` (this rule; see
+   dispatch://LINUX-1736/comment/2beacaf8-37f4-4e03-8e13-3f6be7bc356c):
+   - Of the declarations that the closure made slower, three never hold 65,536 pairs (`snb0` 27,098,
+     `dnp_notifyInfo_eq` 4,611, `restH_keepX` 5,037), so the size bound keeps them on the pair cache.
+     `rcuSwRecsFrom_nil` holds 43,802 pairs after 67,108,864 core calls and 83,851 at its end, so from its 65,536th
+     pair on, 64 x pairs (at most 5,366,464) stays at least 12.5 times below its core count, and it never switches.
+   - In lean-nix-bootstrapping's two modules, which need the closure, every declaration that switches does so at its
+     65,536th pair, after 198,117 to 300,107 core calls: 0.22 to 0.33 pairs per core call, 13.9 to 21 times above
+     1/64, and at least 3.49 times before the latest switch at which both modules passed (1,048,576 core calls).
+   Both numbers are counts, so a declaration switches at the same query on every machine. */
+static const size_t   CLOSURE_SWITCH_MIN_PAIRS     = 65536;
+static const uint64_t CLOSURE_SWITCH_CORE_PER_PAIR = 64;
+
+static bool closure_switch_due(size_t pairs, uint64_t core_steps) {
+    return pairs >= CLOSURE_SWITCH_MIN_PAIRS && CLOSURE_SWITCH_CORE_PER_PAIR * pairs >= core_steps;
+}
+
 void type_checker::cache_success(expr const & t, expr const & s) {
+    bool added;
     if (hash(t) <= hash(s))
-        m_st->m_success.insert(mk_pair(t, s));
+        added = m_st->m_success.insert(mk_pair(t, s)).second;
     else
-        m_st->m_success.insert(mk_pair(s, t));
+        added = m_st->m_success.insert(mk_pair(s, t)).second;
+    /* The pair cache grows only here, and the core count only grows, so only a new pair can make the rule true:
+       `record_success_pair` checks it after each new pair, which finds the first query at which it holds. */
+    if (added && m_may_switch)
+        record_success_pair(t, s);
+}
+
+/* Append a pair that `cache_success` just added to the pair cache to `state::m_success_pairs`, and switch to the
+   closure if the rule now holds. The order inside the pair does not matter to `equiv_manager::add_equiv`. Out of
+   line, so that the vector's code adds nothing to the frame of `is_def_eq`, which stays live across the kernel's
+   recursion. */
+__attribute__((noinline)) void type_checker::record_success_pair(expr const & t, expr const & s) {
+    m_st->m_success_pairs.emplace_back(t, s);
+    if (closure_switch_due(m_st->m_success_pairs.size(), m_st->m_core_steps))
+        switch_to_closure();
+}
+
+/* Move every pair of the pair cache, which `state::m_success_pairs` lists, into the closure, free that list, and use
+   the closure instead of the pair cache from now on. Each moved pair is one that `is_def_eq` proved. Out of line, so
+   that its loop stays out of the frames of `is_def_eq` and of the reductions that recurse through it. */
+__attribute__((noinline)) void type_checker::switch_to_closure() {
+    for (expr_pair const & p : m_st->m_success_pairs)
+        m_st->m_eqv_manager.add_equiv(p.first, p.second);
+    std::vector<expr_pair>().swap(m_st->m_success_pairs);
+    m_eqv_closure = true;
+    m_may_switch  = false;
+}
+
+void type_checker::use_equiv_closure() {
+    if (m_eqv_closure)
+        return;
+    m_may_switch = true;
+    /* Precondition: the callers (environment.cpp) call this on a new checker, whose pair cache is empty. From here on,
+       `cache_success` appends each new pair to `state::m_success_pairs`, so that vector holds every pair of the pair
+       cache. It is empty now, so the rule cannot hold here. Pairs cached before this call would be missing from the
+       vector, so the closure would lack them, which can only make it answer `true` less often, never unsoundly. */
 }
 
 /**
@@ -1127,6 +1186,7 @@ bool type_checker::is_def_eq_unit_like(expr const & t, expr const & s) {
 }
 
 bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
+    m_st->m_core_steps++; /* For the closure's switch rule (see `cache_success`). */
     scope_rec_depth guard;
     check_system("is_definitionally_equal", /* do_check_interrupted */ true);
     lbool r = quick_is_def_eq(t, s, /* use_hash */ true);
