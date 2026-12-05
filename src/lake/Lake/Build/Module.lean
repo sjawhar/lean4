@@ -3010,10 +3010,15 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
   if oldLocal == presetup.localTrace.hash then return none
   -- the source among the trace's top-level inputs by the caption `recFetchInput` gives it, and only where one input
   -- has it: a service mode's timeout rule appends an input (`RemoteSession.mixTimeout`), so no fixed distance from
-  -- the end of the inputs names the source. A nested input serializes as its own inputs, never as a hash.
-  let #[src] := data.inputs.filterMap (fun (caption, val) =>
-      if caption == presetup.srcFile.toString then some val else none) | return none
-  let .ok oldSource := fromJson? (α := Hash) src | return none
+  -- the end of the inputs names the source. A nested input serializes as its own inputs, never as a hash. A trace with
+  -- no such input takes the source a cache restore recorded for the same path (`BuildMetadata.source?`).
+  let srcPath := presetup.srcFile.toString
+  let oldSource? : Option Hash :=
+    match data.inputs.filterMap (fun (caption, val) => if caption == srcPath then some val else none) with
+    | #[src] => (fromJson? (α := Hash) src).toOption
+    | #[] => data.source?.bind fun (path, hash) => if path == srcPath then some hash else none
+    | _ => none
+  let some oldSource := oldSource? | return none
   if oldSource == presetup.srcHash then return none
   let keep : ExceptT String JobM ModuleOutputArtifacts := do
     unless presetup.localHashWithSource? oldSource == some oldLocal do
@@ -3315,6 +3320,11 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
       | .wait wait => return .wait wait
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
+  -- Only modules eligible for a source keep need their source recorded in a restored trace.
+  needsRestoredSource (presetup : ModulePreSetup) : JobM Bool := do
+    return presetup.srcStamp?.isSome && (← mod.usageIndexApplies presetup)
+  restoredSource (presetup : ModulePreSetup) : String × Hash :=
+    (presetup.srcFile.toString, presetup.srcHash)
   /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
   `true` for the hit's service record and whether it is an archive or has the mark (`CacheHit.fromArchive`; an archive
   hit has no record): then it restores nothing, so that the caller builds the module. The trace of a restored entry,
@@ -3379,12 +3389,17 @@ where
       if let some art := records.usage? then discard <| restoreArtifact mod.usageFile art
       if let some art := records.resolved? then discard <| restoreArtifact mod.resolvedFile art
       if let some art := records.usekey? then discard <| restoreArtifact mod.usekeyFile art
+      let mut recordSource := inputHash?.isNone && (← needsRestoredSource presetup)
       -- The `.usekey` of a compile records its input hash. A pushed archive whose key records another
       -- input carries some other compile's records: the module then keeps no key, so nothing keeps it
       -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
       if (← usageCutoffEnabled) && records.usepack?.isNone && records.usage?.isNone && records.resolved?.isNone &&
           records.usekey?.isNone then
-        if let some recorded ← usekeyInputHash? mod.usekeyFile then
+        -- With no records in the mapping, the source is bound only if the archive's own key names this local and
+        -- input hash.
+        let identity? ← usekeyIdentity? mod.usekeyFile
+        recordSource := recordSource && identity? == some (presetup.localTrace.hash, some inputHash)
+        if let some (_, some recorded) := identity? then
           if recorded != inputHash then
             logVerbose s!"{← UsagePack.sidecarFile mod.usekeyFile}: records input {recorded}, not {inputHash}; \
               dropping it"
@@ -3392,7 +3407,7 @@ where
               removeFileIfExists file
       -- Note: This branch implies that only the ltar output is (validly) cached.
       -- Thus, we use only the new trace unpacked from the ltar to resolve further artifacts.
-      let savedTrace ← readTraceFile mod.traceFile
+      let mut savedTrace ← readTraceFile mod.traceFile
       -- An excluded module takes no kept outputs from an archive either. The unpacked trace says
       -- whether they are kept: a mapping that names the archive alone does not
       if (← isKeptExcluded) && savedTrace.keptFrom?.isSome then
@@ -3400,6 +3415,18 @@ where
         mod.clearOutputHashes
         removeFileIfExists mod.traceFile
         return .incomplete .missing none
+      -- An archive's trace keeps no local hash or source, which `Module.sourceKeep?` needs. Only these two keys are
+      -- added, so the trace still has no `inputs` or `synthetic`
+      if recordSource then
+        if let .ok data := savedTrace then
+          if data.depHash == inputHash then
+            if let .ok contents ← (IO.FS.readFile mod.traceFile).toBaseIO then
+              if let .ok trace@(.obj _) := Json.parse contents then
+                let localHash := presetup.localTrace.hash
+                let source := restoredSource presetup
+                let trace := (trace.setObjVal! "localHash" (toJson localHash)).setObjVal! "source" (toJson source)
+                IO.FS.writeFile mod.traceFile trace.pretty
+                savedTrace := .ok {data with localHash? := some localHash, source? := some source}
       -- The unpacked outputs are the module's, whether they restore here or the caller replays the
       -- unpacked trace; an archive keeps no service record
       ModuleLine.noteFound line? none hit.fromRemoteCache
@@ -3431,11 +3458,13 @@ where
         mod.clearOutputArtifacts
         -- The usage-cutoff records stay out of the trace, which the archives of `lake build -o` include, so that
         -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
-        -- The local hash is this build's only for this build's own input.
+        -- Only a restore of this build's own input knows its local inputs, not an alias's earlier compile.
+        let exact := inputHash?.isNone
+        let source? := if exact && (← needsRestoredSource presetup) then some (restoredSource presetup) else none
         writeFetchTrace mod.traceFile inputHash
           (toJson arts.descrs.withoutRecords) hit.log
-          (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
-          (fromArchive := hit.fromArchive)
+          (if exact then some presetup.localTrace.hash else none) (remote? := hit.remote?)
+          (fromArchive := hit.fromArchive) (source? := source?)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
       let arts ←
         if restoreAll then

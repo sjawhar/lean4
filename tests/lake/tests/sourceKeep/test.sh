@@ -272,6 +272,76 @@ k15() {
   compare_fresh T.A
 }
 
+keep_after_restore() {
+  local kind=$1 ir=.lake/build/ir/T
+  keep_fixture
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  unset LAKE_REMOTE_CACHE
+  local archive=
+  case $kind in
+    mapped-archive)
+      seed T.A -o "$CASE/outputs.jsonl"
+      archive="$(cat "$ir/B.ltar.hash").ltar"
+      ;;
+    packed-archive)
+      seed T.A
+      # Include the usage pack in the archive itself, as `lake cache push` does.
+      local sysroot
+      sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
+      local -a files=(-i 0 B.olean -i 0 B.ilean -i 1 B.c -i 0 B.usepack)
+      if [[ -f "$ir/B.bc" ]]; then files+=(-i 1 B.bc); fi
+      "$sysroot/bin/leantar" -s -C "$LIB" -C "$ir" "$CASE/B.ltar" B.trace "${files[@]}"
+      archive="$("$LAKE" env lean --run "$SOURCE_KEEP_DIR/../remoteCachePush/HashFile.lean" "$CASE/B.ltar").ltar"
+      mv -- "$CASE/B.ltar" "$LAKE_CACHE_DIR/artifacts/$archive"
+      ;;
+    files) seed T.A ;;
+  esac
+  if [[ -n $archive ]]; then
+    # Make B use the archive, not the individual files.
+    local input
+    input=$(json_field depHash < "$LIB/B.trace")
+    "$PYTHON" - "$LAKE_CACHE_DIR/outputs/test/$input.json" "$archive" "$kind" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+mapping = Path(sys.argv[1])
+entry = json.loads(mapping.read_text())
+archive = sys.argv[2]
+if sys.argv[3] == 'mapped-archive':
+    entry['data']['l'] = archive
+else:
+    entry['data'] = archive
+mapping.write_text(json.dumps(entry))
+PY
+    rm -- "$LAKE_CACHE_DIR/artifacts/$(cat "$LIB/B.olean.hash").olean"
+  fi
+  mkdir "$CASE/restored"
+  cp -r T lakefile.toml Check.lean "$CASE/restored/"
+  cd "$CASE/restored"
+  test ! -e "$LIB"
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_no_build A
+  check_no_build B
+  if [[ -n $archive ]]; then
+    check_action Unpacked
+  else
+    check grep -Fx -- "trace: restored artifact from cache to: $(pwd -P)/$LIB/B.olean" "$CASE/edit.log"
+  fi
+  check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
+  check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
+
+  # This cache was populated only for the original text.
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_keep
+  check_no_build A
+  check_answer 7
+  compare_fresh T.A
+}
+
 k17() {
   keep_fixture
   # Keep coordination out of Lean's usage records: each compile calls the same IO routine.
@@ -466,6 +536,9 @@ run_row K-12 k12
 run_row K-13 k13
 run_stamp_row K-14 k14
 run_row K-15 k15
+run_stamp_row keep-after-cache-restore keep_after_restore files
+run_stamp_row keep-after-mapped-archive-restore keep_after_restore mapped-archive
+run_stamp_row keep-after-packed-archive-restore keep_after_restore packed-archive
 run_row K-16 trivia_edit '-- red' '-- tan'
 run_row K-17 k17
 run_row K-18 k18
