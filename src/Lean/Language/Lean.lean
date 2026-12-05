@@ -253,6 +253,8 @@ structure LeanProcessingContext extends ProcessingContext where
   `server.reuseMovedPositions` asks for it.
   -/
   shift? : Option (Thunk PosShift)
+  /-- Observes actual parses before command-line snapshots discard their syntax. -/
+  onParsed? : Option (Syntax → ModuleParserState → Bool → BaseIO Unit) := none
 
 /-- Monad transformer holding all relevant data for Lean processing. -/
 abbrev LeanProcessingT m := ReaderT LeanProcessingContext m
@@ -306,20 +308,24 @@ def sameLengthLineShift? (old new : String) (start : String.Pos.Raw) :
     posNew := step posNew (byte new i)
   return none
 
+private def LeanProcessingM.runWithParsed (act : LeanProcessingM α)
+    (oldInputCtx? : Option InputContext)
+    (onParsed? : Option (Syntax → ModuleParserState → Bool → BaseIO Unit)) : ProcessingM α := do
+  let ctx ← read
+  let firstDiffPos? := oldInputCtx?.map (·.inputString.firstDiffPos ctx.inputString)
+  let lineShiftPos? := Thunk.mk fun _ => do
+    sameLengthLineShift? (← oldInputCtx?).inputString ctx.inputString (← firstDiffPos?)
+  let shift? := oldInputCtx?.map fun old => Thunk.mk fun _ => PosShift.compute old.fileMap ctx.fileMap
+  ReaderT.adapt ({ · with firstDiffPos?, lineShiftPos?, shift?, onParsed? }) act
+
 /--
 Embeds a `LeanProcessingM` action into `ProcessingM`, optionally using the old input string to speed
 up reuse analysis and supplying a cancellation token that should be triggered as soon as reuse is
 ruled out.
 -/
 def LeanProcessingM.run (act : LeanProcessingM α) (oldInputCtx? : Option InputContext) :
-    ProcessingM α := do
-  -- compute position of syntactic change once
-  let ctx ← read
-  let firstDiffPos? := oldInputCtx?.map (·.inputString.firstDiffPos ctx.inputString)
-  let lineShiftPos? := Thunk.mk fun _ => do
-    sameLengthLineShift? (← oldInputCtx?).inputString ctx.inputString (← firstDiffPos?)
-  let shift? := oldInputCtx?.map fun old => Thunk.mk fun _ => PosShift.compute old.fileMap ctx.fileMap
-  ReaderT.adapt ({ · with firstDiffPos?, lineShiftPos?, shift? }) act
+    ProcessingM α :=
+  act.runWithParsed oldInputCtx? none
 
 /--
 Returns true if there was a previous run and the given position is before any textual change
@@ -359,6 +365,8 @@ structure SetupImportsResult where
   importArts : NameMap ImportArtifacts := {}
   /-- Lean plugins to load as part of the environment setup. -/
   plugins : Array Plugin := #[]
+  /-- Frontend plugin loader when setup provides native source-read provenance. -/
+  loadPlugins? : Option (IO Unit) := none
 
 /--
 Parses an option value from a string and inserts it into `opts`.
@@ -454,6 +462,9 @@ is parsed in order to supply additional file metadata (or abort with a given ter
 `SetupImportsResult`.
 
 `old?` is a previous resulting snapshot, if any, to be reused for incremental processing.
+
+The optional observer receives the actual header and command parses, their ending state, and
+whether parsing emitted an error. Reused syntax is not reported as a fresh parse.
 -/
 /-
 General notes:
@@ -468,10 +479,12 @@ General notes:
   delayed by threadpool starvation. We track whether we are still on the fast-forwarding path using
   the `sync` parameter on `parseCmd` and spawn an elaboration task when we leave it.
 -/
-partial def process
+partial def processWithParsed
     (setupImports : HeaderSyntax → ProcessingT IO (Except HeaderProcessedSnapshot SetupImportsResult))
-    (old? : Option InitialSnapshot) : ProcessingM InitialSnapshot := do
-  parseHeader old? |>.run (old?.map (·.ictx))
+    (old? : Option InitialSnapshot)
+    (onParsed? : Option (Syntax → ModuleParserState → Bool → BaseIO Unit)) :
+    ProcessingM InitialSnapshot :=
+  (parseHeader old?).runWithParsed (old?.map (·.ictx)) onParsed?
 where
   parseHeader (old? : Option HeaderParsedSnapshot) : LeanProcessingM HeaderParsedSnapshot := do
     let ctx ← read
@@ -529,6 +542,7 @@ where
     withHeaderExceptions ({ · with ictx, stx := .missing, result? := none, metaSnap := default }) do
       -- parsing the header should be cheap enough to do synchronously
       let (stx, parserState, msgLog) ← Parser.parseHeader ictx
+      ctx.onParsed?.forM (· stx.raw parserState msgLog.hasErrors)
       if msgLog.hasErrors then
         return {
           ictx, stx
@@ -627,10 +641,24 @@ where
       let startTime := (← IO.monoNanosNow).toFloat / 1000000000
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
-      let (headerEnv, msgLog) ← Elab.processHeaderCore (leakEnv := true)
-        stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
-        setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
-        (headerStx? := stx) (origHeaderStx? := origStx)
+      let (headerEnv, msgLog) ← try
+        if let some loadPlugins := setup.loadPlugins? then
+          -- Importing sets the flags plugin initializers see, then clears them.
+          -- The module import that follows still needs the caller's initializer flag.
+          unless setup.imports.any (·.module.isAnonymous) do
+            let runInitializers ← isInitializerExecutionEnabled
+            withImporting loadPlugins
+            if runInitializers then unsafe enableInitializersExecution
+        Elab.processHeaderCore (leakEnv := true)
+          stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
+          setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
+          (headerStx? := stx) (origHeaderStx? := origStx)
+      catch e =>
+        let env ← mkEmptyEnvironment
+        let msg : Message := {
+          fileName := ctx.fileName, pos := ctx.fileMap.toPosition stx.startPos, data := toString e
+        }
+        pure (env, ({} : MessageLog).add msg)
       let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then
@@ -734,6 +762,7 @@ where
     let (stx, parserState, msgLog) :=
       profileit "parsing" scope.opts fun _ =>
         Parser.parseCommand ctx.toInputContext pmctx parserState .empty
+    ctx.onParsed?.forM (· stx parserState msgLog.hasErrors)
 
     -- After a change that keeps the byte length but moves the text after it to another line or
     -- column, the old results of a command that ends after the first changed byte can have the
@@ -1037,6 +1066,12 @@ where
     -- state here for further processing on the same thread
     return cmdState
 
+/-- Processes the Lean header and commands, optionally reusing a previous snapshot. -/
+def process
+    (setupImports : HeaderSyntax → ProcessingT IO (Except HeaderProcessedSnapshot SetupImportsResult))
+    (old? : Option InitialSnapshot) : ProcessingM InitialSnapshot :=
+  processWithParsed setupImports old? none
+
 /--
 Convenience function for tool uses of the language processor that skips header handling.
 -/
@@ -1046,7 +1081,7 @@ def processCommands (inputCtx : Parser.InputContext) (parserState : Parser.Modul
     BaseIO (Task CommandParsedSnapshot) := do
   let prom ← IO.Promise.new
   let cancelTk ← IO.CancelToken.new
-  process.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk []
+  processWithParsed.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk []
     |>.run (old?.map (·.1))
     |>.run { inputCtx with }
   return prom.result!

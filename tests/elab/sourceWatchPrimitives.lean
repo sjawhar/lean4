@@ -12,7 +12,8 @@ private inductive ReadClass where
 private def classes : List (ReadClass × List String) := [
   (.none, ["lean_string_utf8_at_end", "lean_string_length", "lean_string_utf8_byte_size",
     "lean_string_isempty", "lean_string_mark_linear", "lean_string_propagate_mark",
-    "lean_substring_isempty", "lean_substring_extract", "lean_source_watch_start"]),
+    "lean_substring_isempty", "lean_substring_extract", "lean_source_watch_start",
+    "lean_source_watch_start_frontend", "lean_source_watch_defer_trivia"]),
   (.range, ["lean_string_utf8_get", "lean_string_utf8_get_fast", "lean_string_utf8_get_opt",
     "lean_string_utf8_get_bang", "lean_string_utf8_next", "lean_string_utf8_next_fast",
     "lean_string_utf8_prev", "lean_string_get_byte_fast", "lean_string_uget_byte_fast",
@@ -22,6 +23,10 @@ private def classes : List (ReadClass × List String) := [
     "lean_substring_beq", "lean_substring_drop", "lean_substring_all", "lean_substring_takewhile",
     "lean_string_nextwhile", "lean_string_front", "lean_string_posof", "lean_string_offsetofpos",
     "lean_string_isprefixof", "lean_string_contains", "lean_string_any"]),
+  -- The unnoted readers are private to parser trivia and the frontend's record walk.
+  (.none, ["lean_source_watch_get_unnoted", "lean_source_watch_next_unnoted",
+    "lean_source_watch_get_byte_unnoted"]),
+  (.range, ["lean_source_watch_note_trivia"]),
   (.whole, ["lean_string_to_utf8", "lean_string_data", "lean_string_hash", "lean_string_dec_eq",
     "lean_string_dec_lt", "lean_string_compare", "lean_string_append", "lean_string_push",
     "lean_string_pushn", "lean_string_foldl", "lean_string_capitalize", "lean_string_trim",
@@ -29,7 +34,7 @@ private def classes : List (ReadClass × List String) := [
     "lean_io_prim_handle_put_str", "lean_io_getenv", "lean_io_timeit", "lean_io_allocprof",
     "lean_panic_fn_borrowed", "lean_dbg_trace", "lean_dbg_trace_if_shared",
     "lean_profileit", "lean_internal_enable_debug", "lean_idbg_client_loop",
-    "lean_dynlib_get", "lean_run_mod_init_core",
+    "lean_dynlib_get", "lean_dynlib_load_recorded", "lean_run_mod_init_core",
     "lean_mk_antiquot_formatter", "lean_mk_antiquot_parenthesizer",
     "lean_cadical_solver_is_valid_option", "lean_cadical_solver_is_preprocessing_option",
     "lean_cadical_solver_is_valid_long_option", "lean_cadical_solver_get", "lean_cadical_solver_set",
@@ -79,22 +84,26 @@ private def offsets (bytes : ByteArray) : List Nat :=
   (List.range (8 * bytes.size)).filter fun i =>
     (bytes[i / 8]! &&& ((1 : UInt8) <<< UInt8.ofNat (i % 8))) != 0
 
-@[noinline] private def sampleIO (source name : String) (read : IO Unit) (want : List Nat) : IO Unit := do
+@[noinline] private def sampleIO (source name : String) (read : IO α) (want : List Nat) : IO α := do
   -- At r22 these declarations are absent. That is a missing watch seam, not
   -- evidence that any of the byte assertions below failed.
   ModuleUsage.startSourceWatch source ""
-  read
+  let result ← read
   let (bitmap, flags) ← ModuleUsage.stopSourceWatch
   let got := offsets bitmap
   unless got == want && flags == 0 do
     throw <| IO.userError s!"W-0 {name}: bytes {got}, expected {want}, flags {flags}"
   IO.println s!"{name}: {got}"
+  return result
 
-@[noinline] private def sample [Inhabited α] [BEq α] (source name : String)
+@[noinline] private def sample [BEq α] (source name : String)
     (read : Unit → α) (value : α) (want : List Nat) : IO Unit := do
-  let result ← IO.mkRef (default : α)
-  sampleIO source name (do result.set (read ())) want
-  unless (← result.get) == value do
+  -- Fetch the callback inside the watch so the compiler cannot evaluate it before the watch starts.
+  let readRef ← IO.mkRef read
+  let result ← sampleIO source name (do
+    let read ← readRef.get
+    pure (read ())) want
+  unless result == value do
     throw <| IO.userError s!"W-0 {name}: unexpected result of the primitive"
 
 set_option linter.deprecated false in
@@ -161,3 +170,39 @@ set_option linter.deprecated false in
   sample source "unwatched String.get" (fun _ => pos.get other) 'é' []
   IO.FS.withTempFile fun handle _ =>
     sampleIO source "lean_io_prim_handle_put_str" (handle.putStr source) allBytes
+
+private def checkLinebreak (map : FileMap) (trailingSource : String)
+    (start stop : Nat) (expected : Bool) : IO Unit := do
+  let env ← mkEmptyEnvironment
+  let ctx := Parser.InputContext.mk map.source "<linebreak>" (fileMap := map)
+  let p : String.Pos.Raw := ⟨start⟩
+  let leading : Substring.Raw := ⟨trailingSource, p, p⟩
+  let trailing : Substring.Raw := ⟨trailingSource, p, ⟨stop⟩⟩
+  let stx := Syntax.atom (.original leading p trailing p) ""
+  let s := (Parser.mkParserState ctx.inputString).pushSyntax stx
+  let pmctx : Parser.ParserModuleContext := { env, options := {} }
+  let plain := (Parser.checkLinebreakBefore).fn.run ctx pmctx (Parser.getTokenTable env) s
+  let observe : Parser.Parser := ⟨{}, fun c s =>
+    if c.savedPos?.isSome == expected then s else s.mkError "wrong saved position"⟩
+  let positioned := (Parser.withPositionAfterLinebreak observe).fn.run ctx pmctx (Parser.getTokenTable env) s
+  unless (!plain.hasError) == expected && !positioned.hasError do
+    throw <| IO.userError s!"linebreak: wrong result for [{start}, {stop})"
+
+#eval show IO Unit from do
+  let internal := FileMap.ofString "x\ny"
+  checkLinebreak internal internal.source 0 1 false
+  checkLinebreak internal internal.source 1 2 true
+  checkLinebreak internal internal.source 2 3 false
+  let final := FileMap.ofString "x\n"
+  checkLinebreak final final.source 1 2 true
+  checkLinebreak final final.source 2 2 false
+  let noNewline := FileMap.ofString "xy"
+  checkLinebreak noNewline noNewline.source 1 2 false
+  ModuleUsage.startSourceWatch final.source ""
+  try
+    checkLinebreak noNewline final.source 1 2 true
+  finally
+    let (bitmap, _) ← ModuleUsage.stopSourceWatch
+    unless (offsets bitmap).contains 1 do
+      throw <| IO.userError "linebreak: did not record the aliased trailing string read"
+  checkLinebreak final noNewline.source 1 2 false

@@ -8,6 +8,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <optional>
 #include <sys/stat.h>
 #include <uv.h>
+#include <vector>
 #include "runtime/io.h"
 #include "runtime/source_watch.h"
 #include "runtime/utf8.h"
@@ -35,6 +36,11 @@ std::mutex g_watch_mutex;
 // Protected by g_watch_mutex, including updates to the atomic target and
 // access to the owned String and ByteArray. The fast path never dereferences the target.
 lean_object * g_bitmap = nullptr;
+std::atomic<bool> g_production{false};
+struct trivia_scan {
+    size_t start, stop, observed;
+};
+std::vector<trivia_scan> g_trivia;
 size_t g_size = 0;
 uint32_t g_flags = 0;
 std::optional<file_identity> g_file, g_symlink;
@@ -73,7 +79,7 @@ void note_file(std::optional<file_identity> const & id) {
 }
 }
 
-extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_start(b_lean_obj_arg source, b_lean_obj_arg path) {
+static lean_obj_res start_watch(b_lean_obj_arg source, b_lean_obj_arg path, bool production) {
     std::lock_guard lock(g_watch_mutex);
     if (g_bitmap) return io_result_mk_error("a source watch is already active");
 
@@ -88,17 +94,49 @@ extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_start(b_lean_obj_arg sourc
     // reference also prevents in-place string updates during the watch.
     lean_mark_mt(source);
     lean_inc_ref(source);
+    g_production.store(production, std::memory_order_relaxed);
     lean_source_watch_current.store(source, std::memory_order_relaxed);
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_stop() {
+extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_start(b_lean_obj_arg source, b_lean_obj_arg path) {
+    return start_watch(source, path, false);
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_start_frontend(b_lean_obj_arg source, b_lean_obj_arg path) {
+    return start_watch(source, path, true);
+}
+
+static void note_range(size_t begin, size_t end);
+
+// The frontend passes ordered, disjoint comment ranges. Both endpoints must match.
+static bool replayed(trivia_scan const & scan, b_lean_obj_arg comments) {
+    size_t lo = 0, hi = lean_array_size(comments);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        lean_object * range = lean_array_get_core(comments, mid);
+        size_t start = lean_unbox(lean_ctor_get(range, 0));
+        if (start < scan.start) lo = mid + 1;
+        else if (scan.start < start) hi = mid;
+        else return lean_unbox(lean_ctor_get(range, 1)) == scan.stop;
+    }
+    return false;
+}
+
+static lean_obj_res stop_watch(bool production, b_lean_obj_arg comments) {
     lean_object * source;
     lean_object * bitmap;
     uint32_t flags;
     {
         std::lock_guard lock(g_watch_mutex);
         if (!g_bitmap) return io_result_mk_error("no source watch is active");
+        if (g_production.load(std::memory_order_relaxed) != production)
+            return io_result_mk_error("this source watch belongs to the frontend");
+        if (production) {
+            for (auto const & scan : g_trivia)
+                if (!replayed(scan, comments)) note_range(scan.start, scan.observed);
+            g_trivia.clear();
+        }
         source = lean_source_watch_current.exchange(nullptr, std::memory_order_relaxed);
         bitmap = g_bitmap;
         flags = g_flags;
@@ -111,6 +149,18 @@ extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_stop() {
     lean_ctor_set(pair, 0, bitmap);
     lean_ctor_set(pair, 1, lean_box_uint32(flags));
     return lean_io_result_mk_ok(pair);
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_stop() {
+    return stop_watch(false, nullptr);
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_stop_frontend(b_lean_obj_arg comments) {
+    return stop_watch(true, comments);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_source_watch_defer_trivia(b_lean_obj_arg source) {
+    return lean_source_watch_matches(source) && g_production.load(std::memory_order_relaxed);
 }
 
 static void note_range(size_t begin, size_t end) {
@@ -128,6 +178,21 @@ static void note_range(size_t begin, size_t end) {
         std::memset(bytes + first + 1, 0xff, last - first - 1);
         bytes[last] |= high;
     }
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_source_watch_note_trivia(
+    b_lean_obj_arg source, b_lean_obj_arg begin, b_lean_obj_arg stop, b_lean_obj_arg observed,
+    uint8_t replayable, lean_obj_arg result) {
+    std::lock_guard lock(g_watch_mutex);
+    if (lean_source_watch_target() == source && lean_is_scalar(begin)) {
+        size_t start = lean_unbox(begin);
+        size_t end = lean_is_scalar(observed) ? lean_unbox(observed) : g_size;
+        if (replayable && g_production.load(std::memory_order_relaxed) && lean_is_scalar(stop))
+            g_trivia.push_back({start, lean_unbox(stop), end});
+        else
+            note_range(start, end);
+    }
+    return result;
 }
 
 extern "C" LEAN_EXPORT void lean_source_watch_note_range_cold(b_lean_obj_arg source, size_t begin, size_t end) {

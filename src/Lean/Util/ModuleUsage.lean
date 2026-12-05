@@ -982,9 +982,40 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
       some (m, specKeysOf (specCacheEntries env (some i)))
     else none
 
+/-- The opener at the start of a replayed trivia range, before any comment body. -/
+inductive SourceCommentOpener where
+  | line | block | whitespace
+  deriving BEq, Repr, ToJson, FromJson
+
+/-- A half-open trivia range containing a comment, in normalized UTF-8 bytes. -/
+structure SourceComment where
+  start : Nat
+  stop : Nat
+  opener : SourceCommentOpener
+  deriving BEq, Repr, ToJson, FromJson
+
+/-- The source evidence in `.usage`. All positions are byte offsets into the normalized text.
+`comments` are in source order. `reads` are maximal observed runs inside those comments and the
+unparsed tail. If `whole` is nonempty, the source is not eligible for replay. -/
+structure SourceRecord where
+  bytes : Nat
+  comments : Array SourceComment
+  reads : Array (Nat × Nat)
+  tail : Nat
+  whole : Array String
+  deriving Repr, ToJson, FromJson
+
+/-- Starts an isolated source watch for runtime tests. Cannot replace an active frontend watch. -/
+@[extern "lean_source_watch_start"]
+opaque startSourceWatch (source path : @& String) : IO Unit
+
+/-- Stops an isolated source watch and returns its bitmap and reason bits. -/
+@[extern "lean_source_watch_stop"]
+opaque stopSourceWatch : IO (ByteArray × UInt32)
+
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 14
+def usageVersion : Nat := 15
 
 /-- `own` is `localDigests env nodes`, `closure` the module's `closureDigest`, `provides` its `ownProvides` and
 `indirect` its `ownIndirect`, as `setLocalDigests` stored them; `used` holds the imported names recorded while
@@ -1007,7 +1038,7 @@ function's own lookups. `noskip` is set when the run reused commands from an `--
 commands never call `addDecl` in this process and `used` may miss constants they used. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest)) (closure : Digest)
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) : IO Unit := do
+    (incrLoaded : Bool) (path : System.FilePath) (source : Option SourceRecord := none) : IO Unit := do
   let s := state env
   let allExtra := (getLocalExtraModUses env).foldl (·.insert ·) (← extraModUsesByChecks)
   let importedHint := (← compileHints).any fun n =>
@@ -1058,6 +1089,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := digestJsonInto (out ++ ",\"providesDigest\":") (providesDigestOf provides indirect)
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
+  out := out ++ ",\"source\":" ++ (toJson source).compress
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>

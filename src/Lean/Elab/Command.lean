@@ -866,10 +866,9 @@ Thus `hint` does not need to be unique but ensuring it is usually unique helps w
 context name stable.
 
 In the current implementation, we call `withInitQuotContext` once in `elabCommandTopLevel` using the
-source input of the command as the hint. This helps with keeping macro scopes stable on changes to
-other parts of the file but not on changes to the command itself. Thus in each *declaration*
-elaborator we call `withInitQuotContext` again with the declaration name(s) as a hint so that
-changes to any other part of the declaration do not change the context name.
+command's token text as the hint. This keeps macro scopes stable on trivia edits and changes to
+other parts of the file. Each *declaration* elaborator calls `withInitQuotContext` again with
+the declaration name(s) so edits to its other tokens do not change the context name.
 -/
 def withInitQuotContext (hint? : Option UInt64) (act : CommandElabM Unit) : CommandElabM Unit := do
   let some hint := hint?
@@ -898,6 +897,22 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit := 
       recordExtraModUseFromDecl (isMeta := true) k
   stx.forArgsM recordUsedSyntaxKinds
 
+private def rawTokenHash (raw : Substring.Raw) : UInt64 := Id.run do
+  let stop := min raw.stopPos.byteIdx raw.str.utf8ByteSize
+  let mut i := raw.startPos.byteIdx
+  let mut h : UInt64 := 0
+  while w : i < stop do
+    let b := raw.str.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le w (Nat.min_le_right ..))
+    h := mixHash h b.toUInt64
+    i := i + 1
+  return h
+
+private partial def commandTokenHash (acc : UInt64) : Syntax → UInt64
+  | .node _ _ args => args.foldl commandTokenHash acc
+  | .atom _ val => mixHash acc (mixHash 0 (hash val))
+  | .ident _ raw .. => mixHash acc (mixHash 1 (rawTokenHash raw))
+  | .missing => acc
+
 /--
 `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
 macro expansion etc.
@@ -905,9 +920,7 @@ macro expansion etc.
 def elabCommandTopLevel (stx : Syntax) : CommandElabM Unit := withRef stx do profileitM Exception "elaboration" (← getOptions) do
   withReader ({ · with suppressElabErrors :=
     stx.hasMissing && !showPartialSyntaxErrors.get (← getOptions) }) do
-  -- initialize quotation context using hash of input string
-  let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
-  withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
+  withInitQuotContext (if stx.isMissing then none else some (commandTokenHash 0 stx)) do
   -- Reset messages and info state, which are both per-command
   modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
   try
