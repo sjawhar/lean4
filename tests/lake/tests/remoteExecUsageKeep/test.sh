@@ -568,3 +568,36 @@ PY
   test_cmd cmp "$W/recheck-index-seed.olean" "$tree/$OUT/B.olean"
   test_exp "$(dep_hash "$W/recheck-index-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
 )
+
+# A stale B whose saved trace does not parse is looked up in the usage index before it is sent, as a missing trace
+# is. The index restores B's service compile with its record; a candidate without a record, from a local compile, is
+# not eligible, so the lookup finds no match and B is sent.
+for arm in restored sent; do (
+  tree="$W/invalid-$arm"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/invalid-$arm-cache" FAKE_CAS="$W/invalid-$arm-cas"
+  make_chain "$tree"
+  if [ "$arm" = restored ]; then
+    remote_build invalid-restored-seed "$tree" T.B
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results invalid-restored-seed
+    cp "$tree/$OUT/B.trace" "$W/invalid-restored-seed.trace"
+    cp "$tree/$OUT/B.olean" "$W/invalid-restored-seed.olean"
+  else
+    build_at invalid-sent-seed "$tree" T.B
+  fi
+  printf 'not a trace' > "$tree/$OUT/B.trace"
+  unused_edit "$tree"
+  remote_build "invalid-$arm" "$tree" -v T.B
+  if [ "$arm" = restored ]; then
+    test_cmd_eq T.A run_targets invalid-restored
+    test_cmd_eq $'executed T.A\nkept T.B' remote_results invalid-restored
+    match_text 'usage index: restored' "$W/invalid-restored.out"
+    assert_record "$W/invalid-restored-seed.trace" "$tree/$OUT/B.trace" "$W/invalid-restored.jsonl"
+    test_cmd cmp "$W/invalid-restored-seed.olean" "$tree/$OUT/B.olean"
+    test_exp "$(dep_hash "$W/invalid-restored-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+  else
+    test_cmd_eq $'T.A\nT.B' run_targets invalid-sent
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results invalid-sent
+    match_text 'usage index: no match' "$W/invalid-sent.out"
+  fi
+); done
