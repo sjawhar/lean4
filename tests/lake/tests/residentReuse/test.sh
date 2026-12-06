@@ -59,7 +59,8 @@ new_case() {
   LIVE=$CASE_DIR/live
   mkdir -p "$LIVE"
   cp -a "$TEST_DIR/lakefile.lean" "$TEST_DIR/P.lean" "$TEST_DIR/P" "$TEST_DIR/Pre.lean" \
-    "$TEST_DIR/Pre" "$TEST_DIR/Input.lean" "$TEST_DIR/Count.lean" "$TEST_DIR/data.txt" "$LIVE/"
+    "$TEST_DIR/Pre" "$TEST_DIR/UsesPre.lean" "$TEST_DIR/Input.lean" "$TEST_DIR/Count.lean" "$TEST_DIR/data.txt" \
+    "$LIVE/"
   chmod -R u+w "$LIVE"
   # A separate local cache for every case prevents a previous case repairing removed outputs.
   export LAKE_CACHE_DIR=$CASE_DIR/cache
@@ -189,6 +190,16 @@ rm "$dynlib"
 compare_build 0 Pre
 test_exp -s "$dynlib"
 match_text 'Built Pre.A:dynlib' "$LAST_LIVE_OUT"
+
+new_case precompiledImportOneWorker
+# A kept job of UsesPre fetches Pre's shared library after it waits for a job, and that fetch waits in
+# turn (`LeanLib.recBuildShared`, `recCollectLocalModules`). With one worker thread, a kept job that
+# ran its later fetches inside the waited job's thread (a `sync` task) left no worker for them.
+export LEAN_NUM_THREADS=1
+prime UsesPre
+compare_build 0 UsesPre
+[ "$(rfield "$LAST_LIVE_PID" keptModules)" -gt 0 ] || fail "$CASE: the second build kept no module"
+unset LEAN_NUM_THREADS
 
 new_case inputFileChanged
 prime Input

@@ -26,16 +26,16 @@ open System (FilePath)
 namespace Lake
 
 /--
-How a build of the resident Lake process memoizes a facet: from the facet's info and function, the
-job to store. `Lake.Resident.Graph` returns a job of an earlier build where what its function fetched
-gives the same results.
+How a build of the resident Lake process memoizes a target or a facet: from its info and function,
+the job to store. `Lake.Resident.Graph` creates each key's job once in a build, and returns a job of
+an earlier build where what its function fetched gives the same results.
 -/
 public structure GraphHook where
   create : (info : BuildInfo) → FetchM (Job (BuildData info.key)) → FetchM (Job (BuildData info.key))
 
 /--
 Set by the resident Lake process alone: gives each build (`Workspace.startBuild`) its `GraphHook`.
-Unset, a build memoizes each facet with its function.
+Unset, a build memoizes each target and facet with its function.
 -/
 public builtin_initialize graphHook : IO.Ref (Option (BuildContext → BaseIO GraphHook)) ← IO.mkRef none
 
@@ -46,7 +46,10 @@ def recBuildWithIndex (hook? : Option GraphHook) (info : BuildInfo) : FetchM (Jo
     if let some decl := pkg.findTargetDecl? target then
       if h : decl.kind.isAnonymous then
         let key := BuildKey.packageTarget pkg.keyName target
-        fetchOrCreate key do (decl.targetConfig h).fetchFn pkg
+        let fetchFn := (decl.targetConfig h).fetchFn pkg
+        match hook? with
+        | none => fetchOrCreate key fetchFn
+        | some hook => fetchOrCreate key (hook.create (.target pkg target) fetchFn)
       else
         let kind := ⟨decl.kind, by simp [decl.target_eq_type h]⟩
         let job := Job.pure (kind := kind) <| decl.mkConfigTarget pkg

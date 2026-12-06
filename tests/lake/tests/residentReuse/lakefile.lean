@@ -13,6 +13,8 @@ lean_lib P
 lean_lib Pre where
   precompileModules := true
 
+lean_lib UsesPre
+
 input_file data where
   path := "data.txt"
   text := true

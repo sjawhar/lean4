@@ -11,6 +11,7 @@ import Lake.Config.Monad
 import Lake.Config.Workspace
 import Lake.CLI.Resident.State
 import Lake.CLI.Resident.Fingerprint
+import Init.System.Promise
 import Lean.Data.PersistentHashMap
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -76,6 +77,8 @@ structure BuildState where
   /-- The fingerprints of this build's results (`BuildState.fpOf`). -/
   fps : Shards 64 (PHashMap BuildKey UInt64)
   records : Shards 64 (List BuildRecord)
+  /-- The job of each key's first creation in this build (`BuildState.claim`); `none` where it failed. -/
+  claims : Shards 64 (DPHashMap BuildKey fun k => IO.Promise (Option (Job (BuildData k))))
 
 /--
 The settings that derived facets read: the fields of `BuildConfig` and `Lake.Env` that
@@ -263,12 +266,17 @@ def fallback (r : KeptRun info) (log : Log) : BaseIO (JobTask (BuildData info.ke
   | .error _ log =>
     return .pure (.error 0 {log, canceled := ← isCanceledFetch r.ctx.cancelTk? log})
 
-/-- Runs `advance` from the `i`th key, and again after each wait. -/
+/--
+Runs `advance` from the `i`th key, and again after each wait. Each later segment is a task of the
+thread pool at the priority of `Job.bindM`'s continuations, never a `sync` one: a segment fetches,
+and a facet's function can wait in its fetch (`LeanLib.recCollectLocalModules`), which the pool
+answers with another worker only for a task of its own.
+-/
 partial def resume (r : KeptRun info) (i : Nat) (pending : Array (UInt64 × Fetched))
     (check? : Option (UInt64 × Fetched)) (log : Log) : BaseIO (JobTask (BuildData info.key)) := do
   match ← r.advance i pending check? log with
   | .wait task i pending check? log =>
-    BaseIO.bindTask task (sync := true) fun _ => do
+    BaseIO.bindTask task (prio := .max) fun _ => do
       if ← r.canceled then return .pure canceledResult
       r.resume i pending check? log
   | .run log => r.fallback log
@@ -286,10 +294,33 @@ def keptJob (b : BuildState) (info : BuildInfo) (job : Job (BuildData info.key))
     let r : KeptRun info := {b, entry, job, fn, fetch, pkg?, stack, store, ctx}
     return .ok {job with task := ← r.resume 0 #[] none {}} log
 
-/-- The job to store at the first fetch of a facet in this build (`GraphHook.create`). -/
+/--
+Creates the job of `info` once in this build. `fetchOrCreate` reads the store before it creates a job
+and writes it after, so threads that fetch one key at once each create it, and a job that registers
+itself runs and is reported once for each; kept jobs fetch from many threads at once. A later creator
+waits for the first one's job and takes it, or creates its own where the first one's failed.
+-/
+def claim (b : BuildState) (info : BuildInfo) (mk : FetchM (Job (BuildData info.key))) :
+    FetchM (Job (BuildData info.key)) :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    let promise ← IO.Promise.new
+    let first? ← (b.claims.get (hash info.key)).atomically do
+      if let some p := (← get).get? info.key then
+        return some p
+      modify (·.insert info.key promise)
+      return none
+    if let some p := first? then
+      if let some (some job) ← IO.wait p.result? then
+        return .ok job log
+      return ← mk.toFn fetch pkg? stack store ctx log
+    match ← mk.toFn fetch pkg? stack store ctx log with
+    | .ok job log' => promise.resolve (some job); return .ok job log'
+    | .error e log' => promise.resolve none; return .error e log'
+
+/-- The job to store at the first fetch of a target or a facet in this build (`GraphHook.create`). -/
 def create (b : BuildState) (info : BuildInfo) (fn : FetchM (Job (BuildData info.key))) :
     FetchM (Job (BuildData info.key)) :=
-  match facetOf? info with
+  b.claim info <| match facetOf? info with
   | some facet =>
     if b.kept.contains facet then
       match b.graph[info.key]? with
@@ -325,7 +356,7 @@ def beginBuild (state : IO.Ref GraphState) (pending : IO.Ref (Array BuildState))
   let b : BuildState := {
     graph := if s.view == view then s.entries else {}
     view, kept := keptFacets ctx.workspace
-    fps := ← Shards.new 64 {}, records := ← Shards.new 64 []
+    fps := ← Shards.new 64 {}, records := ← Shards.new 64 [], claims := ← Shards.new 64 {}
   }
   pending.modify (·.push b)
   return {create := b.create}
