@@ -78,7 +78,7 @@ local_row() {
 # them all), so that a comparison reads their bytes.
 fetch_held() {
   [[ -n ${LAKE_REMOTE_EXEC:-} ]] || return 0
-  case ${LAKE_REMOTE_EXEC_LAZY:-} in
+  case $(printf '%s' "${LAKE_REMOTE_EXEC_LAZY:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]') in
     1|y|yes|t|true|on) ;;
     *) return 0 ;;
   esac

@@ -3012,7 +3012,7 @@ With lazy service outputs (`LAKE_REMOTE_EXEC_LAZY`), `held?` is the saved trace'
 caller fetched. The keep then fetches the rest of what it reads that the service holds before it reads it: the
 `.usage` and `.resolved` files that a `.usekey` file names when no pack holds the records (with `replay?`), and the
 import outputs the usage verdict reads (`fetchImportOutputs`). `keepOutputs?` keeps the outputs still held. A failed
-fetch gives the reason `the build service did not answer`.
+fetch of the `.usage` and `.resolved` gives the reason `the build service did not answer`.
 -/
 def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (hashes : ContentHashes) (line? : Option ModuleLine)
