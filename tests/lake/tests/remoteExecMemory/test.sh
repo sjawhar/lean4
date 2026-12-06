@@ -171,8 +171,8 @@ build_case() {
   in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
   echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
     "wall_s=$wall reading=$reading"
-  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $((4 * LEAN_NUM_THREADS))" \
-    "(4 x LEAN_NUM_THREADS) without the change: printed only"
+  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $THREADS_BOUND" \
+    "((e)'s bound, LEAN_NUM_THREADS + 16) without the change: printed only"
   check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
   ref="${upper}_INFLIGHT_REF_$n"
   check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
