@@ -173,7 +173,7 @@ test_run -d stale build P.C
 usepack_part "stale/$OUT/C.usepack" u > stale.usage
 printf '\n' >> stale.usage
 test_cmd usepack_set "stale/$OUT/C.usepack" u stale.usage
-test_cmd_out '"version":15' usepack_part "stale/$OUT/C.usepack" u
+test_cmd_out '"version":16' usepack_part "stale/$OUT/C.usepack" u
 rebuilds_c stale
 no_match_text "warning" produced.out
 usepack_alone "stale/$OUT/C"

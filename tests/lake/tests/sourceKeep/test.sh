@@ -239,6 +239,40 @@ PY
   compare_fresh T.A
 }
 
+# member_format USAGE KEY: B's records rewritten to another `.usage` and `.usekey` format version, the key bound to the
+# rewritten bytes. This Lake reads neither as its own, so a same-width comment edit compiles B.
+member_format() {
+  keep_fixture
+  seed T.A
+  read_record "$LIB/B" u usage > "$CASE/current.usage"
+  read_record "$LIB/B" k usekey > "$CASE/current.usekey"
+  "$PYTHON" - "$CASE" "$1" "$2" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root, usage_version, key_version = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+usage = json.loads((root / 'current.usage').read_text())
+usage['version'] = usage_version
+other = json.dumps(usage, separators=(',', ':')).encode()
+(root / 'other.usage').write_bytes(other)
+key = json.loads((root / 'current.usekey').read_text())
+key['version'] = key_version
+key['usage'] = hashlib.sha256(other).hexdigest()[:32]
+(root / 'other.usekey').write_text(json.dumps(key, separators=(',', ':')))
+PY
+  usepack_set "$LIB/B.usepack" u "$CASE/other.usage"
+  usepack_set "$LIB/B.usepack" k "$CASE/other.usekey"
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Built
+  check_verdict no-record
+  check_answer 7
+  compare_fresh T.A
+}
+
 k15() {
   keep_fixture
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -637,6 +671,9 @@ run_row K-11 imports_edit used
 run_row K-12 k12
 run_row K-13 k13
 run_stamp_row K-14 k14
+# The formats of LINUX-2693's member, and of the base this member builds on
+run_stamp_row K-14-other-member-format member_format 15 17
+run_stamp_row K-14-base-format member_format 14 16
 run_row K-15 k15
 run_stamp_row keep-after-cache-restore keep_after_restore files
 run_stamp_row keep-after-cache-restore-no-source-record keep_after_restore files missing

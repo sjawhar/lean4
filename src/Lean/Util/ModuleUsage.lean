@@ -1091,7 +1091,7 @@ opaque stopSourceWatch : IO (ByteArray × UInt32)
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 15
+def usageVersion : Nat := 16
 
 /-- `own` is `localDigests env nodes`, `closure` the module's `closureDigest`, `provides` its `ownProvides` and
 `indirect` its `ownIndirect`, as `setLocalDigests` stored them; `used` holds the imported names recorded while

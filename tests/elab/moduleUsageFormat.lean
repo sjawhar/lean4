@@ -15,7 +15,7 @@ def formats : List (Nat × List String) := [
   (14, ["closure", "digested", "extra", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip",
     "own", "provides", "providesDigest", "resolvedAll", "resolvedDigest", "specKeys", "specLookups", "used",
     "version"]),
-  (15, ["closure", "digested", "extra", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip",
+  (16, ["closure", "digested", "extra", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip",
     "own", "provides", "providesDigest", "resolvedAll", "resolvedDigest", "source", "specKeys", "specLookups", "used",
     "version"])]
 
