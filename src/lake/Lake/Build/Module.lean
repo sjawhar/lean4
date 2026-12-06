@@ -3855,7 +3855,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
 
 /--
 Replays a current trace or restores a local cache hit. Then the cutoff may keep a stale module whose outputs
-have a service record, or restore a usage-index entry with a record when the trace is missing, unreadable or stale.
+have a service record and no archive mark, or restore a usage-index entry with a record when the trace is missing,
+unreadable or stale. A trace without a record or with an archive mark gets only the usage-index lookup.
 Otherwise sends the action (`buildRemote`). Its trace and cache mapping, when written, use the hash of the
 inputs after promotion. Returns `none` when the `local` fallback must fetch the outputs instead.
 -/
@@ -3976,11 +3977,10 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     match ← remoteDecision? with
     | some (.unreachable _) | some (.toolchainMismatch _) => return none
     | _ => pure ()
-  let eligible := match savedTrace with
-    | .missing | .invalid => true
-    | .ok data => data.remote?.isSome && !data.fromArchive
-  unless eligible do return ← compile none
-  match ← mod.skipOrBuild presetup savedTrace depTrace cacheWith?
+  let decisionTrace : SavedTrace := match savedTrace with
+    | .ok data => if data.remote?.isSome && !data.fromArchive then savedTrace else .missing
+    | _ => savedTrace
+  match ← mod.skipOrBuild presetup decisionTrace depTrace cacheWith?
       (fun decided? _ => compile (decided?.map (·.2))) (requireRecord := true) (line? := some line)
       (replay? := some replay) with
   | .continued result => return result
