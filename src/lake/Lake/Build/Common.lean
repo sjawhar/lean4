@@ -80,8 +80,9 @@ public structure BuildMetadata where
   -/
   localHash? : Option Hash := none
   /--
-  For a module, the path and hash of its source file that a restore of the cache entry for this exact input recorded,
-  for `Module.sourceKeep?`. A compile records the source in `inputs` instead.
+  For a module, the path and hash of its source file, for `Module.sourceKeep?`, that a restore of this exact input
+  recorded: from the cache, through the usage index, or from the module's own archive. A compile records the source
+  in `inputs` instead.
   -/
   source? : Option (String × Hash) := none
   /--

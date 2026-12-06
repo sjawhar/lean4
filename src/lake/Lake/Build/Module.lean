@@ -2872,8 +2872,8 @@ def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM B
   usageCutoffEnabled
 
 /--
-Whether a trace that a restore from the cache writes records the module's source (`ModulePreSetup.restoredSource`):
-only a module eligible for a source keep (`Module.sourceKeep?`) needs it.
+Whether a trace that a restore from the cache, or an unpack of the module's own archive, writes records the module's
+source (`ModulePreSetup.restoredSource`): only a module eligible for a source keep (`Module.sourceKeep?`) needs it.
 -/
 def Module.needsRestoredSource (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
   return presetup.srcStamp?.isSome && (← mod.usageIndexApplies presetup)
@@ -2881,6 +2881,24 @@ def Module.needsRestoredSource (mod : Module) (presetup : ModulePreSetup) : JobM
 /-- The module's source path and hash, as a restored trace records them for `Module.sourceKeep?`. -/
 def ModulePreSetup.restoredSource (presetup : ModulePreSetup) : String × Hash :=
   (presetup.srcFile.toString, presetup.srcHash)
+
+/--
+Adds the module's local hash and source (`ModulePreSetup.restoredSource`) to `savedTrace`, the trace that an unpack of
+an archive of the module's input `inputHash` wrote: an archive's trace keeps neither, and `Module.sourceKeep?` needs
+both. Only these two keys are added, so the trace still has no `inputs` or `synthetic`. Returns the trace as it then is;
+a trace of another input, or a file that is no JSON object, stays as it is.
+-/
+def Module.recordUnpackedSource (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
+    (savedTrace : SavedTrace) : JobM SavedTrace := do
+  let .ok data := savedTrace | return savedTrace
+  unless data.depHash == inputHash do return savedTrace
+  let .ok contents ← (IO.FS.readFile mod.traceFile).toBaseIO | return savedTrace
+  let .ok trace@(.obj _) := Json.parse contents | return savedTrace
+  let localHash := presetup.localTrace.hash
+  let source := presetup.restoredSource
+  let trace := (trace.setObjVal! "localHash" (toJson localHash)).setObjVal! "source" (toJson source)
+  IO.FS.writeFile mod.traceFile trace.pretty
+  return .ok {data with localHash? := some localHash, source? := some source}
 
 /--
 Restores the outputs of a compile of the module that the usage index offers (`Module.lookupUsageIndex`), when its
@@ -4203,18 +4221,8 @@ where
         mod.clearOutputHashes
         removeFileIfExists mod.traceFile
         return .incomplete .missing none
-      -- An archive's trace keeps no local hash or source, which `Module.sourceKeep?` needs. Only these two keys are
-      -- added, so the trace still has no `inputs` or `synthetic`
       if recordSource then
-        if let .ok data := savedTrace then
-          if data.depHash == inputHash then
-            if let .ok contents ← (IO.FS.readFile mod.traceFile).toBaseIO then
-              if let .ok trace@(.obj _) := Json.parse contents then
-                let localHash := presetup.localTrace.hash
-                let source := presetup.restoredSource
-                let trace := (trace.setObjVal! "localHash" (toJson localHash)).setObjVal! "source" (toJson source)
-                IO.FS.writeFile mod.traceFile trace.pretty
-                savedTrace := .ok {data with localHash? := some localHash, source? := some source}
+        savedTrace ← mod.recordUnpackedSource presetup inputHash savedTrace
       -- The unpacked outputs are the module's, whether they restore here or the caller replays the
       -- unpacked trace; an archive keeps no service record
       ModuleLine.noteFound line? none hit.fromRemoteCache
@@ -4556,7 +4564,7 @@ where
             -- Restoring from the archive stamps the trace with the current input hash, so only
             -- missing outputs after a verified hash match are restored
             if !exist && status == .hashUpToDate then
-              unless (← unpackLocalLtar depTrace.hash) do
+              unless (← unpackLocalLtar presetup depTrace.hash) do
                 discard <| mod.buildLean presetup
             else
               -- Rebuilds outputs that exist, which `keepOutputs?` rejected, and missing ones after
@@ -4576,7 +4584,7 @@ where
           return {arts with keptFrom? := savedTrace.keptFrom?}
         -- As above: restore on a hash match and rebuild on a mtime match.
         if status == .hashUpToDate then
-          unless (← unpackLocalLtar depTrace.hash) do
+          unless (← unpackLocalLtar presetup depTrace.hash) do
             discard <| mod.buildLean presetup
         else
           discard <| mod.buildLean presetup
@@ -4790,10 +4798,12 @@ where
   -- input hash matches, and an unpack that is killed must not leave outputs that are not the
   -- archive's next to its trace. The usage-cutoff sidecars stay, because only an archive that
   -- `lake cache push` packed holds them: a killed unpack can leave old ones, which then do not bind
-  -- the unpacked `.olean` (`.usekey`), so the cutoff compiles the module. If the unpack fails, the
-  -- module's outputs, their `.hash` files and its trace are removed, so that a retry cannot replay
-  -- a partial result.
-  unpackLocalLtar (inputHash : Hash) : JobM Bool := do
+  -- the unpacked `.olean` (`.usekey`), so the cutoff compiles the module. As after a restore from the
+  -- cache, the unpacked trace records the module's source (`Module.recordUnpackedSource`) if the module
+  -- needs it (`Module.needsRestoredSource`) and its `.usekey` names its local hash and `inputHash`. If
+  -- the unpack fails, the module's outputs, their `.hash` files and its trace are removed, so that a
+  -- retry cannot replay a partial result.
+  unpackLocalLtar (presetup : ModulePreSetup) (inputHash : Hash) : JobM Bool := do
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
     unless expected? == some (← computeFileHash mod.ltarFile) do
       logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
@@ -4810,6 +4820,9 @@ where
       mod.clearOutputHashes
       removeFileIfExists mod.traceFile
       throw e
+    if (← mod.needsRestoredSource presetup) then
+      if (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some inputHash) then
+        discard <| mod.recordUnpackedSource presetup inputHash (← readTraceFile mod.traceFile)
     return true
 
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/

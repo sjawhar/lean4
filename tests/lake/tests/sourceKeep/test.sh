@@ -394,6 +394,35 @@ PY
   compare_fresh T.A
 }
 
+# B's own archive in the build directory replaces its missing `.olean` (`unpackLocalLtar`). The trace that leantar
+# unpacks keeps no local hash or source, so the unpack records them for the next source keep.
+keep_after_local_ltar_unpack() {
+  local_row "B's service record, not its own archive, restores its missing .olean"
+  local ir=.lake/build/ir/T
+  keep_fixture
+  # `-o` packs B's outputs into its own archive.
+  seed T.A -o "$CASE/outputs.jsonl"
+  test -s "$ir/B.ltar"
+  test -s "$ir/B.ltar.hash"
+  cp -- "$LIB/B.olean" "$CASE/B.olean"
+  rm -- "$LIB/B.olean" "$LIB/B.olean.hash"
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Replayed
+  check_no_build B
+  # The row reads no artifact cache (`LAKE_ARTIFACT_CACHE=false`): nothing restores B from it.
+  check no_match_pat 'Unpacked T\.B([ :()]|$)|restored artifact from cache' "$CASE/edit.log"
+  check cmp "$CASE/B.olean" "$LIB/B.olean"
+
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_keep
+  check_no_build A
+  check_answer 7
+  compare_fresh T.A
+}
+
 k17() {
   keep_fixture
   # Keep coordination out of Lean's usage records: each compile calls the same IO routine.
@@ -614,6 +643,7 @@ run_stamp_row keep-after-cache-restore-no-source-record keep_after_restore files
 run_stamp_row keep-after-mapped-archive-restore keep_after_restore mapped-archive
 run_stamp_row keep-after-packed-archive-restore keep_after_restore packed-archive
 run_stamp_row keep-after-index-restore keep_after_restore index
+run_stamp_row keep-after-local-ltar-unpack keep_after_local_ltar_unpack
 run_row K-16 trivia_edit '-- red' '-- tan'
 run_row K-17 k17
 run_row K-18 k18
