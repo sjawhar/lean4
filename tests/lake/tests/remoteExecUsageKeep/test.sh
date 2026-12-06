@@ -450,27 +450,44 @@ PY
   done
 )
 
-# A local, recordless B is not eligible for the service decision even
-# when the edit is unused. Under local, its job can keep after sending the action.
-for arm in stale fallback; do (
+# A recordless B cannot keep its own outputs: stale sends it when no indexed service compile passes,
+# restored recovers an indexed service compile, and fallback can keep locally after sending the action.
+for arm in stale fallback restored; do (
   export FAKE_CAS="$W/recordless-$arm-cas"
   tree="$W/recordless-$arm"
   make_chain "$tree"
+  if [ "$arm" = restored ]; then
+    export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/recordless-restored-cache"
+    remote_build recordless-restored-service "$tree" T.B
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recordless-restored-service
+    cp "$tree/$OUT/B.trace" "$W/recordless-restored-seed.trace"
+    cp "$tree/$OUT/B.olean" "$W/recordless-restored-seed.olean"
+    write_a "$tree" 2
+  fi
   LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build "recordless-$arm-seed" "$tree" T.B
   test_cmd_eq $'executed T.A\nlocal T.B' remote_results "recordless-$arm-seed"
   "$PYTHON" -c 'import json,sys; assert json.load(open(sys.argv[1])).get("remote") is None' "$tree/$OUT/B.trace"
+  if [ "$arm" = restored ]; then write_a "$tree" 1; fi
   unused_edit "$tree"
   if [ "$arm" = stale ]; then
     LAKE_USAGE_CUTOFF_TRACE=1 remote_build recordless-stale "$tree" -v T.B
     test_cmd_eq $'T.A\nT.B' run_targets recordless-stale
     test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recordless-stale
     no_match_pat 'usage cutoff: decision T\.B$' "$W/recordless-stale.out"
-  else
+  elif [ "$arm" = fallback ]; then
     LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build recordless-fallback "$tree" -v T.B
     test_cmd_eq $'T.A\nT.B' run_targets recordless-fallback
     test_cmd_eq $'executed T.A\nkept T.B' remote_results recordless-fallback
     match_text 'Replayed T.B' "$W/recordless-fallback.out"
     match_pat '^lake: usage cutoff: on, keep on; .* 1 kept$' "$W/recordless-fallback.out"
+  else
+    remote_build recordless-restored "$tree" -v T.B
+    test_cmd_eq T.A run_targets recordless-restored
+    test_cmd_eq $'executed T.A\nkept T.B' remote_results recordless-restored
+    match_text 'usage index: restored' "$W/recordless-restored.out"
+    assert_record "$W/recordless-restored-seed.trace" "$tree/$OUT/B.trace" "$W/recordless-restored.jsonl"
+    test_cmd cmp "$W/recordless-restored-seed.olean" "$tree/$OUT/B.olean"
+    test_exp "$(dep_hash "$W/recordless-restored-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
   fi
 ); done
 
@@ -601,3 +618,47 @@ for arm in restored sent; do (
     match_text 'usage index: no match' "$W/invalid-sent.out"
   fi
 ); done
+
+# An archive restore marks B's readable trace, but an unused edit can restore the service compile
+# from the usage index without sending B. The archive-only cache leaves the service index untouched.
+# Given the cache from before that restore, minus its usage index, the same tree sends B rather than
+# keeping the archive's outputs, though the cache can still restore their records.
+(
+  seed="$W/archive-index-seed"
+  tree="$W/archive-index"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/archive-index-cache" FAKE_CAS="$W/archive-index-cas"
+  make_chain "$seed"
+  remote_build archive-index-seed "$seed" T.B -o "$W/archive-index-outputs.jsonl"
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results archive-index-seed
+  cp "$seed/$OUT/B.trace" "$W/archive-index-seed.trace"
+  cp "$seed/$OUT/B.olean" "$W/archive-index-seed.olean"
+  mkdir -p "$W/archive-only-cache/artifacts"
+  cp "$LAKE_CACHE_DIR/artifacts/"*.ltar "$W/archive-only-cache/artifacts/"
+  LAKE_CACHE_DIR="$W/archive-only-cache" test_run -d "$seed" cache add "$W/archive-index-outputs.jsonl"
+  make_chain "$tree"
+  LAKE_CACHE_DIR="$W/archive-only-cache" remote_build archive-unpack "$tree" --no-build T.B
+  hello_only archive-unpack
+  test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results archive-unpack
+  "$PYTHON" - "$tree/$OUT/B.trace" <<'PY'
+import json, sys
+trace = json.load(open(sys.argv[1]))
+assert trace['fromArchive'] is True and trace.get('remote') is None, trace
+PY
+  unused_edit "$tree"
+  cp -r "$tree" "$W/archive-index-sent"
+  cp -r "$LAKE_CACHE_DIR" "$W/archive-sent-cache"
+  rm -rf "$W/archive-sent-cache/usage-index"
+  remote_build archive-index-restored "$tree" -v T.B
+  test_cmd_eq T.A run_targets archive-index-restored
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results archive-index-restored
+  match_text 'usage index: restored' "$W/archive-index-restored.out"
+  assert_record "$W/archive-index-seed.trace" "$tree/$OUT/B.trace" "$W/archive-index-restored.jsonl"
+  test_cmd cmp "$W/archive-index-seed.olean" "$tree/$OUT/B.olean"
+  test_exp "$(dep_hash "$W/archive-index-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+  LAKE_CACHE_DIR="$W/archive-sent-cache" FAKE_CAS="$W/archive-sent-cas" \
+    remote_build archive-index-sent "$W/archive-index-sent" -v T.B
+  test_cmd_eq $'T.A\nT.B' run_targets archive-index-sent
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results archive-index-sent
+  no_match_text 'usage index: restored' "$W/archive-index-sent.out"
+)
