@@ -8,9 +8,10 @@ source ../common.sh
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
 # without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
 # archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
-# replaced, no cache mapping, `--rehash`, `-o`, kept) and the cache's entry with a new modification time, which it
-# takes, `.olean` bytes changed in place under an intact `.hash` file, or a removed or other one followed by a build
-# with no change, with a matching stamp record and without one, and `--no-build`, which stamps nothing.
+# replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`, kept) and the cache's entry
+# with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
+# removed or other one followed by a build with no change, with a matching stamp record and without one, and
+# `--no-build`, which stamps nothing.
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
@@ -359,7 +360,7 @@ observe hash-missing-same
 expect_runs 0 -
 
 # Another file with the variant's bytes, a second link and the original modification time, whose `.hash` file holds the
-# variant's hash: the importer compiles again, and the file keeps the variant's bytes
+# variant's hash: the importer compiles again
 new_case replaced
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced.orig.olean"
@@ -375,7 +376,24 @@ test_cmd same_mtime "$W/replaced.orig.olean" "$f"
 observe replaced
 expect_runs 0 T.B
 expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+
+# The same with the `.hash` file intact, holding the trace's hash: the outputs replay, and the file keeps the variant's
+# bytes
+new_case replaced-intact
+f="$T/$OUT/A.olean"
+test_cmd cp -p "$f" "$W/replaced-intact.orig.olean"
+test_cmd cp "$VARIANT_OLEAN" "$W/replaced-intact.olean"
+test_cmd touch -r "$W/replaced-intact.orig.olean" "$W/replaced-intact.olean"
+test_cmd ln "$W/replaced-intact.olean" "$W/replaced-intact.link"
+test_cmd rm -f "$f"
+test_cmd mv "$W/replaced-intact.olean" "$f"
+test_exp "$(stat_ch "$f")" -eq 2
+test_cmd same_mtime "$W/replaced-intact.orig.olean" "$f"
+observe replaced-intact
+expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+not_stamp T.A
 test_cmd cmp "$VARIANT_OLEAN" "$f"
+test_exp ! "$f" -ef "$(olean_entry "$f")"
 
 # `--no-build` sends nothing but `hello` and stamps nothing: the outputs stamp stays as it is, also without T.A's record
 new_case nobuild
