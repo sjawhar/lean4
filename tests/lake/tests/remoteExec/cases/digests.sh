@@ -357,8 +357,9 @@ row_D11() (
 # D12: the fallback builds the tree with the usage cutoff on, and its compiles fill a Lake cache (artifact cache on)
 # with no service record. A fresh tree on that cache, built through the service, restores none of them: with the cutoff
 # on, they are not what the service compiles (D11), so each module goes to the service in its own job, as on a cache
-# miss. The build leaves the tree up to date: `--no-build` builds nothing, each line has the service's record, and the
-# next build sends no request
+# miss. The build leaves the tree up to date: `--no-build` builds nothing and takes each module by its stamp (the
+# build left each output the cache's entry and stamped it), each line has the service's record, and the next build
+# sends no request
 row_D12() (
   export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D12-local; logs D12-local
@@ -370,7 +371,7 @@ row_D12() (
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
   check_lines "$DW/D12-no-build.jsonl" --modules "$RX_MODS" \
-    --expect '*:result=local-cache,action=digest,outputs=digests,code=null'
+    --expect '*:result=stamp,action=digest,outputs=digests,code=null'
   logs D12-again
   test_run build Rx
   test_cmd_eq 0 count_method run

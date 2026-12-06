@@ -24,13 +24,17 @@ LAKE_REMOTE_EXEC_SYSROOT=$(lean --print-prefix)
 export LAKE_REMOTE_EXEC_SYSROOT
 export LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=0
 
+# write_a DIR S: DIR's `T/A.lean`, with `T.A`'s string `s` S
+write_a() {
+  printf '/-! The module that `T.B` imports. -/\ndef s : String := "%s"\ndef a : Nat := 1\n' "$2" > "$1/T/A.lean"
+}
+
 # make_tree DIR [S]: the package in the new directory DIR, with `T.A`'s string `s` S (default `aaaa`)
 make_tree() {
   rm -rf "$1"
   mkdir -p "$1/T"
   printf 'name = "stamp"\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
-  printf '/-! The module that `T.B` imports. -/\ndef s : String := "%s"\ndef a : Nat := 1\n' "${2:-aaaa}" \
-    > "$1/T/A.lean"
+  write_a "$1" "${2:-aaaa}"
   printf 'import T.A\n/-! A user of both definitions of `T.A`. -/\ndef b : Nat := s.length + a\n' > "$1/T/B.lean"
 }
 
@@ -67,6 +71,20 @@ print(",".join(sorted({r["method"] for r in rows if "method" in r})) or "-")
 PY
 }
 
+# requests LABEL: each request of build LABEL, as `METHOD`, or `METHOD:TARGET` when its params have a target, sorted
+# and comma-joined with repeats kept, or `-` for none
+requests() {
+  "$PYTHON" - "$W/$1.requests" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+rows = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+def shown(r):
+    t = (r.get("params") or {}).get("target")
+    return r["method"] if t is None else f'{r["method"]}:{t}'
+print(",".join(sorted(shown(r) for r in rows if "method" in r)) or "-")
+PY
+}
+
 # results LABEL [raw]: `TARGET:RESULT` of each `lean` line of build LABEL, sorted and comma-joined, or `-` for none;
 # unless `raw`, `stamp` shows as `local-cache`
 results() {
@@ -81,6 +99,13 @@ PY
 
 # stamp_of TREE MOD: MOD's record in TREE's outputs stamp; fails if there is none
 stamp_of() { lean --run "$STAMPS_LEAN" get "$1/.lake/build/outputs.stamps" "$2"; }
+# drop_stamp MOD: removes MOD's record from $T's outputs stamp, if the file exists; then MOD has no record
+drop_stamp() {
+  if [ -e "$T/.lake/build/outputs.stamps" ]; then
+    test_cmd lean --run "$STAMPS_LEAN" del "$T/.lake/build/outputs.stamps" "$1"
+  fi
+  test_cmd_fails stamp_of "$T" "$1"
+}
 
 # olean_hash_line TREE MOD: MOD has a record in TREE's outputs stamp, which this prints, with a line for its `.olean`'s
 # `.hash` file: the file's device, inode, size, modification time and status-change time (8 fields)
@@ -90,6 +115,11 @@ olean_hash_line() {
   printf '%s\n' "$record"
   awk '$1 ~ /\.olean\.hash$/ && NF == 8 { n++ } END { exit n >= 1 ? 0 : 1 }' <<< "$record"
 }
+
+# inode FILE: FILE's inode number
+inode() { ls -i "$1" | awk '{ print $1 }'; }
+# olean_entry OLEAN: the Lake cache's entry of OLEAN, which its `.hash` file names
+olean_entry() { echo "$LAKE_CACHE_DIR/artifacts/$(cat "$1.hash").olean"; }
 
 # check_lines LOG ARGS...: lines_check.py's checks of a LAKE_REMOTE_EXEC_LOG file (see its docstring)
 check_lines() { test_cmd "$PYTHON" "$LINES_CHECK" "$@"; }
