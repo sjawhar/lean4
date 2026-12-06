@@ -25,6 +25,10 @@ extern "C" LEAN_EXPORT uint8 lean_sharecommon_eq(b_obj_arg o1, b_obj_arg o2) {
     } else {
         size_t header_sz = sizeof(lean_object);
         lean_assert(sz1 >= header_sz);
+        if (tag == LeanString) {
+            lean_source_watch_note_whole(o1);
+            lean_source_watch_note_whole(o2);
+        }
         // compare objects' bodies
         return memcmp(reinterpret_cast<char*>(o1) + header_sz, reinterpret_cast<char*>(o2) + header_sz, sz1 - header_sz) == 0;
     }
@@ -40,6 +44,7 @@ extern "C" LEAN_EXPORT uint64_t lean_sharecommon_hash(b_obj_arg o) {
     } else {
         // hash relevant parts of the header
         unsigned init = hash(tag, lean_ptr_other(o));
+        if (tag == LeanString) lean_source_watch_note_whole(o);
         // hash body
         return hash_str(sz - header_sz, reinterpret_cast<unsigned char const *>(o) + header_sz, init);
     }
@@ -207,6 +212,7 @@ class sharecommon_fn {
         new_a->m_size     = sz;
         new_a->m_capacity = sz;
         new_a->m_length   = len;
+        lean_source_watch_note_whole(a);
         memcpy(new_a->m_data, lean_to_string(a)->m_data, sz);
         save(a, (lean_object*)new_a);
     }

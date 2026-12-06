@@ -27,6 +27,7 @@ import Lean.Util.CollectAxioms
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
 import Init.Data.String.Iterate
+import Init.While
 public section
 
 /-!
@@ -982,9 +983,115 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
       some (m, specKeysOf (specCacheEntries env (some i)))
     else none
 
+/-- The opener at the start of a replayed trivia range, before any comment body. -/
+inductive SourceCommentOpener where
+  | line | block | whitespace
+  deriving BEq, Repr, ToJson, FromJson
+
+/--
+The opener of the first ordinary comment of the trivia range `[start, stop)`, or `none` if the range holds none: `line`
+for a comment that starts with two hyphens, `block` for one that starts with a slash followed by a hyphen and does not
+open a doc comment, and `whitespace` when space or newline bytes come before the comment. `byteAt` reads a byte of the
+range in the normalized text; the frontend passes a reader that does not
+count the byte as a source read, and Lake's source verdict one that reads the new text.
+-/
+def SourceCommentOpener.classify? (byteAt : Nat → UInt8) (start stop : Nat) : Option SourceCommentOpener :=
+  go start
+where
+  go (i : Nat) : Option SourceCommentOpener :=
+    if h : i < stop then
+      let c := byteAt i
+      if c == ' '.toUInt8 || c == '\n'.toUInt8 then go (i + 1)
+      else if i + 1 < stop then
+        let second := byteAt (i + 1)
+        let opener (here : SourceCommentOpener) := if i == start then here else .whitespace
+        if c == '-'.toUInt8 && second == '-'.toUInt8 then
+          some (opener .line)
+        else if c == '/'.toUInt8 && second == '-'.toUInt8 then
+          let third := if i + 2 < stop then byteAt (i + 2) else 0
+          if third == '-'.toUInt8 || third == '!'.toUInt8 then none else some (opener .block)
+        else none
+      else none
+    else none
+  termination_by stop - i
+  decreasing_by omega
+
+/-- A half-open trivia range containing a comment, in normalized UTF-8 bytes. -/
+structure SourceComment where
+  start : Nat
+  stop : Nat
+  opener : SourceCommentOpener
+  deriving BEq, Repr, ToJson, FromJson
+
+/-- The source evidence in `.usage`. All positions are byte offsets into the normalized text.
+`comments` are in source order. `reads` are maximal observed runs inside those comments and the
+unparsed tail. If `whole` is nonempty, the source is not eligible for replay. -/
+structure SourceRecord where
+  bytes : Nat
+  comments : Array SourceComment
+  /-- Digest of the compile input after masking its unread bytes (`SourceRecord.mask`), if eligible for reuse. -/
+  mask? : Option Digest := none
+  reads : Array (Nat × Nat)
+  tail : Nat
+  whole : Array String
+  deriving BEq, ToJson, FromJson
+
+/-- The reason for rejecting source reuse when a compile read outside the ranges it could record. -/
+def SourceRecord.wholeReason? (record : SourceRecord) : Option String :=
+  if record.whole.isEmpty then none else some s!"whole: {", ".intercalate record.whole.toList}"
+
+/--
+Hashes normalized source text after replacing unread code points in the recorded comments and unparsed tail
+with their classes. A newline stays a newline and every other unread code point becomes a marker of its
+UTF-8 width (which also determines its UTF-16 width). A code point any read touches is retained in full.
+
+Returns an error for a whole-source read, a different byte length, or invalid ranges.
+-/
+def SourceRecord.mask (record : SourceRecord) (source : String) : Except String Digest := do
+  if let some reason := record.wholeReason? then throw reason
+  unless record.bytes == source.utf8ByteSize do throw "length"
+  unless record.tail ≤ record.bytes do throw "no-record"
+  let mut readEnd := 0
+  for (first, last) in record.reads do
+    unless readEnd ≤ first && first < last && last ≤ record.bytes do throw "no-record"
+    readEnd := last
+  let mut bytes := source.toUTF8
+  let mut read := 0
+  let mut previous := 0
+  -- the comment runs in source order, then the unparsed tail
+  for k in [0:record.comments.size + 1] do
+    let run := record.comments[k]?
+    if let some c := run then
+      unless c.start < c.stop && c.stop ≤ record.tail do throw "no-record"
+    let start := run.map (·.start) |>.getD record.tail
+    let stop := run.map (·.stop) |>.getD record.bytes
+    unless previous ≤ start do throw "no-record"
+    previous := stop
+    let mut i := start
+    while i < stop do
+      -- a position inside a code point would read as the default character
+      unless bytes[i]! &&& 0xc0 != 0x80 do throw "no-record"
+      let c := (⟨i⟩ : String.Pos.Raw).get source
+      let width := c.utf8Size
+      unless i + width ≤ stop do throw "no-record"
+      while record.reads[read]?.any (·.2 ≤ i) do read := read + 1
+      unless record.reads[read]?.any (·.1 < i + width) do
+        bytes := bytes.set! i (if c == '\n' then '\n'.toUInt8 else width.toUInt8)
+        for j in [i + 1 : i + width] do bytes := bytes.set! j 0
+      i := i + width
+  return Digest.ofBytes bytes
+
+/-- Starts an isolated source watch for runtime tests. Cannot replace an active frontend watch. -/
+@[extern "lean_source_watch_start"]
+opaque startSourceWatch (source path : @& String) : IO Unit
+
+/-- Stops an isolated source watch and returns its bitmap and reason bits. -/
+@[extern "lean_source_watch_stop"]
+opaque stopSourceWatch : IO (ByteArray × UInt32)
+
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 14
+def usageVersion : Nat := 16
 
 /-- `own` is `localDigests env nodes`, `closure` the module's `closureDigest`, `provides` its `ownProvides` and
 `indirect` its `ownIndirect`, as `setLocalDigests` stored them; `used` holds the imported names recorded while
@@ -1007,7 +1114,7 @@ function's own lookups. `noskip` is set when the run reused commands from an `--
 commands never call `addDecl` in this process and `used` may miss constants they used. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest)) (closure : Digest)
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) : IO Unit := do
+    (incrLoaded : Bool) (path : System.FilePath) (source : Option SourceRecord := none) : IO Unit := do
   let s := state env
   let allExtra := (getLocalExtraModUses env).foldl (·.insert ·) (← extraModUsesByChecks)
   let importedHint := (← compileHints).any fun n =>
@@ -1058,6 +1165,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := digestJsonInto (out ++ ",\"providesDigest\":") (providesDigestOf provides indirect)
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
+  out := out ++ ",\"source\":" ++ (toJson source).compress
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>

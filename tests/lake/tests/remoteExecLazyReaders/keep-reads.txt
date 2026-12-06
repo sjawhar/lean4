@@ -1,0 +1,9 @@
+# reader output fetch: each read of a module's own output on the path of its source keep (Module.sourceKeep?, LINUX-2676 A5)
+Module.sourceRecords usage Module.sourceKeep?
+Module.sourceRecords resolved Module.sourceKeep?
+Module.usageVerdict olean Module.skipOrBuildCore
+Module.usageVerdict usage Module.sourceKeep?
+Module.usageVerdict resolved Module.sourceKeep?
+Module.keepOutputs? olean Module.skipOrBuildCore
+Module.cacheUsageRecords usage Module.sourceKeep?
+Module.cacheUsageRecords resolved Module.sourceKeep?

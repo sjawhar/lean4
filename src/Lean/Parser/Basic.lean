@@ -533,58 +533,127 @@ def takeWhileFn (p : Char → Bool) : ParserFn :=
 def takeWhile1Fn (p : Char → Bool) (errorMsg : String) : ParserFn :=
   andthenFn (satisfyFn p errorMsg) (takeWhileFn p)
 
+@[extern "lean_source_watch_get_unnoted"]
+private def triviaGetRaw (str : @& String) (pos : @& String.Pos.Raw) : Char :=
+  pos.get str
+
+@[extern "lean_source_watch_next_unnoted"]
+private def triviaNextRaw (str : @& String) (pos : @& String.Pos.Raw) : String.Pos.Raw :=
+  pos.next str
+
+@[never_extract, extern "lean_source_watch_defer_trivia"]
+private def deferTrivia (_str : @& String) : Bool := false
+
+@[never_extract, extern "lean_source_watch_note_trivia"]
+private def noteTrivia (_str : @& String) (_start _stop _observed : @& String.Pos.Raw)
+    (_replayable : Bool) (result : ParserState) : ParserState := result
+
+@[inline] private def triviaGet (deferReads : Bool) (c : ParserContext) (i : String.Pos.Raw) : Char :=
+  if deferReads then triviaGetRaw c.inputString i else c.get i
+
+@[inline] private def triviaGet' (deferReads : Bool) (c : ParserContext) (i : String.Pos.Raw)
+    (h : ¬ c.atEnd i) : Char :=
+  if deferReads then triviaGetRaw c.inputString i else c.get' i h
+
+@[inline] private def triviaNext (deferReads : Bool) (c : ParserContext) (i : String.Pos.Raw) :
+    String.Pos.Raw :=
+  if deferReads then triviaNextRaw c.inputString i else c.next i
+
+@[inline] private def triviaNext' (deferReads : Bool) (c : ParserContext) (i : String.Pos.Raw)
+    (h : ¬ c.atEnd i) : String.Pos.Raw :=
+  if deferReads then triviaNextRaw c.inputString i else c.next' i h
+
 variable (pushMissingOnError : Bool) in
-partial def finishCommentBlock (nesting : Nat) : ParserFn := fun c s =>
+private partial def finishCommentBlockCore (deferReads : Bool) (nesting : Nat) : ParserFn := fun c s =>
   let i := s.pos
   if h : c.atEnd i then eoi s
   else
-    let curr := c.get' i h
-    let i    := c.next' i h
+    let curr := triviaGet' deferReads c i h
+    let i    := triviaNext' deferReads c i h
     if curr == '-' then
       if h : c.atEnd i then eoi s
       else
-        let curr := c.get' i h
+        let curr := triviaGet' deferReads c i h
         if curr == '/' then -- "-/" end of comment
-          if nesting == 1 then s.next' c i h
-          else finishCommentBlock (nesting-1) c (s.next' c i h)
+          let s := s.setPos (triviaNext' deferReads c i h)
+          if nesting == 1 then s
+          else finishCommentBlockCore deferReads (nesting-1) c s
         else
-          finishCommentBlock nesting c (s.setPos i)
+          finishCommentBlockCore deferReads nesting c (s.setPos i)
     else if curr == '/' then
       if h : c.atEnd i then eoi s
       else
-        let curr := c.get' i h
-        if curr == '-' then finishCommentBlock (nesting+1) c (s.next' c i h)
-        else finishCommentBlock nesting c (s.setPos i)
-    else finishCommentBlock nesting c (s.setPos i)
+        let curr := triviaGet' deferReads c i h
+        if curr == '-' then
+          finishCommentBlockCore deferReads (nesting+1) c (s.setPos (triviaNext' deferReads c i h))
+        else finishCommentBlockCore deferReads nesting c (s.setPos i)
+    else finishCommentBlockCore deferReads nesting c (s.setPos i)
 where
   eoi s := s.mkUnexpectedError (pushMissing := pushMissingOnError) "unterminated comment"
 
-/-- Consume whitespace and comments -/
-partial def whitespace : ParserFn := fun c s =>
-  let i := s.pos
-  if h : c.atEnd i then s
-  else
-    let curr := c.get' i h
-    if curr == '\t' then
-      s.mkUnexpectedError (pushMissing := false) "tabs are not allowed; please configure your editor to expand them"
-    else if curr == '\r' then
-      s.mkUnexpectedError (pushMissing := false) "isolated carriage returns are not allowed"
-    else if curr.isWhitespace then whitespace c (s.next' c i h)
-    else if curr == '-' then
-      let i    := c.next' i h
-      let curr := c.get i
-      if curr == '-' then andthenFn (takeUntilFn (fun c => c = '\n')) whitespace c (s.next c i)
-      else s
-    else if curr == '/' then
-      let i        := c.next' i h
-      let curr     := c.get i
-      if curr == '-' then
-        let i    := c.next i
-        let curr := c.get i
-        if curr == '-' || curr == '!' then s -- "/--" and "/-!" doc comment are actual tokens
-        else andthenFn (finishCommentBlock (pushMissingOnError := false) 1) whitespace c (s.next c i)
-      else s
+def finishCommentBlock (pushMissingOnError : Bool) (nesting : Nat) : ParserFn :=
+  finishCommentBlockCore pushMissingOnError false nesting
+
+private partial def finishLineComment (deferReads : Bool) (c : ParserContext) (i : String.Pos.Raw) :
+    String.Pos.Raw :=
+  if h : c.atEnd i then i
+  else if triviaGet' deferReads c i h == '\n' then i
+  else finishLineComment deferReads c (triviaNext' deferReads c i h)
+
+private partial def whitespaceCore (deferReads : Bool) (c : ParserContext) (s : ParserState) :
+    ParserState :=
+  loop s.pos false s
+where
+  finish (start : String.Pos.Raw) (hasComment : Bool) (s : ParserState) (observed : String.Pos.Raw) :=
+    if deferReads then noteTrivia c.inputString start s.pos observed (hasComment && !s.hasError) s
     else s
+
+  loop (start : String.Pos.Raw) (hasComment : Bool) (s : ParserState) : ParserState :=
+    let i := s.pos
+    if h : c.atEnd i then finish start hasComment s i
+    else
+      let curr := triviaGet' deferReads c i h
+      if curr == '\t' then
+        finish start hasComment
+          (s.mkUnexpectedError (pushMissing := false) "tabs are not allowed; please configure your editor to expand them")
+          (i + curr)
+      else if curr == '\r' then
+        finish start hasComment
+          (s.mkUnexpectedError (pushMissing := false) "isolated carriage returns are not allowed")
+          (i + curr)
+      else if curr.isWhitespace then
+        loop start hasComment (s.setPos (triviaNext' deferReads c i h))
+      else if curr == '-' then
+        let i := triviaNext' deferReads c i h
+        let curr := triviaGet deferReads c i
+        if curr == '-' then
+          let s := s.setPos (finishLineComment deferReads c (triviaNext deferReads c i))
+          if s.hasError then finish start true s s.pos else loop start true s
+        else finish start hasComment s (i + curr)
+      else if curr == '/' then
+        let i := triviaNext' deferReads c i h
+        let curr := triviaGet deferReads c i
+        if curr == '-' then
+          let i := triviaNext deferReads c i
+          let curr := triviaGet deferReads c i
+          if curr == '-' || curr == '!' then
+            finish start hasComment s (i + curr) -- Doc comments are tokens.
+          else
+            let s := finishCommentBlockCore false deferReads 1 c (s.setPos (triviaNext deferReads c i))
+            if s.hasError then finish start true s c.endPos else loop start true s
+        else finish start hasComment s (i + curr)
+      else finish start hasComment s (i + curr)
+
+/-- Consume whitespace and comments -/
+def whitespace : ParserFn := fun c s =>
+  let deferReads :=
+    -- The stage0 runtime does not provide the source-watch externs.
+    if Internal.isStage0 () then false
+    else
+      -- Only successful scans with the full input bound can match the final replay.
+      -- Other bounds and pre-existing errors can change how far the scan reads.
+      deferTrivia c.inputString && c.endPos == c.inputString.rawEndPos && !s.hasError
+  whitespaceCore deferReads c s
 
 def ParserContext.mkEmptySubstringAt (c : ParserContext) (p : String.Pos.Raw) : Substring.Raw :=
   c.substring p p
@@ -1190,9 +1259,37 @@ def checkTailLinebreak (prev : Syntax) : Bool :=
   | .original _ _ trailing _ => trailing.contains '\n'
   | _ => false
 
-def checkLinebreakBeforeFn (errorMsg : String) : ParserFn := fun _ s =>
+private partial def hasLineStartIn (positions : Array String.Pos.Raw) (start stop : String.Pos.Raw) :
+    Bool :=
+  -- Entry zero and the EOF sentinel are not line breaks. At a final newline the
+  -- real line start and the sentinel have the same offset.
+  go 1 (positions.size - 1)
+where
+  go (lo hi : Nat) : Bool :=
+    if lo < hi then
+      let mid := (lo + hi) / 2
+      let pos := positions[mid]!
+      if pos ≤ start then go (mid + 1) hi
+      else if pos > stop then go lo mid
+      else true
+    else false
+
+private unsafe def checkTailLinebreakInImpl (map : FileMap) (prev : Syntax) : Bool :=
+  match prev.getTailInfo with
+  | .original _ _ trailing _ =>
+    if ptrEq trailing.str map.source && trailing.stopPos ≤ map.source.rawEndPos then
+      hasLineStartIn map.positions trailing.startPos trailing.stopPos
+    else
+      trailing.contains '\n'
+  | _ => false
+
+@[implemented_by checkTailLinebreakInImpl]
+private def checkTailLinebreakIn (_map : FileMap) (prev : Syntax) : Bool :=
+  checkTailLinebreak prev
+
+def checkLinebreakBeforeFn (errorMsg : String) : ParserFn := fun c s =>
   let prev := s.stxStack.back
-  if checkTailLinebreak prev then s else s.mkError errorMsg
+  if checkTailLinebreakIn c.fileMap prev then s else s.mkError errorMsg
 
 /-- The `linebreak` parser requires that there is at least one line break at this location.
 (The line break may be inside a comment.)
@@ -1573,7 +1670,8 @@ This parser has the same arity as `p` - it just forwards the results of `p`. -/
 
 def withPositionAfterLinebreak : Parser → Parser := withFn fun f c s =>
   let prev := s.stxStack.back
-  adaptCacheableContextFn (fun c => if checkTailLinebreak prev then { c with savedPos? := s.pos } else c) f c s
+  let linebreak := checkTailLinebreakIn c.fileMap prev
+  adaptCacheableContextFn (fun c => if linebreak then { c with savedPos? := s.pos } else c) f c s
 
 /-- `withoutPosition(p)` runs `p` without the saved position, meaning that position-checking
 parsers like `colGt` will have no effect. This is usually used by bracketing constructs like

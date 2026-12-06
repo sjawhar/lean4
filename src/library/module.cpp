@@ -22,6 +22,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "runtime/hash.h"
 #include "runtime/io.h"
 #include "runtime/compact.h"
+#include "runtime/source_watch.h"
 #include "runtime/buffer.h"
 #include "runtime/string_ref.h"
 #include "runtime/array_ref.h"
@@ -490,6 +491,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         if (fstat(fd.get(), &st) == -1) {
             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
         }
+#ifdef LEAN_WINDOWS
+        // The CRT's stat has no inode on Windows.
+        source_watch_note_fd(fd.get());
+#else
+        source_watch_note_file(st.st_dev, st.st_ino);
+#endif
         size_t size = st.st_size;
 
         olean_header default_header = {};

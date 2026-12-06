@@ -34,6 +34,10 @@ To avoid this, use an absolute path (e.g., from `IO.FS.realPath`).
 @[extern "lean_dynlib_load"]
 opaque Dynlib.load (path : @& System.FilePath) : IO Dynlib
 
+@[extern "lean_dynlib_load_recorded"]
+private def loadRecordedLibrary (path : @& System.FilePath) : IO Dynlib :=
+  Dynlib.load path
+
 /-- Returns the symbol of the dynamic library with the specified name (if any).  -/
 @[extern "lean_dynlib_get"]
 opaque Dynlib.get? (dynlib : @& Dynlib) (sym : @& String) : Option dynlib.Symbol
@@ -54,6 +58,11 @@ of the dynamic library can be prevented via `Runtime.markPersistent` or
 @[extern "lean_dynlib_symbol_run_as_init"]
 unsafe opaque Dynlib.Symbol.runAsInit {dynlib : @& Dynlib} (sym : @& dynlib.Symbol) : IO Unit
 
+private def loadDynlibWith (load : System.FilePath → IO Dynlib) (path : System.FilePath) : IO Unit := do
+  let dynlib ← load path
+  -- Lean never unloads libraries. There are no concurrent accesses to this handle yet.
+  let _ ← unsafe Runtime.markPersistent dynlib
+
 /--
 Dynamically loads a shared library so that its symbols can be used by
 the Lean interpreter (e.g., for interpreting `@[extern]` declarations).
@@ -65,11 +74,31 @@ If multiple libraries share common symbols, those symbols should be linked
 and loaded as separate libraries.
 -/
 @[export lean_load_dynlib]
-def loadDynlib (path : System.FilePath) : IO Unit := do
-  let dynlib ← Dynlib.load path
-  -- Lean never unloads libraries.
-  -- Safety: There are no concurrent accesses to `dynlib` at this point.
+def loadDynlib (path : System.FilePath) : IO Unit :=
+  loadDynlibWith Dynlib.load path
+
+/-- Only for the frontend, with Lake's proof that all code in the library records source reads. -/
+unsafe def loadRecordedDynlib (path : System.FilePath) : IO Unit :=
+  loadDynlibWith loadRecordedLibrary path
+
+private def loadPluginWith (load : System.FilePath → IO Dynlib) (path : System.FilePath)
+    (initFn? : Option String) : IO Unit := do
+  -- We never want to look up plugins using the system library search
+  let path ← IO.FS.realPath path
+  let name ← initFn?.getDM do
+    let some name := path.fileStem
+    | throw <| IO.userError s!"error, plugin has invalid file name '{path}'"
+    -- Lean libraries can be prefixed with `lib` or suffixed with `_shared`
+    -- under some configurations. We strip these from the default initializer symbol.
+    let name := name.dropPrefix "lib" |>.dropSuffix "_shared"
+    return s!"initialize_{name}"
+  let dynlib ← load path
+  let some sym := dynlib.get? name
+    | throw <| IO.userError s!"error loading plugin, initializer not found '{name}'"
+  -- Marking the library persistent keeps pointers installed by its initializer valid.
   let _ ← unsafe Runtime.markPersistent dynlib
+  -- Attribute changes the initializer makes to global state to the plugin that set them up.
+  withPluginLoading (unsafe sym.runAsInit)
 
 /--
 Loads a Lean plugin and runs its initializers.
@@ -93,29 +122,9 @@ If multiple plugins share common symbols (e.g., imports), those symbols
 should be linked and loaded separately.
 -/
 @[export lean_load_plugin]
-def loadPlugin (path : System.FilePath) (initFn? : Option String := none) : IO Unit := do
-  -- We never want to look up plugins using the system library search
-  let path ← IO.FS.realPath path
-  let name ← initFn?.getDM do
-    let some name := path.fileStem
-    | throw <| IO.userError s!"error, plugin has invalid file name '{path}'"
-    -- Lean libraries can be prefixed with `lib` or suffixed with `_shared`
-    -- under some configurations. We strip these from the default initializer symbol.
-    let name := name.dropPrefix "lib" |>.dropSuffix "_shared"
-    return s!"initialize_{name}"
-  let dynlib ← Dynlib.load path
-  let some sym := dynlib.get? name
-    | throw <| IO.userError s!"error loading plugin, initializer not found '{name}'"
-  -- Lean never unloads plugins (once initialized).
-  -- Safety: There are no concurrent accesses to `dynlib` at this point.
-  let _ ← unsafe Runtime.markPersistent dynlib
-  /-
-  Safety:
-  * As `dynlib` is marked persistent, there is no danger of garbage collection.
-  * There is still no guarantee that `sym` has the proper signature, but this
-    is about as safe as it can be. The default initializer naming convention helps
-    avoid accidentally mistaking non-plugins as plugins.
-  -/
-  -- Marked so that state the initializers set up for every later environment is recorded where it is set up
-  -- (`Lean.registerReservedNamePredicate`).
-  withPluginLoading (unsafe sym.runAsInit)
+def loadPlugin (path : System.FilePath) (initFn? : Option String := none) : IO Unit :=
+  loadPluginWith Dynlib.load path initFn?
+
+/-- Only for the frontend, with Lake's proof that all code in the plugin records source reads. -/
+unsafe def loadRecordedPlugin (path : System.FilePath) (initFn? : Option String) : IO Unit :=
+  loadPluginWith loadRecordedLibrary path initFn?

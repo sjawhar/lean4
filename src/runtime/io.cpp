@@ -54,6 +54,7 @@ Authors: Leonardo de Moura, Sebastian Ullrich
 #include "runtime/thread.h"
 #include "runtime/allocprof.h"
 #include "runtime/option_ref.h"
+#include "runtime/source_watch.h"
 
 #ifdef _MSC_VER
 #define S_ISDIR(mode) ((mode & _S_IFDIR) != 0)
@@ -427,6 +428,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (fd == -1) {
         return io_result_mk_error(decode_io_error(errno, filename));
     }
+    source_watch_note_fd(fd);
     char const * fp_mode;
     switch (mode) {
     case 0: fp_mode = "r"; break;  // read
@@ -613,6 +615,15 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_truncate(b_obj_arg h) {
     }
 }
 
+static void source_watch_note_handle_read(FILE * fp) {
+    if (!lean_source_watch_target()) return;
+#ifdef LEAN_WINDOWS
+    source_watch_note_fd(_fileno(fp));
+#else
+    source_watch_note_fd(fileno(fp));
+#endif
+}
+
 /* Handle.read : (@& Handle) → USize → IO ByteArray */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbytes) {
     FILE * fp = io_get_handle(h);
@@ -624,6 +635,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbyte
         // std::fread doesn't handle 0 reads well, see https://github.com/leanprover/lean4/issues/12138
         return io_result_mk_ok(res);
     }
+    source_watch_note_handle_read(fp);
     usize n = std::fread(lean_sarray_cptr(res), 1, nbytes, fp);
     if (n > 0) {
         lean_sarray_set_size(res, n);
@@ -667,6 +679,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_write(b_obj_arg h, b_obj_arg 
 /* Handle.getLine : (@& Handle) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
+    source_watch_note_handle_read(fp);
 
     std::string result;
     int c; // Note: int, not char, required to handle EOF
@@ -1075,6 +1088,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
     DWORD retval = GetFinalPathNameByHandle(handle, buffer, BufferSize, 0);
     CloseHandle(handle);
     if (retval == 0 || retval > BufferSize) {
+        source_watch_note_path(fname);
         return io_result_mk_ok(filename);
     } else {
         dec_ref(filename);
@@ -1094,12 +1108,14 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
         if (strlen(res) >= 2 && res[1] == ':') {
             res[0] = tolower(res[0]);
         }
+        source_watch_note_path(res);
         return io_result_mk_ok(mk_string(res));
     }
 #else
     char buffer[PATH_MAX];
     char * tmp = realpath(fname, buffer);
     if (tmp) {
+        source_watch_note_path(tmp);
         obj_res s = mk_string(tmp);
         dec_ref(filename);
         return io_result_mk_ok(s);
@@ -1205,6 +1221,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
         uv_fs_req_cleanup(&req);
         return io_result_mk_error(decode_uv_error(ret, filename));
     } else {
+        source_watch_note_file(req.statbuf.st_dev, req.statbuf.st_ino);
         object* mdata = metadata_core(req.statbuf);
         uv_fs_req_cleanup(&req);
         return mdata;
@@ -1225,6 +1242,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
         uv_fs_req_cleanup(&req);
         return io_result_mk_error(decode_uv_error(ret, filename));
     } else {
+        source_watch_note_file(req.statbuf.st_dev, req.statbuf.st_ino);
         object* mdata = metadata_core(req.statbuf);
         uv_fs_req_cleanup(&req);
         return mdata;
@@ -1248,6 +1266,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_is_same_file(b_obj_arg p1, b_obj_arg p2) 
             return io_result_mk_error(decode_uv_error(ret, ps[i]));
         }
         st[i] = req.statbuf;
+        source_watch_note_file(st[i].st_dev, st[i].st_ino);
         uv_fs_req_cleanup(&req);
     }
     return io_result_mk_ok(box(st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino));

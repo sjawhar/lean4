@@ -10,6 +10,13 @@ capture_only "$1" \
 normalize_mvar_suffixes
 normalize_reference_urls
 normalize_measurements
+if [[ ${1##*/} == snapshotTree.lean ]]; then
+  # Check the snapshot tree without depending on private declaration names.
+  perl -p -i -e '
+    s/^( *\[Elab\.snapshotTree\] \S+ )_private\..*?(?=⟨|<no range>|<range inherited>)/$1/;
+    s/^( *\[Elab\.snapshotTree\] .*) $/$1/;
+  ' "$CAPTURED.out.produced"
+fi
 check_out_file
 check_exit_is_success
 
