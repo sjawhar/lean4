@@ -37,17 +37,20 @@ module compile that waits for a slot. When Lake's other jobs run at `Task.Priori
 compiles at their own priority (as with the module-times record), this is the order in which the
 task pool would have started them.
 
-Once the build reads the shared remote cache (`Lake.lendingWorkers`), neither a job that waits for a
-slot nor a job whose command holds one keeps a worker of the task pool from other jobs: the wait
-(`takeBuildSlot`) and the command (`Lake.outputLending`) each lend their worker. So while every slot
-is busy and jobs wait for one, the pool still starts the jobs that become ready (the reads of a
-module whose imports are done, a job on the critical path), and such a job asks for a slot at its
-own priority. The slots bound the commands; the pool's workers bound Lake's own work in jobs (trace
-checks, hashing, usage-cutoff checks), which runs beside the commands. Two waits keep their worker:
-a slot wait beyond `maxLentSlotWaits`, and the hashing of a downloaded artifact, which holds a slot
-without a command. A build that reads no remote cache lends no worker for slots: its commands run on
-the calling thread and its slot waits keep their worker, so the pool's workers bound its commands and
-Lake's own work together.
+In service mode, a module's job waits for a slot to hash its outputs or to copy them into the cache
+holding no worker of the task pool: in `Lake.JobK` the wait (`MonadWaitTask`) runs the job's code
+after it as a task once the job has its slot. Every other wait blocks its thread (`takeBuildSlot`).
+Once the build reads the shared remote cache or sends a request to the build service
+(`Lake.lendingWorkers`), neither such a wait nor a job whose command holds a slot keeps a worker of
+the task pool from other jobs: the wait and the command (`Lake.outputLending`) each lend their
+worker. So while every slot is busy and jobs wait for one, the pool still starts the jobs that become
+ready (the reads of a module whose imports are done, a job on the critical path), and such a job asks
+for a slot at its own priority. The slots bound the commands; the pool's workers bound Lake's own
+work in jobs (trace checks, hashing, usage-cutoff checks), which runs beside the commands. Two waits
+keep their worker: a blocking slot wait beyond `maxLentSlotWaits`, and the hashing of a downloaded
+artifact, which holds a slot without a command. A build that does neither lends no worker for slots:
+its commands run on the calling thread and its blocking slot waits keep their worker, so the pool's
+workers bound its commands and Lake's own work together.
 -/
 
 namespace Lake
@@ -82,18 +85,11 @@ def maxLentSlotWaits : Nat := 1024
 builtin_initialize lentSlotWaits : IO.Ref Nat ← IO.mkRef 0
 
 /--
-Takes a slot, waiting for one if none is free; returns how long it waited (in milliseconds).
-
-Once the build reads a remote cache (`Lake.lendingWorkers`), the wait lends this job's worker to the
-task pool (`IO.wait` adds a worker to the pool's limit while it waits), as the command of a slot
-holder does (`Lake.outputLending`): after a burst of remote-cache reads more jobs run than the pool
-has workers, and a wait that held its worker would keep the pool from starting any queued job (the
-next module's reads, a job on the critical path) until every waiting compile had run. Only
-`maxLentSlotWaits` jobs wait that way at once; a job beyond them waits holding its worker
-(`IO.waitAny` adds none), so waiting jobs cannot take an unbounded number of threads. Before the
-build reads a remote cache, the wait keeps its worker.
+Takes a slot if one is free, and otherwise queues for one, without waiting for it: the task ends
+when this job has its slot and holds how long it waited for it (in milliseconds). With a slot free,
+it is a finished task holding 0.
 -/
-def takeBuildSlot (prio : Task.Priority) : BaseIO Nat := do
+def takeBuildSlotTask (prio : Task.Priority) : BaseIO (Task Nat) := do
   let wait? ← buildSlots.atomically do
     let s ← match ← get with
       | some s => pure s
@@ -107,16 +103,37 @@ def takeBuildSlot (prio : Task.Priority) : BaseIO Nat := do
     set (some {s with waiting := s.waiting.push (prio, promise)})
     return some promise
   let some promise := wait?
-    | return 0
+    | return .pure 0
   let start ← IO.monoMsNow
+  -- `sync`: the thread that gives the slot ends the task, so a wait for it (`takeBuildSlot`, which
+  -- may hold its worker) needs no free worker of the task pool
+  BaseIO.mapTask (t := promise.result?) (sync := true) fun _ => do
+    return (← IO.monoMsNow) - start
+
+/--
+Takes a slot, waiting for one if none is free; returns how long it waited (in milliseconds). This
+is the wait's blocking form (see `MonadWaitTask`): the job's thread waits.
+
+Once the build reads a remote cache or sends a request to the build service (`Lake.lendingWorkers`),
+the wait lends this job's worker to the task pool (`IO.wait` adds a worker to the pool's limit while
+it waits), as the command of a slot holder does (`Lake.outputLending`): after a burst of remote-cache
+reads more jobs run than the pool has workers, and a wait that held its worker would keep the pool
+from starting any queued job (the next module's reads, a job on the critical path) until every
+waiting compile had run. Only `maxLentSlotWaits` jobs wait that way at once; a job beyond them waits
+holding its worker (`IO.waitAny` adds none), so waiting jobs cannot take an unbounded number of
+threads. Before that, the wait keeps its worker.
+-/
+def takeBuildSlot (prio : Task.Priority) : BaseIO Nat := do
+  let waited ← takeBuildSlotTask prio
+  if ← IO.hasFinished waited then
+    return waited.get
   let lend ← if ← lendingWorkers.get then
       lentSlotWaits.modifyGet fun n => if n < maxLentSlotWaits then (true, n + 1) else (false, n)
     else pure false
   if lend then
-    try discard <| IO.wait promise.result? finally lentSlotWaits.modify (· - 1)
+    try IO.wait waited finally lentSlotWaits.modify (· - 1)
   else
-    discard <| IO.waitAny [promise.result?]
-  return (← IO.monoMsNow) - start
+    IO.waitAny [waited]
 
 /--
 Gives a slot back: to the waiting job of highest priority, and among those to the one that asked
@@ -137,14 +154,27 @@ def giveBuildSlot : BaseIO Unit := do
     promise.resolve ()
 
 /--
-Runs `act`, a command of the build, in a slot of this build (see `buildSlotCount`): it waits
-until one is free, and gives it back when `act` ends, also when it fails. A waiting command gets
-the next slot before those of lower `prio`. `waited` receives how long it waited (in
-milliseconds) before `act` runs.
+How a monad's code waits for a task, given the wait in two forms: `start` makes the task, and
+`blocking` waits for it on the calling thread. By default the code runs `blocking`; a monad whose
+code can continue on the task (`Lake.JobK`) waits for it holding no thread.
 -/
-@[inline] public def withBuildSlot [Monad m] [MonadFinally m] [MonadLiftT BaseIO m] (act : m α)
-    (prio := Task.Priority.max) (waited : Nat → m PUnit := fun _ => pure ()) : m α := do
-  let ms ← liftM (takeBuildSlot prio)
+public class MonadWaitTask (m : Type → Type u) where
+  waitTask {α : Type} (start : BaseIO (Task α)) (blocking : BaseIO α) : m α
+
+export MonadWaitTask (waitTask)
+
+public instance (priority := low) [MonadLiftT BaseIO m] : MonadWaitTask m :=
+  ⟨fun _ blocking => liftM blocking⟩
+
+/--
+Runs `act`, a command of the build, in a slot of this build (see `buildSlotCount`): it waits
+until one is free (`MonadWaitTask`), and gives it back when `act` ends, also when it fails. A
+waiting command gets the next slot before those of lower `prio`. `waited` receives how long it
+waited (in milliseconds) before `act` runs.
+-/
+@[inline] public def withBuildSlot [Monad m] [MonadFinally m] [MonadLiftT BaseIO m] [MonadWaitTask m]
+    (act : m α) (prio := Task.Priority.max) (waited : Nat → m PUnit := fun _ => pure ()) : m α := do
+  let ms ← waitTask (takeBuildSlotTask prio) (takeBuildSlot prio)
   try
     waited ms
     act

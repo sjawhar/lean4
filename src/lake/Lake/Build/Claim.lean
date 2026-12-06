@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Build.Job.Monad
+public import Lake.Build.Job.Cont
 public import Lake.Config.Monad
 import Lake.Build.RemoteCache
 import Lake.Config.PushQueue
@@ -743,22 +744,25 @@ public inductive ClaimLoop (α : Type)
 /--
 Runs `step` as a job, and again after each wait for a claim that it returns (with that wait's
 `ClaimWait.sawDone`), holding no thread while it waits: each wait is a promise, and the job
-continues it (see `Job.bindM`). Each run of `step` starts with the current trace.
+continues it (see `Job.bindM`). `step` is code of `JobK`, whose own waits hold no thread either.
+Each run of `step` starts with the current trace.
 -/
 public partial def runWithClaimWaits
-  [OptDataKind α] (step : (sawDone : Bool) → JobM (ClaimLoop α)) (sawDone := false)
+  [OptDataKind α] (step : (sawDone : Bool) → JobK α (ClaimLoop α)) (sawDone := false)
 : JobM (Job α) := do
   let trace ← getTrace
-  match ← step sawDone with
-  | .done a =>
-    -- `Job.bindM` keeps this run's state and takes the trace from the job it returns
-    return .ofTask (.pure (.ok a {trace := ← getTrace}))
-  | .wait wait =>
-    let waited : Job Unit := .ofTask (wait.promise.result?.map (sync := true) fun _ => .ok () {})
-    -- The run after the wait keeps the job's priority, which its compile asks for a slot with
-    waited.bindM (prio := (← getThe JobState).slotPrio) fun _ => do
-      setTrace trace
-      runWithClaimWaits step wait.sawDone
+  let done : ClaimLoop α → JobM (JobTask α) := fun
+    | .done a => do
+      -- `Job.bindM` keeps this run's state and takes the trace from the job it returns
+      return Task.pure (.ok a {trace := ← getTrace})
+    | .wait wait => do
+      let waited : Job Unit := .ofTask (wait.promise.result?.map (sync := true) fun _ => .ok () {})
+      -- The run after the wait keeps the job's priority, which its compile asks for a slot with
+      let job ← waited.bindM (prio := (← getThe JobState).slotPrio) fun _ => do
+        setTrace trace
+        runWithClaimWaits step wait.sawDone
+      return job.task
+  return .ofTask (← (step sawDone).run false done fun e => throw e)
 
 /-- The outcome of `waitForClaim`. -/
 public inductive ClaimWaitResult (α : Type)
