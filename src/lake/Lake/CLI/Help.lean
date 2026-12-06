@@ -211,6 +211,9 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
                               library of a native action whose inputs were built (results below)
   LEAN_REMOTE_CLIENT_LABEL    overrides the client label reported to the service
+  LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
+  LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores,
+                              aliases and kept-module checks (default: true)
 
 Below, a target is a Lean module, or a C object or shared library of a native action. Lake refuses a
 service that does not verify that its toolchain runs this Lake's Lean, or that it cannot use
@@ -229,8 +232,9 @@ of `lake build` finds the refusal, or the mismatch under `wait` or `fail`, it ex
 target's result, never a reason to fall back. In service mode nothing is queued for
 LAKE_REMOTE_CACHE.
 
-The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed, local-cache, local,
-toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
+The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
+before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
+local-cache, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
 <e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
@@ -238,6 +242,8 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
 is ok, unreachable, off: <reason>, or idle.
+The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
+<l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
