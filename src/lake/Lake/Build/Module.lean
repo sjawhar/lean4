@@ -3048,10 +3048,11 @@ logs no decision, when the selected `lean`'s githash is not Lake's: the check re
 linked into Lake (`SourceKeep.check`), which is that `lean`'s only then.
 
 With lazy service outputs (`LAKE_REMOTE_EXEC_LAZY`), `held?` is the saved trace's service record, whose `.olean` the
-caller fetched. The keep then fetches the rest of what it reads that the service holds before it reads it: the
-`.usage` and `.resolved` files that a `.usekey` file names when no pack holds the records (with `replay?`), and the
-import outputs the usage verdict reads (`fetchImportOutputs`). `keepOutputs?` keeps the outputs still held. A failed
-fetch of the `.usage` and `.resolved` gives the reason `the build service did not answer`.
+caller fetched. The keep then fetches the `.usage` and `.resolved` files that a `.usekey` file names when no pack holds
+the records (with `replay?`) before it reads them, and `keepOutputs?` keeps the outputs still held. A failed fetch of
+the `.usage` and `.resolved` gives the reason `the build service did not answer`. In any service mode, the keep fetches
+the import outputs the usage verdict reads and restores their missing usage packs (`fetchImportOutputs`), as the
+verdict of an unedited module does.
 -/
 def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (hashes : ContentHashes) (line? : Option ModuleLine)
@@ -3107,7 +3108,7 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
           throwThe String "the build service did not answer"
     let records ← ExceptT.mk <| mod.sourceRecords oldLocal data.depHash text
     let setup ← mkModuleSetup mod presetup
-    if held?.isSome then fetchImportOutputs setup.importArts (readUsage := true)
+    fetchImportOutputs setup.importArts (readUsage := true)
     match ← mod.usageVerdict presetup setup.importArts hashes (sourceKeepLocalHash? := some oldLocal) with
     | .upToDate => pure ()
     | .recheck => throwThe String "recheck"
