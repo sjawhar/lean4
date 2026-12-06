@@ -272,6 +272,20 @@ k15() {
   compare_fresh T.A
 }
 
+# The log names a restore of B through the usage index: an entry in the index directory of B's local hash.
+check_index_restore() {
+  local local_hash entry names=
+  local_hash=$(json_field localHash < "$CASE/pkg/$LIB/B.trace")
+  for entry in "$LAKE_CACHE_DIR/usage-index/test/$local_hash"/*.json; do
+    if [[ -f $entry ]]; then
+      entry=${entry##*/}
+      names+="${names:+|}${entry%.json}"
+    fi
+  done
+  check test -n "$names"
+  check match_pat "usage index: restored (${names}) \\(" "$CASE/edit.log"
+}
+
 keep_after_restore() {
   local kind=$1 source_record=${2:-present} ir=.lake/build/ir/T
   keep_fixture
@@ -285,6 +299,8 @@ keep_after_restore() {
       ;;
     packed-archive)
       seed T.A
+      # The archive packs B's files, which the build service can still hold after the seed.
+      fetch_held
       # Include the usage pack in the archive itself, as `lake cache push` does.
       local sysroot
       sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
@@ -294,7 +310,7 @@ keep_after_restore() {
       archive="$("$LAKE" env lean --run "$SOURCE_KEEP_DIR/../remoteCachePush/HashFile.lean" "$CASE/B.ltar").ltar"
       mv -- "$CASE/B.ltar" "$LAKE_CACHE_DIR/artifacts/$archive"
       ;;
-    files) seed T.A ;;
+    files|index) seed T.A ;;
   esac
   if [[ -n $archive ]]; then
     # Make B use the archive, not the individual files.
@@ -315,6 +331,11 @@ else:
 mapping.write_text(json.dumps(entry))
 PY
     rm -- "$LAKE_CACHE_DIR/artifacts/$(cat "$LIB/B.olean.hash").olean"
+  elif [[ $kind == index ]]; then
+    # Without B's mapping, the lookup by input hash misses, and only the usage index restores B.
+    local input
+    input=$(json_field depHash < "$LIB/B.trace")
+    rm -- "$LAKE_CACHE_DIR/outputs/test/$input.json"
   fi
   mkdir "$CASE/restored"
   cp -r T lakefile.toml Check.lean "$CASE/restored/"
@@ -324,11 +345,23 @@ PY
   check test "$BUILD_RC" = 0
   check_no_build A
   check_no_build B
-  if [[ -n $archive ]]; then
-    check_action Unpacked
-  else
-    check grep -Fx -- "trace: restored artifact from cache to: $(pwd -P)/$LIB/B.olean" "$CASE/edit.log"
-  fi
+  case $kind in
+    files) check grep -Fx -- "trace: restored artifact from cache to: $(pwd -P)/$LIB/B.olean" "$CASE/edit.log" ;;
+    index) check_index_restore ;;
+    *)
+      if [[ $SERVICE == 1 ]]; then
+        # B's mapping resolves per file from its service record, which still names the removed `.olean`; a packed
+        # archive is refused (`needRecord` in `Module.fetchRemote`), so the usage index restores B.
+        check_action Replayed
+        if [[ $kind == packed-archive ]]; then check_index_restore; fi
+      else
+        check_action Unpacked
+      fi
+      ;;
+  esac
+  # With lazy service outputs, either tree can still hold B's files, whose bytes `cmp` reads.
+  check fetch_held
+  check fetch_held_in "$CASE/pkg"
   check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
   check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
   if [[ $source_record == missing ]]; then
@@ -580,6 +613,7 @@ run_stamp_row keep-after-cache-restore keep_after_restore files
 run_stamp_row keep-after-cache-restore-no-source-record keep_after_restore files missing
 run_stamp_row keep-after-mapped-archive-restore keep_after_restore mapped-archive
 run_stamp_row keep-after-packed-archive-restore keep_after_restore packed-archive
+run_stamp_row keep-after-index-restore keep_after_restore index
 run_row K-16 trivia_edit '-- red' '-- tan'
 run_row K-17 k17
 run_row K-18 k18

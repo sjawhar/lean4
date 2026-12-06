@@ -100,6 +100,9 @@ fresh_build() { ( fresh_env; lake_out build "$@" ); }
 
 fresh_fetch_held() { ( fresh_env; fetch_held ); }
 
+# `fetch_held` in the tree at DIR.
+fetch_held_in() { ( cd -- "$1" && fetch_held ); }
+
 seed() {
   lake_out build -v "$@"
   cp produced.out "$CASE/seed.log"

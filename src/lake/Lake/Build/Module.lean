@@ -2863,6 +2863,26 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
   return none
 
 /--
+Whether usage cutoff can apply to the module: cutoff is enabled, and the module is neither a module-system file nor
+part of a `precompileModules` library. Such a module's compiles are recorded in the usage index
+(`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
+-/
+def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
+  if presetup.isModule || mod.shouldPrecompile then return false
+  usageCutoffEnabled
+
+/--
+Whether a trace that a restore from the cache writes records the module's source (`ModulePreSetup.restoredSource`):
+only a module eligible for a source keep (`Module.sourceKeep?`) needs it.
+-/
+def Module.needsRestoredSource (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
+  return presetup.srcStamp?.isSome && (← mod.usageIndexApplies presetup)
+
+/-- The module's source path and hash, as a restored trace records them for `Module.sourceKeep?`. -/
+def ModulePreSetup.restoredSource (presetup : ModulePreSetup) : String × Hash :=
+  (presetup.srcFile.toString, presetup.srcHash)
+
+/--
 Restores the outputs of a compile of the module that the usage index offers (`Module.lookupUsageIndex`), when its
 build missed the cache by input hash, instead of compiling it: a candidate that passes the usage cutoff's check
 against the module's current imports (`importArts`, in `hashes`, the module's decision), the most recent compile
@@ -2874,8 +2894,9 @@ check could have accepted them. Outputs a kept-module check accepted keep that l
 (`ModuleOutputDescrs.keptFrom?`); a module excluded from kept checks takes none of them. Fails, as a usage skip does,
 if the module's source changed during the build (`Module.checkSourceUnchanged`). Replays the log of the restored
 compile and writes the module's trace with it and `depTrace`, as a restore from the cache by input hash does
-(`writeFetchTrace`), and returns the outputs, which are in the cache; the caller records them under the module's
-input hash with that log.
+(`writeFetchTrace`); the trace records the module's source (`Module.needsRestoredSource`) only if the restored
+`.usekey` names the module's local hash and `depTrace`. Returns the outputs, which are in the cache; the caller
+records them under the module's input hash with that log.
 -/
 def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (requireRecord : Bool)
@@ -2907,19 +2928,16 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
       mod.clearOutputHashes
       return none
     ModuleLine.checkKeptSource line? mod presetup
+    -- The source keep reads only records that name this local and input hash (`Module.sourceRecords`)
+    let source? : Option (String × Hash) ← id do
+      unless (← mod.needsRestoredSource presetup) do return none
+      if (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some depTrace.hash) then
+        return some presetup.restoredSource
+      return none
     writeFetchTrace mod.traceFile depTrace.hash
       (toJson {arts.descrs.withoutRecords with ltar? := none}) log
-      (some presetup.localTrace.hash) (remote? := remote?)
+      (some presetup.localTrace.hash) (remote? := remote?) (source? := source?)
     return some (arts, remote?)
-
-/--
-Whether usage cutoff can apply to the module: cutoff is enabled, and the module is neither a module-system file nor
-part of a `precompileModules` library. Such a module's compiles are recorded in the usage index
-(`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
--/
-def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  if presetup.isModule || mod.shouldPrecompile then return false
-  usageCutoffEnabled
 
 /--
 Whether usage cutoff applies to the module: it can (`Module.usageIndexApplies`), and its artifacts exist.
@@ -4093,11 +4111,6 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
       | .wait wait => return .wait wait
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
-  -- Only modules eligible for a source keep need their source recorded in a restored trace.
-  needsRestoredSource (presetup : ModulePreSetup) : JobM Bool := do
-    return presetup.srcStamp?.isSome && (← mod.usageIndexApplies presetup)
-  restoredSource (presetup : ModulePreSetup) : String × Hash :=
-    (presetup.srcFile.toString, presetup.srcHash)
   /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
   `true` for the hit's service record and whether it is an archive or has the mark (`CacheHit.fromArchive`; an archive
   hit has no record): then it restores nothing, so that the caller builds the module. The trace of a restored entry,
@@ -4164,7 +4177,7 @@ where
       if let some art := records.usage? then discard <| restoreArtifact mod.usageFile art
       if let some art := records.resolved? then discard <| restoreArtifact mod.resolvedFile art
       if let some art := records.usekey? then discard <| restoreArtifact mod.usekeyFile art
-      let mut recordSource := inputHash?.isNone && (← needsRestoredSource presetup)
+      let mut recordSource := inputHash?.isNone && (← mod.needsRestoredSource presetup)
       -- The `.usekey` of a compile records its input hash. A pushed archive whose key records another
       -- input carries some other compile's records: the module then keeps no key, so nothing keeps it
       -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
@@ -4198,7 +4211,7 @@ where
             if let .ok contents ← (IO.FS.readFile mod.traceFile).toBaseIO then
               if let .ok trace@(.obj _) := Json.parse contents then
                 let localHash := presetup.localTrace.hash
-                let source := restoredSource presetup
+                let source := presetup.restoredSource
                 let trace := (trace.setObjVal! "localHash" (toJson localHash)).setObjVal! "source" (toJson source)
                 IO.FS.writeFile mod.traceFile trace.pretty
                 savedTrace := .ok {data with localHash? := some localHash, source? := some source}
@@ -4247,7 +4260,7 @@ where
         -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
         -- Only a restore of this build's own input knows its local inputs, not an alias's earlier compile.
         let exact := inputHash?.isNone
-        let source? := if exact && (← needsRestoredSource presetup) then some (restoredSource presetup) else none
+        let source? := if exact && (← mod.needsRestoredSource presetup) then some presetup.restoredSource else none
         writeFetchTrace mod.traceFile inputHash
           (toJson arts.descrs.withoutRecords) hit.log
           (if exact then some presetup.localTrace.hash else none) (remote? := hit.remote?)
