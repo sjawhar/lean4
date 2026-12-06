@@ -589,6 +589,15 @@ The local-input hash and the input hash (`input`, if it records one) of the comp
 public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
   return (← readUsageSidecar UsekeySidecar usekeyVersion path).map fun key => (key.localHash, key.input?)
 
+def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) :
+    JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
+  match UsageSidecar.parse? bytes with
+  | .ok (some usage) => return some (usage, digest)
+  | .ok none => return none
+  | .error e =>
+    logWarning s!"{path}: {e}"
+    return none
+
 /--
 Reads a module's own `.usage` as `readUsageSidecar` does, but parses it on every read and keeps no parse: only the
 module's own checks read all of it, and its importers read its `.usekey` instead (`importUsage?`). Returns it with
@@ -597,12 +606,7 @@ the digest of its bytes.
 def readOwnUsage (path : FilePath) (expected? : Option ModuleUsage.Digest := none) :
     JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
   let some (bytes, digest, _) ← readSidecarBytes? path expected? | return none
-  match UsageSidecar.parse? bytes with
-  | .ok (some usage) => return some (usage, digest)
-  | .ok none => return none
-  | .error e =>
-    logWarning s!"{path}: {e}"
-    return none
+  parseUsageBytes path bytes digest
 
 /-- A run of a `JobM` action on its own: the entries it logged, and its value or the position in those entries of the
 error it threw. -/
@@ -1647,6 +1651,12 @@ def copyName : Name → Name
   for r in regions do unsafe CompactedRegion.free r
   return a
 
+/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+public def readOLeanImports (file : FilePath) : IO (Array Name) := do
+  let (data, region) ← Lean.readModuleData file
+  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
+  freeRegionsThen #[region] imports
+
 /--
 The kernel constant names of the module whose `.olean` parts `load` reads, as name hashes (`Name.hash` of
 `ModuleData.constNames` of the last part, the private level), and its direct imports, or `none`, with a warning, if
@@ -1994,24 +2004,35 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+`usageBytes?` supplies the exact bytes already checked against the service's digest. The key
+requires matching source stamps from before the source was hashed and after the compile
+(`sourceKeyMetadata?`), even if the old bytes were restored.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
-  let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    JobM (Option ByteArray) := countedInFlight do
+  let some stamp := presetup.srcStamp? | return none
+  let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
+  unless sourceStampIdentity mdata == stamp do return none
+  let read := match usageBytes? with
+    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage mod.usageFile
+  let some (usage, usageDigest) ← read | return none
   unless usage.coversClosure importArts do return none
   -- The source must still match the input hash and stamp, and its mask must match the exact input Lean watched.
   -- A file system that gives no stamp (Windows) leaves two reads indistinguishable.
   let sourceMask? ← id do
+    if System.Platform.isWindows then return none
     let some source := usage.source? | return none
     unless source.whole.isEmpty && !usage.noskip do return none
     let some recorded := source.mask? | return none
-    let some stamp := presetup.srcStamp? | return none
     let text := (← IO.FS.readFile presetup.srcFile).crlfToLf
     unless Hash.ofString text == presetup.srcHash do return none
-    unless (← ModuleUsage.fileStamp presetup.srcFile) == some stamp do return none
+    let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
+    unless sourceStampIdentity mdata == stamp do return none
     let .ok candidate := source.mask text | return none
     return if candidate == recorded then some candidate else none
   let hashes ← ContentHashes.new

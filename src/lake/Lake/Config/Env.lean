@@ -61,6 +61,8 @@ public structure RemoteExecConfig where
   repo? : Option String := none
   log? : Option System.FilePath := none
   skipCache : Bool := false
+  /-- Leave service outputs on the service until a local reader needs them. -/
+  lazy : Bool := false
   /-- The longest a service action may run, in seconds (`LAKE_REMOTE_EXEC_TIMEOUT`). -/
   timeoutSecs : Nat := defaultRemoteTimeoutSecs
   deriving Inhabited, Repr
@@ -93,6 +95,8 @@ public structure Env where
   off unless set to a true value).
   -/
   usageCutoff : Bool
+  /-- Whether the usage cutoff may keep outputs (`LAKE_USAGE_CUTOFF_KEEP`, on by default). -/
+  usageCutoffKeep : Bool := true
   /--
   A fixed number of tasks each usage-cutoff check may spawn to read its closure (i.e., `LAKE_USAGE_CUTOFF_READ_TASKS`,
   a number; at least 1 is used). Unset, a check takes more tasks the fewer checks run (`Lake.parallelRuns`). The
@@ -318,6 +322,7 @@ public def compute
     enableArtifactCache? := (← IO.getEnv "LAKE_ARTIFACT_CACHE").bind envToBool?
     restoreAllArtifacts? := (← IO.getEnv "LAKE_RESTORE_ARTIFACTS").bind envToBool?
     usageCutoff := ((← IO.getEnv "LAKE_USAGE_CUTOFF").bind envToBool?).getD false
+    usageCutoffKeep := ← computeUsageCutoffKeep
     usageCutoffReadTasks? := (← IO.getEnv "LAKE_USAGE_CUTOFF_READ_TASKS").bind (·.trimAscii.toNat?)
     logUsageCutoffRecords := ((← IO.getEnv "LAKE_USAGE_CUTOFF_TRACE").bind envToBool?).getD false
     lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
@@ -389,9 +394,20 @@ where
        return default
   normalizeUrl url :=
     if url.back == '/' then url.dropEnd 1 |>.copy else url
+  computeUsageCutoffKeep : EIO String Bool := do
+    let some value ← IO.getEnv "LAKE_USAGE_CUTOFF_KEEP" | return true
+    let some keep := envToBool? value
+      | throw s!"'LAKE_USAGE_CUTOFF_KEEP' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{value}'"
+    return keep
   computeRemoteExec : EIO String (Option RemoteExecConfig) := do
     let get (v : String) : BaseIO (Option String) :=
       return (← IO.getEnv v).map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+    let lazy ← match ← IO.getEnv "LAKE_REMOTE_EXEC_LAZY" with
+      | none => pure false
+      | some v =>
+        let some lazy := envToBool? v.trimAscii.copy
+          | throw s!"'LAKE_REMOTE_EXEC_LAZY' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{v}'"
+        pure lazy
     let some endpoint ← get "LAKE_REMOTE_EXEC"
       | return none
     unless endpoint.startsWith "grpc://" || endpoint.startsWith "grpcs://" do
@@ -410,7 +426,7 @@ where
           throw s!"'LAKE_REMOTE_EXEC_TIMEOUT' must be a whole number of seconds from 1 to {maxRemoteTimeoutSecs}, \
             got '{v}'"
     return some {
-      endpoint, fallback, timeoutSecs
+      endpoint, fallback, timeoutSecs, lazy
       toolchain? := ← get "LAKE_REMOTE_EXEC_TOOLCHAIN"
       sysroot? := (← get "LAKE_REMOTE_EXEC_SYSROOT").map FilePath.mk
       cc := (← get "LAKE_REMOTE_EXEC_CC").getD "/usr/bin/cc"
