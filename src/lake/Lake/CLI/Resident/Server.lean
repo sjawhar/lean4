@@ -1,0 +1,540 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lake.CLI.Resident.Dir
+public import Lake.Config.Workspace
+public import Lake.Load.Config
+public import Lake.Util.Log
+import Lake.CLI.Resident.Protocol
+import Lake.Load.Workspace
+import Lake.Build.InputLock
+import Lake.Build.RemoteExec
+import Lake.Build.Module
+import Lake.Build.Claim
+import Lake.Build.CcIdentity
+import Lake.Build.Common
+import Lake.Build.StampStore
+import Lake.Build.UsageCutoff
+import Lake.Util.BuildSlots
+import Lake.Util.CacheToken
+import Lake.Util.Proc
+import Lake.Util.Git
+import Lake.Util.IO
+import Lake.Util.Sha256
+import Lake.Config.InstallPath
+import Std.Internal.UV.Signal
+import Std.Internal.UV.System
+import Std.Sync.Mutex
+import Std.Data.TreeMap.Raw.Basic
+import Init.Data.String.TakeDrop
+import Init.Data.Array.QSort
+import Init.While
+
+/-! # The resident Lake process
+
+`lake resident serve --id <id>` holds the loaded workspace of one key (`Lake.CLI.Resident.Key`)
+and runs the builds that its clients send, one at a time, as `lake build` runs them, with each
+build's environment, directory and output the client's.
+-/
+
+open System Lean Std.Internal.UV
+
+namespace Lake.Resident
+
+/-- What a build of the resident process gives `lake build` (`Lake.CLI.Main`). -/
+public structure BuildHooks where
+  /-- The build's workspace: the kept one where the load's inputs are those of its load, else a new load. -/
+  workspace : LoadConfig → LoggerIO Workspace
+  /-- The build's cancellation token, which a closed connection sets. -/
+  cancelTk : IO.CancelToken
+
+/-- What the resident process calls of `Lake.CLI.Main`. -/
+public structure Driver where
+  /-- Reads the options of a `lake build` command line, with the build's environment and directory
+  applied; `none` for another command, an error where they do not parse. -/
+  readOptions : List String → BaseIO (Option (Except String BuildOptions))
+  /-- Runs `lake` with these arguments as `Lake.cli` runs them, the build with the hooks. -/
+  run : List String → BuildHooks → BaseIO UInt32
+
+/-- The `git` state of a dependency that the load's checks of a repository read (`materializeGitRepo`). -/
+structure GitState where
+  name : String
+  dir : FilePath
+  url? : Option String
+  head? : Option GitRev
+  dirty : Bool
+  deriving BEq
+
+/-- The loaded workspace, with the inputs of its load. -/
+structure Kept where
+  ws : Workspace
+  opts : BuildOptions
+  envView : String
+  files : Array (FilePath × Option FileId)
+  git : Array GitState
+
+/-- What the process does at the moment. -/
+structure Status where
+  building : Bool := false
+  /-- The connections that a handler serves. -/
+  connections : Nat := 0
+  /-- The end of the last build, by the monotonic clock. -/
+  idleSince : Nat
+  /-- Whether the process exits once no connection is served. -/
+  exitRequested : Bool := false
+
+structure Server where
+  dir : FilePath
+  podRoot : FilePath
+  secretPath : FilePath
+  pfx : FilePath
+  id : String
+  pid : Nat
+  startTime : Nat
+  port : Nat
+  workspace : String
+  keyHash : String
+  cookie : String
+  idleMs : Nat
+  /-- `LAKE_NO_BUILD_LOCK`, which is part of the key. -/
+  buildLockOff : Bool
+  startedAt : Nat
+  lakeBuild : Array LakeBuildFile
+  sha256s : Task (Array (Option String))
+  sigterm : IO.Promise Int
+  status : Std.Mutex Status
+  /-- Held by the build that runs. -/
+  turn : Std.BaseMutex
+  kept : IO.Ref (Option Kept)
+  /-- The identities of the workspace's files that the process watches, as the last build left them. -/
+  watched : IO.Ref (Array (FilePath × Option FileId))
+  driver : Driver
+  /-- Kept open for the process's life: their handles hold the lock and the signal handler. -/
+  lockHandle : IO.FS.Handle
+  signalHandler : Signal
+
+/-- The record's memory reading, which is off in this process. -/
+def memoryJson : Json :=
+  Json.mkObj [("on", Json.bool false), ("why", Json.str "this Lake reads no memory limit"),
+    ("limit", Json.null), ("guardLine", Json.null), ("share", Json.null)]
+
+def Server.writeRecord (st : Server) (state : String) (idleSince : Nat) (waitSha256 := false) : IO Unit := do
+  let sha256s ← if waitSha256 || (← IO.hasFinished st.sha256s) then IO.wait st.sha256s else pure #[]
+  let r : Record := {
+    format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
+    keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state, idleSince
+    startedAt := st.startedAt
+  }
+  Resident.writeRecord st.pfx (r.toJson sha256s memoryJson)
+  Resident.writePodRecord st.podRoot st.id ((r.toPodRecord st.dir).toJson sha256s)
+
+/-- The identities of `paths`. -/
+def snapshot (paths : Array FilePath) : BaseIO (Array (FilePath × Option FileId)) :=
+  paths.mapM fun path => return (path, ← fileId? path)
+
+/-- The workspace's files whose change ends the process (S2). -/
+def Server.watchedFiles (st : Server) : Array FilePath :=
+  let ws : FilePath := st.workspace
+  #[ws / "lakefile.lean", ws / "lakefile.toml", ws / "lake-manifest.json", ws / "lean-toolchain"]
+
+/-- Why the process must exit, if it must: a file of its Lake build, a watched file of the workspace,
+the workspace itself or one of its own files changed. -/
+def Server.changed? (st : Server) : BaseIO (Option String) := do
+  for f in st.lakeBuild do
+    if (← fileId? f.path) != some f.id then return some s!"{f.path} changed"
+  for (path, id?) in ← st.watched.get do
+    if (← fileId? path) != id? then return some s!"{path} changed"
+  unless ← FilePath.isDir (FilePath.mk st.workspace) do return some "the workspace is gone"
+  for file in [recordFile st.pfx, st.secretPath, lockFile st.pfx] do
+    unless ← file.pathExists do return some s!"{file} is gone"
+  return none
+
+/-- Ends the resident process between builds: removes its files (the records first, so that its
+shell writes no exit status) and exits. -/
+public def shutdown (pfx podRoot : FilePath) (id : String) : IO α := do
+  removePodRecord podRoot id
+  removeSecret id
+  removeFiles pfx
+  IO.Process.forceExit 0
+
+/-- Exits where nothing is served and an exit is due: an exit request, `SIGTERM`, the idle period, or a
+change (`changed?`). -/
+def Server.exitIfDue (st : Server) (checkFiles : Bool) : IO Unit :=
+  st.status.atomically do
+    let s ← get
+    if s.building || s.connections > 0 then return
+    let due ← do
+      if s.exitRequested || (← st.sigterm.isResolved) then pure true
+      else if (← IO.monoMsNow) - s.idleSince ≥ st.idleMs then pure true
+      else if checkFiles then pure (← st.changed?).isSome
+      else pure false
+    if due then shutdown st.pfx st.podRoot st.id
+
+/-- The timer: checks every 500 ms whether the process must exit. -/
+partial def Server.timerLoop (st : Server) : IO Unit := do
+  IO.sleep 500
+  st.exitIfDue (checkFiles := true)
+  st.timerLoop
+
+/-- A build request of a client. -/
+structure BuildRequest where
+  args : List String
+  cwd : FilePath
+  env : Array (String × String)
+  stdoutTty : Bool
+  stderrTty : Bool
+  clientPid : Nat
+
+def BuildRequest.fromJson? (j : Json) : Except String BuildRequest := do
+  let env ← (← (← j.getObjVal? "env").getObj?).toArray.mapM fun (name, value) => do
+    return (name, ← value.getStr?)
+  return {
+    args := (← j.getObjValAs? (Array String) "args").toList
+    cwd := ← j.getObjValAs? String "cwd"
+    env
+    stdoutTty := (j.getObjValAs? Bool "stdoutTty").toOption.getD false
+    stderrTty := (j.getObjValAs? Bool "stderrTty").toOption.getD false
+    clientPid := (j.getObjValAs? Nat "clientPid").toOption.getD 0
+  }
+
+/--
+Reads the client's `hello` and answers it: `welcome` after the cookie, the format, the workspace and
+the key, `mismatch` where one but the cookie differs or the process is to exit. A first frame
+that does not carry the cookie closes the connection with no answer.
+-/
+def Server.greet (st : Server) (conn : Conn) : IO (Option Json) := do
+  let some (type, payload) ← conn.readFrame? (some 10000) (maxLen := 1024 * 1024) | return none
+  unless type == Frame.hello do return none
+  let some hello := parsePayload? payload | return none
+  let .ok cookie := hello.getObjValAs? String "cookie" | return none
+  unless sameSecret cookie st.cookie do return none
+  let s ← st.status.atomically get
+  let part? :=
+    if (hello.getObjValAs? Nat "format").toOption != some format then some "format"
+    else if (hello.getObjValAs? String "workspace").toOption != some st.workspace then some "workspace"
+    else if (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
+    else none
+  let part? := if s.exitRequested || (← st.sigterm.isResolved) then some "exiting" else part?
+  if let some part := part? then
+    conn.send (jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)]))
+    return none
+  let state := if s.building then "building" else "idle"
+  conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
+  return some hello
+
+/--
+Waits for the build's turn. A client that waits behind another build gets, once, the line that
+`Workspace.withBuildLock` prints while it waits for the workspace's build lock (`LAKE_NO_BUILD_LOCK`
+is part of the key, so it is the process's own).
+-/
+def Server.awaitTurn (st : Server) (conn : Conn) : IO Unit := do
+  if ← st.turn.tryLock then return
+  -- Wait briefly when the previous build has already sent `exit` and is releasing its turn
+  for _ in [0:5] do
+    if (← st.status.atomically get).building then break
+    IO.sleep 10
+    if ← st.turn.tryLock then return
+  unless st.buildLockOff do
+    let lakeDir := match ← st.kept.get with
+      | some k => k.ws.root.lakeDir
+      | none => FilePath.mk st.workspace / defaultLakeDir
+    let line := s!"waiting for another Lake process building this workspace to finish \
+      (lock: {lakeDir / "build.lock"})\n"
+    discard <| (conn.send (outFrame 2 line.toUTF8)).toBaseIO
+  st.turn.lock
+
+/-- Checks the key, and the files of the process's Lake build and workspace that it watches, before
+the build: the part that differs, if any. -/
+def Server.keyCheck (st : Server) (hello : Json) : BaseIO (Option String) := do
+  if (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then return some "key"
+  st.changed?
+
+/-- Makes the process's environment and directory the client's, with `LAKE_RESIDENT_SERVER`. Only
+the thread that runs the build reads them, and no job of an earlier build runs. -/
+def applyRequest (pid : Nat) (req : BuildRequest) : IO Unit := do
+  for (name, _) in ← Std.Internal.UV.System.osEnviron do
+    unless req.env.any (·.1 == name) do Std.Internal.UV.System.osUnsetenv name
+  for (name, value) in req.env do
+    Std.Internal.UV.System.osSetenv name value
+  Std.Internal.UV.System.osSetenv "LAKE_RESIDENT_SERVER" (toString pid)
+  IO.Process.setCurrentDir req.cwd
+
+/-- Gives each value that `Lake.Resident.processState` classes `reset` the value of a new process. -/
+def resetProcessState (stderr : IO.FS.Stream) : BaseIO Unit := do
+  resetCcIdentity
+  resetClaimSightings
+  resetHardLinkDirs
+  resetInputLockState stderr
+  resetModuleState
+  resetRemoteExecState
+  resetStampCache
+  resetParsedUsages
+  resetBuildSlots
+  CacheToken.reset
+  lendingWorkers.set false
+
+/-- The `Lake.Env` fields that the load reads (`Lake.Resident.lakeEnvFields`, class `load`). -/
+def envLoadView (e : Lake.Env) : String :=
+  "\n".intercalate [
+    s!"{repr e.lake}", s!"{repr e.lean}", s!"{repr e.elan?}", e.reservoirApiUrl, e.githashOverride,
+    toString (e.pkgUrlMap.toList.map fun (name, url) => s!"{name}={url}"), toString e.noCache,
+    toString e.noSystemCache, toString (e.lakeCache?.map (·.dir)), toString (e.lakeSystemCache?.map (·.dir)),
+    toString e.lakeConfig?, toString e.initLeanPath, toString e.initLeanSrcPath,
+    toString e.initSharedLibPath, toString e.initPath, e.toolchain
+  ]
+
+/-- The files that the load of `ws` read: each package's configuration file and manifest, the compiled
+configurations, the package overrides, the system configuration and the `--packages` files. -/
+def loadFiles (ws : Workspace) (opts : BuildOptions) : BaseIO (Array FilePath) := do
+  let mut files := #[]
+  for pkg in ws.packages do
+    files := files.push pkg.configFile |>.push pkg.manifestFile
+  files := files.push ws.packageOverridesFile ++ opts.packagesFiles
+  if let some cfg := ws.lakeEnv.lakeConfig? then files := files.push cfg
+  -- `LoadConfig.configDir` of each package
+  if let .ok dirs ← (ws.dir / defaultLakeDir / "config").readDir.toBaseIO then
+    for dir in dirs.qsort (·.fileName < ·.fileName) do
+      if let .ok entries ← dir.path.readDir.toBaseIO then
+        for entry in entries.qsort (·.fileName < ·.fileName) do
+          if entry.fileName.endsWith ".olean" || entry.fileName.endsWith ".olean.trace" then
+            files := files.push entry.path
+  return files
+
+/-- The state of each dependency that is a `git` repository. -/
+def gitStates (ws : Workspace) : BaseIO (Array GitState) := do
+  let mut states := #[]
+  for pkg in ws.packages do
+    if pkg.wsIdx == 0 then continue
+    let repo : GitRepo := ⟨pkg.dir⟩
+    unless ← repo.gitExists do continue
+    states := states.push {
+      name := pkg.prettyName, dir := pkg.dir, url? := ← repo.getRemoteUrl?
+      head? := ← repo.getHeadRevision?, dirty := ← repo.hasDiff
+    }
+  return states
+
+/-- `ws` with the `Lake.Env` of this build, whose fields that the load reads are those of its load. -/
+def withEnv (ws : Workspace) (env : Lake.Env) : Workspace where
+  raw := {ws.raw with lakeEnv := env}
+  wf := ⟨ws.size_packages_pos, ws.packages_wsIdx, ws.depIdxs_packages⟩
+
+/-- Keeps `ws`, which this build loaded, with the inputs of its load. -/
+def Server.keep (st : Server) (ws : Workspace) (opts : BuildOptions) : BaseIO Unit := do
+  let files ← snapshot (← loadFiles ws opts)
+  let git ← gitStates ws
+  st.kept.set (some {ws, opts, envView := envLoadView opts.lakeEnv, files, git})
+
+/-- What the checks of the load's inputs give: the build's options, and the kept workspace where the
+load's inputs are those of its load, with the warnings that its load would log. -/
+structure LoadCheck where
+  opts? : Option BuildOptions := none
+  /-- The kept workspace, where the checks so far found the load's inputs unchanged. -/
+  candidate? : Option Kept := none
+  /-- The kept workspace with this build's `Lake.Env`, and its load's warnings, where every check passed. -/
+  kept? : Option (Workspace × Array String) := none
+
+/--
+Checks the load's inputs but the `git` repositories (`gitChecks`): the options of the command line
+that the load reads, the `Lake.Env` fields that it reads, and the identity of each file that it read.
+`-R` and `--update` always load again.
+-/
+def Server.loadInputs (st : Server) (args : List String) : IO LoadCheck := do
+  let some (.ok opts) ← st.driver.readOptions args | return {}
+  let some k ← st.kept.get | return {opts? := opts}
+  unless opts.sameLoad k.opts && envLoadView opts.lakeEnv == k.envView do return {opts? := opts}
+  unless (← snapshot (← loadFiles k.ws opts)) == k.files do return {opts? := opts}
+  return {opts? := opts, candidate? := k}
+
+/-- The three checks that `materializeGitRepo` makes of each `git` dependency of the kept workspace,
+which keep it only where none differs from its load. -/
+def gitChecks (check : LoadCheck) : BaseIO LoadCheck := do
+  let some k := check.candidate? | return check
+  let some opts := check.opts? | return check
+  let git ← gitStates k.ws
+  unless git == k.git do return check
+  let warnings := git.filterMap fun g =>
+    if g.dirty then some s!"{g.name}: repository has local changes:\n  {g.dir}" else none
+  return {check with kept? := some (withEnv k.ws opts.lakeEnv, warnings)}
+
+/-- A stream that sends what the build writes to the client as `out` frames on `fd` (1 or 2). What the
+build writes after the client left, or after it called an exit (`exitBuild`), is dropped. -/
+def outStream (conn : Conn) (fd : UInt8) (tty : Bool) (alive : IO.Ref Bool) : IO.FS.Stream :=
+  let write (bytes : ByteArray) : IO Unit := do
+    if bytes.isEmpty || !(← alive.get) then return
+    if (← buildExit.get) matches .exited _ then return
+    try conn.send (outFrame fd bytes) catch _ => alive.set false
+  {
+    flush := pure (), read := fun _ => pure .empty, write, getLine := pure ""
+    putStr := fun s => write s.toUTF8, isTty := pure tty
+  }
+
+/-- A build that `handling` set up. -/
+structure Handled where
+  req : BuildRequest
+  /-- Set when the client's connection ends. -/
+  cancelTk : IO.CancelToken
+  /-- Whether the client's connection is open. -/
+  alive : IO.Ref Bool
+  out : IO.FS.Stream
+  err : IO.FS.Stream
+
+/--
+Reads and decodes the `build` frame, makes the process's environment and directory the client's,
+resets the process's state and sets up the build's output streams. The client sends nothing more:
+the end of its connection cancels the build, as `--fail-fast` does.
+-/
+def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
+  let some (type, payload) ← conn.readFrame? (some 60000) | return none
+  unless type == Frame.build do return none
+  let some json := parsePayload? payload | return none
+  let .ok req := BuildRequest.fromJson? json | return none
+  let cancelTk ← IO.CancelToken.new
+  let alive ← IO.mkRef true
+  let watch ← conn.socket.recv? 1
+  discard <| IO.mapTask (t := watch.result?) fun _ => do
+    alive.set false
+    cancelTk.set
+  applyRequest st.pid req
+  let out := outStream conn 1 req.stdoutTty alive
+  let err := outStream conn 2 req.stderrTty alive
+  resetProcessState err
+  return some {req, cancelTk, alive, out, err}
+
+/-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
+it. Returns the exit code of `lake` and whether the build loaded the workspace. -/
+def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
+  let loaded ← IO.mkRef false
+  let hooks : BuildHooks := {
+    cancelTk := h.cancelTk
+    workspace := fun config => do
+      if let some (ws, warnings) := check.kept? then
+        for warning in warnings do logWarning warning
+        return ws
+      st.kept.set none
+      let ws ← loadWorkspace config
+      loaded.set true
+      if let some opts := check.opts? then st.keep ws opts
+      return ws
+  }
+  buildExit.set (.resident h.err)
+  let prevOut ← IO.setStdout h.out
+  let prevErr ← IO.setStderr h.err
+  let rc ← try st.driver.run h.req.args hooks finally
+    discard <| IO.setStdout prevOut
+    discard <| IO.setStderr prevErr
+  return (rc, ← loaded.get)
+
+/-- Moves the process back to `idle` and publishes its idle records (with each file's SHA-256). -/
+def Server.markIdle (st : Server) : BaseIO Unit := do
+  let now ← IO.monoMsNow
+  st.watched.set (← snapshot st.watchedFiles)
+  st.status.atomically (modify fun s => {s with building := false, idleSince := now})
+  discard <| (st.writeRecord "idle" now (waitSha256 := true)).toBaseIO
+
+/-- From the build's end through the write of the `exit` frame: the build's status is the exit code
+that it called an exit with (`exitBuild`), else that of `lake`. -/
+def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.Error (UInt32 × Bool)) : IO Unit := do
+  let exited ← buildExit.get
+  buildExit.set .process
+  let (status, reloaded) ← match result with
+    | .ok (rc, reloaded) =>
+      match exited with
+      | .exited code => pure (code.toUInt32, reloaded)
+      | _ => pure (rc, reloaded)
+    | .error e => do
+      h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
+      pure (1, false)
+  st.markIdle
+  if ← h.alive.get then
+    conn.send <| jsonFrame Frame.exit <| Json.mkObj [
+      ("exit", toJson status.toNat), ("reloaded", toJson reloaded), ("keptModules", toJson (0 : Nat))]
+
+/-- Serves one build, whose turn this connection holds. -/
+def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
+  let some h ← st.handling conn | return
+  if let some part ← st.keyCheck hello then
+    conn.send (jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)]))
+    st.status.atomically (modify fun s => {s with exitRequested := true})
+    return
+  let result ← (show IO (UInt32 × Bool) from do
+    let check ← st.loadInputs h.req.args
+    let check ← gitChecks check
+    st.runBuild h check).toBaseIO
+  st.reply conn h result
+
+/-- Serves one connection: the `hello`, then the build in its turn. -/
+def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
+  try
+    let conn ← Conn.new socket
+    if let some hello ← st.greet conn then
+      st.awaitTurn conn
+      try
+        st.status.atomically (modify fun s => {s with building := true})
+        st.writeRecord "building" 0
+        st.serveBuild conn hello
+      finally
+        if (← st.status.atomically get).building then st.markIdle
+        st.turn.unlock
+  catch _ => pure ()
+  st.status.atomically (modify fun s => {s with connections := s.connections - 1})
+  st.exitIfDue (checkFiles := false)
+
+/-- Accepts each connection, served on a thread of its own. -/
+partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit := do
+  let accepted ← listener.accept
+  if let some (.ok socket) ← IO.wait accepted.result? then
+    st.status.atomically (modify fun s => {s with connections := s.connections + 1})
+    discard <| IO.asTask (prio := .dedicated) (st.handle socket)
+  st.acceptLoop listener
+
+/--
+Runs the resident process of id `id`, whose starting record its client wrote: takes `<id>.lock`,
+listens on a port of `127.0.0.1`, writes the cookie and the record, and only then serves builds.
+-/
+public def serve (id : String) (driver : Driver) : IO UInt32 := do
+  let settings ← Settings.read
+  let some dir ← resolveDir settings.dir | return 1
+  let some pdir ← resolvePodRoot | return 1
+  let pfx := filesOf dir id
+  if settings.startDelayMs > 0 then IO.sleep settings.startDelayMs.toUInt32
+  let lockHandle ← IO.FS.Handle.mk (lockFile pfx) .append
+  unless ← lockHandle.tryLock do return 1
+  let some starting ← readRecord? pfx | return 1
+  let listener ← TCP.Socket.new
+  listener.bind (.v4 {addr := .ofParts 127 0 0 1, port := 0})
+  listener.listen 64
+  let port := (← listener.getSockName).port.toNat
+  let cookie := hexBytes (← IO.getRandomBytes 32)
+  let secretPath := secretFile (← ensureSecretRoot) id
+  let cookieTmp : FilePath := secretPath.toString ++ ".tmp"
+  IO.FS.writeFile cookieTmp ""
+  IO.setAccessRights cookieTmp {user := {read := true, write := true}}
+  IO.FS.writeFile cookieTmp cookie
+  IO.FS.rename cookieTmp secretPath
+  let pid := (← IO.Process.getPID).toNat
+  let some me ← procInfo? pid | return 1
+  let lakeBuild ← lakeBuildFiles
+  let sha256s ← BaseIO.asTask (prio := .dedicated) <| lakeBuild.mapM fun (f : LakeBuildFile) =>
+    return (← (sha256File (FilePath.mk f.path)).toBaseIO).toOption.map (·.hex)
+  let signalHandler ← Signal.mk 15 false
+  let sigterm ← signalHandler.next
+  let now ← IO.monoMsNow
+  let st : Server := {
+    dir, podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := starting.workspace
+    keyHash := starting.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt := ← wallMs
+    buildLockOff := ← isBuildLockDisabled
+    lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
+    turn := ← Std.BaseMutex.new, kept := ← IO.mkRef none, watched := ← IO.mkRef #[], driver
+    lockHandle, signalHandler
+  }
+  st.watched.set (← snapshot st.watchedFiles)
+  st.writeRecord "idle" now
+  discard <| IO.asTask (prio := .dedicated) st.timerLoop
+  st.acceptLoop listener
+  return 0
+
+end Lake.Resident

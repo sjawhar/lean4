@@ -81,6 +81,11 @@ def maxLentSlotWaits : Nat := 1024
 /-- How many jobs wait for a slot with their worker lent (see `takeBuildSlot`). -/
 builtin_initialize lentSlotWaits : IO.Ref Nat ← IO.mkRef 0
 
+/-- Forgets the build slots, which a new process counts again from its environment. -/
+public def resetBuildSlots : BaseIO Unit := do
+  buildSlots.atomically (set (none : Option BuildSlotState))
+  lentSlotWaits.set 0
+
 /--
 Takes a slot, waiting for one if none is free; returns how long it waited (in milliseconds).
 

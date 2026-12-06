@@ -35,6 +35,9 @@ import Lake.CLI.Actions
 import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
+public import Lake.CLI.Resident.Server
+import Lake.CLI.Resident.Client
+import Lake.CLI.Resident.State
 import Lake.CLI.Samply
 import Init.Data.String.Modify
 
@@ -113,6 +116,14 @@ public structure LakeOptions where
   /-- Whether the process exits after this command (`main`), so a build may leave its context allocated
   (`BuildConfig.forgetContext`). -/
   oneShot : Bool := false
+  /-- `-d` / `--dir`, where given (for the resident process's load check). -/
+  rootDirArg? : Option FilePath := none
+  /-- `-f` / `--file`, where given (for the resident process's load check). -/
+  configFileArg? : Option FilePath := none
+  /-- Each `--packages` file, as given (for the resident process's load check). -/
+  packagesFiles : Array FilePath := #[]
+  /-- Set when `lake build` runs in the resident Lake process (`lake resident serve`). -/
+  resident? : Option Resident.BuildHooks := none
 
 def LakeOptions.outLv (opts : LakeOptions) : LogLevel :=
   opts.outLv?.getD opts.verbosity.minLogLv
@@ -186,9 +197,10 @@ abbrev CliMainM := ExceptT CliError MainM
 abbrev CliStateM := StateT LakeOptions CliMainM
 abbrev CliM := ArgsT CliStateM
 
-def CliM.run (self : CliM α) (args : List String) (oneShot := false) : BaseIO ExitCode := do
+def CliM.run (self : CliM α) (args : List String) (oneShot := false)
+    (resident? : Option Resident.BuildHooks := none) : BaseIO ExitCode := do
   let (elanInstall?, leanInstall?, lakeInstall?) ← findInstall?
-  let main := self.run' args |>.run' {args, elanInstall?, leanInstall?, lakeInstall?, oneShot}
+  let main := self.run' args |>.run' {args, elanInstall?, leanInstall?, lakeInstall?, oneShot, resident?}
   let main := main.run >>= fun | .ok a => pure a | .error e => error e.toString
   main.run
 
@@ -245,8 +257,8 @@ def setConfigOpt (kvPair : String) : CliM PUnit :=
 def lakeShortOption : (opt : Char) → CliM PUnit
 | 'q' => modifyThe LakeOptions ({· with verbosity := .quiet})
 | 'v' => modifyThe LakeOptions ({· with verbosity := .verbose})
-| 'd' => do let rootDir ← takeOptArg "-d" "path"; modifyThe LakeOptions ({· with rootDir})
-| 'f' => do let configFile ← takeOptArg "-f" "path"; modifyThe LakeOptions ({· with configFile})
+| 'd' => do let rootDir ← takeOptArg "-d" "path"; modifyThe LakeOptions ({· with rootDir, rootDirArg? := some (FilePath.mk rootDir)})
+| 'f' => do let configFile ← takeOptArg "-f" "path"; modifyThe LakeOptions ({· with configFile, configFileArg? := some (FilePath.mk configFile)})
 | 'o' => do let outputsFile? ← takeOptArg "-o" "path"; modifyThe LakeOptions ({· with outputsFile?})
 | 'K' => do setConfigOpt <| ← takeOptArg "-K" "key-value pair"
 | 'U' => do
@@ -382,13 +394,13 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let file ← takeOptArg "--packages" "package overrides file"
   let overrides ← Manifest.loadEntries file
   modifyThe LakeOptions fun opts =>
-    {opts with packageOverrides := opts.packageOverrides ++ overrides}
+    {opts with packageOverrides := opts.packageOverrides ++ overrides, packagesFiles := opts.packagesFiles.push (FilePath.mk file)}
 | "--dir"         => do
   let rootDir ← takeOptArg "--dir" "path"
-  modifyThe LakeOptions ({· with rootDir})
+  modifyThe LakeOptions ({· with rootDir, rootDirArg? := some (FilePath.mk rootDir)})
 | "--file"        => do
   let configFile ← takeOptArg "--file" "path"
-  modifyThe LakeOptions ({· with configFile})
+  modifyThe LakeOptions ({· with configFile, configFileArg? := some (FilePath.mk configFile)})
 | "--help"        => modifyThe LakeOptions ({· with wantsHelp := true})
 | "--"            => do
   let subArgs ← takeArgs
@@ -1041,7 +1053,9 @@ protected def build : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
   let config ← mkLoadConfig opts
-  let ws ← loadWorkspace config
+  let ws ← match opts.resident? with
+    | some h => h.workspace config
+    | none => loadWorkspace config
   let targetSpecs ← takeArgs
   let specs ← parseTargetSpecs ws targetSpecs
   if specs.isEmpty && !opts.allowEmpty then
@@ -1060,6 +1074,9 @@ protected def build : CliM PUnit := do
     | none, some _ => error "`--package` requires `-o`"
     | none, none => return none
   let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
+  let buildConfig := match opts.resident? with
+    | some h => {buildConfig with cancelTk? := some h.cancelTk}
+    | none => buildConfig
   -- Say `hello` to the build service at the build's start, so its GetCapabilities carries the
   -- build's invocation id (contract C5.1). A no-op when service mode is off. A refused service, or a
   -- confirmed mismatch under `wait` or `fail`, fails each module that needs a build: its message shows
@@ -1582,19 +1599,100 @@ def lake : CliM PUnit := do
       else
         throw <| CliError.missingCommand
 
+def nullStream : IO.FS.Stream :=
+  {flush := pure (), read := fun _ => pure .empty, write := fun _ => pure (),
+   getLine := pure "", putStr := fun _ => pure (), isTty := pure false}
+
+/-- Reads the options of a `lake build` command line without loading the workspace or printing.
+`none` where the command is not `lake build` (or wants help). -/
+def buildOptions? (sawBuild : IO.Ref Bool) : CliM (Option Resident.BuildOptions) := do
+  match (← getArgs) with
+  | [] | ["--version"] => return none
+  | _ =>
+    processLeadingOptions lakeOption
+    let some cmd ← takeArg? | return none
+    processLeadingOptions lakeOption
+    if (← getWantsHelp) || cmd != "build" then return none
+    sawBuild.set true
+    processOptions lakeOption
+    if (← getWantsHelp) then return none
+    let opts ← getThe LakeOptions
+    let (elanInstall?, leanInstall?, lakeInstall?) ← findInstall?
+    let opts := {opts with elanInstall?, leanInstall?, lakeInstall?}
+    let config ← mkLoadConfig opts
+    return some {
+      wsDir := config.wsDir
+      lakeEnv := config.lakeEnv
+      rootDir? := opts.rootDirArg?
+      configFile? := opts.configFileArg?
+      configOpts := opts.configOpts.toList.toArray.map fun (k, v) => (k.toString, v)
+      packagesFiles := opts.packagesFiles
+      updateToolchain := opts.updateToolchain
+      reconfigure := opts.reconfigure
+      updateDeps := opts.updateDeps
+    }
+
+/-- Reads the options of a `lake build` command line silently; `none` where the command is not `lake build`. -/
+def readBuildOptions (args : List String) : BaseIO (Option (Except String Resident.BuildOptions)) := do
+  let sawBuild ← IO.mkRef false
+  let prevErr ← IO.setStderr nullStream
+  let r ← try
+    ((buildOptions? sawBuild).run' args |>.run' {args}).run.toBaseIO
+  finally
+    discard <| IO.setStderr prevErr
+  let saw ← sawBuild.get
+  match r with
+  | .ok (.ok (some opts)) => return some (.ok opts)
+  | .ok (.ok none) => return none
+  | .ok (.error e) => return if saw then some (.error e.toString) else none
+  | .error rc => return if saw then some (.error s!"option parsing exited with {rc}") else none
+
+/-- Runs `lake` with `args` in this process, shutting down the build service's bridge when it ends. -/
+def runLake (args : List String) (oneShot : Bool)
+    (resident? : Option Resident.BuildHooks := none) : BaseIO ExitCode :=
+  try inline <| (lake).run args oneShot resident? finally shutdownRemote
+
+/-- Runs `lake resident` (`config`, or `serve --id <id>`). -/
+def runResident : List String → BaseIO ExitCode
+| ["config"] => do
+  for line in ← Resident.configLines do
+    discard <| (IO.println line).toBaseIO
+  return 0
+| ["serve", "--id", id] => do
+  paceTaskPool
+  let driver : Resident.Driver := {
+    readOptions := readBuildOptions
+    run := fun args hooks => runLake args (oneShot := false) (some hooks)
+  }
+  match ← (Resident.serve id driver).toBaseIO with
+  | .ok rc => return rc
+  | .error e =>
+    discard <| (IO.eprintln s!"error: {e}").toBaseIO
+    return 1
+| [] | ["--help"] | ["-h"] => do
+  discard <| (IO.println (help "resident")).toBaseIO
+  return 0
+| args => do
+  discard <| (IO.eprintln s!"error: unknown resident command: {" ".intercalate args}").toBaseIO
+  return 1
+
 /--
-Runs the Lake command `args`. With `oneShot`, the process exits when it returns
-(`LakeOptions.oneShot`); if the command abandoned a re-probe of the build service
-(`remoteProbeAbandoned`), `cli` ends the process itself (`exitProcess`) with the command's exit code
-once the command has ended.
+Runs the Lake command `args`. With `oneShot`, `lake build` runs through the workspace's resident
+Lake process (`Resident.client`) unless a rule sends it to build in this process; the process exits
+when it returns (`LakeOptions.oneShot`), and if it abandoned a re-probe of the build service
+(`remoteProbeAbandoned`), `cli` ends the process itself (`exitProcess`) with the command's exit code.
 -/
 public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
-  -- However a command ends (an exception included), stop the build service's re-probe timer and
-  -- bridge: their tasks would otherwise keep this process from exiting.
-  let rc ← try inline <| (lake).run args oneShot finally shutdownRemote
-  -- When `main` returns, the runtime waits for every task, the abandoned re-probe's too, which waits
-  -- for its bridge. On POSIX the status is the one that returning `rc` gives.
-  if oneShot && (← remoteProbeAbandoned) then
-    (exitProcess rc.toUInt8).catchExceptions fun _ => pure rc
-  else
-    return rc
+  match args with
+  | "resident" :: rest => runResident rest
+  | _ =>
+    let runLocal : BaseIO ExitCode := do
+      let rc ← runLake args oneShot
+      if oneShot && (← remoteProbeAbandoned) then
+        (exitProcess rc.toUInt8).catchExceptions fun _ => pure rc
+      else
+        return rc
+    if oneShot then
+      if let some opts? ← readBuildOptions args then
+        return ← Resident.client args opts? runLocal
+    runLocal

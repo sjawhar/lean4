@@ -9,7 +9,7 @@ public import Lean.Data.Json
 public import Lake.Util.Log
 public import Lake.Util.JsonObject
 public import Lake.Util.RemoteRecord
-import Lake.Util.Proc
+public import Lake.Util.Proc
 public import Std.Sync.Mutex
 import Std.Data.HashMap
 import Init.Data.String.Basic
@@ -81,7 +81,7 @@ structure Conn where
   dropping it closes the pipe. -/
   stdin : IO.Ref (Option IO.FS.Handle)
   /-- The bridge child, kept so `shutdown` can stop it and let this process exit. -/
-  child : IO.Process.Child {stdin := .null, stdout := .piped, stderr := .inherit}
+  child : ChildWithStderr .null .piped
   pending : Std.Mutex (Std.HashMap Nat (IO.Promise (Except Error Json)))
   nextId : IO.Ref Nat
   writeLock : Std.Mutex Unit
@@ -147,8 +147,8 @@ def decodeResponse (j : Json) : Except Error Json :=
 kills it only then. -/
 def stopBridge (conn : Conn) : BaseIO Unit := do
   conn.writeLock.atomically (m := BaseIO) do conn.stdin.set none
-  unless ← awaitExit conn.child ((← IO.monoMsNow) + bridgeExitTimeoutMs) do
-    reap conn.child
+  unless ← awaitExit conn.child.child ((← IO.monoMsNow) + bridgeExitTimeoutMs) do
+    reap conn.child.child
 
 /-- Ends every waiting request as `unavailable`; the next request starts a new bridge. Only the
 connection still current is dropped (and its bridge stopped): a reader of an older connection must
@@ -180,7 +180,7 @@ fails at once as `unavailable`. Probes made without one, and the probes of anoth
 -/
 public structure ProbeStop where
   /-- Whether `stop` has run, and the bridge of the probe that waits for its `hello` answer. -/
-  state : Std.Mutex (Bool × Option (IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit}))
+  state : Std.Mutex (Bool × Option (ChildWithStderr .piped .piped))
 
 public def ProbeStop.new : BaseIO ProbeStop :=
   return {state := ← Std.Mutex.new (false, none)}
@@ -193,12 +193,12 @@ bridge, so the group's id (the bridge's pid) cannot be reused before the kill. -
 public def ProbeStop.stop (s : ProbeStop) : BaseIO Unit :=
   s.state.atomically do
     if let some child := (← get).2 then
-      discard <| (child.kill.toBaseIO : BaseIO _)
+      discard <| (child.child.kill.toBaseIO : BaseIO _)
     modify fun _ => (true, none)
 
 /-- Registers the bridge of a probe that waits for its `hello` answer; `false` if `stop` has run. -/
 def ProbeStop.watch (s : ProbeStop)
-    (child : IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit}) : BaseIO Bool :=
+    (child : ChildWithStderr .piped .piped) : BaseIO Bool :=
   s.state.atomically do
     if (← get).1 then return false
     set (false, some child)
@@ -208,13 +208,16 @@ def ProbeStop.unwatch (s : ProbeStop) : BaseIO Unit :=
   s.state.atomically do modify fun (stopped, _) => (stopped, none)
 
 /-- Starts a bridge (`lean-remote bridge`, with `--socket` if set) with `spawnProc`, its messages on
-Lake's standard error; with `setsid`, in a session and process group of its own. -/
+Lake's standard error (`childStderr`); with `setsid`, in a session and process group of its own. -/
 def spawnBridge (cfg : ClientConfig) (setsid : Bool) (inheritBuildLock := true) :
-    BaseIO (Except Error (IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit})) := do
+    BaseIO (Except Error (ChildWithStderr .piped .piped)) := do
   let args := #["bridge"] ++ (cfg.socket?.elim #[] fun s => #["--socket", s.toString])
+  let stderr ← childStderr
   match ← (spawnProc (inheritBuildLock := inheritBuildLock)
-      {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr := .inherit, setsid}).toBaseIO with
-  | .ok c => return .ok c
+      {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr, setsid}).toBaseIO with
+  | .ok child =>
+    forwardChildStderr stderr child.stderr
+    return .ok {stderr, child}
   | .error e => return .error {code := .invalid, message := s!"LAKE_REMOTE_EXEC is set but `{cfg.exe}` cannot run: {e}"}
 
 /-- Says `hello` on a bridge just started, before any other request (contract C5.1): writes the
@@ -241,14 +244,14 @@ def connect (cfg : ClientConfig) : BaseIO (Except Error Conn) := do
   let spawnedChild ← match ← spawnBridge cfg (setsid := false) with
     | .ok c => pure c
     | .error e => return .error e
-  let (stdin, child) ← match ← spawnedChild.takeStdin.toBaseIO with
-    | .ok r => pure r
+  let (stdin, child) ← match ← spawnedChild.child.takeStdin.toBaseIO with
+    | .ok (stdin, child) => pure (stdin, ({stderr := spawnedChild.stderr, child} : ChildWithStderr .null .piped))
     | .error e => return .error {code := .internal, message := s!"taking the lean-remote bridge's stdin: {e}"}
   -- A bridge that has not answered `hello` carries no write into the workspace, so it is killed.
-  let hello ← match ← sayHello cfg stdin child.stdout with
+  let hello ← match ← sayHello cfg stdin child.child.stdout with
     | .ok h => pure h
     | .error e =>
-      reap child
+      reap child.child
       return .error e
   let serial ← connSerial.modifyGet fun n => (n + 1, n + 1)
   let stdin ← IO.mkRef (some stdin)
@@ -256,7 +259,7 @@ def connect (cfg : ClientConfig) : BaseIO (Except Error Conn) := do
   let nextId ← IO.mkRef 1
   let writeLock ← Std.Mutex.new ()
   let conn : Conn := {serial, stdin, child, pending, nextId, writeLock, hello}
-  discard <| BaseIO.asTask (prio := .dedicated) (readLoop child.stdout conn)
+  discard <| BaseIO.asTask (prio := .dedicated) (readLoop child.child.stdout conn)
   return .ok conn
 
 /-- The live connection, started (with its `hello`) if there is none. -/
@@ -288,14 +291,14 @@ public def probe (cfg : ClientConfig) (stop? : Option ProbeStop := none) : BaseI
     | .error e => return .error e
   if let some stop := stop? then
     unless ← stop.watch child do
-      reap child
+      reap child.child
       return .error {code := .unavailable, message := "the probe of the build service was stopped"}
   -- On the child `spawnProc` returned: the one `Child.takeStdin` returns has lost `setsid`, so its
   -- `kill` would reach the bridge command only
-  let hello ← sayHello cfg child.stdin child.stdout
+  let hello ← sayHello cfg child.child.stdin child.child.stdout
   -- Before the reap, so that `ProbeStop.stop` never kills the group of a bridge that was reaped
   if let some stop := stop? then stop.unwatch
-  reap child
+  reap child.child
   return hello
 
 /--
@@ -326,7 +329,7 @@ public def killBridge : BaseIO Unit :=
   connRef.atomically do
     if let some conn ← getThe (Option Conn) then
       conn.writeLock.atomically (m := BaseIO) do conn.stdin.set none
-      reap conn.child
+      reap conn.child.child
     set (none : Option Conn)
 
 /-- Sends one request and waits for its answer, lending this build's worker to the task pool while

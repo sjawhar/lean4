@@ -1923,6 +1923,10 @@ their bytes, by their artifact hash (`Artifact.hash`): the usage index's compact
 builtin_initialize parsedUsages : Std.Mutex (Std.HashMap Hash (UsageSidecar × ModuleUsage.Digest)) ←
   Std.Mutex.new {}
 
+/-- Forgets the parsed usage records, which a new process reads again. -/
+public def resetParsedUsages : BaseIO Unit :=
+  parsedUsages.atomically (set ({} : Std.HashMap Hash (UsageSidecar × ModuleUsage.Digest)))
+
 /-- How many entries `parsedUsages` holds at most. -/
 def maxParsedUsages : Nat := 64
 

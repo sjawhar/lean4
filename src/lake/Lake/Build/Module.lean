@@ -2215,6 +2215,15 @@ left in the cache's quarantine directory (see `reapWitnesses`).
 -/
 builtin_initialize witnessesReaped : IO.Ref Bool ← IO.mkRef false
 
+/-- Gives the promotions, service records and archive verdicts of this process the values of a new process. -/
+public def resetModuleState : BaseIO Unit := do
+  modulePromotions.atomically (set ({} : Std.HashMap Name (IO.Promise (Except PromotionError ModuleService))))
+  untracedServiceRecords.atomically (set ({} : NameMap RemoteExec.Record))
+  promotedModules.atomically (set ({} : NameMap ModuleOutputArtifacts))
+  serviceInputHashes.atomically (set ({} : NameMap Hash))
+  rejectedArchives.atomically (set ({} : Std.HashSet String))
+  witnessesReaped.set false
+
 /-- The day of the Unix epoch of `secs` seconds, which a witness's name holds. -/
 def witnessDay (secs : Int) : Int := secs / (24 * 60 * 60)
 

@@ -655,6 +655,10 @@ hard links into them, and writes no temporary copies there.
 -/
 builtin_initialize noHardLinkDirs : IO.Ref (Array (FilePath × IO.Error)) ← IO.mkRef #[]
 
+/-- Forgets the directories where hard links failed, which a new process tries again. -/
+public def resetHardLinkDirs : BaseIO Unit :=
+  noHardLinkDirs.set #[]
+
 /--
 Makes the entry of `cache` for the artifact `descr` hold the build output `file`, whose contents
 Lake has just hashed to `descr.hash`. `bytes` are what the entry holds: those contents, with

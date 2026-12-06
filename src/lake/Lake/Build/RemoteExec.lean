@@ -93,8 +93,11 @@ def mkRemoteInvocationId : IO String := do
     i := i + 1
   return s
 
-/-- A fresh invocation id for this Lake process (contract C5.1, `hello.invocationId`). -/
-builtin_initialize remoteInvocationId : String ← mkRemoteInvocationId
+/--
+The invocation id of this Lake process's build (contract C5.1, `hello.invocationId`): fresh for each
+process, and for each build of the resident Lake process (`resetRemoteExecState`).
+-/
+builtin_initialize remoteInvocationId : IO.Ref String ← do IO.mkRef (← mkRemoteInvocationId)
 
 /-- Builds the `hello` params of a connection (contract C5.1). -/
 public def mkHelloParams (cfg : RemoteExecConfig) (sysroot : FilePath)
@@ -110,7 +113,7 @@ public def mkHelloParams (cfg : RemoteExecConfig) (sysroot : FilePath)
   let o := o.insert "leanGithash" leanGithash
   let o := o.insert "client" client
   let o := o.insertSome "clientLabel" clientLabel?
-  let o := o.insert "invocationId" remoteInvocationId
+  let o := o.insert "invocationId" (← remoteInvocationId.get)
   let o := o.insertSome "repo" cfg.repo?
   let o := o.insert "skipCache" cfg.skipCache
   let o := o.insertSome "command" command?
@@ -384,9 +387,10 @@ public def shutdownRemote : BaseIO Unit := do
   RemoteExec.shutdown
 
 /--
-Ends the process with exit code `rc`. It first waits for the remote cache's probe read in flight for
-at most one try (`awaitRemoteReadProbe`, `remoteReadProbeTryMs`), as the runtime does when `main`
-returns. Once `stopProbeTimer` has abandoned a re-probe (`remoteProbeAbandoned`), it flushes
+Ends the process with exit code `rc`, or, in the resident Lake process, the running build
+(`exitBuild`). It first waits for the remote cache's probe read in flight for at most one try
+(`awaitRemoteReadProbe`, `remoteReadProbeTryMs`), as the runtime does when `main` returns. Once
+`stopProbeTimer` has abandoned a re-probe (`remoteProbeAbandoned`), a process that ends flushes
 Lake's standard output and error and uses `IO.Process.forceExit`: `IO.Process.exit` would wait for
 the probe, as glibc's `exit` flushes every stdio stream and takes each stream's lock, and the
 abandoned probe's `getLine` holds the lock of the probe's stdout. Each file Lake still holds open
@@ -394,14 +398,15 @@ then is flushed as it is written.
 -/
 public def exitProcess (rc : UInt8) : IO α := do
   awaitRemoteReadProbe
-  if ← remoteProbeAbandoned then
+  if (← remoteProbeAbandoned) && !(← exitRaises) then
     try
       (← IO.getStdout).flush
       (← IO.getStderr).flush
     catch _ => pure ()
+    beforeProcessExit rc
     IO.Process.forceExit rc
   else
-    IO.Process.exit rc
+    exitBuild rc
 
 /--
 The decision, made once per process while holding the lock: every worker waits for the one `hello`
@@ -1221,6 +1226,20 @@ builtin_initialize nativePromotions :
 builtin_initialize lostBlobRuns :
     Std.Mutex (Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput))) ←
   Std.Mutex.new {}
+
+/--
+Gives this process's build-service state the values of a new process (`Lake.Resident.processState`):
+a new invocation id, no decision and no promotion. The resident Lake process calls it before each build.
+-/
+public def resetRemoteExecState : BaseIO Unit := do
+  if let .ok id ← mkRemoteInvocationId.toBaseIO then remoteInvocationId.set id
+  remoteDecisionRef.atomically (set (none : Option SessionDecision))
+  remoteMismatchWarned.atomically (set false)
+  remoteProbeAbandonedRef.set false
+  remoteDecisionReported.set false
+  nativeArtifacts.atomically (set ({} : Std.HashMap FilePath NativeArtifact))
+  nativePromotions.atomically (set ({} : Std.HashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput))))
+  lostBlobRuns.atomically (set ({} : Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput))))
 
 /-- A native action's inputs as its request takes them (`NativeAction.serviceInputs`). -/
 public inductive NativeRequestInputs

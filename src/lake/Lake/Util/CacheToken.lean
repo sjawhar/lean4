@@ -71,6 +71,10 @@ structure State where
 /-- The token or the last failure of this Lake process. -/
 builtin_initialize cached : Std.Mutex State ← Std.Mutex.new {}
 
+/-- Forgets the token and the last failure, which a new process obtains again. -/
+public def reset : BaseIO Unit :=
+  cached.atomically (set ({} : State))
+
 /--
 Whether `c` may appear in a bearer token, as RFC 6750 defines its syntax (`b64token`).
 Such a token has no quote, backslash, or whitespace, so it is safe in a `curl` configuration line.
@@ -101,11 +105,13 @@ output: the thread that reads that output then stays blocked until the process c
 -/
 def run (cmd : String) : BaseIO (Except RunError String) := do
   let act : IO (Option (String × UInt32)) := do
+    let stderr ← childStderr
     let child ← spawnProc (inheritBuildLock := false) {
       cmd := "sh", args := #["-c", cmd]
-      stdin := .null, stdout := .piped, stderr := .inherit
+      stdin := .null, stdout := .piped, stderr
       setsid := true
     }
+    forwardChildStderr stderr child.stderr
     let deadline := (← IO.monoMsNow) + timeLimitMs
     let output ← IO.asTask (prio := .dedicated) do
       let out ← child.stdout.readToEnd

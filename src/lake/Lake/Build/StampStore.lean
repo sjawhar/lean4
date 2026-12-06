@@ -248,6 +248,14 @@ the changes.
 -/
 builtin_initialize stampWriting : Std.Mutex Unit ← Std.Mutex.new ()
 
+/--
+Forgets the stamp files as this process last read them, and the changes not written (a build writes
+its changes when it ends), so that the next build reads each file as a new process would.
+-/
+public def resetStampCache : BaseIO Unit := do
+  stampFiles.atomically (set ({} : Std.HashMap FilePath (Task StampData)))
+  stampPending.set {}
+
 /-- The stamp file `file` as it is now (no records if it is missing or does not have the form). -/
 def readStamps (file : FilePath) : BaseIO StampData := do
   match ← (IO.FS.readBinFile file).toBaseIO with

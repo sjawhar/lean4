@@ -39,6 +39,98 @@ public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
     try IO.Process.spawn args
     finally if let some h := lock? then h.setInheritable true
 
+/-- What a call that ends Lake's process does (`exitBuild`). -/
+public inductive BuildExit where
+  /-- It ends the process. -/
+  | process
+  /-- It runs `beforeExit` with the exit code, then ends the process: a `lake build` client that
+  builds as today, which writes its log line first. -/
+  | client (beforeExit : UInt8 → BaseIO Unit)
+  /-- A build of the resident Lake process (`lake resident serve`) runs: it ends that build alone.
+  `stderr` is the client's standard error, which the children Lake starts with Lake's own standard
+  error reach through a pipe (`childStderr`). -/
+  | resident (stderr : IO.FS.Stream)
+  /-- That build called an exit with this code; the process drops what the build writes after it. -/
+  | exited (rc : UInt8)
+  deriving Nonempty
+
+/-- What an exit call of this process's build does; the resident process sets it for each build. -/
+public builtin_initialize buildExit : IO.Ref BuildExit ← IO.mkRef .process
+
+/-- Runs what must precede the end of this process with `rc` (see `BuildExit.client`). -/
+public def beforeProcessExit (rc : UInt8) : BaseIO Unit := do
+  if let .client beforeExit ← buildExit.get then beforeExit rc
+
+/-- Whether an exit call ends the running build of the resident process instead of the process. -/
+public def exitRaises : BaseIO Bool := do
+  return match ← buildExit.get with
+    | .resident _ | .exited _ => true
+    | _ => false
+
+/--
+Ends the process with exit code `rc`. In the resident Lake process it ends the running build
+instead: it records `rc` as the build's exit code (`BuildExit.exited`) and throws, and the process
+drops what the build writes from then on, as a process that ended would write nothing more.
+-/
+public def exitBuild (rc : UInt8) : IO α := do
+  let prev ← buildExit.modifyGet fun mode => match mode with
+    | .resident _ => (mode, .exited rc)
+    | mode => (mode, mode)
+  match prev with
+  | .resident _ | .exited _ => throw <| IO.userError s!"the build exited with code {rc}"
+  | _ =>
+    beforeProcessExit rc
+    IO.Process.exit rc
+
+/-- Copies what `h` gives to `s` until its end. -/
+partial def copyToStream (h : IO.FS.Handle) (s : IO.FS.Stream) : IO Unit := do
+  let bytes ← h.read 65536
+  if bytes.isEmpty then return
+  s.write bytes
+  s.flush
+  copyToStream h s
+
+/--
+The standard error of a child that Lake starts with its own: `.inherit`, or in a build of the resident
+Lake process, whose own standard error is null, `.piped`, which `forwardChildStderr` copies to the
+client's.
+-/
+public def childStderr : BaseIO IO.Process.Stdio := do
+  return if (← buildExit.get) matches .resident _ then .piped else .inherit
+
+/-- The handle of a piped standard stream. -/
+def handle? : (stdio : IO.Process.Stdio) → stdio.toHandleType → Option IO.FS.Handle
+  | .piped, h => some h
+  | .inherit, _ => none
+  | .null, _ => none
+
+/-- Copies a child's standard error to the client's, on a thread of its own, where `childStderr`
+piped it. -/
+public def forwardChildStderr (stderr : IO.Process.Stdio) (h : stderr.toHandleType) : BaseIO Unit := do
+  let some handle := handle? stderr h | return
+  let .resident client ← buildExit.get | return
+  discard <| IO.asTask (prio := .dedicated) (copyToStream handle client)
+
+/-- A child whose standard error `childStderr` chose at its spawn. -/
+public structure ChildWithStderr (stdin stdout : IO.Process.Stdio) where
+  stderr : IO.Process.Stdio
+  child : IO.Process.Child {stdin, stdout, stderr}
+
+/--
+Runs a process to completion with `spawnProc`, writing its standard output and error to the calling
+thread's (`IO.getStdout`, `IO.getStderr`) as they come, and returns its exit code. In the resident
+Lake process these are the streams of the client's build, which a child that inherited the process's
+descriptors would not reach.
+-/
+public def runForwarded (args : IO.Process.SpawnArgs) : IO UInt32 := do
+  let out ← IO.getStdout
+  let err ← IO.getStderr
+  let child ← spawnProc { args with stdout := .piped, stderr := .piped }
+  let errCopy ← IO.asTask (prio := .dedicated) (copyToStream child.stderr err)
+  copyToStream child.stdout out
+  discard <| IO.wait errCopy
+  child.wait
+
 /--
 Runs a process to completion, as `IO.Process.output` does, spawning it with `spawnProc`: its
 standard input is null or `input?`, and its standard output and error are captured.

@@ -501,6 +501,7 @@ def mkBuildContext
           return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
       else
         return cfg.macosxDeploymentTarget?
+    cancelTk?
     }
   outputsRef? := ← id do
     if cfg.outputsFile?.isSome && cfg.outputsIdx < ws.packages.size then
@@ -520,7 +521,6 @@ def mkBuildContext
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
     s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"
-  cancelTk?
   leanIncludeDirs := ← ws.packages.mapM fun pkg => do
     unless pkg.bootstrap do
       return none
@@ -688,6 +688,12 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     buildLockHandle.set none
     h.unlock
 
+/-- The build's cancellation token: its caller's (`BuildConfig.cancelTk?`), else a new one for `--fail-fast`. -/
+def BuildConfig.mkCancelTk? (cfg : BuildConfig) : BaseIO (Option IO.CancelToken) :=
+  match cfg.cancelTk? with
+  | some tk => return some tk
+  | none => if cfg.failFast then some <$> IO.CancelToken.new else pure none
+
 /--
 Run a build function in the Workspace's context using the provided configuration.
 Reports incremental build progress and build logs. In quiet mode, only reports
@@ -697,7 +703,7 @@ public def Workspace.runFetchM
   (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
 : IO α := ws.withBuildLock do
   let jobs ← mkJobQueue
-  let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
+  let cancelTk? ← cfg.mkCancelTk?
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let moduleTimes ← ModuleTimes.load (logger := mctx.logger) (ws.lakeDir / moduleTimesFileName)
   let bctx ← mkBuildContext ws cfg jobs cancelTk? (moduleTimes? := some moduleTimes) (kept := ← mkKeptCheck ws)
@@ -746,7 +752,7 @@ public def Workspace.runBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
 : IO α := ws.withBuildLock do
   let jobs ← mkJobQueue
-  let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
+  let cancelTk? ← cfg.mkCancelTk?
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let moduleTimes ← ModuleTimes.load (logger := mctx.logger) (ws.lakeDir / moduleTimesFileName)
   let bctx ← mkBuildContext ws cfg jobs cancelTk? (moduleTimes? := some moduleTimes) (kept := ← mkKeptCheck ws)

@@ -216,6 +216,11 @@ builtin_initialize compilerMemo : IdentityMemo (String × String) ← IO.mkRef {
 
 builtin_initialize macrosMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
 
+/-- Forgets the compilers' identities, which a new process computes again. -/
+public def resetCcIdentity : BaseIO Unit := do
+  compilerMemo.set {}
+  macrosMemo.set {}
+
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
 Objective-C and Objective-C++: the one its extension names (C for others), and the C++ variant

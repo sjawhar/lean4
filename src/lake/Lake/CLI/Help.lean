@@ -248,7 +248,28 @@ The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c>
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
-archive mark, the usage cutoff and the native links."
+archive mark, the usage cutoff and the native links.
+
+RESIDENT PROCESS:       keep one Lake process for each workspace across `lake build` calls
+  LAKE_RESIDENT               0 turns the resident process off for that client (default: 1)
+  LAKE_RESIDENT_DIR           directory of the process's non-secret files (default:
+                              $XDG_RUNTIME_DIR/lake-resident, else /tmp/lake-resident-<uid>);
+                              used only under /home, /root, /run/user or /tmp (second guard;
+                              cookies live at /tmp/lake-resident-<uid>/secrets)
+  LAKE_RESIDENT_IDLE          seconds with no build before the process exits (default: 1800)
+  LAKE_RESIDENT_POD_MAX       resident processes the pod may hold (default: 1)
+  LAKE_RESIDENT_POD_DIR       directory of the pod's count, `pod.lock` and `pod/<id>.json`
+                              (default: /tmp/lake-resident-<uid>); used only under a covered path
+  LAKE_RESIDENT_MEMORY_SHARE  percent of the memory limit at which the process exits (default: unset)
+  LAKE_RESIDENT_GUARD_PERCENT memory guard's line, percent of the limit (default: 75)
+  LAKE_RESIDENT_MEMORY_MARGIN bytes below the guard's line for the default share (default: 1 GiB)
+  LAKE_RESIDENT_MEMINFO       file read for MemTotal and AnonPages (default: /proc/meminfo)
+  LAKE_RESIDENT_MEMLIMIT      file read for the memory limit (default: cgroup limit file)
+  LAKE_RESIDENT_LOG           client log file (default: <directory>/clients.log)
+  LAKE_RESIDENT_START_TIMEOUT seconds a client waits for a new process's record (default: 10)
+  LAKE_RESIDENT_START_DELAY_MS milliseconds a new process waits before its first record (default: 0)
+  LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
+  LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line"
 
 def helpQuery :=
 "Build targets and output results
@@ -1029,10 +1050,12 @@ A build that uploads to such a service (`LAKE_REMOTE_CACHE_QUEUE`; see
                                    default; 0 claims every input at once, so
                                    the build that is ahead takes nearly all of
                                    them)
-  LAKE_PUSH_SHELL=<path>           the shell that starts the background push
-                                   (`/bin/bash` by default); it must close
-                                   every descriptor by number, and where it is
-                                   missing the push runs before the build ends
+  LAKE_PUSH_SHELL=<path>           the shell that starts the background push,
+                                   and the resident Lake process when a
+                                   descriptor above 9 is inherited (`/bin/bash`
+                                   by default); it must close every descriptor
+                                   by number, and where it is missing the push
+                                   runs before the build ends
 
 A mapping that a build read from the remote cache stays in the local cache.
 Once `LAKE_REMOTE_CACHE` no longer names that service, Lake reads none of its
@@ -1266,4 +1289,5 @@ public def help : (cmd : String) → String
 | "samply"              => helpSamply
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
+| "resident"            => "Inspect the resident Lake process's settings\n\nUSAGE:\n  lake resident config\n"
 | _                     => usage

@@ -413,17 +413,19 @@ def Workspace.updateToolchain
     IO.FS.writeFile rootToolchainFile tc.toString
     let some lakeArgs := ws.lakeArgs?
       | logInfo s!"cannot auto-restart; you will need to manually restart Lake"
-        IO.Process.exit restartCode.toUInt8
+        exitBuild restartCode.toUInt8
     let some elanInstall := ws.lakeEnv.elan?
       | logInfo s!"no Elan detected; you will need to manually restart Lake"
-        IO.Process.exit restartCode.toUInt8
+        exitBuild restartCode.toUInt8
     logInfo s!"restarting Lake via Elan"
-    let child ← spawnProc {
+    let args : IO.Process.SpawnArgs := {
       cmd := elanInstall.elan.toString
       args := #["run", "--install", tc.toString, "lake"] ++ lakeArgs
       env := ws.lakeEnv.noToolchainVars
     }
-    IO.Process.exit (← child.wait).toUInt8
+    -- The resident process's own descriptors reach no client
+    let rc ← if ← exitRaises then runForwarded args else (← spawnProc args).wait
+    exitBuild rc.toUInt8
   else
     logInfo s!"toolchain not updated; no toolchain information found"
 
