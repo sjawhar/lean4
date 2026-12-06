@@ -23,6 +23,12 @@ The client finds or starts the resident process of its workspace and key, sends 
 what it sends to its own standard output and error, and exits with the build's status. Where a rule
 sends a build to "build as today", it runs today's Lake code in its own process. Each `lake build`
 appends one line to the client log, whichever way it builds.
+
+The pod's processes occupy at most `LAKE_RESIDENT_POD_MAX` slots of the pod directory's registry
+(S8), whatever private directory each client names. Under `pod.lock` a client reads every entry,
+frees the slots of processes it proves gone, and reserves a slot before it starts a process; it
+releases `pod.lock` while the process starts and while a process it stops exits, and admits the
+process under `pod.lock` again. A slot is free only once every process of its entry has exited.
 -/
 
 open System Lean
@@ -81,8 +87,7 @@ structure Ctx where
   key : Key
   keyHash : String
   lakeBuild : Array LakeBuildFile
-  pid : Nat
-  startTime : Nat
+  me : ProcId
   exe : String
   pushShell : FilePath
 
@@ -109,46 +114,6 @@ def hello (ctx : Ctx) (rec : Record) : IO Hello := do
     if type == Frame.mismatch then return .mismatch
     return .noAnswer
   | _ => return .noAnswer
-
-/-- Whether a record names a process that is gone or that the record names wrongly. -/
-def isStale (pfx : FilePath) (rec : Record) : BaseIO Bool := do
-  if rec.format != format then return (← procInfo? rec.pid).isNone
-  -- A record that a client left while it started a process, as `pod.lock` is free
-  if rec.state == "starting" then return true
-  unless ← runsAs rec.pid rec.startTime do return true
-  return !(← lockHeld pfx)
-
-/-- Removes the files of a stale record: stops a pid that still runs with the record's start time, and
-waits for the exit status that its shell writes. -/
-def clearStale (pdir : FilePath) (pfx : FilePath) (rec : Record) : BaseIO Unit := do
-  if rec.format == format && rec.state != "starting" then
-    if ← runsAs rec.pid rec.startTime then
-      signal rec.pid "9"
-      discard <| waitGone rec.pid rec.startTime 2000
-    discard <| waitExitStatus pfx 2000
-  let id := pfx.fileName.getD rec.id
-  if rec.format == format && !id.isEmpty then removePodRecord pdir id
-  removeSecret id
-  removeFiles pfx
-
-/-- Whether a pod-wide record names a process that is gone or that it names wrongly. -/
-def isPodStale (prec : PodRecord) : BaseIO Bool := do
-  if prec.format != format then return (← procInfo? prec.pid).isNone
-  if prec.state == "starting" then return true
-  unless ← runsAs prec.pid prec.startTime do return true
-  if prec.dir.isEmpty then return true
-  return !(← lockHeld prec.pfx)
-
-/-- Removes a stale pod-wide record and its process's files. -/
-def clearPodStale (pdir : FilePath) (id : String) (prec : PodRecord) : BaseIO Unit := do
-  if prec.format == format && prec.state != "starting" then
-    if ← runsAs prec.pid prec.startTime then
-      signal prec.pid "9"
-      discard <| waitGone prec.pid prec.startTime 2000
-    unless prec.dir.isEmpty do discard <| waitExitStatus prec.pfx 2000
-  removePodRecord pdir id
-  removeSecret id
-  unless prec.dir.isEmpty do removeFiles prec.pfx
 
 /-- The descriptors above 2 that a child of this process inherits: each entry of `/proc/self/fd`
 whose `flags` lack `O_CLOEXEC`; `none` where `/proc/self/fdinfo` cannot be read. -/
@@ -186,118 +151,288 @@ def startShell (pushShell : FilePath) : BaseIO (Option (String × String)) := do
     return some (pushShell.toString, closeInheritedFdsScript)
   return none
 
+/-- The start's shell: a child of the client, the leader of a session and process group of its own. -/
+public structure StartShell where
+  pid : Nat
+  /-- Whether the shell has exited. -/
+  exited : BaseIO Bool
+  /-- Sends `SIGKILL` to the shell's process group (`Child.kill`) and waits for the shell. -/
+  kill : BaseIO Unit
+
 /--
 Starts the resident process `id` in a session of its own, with null standard streams:
-`<shell> -c <script> sh <pfx> <exe> resident serve --id <id>`. Returns what stops the shell and the
-process.
+`<shell> -c <script> sh <pfx> <exe> resident serve --id <id>`.
 -/
-public def spawnProcess (shell closeFds : String) (pfx : FilePath) (exe id : String) : IO (BaseIO Unit) := do
+public def spawnProcess (shell closeFds : String) (pfx : FilePath) (exe id : String) : IO StartShell := do
   let child ← spawnProc (inheritBuildLock := false) {
     cmd := shell
     args := #["-c", closeFds ++ startTail, "sh", pfx.toString, exe, "resident", "serve", "--id", id]
     stdin := .null, stdout := .null, stderr := .null
     setsid := true
   }
-  return do
-    discard <| child.kill.toBaseIO
-    discard <| child.wait.toBaseIO
+  return {
+    pid := child.pid.toNat
+    exited := do return !((← child.tryWait.toBaseIO) matches .ok none)
+    kill := do
+      discard <| child.kill.toBaseIO
+      discard <| child.wait.toBaseIO
+  }
 
 /-- The outcome of a client's search for its process. -/
 inductive Route
   | resident (conn : Conn) (pid startTime : Nat) (pfx : FilePath) (newProcess : Bool)
   | here (reason : String)
 
-/-- A step of the search under `pod.lock`. -/
+/-- What the client does after a look at the pod registry under `pod.lock`. -/
 inductive Step
   | done (route : Route)
-  /-- Wait, without `pod.lock`, until these processes end, then search again. -/
-  | waitGone (procs : Array (Nat × Nat × FilePath))
+  /-- Wait, without `pod.lock`, until every process of these `retiring` entries has exited, then look again. -/
+  | awaitExit (entries : Array PodRecord)
+  /-- Wait, without `pod.lock`, while another client's reservation of this workspace starts, then look
+  again; `sameKey` where it is of this client's key, which may admit it. -/
+  | awaitReady (entry : PodRecord) (sameKey : Bool)
+  /-- Wait, without `pod.lock`, for these `retiring` idle victims to exit (`evict`). -/
+  | evict (victims : Array PodRecord)
+  /-- Wait, without `pod.lock`, for the start of this client's own reservation (`finishStart`). -/
+  | started (shell : StartShell) (entry : PodRecord)
 
-/-- Starts a process for the client, under `pod.lock`, and says `hello` to it. -/
-def start (ctx : Ctx) : IO Step := do
+/-- The private record of entry `e` where its process has published its endpoint: this format's record
+of `e`'s id, with a port, whose process runs and holds `<id>.lock`. -/
+def readyRecord? (e : PodRecord) : BaseIO (Option Record) := do
+  let some rec ← readRecord? e.pfx | return none
+  unless rec.format == format && rec.id == e.id && rec.port != 0 do return none
+  unless ← runsAs rec.pid rec.startTime do return none
+  unless ← lockHeld e.pfx do return none
+  return some rec
+
+/-- Marks the entry of `e` `retiring` under `pod.lock`, and sends its processes `sig?` (`PodRecord.stop`). -/
+def retire (root : FilePath) (e : PodRecord) (sig? : Option String) : IO PodRecord := do
+  let cur := (← readPodRecord? root e.id).getD e
+  let e := {cur with phase := "retiring"}
+  writePodRecord root e.id e.toJson
+  if let some sig := sig? then e.stop sig
+  return e
+
+/-- Waits up to `ms` milliseconds until every process of entry `e` has exited (`PodRecord.gone`). -/
+def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
+  let deadline := (← IO.monoMsNow) + ms
+  repeat
+    if ← e.gone then return true
+    if (← IO.monoMsNow) ≥ deadline then return false
+    IO.sleep 50
+  return false
+
+/--
+Whether entry `e`, whose processes have not exited, builds nothing, at two looks at its private
+record 500 ms apart: a process that ends a build says `idle` for a moment before it answers its
+client and exits. With `idleOnly` the record must say `idle`; else any state but `building`, or no
+record, counts.
+-/
+def stuck (e : PodRecord) (idleOnly := false) : BaseIO Bool := do
+  let quiet : BaseIO Bool := do
+    match ← readRecord? e.pfx with
+    | some rec => return if idleOnly then rec.state == "idle" else rec.state != "building"
+    | none => return !idleOnly
+  unless ← quiet do return false
+  if ← awaitGone e 500 then return false
+  quiet
+
+/--
+Waits, without `pod.lock`, until every process of `entries` has exited: a process that ends a build
+first. A process that has not exited within 5 s and builds nothing (`stuck`: it is stopped, or its
+start hangs) gets a checked `SIGKILL` of its group. `false` where one still runs 5 s after that.
+-/
+def awaitExit (entries : Array PodRecord) : BaseIO Bool := do
+  for e in entries do
+    let mut killed := false
+    repeat
+      if ← awaitGone e 5000 then break
+      if killed then return false
+      if ← stuck e then
+        e.stop "9" (group := true)
+        killed := true
+  return true
+
+/--
+Admits the ready process of reservation `e` under `pod.lock` where the reservation still holds: its
+entry becomes `admitted` with the process's identity, and the client says `hello` to it before it
+releases `pod.lock`, so that no other client stops the process before its `welcome`.
+-/
+def admit (ctx : Ctx) (e : PodRecord) (rec : Record) (newProcess : Bool) : IO (Option Route) := do
+  let some cur ← readPodRecord? ctx.podRoot e.id | return none
+  unless cur.phase == "reserved" && (← IO.monoMsNow) < cur.deadline do return none
+  let server : ProcId := {pid := rec.pid, startTime := rec.startTime}
+  unless (← server.runs) && (← lockHeld e.pfx) do return none
+  writePodRecord ctx.podRoot e.id (PodRecord.toJson {cur with phase := "admitted", server? := some server})
+  match ← hello ctx rec with
+  | .welcome conn pid => return some (.resident conn pid rec.startTime e.pfx newProcess)
+  | _ => return none
+
+/--
+Waits, without `pod.lock`, while another client's reservation `e` of this workspace starts: until it is
+admitted or gone, or its deadline passes, or, where it is of this client's key (`sameKey`), its process
+is ready while the client that reserved it is gone, so that this client admits it.
+-/
+def awaitReady (root : FilePath) (e : PodRecord) (sameKey : Bool) : BaseIO Unit := do
+  repeat
+    let some cur ← readPodRecord? root e.id | return
+    if cur.phase != "reserved" || (← IO.monoMsNow) ≥ cur.deadline then return
+    if sameKey then
+      unless ← cur.client.runs do
+        if (← readyRecord? cur).isSome then return
+    IO.sleep 20
+
+/--
+Waits, without `pod.lock`, up to 5 s for each idle victim that `SIGTERM` stopped to exit. A victim that
+runs on is read again: where its private record no longer says `idle` (it accepted a client before
+the stop), it keeps its slot, its entry is `admitted` again, and the client builds as today
+(`pod-busy`); where it says `idle` on (`stuck`), it gets a checked `SIGKILL` of its group. `none` where
+every victim has exited.
+-/
+def evict (root : FilePath) (victims : Array PodRecord) : IO (Option Route) := do
+  let mut busy : Array PodRecord := #[]
+  let mut failed := false
+  for v in victims do
+    if ← awaitGone v 5000 then continue
+    if ← stuck v (idleOnly := true) then
+      v.stop "9" (group := true)
+      unless ← awaitGone v 5000 do failed := true
+    else if !(← v.gone) then
+      busy := busy.push v
+  unless busy.isEmpty do
+    withPodLock root do
+      for v in busy do
+        if let some cur ← readPodRecord? root v.id then
+          if cur.phase == "retiring" && cur.server? == v.server? then
+            writePodRecord root v.id (PodRecord.toJson {cur with phase := "admitted"})
+  if failed || !busy.isEmpty then return some (.here "pod-busy")
+  return none
+
+/--
+Reserves a slot for a new process under `pod.lock`, with this client's start timeout as the stored
+deadline, and starts the process; the shell's identity joins the entry before `pod.lock` is released.
+-/
+def reserve (ctx : Ctx) : IO Step := do
   let some (shell, closeFds) ← startShell ctx.pushShell | return .done (.here "start-failed")
   let id ← newId
   let pfx := filesOf ctx.dir id
-  let starting : Record := {
-    format, id, pid := ctx.pid, startTime := ctx.startTime, workspace := ctx.workspace
-    keyHash := ctx.keyHash, lakeBuild := ctx.lakeBuild, port := 0, state := "starting", idleSince := 0
-    startedAt := ← wallMs
+  let e : PodRecord := {
+    format, id, phase := "reserved", dir := ctx.dir.toString, record := (recordFile pfx).toString
+    workspace := ctx.workspace, keyHash := ctx.keyHash, lakeBuild := ctx.lakeBuild, client := ctx.me
+    deadline := (← IO.monoMsNow) + ctx.settings.startTimeoutSecs * 1000
   }
-  writeRecord pfx starting.toJson
-  writePodRecord ctx.podRoot id (starting.toPodRecord ctx.dir).toJson
-  let .ok stop ← (spawnProcess shell closeFds pfx ctx.exe id).toBaseIO
+  writePodRecord ctx.podRoot id e.toJson
+  let .ok started ← (spawnProcess shell closeFds pfx ctx.exe id).toBaseIO
     | removePodRecord ctx.podRoot id
-      removeSecret id
-      removeFiles pfx
       return .done (.here "start-failed")
-  let deadline := (← IO.monoMsNow) + ctx.settings.startTimeoutSecs * 1000
-  repeat
-    if let some rec ← readRecord? pfx then
-      if rec.state != "starting" && rec.port != 0 then
-        if let .welcome conn pid ← hello ctx rec then
-          return .done (.resident conn pid rec.startTime pfx true)
-        break
-    if (← (exitFile pfx).pathExists) || (← IO.monoMsNow) ≥ deadline then break
-    IO.sleep 20
-  stop
-  removePodRecord ctx.podRoot id
-  removeSecret id
-  removeFiles pfx
-  return .done (.here "start-failed")
-
-/-- The search for the client's process, under `pod.lock`. -/
-def search (ctx : Ctx) : IO Step := do
-  let lock ← IO.FS.Handle.mk (podLockFile ctx.podRoot) .append
-  lock.lock
-  try
-    let mut dirLive := #[]
-    for (pfx, rec?) in ← listRecords ctx.dir do
-      let some rec := rec? | continue
-      if ← isStale pfx rec then clearStale ctx.podRoot pfx rec else dirLive := dirLive.push (pfx, rec)
-    let mut podLive := #[]
-    for (id, prec?) in ← listPodRecords ctx.podRoot do
-      match prec? with
-      | none => removePodRecord ctx.podRoot id
-      | some prec =>
-        if ← isPodStale prec then clearPodStale ctx.podRoot id prec else podLive := podLive.push prec
-    if let some (pfx, rec) := dirLive.find? (·.2.workspace == ctx.workspace) then
-      if rec.format != format then return .done (.here "unreachable")
-      if rec.lakeBuild.map (·.path) != ctx.lakeBuild.map (·.path) then
-        return .done (.here "other-lake-build")
-      if rec.lakeBuild != ctx.lakeBuild || rec.keyHash != ctx.keyHash then
-        -- Another key, or a Lake build changed in place: the process exits when idle
-        signal rec.pid "15"
-        return .waitGone #[(rec.pid, rec.startTime, pfx)]
-      match ← hello ctx rec with
-      | .welcome conn pid => return .done (.resident conn pid rec.startTime pfx false)
-      | .mismatch =>
-        signal rec.pid "15"
-        return .waitGone #[(rec.pid, rec.startTime, pfx)]
-      | .noAnswer =>
-        -- Alive by its pid and its lock, but it does not answer (stopped): not alive
-        signal rec.pid "9"
-        discard <| waitGone rec.pid rec.startTime 5000
-        discard <| waitExitStatus pfx 2000
-        removePodRecord ctx.podRoot rec.id
-        removeSecret rec.id
-        removeFiles pfx
-        podLive := podLive.filter (·.id != rec.id)
-    if podLive.size ≥ ctx.settings.podMax then
-      let need := podLive.size - ctx.settings.podMax + 1
-      let idle := (podLive.filter fun r => r.format == format && r.state == "idle").qsort
-        (·.idleSince < ·.idleSince)
-      if idle.size < need then return .done (.here "pod-busy")
-      let victims := idle.extract 0 need
-      for v in victims do signal v.pid "15"
-      return .waitGone (victims.map fun v => (v.pid, v.startTime, v.pfx))
-    start ctx
-  finally
-    lock.unlock
+  let shell? := (← procInfo? started.pid).map fun info => ProcId.mk started.pid info.startTime
+  let e := {e with shell?}
+  writePodRecord ctx.podRoot id e.toJson
+  return .started started e
 
 /--
-Finds or starts the resident process of the client's workspace and key: the directory and its
-records, `pod.lock`, the checks that a process is alive, the key, the connection and the handshake
-through `welcome`. `.here reason` where the client builds as today.
+Waits, without `pod.lock`, for this client's new process to publish its endpoint, then admits it. Where
+it does not by the reservation's deadline, or its shell ends first, the client retires the reservation,
+stops the start's group, frees the slot once every process of it has exited, and builds as today
+(`start-failed`).
+-/
+def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := do
+  let root := ctx.podRoot
+  let mut ready? : Option Record := none
+  repeat
+    ready? ← readyRecord? e
+    if ready?.isSome || (← shell.exited) || (← IO.monoMsNow) ≥ e.deadline then break
+    IO.sleep 20
+  if let some rec := ready? then
+    if let some route ← withPodLock root (admit ctx e rec true) then return route
+  let e ← withPodLock root (retire root e none)
+  -- The shell is this client's child until `exited` says so: its pid names nothing else
+  unless ← shell.exited do shell.kill
+  e.stop "9" (group := true)
+  if ← awaitExit #[e] then
+    withPodLock root do
+      if ← e.gone then e.reap root
+  return .here "start-failed"
+
+/--
+The look at the client's own workspace's entry `e`, under `pod.lock`: a process of another Lake build
+is left alone; another client's start is awaited; a process of another key, or one that does not
+answer, is retired; else the client says `hello`.
+-/
+def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
+  let root := ctx.podRoot
+  if e.phase == "retiring" then return .awaitExit #[e]
+  if e.lakeBuild.map (·.path) != ctx.lakeBuild.map (·.path) then return .done (.here "other-lake-build")
+  if e.phase == "reserved" then
+    let sameKey := e.keyHash == ctx.keyHash && e.lakeBuild == ctx.lakeBuild
+    if sameKey && !(← e.client.runs) then
+      if let some rec ← readyRecord? e then
+        if let some route ← admit ctx e rec false then return .done route
+        return .awaitExit #[← retire root e (some "9")]
+    return .awaitReady e sameKey
+  -- A process that ends removes its record first; one whose private files are gone ends by itself
+  let some rec ← readRecord? e.pfx | return .awaitExit #[← retire root e none]
+  unless ← lockHeld e.pfx do return .awaitExit #[← retire root e none]
+  if rec.format != format then return .done (.here "unreachable")
+  if rec.lakeBuild.map (·.path) != ctx.lakeBuild.map (·.path) then return .done (.here "other-lake-build")
+  if rec.lakeBuild != ctx.lakeBuild || rec.keyHash != ctx.keyHash then
+    -- Another key, or a Lake build changed in place: the process exits once its build ends
+    return .awaitExit #[← retire root e (some "15")]
+  match ← hello ctx rec with
+  | .welcome conn pid => return .done (.resident conn pid rec.startTime e.pfx false)
+  | .mismatch => return .awaitExit #[← retire root e (some "15")]
+  -- Its identity runs and holds its lock, but it does not answer (stopped)
+  | .noAnswer => return .awaitExit #[← retire root e (some "9")]
+
+/--
+The look at the pod registry under `pod.lock` (S8). A reservation before its deadline, an admitted
+process that runs and a `retiring` entry whose processes run each occupy a slot. The slot of an entry
+whose processes have all exited is freed; an expired reservation, or an admitted process that has
+exited while its shell runs on, is retired first. Then the client uses its workspace's process, or
+reserves a free slot, or stops the processes idle longest, or builds as today (`pod-busy`).
+-/
+def survey (ctx : Ctx) : IO Step := do
+  let root := ctx.podRoot
+  let now ← IO.monoMsNow
+  let mut live : Array PodRecord := #[]
+  let mut taken := 0
+  let mut waits : Array PodRecord := #[]
+  for (id, e?) in ← listPodRecords root do
+    match e? with
+    | none =>
+      -- An entry of another shape keeps its slot while the process that it names runs
+      if ← foreignEntryRuns root id then taken := taken + 1 else removePodRecord root id
+    | some e =>
+      let serverRuns ← e.serverRuns
+      if (e.phase == "reserved" && now < e.deadline) || (e.phase == "admitted" && serverRuns) then
+        live := live.push e
+      else if ← e.gone then
+        e.reap root
+      else if e.phase == "retiring" then
+        live := live.push e
+      else
+        waits := waits.push (← retire root e (if e.phase == "reserved" then some "9" else none))
+  unless waits.isEmpty do return .awaitExit waits
+  if let some e := live.find? (·.workspace == ctx.workspace) then
+    return ← sameWorkspace ctx e
+  taken := taken + live.size
+  if taken < ctx.settings.podMax then return ← reserve ctx
+  -- A `retiring` entry whose process says `idle` lost the client that retired it: it is stopped again
+  let mut idle : Array (PodRecord × Nat) := #[]
+  for e in live do
+    if e.phase == "reserved" then continue
+    let some rec ← readRecord? e.pfx | continue
+    if rec.format == format && rec.state == "idle" && e.server? == some (ProcId.mk rec.pid rec.startTime) then
+      idle := idle.push (e, rec.idleSince)
+  let need := taken + 1 - ctx.settings.podMax
+  if idle.size < need then return .done (.here "pod-busy")
+  let victims := (idle.qsort (fun a b => a.2 < b.2)).extract 0 need
+  return .evict (← victims.mapM fun (v, _) => retire root v (some "15"))
+
+/--
+Finds or starts the resident process of the client's workspace and key: the directory, the pod
+registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
+handshake through `welcome`. `.here reason` where the client builds as today.
 -/
 def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route := do
   let some dir ← resolveDir settings.dir | return .here "dir-not-covered"
@@ -307,19 +442,16 @@ def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route :
   let some me ← procInfo? run.pid | return .here "unreachable"
   let ctx : Ctx := {
     settings, dir, podRoot := pdir, secretRoot := ← secretRoot, workspace := run.workspace, key, keyHash := key.hash
-    lakeBuild := ← lakeBuildFiles, pid := run.pid, startTime := me.startTime
+    lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime := me.startTime}
     exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.lakeEnv.pushShell
   }
-  for _ in [0:8] do
-    match ← search ctx with
+  for _ in [0:16] do
+    match ← withPodLock pdir (survey ctx) with
     | .done route => return route
-    | .waitGone procs =>
-      -- An idle process ends at once; a busy one after its build
-      for (pid, startTime, pfx) in procs do
-        repeat
-          if ← waitGone pid startTime 5000 then break
-          if let some rec ← readRecord? pfx then
-            if rec.state == "idle" then signal pid "9"
+    | .awaitExit entries => unless ← awaitExit entries do return .here "unreachable"
+    | .awaitReady e sameKey => awaitReady pdir e sameKey
+    | .evict victims => if let some route ← evict pdir victims then return route
+    | .started shell e => return ← finishStart ctx shell e
   return .here "unreachable"
 
 /-- Encodes and sends the `build` frame. -/

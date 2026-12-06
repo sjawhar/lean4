@@ -10,6 +10,7 @@ public import Lake.Config.Workspace
 public import Lake.Load.Config
 public import Lake.Util.Log
 import Lake.CLI.Resident.Protocol
+import Lake.CLI.Resident.Memory
 import Lake.CLI.Resident.Graph
 import Lake.Build.Index
 import Lake.Load.Lean.Elab
@@ -91,7 +92,6 @@ structure Status where
   exitRequested : Bool := false
 
 structure Server where
-  dir : FilePath
   podRoot : FilePath
   secretPath : FilePath
   pfx : FilePath
@@ -118,14 +118,14 @@ structure Server where
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
   driver : Driver
+  memorySettings : MemorySettings
+  /-- The last reading of the pod's memory, which the record gives. -/
+  memory : IO.Ref MemoryReading
   /-- Kept open for the process's life: their handles hold the lock and the signal handler. -/
   lockHandle : IO.FS.Handle
   signalHandler : Signal
 
-/-- The record's memory reading, which is off in this process. -/
-def memoryJson : Json :=
-  Json.mkObj [("on", Json.bool false), ("why", Json.str "this Lake reads no memory limit"),
-    ("limit", Json.null), ("guardLine", Json.null), ("share", Json.null)]
+def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
 def Server.writeRecord (st : Server) (state : String) (idleSince : Nat) (waitSha256 := false) : IO Unit := do
   let sha256s ← if waitSha256 || (← IO.hasFinished st.sha256s) then IO.wait st.sha256s else pure #[]
@@ -134,8 +134,7 @@ def Server.writeRecord (st : Server) (state : String) (idleSince : Nat) (waitSha
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state, idleSince
     startedAt := st.startedAt
   }
-  Resident.writeRecord st.pfx (r.toJson sha256s memoryJson)
-  Resident.writePodRecord st.podRoot st.id ((r.toPodRecord st.dir).toJson sha256s)
+  Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.get).toJson)
 
 /-- The identities of `paths`. -/
 def snapshot (paths : Array FilePath) : BaseIO (Array (FilePath × Option FileId)) :=
@@ -147,8 +146,9 @@ def Server.watchedFiles (st : Server) : Array FilePath :=
   #[ws / "lakefile.lean", ws / "lakefile.toml", ws / "lake-manifest.json", ws / "lean-toolchain"]
 
 /-- Why the process must exit, if it must: a file of its Lake build, a watched file of the workspace,
-the workspace itself or one of its own files changed. -/
-def Server.changed? (st : Server) : BaseIO (Option String) := do
+the workspace itself or one of its own files changed, or its pod entry no longer names it. With
+`idle`, between builds, also where a client retires it: the process then needs no signal to exit. -/
+def Server.changed? (st : Server) (idle := false) : BaseIO (Option String) := do
   for f in st.lakeBuild do
     if (← fileId? f.path) != some f.id then return some s!"{f.path} changed"
   for (path, id?) in ← st.watched.get do
@@ -156,33 +156,44 @@ def Server.changed? (st : Server) : BaseIO (Option String) := do
   unless ← FilePath.isDir (FilePath.mk st.workspace) do return some "the workspace is gone"
   for file in [recordFile st.pfx, st.secretPath, lockFile st.pfx] do
     unless ← file.pathExists do return some s!"{file} is gone"
+  let some e ← readPodRecord? st.podRoot st.id | return some "its pod entry is gone"
+  if e.server? != some st.me then return some "its pod entry names another process"
+  if idle && e.phase == "retiring" then return some "a client retires it"
   return none
 
-/-- Ends the resident process between builds: removes its files (the records first, so that its
-shell writes no exit status) and exits. -/
-public def shutdown (pfx podRoot : FilePath) (id : String) : IO α := do
-  removePodRecord podRoot id
-  removeSecret id
+/-- Ends the resident process between builds, or before its admission: removes its files (the
+record first, so that its shell writes no exit status) and its secret, and exits. Its pod entry stays
+for the client that proves its exit. -/
+public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeFiles pfx
+  removeSecret id
   IO.Process.forceExit 0
 
-/-- Exits where nothing is served and an exit is due: an exit request, `SIGTERM`, the idle period, or a
-change (`changed?`). -/
-def Server.exitIfDue (st : Server) (checkFiles : Bool) : IO Unit :=
+/-- Exits where nothing is served and an exit is due: an exit request, `SIGTERM`, the idle period,
+`AnonPages` at the share (`memoryOver`), or a change (`changed?`). -/
+def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit :=
   st.status.atomically do
     let s ← get
     if s.building || s.connections > 0 then return
     let due ← do
-      if s.exitRequested || (← st.sigterm.isResolved) then pure true
+      if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
       else if (← IO.monoMsNow) - s.idleSince ≥ st.idleMs then pure true
-      else if checkFiles then pure (← st.changed?).isSome
+      else if checkFiles then pure (← st.changed? (idle := true)).isSome
       else pure false
-    if due then shutdown st.pfx st.podRoot st.id
+    if due then shutdown st.pfx st.id
 
-/-- The timer: checks every 500 ms whether the process must exit. -/
+/-- Reads the pod's memory, keeps the reading for the record, and says whether `AnonPages` has
+reached the share. -/
+def Server.readMemory (st : Server) : BaseIO Bool := do
+  let reading ← Resident.readMemory st.memorySettings
+  st.memory.set reading
+  return reading.over
+
+/-- The timer: reads the pod's memory every 500 ms, also during a build, and checks whether the
+process must exit. -/
 partial def Server.timerLoop (st : Server) : IO Unit := do
   IO.sleep 500
-  st.exitIfDue (checkFiles := true)
+  st.exitIfDue (checkFiles := true) (memoryOver := ← st.readMemory)
   st.timerLoop
 
 /-- A build request of a client. -/
@@ -489,7 +500,9 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
         st.turn.unlock
   catch _ => pure ()
   st.status.atomically (modify fun s => {s with connections := s.connections - 1})
-  st.exitIfDue (checkFiles := false)
+  -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
+  if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
+  st.exitIfDue (checkFiles := false) (memoryOver := false)
 
 /-- Accepts each connection, served on a thread of its own. -/
 partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit := do
@@ -499,9 +512,16 @@ partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit :=
     discard <| IO.asTask (prio := .dedicated) (st.handle socket)
   st.acceptLoop listener
 
+/-- How long past its reservation's deadline a ready process still waits for its admission, for a
+client that admitted it just before the deadline. -/
+def admissionGraceMs : Nat := 1000
+
 /--
-Runs the resident process of id `id`, whose starting record its client wrote: takes `<id>.lock`,
-listens on a port of `127.0.0.1`, writes the cookie and the record, and only then serves builds.
+Runs the resident process of id `id`, which a client reserved in the pod registry. It publishes its
+identity in its private record, takes `<id>.lock` and checks the reservation: where it is missing,
+expired or retiring, the process exits without loading. It then listens on a port of `127.0.0.1`,
+writes the cookie and its endpoint, waits until a client admits it, and only then serves builds. It
+reads the registry and never writes it or takes `pod.lock`.
 -/
 public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let settings ← Settings.read
@@ -509,9 +529,28 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let some pdir ← resolvePodRoot | return 1
   let pfx := filesOf dir id
   if settings.startDelayMs > 0 then IO.sleep settings.startDelayMs.toUInt32
+  let some entry ← readPodRecord? pdir id | return 1
+  unless entry.dir == dir.toString && entry.record == (recordFile pfx).toString do return 1
+  let pid := (← IO.Process.getPID).toNat
+  let some info ← procInfo? pid | return 1
+  let me : ProcId := {pid, startTime := info.startTime}
+  let memorySettings ← MemorySettings.read
+  let memory ← IO.mkRef (← readMemory memorySettings)
+  let lakeBuild ← lakeBuildFiles
+  let startedAt ← wallMs
+  let record (port : Nat) : Record := {
+    format, id, pid, startTime := me.startTime, workspace := entry.workspace, keyHash := entry.keyHash
+    lakeBuild, port, state := "starting", idleSince := 0, startedAt
+  }
+  writeRecord pfx ((record 0).toJson #[] (← memory.get).toJson)
   let lockHandle ← IO.FS.Handle.mk (lockFile pfx) .append
-  unless ← lockHandle.tryLock do return 1
-  let some starting ← readRecord? pfx | return 1
+  lockHandle.lock
+  let holds (e : PodRecord) (grace : Nat) : BaseIO Bool := do
+    return e.phase == "reserved" && (← IO.monoMsNow) < e.deadline + grace
+  let some e ← readPodRecord? pdir id | shutdown pfx id
+  unless ← holds e 0 do shutdown pfx id
+  let signalHandler ← Signal.mk 15 false
+  let sigterm ← signalHandler.next
   let listener ← TCP.Socket.new
   listener.bind (.v4 {addr := .ofParts 127 0 0 1, port := 0})
   listener.listen 64
@@ -523,23 +562,25 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   IO.setAccessRights cookieTmp {user := {read := true, write := true}}
   IO.FS.writeFile cookieTmp cookie
   IO.FS.rename cookieTmp secretPath
-  let pid := (← IO.Process.getPID).toNat
-  let some me ← procInfo? pid | return 1
-  let lakeBuild ← lakeBuildFiles
+  writeRecord pfx ((record port).toJson #[] (← memory.get).toJson)
+  repeat
+    if ← sigterm.isResolved then shutdown pfx id
+    let some e ← readPodRecord? pdir id | shutdown pfx id
+    if e.phase == "admitted" && e.server? == some me then break
+    unless ← holds e admissionGraceMs do shutdown pfx id
+    IO.sleep 20
   let sha256s ← BaseIO.asTask (prio := .dedicated) <| lakeBuild.mapM fun (f : LakeBuildFile) =>
     return (← (sha256File (FilePath.mk f.path)).toBaseIO).toOption.map (·.hex)
-  let signalHandler ← Signal.mk 15 false
-  let sigterm ← signalHandler.next
   let now ← IO.monoMsNow
   let graph ← Graph.new
   graphHook.set (some graph.begin)
   let st : Server := {
-    dir, podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := starting.workspace
-    keyHash := starting.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt := ← wallMs
+    podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := entry.workspace
+    keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
     turn := ← Std.BaseMutex.new, kept := ← IO.mkRef none, graph, watched := ← IO.mkRef #[], driver
-    lockHandle, signalHandler
+    memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord "idle" now

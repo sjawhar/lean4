@@ -170,7 +170,7 @@ public def exitSites : Array (Name × String) := #[
   (`Lake.finalizeBuild, "`--no-build` with a build needed (3) and a service-only failure (75) call \
     `exitProcess`, which ends the build"),
   (`Lake.cli, "ends the process only with `oneShot`, which the resident process never sets"),
-  (`Lake.Resident.shutdown, "the resident process's own end, between builds")
+  (`Lake.Resident.shutdown, "the resident process's own end, between builds or before its admission")
 ]
 
 /-- Each caller of `spawnProc`, `outputProc` or `runProc`, with where its child's output goes in a resident build. -/
@@ -211,7 +211,8 @@ public def spawnSites : Array (Name × String) := #[
   (`Lake.Check.runSandBoxedExitCode, "`lake check` and `lake comparator`, which never run in a resident \
     build"),
   (`Lake.Check.runSandBoxedBuild, "`lake check` and `lake comparator`, which never run in a resident build"),
-  (`Lake.Resident.signal, "null"),
+  (`Lake.Resident.signal, "null: a `kill` of a checked process, or of the process group of a start \
+    shell that another client started"),
   (`Lake.Resident.spawnProcess, "null: the resident process's standard streams are null")
 ]
 

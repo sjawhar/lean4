@@ -19,11 +19,12 @@ import Init.While
 /-! # The directory of the resident Lake processes, their settings and their records
 
 The private directory holds only non-secret files of a process of id `<id>`: `<id>.json`, its
-endpoint and state record; `<id>.lock`, held for its life; `<id>.exit`, written by its parent
-shell; and `clients.log`, the default client log. The pod directory (`podRoot`) holds `pod.lock`
-and `pod/<id>.json` for pod-wide admission. Each process's secret cookie lives at the fixed root
-`secretRoot` (`/tmp/lake-resident-<uid>/secrets/<id>`, mode 0600), covered by the check sandbox's
-final `--tmpfs` mount.
+endpoint and state record, which the process alone writes; `<id>.lock`, held for its life;
+`<id>.exit`, written by its parent shell; and `clients.log`, the default client log. The pod
+directory (`podRoot`) holds `pod.lock` and the registry `pod/<id>.json`, one entry for each
+occupied slot of the pod, which clients alone write under `pod.lock`. Each process's secret cookie
+lives at the fixed root `secretRoot` (`/tmp/lake-resident-<uid>/secrets/<id>`, mode 0600), covered
+by the check sandbox's final `--tmpfs` mount.
 -/
 
 open System Lean
@@ -47,7 +48,7 @@ public def wallMs : BaseIO Nat := do
   | .ok t => return (Std.Time.Internal.UnitVal.toInt t.toMillisecondsSinceUnixEpoch).toNat
   | .error _ => return 0
 
-def envNat? (name : String) : BaseIO (Option Nat) := do
+public def envNat? (name : String) : BaseIO (Option Nat) := do
   return (← IO.getEnv name).bind (·.trimAscii.toNat?)
 
 /-- The default pod-wide root when `LAKE_RESIDENT_POD_DIR` is unset: `/tmp/lake-resident-<uid>`. -/
@@ -58,8 +59,8 @@ public def defaultPodRoot : BaseIO FilePath := do
 
 /--
 The one pod-wide root for `pod.lock` and `pod/<id>.json`: `LAKE_RESIDENT_POD_DIR`, else
-`defaultPodRoot` (`/tmp/lake-resident-<uid>`). Every reader and writer of the pod lock and pod
-records uses this.
+`defaultPodRoot` (`/tmp/lake-resident-<uid>`), whatever `LAKE_RESIDENT_DIR`, `XDG_RUNTIME_DIR` and
+`TMPDIR` say. Every reader and writer of the pod lock and pod records uses this.
 -/
 public def podRoot : BaseIO FilePath := do
   if let some dir ← IO.getEnv "LAKE_RESIDENT_POD_DIR" then
@@ -85,7 +86,7 @@ public structure Settings where
   dir : FilePath
   /-- `LAKE_RESIDENT_IDLE`: seconds with no build before the process exits. -/
   idleSecs : Nat
-  /-- `LAKE_RESIDENT_POD_MAX`: the processes the directory may hold. -/
+  /-- `LAKE_RESIDENT_POD_MAX`: the slots of the pod directory's registry. -/
   podMax : Nat
   /-- `LAKE_RESIDENT_LOG`: the client log. -/
   log? : Option FilePath
@@ -113,16 +114,38 @@ public def Settings.read : BaseIO Settings := do
     startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD 0
   }
 
-/-- The file of the memory limit when `LAKE_RESIDENT_MEMLIMIT` is unset: cgroup v1's, else cgroup v2's. -/
-def defaultMemLimit : BaseIO String := do
-  let v1 := "/sys/fs/cgroup/memory/memory.limit_in_bytes"
-  if ← FilePath.pathExists v1 then return v1 else return "/sys/fs/cgroup/memory.max"
+/-- The cgroup v1 file of the memory limit, which Legion's memory guard reads. -/
+public def cgroupV1Limit : FilePath := "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+/-- The cgroup v2 file of the memory limit. -/
+public def cgroupV2Limit : FilePath := "/sys/fs/cgroup/memory.max"
 
-/-- The lines of `lake resident config`: each setting, its value and where it comes from. -/
+/--
+The real path of `dir` without creating anything: the real path of its nearest existing ancestor,
+with the missing components after it; `none` where no ancestor resolves.
+-/
+public def realPathOf? (dir : FilePath) : BaseIO (Option FilePath) := do
+  let abs? : Option FilePath ← if dir.isAbsolute then pure (some dir) else
+    return (← IO.currentDir.toBaseIO).toOption.map (· / dir)
+  let some abs := abs? | return none
+  let rec real (d : FilePath) (rest : List String) (fuel : Nat) : BaseIO (Option FilePath) := do
+    match ← (IO.FS.realPath d).toBaseIO with
+    | .ok r => return some (rest.foldl (fun acc (seg : String) => acc / FilePath.mk seg) r)
+    | .error _ =>
+      match fuel, d.parent, d.fileName with
+      | fuel + 1, some p, some name => real p (name :: rest) fuel
+      | _, _, _ => return none
+  real abs [] 64
+
+/--
+The lines of `lake resident config`: each setting, its value and where it comes from. Set, the pod's
+limit and directory show the values that a client uses: the limit as it reads it, and the real path
+of the directory. Reading them creates nothing and starts no process.
+-/
 public def configLines : BaseIO (Array String) := do
   let dir ← match ← IO.getEnv "LAKE_RESIDENT_DIR" with
     | some dir => pure (FilePath.mk dir)
     | none => defaultDir
+  let memLimit := if (← cgroupV1Limit.pathExists) then cgroupV1Limit else cgroupV2Limit
   let defaults : Array (String × String) := #[
     ("LAKE_RESIDENT", "1"),
     ("LAKE_RESIDENT_DIR", (← defaultDir).toString),
@@ -133,35 +156,30 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_GUARD_PERCENT", "75"),
     ("LAKE_RESIDENT_MEMORY_MARGIN", "1073741824"),
     ("LAKE_RESIDENT_MEMINFO", "/proc/meminfo"),
-    ("LAKE_RESIDENT_MEMLIMIT", ← defaultMemLimit),
+    ("LAKE_RESIDENT_MEMLIMIT", memLimit.toString),
     ("LAKE_RESIDENT_LOG", (dir / "clients.log").toString),
     ("LAKE_RESIDENT_START_TIMEOUT", toString defaultStartTimeoutSecs),
     ("LAKE_RESIDENT_START_DELAY_MS", "0"),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", "")
   ]
+  let podMax := (← Settings.read).podMax
+  let pod ← podRoot
+  let podDir := ((← realPathOf? pod).getD pod).toString
   defaults.mapM fun (name, dflt) => do
-    match ← IO.getEnv name with
-    | some value => return s!"{name}={value} (environment)"
-    | none => return s!"{name}={dflt} (default)"
+    let some value ← IO.getEnv name | return s!"{name}={dflt} (default)"
+    let value :=
+      if name == "LAKE_RESIDENT_POD_MAX" then toString podMax
+      else if name == "LAKE_RESIDENT_POD_DIR" then podDir
+      else value
+    return s!"{name}={value} (environment)"
 
 /--
 The real path of the directory `dir`, created with mode `0700` where it does not exist, where it lies
 under `sandboxTmpfsRoots`; `none` where it does not (the process is then off for the client).
 -/
 public def resolveDir (dir : FilePath) : BaseIO (Option FilePath) := do
-  let abs? : Option FilePath ← if dir.isAbsolute then pure (some dir) else
-    return (← IO.currentDir.toBaseIO).toOption.map (· / dir)
-  let some abs := abs? | return none
-  -- The real path of the nearest directory that exists, with the missing components after it
-  let rec real (d : FilePath) (rest : List String) (fuel : Nat) : BaseIO (Option FilePath) := do
-    match ← (IO.FS.realPath d).toBaseIO with
-    | .ok r => return some (rest.foldl (fun acc (seg : String) => acc / FilePath.mk seg) r)
-    | .error _ =>
-      match fuel, d.parent, d.fileName with
-      | fuel + 1, some p, some name => real p (name :: rest) fuel
-      | _, _, _ => return none
-  let some path ← real abs [] 64 | return none
+  let some path ← realPathOf? dir | return none
   unless isCovered path do return none
   unless ← path.isDir do
     if (← (IO.FS.createDirAll path).toBaseIO) matches .error _ then return none
@@ -179,6 +197,16 @@ public def resolvePodRoot : BaseIO (Option FilePath) := do
     if (← (IO.FS.createDirAll reg).toBaseIO) matches .error _ then return none
     discard <| (IO.setAccessRights reg {user := {read := true, write := true, execution := true}}).toBaseIO
   return some root
+
+/--
+Runs `act` holding the pod directory's `pod.lock`: an exclusive `flock` on a handle opened in append
+mode, close-on-exec as Lean opens every file. The file is never removed or replaced, so every client
+locks the same inode.
+-/
+public def withPodLock (root : FilePath) (act : IO α) : IO α := do
+  let h ← IO.FS.Handle.mk (podLockFile root) .append
+  h.lock
+  try act finally h.unlock
 
 /-- The prefix of the files of the process `id` in `dir`. -/
 public def filesOf (dir : FilePath) (id : String) : FilePath :=
@@ -208,15 +236,15 @@ public def removeSecret (id : String) : BaseIO Unit := do
   unless id.isEmpty do
     discard <| (removeFileIfExists (secretFile (← secretRoot) id)).toBaseIO
 
-/-- Removes the non-secret files of a process in its directory. -/
+/-- Removes the non-secret files of a process in its directory, its record first. -/
 public def removeFiles (pfx : FilePath) : BaseIO Unit := do
   for f in [recordFile pfx, lockFile pfx, exitFile pfx] do
     discard <| (removeFileIfExists f).toBaseIO
 
-/-- The format of the record and of the protocol. -/
+/-- The format of the record, of the pod registry's entries and of the protocol. -/
 public def format : Nat := 1
 
-/-- A process's record (`<id>.json`). -/
+/-- A process's private record (`<id>.json`), which the process alone writes. -/
 public structure Record where
   format : Nat
   id : String
@@ -227,8 +255,9 @@ public structure Record where
   workspace : String
   keyHash : String
   lakeBuild : Array LakeBuildFile
+  /-- `0` until the process listens. -/
   port : Nat
-  /-- `starting`, `idle`, `building` or `exiting`. -/
+  /-- `starting` (until its admission), `idle`, `building` or `exiting`. -/
   state : String
   /-- The end of the last build, by the monotonic clock (milliseconds). -/
   idleSince : Nat
@@ -286,107 +315,6 @@ public def readRecord? (pfx : FilePath) : BaseIO (Option Record) := do
 def isId (s : String) : Bool :=
   s.length == 32 && s.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
 
-/-- The prefix of each process's files in `dir` that has a record, with the record (`none` where it does not parse). -/
-public def listRecords (dir : FilePath) : BaseIO (Array (FilePath × Option Record)) := do
-  let .ok entries ← dir.readDir.toBaseIO | return #[]
-  let mut records := #[]
-  for entry in entries do
-    let name := entry.fileName
-    unless name.endsWith ".json" do continue
-    let id := (name.dropEnd 5).toString
-    unless isId id do continue
-    let pfx := dir / id
-    records := records.push (pfx, ← readRecord? pfx)
-  return records
-
-/-- A process's pod-wide record (`<podRoot>/pod/<id>.json`), holding no secret. -/
-public structure PodRecord where
-  format : Nat
-  id : String
-  pid : Nat
-  startTime : Nat
-  /-- The process's own directory (`<dir>`), which holds `<id>.lock` and `<id>.json`. -/
-  dir : String
-  port : Nat
-  state : String
-  idleSince : Nat
-  workspace : String
-  lakeBuild : Array LakeBuildFile
-  deriving Inhabited
-
-public def Record.toPodRecord (r : Record) (dir : FilePath) : PodRecord := {
-  format := r.format, id := r.id, pid := r.pid, startTime := r.startTime, dir := dir.toString
-  port := r.port, state := r.state, idleSince := r.idleSince, workspace := r.workspace
-  lakeBuild := r.lakeBuild
-}
-
-public def PodRecord.toJson (r : PodRecord) (sha256s : Array (Option String) := #[]) : Json :=
-  Json.mkObj [
-    ("format", Lean.toJson r.format), ("id", Json.str r.id), ("pid", Lean.toJson r.pid),
-    ("startTime", Lean.toJson r.startTime), ("dir", Json.str r.dir), ("port", Lean.toJson r.port),
-    ("state", Json.str r.state), ("idleSince", Lean.toJson r.idleSince),
-    ("workspace", Json.str r.workspace), ("lakeBuild", lakeBuildJson r.lakeBuild sha256s)
-  ]
-
-public def PodRecord.fromJson? (j : Json) : Except String PodRecord := do
-  let format ← j.getObjValAs? Nat "format"
-  let id := (j.getObjValAs? String "id").toOption.getD ""
-  let pid := (j.getObjValAs? Nat "pid").toOption.getD 0
-  let dir := (j.getObjValAs? String "dir").toOption.getD ""
-  if format != Resident.format then
-    return {(default : PodRecord) with format, id, pid, dir}
-  let files ← (← j.getObjValAs? (Array Json) "lakeBuild").mapM LakeBuildFile.fromJson?
-  return {
-    format, id, pid, dir
-    startTime := ← j.getObjValAs? Nat "startTime"
-    port := ← j.getObjValAs? Nat "port"
-    state := ← j.getObjValAs? String "state"
-    idleSince := (j.getObjValAs? Nat "idleSince").toOption.getD 0
-    workspace := ← j.getObjValAs? String "workspace"
-    lakeBuild := files
-  }
-
-public def PodRecord.pfx (r : PodRecord) : FilePath :=
-  FilePath.mk r.dir / r.id
-
-/-- Writes the pod-wide record of `id` in `root`. -/
-public def writePodRecord (root : FilePath) (id : String) (json : Json) : IO Unit :=
-  writeFileAtomic (podRecordFile root id) json.compress
-
-/-- Removes the pod-wide record of `id` in `root`, if it exists. -/
-public def removePodRecord (root : FilePath) (id : String) : BaseIO Unit :=
-  discard <| (removeFileIfExists (podRecordFile root id)).toBaseIO
-
-/-- Reads the pod-wide record of `id` in `root`; `none` where it is missing or does not parse. -/
-public def readPodRecord? (root : FilePath) (id : String) : BaseIO (Option PodRecord) := do
-  let .ok text ← (IO.FS.readFile (podRecordFile root id)).toBaseIO | return none
-  let .ok json := Json.parse text | return none
-  return (PodRecord.fromJson? json).toOption
-
-/-- Every pod-wide record in `root`'s `pod` directory, by id (`none` where it does not parse). -/
-public def listPodRecords (root : FilePath) : BaseIO (Array (String × Option PodRecord)) := do
-  let .ok entries ← (root / "pod").readDir.toBaseIO | return #[]
-  let mut records := #[]
-  for entry in entries do
-    let name := entry.fileName
-    unless name.endsWith ".json" do continue
-    let id := (name.dropEnd 5).toString
-    unless isId id do continue
-    records := records.push (id, ← readPodRecord? root id)
-  return records
-
-/-- Lower-case hexadecimal encoding of `bytes`. -/
-public def hexBytes (bytes : ByteArray) : String :=
-  bytes.foldl (init := "") fun s b => s ++ hexByte b
-where
-  hexByte (b : UInt8) : String :=
-    let digit (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
-    String.ofList [digit (b.toNat / 16), digit (b.toNat % 16)]
-
-/-- A new id: 16 random bytes in hexadecimal. -/
-public def newId : IO String := do
-  return hexBytes (← IO.getRandomBytes 16)
-
 /-- What `/proc/<pid>/stat` gives of a process. -/
 public structure ProcInfo where
   /-- Field 3: `R`, `S`, `Z`, …. -/
@@ -418,13 +346,54 @@ def existsAs (pid startTime : Nat) : BaseIO Bool := do
   let some info ← procInfo? pid | return false
   return info.startTime == startTime
 
-/-- Sends the signal number `sig` to the process `pid`. -/
-public def signal (pid : Nat) (sig : String) : BaseIO Unit := do
+/-- A process by its identity: its pid and its start time (field 22 of `/proc/<pid>/stat`). -/
+public structure ProcId where
+  pid : Nat
+  startTime : Nat
+  deriving BEq, Inhabited
+
+public def ProcId.toJson (p : ProcId) : Json :=
+  Json.mkObj [("pid", Lean.toJson p.pid), ("startTime", Lean.toJson p.startTime)]
+
+public def ProcId.fromJson? (j : Json) : Except String ProcId := do
+  return {pid := ← j.getObjValAs? Nat "pid", startTime := ← j.getObjValAs? Nat "startTime"}
+
+/-- Whether the process runs, with its start time, and is not a zombie. -/
+public def ProcId.runs (p : ProcId) : BaseIO Bool :=
+  runsAs p.pid p.startTime
+
+/--
+Sends the signal number `sig` to the process `pid`, or with `group` to the process group `pid`. The
+caller checks the identity of what it signals.
+-/
+public def signal (pid : Nat) (sig : String) (group := false) : BaseIO Unit := do
+  let target := if group then s!"-{pid}" else toString pid
   let child? ← (spawnProc (inheritBuildLock := false) {
-    cmd := "/bin/sh", args := #["-c", "kill -\"$1\" \"$2\"", "sh", sig, toString pid]
+    cmd := "/bin/sh", args := #["-c", "kill -\"$1\" \"$2\"", "sh", sig, target]
     stdin := .null, stdout := .null, stderr := .null
   }).toBaseIO
   if let .ok child := child? then discard <| child.wait.toBaseIO
+
+/-- Whether the arguments `args` of a process hold `resident serve --id <id>`: the resident process
+`id`, or its start shell. -/
+def runsServe (id : String) (args : List String) : Bool :=
+  (List.range args.length).any fun i => (args.drop i).take 4 == ["resident", "serve", "--id", id]
+
+/--
+The pids of the processes whose arguments (the NUL-separated `/proc/<pid>/cmdline`) run the
+resident process `id`: the process and its start shell, whatever identities an entry recorded. A
+zombie has no arguments.
+-/
+public def serveProcs (id : String) : BaseIO (Array Nat) := do
+  let .ok entries ← (FilePath.mk "/proc").readDir.toBaseIO | return #[]
+  let nul := String.singleton (Char.ofNat 0)
+  let mut pids : Array Nat := #[]
+  for entry in entries do
+    let some pid := entry.fileName.toNat? | continue
+    let .ok bytes ← (IO.FS.readBinFile s!"/proc/{pid}/cmdline").toBaseIO | continue
+    let some text := String.fromUTF8? bytes | continue
+    if runsServe id (text.splitOn nul) then pids := pids.push pid
+  return pids
 
 /-- Waits up to `ms` milliseconds until the process `pid` with start time `startTime` is gone (reaped). -/
 public def waitGone (pid startTime ms : Nat) : BaseIO Bool := do
@@ -452,6 +421,171 @@ public def lockHeld (pfx : FilePath) : BaseIO Bool := do
   | .ok true => discard <| h.unlock.toBaseIO; return false
   | .ok false => return true
   | .error _ => return false
+
+/--
+An entry of the pod registry (`<podRoot>/pod/<id>.json`): one occupied slot. Clients write it under
+`pod.lock`; the process only reads it. Its identities never change once written, so that a client
+can prove the exit of the process where its private directory is gone. It holds no secret.
+-/
+public structure PodRecord where
+  format : Nat
+  id : String
+  /-- `reserved` (a client starts the process), `admitted` (the process serves builds) or `retiring`
+  (a client stops it, or waits for its exit). -/
+  phase : String
+  /-- The real path of the process's private directory. -/
+  dir : String
+  /-- The path of its private record, `<dir>/<id>.json`. -/
+  record : String
+  /-- The workspace and key that the process serves. -/
+  workspace : String
+  keyHash : String
+  lakeBuild : Array LakeBuildFile
+  /-- The client that reserved the slot. -/
+  client : ProcId
+  /-- The end of the start, by the monotonic clock (milliseconds): the reserving client's start
+  timeout, which every client reads instead of its own. -/
+  deadline : Nat
+  /-- The start's shell, the leader of the session and process group of the process. -/
+  shell? : Option ProcId := none
+  /-- The resident process, from its admission. -/
+  server? : Option ProcId := none
+  deriving Inhabited
+
+/-- An optional identity of an entry: its object, or `null`. -/
+def procJson : Option ProcId → Json
+  | some p => p.toJson
+  | none => Json.null
+
+/-- The optional identity `name` of an entry's JSON `j`: `none` where it is `null` or missing. -/
+def procOfJson? (j : Json) (name : String) : Except String (Option ProcId) :=
+  match j.getObjVal? name with
+  | .ok .null | .error _ => pure none
+  | .ok v => some <$> ProcId.fromJson? v
+
+public def PodRecord.toJson (r : PodRecord) : Json :=
+  Json.mkObj [
+    ("format", Lean.toJson r.format), ("id", Json.str r.id), ("phase", Json.str r.phase),
+    ("dir", Json.str r.dir), ("record", Json.str r.record), ("workspace", Json.str r.workspace),
+    ("keyHash", Json.str r.keyHash), ("lakeBuild", lakeBuildJson r.lakeBuild #[]),
+    ("client", r.client.toJson), ("deadline", Lean.toJson r.deadline),
+    ("shell", procJson r.shell?), ("server", procJson r.server?)
+  ]
+
+public def PodRecord.fromJson? (j : Json) : Except String PodRecord := do
+  let format ← j.getObjValAs? Nat "format"
+  unless format == Resident.format do throw s!"an entry of format {format}"
+  return {
+    format
+    id := ← j.getObjValAs? String "id"
+    phase := ← j.getObjValAs? String "phase"
+    dir := ← j.getObjValAs? String "dir"
+    record := ← j.getObjValAs? String "record"
+    workspace := ← j.getObjValAs? String "workspace"
+    keyHash := ← j.getObjValAs? String "keyHash"
+    lakeBuild := ← (← j.getObjValAs? (Array Json) "lakeBuild").mapM LakeBuildFile.fromJson?
+    client := ← ProcId.fromJson? (← j.getObjVal? "client")
+    deadline := ← j.getObjValAs? Nat "deadline"
+    shell? := ← procOfJson? j "shell"
+    server? := ← procOfJson? j "server"
+  }
+
+public def PodRecord.pfx (r : PodRecord) : FilePath :=
+  FilePath.mk r.dir / r.id
+
+/-- Writes the pod-wide record of `id` in `root`. -/
+public def writePodRecord (root : FilePath) (id : String) (json : Json) : IO Unit :=
+  writeFileAtomic (podRecordFile root id) json.compress
+
+/-- Removes the pod-wide record of `id` in `root`, if it exists. -/
+public def removePodRecord (root : FilePath) (id : String) : BaseIO Unit :=
+  discard <| (removeFileIfExists (podRecordFile root id)).toBaseIO
+
+/-- Reads the pod-wide record of `id` in `root`; `none` where it is missing or does not parse. -/
+public def readPodRecord? (root : FilePath) (id : String) : BaseIO (Option PodRecord) := do
+  let .ok text ← (IO.FS.readFile (podRecordFile root id)).toBaseIO | return none
+  let .ok json := Json.parse text | return none
+  return (PodRecord.fromJson? json).toOption
+
+/--
+Whether the entry `id`, which is not of this shape (`readPodRecord?` gives `none`), names by a `pid`
+and a `startTime` of its own a process that runs: the entry of a Lake build that wrote the process's
+record into the registry.
+-/
+public def foreignEntryRuns (root : FilePath) (id : String) : BaseIO Bool := do
+  let .ok text ← (IO.FS.readFile (podRecordFile root id)).toBaseIO | return false
+  let .ok json := Json.parse text | return false
+  let .ok proc := ProcId.fromJson? json | return false
+  proc.runs
+
+/-- Every pod-wide record in `root`'s `pod` directory, by id (`none` where it does not parse). -/
+public def listPodRecords (root : FilePath) : BaseIO (Array (String × Option PodRecord)) := do
+  let .ok entries ← (root / "pod").readDir.toBaseIO | return #[]
+  let mut records := #[]
+  for entry in entries do
+    let name := entry.fileName
+    unless name.endsWith ".json" do continue
+    let id := (name.dropEnd 5).toString
+    unless isId id do continue
+    records := records.push (id, ← readPodRecord? root id)
+  return records
+
+/-- Whether the resident process of entry `e` runs. -/
+public def PodRecord.serverRuns (e : PodRecord) : BaseIO Bool := do
+  match e.server? with
+  | some s => s.runs
+  | none => return false
+
+/--
+Whether every process of entry `e` has exited and released `<id>.lock`: its resident process and
+its start shell by their recorded identities, and each process whose arguments run `<id>`
+(`serveProcs`: the process before a client recorded its identity). A missing lock file proves
+nothing alone: the identities do.
+-/
+public def PodRecord.gone (e : PodRecord) : BaseIO Bool := do
+  if ← e.serverRuns then return false
+  if let some sh := e.shell? then
+    if ← sh.runs then return false
+  unless (← serveProcs e.id).isEmpty do return false
+  return !(← lockHeld e.pfx)
+
+/--
+Sends the signal number `sig` to the resident process of entry `e` while it runs with its recorded
+identity, so that its start shell records its exit status. With `group`, or for a `SIGKILL` where no
+such process runs, the signal goes to the start's process group while its shell runs with its
+identity, else to each process whose arguments run `<id>`.
+-/
+public def PodRecord.stop (e : PodRecord) (sig : String) (group := false) : BaseIO Unit := do
+  unless group do
+    if let some s := e.server? then
+      if ← s.runs then
+        signal s.pid sig
+        return
+    unless sig == "9" do return
+  if let some sh := e.shell? then
+    if ← sh.runs then
+      signal sh.pid sig (group := true)
+      return
+  for pid in ← serveProcs e.id do signal pid sig
+
+/-- Frees the slot of entry `e`, whose processes have exited: removes its private files, its secret,
+and last its pod entry. -/
+public def PodRecord.reap (e : PodRecord) (root : FilePath) : BaseIO Unit := do
+  removeFiles e.pfx
+  removeSecret e.id
+  removePodRecord root e.id
+
+/-- Lower-case hexadecimal encoding of `bytes`. -/
+public def hexBytes (bytes : ByteArray) : String :=
+  bytes.foldl (init := "") fun s b => s ++ hexByte b
+where
+  hexByte (b : UInt8) : String :=
+    let digit (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+    String.ofList [digit (b.toNat / 16), digit (b.toNat % 16)]
+
+/-- A new id: 16 random bytes in hexadecimal. -/
+public def newId : IO String := do
+  return hexBytes (← IO.getRandomBytes 16)
 
 /-- Appends `line` to the client log `log`; a failure changes nothing else. -/
 public def appendLogLine (log : FilePath) (line : Json) : BaseIO Unit :=
