@@ -7,10 +7,10 @@ source ../common.sh
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
 # without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
-# archive), outputs that the check must not take as they are (removed, copied, replaced, no cache mapping, `--rehash`,
-# `-o`, kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under
-# an intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record
-# and without one, and `--no-build`, which stamps nothing.
+# archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
+# replaced, no cache mapping, `--rehash`, `-o`, kept) and the cache's entry with a new modification time, which it
+# takes, `.olean` bytes changed in place under an intact `.hash` file, or a removed or other one followed by a build
+# with no change, with a matching stamp record and without one, and `--no-build`, which stamps nothing.
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
@@ -181,7 +181,8 @@ observe mtime-entry
 expect_raw 'T.A:stamp,T.B:stamp'
 expect_runs 0 -
 
-# A copy with the same bytes and a second link, with a new modification time
+# A copy with the same bytes and a second link, with a new modification time and no record of `T.A`, which a stamping
+# Lake's replay makes the cache's entry and stamps
 new_case mtime-other
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/mtime-other.olean"
@@ -190,9 +191,38 @@ test_cmd rm -f "$f"
 test_cmd mv "$W/mtime-other.olean" "$f"
 test_cmd touch "$f"
 test_exp "$(inode "$f")" != "$(inode "$(olean_entry "$f")")"
+drop_stamp T.A
 observe mtime-other
 not_stamp T.A
 expect_runs 0 -
+if stamping; then
+  test_exp "$f" -ef "$(olean_entry "$f")"
+  test_cmd stamp_of "$T" T.A
+fi
+
+# A copy with the same bytes and a second link whose cache entry holds other bytes of the same size: the copy stays
+new_case bad-entry
+f="$T/$OUT/A.olean"
+entry=$(olean_entry "$f")
+test_cmd cp -p "$f" "$W/bad-entry.orig.olean"
+test_cmd cp -p "$f" "$W/bad-entry.olean"
+test_cmd ln "$W/bad-entry.olean" "$W/bad-entry.link"
+test_cmd rm -f "$f"
+test_cmd mv "$W/bad-entry.olean" "$f"
+test_exp "$(wc -c < "$VARIANT_OLEAN")" -eq "$(wc -c < "$entry")"
+test_cmd_fails cmp -s "$VARIANT_OLEAN" "$entry"
+test_cmd chmod u+w "$entry"
+cat "$VARIANT_OLEAN" > "$entry"
+test_cmd touch -r "$W/bad-entry.orig.olean" "$entry"
+test_cmd chmod u-w "$entry"
+test_cmd cmp "$VARIANT_OLEAN" "$entry"
+test_cmd same_mtime "$W/bad-entry.orig.olean" "$entry"
+test_exp ! "$f" -ef "$entry"
+observe bad-entry
+not_stamp T.A
+expect_runs 0 -
+test_cmd cmp "$W/bad-entry.orig.olean" "$f"
+test_exp ! "$f" -ef "$entry"
 
 # No cache mapping
 new_case no-mapping
@@ -329,7 +359,7 @@ observe hash-missing-same
 expect_runs 0 -
 
 # Another file with the variant's bytes, a second link and the original modification time, whose `.hash` file holds the
-# variant's hash: the importer compiles again
+# variant's hash: the importer compiles again, and the file keeps the variant's bytes
 new_case replaced
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced.orig.olean"
@@ -345,6 +375,7 @@ test_cmd same_mtime "$W/replaced.orig.olean" "$f"
 observe replaced
 expect_runs 0 T.B
 expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+test_cmd cmp "$VARIANT_OLEAN" "$f"
 
 # `--no-build` sends nothing but `hello` and stamps nothing: the outputs stamp stays as it is, also without T.A's record
 new_case nobuild

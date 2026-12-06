@@ -3389,7 +3389,8 @@ def isCacheEntry (cache : Cache) (descr : ArtifactDescr) (m : IO.FS.Metadata) : 
 /--
 Makes the output `file` the artifact cache's entry of `descr` when it is not, as `restoreArtifact` relinks a
 file: it hard-links the entry at a temporary name, then renames that link to `file` if `file` and then the
-entry hash to `descr.hash`. Otherwise, and on any error, `file` stays as it is.
+link hash to `descr.hash`. Otherwise, and on any error, `file` stays as it is; a failed rename is logged at the
+verbose level.
 -/
 def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : JobM Unit := do
   let entry := cache.artifactDir / descr.relPath
@@ -3401,10 +3402,13 @@ def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : J
   let .ok _ ← link.toBaseIO | return
   let hashes (path : FilePath) : BaseIO Bool := do
     return (← (computeBinFileHash path).toBaseIO).toOption == some descr.hash
+  -- The link, not the entry's path: another process may replace the entry after the link
   let holds ← withBuildSlot do
-    if (← hashes file) then hashes entry else pure false
+    if (← hashes file) then hashes tmp else pure false
   if holds then
-    if (← (IO.FS.rename tmp file).toBaseIO) matches .ok _ then return
+    match (← (IO.FS.rename tmp file).toBaseIO) with
+    | .ok _ => return
+    | .error e => logVerbose s!"could not relink {file} to its cache entry, keeping the file: {e}"
   discard <| (removeFileIfExists tmp).toBaseIO
 
 /--
