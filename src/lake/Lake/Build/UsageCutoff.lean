@@ -1139,8 +1139,7 @@ under the module's `.usage`. Every importer-side read without `kept` fills it, i
 module's check or `Module.writeUsekey`, and the usage index's pre-filter (`usagePrefilter`). A module's reads of its
 own sidecars do not. In a build no other process writes to, an importee's view is what every check of the build reads
 of it, since a module is checked after its whole closure is done, and built at most once per build. A view holds the
-binding that the read kept (`SidecarKept`): a key's head and bytes, whose body the first check that reads it parses
-once for every holder of the binding (`UsageImport.body`), or a module-system file's parse.
+binding that the read kept (`SidecarKept`).
 -/
 structure UsageView where
   read? : Option (Option ModuleUsage.Digest × UsageImport)
@@ -1846,7 +1845,7 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
       modsys := modsys.push (e.name, ← partsDigest (contentHash hashes) parts, parts)
     | some _ =>
       let some (_, imp) ← replayRun (← known.now hashes e) | return false
-      unless clashes do clashes := declaresClaimed filter claims e.name (← imp.body)
+      unless clashes || claims.isEmpty do clashes := declaresClaimed filter claims e.name (← imp.body)
     toolchain := toolchain ++ imports
   for r in ← parallelRuns modsys modsysClash do
     let some c ← replayRun r | return false
@@ -2571,9 +2570,7 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     unless imp.moduleDigest == digest && keyOlean?.all (· == oleanHash) do return .usage
   unless usage.specLookups.isEmpty do
     let providers ← specProvidersIn (usage.specLookups.map (·.1)) importArts
-      fun m => do
-        let some (_, imp) ← importee? m | return none
-        return some (← imp.body).specKeys
+      fun m => do (← importee? m).mapM fun (_, imp) => (·.specKeys) <$> imp.body
     unless providers == some usage.specLookups do return .usage
   unless (← modsysHash hashes importArts) == key.modsys do return .usage
   return .passed key.olean

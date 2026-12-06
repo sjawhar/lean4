@@ -68,7 +68,7 @@ public instance (priority := high) : MonadStateOf JobState (JobK ρ) where
 /--
 Waits for `t` holding no thread: once `t` ends, `ok` runs as a task at the job's priority
 (`JobState.slotPrio`) with the job's whole state, and this run ends with an empty one; the job's
-result merges the two as `Job.bindM` does. A finished `t` continues at once. As a blocking wait,
+result merges the two (`JobResult.after`). A finished `t` continues at once. As a blocking wait,
 it does not check the build's cancellation token.
 -/
 def await (t : Task α) : JobK ρ α :=
@@ -78,9 +78,7 @@ def await (t : Task α) : JobK ρ α :=
     let task ← BaseIO.bindTask t (prio := s.slotPrio) fun a => do
       match ← (withLoggedIO (ok a)).toFn fetch pkg? stack store ctx s with
       | .ok next sa =>
-        return next.map (sync := true) fun
-        | .ok b sb => .ok b {sa.merge sb with trace := sb.trace}
-        | .error e sb => .error ⟨sa.log.size + e.val⟩ {sa.merge sb with trace := sb.trace}
+        return next.map (sync := true) (JobResult.after sa)
       | .error e sa => return Task.pure (.error e sa)
     return .ok task {slotPrio := s.slotPrio}⟩
 

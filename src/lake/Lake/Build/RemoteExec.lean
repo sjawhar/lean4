@@ -947,21 +947,24 @@ def callServiceTask (s : RemoteSession) (epoch : Nat) (method : String) (params 
       noteUnreachable s epoch msg
       return r
 
+/-- Sends a request and waits for its answer by `MonadWaitTask`: in `JobK` the wait holds no thread
+(`callServiceTask`), else it is `callService`'s. -/
+def callServiceWait [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
+    (lost : Array RemoteExec.Digest := #[]) : m (Except RemoteExec.Error Json) :=
+  waitTask (callServiceTask s epoch method params lost) (callService s epoch method params lost)
+
 /-- `runAction`'s result for the answer to its `run` request. -/
-def parseRunAnswer : Except RemoteExec.Error Json → Except RemoteExec.Error RemoteExec.RunResult
-  | .error e => .error e
-  | .ok j => match RemoteExec.RunResult.ofJson? j with
-    | .ok r => .ok r
-    | .error msg => .error {
-        code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
+def parseRunAnswer (r : Except RemoteExec.Error Json) : Except RemoteExec.Error RemoteExec.RunResult :=
+  r.bind fun j => (RemoteExec.RunResult.ofJson? j).mapError fun msg =>
+    {code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
 
 /-- Sends a `run` request and parses its result; `epoch` is `remoteEpoch`, read before, and `lost` the
 inputs whose loss the caller handles (see `callService`). A result that does not parse is an `internal`
 error whose code text is Lake's `malformed-result`, the code of its line. The wait for the answer is
-`MonadWaitTask`'s: in `JobK` it holds no thread (`callServiceTask`), else it is `callService`'s. -/
+`callServiceWait`'s. -/
 public def runAction [Functor m] [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) : m (Except RemoteExec.Error RemoteExec.RunResult) :=
-  parseRunAnswer <$> waitTask (callServiceTask s epoch "run" params lost) (callService s epoch "run" params lost)
+  parseRunAnswer <$> callServiceWait s epoch "run" params lost
 
 /-- The params of a `materialize` request for `files`. -/
 def materializeParams (files : Array (RemoteExec.Digest × FilePath × Bool)) : Json :=
@@ -970,21 +973,17 @@ def materializeParams (files : Array (RemoteExec.Digest × FilePath × Bool)) : 
   Json.mkObj [("files", Json.arr arr)]
 
 /-- `materializeFiles`'s result for the answer to its `materialize` request. -/
-def parseMaterializeAnswer :
-    Except RemoteExec.Error Json → Except RemoteExec.Error RemoteExec.MaterializeResult
-  | .error e => .error e
-  | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
-    | .ok r => .ok r
-    | .error msg => .error {code := .internal, message := s!"malformed materialize result: {msg}"}
+def parseMaterializeAnswer (r : Except RemoteExec.Error Json) :
+    Except RemoteExec.Error RemoteExec.MaterializeResult :=
+  r.bind fun j => (RemoteExec.MaterializeResult.ofJson? j).mapError fun msg =>
+    {code := .internal, message := s!"malformed materialize result: {msg}"}
 
 /-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
-before (see `callService`). The wait for the answer is `runAction`'s. -/
+before (see `callService`). The wait for the answer is `callServiceWait`'s. -/
 public def materializeFiles [Functor m] [MonadWaitTask m] (s : RemoteSession) (epoch : Nat)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) :
     m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
-  let params := materializeParams files
-  parseMaterializeAnswer <$>
-    waitTask (callServiceTask s epoch "materialize" params) (callService s epoch "materialize" params)
+  parseMaterializeAnswer <$> callServiceWait s epoch "materialize" (materializeParams files)
 
 /--
 Leaves the build action of a service action (`Module.buildRemote`, `NativeAction.buildRemote`) after a request

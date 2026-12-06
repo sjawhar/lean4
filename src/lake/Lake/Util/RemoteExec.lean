@@ -331,15 +331,17 @@ public def killBridge : BaseIO Unit :=
       reap conn.child
     set (none : Option Conn)
 
-/-- Writes one request on this process's connection, started (with its `hello`) if there is none:
-the task of its answer, or the error that kept it from being written. -/
-def send (cfg : ClientConfig) (method : String) (params : Json) :
-    BaseIO (Except Error (Task (Except Error Json))) := do
+/-- Writes one request on this process's connection, started (with its `hello`) if there is none, and
+returns the task of its answer without waiting for it: the task holds what `call` returns. A request
+that is written sets `Lake.lendingWorkers`, from which on the build's blocking waits lend their
+workers. A request that could not be written is a finished task holding why. -/
+public def callTask (cfg : ClientConfig) (method : String) (params : Json) :
+    BaseIO (Task (Except Error Json)) := do
   let conn ← match ← getConn cfg with
     | .ok c => pure c
-    | .error e => return .error e
+    | .error e => return .pure (.error e)
   if let some why ← cfg.admit conn.hello then
-    return .error {code := .unavailable, message := why}
+    return .pure (.error {code := .unavailable, message := why})
   let id ← conn.nextId.modifyGet fun n => (n, n + 1)
   let promise ← IO.Promise.new
   conn.pending.atomically (modify (·.insert id promise))
@@ -349,20 +351,10 @@ def send (cfg : ClientConfig) (method : String) (params : Json) :
         | throw (IO.userError "the bridge is closed")
       h.putStrLn line; h.flush).toBaseIO then
     conn.pending.atomically (modify (·.erase id))
-    return .error {code := .unavailable, message := s!"writing to the lean-remote bridge: {e}"}
-  return .ok <| promise.resultD <|
+    return .pure (.error {code := .unavailable, message := s!"writing to the lean-remote bridge: {e}"})
+  lendingWorkers.set true
+  return promise.resultD <|
     .error {code := .unavailable, message := "the lean-remote bridge dropped the request"}
-
-/-- Sends one request and returns the task of its answer without waiting for it: the task holds what
-`call` returns. As `call` does, a sent request sets `Lake.lendingWorkers`, from which on the build's
-blocking waits lend their workers. A request that could not be sent is a finished task holding why. -/
-public def callTask (cfg : ClientConfig) (method : String) (params : Json) :
-    BaseIO (Task (Except Error Json)) := do
-  match ← send cfg method params with
-  | .ok answer =>
-    lendingWorkers.set true
-    return answer
-  | .error e => return .pure (.error e)
 
 /-- Sends one request and waits for its answer on this thread: the blocking form of `callTask`, whose
 answer a job can wait for holding no worker instead. While the daemon answers, it lends this build's
@@ -372,10 +364,8 @@ Without it, a job blocked on a round trip would keep a worker from compiling the
 results are already in; only `maxLentCalls` requests lend at once, the rest wait holding their
 worker. -/
 public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO (Except Error Json) := do
-  let answer ← match ← send cfg method params with
-    | .ok answer => pure answer
-    | .error e => return .error e
-  lendingWorkers.set true
+  let answer ← callTask cfg method params
+  if ← IO.hasFinished answer then return answer.get
   let borrow ← waiters.modifyGet fun n => if n < maxLentCalls then (true, n + 1) else (false, n)
   if borrow then
     try IO.wait answer finally waiters.modify (· - 1)
