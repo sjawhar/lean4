@@ -34,8 +34,9 @@ unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_E
 # The two workers and two build slots of an issue pod
 export LEAN_NUM_THREADS=2
 N1=128 N2=512
-# (e), from the plan: the pool's workers and a few threads of Lake's own
-THREADS_BOUND=$((LEAN_NUM_THREADS + 8))
+# (e), from the plan: the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking
+# waits start when no worker is idle (a worker never exits)
+THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
 # Bounds and references, each read from the environment if set there. A case's slope bound (KiB per module) is the
 # geometric mean of the medians of its slope over six pool-Job runs without the change and six with it; a reference
 # is the median of the six runs without the change.
@@ -172,7 +173,7 @@ build_case() {
     "wall_s=$wall reading=$reading"
   echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $((4 * LEAN_NUM_THREADS))" \
     "(4 x LEAN_NUM_THREADS) without the change: printed only"
-  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 8"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
   ref="${upper}_INFLIGHT_REF_$n"
   check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
   if [ "$variant" = base ]; then
