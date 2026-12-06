@@ -5,7 +5,8 @@
 # An importer the existing import check keeps can retain digests from its last compile.
 # That check must accept the saved records. After another equivalent edit, the saved records
 # must give the same keep-or-build decision as the clean records.
-# The setup of a module must not depend on how Lake found `lean`.
+# The setup of a module must not depend on how Lake found `lean`, and must count Lake's own library among the libraries
+# that record their source reads only for a `lean` of Lake's githash.
 source ../sourceKeep/compare.sh
 
 fixture() {
@@ -268,22 +269,30 @@ PY
   check diff -u "$CASE/plain.log" "$CASE/watch.log"
 }
 
-# The setup's `sourceWatchLibraries` against the libraries the setup loads (`plugins`, then `dynlibs`): with `all`,
-# it must name every one of them, in that order; with `without-native`, every one but the precompiled library of
-# this fixture, which a C object makes opaque to Lean's source watch.
+# The setup's `sourceWatchLibraries` against the libraries the setup loads (`plugins`, then `dynlibs`), of which the
+# precompiled library of this fixture must be one: with `all`, it must name every one of them, in that order; with
+# `without-native`, every one but that library, which a C object makes opaque to Lean's source watch; with
+# `without-lake`, every one but Lake's own library, which must be among the plugins.
 setup_watch() {
   local setup=$1 mode=$2
   "$PYTHON" - "$setup" "$mode" <<'PY'
 import json, os, sys
 setup, mode = sys.argv[1], sys.argv[2]
 s = json.load(open(setup))
-libs = [p["path"] if isinstance(p, dict) else p for p in (s.get("plugins") or [])]
-libs += list(s.get("dynlibs") or [])
+plugins = [p["path"] if isinstance(p, dict) else p for p in (s.get("plugins") or [])]
+libs = plugins + list(s.get("dynlibs") or [])
 native = [l for l in libs if "Native" in os.path.basename(l)]
 if not native:
     print("no precompiled library among %s" % libs)
     sys.exit(1)
-want = libs if mode == "all" else [l for l in libs if l not in native]
+if mode == "without-lake":
+    left_out = [l for l in plugins if "Lake_shared" in os.path.basename(l)]
+    if not left_out:
+        print("no Lake library among plugins %s" % plugins)
+        sys.exit(1)
+else:
+    left_out = [] if mode == "all" else native
+want = [l for l in libs if l not in left_out]
 got = s.get("sourceWatchLibraries")
 if got != want:
     print("sourceWatchLibraries is %s, expected %s" % (got, want))
@@ -503,6 +512,25 @@ if hashlib.sha256(setups[0]).digest() != hashlib.sha256(setups[1]).digest():
 PY
 }
 
+# A `lean` whose githash is not Lake's: Lake's own library, a plugin of T.B on Linux and macOS, is not that `lean`'s
+# build, so B's setup leaves it out of the libraries that record their source reads. The wrapper goes in before the
+# seed, whose compile of B writes that setup.
+other_lean_lake_library() {
+  local_row "the service's setup marks Lake's library by its place under the service's sysroot"
+  case $UNAME in
+    Linux|Darwin) ;;
+    *)
+      echo "SKIP $ROW on $UNAME: Lake loads its own library as a plugin only on Linux and macOS"
+      exit 0
+      ;;
+  esac
+  native_fixture lean
+  wrap_lean ffffffffffffffffffffffffffffffffffffffff
+  seed T.A
+  b_setup > "$CASE/B.setup.json"
+  check setup_watch "$CASE/B.setup.json" without-lake
+}
+
 run_row S-1 string_edit 'a -- b' 'a -- c'
 run_row S-2 string_edit '--x' '--y'
 run_row S-3 comment_error '/- a /- b -/ c -/' '/- a /- b -- c -/'
@@ -520,6 +548,7 @@ run_row S-14-c-object-facet precompiled_import facet
 run_row S-15-inline-c-library precompiled_import inline
 run_row S-16-plugin-error plugin_error
 run_row S-17-lake-override lake_override
+run_row S-18-other-lean-lake-library other_lean_lake_library
 run_row R-0-metadata metadata_reader metadata
 run_row R-0-symlinkMetadata metadata_reader symlinkMetadata
 if [[ $OS != Windows_NT ]]; then

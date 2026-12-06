@@ -374,3 +374,42 @@ configure_remote() {
   export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
   export FAKE_CAS="$CASE/cas" FAKE_LOG="$CASE/requests.jsonl"
 }
+
+# Makes Lake run a wrapper `lean` (`LAKE_OVERRIDE_LEAN`) from a copy of the real sysroot whose other entries, and those
+# of its `bin`, link to the real ones: Lake takes the same headers, libraries and C tools from it. The wrapper runs the
+# hook script that `$CASE/after-compile` names, if any (`with_hook` in test.sh), after real Lean writes B's sidecars and
+# before Lake reads them. A service compile has neither this directory nor this environment: the wrapper names its
+# programs by absolute path. `wrap_lean GITHASH` also answers `lean --githash` with GITHASH.
+wrap_lean() {
+  local githash=${1:-} sysroot entry
+  sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
+  export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$CASE/sysroot"
+  # The service runs `$LAKE_REMOTE_EXEC_SYSROOT/bin/lean`, and `configure_remote` set that to the real sysroot.
+  if [[ $SERVICE == 1 ]]; then export LAKE_REMOTE_EXEC_SYSROOT=$LEAN_SYSROOT; fi
+  mkdir -p "$LEAN_SYSROOT/bin"
+  for entry in "$sysroot"/*; do [[ ${entry##*/} == bin ]] || ln -s "$entry" "$LEAN_SYSROOT/"; done
+  for entry in "$sysroot"/bin/*; do [[ ${entry##*/} == lean ]] || ln -s "$entry" "$LEAN_SYSROOT/bin/"; done
+  {
+    printf '#!%s\n' "$(command -v bash)"
+    printf 'lean=%q python=%q hook=%q githash=%q\n' \
+      "$sysroot/bin/lean" "$(command -v "$PYTHON")" "$CASE/after-compile" "$githash"
+    cat <<'BASH'
+if [[ -n $githash && $# == 1 && $1 == --githash ]]; then
+  printf '%s\n' "$githash"
+  exit 0
+fi
+if [[ -f $hook ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --usage=*/T/B.usage)
+        "$lean" "$@" || exit $?
+        exec "$python" "$(<"$hook")" "${arg#--usage=}"
+        ;;
+    esac
+  done
+fi
+exec "$lean" "$@"
+BASH
+  } > "$LEAN_SYSROOT/bin/lean"
+  chmod +x "$LEAN_SYSROOT/bin/lean"
+}

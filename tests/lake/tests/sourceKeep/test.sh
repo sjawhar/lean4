@@ -540,42 +540,6 @@ removed_comment() {
   compare_fresh T.A
 }
 
-# Run a fixture hook after real Lean writes B's sidecars, before Lake reads them. A service compile has neither this
-# directory nor this environment: the wrapper names its programs by absolute path and runs the hook that
-# `$CASE/after-compile` names (`with_hook`). `wrap_lean GITHASH` also answers `lean --githash` with GITHASH.
-wrap_lean() {
-  local githash=${1:-} sysroot
-  sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
-  export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$CASE/sysroot"
-  # The service runs `$LAKE_REMOTE_EXEC_SYSROOT/bin/lean`, and `configure_remote` set that to the real sysroot.
-  if [[ $SERVICE == 1 ]]; then export LAKE_REMOTE_EXEC_SYSROOT=$LEAN_SYSROOT; fi
-  mkdir -p "$LEAN_SYSROOT/bin"
-  ln -s "$sysroot/lib" "$LEAN_SYSROOT/lib"
-  {
-    printf '#!%s\n' "$(command -v bash)"
-    printf 'lean=%q python=%q hook=%q githash=%q\n' \
-      "$sysroot/bin/lean" "$(command -v "$PYTHON")" "$CASE/after-compile" "$githash"
-    cat <<'BASH'
-if [[ -n $githash && $# == 1 && $1 == --githash ]]; then
-  printf '%s\n' "$githash"
-  exit 0
-fi
-if [[ -f $hook ]]; then
-  for arg in "$@"; do
-    case "$arg" in
-      --usage=*/T/B.usage)
-        "$lean" "$@" || exit $?
-        exec "$python" "$(<"$hook")" "${arg#--usage=}"
-        ;;
-    esac
-  done
-fi
-exec "$lean" "$@"
-BASH
-  } > "$LEAN_SYSROOT/bin/lean"
-  chmod +x "$LEAN_SYSROOT/bin/lean"
-}
-
 # with_hook HOOK CMD...: runs CMD with `wrap_lean`'s hook set to the script HOOK, then unsets it.
 with_hook() {
   printf '%s\n' "$1" > "$CASE/after-compile"
