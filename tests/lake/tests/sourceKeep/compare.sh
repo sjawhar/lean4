@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2676: shared fixture and same-path build assertions.
+# Shared fixture and same-path build assertions.
 SOURCE_KEEP_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SOURCE_KEEP_DIR/../common.sh"
 
@@ -175,10 +175,10 @@ PY
 
 # The common K-1 fixture (also used by H-1 and SR). The log is an observable output.
 keep_fixture() {
-  printf '%s\n' '/-! LINUX-2676: Source-only rebuilds. -/' 'def first := 3' '-- red' \
+  printf '%s\n' '/-! Source-only rebuilds. -/' 'def first := 3' '-- red' \
     'def answer := first + 4' '#eval IO.println "B-log: seven"' > T/B.lean
-  printf '%s\n' 'import T.B' '/-! LINUX-2676: Use the edited module. -/' 'def result := answer' > T/A.lean
-  printf '%s\n' 'import T.A' '/-! LINUX-2676: Observe the built importer. -/' '#eval IO.println result' > Check.lean
+  printf '%s\n' 'import T.B' '/-! Use the edited module. -/' 'def result := answer' > T/A.lean
+  printf '%s\n' 'import T.A' '/-! Observe the built importer. -/' '#eval IO.println result' > Check.lean
 }
 
 read_record() {
@@ -374,14 +374,3 @@ configure_remote() {
   export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
   export FAKE_CAS="$CASE/cas" FAKE_LOG="$CASE/requests.jsonl"
 }
-
-service_skip() {
-  echo "SKIP: this Lake applies no usage cutoff in the build service's mode"
-  if [[ ${SOURCE_KEEP_REQUIRE_SERVICE:-0} == 1 ]]; then
-    echo 'FAIL: the rehearsal requires the service cutoff'
-    exit 1
-  fi
-  exit 0
-}
-
-if [[ $SERVICE == 1 && ! -f $REMOTE_DIR/fake_lean_remote.py ]]; then service_skip; fi

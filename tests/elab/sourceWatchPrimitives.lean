@@ -1,7 +1,7 @@
 import Lean
 import Lean.Util.ModuleUsage
 
-/-! LINUX-2676 W-0: Classify string externs by argument type and exercise byte reads in the interpreter. -/
+/-! Classify string externs by argument type and exercise byte reads in the interpreter. -/
 
 open Lean Elab Command
 
@@ -77,22 +77,20 @@ run_cmd do
           errors := errors.push s!"{name} ({sym}) needs exactly one read class (found {count})"
   unless errors.isEmpty do
     let sorted := errors.qsort (· < ·)
-    throwError "W-0 inventory:\n{"\n".intercalate sorted.toList}"
-  liftIO <| IO.println "W-0: classified String, String.Slice and Substring.Raw externs"
+    throwError "string extern inventory:\n{"\n".intercalate sorted.toList}"
+  liftIO <| IO.println "classified String, String.Slice and Substring.Raw externs"
 
 private def offsets (bytes : ByteArray) : List Nat :=
   (List.range (8 * bytes.size)).filter fun i =>
     (bytes[i / 8]! &&& ((1 : UInt8) <<< UInt8.ofNat (i % 8))) != 0
 
 @[noinline] private def sampleIO (source name : String) (read : IO α) (want : List Nat) : IO α := do
-  -- At r22 these declarations are absent. That is a missing watch seam, not
-  -- evidence that any of the byte assertions below failed.
   ModuleUsage.startSourceWatch source ""
   let result ← read
   let (bitmap, flags) ← ModuleUsage.stopSourceWatch
   let got := offsets bitmap
   unless got == want && flags == 0 do
-    throw <| IO.userError s!"W-0 {name}: bytes {got}, expected {want}, flags {flags}"
+    throw <| IO.userError s!"{name}: bytes {got}, expected {want}, flags {flags}"
   IO.println s!"{name}: {got}"
   return result
 
@@ -104,14 +102,14 @@ private def offsets (bytes : ByteArray) : List Nat :=
     let read ← readRef.get
     pure (read ())) want
   unless result == value do
-    throw <| IO.userError s!"W-0 {name}: unexpected result of the primitive"
+    throw <| IO.userError s!"{name}: unexpected result of the primitive"
 
 set_option linter.deprecated false in
 #eval show IO Unit from do
   let input ← IO.mkRef "xé😀z"
   let source ← input.get
   let other := String.ofList source.toList
-  if ptrEq source other then throw <| IO.userError "W-0: test strings share storage"
+  if ptrEq source other then throw <| IO.userError "test strings share storage"
   let pos : String.Pos.Raw := ⟨1⟩
   let wide : String.Pos.Raw := ⟨3⟩
   let stop : String.Pos.Raw := ⟨7⟩

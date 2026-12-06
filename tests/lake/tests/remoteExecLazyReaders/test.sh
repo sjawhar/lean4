@@ -511,7 +511,7 @@ test_cmd_eq $'lib/lean/T/A.ilean\nlib/lean/T/B.ilean\nlib/lean/T/C.ilean' materi
 files_match "$W/seed" "$W/serve" T.A:ilean T.B:ilean T.C:ilean
 for mod in "${chain[@]}"; do held_only "$W/serve" "$mod" ilean; done
 
-# A5 (LINUX-2676): the source keep of a module whose `.olean`, `.usage` and `.resolved` the service holds, its records
+# The source keep of a module whose `.olean`, `.usage` and `.resolved` the service holds, its records
 # in the layout before packs (a `.usekey` of their own), and whose import's `.olean` the service also holds. A writable
 # cache makes the keep save its records. keep-reads.txt names each read of the module's own outputs on the keep's path
 # and the fetch before it.

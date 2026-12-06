@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# LINUX-2676: the source keep before a service action is sent (requires #24).
+# The source keep before a service action is sent.
 source ../sourceKeep/compare.sh
-if [[ ! -f $REMOTE_DIR/usage-cutoff.sh ]]; then service_skip; fi
 source "$REMOTE_DIR/usage-cutoff.sh"
 export LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
 
@@ -28,7 +27,6 @@ service_edit() {
     LAKE_CACHE_DIR="$CASE/prime-cache" remote_build prime "$CASE/prime" -v T.A
   fi
   remote_build seed "$PWD" -v T.A
-  if ! grep -q 'lake: usage cutoff:' "$W/seed.out"; then service_skip; fi
   case $edit in
     cached) match_text 'cached T.B' <(remote_results seed) ;;
     remote)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2676: edits whose effects a source keep must not hide.
+# Edits whose effects a source keep must not hide.
 # Every module's compiler outputs must match a clean build at the same path byte for byte.
 # The .usage and .usekey must also match byte for byte for a module the source check keeps.
 # An importer the existing import check keeps can retain digests from its last compile.
@@ -10,9 +10,9 @@ source ../sourceKeep/compare.sh
 
 fixture() {
   local term=$1
-  printf '%s\n' 'import T.B' '/-! LINUX-2676: Use B in a compiled declaration. -/' \
+  printf '%s\n' 'import T.B' '/-! Use B in a compiled declaration. -/' \
     "def result := $term" > T/A.lean
-  printf '%s\n' 'import T.A' '/-! LINUX-2676: Inspect the compiled result. -/' \
+  printf '%s\n' 'import T.A' '/-! Inspect the compiled result. -/' \
     '#eval IO.println result' > Check.lean
 }
 
@@ -41,13 +41,13 @@ changed_value() {
 
 string_edit() {
   fixture s
-  printf '%s\n' '/-! LINUX-2676: The comment opener is part of a string. -/' "def s := \"$1\"" > T/B.lean
+  printf '%s\n' '/-! The comment opener is part of a string. -/' "def s := \"$1\"" > T/B.lean
   changed_value "\"$1\"" "\"$2\"" "$1" "$2"
 }
 
 comment_error() {
   fixture s
-  printf '%s\n' '/-! LINUX-2676: Parsing stops if a block comment remains open. -/' \
+  printf '%s\n' '/-! Parsing stops if a block comment remains open. -/' \
     'def s := 7' "$1" 'def after := 8' > T/B.lean
   seed T.A
   replace_once T/B.lean "$1" "$2"
@@ -78,10 +78,10 @@ macro_read() {
 name = "Native"
 precompileModules = true
 TOML
-    { echo 'import Lean'; echo '/-! LINUX-2676: Compile this trivia reader to native code. -/'; trivia_macro; } > Native.lean
-    printf '%s\n' 'import Native' '/-! LINUX-2676: A native macro reads the trailing trivia of `x`. -/' > T/B.lean
+    { echo 'import Lean'; echo '/-! Compile this trivia reader to native code. -/'; trivia_macro; } > Native.lean
+    printf '%s\n' 'import Native' '/-! A native macro reads the trailing trivia of `x`. -/' > T/B.lean
   else
-    { echo 'import Lean'; echo '/-! LINUX-2676: A macro reads the trailing trivia of `x`. -/'; trivia_macro; } > T/B.lean
+    { echo 'import Lean'; echo '/-! A macro reads the trailing trivia of `x`. -/'; trivia_macro; } > T/B.lean
   fi
   echo 'def s := trivia% x /- red -/ done' >> T/B.lean
   changed_value '/- red -/' '/- tan -/' '/- red -/' '/- tan -/'
@@ -95,7 +95,7 @@ file_map_read() {
   cat > T/B.lean <<'LEAN'
 -- red
 import Lean
-/-! LINUX-2676: An elaborator reads bytes from its own source. -/
+/-! An elaborator reads bytes from its own source. -/
 open Lean Elab Term in
 elab "source%" : term => do
   let input := (← getFileMap).source
@@ -107,7 +107,7 @@ LEAN
 
 exit_edit() {
   fixture t
-  printf '%s\n' '/-! LINUX-2676: A stripping regex can confuse string data, comments and `#exit`. -/' \
+  printf '%s\n' '/-! A stripping regex can confuse string data, comments and `#exit`. -/' \
     'def s := "/-"' '-- exit ' 'def t := "-/"' > T/B.lean
   seed T.A
   observe_value '-/' "$CASE/seed.obs"
@@ -126,7 +126,7 @@ doc_read() {
   fixture s
   cat > T/B.lean <<'LEAN'
 import Lean
-/-! LINUX-2676: Read a docstring from the same module during elaboration. -/
+/-! Read a docstring from the same module during elaboration. -/
 /-- red -/
 def documented := 1
 open Lean Elab Term in
@@ -140,9 +140,9 @@ LEAN
 
 sorry_move() {
   fixture s
-  printf '%s\n' '/-! LINUX-2676: An importer uses a declaration with a position-bearing sorry. -/' \
+  printf '%s\n' '/-! An importer uses a declaration with a position-bearing sorry. -/' \
     'def s : Nat := sorry' > T/B.lean
-  printf '%s\n' 'import T.A' '/-! LINUX-2676: Observe axioms without evaluating the sorry. -/' \
+  printf '%s\n' 'import T.A' '/-! Observe axioms without evaluating the sorry. -/' \
     '#print axioms result' > Check.lean
   seed T.A
   replace_once T/B.lean 'def s' $'-- Extra line.\ndef s'
@@ -156,9 +156,9 @@ sorry_move() {
 
 header_reader() {
   fixture s
-  printf '%s\n' '/-! LINUX-2676: A deprecated dependency. -/' 'def fromOld := 7' \
+  printf '%s\n' '/-! A deprecated dependency. -/' 'def fromOld := 7' \
     'deprecated_module "source-keep deprecation marker" (since := "2026-01-01")' > T/Old.lean
-  printf '%s\n' 'import T.Old -- deprecated_module: ignore' '/-! LINUX-2676: This header suppresses a warning. -/' \
+  printf '%s\n' 'import T.Old -- deprecated_module: ignore' '/-! This header suppresses a warning. -/' \
     'def s := fromOld' > T/B.lean
   seed T.A
   no_match_text 'source-keep deprecation marker' "$CASE/seed.log"
@@ -179,7 +179,7 @@ metadata_reader() {
   cat > T/B.lean <<'LEAN'
 -- red
 import Lean
-/-! LINUX-2676: Save the current module's mtime without opening the file. -/
+/-! Save the current module's mtime without opening the file. -/
 open Lean Elab Term in
 elab "mtime%" : term => do
   let file := System.FilePath.mk (← getFileName)
@@ -209,7 +209,7 @@ realpath_reader() {
   cat > red.lean <<'LEAN'
 -- red
 import Lean
-/-! LINUX-2676: Save the canonical target of a symlink to this source. -/
+/-! Save the canonical target of a symlink to this source. -/
 open Lean Elab Term in
 elab "target%" : term => do
   let file ← IO.FS.realPath "source-alias"
@@ -246,7 +246,7 @@ PY
 
 plugin_error() {
   local plain_rc=0 watched_rc=0
-  printf '%s\n' '/-! LINUX-2676: Report plugin errors and module name errors together. -/' > T/B.lean
+  printf '%s\n' '/-! Report plugin errors and module name errors together. -/' > T/B.lean
   "$LAKE" setup-file T/B.lean > setup.json
   "$PYTHON" - setup.json <<'PY'
 import json
@@ -320,7 +320,7 @@ precompileModules = true
 TOML
       if [[ $linkage == inline ]]; then
         cat > Native.lean <<'LEAN'
-/-! LINUX-2676: An inline C expression in a library with only built-in Lake facets. -/
+/-! An inline C expression in a library with only built-in Lake facets. -/
 @[extern c inline "#1 + 1u"]
 private opaque incrementInline : UInt32 → UInt32
 
@@ -328,7 +328,7 @@ private opaque incrementInline : UInt32 → UInt32
 LEAN
       else
         cat > Native.lean <<'LEAN'
-/-! LINUX-2676: Lake builds this precompiled library entirely from Lean. -/
+/-! Lake builds this precompiled library entirely from Lean. -/
 def Native.increment (n : UInt32) : UInt32 := n + 1
 LEAN
       fi
@@ -338,7 +338,7 @@ LEAN
       cat > lakefile.lean <<'LEAN'
 import Lake
 
-/-! LINUX-2676: Link a real C object into the precompiled library. -/
+/-! Link a real C object into the precompiled library. -/
 open Lake DSL System
 
 package test
@@ -368,7 +368,7 @@ uint32_t source_keep_increment(uint32_t n) {
 }
 C
       cat > Native.lean <<'LEAN'
-/-! LINUX-2676: This function has no Lean implementation. -/
+/-! This function has no Lean implementation. -/
 @[extern "source_keep_increment"]
 opaque Native.increment : UInt32 → UInt32
 LEAN
@@ -378,7 +378,7 @@ LEAN
       cat > lakefile.lean <<'LEAN'
 import Lake
 
-/-! LINUX-2676: A custom native facet of the library's modules compiles a C object into the precompiled library.
+/-! A custom native facet of the library's modules compiles a C object into the precompiled library.
 The library adds no object and no argument of its own: the facet alone brings the C code in. -/
 open Lake DSL System
 
@@ -410,14 +410,14 @@ uint32_t source_keep_unused(uint32_t n) {
 }
 C
       cat > Native.lean <<'LEAN'
-/-! LINUX-2676: The library's Lean code; the C object of the custom facet is linked beside it. -/
+/-! The library's Lean code; the C object of the custom facet is linked beside it. -/
 def Native.increment (n : UInt32) : UInt32 := n + 1
 LEAN
       ;;
   esac
   cat > T/B.lean <<'LEAN'
 import Native
-/-! LINUX-2676: Run the imported function during the build. -/
+/-! Run the imported function during the build. -/
 def s : UInt32 := 1
 -- red
 set_option interpreter.prefer_native true in

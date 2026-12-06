@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2676 W-0: Review direct C/C++ string byte access sites, including inline calls.
+# Review direct C/C++ string byte access sites, including inline calls.
 python3 - "${FILE:-${BASH_SOURCE[0]}}" <<'PY'
 from pathlib import Path
 import re
@@ -38,11 +38,11 @@ for path in sorted(paths):
         entries = [(kind, reason) for target, kind, reason, pat in rows if rel == target and pat.fullmatch(code)]
         if len(entries) != 1:
             failed = True
-            print(f'W-0 UNCLASSIFIED {rel}:{number}: {code} (matches: {len(entries)})', file=sys.stderr)
+            print(f'UNCLASSIFIED {rel}:{number}: {code} (matches: {len(entries)})', file=sys.stderr)
         else:
             kind, reason = entries[0]
             matched += 1
-            print(f'W-0 {rel}:{number}: {kind}: {reason}: {code}')
-assert matched, 'W-0 invalid inventory: no sites matched'
+            print(f'{rel}:{number}: {kind}: {reason}: {code}')
+assert matched, 'invalid inventory: no sites matched'
 sys.exit(failed)
 PY

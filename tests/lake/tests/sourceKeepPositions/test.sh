@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# LINUX-2676: position-bearing compiler outputs, with one importer per fixture.
+# Position-bearing compiler outputs, with one importer per fixture.
 source ../sourceKeep/compare.sh
 
 position_fixture() {
   local item=$1 term=answer
-  printf '%s\n' 'import Lean' '/-! LINUX-2676: Position inventory. -/' '-- red' > T/B.lean
+  printf '%s\n' 'import Lean' '/-! Position inventory. -/' '-- red' > T/B.lean
   case $item in
     range) echo 'def answer : Nat := 7' >> T/B.lean ;;
     module-doc)
@@ -42,9 +42,9 @@ LEAN
       ;;
     *) return 2 ;;
   esac
-  printf '%s\n' 'import T.B' '/-! LINUX-2676: Compile a reference to the position fixture. -/' \
+  printf '%s\n' 'import T.B' '/-! Compile a reference to the position fixture. -/' \
     "def result := $term" > T/I.lean
-  printf '%s\n' 'import T.I' '/-! LINUX-2676: Read the importer without running its traps. -/' \
+  printf '%s\n' 'import T.I' '/-! Read the importer without running its traps. -/' \
     '#check result' > Check.lean
 }
 

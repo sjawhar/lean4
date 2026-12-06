@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# LINUX-2676 (A5): with lazy service outputs (LAKE_REMOTE_EXEC_LAZY, #28), a source keep fetches each output of the
-# module that it reads and that the service holds.
+# With lazy service outputs (LAKE_REMOTE_EXEC_LAZY), a source keep fetches each output of the module that it reads and
+# that the service holds.
 ./clean.sh
 source ../sourceKeep/compare.sh
-if [[ ! -f $REMOTE_DIR/lazy.sh ]]; then service_skip; fi
 source "$REMOTE_DIR/lazy.sh"
 export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1 LAKE_REMOTE_EXEC_LAZY=1
 
@@ -13,7 +12,6 @@ lazy_seed() {
   export FAKE_CAS="$CASE/cas"
   keep_fixture
   remote_build seed "$PWD" -v T.A
-  if ! grep -q 'lake: usage cutoff:' "$W/seed.out"; then service_skip; fi
 }
 
 # Removes B's `.olean`, which the service then holds too, and makes a comment edit of the same width, which keeps B

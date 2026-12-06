@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# LINUX-2676 H-1: trace, input hash and local hash agree with a clean build.
-# Capture on r22's cut with the test patch applied and a built non-LLVM stage1 toolchain:
+# Trace, input hash and local hash agree with a clean build.
+# Capture the base requests on the commit before the source keep, with this test applied and a built non-LLVM stage1
+# toolchain:
 #   SOURCE_KEEP_BASELINE=1 SOURCE_KEEP_REQUESTS=/absolute/path/base-requests.jsonl \
 #     ctest --test-dir build/release/stage1 -R '^tests/lake/tests/sourceKeepKeys/test[.]sh$' -V
 # Keep the fake's unmodified request log. Compare every argument and output name
@@ -46,8 +47,8 @@ keys_requests() {
   keep_fixture
   replace_once T/B.lean '-- red' '-- tan'
   configure_remote
-  # At the cut, service actions have no usage arguments even with the cutoff
-  # requested. Turn it off explicitly here so the comparison also works with #24.
+  # The base requests have no usage arguments, which a service action carries with the cutoff on. Turn the cutoff off
+  # here so the comparison holds.
   LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
   test -s "$LIB/B.olean"
   local features
@@ -61,7 +62,7 @@ keys_requests() {
     printf 'KEYS H-1 captured %s\n' "$SOURCE_KEEP_REQUESTS"
   else
     if [[ ! -s $BASE_REQUESTS ]]; then
-      echo "H-1: missing r22 request fixture: $BASE_REQUESTS" >&2
+      echo "H-1: missing base request fixture: $BASE_REQUESTS" >&2
       return 2
     fi
     request_shape "$BASE_REQUESTS" > "$CASE/base.json"

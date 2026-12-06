@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2676: state transitions of the source keep and its cache entries.
+# State transitions of the source keep and its cache entries.
 source ./compare.sh
 
 check_answer() {
@@ -134,7 +134,7 @@ imports_edit_followup() {
 imports_edit() {
   local edit=$1
   keep_fixture
-  printf '%s\n' '/-! LINUX-2676: A used and an unused input. -/' 'def fromC := 3' 'def spare := 0' > T/C.lean
+  printf '%s\n' '/-! A used and an unused input. -/' 'def fromC := 3' 'def spare := 0' > T/C.lean
   { echo 'import T.C'; cat T/B.lean; } > T/B.tmp
   mv T/B.tmp T/B.lean
   replace_once T/B.lean 'def first := 3' 'def first := fromC'
@@ -175,14 +175,7 @@ imports_edit() {
 }
 
 k12() {
-  if [[ ! -f $REMOTE_DIR/usage-cutoff.sh ]]; then service_skip; fi
   keep_fixture
-  configure_remote
-  mkdir "$CASE/probe"
-  cp -r T lakefile.toml "$CASE/probe/"
-  lake_out -d "$CASE/probe" build -v T.B
-  if ! grep -q 'lake: usage cutoff:' produced.out; then service_skip; fi
-  unset LAKE_REMOTE_EXEC
   seed T.A
   replace_once T/B.lean '-- red' '-- tan'
   export LAKE_USAGE_CUTOFF_KEEP=false
@@ -478,7 +471,7 @@ exit 1
 BASH
   } > race-gate.sh
   cat > T/C.lean <<LEAN
-/-! LINUX-2676: Hold an import build after Lake has read its dependent's header. -/
+/-! Hold an import build after Lake has read its dependent's header. -/
 def spare := 0
 #eval show IO Unit from do
   discard <| IO.Process.run { cmd := "$bash", args := #["$PWD/race-gate.sh"] }
@@ -691,7 +684,7 @@ run_row K-11 imports_edit used
 run_row K-12 k12
 run_row K-13 k13
 run_stamp_row K-14 k14
-# The formats of LINUX-2693's member, and of the base this member builds on
+# Two older formats of the records: `.usage` 15 with `.usekey` 17, and `.usage` 14 with `.usekey` 16
 run_stamp_row K-14-other-member-format member_format 15 17
 run_stamp_row K-14-base-format member_format 14 16
 run_row K-15 k15

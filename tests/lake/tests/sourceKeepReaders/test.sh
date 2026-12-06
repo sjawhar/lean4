@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2676: exercised string, trivia, position, file, process and compactor readers.
+# Exercised string, trivia, position, file, process and compactor readers.
 source ../sourceKeep/compare.sh
 
 reader_fixture() {
@@ -14,7 +14,7 @@ reader_fixture() {
       body=$'example : Nat :=\n  -- red\n  by exact 7\ndef answer := 7' ;;
     deprecated-import)
       imports=$'import Lean\nimport T.Old -- deprecated_module: ignore'
-      printf '%s\n' '/-! LINUX-2676: Deprecation fixture. -/' 'def fromOld := 7' \
+      printf '%s\n' '/-! Deprecation fixture. -/' 'def fromOld := 7' \
         'deprecated_module "deprecated-import reader" (since := "2026-01-01")' > T/Old.lean
       body='def answer := fromOld' ;;
     assert)
@@ -58,7 +58,7 @@ LEAN
       imports='import T.SyntaxStore'
       cat > T/SyntaxStore.lean <<'LEAN'
 import Lean
-/-! LINUX-2676: An extension whose exported payload includes original syntax. -/
+/-! An extension whose exported payload includes original syntax. -/
 open Lean Elab Command
 initialize savedSyntax : SimplePersistentEnvExtension Syntax (Array Syntax) ←
   registerSimplePersistentEnvExtension {
@@ -81,12 +81,12 @@ LEAN
     by) body=$'def answer : Nat := by\n  -- red\n  exact 7' ;;
     *) return 2 ;;
   esac
-  printf '%s\n' "$imports" '/-! LINUX-2676: Exercise one source reader. -/' "$body" > T/B.lean
-  printf '%s\n' 'import T.B' '/-! LINUX-2676: Use the reader fixture. -/' "def result := $term" > T/A.lean
+  printf '%s\n' "$imports" '/-! Exercise one source reader. -/' "$body" > T/B.lean
+  printf '%s\n' 'import T.B' '/-! Use the reader fixture. -/' "def result := $term" > T/A.lean
   if [[ $item == compact ]]; then
     cat > Check.lean <<'LEAN'
 import T.A
-/-! LINUX-2676: Read the original syntax back from the compiled extension. -/
+/-! Read the original syntax back from the compiled extension. -/
 open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let #[original] := savedSyntax.getState (← getEnv) | throwError "original syntax was not serialized"
@@ -94,7 +94,7 @@ open Lean Elab Command in
   IO.println text.trimAscii
 LEAN
   else
-    printf '%s\n' 'import T.A' '/-! LINUX-2676: Observe the built importer. -/' '#eval IO.println result' > Check.lean
+    printf '%s\n' 'import T.A' '/-! Observe the built importer. -/' '#eval IO.println result' > Check.lean
   fi
 }
 

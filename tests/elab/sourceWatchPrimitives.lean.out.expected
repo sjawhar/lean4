@@ -1,4 +1,4 @@
-W-0: classified String, String.Slice and Substring.Raw externs
+classified String, String.Slice and Substring.Raw externs
 lean_string_utf8_at_end: []
 lean_string_length: []
 lean_string_utf8_byte_size: []
