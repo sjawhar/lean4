@@ -362,24 +362,30 @@ PY
 }
 
 k17() {
-  local_row 'the race gate runs in the directory of the local compile'
   keep_fixture
   # Keep coordination out of Lean's usage records: each compile calls the same IO routine.
-  cat > race-gate.sh <<'BASH'
-[[ -e race.arm ]] || exit 0
-: > race.ready
+  # A service compile runs in another directory with no `PATH`: name the gate, its files and its programs by absolute
+  # path. Lean on Windows (no service mode) takes no MSYS path, so there it finds `bash` on its `PATH`.
+  local bash=bash
+  if [[ $OS != Windows_NT ]]; then bash=$(command -v bash); fi
+  {
+    printf 'dir=%q sleep=%q\n' "$PWD" "$(command -v sleep)"
+    cat <<'BASH'
+[[ -e $dir/race.arm ]] || exit 0
+: > "$dir/race.ready"
 for ((i=0; i<300; i++)); do
-  [[ ! -e race.go ]] || exit 0
-  sleep 0.1
+  [[ ! -e $dir/race.go ]] || exit 0
+  "$sleep" 0.1
 done
 echo 'timed out waiting for source edit' >&2
 exit 1
 BASH
-  cat > T/C.lean <<'LEAN'
+  } > race-gate.sh
+  cat > T/C.lean <<LEAN
 /-! LINUX-2676: Hold an import build after Lake has read its dependent's header. -/
 def spare := 0
 #eval show IO Unit from do
-  discard <| IO.Process.run { cmd := "bash", args := #["race-gate.sh"] }
+  discard <| IO.Process.run { cmd := "$bash", args := #["$PWD/race-gate.sh"] }
 LEAN
   { echo 'import T.C'; cat T/B.lean; } > T/B.tmp
   mv T/B.tmp T/B.lean
@@ -445,33 +451,45 @@ removed_comment() {
   compare_fresh T.A
 }
 
-# Run a fixture hook after real Lean writes B's sidecars, before Lake reads them.
+# Run a fixture hook after real Lean writes B's sidecars, before Lake reads them. A service compile has neither this
+# directory nor this environment: the wrapper names its programs by absolute path and runs the hook that
+# `$CASE/after-compile` names (`with_hook`).
 wrap_lean() {
   local sysroot
   sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
-  export SOURCE_KEEP_REAL_LEAN="$sysroot/bin/lean" PYTHON
   export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$CASE/sysroot"
+  # The service runs `$LAKE_REMOTE_EXEC_SYSROOT/bin/lean`, and `configure_remote` set that to the real sysroot.
+  if [[ $SERVICE == 1 ]]; then export LAKE_REMOTE_EXEC_SYSROOT=$LEAN_SYSROOT; fi
   mkdir -p "$LEAN_SYSROOT/bin"
   ln -s "$sysroot/lib" "$LEAN_SYSROOT/lib"
-  cat > "$LEAN_SYSROOT/bin/lean" <<'BASH'
-#!/usr/bin/env bash
-if [[ -n ${SOURCE_KEEP_AFTER_COMPILE:-} ]]; then
+  {
+    printf '#!%s\n' "$(command -v bash)"
+    printf 'lean=%q python=%q hook=%q\n' "$sysroot/bin/lean" "$(command -v "$PYTHON")" "$CASE/after-compile"
+    cat <<'BASH'
+if [[ -f $hook ]]; then
   for arg in "$@"; do
     case "$arg" in
       --usage=*/T/B.usage)
-        "$SOURCE_KEEP_REAL_LEAN" "$@" || exit $?
-        exec "$PYTHON" "$SOURCE_KEEP_AFTER_COMPILE" "${arg#--usage=}"
+        "$lean" "$@" || exit $?
+        exec "$python" "$(<"$hook")" "${arg#--usage=}"
         ;;
     esac
   done
 fi
-exec "$SOURCE_KEEP_REAL_LEAN" "$@"
+exec "$lean" "$@"
 BASH
+  } > "$LEAN_SYSROOT/bin/lean"
   chmod +x "$LEAN_SYSROOT/bin/lean"
 }
 
+# with_hook HOOK CMD...: runs CMD with `wrap_lean`'s hook set to the script HOOK, then unsets it.
+with_hook() {
+  printf '%s\n' "$1" > "$CASE/after-compile"
+  "${@:2}"
+  rm -- "$CASE/after-compile"
+}
+
 mismatched_mask() {
-  local_row 'it wraps the local lean'
   keep_fixture
   wrap_lean
   # Change only Lean's recorded mask before Lake binds the actual .usage bytes to the key.
@@ -489,7 +507,7 @@ field = b'"mask":"' + mask + b'"'
 assert data.count(field) == 1
 path.write_bytes(data.replace(field, b'"mask":"' + wrong + b'"', 1))
 PY
-  SOURCE_KEEP_AFTER_COMPILE="$CASE/wrong-mask.py" seed T.A
+  with_hook "$CASE/wrong-mask.py" seed T.A
   read_record "$LIB/B" u usage > "$CASE/masked.usage"
   read_record "$LIB/B" k usekey > "$CASE/masked.usekey"
   check "$PYTHON" - "$CASE" <<'PY'
@@ -515,7 +533,6 @@ PY
 }
 
 changed_mtime() {
-  local_row 'the compile rewrites its source in the package directory'
   keep_fixture
   if [[ $OS == Windows_NT ]]; then
     # Lean cannot run the shell wrapper as an executable on Windows.
@@ -529,12 +546,13 @@ changed_mtime() {
 import os
 from pathlib import Path
 
-path = Path('T/B.lean')
+# This hook is in the case directory, beside the package.
+path = Path(__file__).parent / 'pkg' / 'T' / 'B.lean'
 old = path.stat()
 path.write_bytes(b'\xff')
 os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 5_000_000_000))
 PY
-    SOURCE_KEEP_AFTER_COMPILE="$CASE/bad-source.py" build_edit T.A
+    with_hook "$CASE/bad-source.py" build_edit T.A
   fi
   check test "$BUILD_RC" = 1
   check match_pat 'T[/\\]B\.lean: source file was modified during the build; its outputs were discarded' "$CASE/edit.log"
