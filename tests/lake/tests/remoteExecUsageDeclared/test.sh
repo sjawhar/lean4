@@ -13,6 +13,8 @@
 # - by-path: without it, each source goes by path, with the actions of `inline`, and no compile writes a usage key.
 # Then, once:
 # - later: a client that loses `inlineSourcePath` after Lake decided is refused before any `run`.
+# - later-off: with the usage cutoff off, sources go by path, so a client that loses `inlineSourcePath` after Lake
+#   decided still runs every module.
 
 source ../common.sh
 ./clean.sh
@@ -159,4 +161,19 @@ done
   test_cmd_eq $'hello\nhello' fake_methods later
   check_lines later --modules T.D --expect 'T.D:result=error,code=toolchain-unverified'
   test_exp ! -e "$tree/$OUT/D.olean"
+)
+
+(
+  echo 'later-off: with the cutoff off, a client that loses inlineSourcePath still runs every module'
+  export LAKE_USAGE_CUTOFF=0 FAKE_INLINE_SOURCE_PATH_LATER="$W/later-off.state"
+  export LAKE_CACHE_DIR="$W/later-off.cache" FAKE_CAS="$W/later-off.cas"
+  tree="$W/later-off"
+  make_declared "$tree"
+  remote_build later-off "$tree" T.D:elabArts T.S:elabArts
+  test_exp "$(grep -c hello "$W/later-off.state")" -ge 2
+  test_cmd_eq $'T.A\nT.D\nT.S' sort < <(run_targets later-off)
+  test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results later-off
+  check_lines later-off --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null'
+  no_match_text 'no longer reads the path of an inline source' "$W/later-off.out"
+  for mod in T.A T.D T.S; do test_cmd_eq path source_form later-off "$tree" "$mod"; done
 )

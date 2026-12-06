@@ -540,3 +540,31 @@ import json, sys
 row, = (r for r in map(json.loads, open(sys.argv[1])) if r['target'] == 'T.C')
 assert row['code'] == 'toolchain-unverified' and row['exitCode'] is None, row
 PY
+
+# A stale B whose own records give `recheck` is looked up in the usage index before it is sent. B's first
+# compile (a = 1 - 1) is indexed; `2 - 2` sends B again; `1 - 1` with an unused edit (so that no input hash
+# repeats) makes B's saved trace give `recheck`, and the index restores the first compile with its record.
+(
+  tree="$W/recheck-index"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/recheck-index-cache" FAKE_CAS="$W/recheck-index-cas"
+  make_recheck "$tree"
+  remote_build recheck-index-seed "$tree" T.B
+  test_cmd_eq $'T.A\nT.B' run_targets recheck-index-seed
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recheck-index-seed
+  cp "$tree/$OUT/B.trace" "$W/recheck-index-seed.trace"
+  cp "$tree/$OUT/B.olean" "$W/recheck-index-seed.olean"
+  write_a "$tree" '2 - 2'
+  remote_build recheck-index-changed "$tree" T.B
+  test_cmd_eq $'T.A\nT.B' run_targets recheck-index-changed
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recheck-index-changed
+  write_a "$tree" '1 - 1'
+  unused_edit "$tree"
+  remote_build recheck-index-restored "$tree" -v T.B
+  test_cmd_eq T.A run_targets recheck-index-restored
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results recheck-index-restored
+  match_text 'usage index: restored' "$W/recheck-index-restored.out"
+  assert_record "$W/recheck-index-seed.trace" "$tree/$OUT/B.trace" "$W/recheck-index-restored.jsonl"
+  test_cmd cmp "$W/recheck-index-seed.olean" "$tree/$OUT/B.olean"
+  test_exp "$(dep_hash "$W/recheck-index-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+)
