@@ -5,6 +5,7 @@
 # An importer the existing import check keeps can retain digests from its last compile.
 # That check must accept the saved records. After another equivalent edit, the saved records
 # must give the same keep-or-build decision as the clean records.
+# The setup of a module must not depend on how Lake found `lean`.
 source ../sourceKeep/compare.sh
 
 fixture() {
@@ -305,17 +306,10 @@ print(next(f['contents'] for f in runs[-1]['files'] if f['rel'] == 'setup.json')
 PY
 }
 
-# Every row exercises a precompiled library across a library boundary, not a module-local dynlib.
-# The lean and inline rows use only Lake's built-in facets; the other rows link a custom C object.
-precompiled_import() {
-  local linkage=$1 size features native
-  if [[ $linkage == inline ]]; then
-    features=$("$LAKE" env lean --features)
-    if [[ $features == *LLVM* ]]; then
-      echo 'Skipping inline C fixture: the LLVM emitter does not support C inline externs'
-      return 0
-    fi
-  fi
+# T.B imports the precompiled library `Native` across a library boundary, not a module-local dynlib.
+# The lean and inline linkages use only Lake's built-in facets; the other linkages link a custom C object.
+native_fixture() {
+  local linkage=$1 native
   fixture s
   case $linkage in
     lean|inline)
@@ -435,6 +429,18 @@ LEAN
   native=$PWD/Native.lean
   if [[ $OS == Windows_NT ]]; then native=$(cygpath -m "$native"); fi
   replace_once T/B.lean NATIVE_LEAN "$native"
+}
+
+precompiled_import() {
+  local linkage=$1 size features
+  if [[ $linkage == inline ]]; then
+    features=$("$LAKE" env lean --features)
+    if [[ $features == *LLVM* ]]; then
+      echo 'Skipping inline C fixture: the LLVM emitter does not support C inline externs'
+      return 0
+    fi
+  fi
+  native_fixture "$linkage"
   size=$(wc -c < T/B.lean)
   if [[ $linkage == lean || $linkage == inline ]]; then
     LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
@@ -467,6 +473,36 @@ LEAN
   compare_fresh T.A
 }
 
+# On Linux and macOS, Lake's own shared library is a plugin of T.B beside `Native`. B's setup must follow from the build
+# input alone: the same whether Lake finds `lean` beside itself or through `LAKE_OVERRIDE_LEAN` and `LEAN_SYSROOT`.
+lake_override() {
+  local sysroot
+  native_fixture lean
+  sysroot=$("$LAKE" env printenv LEAN_SYSROOT)
+  seed T.A
+  b_setup > "$CASE/beside.setup.json"
+  mv -- .lake/build "$CASE/beside"
+  # A fresh Lake cache and, in service mode, a fresh action cache and request log: B compiles again, and `b_setup`
+  # reads this build's `run` of B.
+  (
+    fresh_env
+    export LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT=$sysroot
+    lake_out build -v T.A
+    match_text 'Built T.B' produced.out
+    b_setup > "$CASE/override.setup.json"
+  )
+  check setup_watch "$CASE/beside.setup.json" all
+  check setup_watch "$CASE/override.setup.json" all
+  check "$PYTHON" - "$CASE/beside.setup.json" "$CASE/override.setup.json" <<'PY'
+import hashlib, sys
+setups = [open(p, 'rb').read() for p in sys.argv[1:]]
+if hashlib.sha256(setups[0]).digest() != hashlib.sha256(setups[1]).digest():
+    for path, setup in zip(sys.argv[1:], setups):
+        print('%s:\n%s' % (path, setup.decode()))
+    sys.exit(1)
+PY
+}
+
 run_row S-1 string_edit 'a -- b' 'a -- c'
 run_row S-2 string_edit '--x' '--y'
 run_row S-3 comment_error '/- a /- b -/ c -/' '/- a /- b -- c -/'
@@ -483,6 +519,7 @@ run_row S-13-c-linked-library precompiled_import c
 run_row S-14-c-object-facet precompiled_import facet
 run_row S-15-inline-c-library precompiled_import inline
 run_row S-16-plugin-error plugin_error
+run_row S-17-lake-override lake_override
 run_row R-0-metadata metadata_reader metadata
 run_row R-0-symlinkMetadata metadata_reader symlinkMetadata
 if [[ $OS != Windows_NT ]]; then

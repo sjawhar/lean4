@@ -409,7 +409,10 @@ def computeModuleDeps
   see https://github.com/leanprover/lean4/issues/14359
   -/
   if (Platform.isLinux || Platform.isOSX) && !(plugins.isEmpty && dynlibs.isEmpty) then
-    plugins := plugins.insertIdx 0 (← getLakeInstall).sharedDynlib
+    let lake := (← getLakeInstall).sharedDynlib
+    -- Lake's plugin is the selected `lean`'s own build exactly when their githashes match
+    let recordsSourceReads := (← getLeanInstall).githash == Lean.githash
+    plugins := plugins.insertIdx 0 {lake with recordsSourceReads}
   return {dynlibs, plugins}
 
 structure TransImportEntry where
@@ -1040,15 +1043,12 @@ public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
 /--
-The paths of `libs` that Lake knows hold only code that records the source bytes it reads
-(`Dynlib.recordsSourceReads`), as `ModuleSetup.sourceWatchLibraries?` takes them: `none` where no library qualifies,
-so that Lean loads every one of them as it does without this field. `names` gives each library the path the setup
-names it by: its own path locally, and its name in the action on the build service.
+The setup's `ModuleSetup.sourceWatchLibraries?` from its libraries, each given as its name in the setup and whether all
+its code records the source bytes it reads: the names of those that do, or `none` where none does, so that Lean loads
+every one of them as it does without this field.
 -/
-def sourceWatchLibraries? (libs : Array Dynlib) (names : Array FilePath := libs.map (·.path)) :
-    Option (Array FilePath) :=
-  let watched := (libs.zip names).filterMap fun (lib, name) =>
-    if lib.recordsSourceReads then some name else none
+def sourceWatchLibraries? (libs : Array (FilePath × Bool)) : Option (Array FilePath) :=
+  let watched := libs.filterMap fun (name, recorded) => if recorded then some name else none
   if watched.isEmpty then none else some watched
 
 def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
@@ -1065,7 +1065,8 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
     importArts
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
-    sourceWatchLibraries? := sourceWatchLibraries? (presetup.plugins ++ presetup.dynlibs)
+    sourceWatchLibraries? := sourceWatchLibraries? <|
+      (presetup.plugins ++ presetup.dynlibs).map fun lib => (lib.path, lib.recordsSourceReads)
     options := presetup.leanOptions
   }
 
@@ -3042,7 +3043,9 @@ hash or a missing local hash gives `no-record` unless the source or local inputs
 A malformed `source` or `localHash` field invalidates the trace. Lake logs no source decision if the trace is missing
 or invalid, or under `--no-build`.
 Returns `none` when outputs are not kept, under `--no-build`, and when the file system gives no stamp of the source
-(Windows), which leaves no way to tell the file the decision read from one written over it.
+(Windows), which leaves no way to tell the file the decision read from one written over it. It also returns `none`, and
+logs no decision, when the selected `lean`'s githash is not Lake's: the check relexes the new text with the lexer
+linked into Lake (`SourceKeep.check`), which is that `lean`'s only then.
 
 With lazy service outputs (`LAKE_REMOTE_EXEC_LAZY`), `held?` is the saved trace's service record, whose `.olean` the
 caller fetched. The keep then fetches the rest of what it reads that the service holds before it reads it: the
@@ -3055,6 +3058,7 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     (held? : Option RemoteExec.Record := none) (replay? : Option (RemoteExec.Record → BlobReplay) := none) :
     JobM (Option ModuleOutputArtifacts) := do
   if System.Platform.isWindows || (← getNoBuild) then return none
+  unless (← getLeanInstall).githash == Lean.githash do return none
   let some stamp := presetup.srcStamp? | return none
   let .ok data := savedTrace | return none
   if let some oldLocal := data.localHash? then
@@ -3521,14 +3525,17 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
         records := records.insert n service.record
     | .error e => return .error e
   let (importArts, importFiles, importDigests) ← rewriteImportArts serviceArts (records.find? ·)
-  -- `remoteHead` names plugins before dynamic libraries.
-  let actionNames := (head.plugins ++ head.dynlibs).map FilePath.mk
-  let libs := presetup.plugins ++ presetup.dynlibs
+  -- `remoteHead` names plugins before dynamic libraries. The action alone decides which of them record their source
+  -- reads: one under the remote sysroot is that toolchain's own build, and one of the workspace records them as Lake
+  -- built it.
+  let toolchainDir := s!"{head.sysroot}/"
+  let libs := (presetup.plugins ++ presetup.dynlibs).zip (head.plugins ++ head.dynlibs) |>.map fun (lib, name) =>
+    (FilePath.mk name, name.startsWith toolchainDir || lib.recordsSourceReads)
   let newSetup : ModuleSetup := {setup with
     importArts
     dynlibs := head.dynlibs.map FilePath.mk
     plugins := head.plugins.map fun p => Lean.Plugin.ofFilePath (FilePath.mk p)
-    sourceWatchLibraries? := sourceWatchLibraries? libs actionNames}
+    sourceWatchLibraries? := sourceWatchLibraries? libs}
   let setupJson := (toJson newSetup).compress
   let srcRel := remoteSrcPath mod
   let oleanRel := remoteLibPath mod "olean"

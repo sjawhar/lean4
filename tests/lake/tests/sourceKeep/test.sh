@@ -549,9 +549,9 @@ removed_comment() {
 
 # Run a fixture hook after real Lean writes B's sidecars, before Lake reads them. A service compile has neither this
 # directory nor this environment: the wrapper names its programs by absolute path and runs the hook that
-# `$CASE/after-compile` names (`with_hook`).
+# `$CASE/after-compile` names (`with_hook`). `wrap_lean GITHASH` also answers `lean --githash` with GITHASH.
 wrap_lean() {
-  local sysroot
+  local githash=${1:-} sysroot
   sysroot=$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")
   export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$CASE/sysroot"
   # The service runs `$LAKE_REMOTE_EXEC_SYSROOT/bin/lean`, and `configure_remote` set that to the real sysroot.
@@ -560,8 +560,13 @@ wrap_lean() {
   ln -s "$sysroot/lib" "$LEAN_SYSROOT/lib"
   {
     printf '#!%s\n' "$(command -v bash)"
-    printf 'lean=%q python=%q hook=%q\n' "$sysroot/bin/lean" "$(command -v "$PYTHON")" "$CASE/after-compile"
+    printf 'lean=%q python=%q hook=%q githash=%q\n' \
+      "$sysroot/bin/lean" "$(command -v "$PYTHON")" "$CASE/after-compile" "$githash"
     cat <<'BASH'
+if [[ -n $githash && $# == 1 && $1 == --githash ]]; then
+  printf '%s\n' "$githash"
+  exit 0
+fi
 if [[ -f $hook ]]; then
   for arg in "$@"; do
     case "$arg" in
@@ -628,6 +633,21 @@ PY
   compare_fresh T.A
 }
 
+# A `lean` whose githash is not Lake's: the keep relexes an edit with the lexer linked into Lake, which is that `lean`'s
+# only for the same githash, so B compiles. The wrapper goes in before the seed, since Lake's traces name the githash.
+other_lean_githash() {
+  keep_fixture
+  wrap_lean ffffffffffffffffffffffffffffffffffffffff
+  seed T.A
+  replace_once T/B.lean '-- red' '-- tan'
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Built
+  check no_match_pat 'source keep: decision' "$CASE/edit.log"
+  check_answer 7
+  compare_fresh T.A
+}
+
 changed_mtime() {
   keep_fixture
   if [[ $OS == Windows_NT ]]; then
@@ -687,5 +707,6 @@ run_row K-18 k18
 run_row removed-comment removed_comment
 run_row added-import-provides imports_edit added
 run_stamp_row mismatched-mask mismatched_mask
+run_stamp_row other-lean-githash other_lean_githash
 run_row changed-mtime changed_mtime
 finish_rows
