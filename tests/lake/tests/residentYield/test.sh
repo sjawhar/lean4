@@ -347,9 +347,10 @@ def A.v : Nat := 2
 EOF
 }
 
-# The build's output less the jobs' times.
+# norm_out FILE: FILE without job times, with each job's position `[2/8]` as `[_/8]`, its lines sorted: jobs that run at
+# once finish in any order, in either build
 norm_out() {
-  sed -E 's/ \(([0-9]+ms|[0-9]+\.[0-9]s|[0-9]+s)\)$//' "$1"
+  sed -E -e 's/ \(([0-9]+ms|[0-9]+\.[0-9]s|[0-9]+s)\)$//' -e 's/\[[0-9]+\/([0-9]+)\]/[_\/\1]/g' "$1" | LC_ALL=C sort
 }
 
 case_buildCross() {

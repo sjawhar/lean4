@@ -1,6 +1,8 @@
 # Helpers of the tests of the resident Lake process (`resident*` directories). Source it after `../common.sh`.
 #
-# `resident_setup` gives the test a directory of its own under /tmp (`LAKE_RESIDENT_DIR`) and a client log: the run's
+# `resident_setup` gives the test a directory of its own under /tmp (`LAKE_RESIDENT_DIR`), which also holds the test's
+# own pod count and `pod.lock` (`LAKE_RESIDENT_POD_DIR`), so that tests that run at once do not count each other's
+# processes, and a client log: the run's
 # `LAKE_RESIDENT_LOG` where the run sets one, else `produced.resident.log` in the test directory. Where the run sets
 # `LAKE_RESIDENT=0`, `RESIDENT_OFF` is 1: each build then runs with the process off, `expect_resident` and
 # `expect_local` assert `reason: off`, and `resident_end` asserts that no record exists. The exit trap stops every
@@ -11,12 +13,20 @@ resident_setup() {
   RESIDENT_OFF=0
   if [ "${LAKE_RESIDENT:-}" = 0 ]; then RESIDENT_OFF=1; fi
   LAKE_RESIDENT_DIR=$(mktemp -d /tmp/lake-resident-test.XXXXXX)
-  export LAKE_RESIDENT_DIR
+  LAKE_RESIDENT_POD_DIR=$LAKE_RESIDENT_DIR
+  export LAKE_RESIDENT_DIR LAKE_RESIDENT_POD_DIR
   RLOG=${LAKE_RESIDENT_LOG:-$RESIDENT_TEST_DIR/produced.resident.log}
   export LAKE_RESIDENT_LOG=$RLOG
   RBUILDS=$(mktemp -d "${TMPDIR:-/tmp}/lake-resident-builds.XXXXXX")
   trap resident_cleanup EXIT
 }
+
+# The fixed root of the processes' secrets, which no setting moves and over which Lake's check sandbox mounts a tmpfs
+# after every bind (dispatch://LINUX-2856/comment/45ace1a5-8efd-44da-b369-0a85e0b13138).
+resident_secret_root() { printf '%s\n' "/tmp/lake-resident-$(id -u)/secrets"; }
+
+# The secret file of the process whose id is given.
+resident_secret() { printf '%s/%s\n' "$(resident_secret_root)" "$1"; }
 
 # The pids of the resident processes whose records are in the test's directory (or in the directory given).
 resident_pids() {
@@ -34,7 +44,8 @@ stop_residents() {
   [ -n "$pids" ] || return 0
   for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
   for i in $(seq 50); do
-    pids=$(for p in $pids; do kill -0 "$p" 2>/dev/null && echo "$p"; done)
+    # A process that has exited ends the loop with status 1, which `set -e` must not take for a failure
+    pids=$(for p in $pids; do if kill -0 "$p" 2>/dev/null; then echo "$p"; fi; done)
     [ -n "$pids" ] || return 0
     sleep 0.1
   done
@@ -101,10 +112,10 @@ rwait() {
   set -e
 }
 
-# The log line of client $1 (the last one with that clientPid), or nothing.
+# The end line of client $1 (the last one with that clientPid), or nothing. A start line (`phase: "start"`) is not one.
 rline() {
   [ -f "$RLOG" ] || return 0
-  jq -c --argjson p "$1" 'select(.clientPid == $p)' "$RLOG" 2>/dev/null | tail -n 1
+  jq -c --argjson p "$1" 'select(.clientPid == $p and .phase != "start")' "$RLOG" 2>/dev/null | tail -n 1
 }
 
 # Field $2 of client $1's log line (`null` where it has no line).

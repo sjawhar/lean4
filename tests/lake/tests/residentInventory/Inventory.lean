@@ -41,7 +41,7 @@ private def userName (name : Name) : Name :=
 -- src/Lean/Environment.lean, Environment.getModuleIdxFor?: use the defining module,
 -- not the declaration's namespace, so private and generated declarations also count.
 private def inLake (env : Environment) (name : Name) : Bool :=
-  (env.getModuleIdxFor? name).any fun i => `Lake.isPrefixOf env.header.moduleNames[i]!
+  (env.getModuleIdxFor? name).any fun i => (`Lake).isPrefixOf env.header.moduleNames[i]!
 
 private def lakeDecls (env : Environment) : Array (Name × ConstantInfo) :=
   env.constants.fold (init := #[]) fun decls name info =>

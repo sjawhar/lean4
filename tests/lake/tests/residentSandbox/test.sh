@@ -8,7 +8,8 @@ source ../resident-lib.sh
 # the cookie (`noCookie`, `wrongCookie`); Lake turns the process off in the sandbox of `lake check` and
 # `lake comparator`, where each sandboxed `lake build` gets one line, from the process outside (`checkSandbox`,
 # `fakeBwrap`); with `--inadvisably-no-sandbox` the build runs with the process on (`noSandbox`); a LAKE_RESIDENT_DIR
-# outside the paths the sandbox covers turns the process off (`dirCovered`).
+# outside the paths the sandbox covers turns the process off (`dirCovered`); each sandbox launch mounts a tmpfs over the
+# fixed root of the secrets after every other mount (`secretHidden`).
 
 # The process, its record and the sandbox are Linux's
 if [ "$UNAME" != Linux ]; then
@@ -87,11 +88,12 @@ show() {
   echo "--- line of client $RB_PID: $(rline "$RB_PID")"
 }
 
-# sel FILE FILTER [JQ ARGS]: the lines of the JSON lines file FILE that pass FILTER (none where FILE does not exist)
+# sel FILE FILTER [JQ ARGS]: the end lines of the JSON lines file FILE that pass FILTER (none where FILE does not
+# exist); start lines (`phase: "start"`) are left out
 sel() {
   local file=$1 filter=$2
   shift 2
-  if [ -f "$file" ]; then jq -c "$@" "select($filter)" "$file"; fi
+  if [ -f "$file" ]; then jq -c "$@" "select(.phase != \"start\" and ($filter))" "$file"; fi
 }
 
 # count FILE FILTER [JQ ARGS]: how many lines of FILE pass FILTER
@@ -214,7 +216,7 @@ if on; then
   port=$(jq -r '.port' "$rec")
   key=$(jq -r '.keyHash' "$rec")
   test_exp "$(jq -r '.workspace' "$rec")" = "$pws"
-  cookie_file=${rec%.json}.cookie
+  cookie_file=$(resident_secret "$(jq -r '.id' "$rec")")
   cookie=$(cat "$cookie_file")
   # The cookie is in no argument and in no environment variable of the process or of the shell that started it
   for q in "$p" "$(stat_field "$p" 4)"; do
@@ -315,6 +317,33 @@ test_exp "$(jq -r '.builderPid' <<<"$lines" | sort -u | wc -l)" = "$launches"
 test_exp "$(count "$RLOG" '.workspace == $w and .at >= $t0 and .clientPid != $c' \
   --arg w "$cws" --argjson t0 "$t0" --argjson c "$cpid")" = 0
 test_exp "$(count "$DEFAULT_DIR/clients.log" '.workspace == $w and .at >= $t0' --arg w "$cws" --argjson t0 "$t0")" = 0
+default_clean
+
+# --- secretHidden ---
+
+echo "# secretHidden: each sandbox launch mounts a tmpfs over the secrets' root after every other mount, so no bind shows it"
+cd "$WORK/comparator"
+MOUNT_DIR=$(mktemp -d "$WORK/bwrap-mounts.XXXXXX")
+# Lake starts the sandbox with an empty environment: builtins and absolute paths only. One mount log per launch.
+cat > "$WORK/record-bwrap.sh" <<EOF
+#!/bin/bash
+exec /usr/bin/env FAKE_BWRAP_MOUNT_LOG="$MOUNT_DIR/mounts.\$\$" "$HERE/../fake-bwrap.sh" "\$@"
+EOF
+chmod +x "$WORK/record-bwrap.sh"
+COMPARATOR_BWRAP="$WORK/record-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/secret.out" 2>&1 &
+rwait "$!"
+cat "$WORK/secret.out"
+test_exp "$RB_EXIT" = 0
+secret_mount="--tmpfs $(resident_secret_root)"
+nmounts=0
+for f in "$MOUNT_DIR"/mounts.*; do
+  [ -f "$f" ] || continue
+  nmounts=$((nmounts + 1))
+  echo "--- mounts of launch ${f##*.}:"; cat "$f"
+  test_exp "$(grep -cxF -- "$secret_mount" "$f")" = 1
+  test_exp "$(tail -n 1 "$f")" = "$secret_mount"
+done
+test_exp "$nmounts" -ge 1
 default_clean
 
 # --- noSandbox ---

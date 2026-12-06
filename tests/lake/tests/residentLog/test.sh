@@ -78,8 +78,8 @@ show() {
 # `resident`. The line is never on the client's output.
 check_line() {
   local pid=$1 ws=$2 args=$3 t0=$4 t1=$5 exit=${6:-$RB_EXIT} l n
-  n=$( (jq -c --argjson p "$pid" 'select(.clientPid == $p)' "$RLOG" 2>/dev/null || true) | wc -l)
-  [ "$n" = 1 ] || fail "client $pid wrote $n lines to $RLOG, not 1"
+  n=$( (jq -c --argjson p "$pid" 'select(.clientPid == $p and .phase != "start")' "$RLOG" 2>/dev/null || true) | wc -l)
+  [ "$n" = 1 ] || fail "client $pid wrote $n end lines to $RLOG, not 1"
   l=$(rline "$pid")
   jq -e --argjson pid "$pid" --arg ws "$ws" --argjson args "$args" --argjson t0 "$t0" --argjson t1 "$t1" \
     --argjson exit "$exit" '
@@ -322,7 +322,7 @@ test_exp "$crc" = 0
 match_text 'Your solution is okay!' "$WORK/comparator.out"
 launches=$(grep -cE 'UNSAFELY RUNNING exec ([^ ]*/)?lake build( |$)' "$WORK/comparator.out" || true)
 test_exp "$launches" -ge 1
-lines=$(jq -c --argjson p "$cpid" 'select(.clientPid == $p)' "$RLOG" 2>/dev/null || true)
+lines=$(jq -c --argjson p "$cpid" 'select(.clientPid == $p and .phase != "start")' "$RLOG" 2>/dev/null || true)
 echo "--- lines of lake comparator $cpid:"; echo "$lines"
 test_exp "$(grep -c . <<<"$lines" || true)" = "$launches"
 # The outer line says `sandbox` also with the process off (the architect's decision: sandbox takes precedence over off)
@@ -354,7 +354,10 @@ for bad in "$WORK/notadir/clients.log" /dev/full; do
     expect_resident "$RB_PID"
     test_exp "$bad_exit" = "$RB_EXIT"
     if [ "$target" = Broken ]; then test_exp "$bad_exit" != 0; fi
-    diff -u "$RB_OUT" "$bad_out" || fail "the client that could not write its line ($bad) printed another output"
+    # Job times such as `(97ms)` and the positions of jobs that run at once differ between two builds of one state
+    diff -u <(sed -E -e 's/\([0-9.]+m?s\)/(T)/g' -e 's/\[[0-9]+\/([0-9]+)\]/[_\/\1]/g' "$RB_OUT" | LC_ALL=C sort) \
+      <(sed -E -e 's/\([0-9.]+m?s\)/(T)/g' -e 's/\[[0-9]+\/([0-9]+)\]/[_\/\1]/g' "$bad_out" | LC_ALL=C sort) ||
+      fail "the client that could not write its line ($bad) printed another output"
     test_exp -z "$(rline "$bad_pid")"
   done
 done

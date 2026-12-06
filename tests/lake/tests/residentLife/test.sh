@@ -85,9 +85,11 @@ active_builder() {
   record=$(record_for)
   jq -er 'select(.state == "building") | .pid' "$record"
 }
+# files_gone PREFIX: the record, lock and exit status of `<dir>/<id>` and the process's secret are gone
 files_gone() {
   local ext
-  for ext in json cookie lock exit; do [ ! -e "$1.$ext" ] || return 1; done
+  for ext in json lock exit; do [ ! -e "$1.$ext" ] || return 1; done
+  [ ! -e "$(resident_secret "${1##*/}")" ]
 }
 assert_new() {
   expect_resident "$RB_PID"

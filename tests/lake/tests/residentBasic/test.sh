@@ -113,12 +113,13 @@ for n in sorted(os.listdir("/proc/self/fd"), key=int):
     print(n, flags)'
 }
 
-# norm FILE FROM TO: FILE with each FROM replaced by TO, and each job time such as `(1.2s)` or `(30ms)` by `(T)`
+# norm FILE FROM TO: FILE with each FROM replaced by TO, each job time such as `(1.2s)` or `(30ms)` by `(T)`, and each
+# job's position `[2/8]` by `[_/8]`, its lines sorted: jobs that run at once finish in any order, in either build
 norm() {
-  sed -E 's/\([0-9.]+m?s\)/(T)/g' "$1" | awk -v a="$2" -v b="$3" '{
+  sed -E -e 's/\([0-9.]+m?s\)/(T)/g' -e 's/\[[0-9]+\/([0-9]+)\]/[_\/\1]/g' "$1" | awk -v a="$2" -v b="$3" '{
     out = ""; s = $0
     while ((i = index(s, a)) > 0) { out = out substr(s, 1, i - 1) b; s = substr(s, i + length(a)) }
-    print out s }'
+    print out s }' | LC_ALL=C sort
 }
 
 # seta N: `Basic/A.lean` defines `a` as N, so the next build compiles it again
@@ -198,10 +199,15 @@ if on; then
     and (.port | type) == "number" and .port > 0 and .port < 65536
     and .state == "idle" and (.idleSince | type) == "number" and (.startedAt | type) == "number"
     and (.memory | type) == "object"' "$rec" >/dev/null || fail "the record lacks a field or has a wrong value"
-  cookie=${rec%.json}.cookie
-  test -f "$cookie" || fail "no cookie file $cookie"
+  cookie=$(resident_secret "$(jq -r '.id' "$rec")")
+  test -f "$cookie" || fail "no secret file $cookie"
   test_exp "$(stat -c %a "$cookie")" = 600
-  [[ $(cat "$cookie") =~ ^[0-9a-f]{64}$ ]] || fail "the cookie is not 64 hex characters"
+  test_exp "$(stat -c %a "$(resident_secret_root)")" = 700
+  [[ $(cat "$cookie") =~ ^[0-9a-f]{64}$ ]] || fail "the secret is not 64 hex characters"
+  # LAKE_RESIDENT_DIR and LAKE_RESIDENT_POD_DIR hold no secret
+  if grep -rlqF "$(cat "$cookie")" "$LAKE_RESIDENT_DIR" "$LAKE_RESIDENT_POD_DIR" 2>/dev/null; then
+    fail "the secret is in a file of LAKE_RESIDENT_DIR or LAKE_RESIDENT_POD_DIR"
+  fi
   test -f "${rec%.json}.lock" || fail "no lock file ${rec%.json}.lock"
   lock_held "${rec%.json}.lock" || fail "no process holds the lock ${rec%.json}.lock"
 else
