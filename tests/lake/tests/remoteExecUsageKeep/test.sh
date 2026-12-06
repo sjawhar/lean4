@@ -621,7 +621,8 @@ for arm in restored sent; do (
 
 # An archive restore marks B's readable trace, but an unused edit can restore the service compile
 # from the usage index without sending B. The archive-only cache leaves the service index untouched.
-# With no index entry, the same tree sends B rather than keeping the archive's outputs.
+# Given the cache from before that restore, minus its usage index, the same tree sends B rather than
+# keeping the archive's outputs, though the cache can still restore their records.
 (
   seed="$W/archive-index-seed"
   tree="$W/archive-index"
@@ -646,6 +647,8 @@ assert trace['fromArchive'] is True and trace.get('remote') is None, trace
 PY
   unused_edit "$tree"
   cp -r "$tree" "$W/archive-index-sent"
+  cp -r "$LAKE_CACHE_DIR" "$W/archive-sent-cache"
+  rm -rf "$W/archive-sent-cache/usage-index"
   remote_build archive-index-restored "$tree" -v T.B
   test_cmd_eq T.A run_targets archive-index-restored
   test_cmd_eq $'executed T.A\nkept T.B' remote_results archive-index-restored
