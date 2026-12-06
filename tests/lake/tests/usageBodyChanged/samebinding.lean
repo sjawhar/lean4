@@ -31,12 +31,13 @@ structure Body where
   indirectIds : Thunk (Array ModuleUsage.Digest)
   kernelLows : Thunk (Array UInt32)
 
-/-- The body of the binding `imp`, the only read of a body field of a binding in this file: before F1 the fields of
-`imp` itself; F1's commit makes this read `UsageImport.body`. -/
-def bodyOf (imp : UsageImport) : JobM Body :=
+/-- The body of the binding `imp` as `UsageImport.body` gives it, the only read of a body field of a binding in this
+file. -/
+def bodyOf (imp : UsageImport) : JobM Body := do
+  let body ← imp.body
   return {
-    own := imp.own, provides := imp.provides, indirect := imp.indirect, specKeys := imp.specKeys
-    providedIds := imp.providedIds, indirectIds := imp.indirectIds, kernelLows := imp.kernelLows
+    own := body.own, provides := body.provides, indirect := body.indirect, specKeys := body.specKeys
+    providedIds := body.providedIds, indirectIds := body.indirectIds, kernelLows := body.kernelLows
   }
 
 /-- Whether `a` and `b` hold the same body, their tables forced. -/

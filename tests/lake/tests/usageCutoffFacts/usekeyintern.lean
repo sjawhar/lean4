@@ -5,7 +5,8 @@ import Lean.Util.ModuleUsage.Basic
 `FromJson UsageImport`, which keeps each distinct name and prefix of a parse once (`Lake.intern`), gives what a decoder
 that does not share names gives (`refImport`): on the `importer` of every `.usekey` named on the command line, and on
 generated importers whose names share prefixes and have number components; and on each of those with one field or two
-fields removed, the same error. In what it gives, equal names, and equal prefixes of names, are one object.
+fields removed, the same error. What it gives holds its body parsed (`deferred` evaluated), and in its head and body,
+equal names, and equal prefixes of names, are one object.
 -/
 open Lean Lake ModuleUsage
 
@@ -20,30 +21,35 @@ def refImport (j : Json) : Except String UsageImport := do
     closure := ← j.getObjValAs? Digest "closure"
     importedClosures := (← j.getObjValAs? (Array (SidecarName × Digest)) "importedClosures").map
       fun (n, d) => (n.name, d)
-    own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
     providesDigest := ← j.getObjValAs? Digest "providesDigest"
-    provides
-    indirect
-    providedIds := .mk fun _ => providedIds provides
-    indirectIds := .mk fun _ => indirect.map resolvedId
-    kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
-    specKeys := specKeys.map fun (d, n) => (d, n.name)
+    deferred := .pure <| .ok {
+      own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
+      provides
+      indirect
+      providedIds := .mk fun _ => providedIds provides
+      indirectIds := .mk fun _ => indirect.map resolvedId
+      kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
+      specKeys := specKeys.map fun (d, n) => (d, n.name)
+    }
   }
 
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
-    a.own.toList == b.own.toList && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys
+    a.providesDigest == b.providesDigest &&
+    match a.deferred.get, b.deferred.get with
+    | .ok x, .ok y =>
+      x.own.toList == y.own.toList && x.provides == y.provides && x.indirect == y.indirect && x.specKeys == y.specKeys
+    | _, _ => false
 
 def sameResult : Except String UsageImport → Except String UsageImport → Bool
   | .ok a, .ok b => sameImport a b
   | .error e, .error f => e == f
   | _, _ => false
 
-/-- Every name of `u`, and each of its prefixes. -/
-def allNames (u : UsageImport) : Array Name := Id.run do
-  let top := u.provides.1 ++ u.provides.2 ++ (u.own.toList.map (·.1)).toArray ++ u.indirect ++
-    u.specKeys.map (·.2) ++ u.importedClosures.map (·.1)
+/-- Every name of `u` and of its body `b`, and each of its prefixes. -/
+def allNames (u : UsageImport) (b : UsageImportBody) : Array Name := Id.run do
+  let top := b.provides.1 ++ b.provides.2 ++ (b.own.toList.map (·.1)).toArray ++ b.indirect ++
+    b.specKeys.map (·.2) ++ u.importedClosures.map (·.1)
   let mut out := #[]
   for n in top do
     let mut m := n
@@ -164,7 +170,8 @@ public def main (args : List String) : IO UInt32 := do
   for (what, fields) in objects do
     match fromJson? (α := UsageImport) (Json.mkObj fields) with
     | .ok u =>
-      let ns := allNames u
+      let .ok b := u.deferred.get | IO.eprintln s!"failed: the importer read from {what} has no body"; return 1
+      let ns := allNames u b
       unless shared ns do
         IO.eprintln s!"failed: equal names of {what} are not one object"
         return 1

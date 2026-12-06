@@ -304,8 +304,10 @@ public structure BuildContext extends BuildConfig, Context where
   (`Lean.ModuleUsage.Digest.ofBytes`) of the contents it was parsed from and the stamp of the file those contents were
   read from (`Lean.ModuleUsage.readFileStamped`), if it stands for them. Another process may rewrite a sidecar during
   the build (e.g., a build of another workspace that requires the same path dependency), so a cached parse serves
-  only a read of the same contents, or a file whose current stamp is the recorded one. Sharded by the path's hash, and
-  persistent, as `kernelProviders` is.
+  only a read of the same contents, or a file whose current stamp is the recorded one. An entry holds what the read
+  kept of its parse (`Lake.SidecarKept`): of a `.usekey`, all but the body of its importer, in whose place it holds the
+  key's bytes until a check reads that body (`Lake.UsageImport.body`); of a module-system file's `.usage`, the parse.
+  Sharded by the path's hash, and persistent, as `kernelProviders` is.
   -/
   sidecarCache : Shards 1024
     (Lean.PHashMap FilePath (Option Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest × Dynamic))
@@ -337,10 +339,11 @@ public structure BuildContext extends BuildConfig, Context where
   What this build first read of each imported module's usage-cutoff sidecars, keyed by the module's `.usage`, as a
   `Lake.UsageView` (`Lake.freezeUsageView`): an entry is added once and never replaced, so a view can be older
   than the files when another process rewrote them since. Only the usage index's pre-filter reads views, and it only
-  rejects: a check that accepts reads the files again. Concurrent jobs share it, so the maps are persistent, as
-  `KernelProviders`' are: a shared hash map is never updated in place, so each view added would copy its shard's
-  whole bucket array. Sharded by the path's hash: each read or fill of a view (`usageView?`, `freezeUsageView`) takes
-  only the mutex of its path's shard.
+  rejects: a check that accepts reads the files again. A view's binding is the one that the read kept
+  (`Lake.SidecarKept`), with a key's bytes in the place of its body until a check reads it. Concurrent jobs share it,
+  so the maps are persistent, as `KernelProviders`' are: a shared hash map is never updated in place, so each view
+  added would copy its shard's whole bucket array. Sharded by the path's hash: each read or fill of a view
+  (`usageView?`, `freezeUsageView`) takes only the mutex of its path's shard.
   -/
   usageViews : Shards 1024 (Lean.PHashMap FilePath Dynamic)
   /-- What this build's usage-cutoff checks read of their closures (`UsageFacts`). -/
