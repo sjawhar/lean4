@@ -3,37 +3,28 @@ source ../common.sh
 ./clean.sh
 
 # Each case gives the same verdicts, rebuilt modules, service requests and exit status with service mode's
-# outputs-stamp check (LINUX-2854) as without it; only the result name `stamp` (vs `local-cache`) differs. Each
-# observation is a line `NAME exit=<status> runs=<run targets> results=<module:result,...>` of `work/observed.txt`,
-# with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one without it compare equal.
-# The cases: modules that need a service record (without one under the usage cutoff, from an archive), outputs that
-# the check must not take as they are (removed, copied, replaced, no cache mapping, `--rehash`, `-o`, kept), `.olean`
-# bytes changed in place under an intact, removed or other `.hash` file, with a matching stamp record and without one,
-# and `--no-build`, which stamps nothing.
+# outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
+# line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
+# `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
+# without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
+# archive), outputs that the check must not take as they are (removed, copied, replaced, no cache mapping, `--rehash`,
+# `-o`, kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under
+# an intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record
+# and without one, and `--no-build`, which stamps nothing.
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
 OBSERVED="$W/observed.txt"
 OTHER_HASH=0123456789abcdef
 
-inode() { ls -i "$1" | awk '{ print $1 }'; }
 # same_mtime A B: A and B have the same modification time, to the nanosecond
 same_mtime() {
   "$PYTHON" -c 'import os, sys; a, b = (os.stat(p).st_mtime_ns for p in sys.argv[1:]); sys.exit(a != b)' "$1" "$2"
 }
-# olean_entry OLEAN: the Lake cache's entry of OLEAN, which its `.hash` file names
-olean_entry() { echo "$LAKE_CACHE_DIR/artifacts/$(cat "$1.hash").olean"; }
 # lines LABEL RULES: build LABEL has one line for each module, and each follows RULES (lines_check.py)
 lines() { check_lines "$W/$1.jsonl" --modules T.A,T.B --expect "$2"; }
 # stamping: whether the Lake under test stamps outputs in service mode (STAMPING, set below)
 stamping() { [ "$STAMPING" = 1 ]; }
-# drop_stamp MOD: removes MOD's record from $T's outputs stamp, if the file exists; then MOD has no record
-drop_stamp() {
-  if [ -e "$T/.lake/build/outputs.stamps" ]; then
-    test_cmd lean --run "$STAMPS_LEAN" del "$T/.lake/build/outputs.stamps" "$1"
-  fi
-  test_cmd_fails stamp_of "$T" "$1"
-}
 
 # new_case NAME: a new tree $W/NAME (`T`) with the new Lake cache $W/NAME.cache, filled through the service (build
 # NAME-fill) and built again with no change (NAME-settle), after which a stamping Lake has a stamp that matches. The
@@ -47,18 +38,19 @@ new_case() {
 }
 
 # observe NAME [ARGS...]: one build NAME of T.B in $T with ARGS, whatever its exit status; prints the line
-# `NAME exit=<status> runs=<runs> results=<results>` and appends it to $OBSERVED. OBS is the line, OBS_EXIT, OBS_RUNS
-# and OBS_RESULTS its parts
+# `NAME exit=<status> runs=<runs> requests=<requests> results=<results>` and appends it to $OBSERVED. OBS is the line
+# without its requests, OBS_EXIT, OBS_RUNS and OBS_RESULTS its parts
 observe() {
-  local name=$1
+  local name=$1 line
   shift
   OBS_EXIT=0
   build "$name" "$T" "$@" || OBS_EXIT=$?
   OBS_RUNS=$(runs "$name")
   OBS_RESULTS=$(results "$name")
   OBS="$name exit=$OBS_EXIT runs=$OBS_RUNS results=$OBS_RESULTS"
-  echo "observed: $OBS"
-  echo "$OBS" >> "$OBSERVED"
+  line="$name exit=$OBS_EXIT runs=$OBS_RUNS requests=$(requests "$name") results=$OBS_RESULTS"
+  echo "observed: $line"
+  echo "$line" >> "$OBSERVED"
 }
 # note NAME TEXT: appends the line `NAME TEXT` to $OBSERVED
 note() {
@@ -91,6 +83,9 @@ expect_results() {
 expect_raw() {
   if stamping; then test_exp "$(results "${OBS%% *}" raw)" = "$1"; fi
 }
+# not_stamp MOD...: with a stamping Lake, each MOD has a line in the last observation's log, and none is `stamp`: the
+# check did not take MOD
+not_stamp() { local IFS='|'; if stamping; then check_lines "$W/${OBS%% *}.jsonl" --expect "$*:result!=stamp"; fi; }
 
 # make_variant NAME [VAR=VALUE...]: the package with `T.A`'s `s := "bbbb"` in $W/NAME, built through the service with
 # the settings VAR=VALUE; its `T/A.olean`, which the in-place cases write into the fixture's, is copied to
@@ -163,6 +158,7 @@ expect_results T.A:cached,T.B:cached T.A:cached,T.B:executed T.A:executed,T.B:ca
 new_case deleted
 test_cmd rm -f "$T/$OUT/A.olean"
 observe deleted
+not_stamp T.A
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 
 # A copy with one link
@@ -173,14 +169,16 @@ test_cmd rm -f "$f"
 test_cmd mv "$W/one-link.olean" "$f"
 test_exp "$(stat_ch "$f")" -eq 1
 observe one-link
+not_stamp T.A
 expect_runs 0 -
 
-# The cache's entry itself, with a new modification time
+# The cache's entry itself, with a new modification time, which the check takes on its cache-entry branch
 new_case mtime-entry
 f="$T/$OUT/A.olean"
 test_exp "$(inode "$f")" = "$(inode "$(olean_entry "$f")")"
 test_cmd touch "$f"
 observe mtime-entry
+expect_raw 'T.A:stamp,T.B:stamp'
 expect_runs 0 -
 
 # A copy with the same bytes and a second link, with a new modification time
@@ -193,22 +191,26 @@ test_cmd mv "$W/mtime-other.olean" "$f"
 test_cmd touch "$f"
 test_exp "$(inode "$f")" != "$(inode "$(olean_entry "$f")")"
 observe mtime-other
+not_stamp T.A
 expect_runs 0 -
 
 # No cache mapping
 new_case no-mapping
 test_cmd rm -rf "$LAKE_CACHE_DIR/outputs"
 observe no-mapping
+not_stamp T.A T.B
 expect_runs 0 -
 
 # `--rehash`
 new_case rehash
 observe rehash --rehash
+not_stamp T.A T.B
 expect_runs 0 -
 
 # A build that records its outputs (`-o`)
 new_case outputs
 observe outputs -o "$T/out.jsonl"
+not_stamp T.A T.B
 expect_runs 0 -
 
 # Outputs that a kept-module check accepted (their trace has `kf`), built as K-15 of remoteExecUsageKeep builds them:
@@ -232,8 +234,10 @@ kept_a '2 - 2'
 match_text 'Checked T.B' "$W/kept-checked.out"
 test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
 LAKE_USAGE_CUTOFF=1 observe kept
+not_stamp T.B
 test_exp "$OBS_EXIT" = 0
 LAKE_USAGE_CUTOFF=1 observe kept-again
+not_stamp T.B
 test_exp "$OBS_EXIT" = 0
 
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
@@ -292,16 +296,18 @@ inplace() {
 }
 
 # `.olean` bytes changed in place. Under an intact `.hash` file the outputs replay with the hashes it holds; when it is
-# removed or holds another hash, the importer compiles again
+# removed or holds another hash, the importer compiles again. The build after it, with no change, runs nothing: a
+# stamp recorded with a `.hash` file that does not hold the trace's hash would show there
 for branch in stamp entry; do
   inplace "inplace-intact-$branch" intact "$branch"
   expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-  inplace "inplace-missing-$branch" missing "$branch"
-  expect_runs 0 T.B
-  expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
-  inplace "inplace-other-$branch" other "$branch"
-  expect_runs 0 T.B
-  expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+  for how in missing other; do
+    inplace "inplace-$how-$branch" "$how" "$branch"
+    expect_runs 0 T.B
+    expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+    observe "inplace-$how-$branch-again"
+    expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+  done
 done
 # The same with the usage cutoff on, which may keep a stale `T.B` (`kept`, no run) instead of compiling it: where the
 # importer is stale, only the exit status is checked here, and `observed.txt` keeps the observation for the comparison
@@ -311,6 +317,8 @@ LAKE_USAGE_CUTOFF=1 inplace inplace-intact-stamp-usage intact stamp "$W/variant-
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 for how in missing other; do
   LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
+  test_exp "$OBS_EXIT" = 0
+  LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
   test_exp "$OBS_EXIT" = 0
 done
 
