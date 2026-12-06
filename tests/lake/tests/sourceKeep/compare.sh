@@ -7,6 +7,8 @@ export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
 export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG
 BASELINE=${SOURCE_KEEP_BASELINE:-0}
+# `SOURCE_KEEP_SERVICE=1` runs every row through the fake build service, with `LAKE_REMOTE_EXEC_LAZY` as set.
+SERVICE=${SOURCE_KEEP_SERVICE:-0}
 PYTHON=${PYTHON:-python3}
 REMOTE_DIR="$SOURCE_KEEP_DIR/../remoteExec"
 LIB=.lake/build/lib/lean/T
@@ -30,6 +32,7 @@ run_row() {
     mkdir -p "$CASE/pkg/T"
     cd "$CASE/pkg"
     export LAKE_CACHE_DIR="$CASE/cache"
+    if [[ $SERVICE == 1 ]]; then configure_remote; fi
     printf 'name = "test"\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
     "$@"
     if ((FAILED)); then echo "FAIL $ROW"; exit 1; fi
@@ -62,6 +65,35 @@ check() {
     FAILED=1
   fi
 }
+
+# For a row whose fixture acts on the local compile. The service compiles elsewhere.
+local_row() {
+  if [[ $SERVICE == 1 ]]; then
+    echo "SKIP $ROW in service mode: $1"
+    exit 0
+  fi
+}
+
+# With lazy service outputs, fetches every output the service holds for the tree's traced modules (`lake pack` reads
+# them all), so that a comparison reads their bytes.
+fetch_held() {
+  [[ -n ${LAKE_REMOTE_EXEC:-} ]] || return 0
+  case ${LAKE_REMOTE_EXEC_LAZY:-} in
+    1|y|yes|t|true|on) ;;
+    *) return 0 ;;
+  esac
+  lake_out pack "$CASE/held.tgz" && rm -f -- "$CASE/held.tgz"
+}
+
+# The clean build's own Lake cache and, in service mode, its own action cache, which has no result of the edits.
+fresh_env() {
+  export LAKE_CACHE_DIR="$CASE/fresh-cache" LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+  if [[ -n ${LAKE_REMOTE_EXEC:-} ]]; then export FAKE_CAS="$CASE/fresh-cas" FAKE_LOG="$CASE/fresh.requests"; fi
+}
+
+fresh_build() { ( fresh_env; lake_out build "$@" ); }
+
+fresh_fetch_held() { ( fresh_env; fetch_held ); }
 
 seed() {
   lake_out build -v "$@"
@@ -168,19 +200,22 @@ repeat_import_cutoff() {
   local edit=$1
   shift
   local mod=$1 build=.lake/build kept="$CASE/kept" fresh="$CASE/fresh"
-  local history log cache=$LAKE_CACHE_DIR incremental_action clean_action retained_importer=
+  local history log incremental_action clean_action retained_importer=
   "$edit"
   for history in incremental clean; do
     log="$CASE/repeat-$history.log"
     if [[ $history == clean ]]; then
+      check fetch_held
       mv -- "$build" "$kept"
       mv -- "$fresh" "$build"
-      cache="$CASE/fresh-cache"
+      check fresh_build -v "$@"
+    else
+      check lake_out build -v "$@"
     fi
-    LAKE_CACHE_DIR="$cache" check lake_out build -v "$@"
     cp produced.out "$log"
     check match_pat 'Built T\.B([ :()]|$)' "$log"
   done
+  check fresh_fetch_held
   incremental_action=$(import_cutoff_action "$CASE/repeat-incremental.log" "$mod") || incremental_action=
   clean_action=$(import_cutoff_action "$CASE/repeat-clean.log" "$mod") || clean_action=
   check test -n "$incremental_action"
@@ -210,11 +245,10 @@ compare_fresh() {
   if [[ $incremental == 0 && -f Check.lean ]]; then
     if ! observe "$CASE/edit.obs"; then cat "$CASE/edit.obs"; check false; fi
   fi
-  if [[ -d $build ]]; then mv -- "$build" "$kept"; else mkdir "$kept"; fi
-  ( export LAKE_CACHE_DIR="$CASE/fresh-cache" LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
-    lake_out build -v "$@"
-  ) || clean=$?
+  if [[ -d $build ]]; then check fetch_held; mv -- "$build" "$kept"; else mkdir "$kept"; fi
+  fresh_build -v "$@" || clean=$?
   cp produced.out "$CASE/fresh.log"
+  if [[ -d $build ]]; then check fresh_fetch_held; fi
   if [[ -f $LIB/B.trace ]]; then cp "$LIB/B.trace" "$CASE/clean.trace"; fi
   if [[ $clean == 0 && -f Check.lean ]]; then
     if ! observe "$CASE/fresh.obs"; then cat "$CASE/fresh.obs"; check false; fi
@@ -241,7 +275,7 @@ compare_fresh() {
   if [[ -d $build ]]; then mv -- "$build" "$CASE/fresh"; fi
   mv -- "$kept" "$build"
   if [[ -n $retained_importer ]]; then repeat_import_cutoff "$repeat_edit" "$@"; fi
-  rm -rf -- "$CASE/fresh" "$CASE/fresh-cache"
+  rm -rf -- "$CASE/fresh" "$CASE/fresh-cache" "$CASE/fresh-cas"
 }
 
 compare_outputs() {
@@ -330,3 +364,5 @@ service_skip() {
   fi
   exit 0
 }
+
+if [[ $SERVICE == 1 && ! -f $REMOTE_DIR/fake_lean_remote.py ]]; then service_skip; fi

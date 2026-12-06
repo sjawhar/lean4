@@ -511,6 +511,39 @@ test_cmd_eq $'lib/lean/T/A.ilean\nlib/lean/T/B.ilean\nlib/lean/T/C.ilean' materi
 files_match "$W/seed" "$W/serve" T.A:ilean T.B:ilean T.C:ilean
 for mod in "${chain[@]}"; do held_only "$W/serve" "$mod" ilean; done
 
+# A5 (LINUX-2676): the source keep of a module whose `.olean`, `.usage` and `.resolved` the service holds, its records
+# in the layout before packs (a `.usekey` of their own). A writable cache makes the keep save its records.
+# keep-reads.txt names each read of those outputs on the keep's path and the fetch before it.
+if [ "$OS" != Windows_NT ]; then (
+  export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
+  export LAKE_CACHE_DIR="$W/keep-reads-cache"
+  tree="$W/keep-reads"
+  stem="$tree/$OUT/B"
+  make_chain "$tree"
+  echo '-- red' >> "$tree/T/B.lean"
+  remote_build keep-reads-seed "$tree" T.C
+  usepack_part "$stem.usepack" k > "$stem.usekey"
+  rm -f -- "$stem.usepack" "$stem.olean" "$stem.olean.hash"
+  for ext in olean usage resolved; do test_exp ! -e "$stem.$ext"; done
+  sed_i 's/^-- red$/-- tan/' "$tree/T/B.lean"
+  LAKE_ARTIFACT_CACHE=true remote_build keep-reads "$tree" -v T.C
+  match_text 'source keep: decision T.B kept' "$W/keep-reads.out"
+  test_cmd_eq 'kept T.B' remote_results keep-reads kept
+  no_match_pat '^T\.(B|C)!?$' <(module_runs keep-reads)
+  held_only "$tree" T.B olean usage resolved
+  mapping="$LAKE_CACHE_DIR/outputs/cutoff/$(dep_hash "$stem.trace").json"
+  while read -r reader ext fetch; do
+    echo "? $reader reads $ext after the fetch of $fetch"
+    match_pat "^lib/lean/T/B\\.$ext\$" <(materialized keep-reads)
+    if [ "$reader" = Module.cacheUsageRecords ]; then
+      if [ "$ext" = usage ]; then part=u; else part=v; fi
+      descr=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["data"][sys.argv[2]])' \
+        "$mapping" "$part")
+      test_cmd cmp "$LAKE_CACHE_DIR/artifacts/$descr" "$stem.$ext"
+    fi
+  done < <(grep -v '^#' keep-reads.txt)
+); fi
+
 # S-1/S-2/S-3: the sandbox drops the bridge environment. With no sandbox the
 # child replays eagerly, so the exporter sees files without another module run.
 if [ "$UNAME" = Linux ]; then

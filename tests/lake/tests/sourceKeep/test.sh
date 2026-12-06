@@ -362,6 +362,7 @@ PY
 }
 
 k17() {
+  local_row 'the race gate runs in the directory of the local compile'
   keep_fixture
   # Keep coordination out of Lean's usage records: each compile calls the same IO routine.
   cat > race-gate.sh <<'BASH'
@@ -470,6 +471,7 @@ BASH
 }
 
 mismatched_mask() {
+  local_row 'it wraps the local lean'
   keep_fixture
   wrap_lean
   # Change only Lean's recorded mask before Lake binds the actual .usage bytes to the key.
@@ -513,6 +515,7 @@ PY
 }
 
 changed_mtime() {
+  local_row 'the compile rewrites its source in the package directory'
   keep_fixture
   if [[ $OS == Windows_NT ]]; then
     # Lean cannot run the shell wrapper as an executable on Windows.

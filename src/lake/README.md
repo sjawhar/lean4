@@ -838,6 +838,8 @@ To see the source decision, first build with `LAKE_USAGE_CUTOFF=1 lake build`. E
 
 For an eligible module, Lake also prints `no-record` when it can parse a stale saved trace but the trace lacks a usable source hash or a local input hash. A malformed `source` or `localHash` field invalidates the trace. Lake prints no source decision under `--no-build` or when the trace is missing or invalid. It also prints none when there is no source stamp or when the saved hashes show that the source or local inputs are unchanged.
 
+With `LAKE_REMOTE_EXEC_LAZY=1`, the check first fetches each file it reads that the service still holds: the module's `.olean`, `.usage` and `.resolved`, and the outputs of its imports. If the service does not answer when Lake fetches the module's own files, the reason is `the build service did not answer`, and Lake builds the module.
+
 ## Building and Running Lake from the Source
 
 If you already have a Lean installation with `lake` packaged with it, you can build a new `lake` by just running `lake build`.

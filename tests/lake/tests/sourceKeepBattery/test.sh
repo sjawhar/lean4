@@ -173,6 +173,7 @@ header_reader() {
 
 metadata_reader() {
   local accessor=$1
+  local_row "the compile reads its source file's time, which the service's copy does not keep"
   fixture s
   cat > T/B.lean <<'LEAN'
 -- red
@@ -200,6 +201,7 @@ LEAN
 }
 
 realpath_reader() {
+  local_row 'the compile resolves a link in the directory of the local compile'
   local size
   # The watch must identify the resolved file, not just the path passed to Lean.
   fixture s

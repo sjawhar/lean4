@@ -61,7 +61,7 @@ service_edit() {
   # Read the complete list: duplicates and unexpected importer actions fail.
   check test_cmd_eq "$expected" run_targets edit
   # Rebuild through the same service route, but not through the fake's action cache.
-  LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$CASE/fresh.requests" FAKE_CAS="$CASE/fresh-cas" compare_fresh T.A
+  LAKE_REMOTE_EXEC=grpc://fake:1 compare_fresh T.A
 }
 
 run_stamp_row SR-1 service_edit cached

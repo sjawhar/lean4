@@ -3007,9 +3007,16 @@ A malformed `source` or `localHash` field invalidates the trace. Lake logs no so
 or invalid, or under `--no-build`.
 Returns `none` when outputs are not kept, under `--no-build`, and when the file system gives no stamp of the source
 (Windows), which leaves no way to tell the file the decision read from one written over it.
+
+With lazy service outputs (`LAKE_REMOTE_EXEC_LAZY`), `held?` is the saved trace's service record, whose `.olean` the
+caller fetched. The keep then fetches the rest of what it reads that the service holds before it reads it: the
+`.usage` and `.resolved` files that a `.usekey` file names when no pack holds the records (with `replay?`), and the
+import outputs the usage verdict reads (`fetchImportOutputs`). `keepOutputs?` keeps the outputs still held. A failed
+fetch gives the reason `the build service did not answer`.
 -/
 def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
-    (depTrace : BuildTrace) (cacheWith? : Option Bool) (hashes : ContentHashes) (line? : Option ModuleLine) :
+    (depTrace : BuildTrace) (cacheWith? : Option Bool) (hashes : ContentHashes) (line? : Option ModuleLine)
+    (held? : Option RemoteExec.Record := none) (replay? : Option (RemoteExec.Record → BlobReplay) := none) :
     JobM (Option ModuleOutputArtifacts) := do
   if System.Platform.isWindows || (← getNoBuild) then return none
   let some stamp := presetup.srcStamp? | return none
@@ -3052,14 +3059,21 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     let text := (← IO.FS.readFile presetup.srcFile).crlfToLf
     ModuleLine.checkKeptSource line? mod presetup (some text)
     unless (← sameFile) do throwThe String "source changed during the check"
+    if let some record := held? then
+      -- A pack holds every record it reads; a `.usekey` file names a `.usage` and `.resolved` file
+      if !(← mod.usepackFile.pathExists) && (← mod.usekeyFile.pathExists) then
+        unless (← mod.fetchRecordedOutputs? record #["usage", "resolved"] (some descrs)
+            (replay? := replay?.map fun replay _ => replay record)) do
+          throwThe String "the build service did not answer"
     let records ← ExceptT.mk <| mod.sourceRecords oldLocal data.depHash text
     let setup ← mkModuleSetup mod presetup
+    if held?.isSome then fetchImportOutputs setup.importArts (readUsage := true)
     match ← mod.usageVerdict presetup setup.importArts hashes (sourceKeepLocalHash? := some oldLocal) with
     | .upToDate => pure ()
     | .recheck => throwThe String "recheck"
     | .compile reason => throwThe String s!"imports changed: {reason}"
     let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile (some descrs) cacheWith?
-        (records := false)
+        (records := false) (remote? := held?)
       | throwThe String "its outputs are not what its trace describes"
     ModuleLine.checkKeptSource line? mod presetup
     unless (← sameFile) do throwThe String "source changed during the check"
@@ -3120,7 +3134,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   if cacheWith? == some true then
     if let some descrs := savedTrace.moduleOutputDescrs? then
       mod.restoreMissingSidecars data.depHash descrs.olean.hash
-  if let some arts ← mod.sourceKeep? presetup savedTrace depTrace cacheWith? hashes line? then
+  if let some arts ← mod.sourceKeep? presetup savedTrace depTrace cacheWith? hashes line?
+      (held? := if env.remoteExec?.any (·.lazy) then remote? else none) (replay? := replay?) then
     return .kept arts data.remote?
   let setup ← mkModuleSetup mod presetup
   fetchImportOutputs setup.importArts (readUsage := true)
