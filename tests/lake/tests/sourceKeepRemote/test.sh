@@ -5,6 +5,13 @@ if [[ ! -f $REMOTE_DIR/usage-cutoff.sh ]]; then service_skip; fi
 source "$REMOTE_DIR/usage-cutoff.sh"
 export LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
 
+# The `run` targets but #28's LakeHash actions (`<module>:hashes`), which hash held outputs and compile nothing.
+compile_targets() {
+  local targets
+  targets=$(run_targets "$1") || return
+  grep -v ':hashes$' <<< "$targets" || [[ $? == 1 ]]
+}
+
 service_edit() {
   local edit=$1 targets
   W="$CASE"
@@ -58,8 +65,8 @@ service_edit() {
       check match_pat 'lake: usage cutoff: .*; .*[, ]1 kept($|[^[:alnum:]])' "$CASE/edit.log"
       check match_text 'B-log: seven' "$CASE/edit.log" ;;
   esac
-  # Read the complete list: duplicates and unexpected importer actions fail.
-  check test_cmd_eq "$expected" run_targets edit
+  # Read the complete list of compiles: duplicates and unexpected importer compiles fail.
+  check test_cmd_eq "$expected" compile_targets edit
   # Rebuild through the same service route, but not through the fake's action cache.
   LAKE_REMOTE_EXEC=grpc://fake:1 compare_fresh T.A
 }

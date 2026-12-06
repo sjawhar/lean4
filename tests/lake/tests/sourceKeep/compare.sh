@@ -74,14 +74,19 @@ local_row() {
   fi
 }
 
+# Whether the build service holds outputs until a reader needs them (`LAKE_REMOTE_EXEC_LAZY`).
+lazy_service() {
+  [[ -n ${LAKE_REMOTE_EXEC:-} ]] || return 1
+  case $(printf '%s' "${LAKE_REMOTE_EXEC_LAZY:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]') in
+    1|y|yes|t|true|on) ;;
+    *) return 1 ;;
+  esac
+}
+
 # With lazy service outputs, fetches every output the service holds for the tree's traced modules (`lake pack` reads
 # them all), so that a comparison reads their bytes.
 fetch_held() {
-  [[ -n ${LAKE_REMOTE_EXEC:-} ]] || return 0
-  case $(printf '%s' "${LAKE_REMOTE_EXEC_LAZY:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]') in
-    1|y|yes|t|true|on) ;;
-    *) return 0 ;;
-  esac
+  lazy_service || return 0
   lake_out pack "$CASE/held.tgz" && rm -f -- "$CASE/held.tgz"
 }
 
@@ -99,7 +104,18 @@ seed() {
   lake_out build -v "$@"
   cp produced.out "$CASE/seed.log"
   match_text 'Built T.B' "$CASE/seed.log"
-  test -s "$LIB/B.olean"
+  if lazy_service && [[ ! -e $LIB/B.olean ]]; then
+    # The service still holds B's `.olean` when no reader needed it (with no usage cutoff). As `held_only`
+    # (../remoteExec/lazy.sh) checks, B's trace then records it as a service output and the tree has no copy.
+    test ! -e "$LIB/B.olean.hash"
+    "$PYTHON" - "$LIB/B.trace" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    assert json.load(f)['remote']['outputs']['olean']['digest'], sys.argv[1]
+PY
+  else
+    test -s "$LIB/B.olean"
+  fi
 }
 
 build_edit() {

@@ -290,10 +290,25 @@ if got != want:
 PY
 }
 
+# Prints the setup of B's last compile: Lake's file for a local compile, else the `setup.json` of the service's last
+# `run` of B, which names each library by its path in the action.
+b_setup() {
+  if [[ -z ${LAKE_REMOTE_EXEC:-} ]]; then
+    cat .lake/build/ir/T/B.setup.json
+    return
+  fi
+  "$PYTHON" - "$FAKE_LOG" <<'PY'
+import json, sys
+runs = [r['params'] for r in map(json.loads, open(sys.argv[1]))
+        if r.get('method') == 'run' and r['params']['target'] == 'T.B']
+print(next(f['contents'] for f in runs[-1]['files'] if f['rel'] == 'setup.json'))
+PY
+}
+
 # Every row exercises a precompiled library across a library boundary, not a module-local dynlib.
 # The lean and inline rows use only Lake's built-in facets; the other rows link a custom C object.
 precompiled_import() {
-  local linkage=$1 size features
+  local linkage=$1 size features native
   if [[ $linkage == inline ]]; then
     features=$("$LAKE" env lean --features)
     if [[ $features == *LLVM* ]]; then
@@ -413,23 +428,29 @@ def s : UInt32 := 1
 -- red
 set_option interpreter.prefer_native true in
 #eval do
-  let _ ← IO.FS.realPath "Native.lean"
+  let _ ← IO.FS.realPath "NATIVE_LEAN"
   IO.println s!"native increment: {Native.increment s}"
 LEAN
+  # By absolute path: the service compiles in a directory of its own. `cygpath -m` leaves no `\` to escape in Lean.
+  native=$PWD/Native.lean
+  if [[ $OS == Windows_NT ]]; then native=$(cygpath -m "$native"); fi
+  replace_once T/B.lean NATIVE_LEAN "$native"
   size=$(wc -c < T/B.lean)
   if [[ $linkage == lean || $linkage == inline ]]; then
     LAKE_USAGE_CUTOFF=0 lake_out build -v T.A
     match_text 'Built T.B' produced.out
     match_text 'native increment: 2' produced.out
-    setup_watch .lake/build/ir/T/B.setup.json all
+    b_setup > "$CASE/B.setup.json"
+    setup_watch "$CASE/B.setup.json" all
   fi
   seed T.A
-  match_text "test_Native.$SHARED_LIB_EXT" .lake/build/ir/T/B.setup.json
+  b_setup > "$CASE/B.setup.json"
+  match_text "test_Native.$SHARED_LIB_EXT" "$CASE/B.setup.json"
   match_text 'native increment: 2' "$CASE/seed.log"
   if [[ $linkage == lean || $linkage == inline ]]; then
-    check setup_watch .lake/build/ir/T/B.setup.json all
+    check setup_watch "$CASE/B.setup.json" all
   else
-    check setup_watch .lake/build/ir/T/B.setup.json without-native
+    check setup_watch "$CASE/B.setup.json" without-native
   fi
   replace_once T/B.lean '-- red' '-- tan'
   test "$(wc -c < T/B.lean)" = "$size"
