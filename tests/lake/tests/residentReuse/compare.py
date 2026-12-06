@@ -70,15 +70,16 @@ def equal(label, left, right):
 
 
 def main():
-    live, reference, live_log, reference_log, *extra = sys.argv[1:]
+    live, reference, live_log, reference_log, *flags = sys.argv[1:]
+    assert set(flags) <= {"--service", "--failed"}, flags
     live_jobs, reference_jobs = jobs(live_log), jobs(reference_log)
     assert live_jobs, "parity parsed no job verdicts"
     equal("job captions and verdicts", live_jobs, reference_jobs)
     live_outputs, reference_outputs = outputs(live), outputs(reference)
-    assert live_outputs, "parity compared no output artifacts"
+    # Lake clears a module's outputs before it compiles it, so a failed build (`--failed`) can leave none.
+    assert live_outputs or "--failed" in flags, "parity compared no output artifacts"
     equal("output paths and SHA-256s", live_outputs, reference_outputs)
-    if extra:
-        assert extra == ["--service"], extra
+    if "--service" in flags:
         equal("LAKE_REMOTE_EXEC_LOG lines less times", service(Path(live) / "remote.jsonl"),
               service(Path(reference) / "remote.jsonl"))
     print(f"parity: {sum(live_jobs.values())} job verdicts, {len(live_outputs)} output SHA-256s")

@@ -105,7 +105,8 @@ compare_build() {
     [ "$(rfield "$reference_pid" keptModules)" = 0 ] || fail "$CASE: reference kept a graph"
     [ "$(builder_of "$reference_pid")" != "$LIVE_BUILDER" ] || fail "$CASE: reference used live process"
   fi
-  if [ "$SERVICE" = 1 ]; then extra=(--service); fi
+  if [ "$SERVICE" = 1 ]; then extra+=(--service); fi
+  if [ "$expected" != 0 ]; then extra+=(--failed); fi
   test_cmd "$PYTHON" "$TEST_DIR/compare.py" "$LIVE" "$reference" "$live_out" "$RB_OUT" "${extra[@]}"
   # Keep the original process for the next probe, without leaving idle reference processes.
   if [ "$RESIDENT_OFF" != 1 ]; then
@@ -181,7 +182,8 @@ no_match_text 'source file was modified during the build' "$LAST_LIVE_OUT"
 
 new_case dynlibRemoved
 prime Pre
-dynlib=$LIVE/.lake/build/lib/lean/native_Pre_A.$SHARED_LIB_EXT
+# A module dynlib is named after the package (`resident_reuse`, with `_` escaped as `__`) and the module
+dynlib=$LIVE/.lake/build/lib/lean/resident__reuse_Pre_A.$SHARED_LIB_EXT
 test_exp -s "$dynlib"
 rm "$dynlib"
 compare_build 0 Pre
