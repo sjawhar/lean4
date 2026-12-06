@@ -3,7 +3,7 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# R6: the local build runs LAKE_REMOTE_EXEC_CC as the fake does, with only PATH=$LAKE_REMOTE_EXEC_PATH. The importer's
+# The local build runs LAKE_REMOTE_EXEC_CC as the fake does, with only PATH=$LAKE_REMOTE_EXEC_PATH. The importer's
 # input hash includes the shared library's bytes, and CI's Nix `cc` wrapper links other bytes under the test's environment.
 LAKE_REMOTE_EXEC_CC=$(command -v cc)
 export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin

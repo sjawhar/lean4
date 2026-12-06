@@ -22,7 +22,7 @@ def b : Nat := a + 2
 LEAN
 }
 
-# R1: A can only compile after Lake parsed B's imports. The replacement for B
+# A can only compile after Lake parsed B's imports. The replacement for B
 # restores B's first source during its own elaboration, before Lake checks it.
 make_import_race() {
   local tree=$1 cp_cmd restore_args

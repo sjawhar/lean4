@@ -11,7 +11,7 @@ same_actions() {
   test_cmd diff -u <(sort "$left") <(sort "$right")
 }
 
-# N-1: the keep switch does not change either action in two cold builds.
+# The keep switch does not change either action in two cold builds.
 (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   for mode in on off; do
@@ -24,7 +24,7 @@ same_actions() {
   done
   same_actions switch-on switch-off
 
-  # N-2: the unused edit sends B with the keep off, but still writes every pack part.
+  # The unused edit sends B with the keep off, but still writes every pack part.
   unused_edit "$W/switch-off"
   remote_build edited "$W/switch-off" T.B
   test_cmd_eq $'T.A\nT.B' run_targets edited
@@ -32,7 +32,7 @@ same_actions() {
   usepack_alone "$W/switch-off/$OUT/B"
   for part in k u v; do usepack_has "$W/switch-off/$OUT/B.usepack" "$part"; done
 
-  # N-7: unchanged inputs replay a keep-on compile with either switch value. A
+  # Unchanged inputs replay a keep-on compile with either switch value. A
   # fresh tree with keep off also restores the same outputs by input hash.
   export FAKE_CAS="$W/switch-on-cas" LAKE_CACHE_DIR="$W/switch-on-cache"
   make_chain "$W/switched-fresh"
@@ -46,7 +46,7 @@ same_actions() {
   done
 )
 
-# N-3: the same index candidate that answers the changed input with keep on
+# The same index candidate that answers the changed input with keep on
 # must not answer it with keep off. Use separate copies of the seed cache.
 (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -69,7 +69,7 @@ same_actions() {
   no_match_text 'usage index: restored' "$W/index-false.out"
 )
 
-# N-4: a local build cannot keep B across an unused edit either.
+# A local build cannot keep B across an unused edit either.
 make_chain "$W/local"
 build_at local-seed "$W/local" T.B
 unused_edit "$W/local"
@@ -77,7 +77,7 @@ LAKE_USAGE_CUTOFF_KEEP=false build_at local-off "$W/local" -v T.B
 match_text 'Built T.B' "$W/local-off.out"
 no_match_text 'Replayed T.B' "$W/local-off.out"
 
-# N-5: the used edit triggers a check only when keep is on.
+# The used edit triggers a check only when keep is on.
 for mode in true false; do
   tree="$W/check-$mode"
   make_recheck "$tree"
@@ -92,7 +92,7 @@ match_text 'Built T.B' "$W/check-false.out"
 no_match_text 'Checked T.B' "$W/check-false.out"
 test_exp ! -e "$W/check-false.log"
 
-# N-6: unset and true keep B. An invalid value stops even the opening hello.
+# Unset and true keep B. An invalid value stops even the opening hello.
 for mode in unset true; do (
   tree="$W/keep-$mode"
   export FAKE_CAS="$W/keep-$mode-cas"
@@ -111,7 +111,7 @@ match_text 'LAKE_USAGE_CUTOFF_KEEP' "$W/invalid.out"
 test_exp ! -e "$W/invalid.requests"
 test_exp ! -e "$W/invalid/$OUT/A.olean"
 
-# N-8: with the cutoff off, keep off gives the same actions as R5 (keep unset).
+# With the cutoff off, keep off gives the same actions as keep unset.
 for mode in unset false; do (
   tree="$W/cutoff-off-$mode"
   export LAKE_USAGE_CUTOFF=0 FAKE_CAS="$W/cutoff-off-$mode-cas"
