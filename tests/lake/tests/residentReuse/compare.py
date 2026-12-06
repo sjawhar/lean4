@@ -44,7 +44,8 @@ def outputs(root):
         rel = path.relative_to(build).as_posix()
         if ARTIFACT.search(rel):
             result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-        elif not (rel.endswith((".trace", ".hash", ".stamps", ".setup.json", ".irsetup.json", ".rsp"))):
+        elif not (rel.endswith((".trace", ".hash", ".stamps", ".stamps.lock", ".setup.json", ".irsetup.json",
+                                ".rsp"))):
             raise AssertionError(f"unclassified build file: {path}")
     return result
 
