@@ -581,6 +581,19 @@ importee with `kept` and without it (`readImportUsage?`) both take it, so that a
 sidecars once. -/
 public abbrev SidecarRead := LoggedRun (Option (FilePath × Option (Option ModuleUsage.Digest × UsageImport × Bool)))
 
+/-- A file with its recorded stamp and its pack, kept for the build's stamp sweeps (`observedSince`). -/
+public structure ObservedFile where
+  path : FilePath
+  stamp : ModuleUsage.FileStamp
+  /-- The pack of the record named by `path`, or `none` for a non-record path. -/
+  pack? : Option FilePath
+  deriving Inhabited
+
+/-- A file and its stamp, with its pack computed once from `path` alone, without file access
+(`UsagePack.recordPack?`). -/
+public def ObservedFile.ofPath (path : FilePath) (stamp : ModuleUsage.FileStamp) : ObservedFile :=
+  {path, stamp, pack? := UsagePack.recordPack? path}
+
 /--
 What a decision's read of an importee found (`readImports`), kept for the build's later decisions
 (`BuildContext.usageFacts`): the importer-side sidecar read (`readImportSidecars?`) of the importee whose `.olean` is
@@ -589,7 +602,8 @@ What a decision's read of an importee found (`readImports`), kept for the build'
 from reads that logged nothing, threw nothing and stood for their bytes (settled stamps), so a later read of the same
 files under the same stamps computes the same values and logs nothing. A decision takes it only if each of its files
 has its stamp now (`bindFacts`). What every decision that takes it derives from these fields is computed once, when the
-record is made (`ImportFact.make`): its files with their stamps, its binding of each kind and its `.usage` path.
+record is made (`ImportFact.make`): its files with their stamps and their packs, its binding of each kind and its
+`.usage` path.
 -/
 public structure ImportFact where
   olean : FilePath
@@ -601,7 +615,7 @@ public structure ImportFact where
   /-- When a check of this build last saw every file of the record with the recorded stamp (`observedSince`). -/
   observed : ModuleUsage.ObservedAt
   /-- The files of the record with the stamps it was read under: `sidecar`, and the `.olean` if `olean?` is some. -/
-  files : Array (FilePath × ModuleUsage.FileStamp)
+  files : Array ObservedFile
   /-- The binding with `kept` that `readImportUsage?` computes from `read?` (`ImportFact.bindingOf`). -/
   keptBinding : Option (Option (FilePath × UsageImport))
   /-- The binding without `kept`, likewise. -/
@@ -611,13 +625,13 @@ public structure ImportFact where
   deriving TypeName
 
 /-- The hashes of a `module` file's artifacts (`paths`, its `ImportArtifacts.toArrays` flattened, its `.olean` first)
-that a decision's `modsysHash` read, each with the stamp it was read under (`files` pairs the two), kept for the
+that a decision's `modsysHash` read, each with the stamp it was read under and its pack (`files`), kept for the
 build's later decisions as `ImportFact`s are. -/
 public structure ArtsFact where
   paths : Array FilePath
   stamps : Array ModuleUsage.FileStamp
   digests : Array ModuleUsage.Digest
-  files : Array (FilePath × ModuleUsage.FileStamp) := paths.zip stamps
+  files : Array ObservedFile := paths.zipWith ObservedFile.ofPath stamps
   /-- As `ImportFact.observed`. -/
   observed : ModuleUsage.ObservedAt
   deriving TypeName
@@ -944,12 +958,11 @@ public def publishFacts [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (b : Fact
     artsTaken := s.artsTaken + b.artsTaken, artsRead := s.artsRead + b.artsRead
   } : BaseIO Unit)
 
-/-- Whether the file at `path` has the stamp `stamp` now, all of its fields (`Lean.ModuleUsage.FileStamp`'s `BEq`). A
-usage-cutoff record's path (`UsagePack.Part.ofSidecar?`) stands for the file it is read from (`UsagePack.sidecarStamp`).
--/
-def stampIs (path : FilePath) (stamp : ModuleUsage.FileStamp) : BaseIO Bool := do
-  match ← (UsagePack.sidecarStamp path).toBaseIO with
-  | .ok (some s) => return s == stamp
+/-- Whether the file has its recorded stamp now, comparing every field (`Lean.ModuleUsage.FileStamp`'s `BEq`).
+A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`). -/
+def stampIs (file : ObservedFile) : BaseIO Bool := do
+  match ← (UsagePack.stampVia file.path file.pack?).toBaseIO with
+  | .ok (some s) => return s == file.stamp
   | _ => return false
 
 /--
@@ -961,11 +974,11 @@ then raised `observed` to a reading it took before that sweep, and that reading 
 the whole sweep matched). A reading of another process or an earlier build is never in `observed`, which only this
 build's checks make and raise.
 -/
-public def observedSince (observed : ModuleUsage.ObservedAt) (files : Array (FilePath × ModuleUsage.FileStamp))
+public def observedSince (observed : ModuleUsage.ObservedAt) (files : Array ObservedFile)
     (t0 t : UInt64) : BaseIO Bool := do
   if ← observed.after t0 then return true
-  for (p, s) in files do
-    unless ← stampIs p s do return false
+  for file in files do
+    unless ← stampIs file do return false
   observed.raise t
   return true
 
@@ -1181,7 +1194,8 @@ def ImportFact.bindingOf (olean : FilePath) (read? : Option (Option ModuleUsage.
 
 /-- A new record (`ImportFact`) of the read `read?` of the importee whose `.olean` is `olean` from the bytes of
 `sidecar` under `stamp`, with what every decision that takes it derives from those (`ImportFact.bindingOf` of each
-kind, the files with their stamps, the `.usage` path), and an observation reading of 0 (`observedSince`). -/
+kind, the files with their stamps and their packs, the `.usage` path), and an observation reading of 0
+(`observedSince`). -/
 public def ImportFact.make (olean : FilePath) (modsys : Bool) (sidecar : FilePath) (stamp : ModuleUsage.FileStamp)
     (read? : Option (Option ModuleUsage.Digest × UsageImport × Bool))
     (olean? : Option (ModuleUsage.FileStamp × ModuleUsage.Digest)) : BaseIO ImportFact :=
@@ -1189,8 +1203,8 @@ public def ImportFact.make (olean : FilePath) (modsys : Bool) (sidecar : FilePat
     olean, modsys, sidecar, stamp, read?, olean?
     observed := ← ModuleUsage.ObservedAt.new
     files := match olean? with
-      | some (s, _) => #[(sidecar, stamp), (olean, s)]
-      | none => #[(sidecar, stamp)]
+      | some (s, _) => #[.ofPath sidecar stamp, .ofPath olean s]
+      | none => #[.ofPath sidecar stamp]
     keptBinding := ImportFact.bindingOf olean read? olean? true
     plainBinding := ImportFact.bindingOf olean read? olean? false
     usageFile := olean.withExtension "usage"

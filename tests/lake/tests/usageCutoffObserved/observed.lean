@@ -19,7 +19,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
   IO.FS.writeFile b "b"
   let some sa ← fileStamp a | throw <| IO.userError "no stamp"
   let some sb ← fileStamp b | throw <| IO.userError "no stamp"
-  let files := #[(a, sa), (b, sb)]
+  let files := #[ObservedFile.ofPath a sa, ObservedFile.ofPath b sb]
   -- a record's builder publishes no reading: no check's start is before 0
   let o ← ObservedAt.new
   check (!(← o.after 0)) "a new record has no reading"
