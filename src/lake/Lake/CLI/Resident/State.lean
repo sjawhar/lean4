@@ -124,8 +124,6 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.importEnvCache, .kept "the imported environments of Lean's and Lake's own modules, which do \
     not change while the process runs; the process drops any other after each load \
     (`forgetWorkspaceImportEnvs`)"),
-  (`Lake.graphHook, .kept "set once, at the process's start: each build begins its own part of the \
-    kept build graph from it (`Lake.Resident.Graph`)"),
   (`Lake.buildSlots, .reset),
   (`Lake.lentSlotWaits, .reset),
   (`Lake.CacheToken.cached, .reset),
@@ -258,8 +256,7 @@ public def facetClass : Array (Name × FacetClass) := #[
   (`module.dynlib, .check)
 ]
 
-/-- Each field of `Lake.BuildConfig`, with its parent `LogConfig`'s. The kept build graph compares the
-`derived` fields (`derivedView` in `Lake.CLI.Resident.Graph`), which must name the same fields. -/
+/-- Each field of `Lake.BuildConfig`, with its parent `LogConfig`'s. -/
 public def buildConfigFields : Array (Name × FieldClass) := #[
   (`failLv, .buildOnly),
   (`outLv, .buildOnly),
@@ -281,8 +278,7 @@ public def buildConfigFields : Array (Name × FieldClass) := #[
 
 /--
 Each field of `Lake.Env`. The resident process compares the `load` fields (`envLoadView` in
-`Lake.CLI.Resident.Server`), and the kept build graph the `derived` fields (`derivedView` in
-`Lake.CLI.Resident.Graph`), which must name the same fields.
+`Lake.CLI.Resident.Server`), which must name the same fields.
 -/
 public def lakeEnvFields : Array (Name × FieldClass) := #[
   (`lake, .load),
@@ -294,7 +290,7 @@ public def lakeEnvFields : Array (Name × FieldClass) := #[
   (`noCache, .load),
   (`enableArtifactCache?, .buildOnly),
   (`restoreAllArtifacts?, .buildOnly),
-  (`usageCutoff, .derived),
+  (`usageCutoff, .buildOnly),
   (`usageCutoffKeep, .buildOnly),
   (`usageCutoffReadTasks?, .buildOnly),
   (`logUsageCutoffRecords, .buildOnly),
