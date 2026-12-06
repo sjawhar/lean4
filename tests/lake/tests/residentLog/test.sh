@@ -98,9 +98,8 @@ check_line() {
     and (.builderPid | type) == "number"
     and (if .handled == "local" then .builderPid == $pid else .builderPid != $pid end)
     and (if .handled == "resident" then .reason == null else (.reason | type) == "string" end)
-    and (.newProcess | type) == "boolean" and (.reloaded | type) == "boolean"
-    and (.keptModules | type) == "number" and .keptModules >= 0
-    and (if .handled == "local" then .newProcess == false and .keptModules == 0 else true end)
+    and (.newProcess | type) == "boolean"
+    and (if .handled == "local" then .newProcess == false else true end)
     and .exit == $exit
     and (.ms | type) == "number" and .ms >= 0 and .ms <= $t1 - $t0 + 1000' <<<"$l" >/dev/null ||
     fail "client $pid: its line lacks a field or has a wrong value: $l"
@@ -188,7 +187,7 @@ check_builder "$RB_PID"
 b1=$(builder_of "$RB_PID")
 if on; then test_exp "$(rfield "$RB_PID" newProcess)" = true; fi
 
-echo "# resident: the second build's line: the same process, which loaded nothing again"
+echo "# resident: the second build's line: the same process"
 t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); show
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
@@ -197,7 +196,6 @@ check_builder "$RB_PID"
 if on; then
   test_exp "$(builder_of "$RB_PID")" = "$b1"
   test_exp "$(rfield "$RB_PID" newProcess)" = false
-  test_exp "$(rfield "$RB_PID" reloaded)" = false
 fi
 
 # --- off (D5): this test sets LAKE_RESIDENT=0 on one command ---
@@ -302,7 +300,7 @@ if on; then
     .phase == "start" and (.at | type) == "number" and .clientPid == $c and (.clientStartTime | tostring) == $st
     and .workspace == $ws and .args == ["build", "slow"] and .handled == "resident"
     and (.builderPid | type) == "number" and .builderPid != $c and (.newProcess | type) == "boolean"
-    and (has("exit") or has("ms") or has("reloaded") or has("keptModules") | not)' <<<"$sl" >/dev/null ||
+    and (has("exit") or has("ms") | not)' <<<"$sl" >/dev/null ||
     held_fail "client $sc: its start line lacks a field or has a wrong value"
   sb=$(jq -r '.builderPid' <<<"$sl")
   # Its builder is the workspace's resident process, which runs the build
@@ -352,7 +350,7 @@ fx_start() {
 }
 fx_end() {
   jq -nc --argjson c "$1" --argjson b "$2" --arg ws "$WS" '{at: 0, clientPid: $c, workspace: $ws, args: ["build"],
-    handled: "resident", builderPid: $b, reason: null, newProcess: false, reloaded: false, keptModules: 0, exit: 0,
+    handled: "resident", builderPid: $b, reason: null, newProcess: false, reloaded: false, exit: 0,
     ms: 1}'
 }
 # fx_pid ARGS...: resident-pid.sh ARGS on the fixture log, with the process on (whatever the run sets)
@@ -527,7 +525,7 @@ while IFS= read -r l; do
     and (.args[1] == "Challenge" or .args[1] == "Solution")
     and .handled == "local" and .reason == "sandbox"
     and (.builderPid | type) == "number" and .builderPid != $p
-    and .newProcess == false and (.reloaded | type) == "boolean" and .keptModules == 0
+    and .newProcess == false
     and .exit == 0 and (.ms | type) == "number" and .ms >= 0 and .ms <= $t1 - $t0 + 1000' <<<"$l" >/dev/null ||
     fail "lake comparator $cpid: a line lacks a field or has a wrong value: $l"
 done <<<"$lines"

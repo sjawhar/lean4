@@ -1,12 +1,11 @@
 module
 
 import Lean
-import Lake.Config.FacetConfig
 import Lake.CLI.Resident.State
 
 /-!
-LINUX-2856: inventories Lake's process state, module facets, exits, process spawns,
-and the fields whose changes invalidate a resident workspace or its build graph.
+LINUX-2856: inventories Lake's process state and the types of the state it keeps, exits, process
+spawns, and the `Lake.Env` fields whose changes invalidate a resident workspace.
 -/
 
 public section
@@ -62,6 +61,50 @@ private def sameNames (label : String) (actual listed : Array Name) : IO Unit :=
     check (listed.contains name) s!"{label}: missing table entry {name}"
   IO.println s!"residentInventory {label}: {actual.size} entries"
 
+-- src/lake/Lake/Build/Job/Basic.lean and Store.lean: the types whose values are a build's jobs or results.
+private def buildResultTypes : Array Name :=
+  #[`Lake.Job, `Lake.JobTask, `Lake.OpaqueJob, `Lake.OpaqueJobTask, `Lake.JobResult, `Lake.BuildStore]
+
+-- The constants of a type but those under a function type: a function field holds a capture, which
+-- the plan reviews apart from the values that a holder keeps.
+private partial def typeConsts (e : Expr) (acc : Array Name) : Array Name :=
+  match e with
+  | .const name _ => acc.push name
+  | .app f a => typeConsts a (typeConsts f acc)
+  | .lam _ t b _ => typeConsts b (typeConsts t acc)
+  | .letE _ t v b _ => typeConsts b (typeConsts v (typeConsts t acc))
+  | .mdata _ b | .proj _ _ b => typeConsts b acc
+  | _ => acc
+
+-- src/Lean/Declaration.lean, ConstructorVal: the binder types of a constructor, its fields among them.
+private partial def binderTypes (type : Expr) (acc : Array Expr) : Array Expr :=
+  match type with
+  | .forallE _ d b _ => binderTypes b (acc.push d)
+  | _ => acc
+
+-- Whether a value of `type` can hold a build's job or result: `type` names one of `buildResultTypes`,
+-- itself or through the fields of a Lake inductive type or the body of a Lake type definition.
+private def holdsBuildResult (env : Environment) (type : Expr) : Bool := Id.run do
+  let mut todo := typeConsts type #[]
+  let mut seen : Lean.NameSet := {}
+  while !todo.isEmpty do
+    let name := todo.back!
+    todo := todo.pop
+    if seen.contains name then continue
+    seen := seen.insert name
+    if buildResultTypes.contains (userName name) then return true
+    unless inLake env name do continue
+    match env.find? name with
+    | some (.inductInfo info) =>
+      for ctor in info.ctors do
+        if let some (.ctorInfo c) := env.find? ctor then
+          for field in binderTypes c.type #[] do
+            todo := typeConsts field todo
+    | some info =>
+      if let some value := info.value? (allowOpaque := true) then todo := typeConsts value todo
+    | none => pure ()
+  return false
+
 private def state (env : Environment) (decls : Array (Name × ConstantInfo))
     (table : Array (Name × Lake.Resident.StateClass)) : IO Unit := do
   -- src/Lean/Compiler/InitAttr.lean, builtinInitAttr and isIOUnitBuiltinInitFn:
@@ -69,10 +112,18 @@ private def state (env : Environment) (decls : Array (Name × ConstantInfo))
   let actual := decls.filterMap fun (name, _) =>
     if (builtinInitAttr.getParam? env name).isSome then some (userName name) else none
   check (actual.contains `Lake.buildLockHandle) "state: failed to discover a known builtin initializer"
+  -- A build context holds its jobs through a field of a type definition (`registeredJobs : JobQueue`)
+  check (holdsBuildResult env (.const `Lake.BuildContext [])) "state: the type scan misses a build context's jobs"
   for (name, cls) in table do
     match cls with
     | .reset => pure ()
-    | .kept why => check (!why.trimAscii.copy.isEmpty) s!"state: {name} is kept without a reason"
+    | .kept why =>
+      check (!why.trimAscii.copy.isEmpty) s!"state: {name} is kept without a reason"
+      -- A holder of a build's jobs, store or results must be reset when the build ends, never kept
+      if let some (_, info) := decls.find? (userName ·.1 == name) then
+        IO.println s!"residentInventory state: kept {name} : {info.type}"
+        check (!holdsBuildResult env info.type)
+          s!"state: {name} is kept, but its type holds a build's jobs or results"
   sameNames "state" actual (table.map (·.1))
 
 -- src/Lean/Declaration.lean, ConstantInfo.value? (allowOpaque := true), and
@@ -96,36 +147,15 @@ private def spawns (decls : Array (Name × ConstantInfo)) (table : Array (Name �
     if references info #[`IO.Process.spawn, `IO.Process.output, `IO.Process.run] then
       check (userName name == `Lake.spawnProc) s!"spawns: {userName name} bypasses Lake.spawnProc"
 
--- Facet names are `Lake.Module.facetKind ++ <name>` (src/lake/Lake/Build/Data.lean, builtin_facet).
-private def facets (all : Lake.FacetConfigMap) (moduleOnly : Lake.DNameMap Lake.ModuleFacetConfig)
-    (table : Array (Name × Lake.Resident.FacetClass)) : IO Unit := do
-  let kinds := all.foldl (init := #[]) fun kinds name cfg => kinds.push (name, cfg.kind)
-  let actual := kinds.filterMap fun (name, kind) => if kind == `module then some name else none
-  let moduleNames := moduleOnly.foldl (init := #[]) fun names name _ => names.push name
-  sameNames "module facet registry" moduleNames actual
-  sameNames "facets" actual (table.map (·.1))
-  for (name, cls) in table do
-    match cls with
-    | .check => pure ()
-    | .derived =>
-      let some (_, kind) := kinds.find? (·.1 == name)
-        | throw <| IO.userError s!"facets: unknown kept facet {name}"
-      check (kind == `module) s!"facets: keeps a non-module facet {name}"
-  -- These three depend only on module.input; residentReuse's Count probe requests all three.
-  for name in #[`module.lean, `module.header, `module.imports] do
-    let derived := table.any fun (n, cls) => n == name && cls matches .derived
-    check derived s!"facets: expected derived facet {name}"
-
 private def fields (env : Environment) (label structName : Name)
     (table : Array (Name × Lake.Resident.FieldClass)) : IO Unit := do
-  -- src/Lean/Structure.lean, getStructureFieldsFlattened: short field names, including
-  -- inherited LogConfig fields, excluding the synthetic toLogConfig subobject projection.
+  -- src/Lean/Structure.lean, getStructureFieldsFlattened: the short field names, inherited ones included.
   let some _ := getStructureInfo? env structName
     | throw <| IO.userError s!"{label}: structure metadata is missing"
   let actual := getStructureFieldsFlattened env structName false
   for (_, cls) in table do
     match cls with
-    | .load | .derived | .buildOnly => pure ()
+    | .load | .buildOnly => pure ()
   sameNames label.toString actual (table.map (·.1))
 
 end ResidentInventory
@@ -135,14 +165,9 @@ def main : IO Unit := do
   let env ← importModules scanned {}
   let decls := lakeDecls env
   state env decls (← evalIn (Array (Name × Lake.Resident.StateClass)) env `Lake.Resident.processState)
-  facets (← evalIn Lake.FacetConfigMap env `Lake.initFacetConfigs)
-    (← evalIn (Lake.DNameMap Lake.ModuleFacetConfig) env `Lake.Module.initFacetConfigs)
-    (← evalIn (Array (Name × Lake.Resident.FacetClass)) env `Lake.Resident.facetClass)
   sites "exits" decls #[`IO.Process.exit, `IO.Process.forceExit, `Lake.exitProcess]
     (← evalIn (Array (Name × String)) env `Lake.Resident.exitSites)
   spawns decls (← evalIn (Array (Name × String)) env `Lake.Resident.spawnSites)
-  fields env `buildConfig `Lake.BuildConfig
-    (← evalIn (Array (Name × Lake.Resident.FieldClass)) env `Lake.Resident.buildConfigFields)
   fields env `lakeEnv `Lake.Env
     (← evalIn (Array (Name × Lake.Resident.FieldClass)) env `Lake.Resident.lakeEnvFields)
 

@@ -1652,11 +1652,15 @@ def runLake (args : List String) (oneShot : Bool)
     (resident? : Option Resident.BuildHooks := none) : BaseIO ExitCode :=
   try inline <| (lake).run args oneShot resident? finally shutdownRemote
 
-/-- Runs `lake resident` (`config`, or `serve --id <id>`). -/
+/-- Runs `lake resident` (`config`, `status`, or `serve --id <id>`). -/
 def runResident : List String → BaseIO ExitCode
 | ["config"] => do
   for line in ← Resident.configLines do
     discard <| (IO.println line).toBaseIO
+  return 0
+| ["status"] => do
+  let some (jobResults, storeEntries) ← Resident.status | return 1
+  discard <| (IO.println s!"jobResults={jobResults} storeEntries={storeEntries}").toBaseIO
   return 0
 | ["serve", "--id", id] => do
   paceTaskPool

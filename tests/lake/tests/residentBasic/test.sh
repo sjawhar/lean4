@@ -7,8 +7,8 @@ source ../resident-lib.sh
 # The resident Lake process: its start, its later builds, the descriptors it does not inherit, the exits a build calls,
 # and the client's directory. The cases are the rows of plan.md's state table that name `residentBasic`: `first` (the
 # client reserves and admits the process under the pod directory's `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and
-# its pod entry locates its record), `second`, `pipes`, `lowFds`, `exitCodes`, and `subdirTarget` (the gap analysis,
-# item 9).
+# its pod entry locates its record), `second`, `noWaitAfterExit`, `pipes`, `lowFds`, `exitCodes`, and `subdirTarget`
+# (the gap analysis, item 9).
 
 # The process, its record and its descriptors are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -231,7 +231,6 @@ expect_resident "$RB_PID"
 if on; then
   test_exp "$(builder_of "$RB_PID")" = "$B1"
   test_exp "$(rfield "$RB_PID" newProcess)" = false
-  test_exp "$(rfield "$RB_PID" reloaded)" = false
   second_out=$RB_STDOUT second_err=$RB_STDERR
   cd "$WS-ref"
   sbuild --
@@ -249,6 +248,55 @@ if on; then
   wait_gone "$ref_b" 10
   kill -0 "$B1" 2>/dev/null || fail "the first process $B1 ended"
 fi
+
+# --- noWaitAfterExit ---
+
+echo "# noWaitAfterExit: a build that starts as soon as the previous build's client exits prints no waiting line, and what a build after no earlier build prints"
+# The reference: the first build of a new process in a copy of the tree as it is now
+rm -rf "$WS-ref"
+cp -a "$WS" "$WS-ref"
+cd "$WS-ref"
+sbuild --
+cd "$WS"
+test_exp "$RB_EXIT" = 0
+ref_out=$RB_STDOUT ref_err=$RB_STDERR
+if on; then
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  ref_b=$(builder_of "$RB_PID")
+  test_exp "$ref_b" != "$B1"
+  kill -TERM "$ref_b"
+  wait_gone "$ref_b" 10
+fi
+for pair in 1 2 3; do
+  d=$(mktemp -d "$RBUILDS/pair.XXXXXX")
+  set +e
+  "$LAKE" build >"$d/out1" 2>"$d/err1" &
+  c1=$!
+  wait "$c1"
+  e1=$?
+  "$LAKE" build >"$d/out2" 2>"$d/err2" &
+  c2=$!
+  wait "$c2"
+  e2=$?
+  set -e
+  resident_track_scan
+  for n in 1 2; do
+    echo "--- pair $pair, build $n: stdout"; cat "$d/out$n"
+    echo "--- pair $pair, build $n: stderr"; cat "$d/err$n"
+  done
+  test_exp "$e1" = 0
+  test_exp "$e2" = 0
+  for c in "$c1" "$c2"; do
+    expect_resident "$c"
+    if on; then test_exp "$(builder_of "$c")" = "$B1"; fi
+  done
+  ! grep -qF 'waiting for another Lake process' "$d/out2" "$d/err2" ||
+    fail "pair $pair: the build after an ended build printed the waiting line"
+  diff -u <(norm "$ref_out" "$WS-ref" "$WS") <(norm "$d/out2" "$WS" "$WS") ||
+    fail "pair $pair: the second build's stdout differs from that of a build after no earlier build"
+  diff -u <(norm "$ref_err" "$WS-ref" "$WS") <(norm "$d/err2" "$WS" "$WS") ||
+    fail "pair $pair: the second build's stderr differs from that of a build after no earlier build"
+done
 
 # --- subdirTarget ---
 

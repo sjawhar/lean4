@@ -22,24 +22,15 @@ namespace Lake.Resident
 
 /-- How the resident process treats a `builtin_initialize` value of Lake from one build to the next. -/
 public inductive StateClass where
-  /-- Given the value of a new process before each build. -/
+  /-- Given the value of a new process before each build, and again when the build ends. -/
   | reset
   /-- Kept, for the reason given. -/
   | kept (why : String)
 
-/-- How the build graph that the resident process keeps treats a module facet. -/
-public inductive FacetClass where
-  /-- It touches a file: it runs at each build. -/
-  | check
-  /-- It computes from other facets' results and the configuration alone. -/
-  | derived
-
-/-- What a difference of a field of `BuildConfig` or `Lake.Env` from the last build does. -/
+/-- What a difference of a field of `Lake.Env` from the last build does. -/
 public inductive FieldClass where
   /-- The load reads it: the workspace is loaded again. -/
   | load
-  /-- A derived facet reads it: the kept build graph is dropped. -/
-  | derived
   /-- Only the build reads it: the new value replaces the old one in the kept workspace. -/
   | buildOnly
 
@@ -80,7 +71,7 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.serviceInputHashes, .reset),
   (`Lake.rejectedArchives, .reset),
   (`Lake.witnessesReaped, .reset),
-  (`Lake.remoteReadProbeTask, .kept "the last probe read's task, which ends by itself; the next probe replaces it"),
+  (`Lake.remoteReadProbeTask, .reset),
   (`Lake.remoteInvocationId, .reset),
   (`Lake.remoteDecisionRef, .reset),
   (`Lake.remoteMismatchWarned, .reset),
@@ -132,6 +123,7 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.buildLockHandle, .kept "`withBuildLock` sets it for a build and clears it when the build ends"),
   (`Lake.buildExit, .reset),
   (`Lake.lendingWorkers, .reset),
+  (`Lake.buildStoreObserver, .reset),
   (`Lake.ReadBroker.state, .kept "the reads in flight, which end before their build does"),
   (`Lake.ReadBroker.waiters, .kept "the count of reads in flight, zero between builds"),
   (`Lake.RemoteExec.connRef, .kept "`shutdownRemote` closes the bridge at the end of each build"),
@@ -212,68 +204,6 @@ public def spawnSites : Array (Name × String) := #[
   (`Lake.Resident.signal, "null: a `kill` of a checked process, or of the process group of a start \
     shell that another client started"),
   (`Lake.Resident.spawnProcess, "null: the resident process's standard streams are null")
-]
-
-/-- Each module facet of `Module.initFacetConfigs`, by its facet name. -/
-public def facetClass : Array (Name × FacetClass) := #[
-  (`module.input, .check),
-  (`module.lean, .derived),
-  (`module.header, .derived),
-  (`module.imports, .derived),
-  (`module.transImports, .derived),
-  (`module.precompileImports, .derived),
-  (`module.importInfo, .derived),
-  (`module.presetup, .derived),
-  (`module.setup, .derived),
-  (`module.depTrace, .derived),
-  (`module.depHash, .derived),
-  (`module.deps, .derived),
-  (`module.leanArts, .derived),
-  (`module.elabArts, .check),
-  (`module.irArts, .check),
-  (`module.importArts, .derived),
-  (`module.importAllArts, .derived),
-  (`module.exportInfo, .derived),
-  (`module.metaExportInfo, .derived),
-  (`module.ltar, .check),
-  (`module.olean, .derived),
-  (`module.olean.server, .derived),
-  (`module.olean.private, .derived),
-  (`module.ilean, .derived),
-  (`module.ir.sig, .derived),
-  (`module.ir, .derived),
-  (`module.c, .derived),
-  (`module.bc, .derived),
-  (`module.c.o, .check),
-  (`module.c.o.export, .check),
-  (`module.c.o.noexport, .check),
-  (`module.bc.o, .check),
-  (`module.o, .check),
-  (`module.o.export, .check),
-  (`module.o.noexport, .check),
-  (`module.linkInfoExport, .derived),
-  (`module.linkInfoNoExport, .derived),
-  (`module.dynlib, .check)
-]
-
-/-- Each field of `Lake.BuildConfig`, with its parent `LogConfig`'s. -/
-public def buildConfigFields : Array (Name × FieldClass) := #[
-  (`failLv, .buildOnly),
-  (`outLv, .buildOnly),
-  (`ansiMode, .buildOnly),
-  (`out, .buildOnly),
-  (`oldMode, .derived),
-  (`trustHash, .derived),
-  (`noBuild, .buildOnly),
-  (`failFast, .buildOnly),
-  (`verbosity, .buildOnly),
-  (`showSuccess, .buildOnly),
-  (`outputsFile?, .buildOnly),
-  (`outputsIdx, .buildOnly),
-  (`leanOptOverrides, .derived),
-  (`macosxDeploymentTarget?, .derived),
-  (`forgetContext, .buildOnly),
-  (`cancelTk?, .buildOnly)
 ]
 
 /--

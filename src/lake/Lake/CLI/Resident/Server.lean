@@ -19,6 +19,7 @@ import Lake.Build.Module
 import Lake.Build.Claim
 import Lake.Build.CcIdentity
 import Lake.Build.Common
+import Lake.Build.Run
 import Lake.Build.StampStore
 import Lake.Build.UsageCutoff
 import Lake.Util.BuildSlots
@@ -40,7 +41,9 @@ import Init.While
 
 `lake resident serve --id <id>` holds the loaded workspace of one key (`Lake.CLI.Resident.Key`)
 and runs the builds that its clients send, one at a time, as `lake build` runs them, with each
-build's environment, directory and output the client's.
+build's environment, directory and output the client's. Before a build's `exit` frame it frees what
+the build held, so that between builds it holds no job of a build. A status query
+(`lake resident status`) counts what it holds, without a build's turn.
 -/
 
 open System Lean Std.Internal.UV
@@ -79,15 +82,31 @@ structure Kept where
   files : Array (FilePath × Option FileId)
   git : Array GitState
 
+/-- Where the process is in its builds. -/
+inductive Phase where
+  | idle
+  /-- A build's driver runs. -/
+  | building
+  /-- A build's driver has returned, and the process frees what the build held (`Server.endBuild`). -/
+  | freeing
+  deriving BEq
+
 /-- What the process does at the moment. -/
 structure Status where
-  building : Bool := false
+  phase : Phase := .idle
   /-- The connections that a handler serves. -/
   connections : Nat := 0
   /-- The end of the last build, by the monotonic clock. -/
   idleSince : Nat
   /-- Whether the process exits once no connection is served. -/
   exitRequested : Bool := false
+
+/-- What the process holds of its builds, which `lake resident status` counts. -/
+structure HeldState where
+  /-- The store of each build that runs (`buildStoreObserver`). -/
+  stores : Array (IO.Ref BuildStore) := #[]
+  /-- Job results held outside those stores; the process's own builds hold none. -/
+  retained : Array OpaqueJob := #[]
 
 structure Server where
   podRoot : FilePath
@@ -110,10 +129,14 @@ structure Server where
   status : Std.Mutex Status
   /-- Held by the build that runs. -/
   turn : Std.BaseMutex
+  /-- What the process holds of its builds. -/
+  held : Std.Mutex HeldState
   kept : IO.Ref (Option Kept)
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
   driver : Driver
+  /-- The process's own standard error, which no client's build writes to. -/
+  stderr : IO.FS.Stream
   memorySettings : MemorySettings
   /-- The last reading of the pod's memory, which the record gives. -/
   memory : IO.Ref MemoryReading
@@ -170,7 +193,7 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit :=
   st.status.atomically do
     let s ← get
-    if s.building || s.connections > 0 then return
+    if s.phase != .idle || s.connections > 0 then return
     let due ← do
       if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
       else if (← IO.monoMsNow) - s.idleSince ≥ st.idleMs then pure true
@@ -213,50 +236,70 @@ def BuildRequest.fromJson? (j : Json) : Except String BuildRequest := do
     clientPid := (j.getObjValAs? Nat "clientPid").toOption.getD 0
   }
 
+/-- The `mismatch` frame that names `part`, the part of a `hello` that differs. -/
+def Server.mismatch (st : Server) (part : String) : ByteArray :=
+  jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)])
+
+/-- What a client asks for in its `hello`. -/
+inductive Greeting where
+  /-- A build, with the `hello` that gives its key. -/
+  | build (hello : Json)
+  /-- The counts of `lake resident status` (`Server.answerStatus`). -/
+  | status
+
 /--
-Reads the client's `hello` and answers it: `welcome` after the cookie, the format, the workspace and
-the key, `mismatch` where one but the cookie differs or the process is to exit. A first frame
+Reads the client's `hello` and answers it: `welcome` after the cookie, the format, the workspace and,
+for a build, the key; `mismatch` where one but the cookie differs, or where a build comes while the
+process is to exit. A status query compares no key and is answered in every state. A first frame
 that does not carry the cookie closes the connection with no answer.
 -/
-def Server.greet (st : Server) (conn : Conn) : IO (Option Json) := do
+def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   let some (type, payload) ← conn.readFrame? (some 10000) (maxLen := 1024 * 1024) | return none
   unless type == Frame.hello do return none
   let some hello := parsePayload? payload | return none
   let .ok cookie := hello.getObjValAs? String "cookie" | return none
   unless sameSecret cookie st.cookie do return none
+  -- A `hello` without `requestKind` asks for a build
+  let kind := (hello.getObjValAs? String "requestKind").toOption.getD "build"
+  unless kind == "build" || kind == "status" do return none
+  let isBuild := kind == "build"
   let s ← st.status.atomically get
   let part? :=
     if (hello.getObjValAs? Nat "format").toOption != some format then some "format"
     else if (hello.getObjValAs? String "workspace").toOption != some st.workspace then some "workspace"
-    else if (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
+    else if isBuild && (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
     else none
-  let part? := if s.exitRequested || (← st.sigterm.isResolved) then some "exiting" else part?
+  let exiting := s.exitRequested || (← st.sigterm.isResolved)
+  let part? := if isBuild && exiting then some "exiting" else part?
   if let some part := part? then
-    conn.send (jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)]))
+    conn.send (st.mismatch part)
     return none
-  let state := if s.building then "building" else "idle"
+  let state := if s.phase == .idle then "idle" else "building"
   conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
-  return some hello
+  return some (if isBuild then .build hello else .status)
 
 /--
-Waits for the build's turn. A client that waits behind another build gets, once, the line that
-`Workspace.withBuildLock` prints while it waits for the workspace's build lock (`LAKE_NO_BUILD_LOCK`
-is part of the key, so it is the process's own).
+Waits for the build's turn. A client that waits behind a build whose driver runs gets, once, the line
+that `Workspace.withBuildLock` prints while it waits for the workspace's build lock
+(`LAKE_NO_BUILD_LOCK` is part of the key, so it is the process's own). Behind a build that frees what
+it held (`Phase.freeing`) it waits silently: that build has ended for its client.
 -/
 def Server.awaitTurn (st : Server) (conn : Conn) : IO Unit := do
-  if ← st.turn.tryLock then return
-  -- Wait briefly when the previous build has already sent `exit` and is releasing its turn
-  for _ in [0:5] do
-    if (← st.status.atomically get).building then break
-    IO.sleep 10
+  repeat
     if ← st.turn.tryLock then return
-  unless st.buildLockOff do
-    let lakeDir := match ← st.kept.get with
-      | some k => k.ws.root.lakeDir
-      | none => FilePath.mk st.workspace / defaultLakeDir
-    let line := s!"waiting for another Lake process building this workspace to finish \
-      (lock: {lakeDir / "build.lock"})\n"
-    discard <| (conn.send (outFrame 2 line.toUTF8)).toBaseIO
+    match (← st.status.atomically get).phase with
+    | .building =>
+      unless st.buildLockOff do
+        let lakeDir := match ← st.kept.get with
+          | some k => k.ws.root.lakeDir
+          | none => FilePath.mk st.workspace / defaultLakeDir
+        let line := s!"waiting for another Lake process building this workspace to finish \
+          (lock: {lakeDir / "build.lock"})\n"
+        discard <| (conn.send (outFrame 2 line.toUTF8)).toBaseIO
+      break
+    | .freeing => break
+    -- The holder of the turn has just taken it, or has sent its `exit` and releases it
+    | .idle => IO.sleep 10
   st.turn.lock
 
 /-- Checks the key, and the files of the process's Lake build and workspace that it watches, before
@@ -283,11 +326,13 @@ def resetProcessState (stderr : IO.FS.Stream) : BaseIO Unit := do
   resetInputLockState stderr
   resetModuleState
   resetRemoteExecState
+  resetRemoteReadProbe
   resetStampCache
   resetParsedUsages
   resetBuildSlots
   CacheToken.reset
   lendingWorkers.set false
+  buildStoreObserver.set none
 
 /-- The `Lake.Env` fields that the load reads (`Lake.Resident.lakeEnvFields`, class `load`). -/
 def envLoadView (e : Lake.Env) : String :=
@@ -396,8 +441,9 @@ structure Handled where
 
 /--
 Reads and decodes the `build` frame, makes the process's environment and directory the client's,
-resets the process's state and sets up the build's output streams. The client sends nothing more:
-the end of its connection cancels the build, as `--fail-fast` does.
+resets the process's state, sets up the build's output streams, and has each store of the build
+counted (`buildStoreObserver`). The client sends nothing more: the end of its connection cancels the
+build, as `--fail-fast` does.
 -/
 def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let some (type, payload) ← conn.readFrame? (some 60000) | return none
@@ -414,6 +460,8 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let out := outStream conn 1 req.stdoutTty alive
   let err := outStream conn 2 req.stderrTty alive
   resetProcessState err
+  buildStoreObserver.set <| some fun store =>
+    st.held.atomically (modify fun h => {h with stores := h.stores.push store})
   return some {req, cancelTk, alive, out, err}
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
@@ -445,11 +493,62 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
 def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
   st.watched.set (← snapshot st.watchedFiles)
-  st.status.atomically (modify fun s => {s with building := false, idleSince := now})
+  st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now})
   discard <| (st.writeRecord "idle" now (waitSha256 := true)).toBaseIO
 
+/-- The number of entries of `store`. -/
+def storeSize (store : BuildStore) : Nat :=
+  DPHashMap.foldl (fun n _ _ => n + 1) 0 store
+
+/--
+Frees what a build held before its client learns that it ended: empties the stores of its jobs on a
+task of their own, which it awaits, and gives each value that `processState` classes `reset` the
+value of a new process, with the process's own standard error in place of the client's. A store
+that a job of the build filled again stays counted: the process then runs no other build
+(`serveBuild`) and exits once its clients have their answers. Then moves the process back to `idle`.
+-/
+def Server.endBuild (st : Server) : BaseIO Unit := do
+  st.status.atomically (modify fun s => {s with phase := .freeing})
+  let held ← st.held.atomically get
+  let freeing ← BaseIO.asTask (prio := .dedicated) do
+    for store in held.stores do store.set {}
+    held.stores.filterM fun store => do return storeSize (← store.get) > 0
+  let left ← IO.wait freeing
+  st.held.atomically (set ({stores := left} : HeldState))
+  resetProcessState st.stderr
+  unless left.isEmpty do
+    st.status.atomically (modify fun s => {s with exitRequested := true})
+  st.markIdle
+
+/--
+What `lake resident status` reports of `held`: how many jobs of its stores and of its retained
+results have finished, and how many entries its stores have. It waits for no job.
+-/
+def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
+  let mut jobResults := 0
+  let mut storeEntries := 0
+  for store in held.stores do
+    let tasks := DPHashMap.foldl (fun ts _ job => ts.push job.task.toOpaque) (#[] : Array OpaqueJobTask)
+      (← store.get)
+    storeEntries := storeEntries + tasks.size
+    for task in tasks do
+      if ← IO.hasFinished task then jobResults := jobResults + 1
+  for job in held.retained do
+    if ← IO.hasFinished job.task then jobResults := jobResults + 1
+  return (jobResults, storeEntries)
+
+/-- Answers a status query: reads its `status` frame and sends the counts of what the process holds
+(`HeldState.counts`), with no build's turn and no change to the process. -/
+def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
+  let some (type, _) ← conn.readFrame? (some 10000) (maxLen := 1024) | return
+  unless type == Frame.status do return
+  let (jobResults, storeEntries) ← (← st.held.atomically get).counts
+  conn.send <| jsonFrame Frame.status <| Json.mkObj [
+    ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)]
+
 /-- From the build's end through the write of the `exit` frame: the build's status is the exit code
-that it called an exit with (`exitBuild`), else that of `lake`. -/
+that it called an exit with (`exitBuild`), else that of `lake`. What the build held is freed before
+the frame (`endBuild`). -/
 def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.Error (UInt32 × Bool)) : IO Unit := do
   let exited ← buildExit.get
   buildExit.set .process
@@ -461,16 +560,20 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
     | .error e => do
       h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
       pure (1, false)
-  st.markIdle
+  st.endBuild
   if ← h.alive.get then
     conn.send <| jsonFrame Frame.exit <| Json.mkObj [
-      ("exit", toJson status.toNat), ("reloaded", toJson reloaded), ("keptModules", toJson (0 : Nat))]
+      ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
 
 /-- Serves one build, whose turn this connection holds. -/
 def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
+  -- No build runs on stores that an earlier build's `endBuild` could not empty
+  unless (← st.held.atomically get).stores.isEmpty do
+    conn.send (st.mismatch "exiting")
+    return
   let some h ← st.handling conn | return
   if let some part ← st.keyCheck hello then
-    conn.send (jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)]))
+    conn.send (st.mismatch part)
     st.status.atomically (modify fun s => {s with exitRequested := true})
     return
   let result ← (show IO (UInt32 × Bool) from do
@@ -479,21 +582,32 @@ def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
     st.runBuild h check).toBaseIO
   st.reply conn h result
 
-/-- Serves one connection: the `hello`, then the build in its turn. -/
+/-- Ends the service of a connection. -/
+def Server.leave (st : Server) : BaseIO Unit :=
+  st.status.atomically (modify fun s => {s with connections := s.connections - 1})
+
+/-- Serves one connection: the `hello`, then a status query at once, or a build in its turn. -/
 def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
-  try
-    let conn ← Conn.new socket
-    if let some hello ← st.greet conn then
+  let conn ← Conn.new socket
+  match ← (st.greet conn).toBaseIO with
+  | .ok (some .status) =>
+    -- A status query is no client of the process: its lifetime does not wait for the query
+    st.leave
+    discard <| (st.answerStatus conn).toBaseIO
+    return
+  | .ok (some (.build hello)) =>
+    try
       st.awaitTurn conn
       try
-        st.status.atomically (modify fun s => {s with building := true})
+        st.status.atomically (modify fun s => {s with phase := .building})
         st.writeRecord "building" 0
         st.serveBuild conn hello
       finally
-        if (← st.status.atomically get).building then st.markIdle
+        if (← st.status.atomically get).phase != .idle then st.endBuild
         st.turn.unlock
-  catch _ => pure ()
-  st.status.atomically (modify fun s => {s with connections := s.connections - 1})
+    catch _ => pure ()
+  | _ => pure ()
+  st.leave
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
   if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
   st.exitIfDue (checkFiles := false) (memoryOver := false)
@@ -571,8 +685,9 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
-    turn := ← Std.BaseMutex.new, kept := ← IO.mkRef none, watched := ← IO.mkRef #[], driver
-    memorySettings, memory, lockHandle, signalHandler
+    turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
+    watched := ← IO.mkRef #[], driver, stderr := ← IO.getStderr, memorySettings, memory, lockHandle
+    signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord "idle" now

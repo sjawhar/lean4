@@ -1,7 +1,7 @@
 module
 import Lake
 
-/-! LINUX-2856: ordinary, precompiled, input-dependent, isolated-facet and overridden-facet test targets. -/
+/-! LINUX-2856: ordinary, precompiled, input-dependent, isolated-facet, overridden-facet, every-run and held test targets. -/
 
 open System Lake DSL
 
@@ -42,3 +42,22 @@ target observeDepHash pkg : Unit := do
   let observed := pkg.dir / "observed-depHash.txt"
   (← mod.depHash.fetch).mapM fun hash => do
     IO.FS.writeFile observed hash.toString
+
+-- `everyBuildRuns`: each run appends one line to `runs.txt`, so a build that took an earlier build's
+-- result instead of running them appends none.
+target runTarget pkg : Unit := Job.async do
+  IO.FS.withFile (pkg.dir / "runs.txt") .append (·.putStrLn "target runTarget")
+
+library_facet runFacet lib : Unit := Job.async do
+  IO.FS.withFile (lib.pkg.dir / "runs.txt") .append (·.putStrLn s!"facet {lib.name}:runFacet")
+
+-- `statusZero`, `statusReadOnly`: once `P.A` is built, writes `held.started` and waits (at most 120 s)
+-- until `barrier.open` exists, so that the build holds a finished module while it runs.
+target held pkg : Unit := do
+  let some mod ← findModule? `P.A | error "missing P.A"
+  (← mod.olean.fetch).mapM (prio := .dedicated) fun _ => do
+    IO.FS.writeFile (pkg.dir / "held.started") ""
+    for _ in [0:1200] do
+      if ← (pkg.dir / "barrier.open").pathExists then return
+      IO.sleep 100
+    error "barrier.open did not appear within 120 s"

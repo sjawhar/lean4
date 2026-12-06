@@ -1146,6 +1146,25 @@ Run the language server of the Lean installation (i.e., via `lean --server`)
 with the package configuration's `moreServerArgs` field and `args`.
 "
 
+def helpResident :=
+"Inspect the resident Lake process
+
+USAGE:
+  lake resident <COMMAND>
+
+COMMANDS:
+  config                print each LAKE_RESIDENT_* setting, its value and its source
+  status                ask the resident process of the workspace in the current
+                        directory and of this Lake what it holds of its builds
+
+`lake resident status` prints `jobResults=<n> storeEntries=<n>`: how many jobs of the
+builds that the process holds have finished, and how many entries their build stores
+have. Between two builds both are 0, since a process frees what a build held before the
+build ends. Without a process of this workspace and Lake it prints nothing and exits
+with 1. It starts, stops and waits for no process, loads no workspace, and writes no
+line to the client log.
+"
+
 def helpEnv :=
 "Execute a command in Lake's environment
 
@@ -1289,5 +1308,5 @@ public def help : (cmd : String) → String
 | "samply"              => helpSamply
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
-| "resident"            => "Inspect the resident Lake process's settings\n\nUSAGE:\n  lake resident config\n"
+| "resident"            => helpResident
 | _                     => usage

@@ -541,13 +541,25 @@ def mkBuildContext
     return some (dir, trace)
 }
 
+/--
+Receives the store of each build that `Workspace.startBuild` starts, where set. The resident Lake
+process sets it for its builds, so that `lake resident status` counts what they hold; an ordinary
+build leaves it unset.
+-/
+public builtin_initialize buildStoreObserver : IO.Ref (Option (IO.Ref BuildStore → BaseIO Unit)) ←
+  IO.mkRef none
+
 def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
 : BaseIO (Job α) := do
   -- Each caller ends the build with `writeStamps`
   startStampWrites
   let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
-  let compute := Job.async build (caption := caption)
+  let observer? ← buildStoreObserver.get
+  let compute : SpawnM (Job α) := do
+    if let some observe := observer? then
+      SpawnM.ofFn fun _ _ _ store _ _ => observe store
+    Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
 /--

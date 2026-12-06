@@ -29,6 +29,9 @@ The pod's processes occupy at most `LAKE_RESIDENT_POD_MAX` slots of the pod dire
 frees the slots of processes it proves gone, and reserves a slot before it starts a process; it
 releases `pod.lock` while the process starts and while a process it stops exits, and admits the
 process under `pod.lock` again. A slot is free only once every process of its entry has exited.
+
+`lake resident status` (`status`) only reads: it asks the process of its workspace and Lake build
+what it holds, with no `pod.lock` and no line in the client log.
 -/
 
 open System Lean
@@ -48,11 +51,11 @@ structure Run where
 
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
-    (newProcess reloaded : Bool := false) (keptModules := 0) : BaseIO Unit := do
+    (newProcess reloaded : Bool := false) : BaseIO Unit := do
   let ms := (← IO.monoMsNow) - r.started
   appendLogLine (r.settings.logFile r.dir?) <| LogLine.toJson {
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
-    reason?, newProcess, reloaded, keptModules, exit, ms
+    reason?, newProcess, reloaded, exit, ms
   }
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
@@ -97,14 +100,12 @@ inductive Hello
   | mismatch
   | noAnswer
 
-/-- Sends the `hello` with the cookie of `rec` from `secretRoot` and waits 5 s for its answer. -/
-def hello (ctx : Ctx) (rec : Record) : IO Hello := do
-  let .ok cookie ← (IO.FS.readFile (secretFile ctx.secretRoot rec.id)).toBaseIO | return .noAnswer
+/-- Sends a `hello` with `fields` and the cookie of `rec` from `secretRoot`, and waits 5 s for its answer. -/
+def sayHello (secretRoot : FilePath) (rec : Record) (fields : List (String × Json)) : IO Hello := do
+  let .ok cookie ← (IO.FS.readFile (secretFile secretRoot rec.id)).toBaseIO | return .noAnswer
   let .ok conn ← (Conn.connect rec.port 5000).toBaseIO | return .noAnswer
-  let msg := Json.mkObj [
-    ("format", toJson format), ("cookie", Json.str cookie.trimAscii.toString),
-    ("workspace", Json.str ctx.workspace), ("keyHash", Json.str ctx.keyHash), ("key", ctx.key.toJson)
-  ]
+  let msg := Json.mkObj <|
+    ("format", toJson format) :: ("cookie", Json.str cookie.trimAscii.toString) :: fields
   let .ok () ← (conn.send (jsonFrame Frame.hello msg)).toBaseIO | return .noAnswer
   match ← (conn.readFrame? (some 5000)).toBaseIO with
   | .ok (some (type, payload)) =>
@@ -114,6 +115,12 @@ def hello (ctx : Ctx) (rec : Record) : IO Hello := do
     if type == Frame.mismatch then return .mismatch
     return .noAnswer
   | _ => return .noAnswer
+
+/-- Sends the `hello` of the client's build to the process of `rec`, and waits 5 s for its answer. -/
+def hello (ctx : Ctx) (rec : Record) : IO Hello :=
+  sayHello ctx.secretRoot rec [
+    ("requestKind", Json.str "build"), ("workspace", Json.str ctx.workspace),
+    ("keyHash", Json.str ctx.keyHash), ("key", ctx.key.toJson)]
 
 /-- The descriptors above 2 that a child of this process inherits: each entry of `/proc/self/fd`
 whose `flags` lack `O_CLOEXEC`; `none` where `/proc/self/fdinfo` cannot be read. -/
@@ -474,7 +481,7 @@ def nextFrame (conn : Conn) : IO (Option (UInt8 × ByteArray)) :=
 /-- How the build ended for the client. -/
 inductive Ended
   /-- The `exit` frame. -/
-  | exit (status : Nat) (reloaded : Bool) (keptModules : Nat)
+  | exit (status : Nat) (reloaded : Bool)
   /-- The process refused the build after its `hello`: it is to exit. -/
   | mismatch
   /-- The connection ended with no `exit`: the process died, with the status its shell recorded. -/
@@ -500,9 +507,8 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
       let json := (parsePayload? payload).getD Json.null
       let status := (json.getObjValAs? Nat "exit").toOption.getD 1
       let reloaded := (json.getObjValAs? Bool "reloaded").toOption.getD false
-      let keptModules := (json.getObjValAs? Nat "keptModules").toOption.getD 0
-      run.write "resident" pid none status newProcess reloaded keptModules
-      return .exit status reloaded keptModules
+      run.write "resident" pid none status newProcess reloaded
+      return .exit status reloaded
     else if type == Frame.mismatch then
       return .mismatch
     else
@@ -557,5 +563,44 @@ public def client (args : List String) (opts? : Except String BuildOptions) (bui
         -- The process exits once it has no client: search again
         discard <| waitGone pid startTime 60000
   run.buildHere "unreachable" buildHere
+
+/-- Asks the process of `rec` for its counts (`status` frames); `none` where it does not answer. -/
+def queryStatus (secretRoot : FilePath) (rec : Record) (workspace : String) : IO (Option (Nat × Nat)) := do
+  let .welcome conn _ ← sayHello secretRoot rec [
+      ("requestKind", Json.str "status"), ("workspace", Json.str workspace)]
+    | return none
+  conn.send (jsonFrame Frame.status (Json.mkObj []))
+  let some (type, payload) ← conn.readFrame? (some 10000) | return none
+  unless type == Frame.status do return none
+  let some json := parsePayload? payload | return none
+  let .ok jobResults := json.getObjValAs? Nat "jobResults" | return none
+  let .ok storeEntries := json.getObjValAs? Nat "storeEntries" | return none
+  return some (jobResults, storeEntries)
+
+/--
+`lake resident status`: what the resident process of the workspace in the current directory and of
+this Lake build holds of its builds: how many of their jobs have finished, and how many entries their
+stores have. `none` where no such process answers. It reads the pod registry and the process's
+record without `pod.lock`, never starts, stops, retires or reserves a process, loads no workspace and
+writes no line to the client log.
+-/
+public def status : BaseIO (Option (Nat × Nat)) := do
+  let settings ← Settings.read
+  unless settings.on && !settings.sandbox do return none
+  let some root ← realPathOf? (← podRoot) | return none
+  unless isCovered root do return none
+  let .ok cwd ← IO.currentDir.toBaseIO | return none
+  let .ok workspace ← (IO.FS.realPath cwd).toBaseIO | return none
+  let .ok lakeBuild ← lakeBuildFiles.toBaseIO | return none
+  let secrets ← secretRoot
+  for (_, e?) in ← listPodRecords root do
+    let some e := e? | continue
+    unless e.workspace == workspace.toString && e.lakeBuild == lakeBuild do continue
+    let some server := e.server? | continue
+    let some rec ← readyRecord? e | continue
+    unless rec.lakeBuild == lakeBuild && server == ProcId.mk rec.pid rec.startTime do continue
+    if let .ok (some counts) ← (queryStatus secrets rec workspace.toString).toBaseIO then
+      return some counts
+  return none
 
 end Lake.Resident

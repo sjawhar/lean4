@@ -10,14 +10,17 @@ public import Std.Internal.UV.TCP
 import Std.Internal.UV.Timer
 import Init.While
 
-/-! # The protocol between a `lake build` client and the resident Lake process
+/-! # The protocol between a `lake` client and the resident Lake process
 
-One TCP connection on `127.0.0.1` for each build. Each frame is a 4-byte big-endian length, which
+One TCP connection on `127.0.0.1` for each request. Each frame is a 4-byte big-endian length, which
 counts the type byte and the payload, then a 1-byte type and its payload. The client sends `hello`
-(`format`, `cookie`, `workspace`, `keyHash` and the key's parts) and the process answers `welcome`
-(its `pid` and `state`) or `mismatch` (the `part` that differs); the client sends `build` (`args`,
-`cwd`, `env`, `stdoutTty`, `stderrTty`, `clientPid`); the process sends `out` frames (the stream, 1 or
-2, then the raw bytes) and one `exit` frame (`exit`, `reloaded`, `keptModules`). The payloads but
+(`format`, `cookie`, `requestKind`, `workspace`, and for a build `keyHash` and the key's parts) and
+the process answers `welcome` (its `pid` and `state`) or `mismatch` (the `part` that differs).
+
+With `requestKind` `build` (also where it is missing), the client sends `build` (`args`, `cwd`, `env`,
+`stdoutTty`, `stderrTty`, `clientPid`); the process sends `out` frames (the stream, 1 or 2, then the
+raw bytes) and one `exit` frame (`exit`, `reloaded`). With `requestKind` `status`, the client sends
+`status` (`{}`) and the process answers `status` (`jobResults`, `storeEntries`). The payloads but
 `out`'s are JSON.
 -/
 
@@ -32,6 +35,7 @@ public def mismatch : UInt8 := 3
 public def build : UInt8 := 4
 public def out : UInt8 := 5
 public def exit : UInt8 := 6
+public def status : UInt8 := 7
 end Frame
 
 /-- The longest frame either side reads. -/

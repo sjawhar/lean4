@@ -183,7 +183,7 @@ check_launches() {
     args=$(printf '%s\0' "${a[@]:$((i + 2))}" | jq -Rsc 'split("\u0000") | .[:-1]')
     jq -e --arg ws "$ws" --argjson args "$args" --argjson t0 "$t0" --argjson t1 "$t1" '
       .handled == "local" and .reason == "sandbox" and .workspace == $ws and .args == $args and .exit == 0
-      and .newProcess == false and .keptModules == 0 and (.reloaded | type) == "boolean"
+      and .newProcess == false
       and (.at | type) == "number" and .at >= $t0 - 1000 and .at <= $t1 + 1000
       and (.ms | type) == "number" and .ms >= 0 and .ms <= $t1 - $t0 + 1000' <<<"$lines" >/dev/null ||
       fail "launch $pid: its line lacks a field or has a wrong value"

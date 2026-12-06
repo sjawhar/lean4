@@ -6,7 +6,7 @@ source ../resident-lib.sh
 resident_setup
 copy_to_work lakefile.toml Inventory.lean Tiny.lean
 
-# The same script checks all six tables, also in the run with the process off.
+# The same script checks all four tables, also in the run with the process off.
 # No Lake build is hidden inside `lake env lean --run`.
 test_cmd "$LAKE" env lean --run Inventory.lean
 

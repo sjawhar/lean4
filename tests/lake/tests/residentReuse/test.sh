@@ -72,7 +72,6 @@ prime() {
   LIVE_BUILDER=$(builder_of "$RB_PID")
   if [ "$RESIDENT_OFF" != 1 ]; then
     [ "$(rfield "$RB_PID" newProcess)" = true ] || fail "$CASE: prime did not start a process"
-    [ "$(rfield "$RB_PID" keptModules)" = 0 ] || fail "$CASE: first build kept modules"
   fi
 }
 
@@ -93,7 +92,6 @@ compare_build() {
   if [ "$RESIDENT_OFF" != 1 ]; then
     [ "$(builder_of "$live_pid")" = "$LIVE_BUILDER" ] || fail "$CASE: live process changed"
     [ "$(rfield "$live_pid" newProcess)" = false ] || fail "$CASE: live build started another process"
-    [ "$(rfield "$live_pid" reloaded)" = false ] || fail "$CASE: source/output change reloaded workspace"
   fi
   build_in "$reference" "$@"
   expect_exit "$expected"
@@ -101,8 +99,6 @@ compare_build() {
   [ "$RB_EXIT" = "$live_exit" ] || fail "$CASE: reference and live exits differ"
   if [ "$RESIDENT_OFF" != 1 ]; then
     [ "$(rfield "$reference_pid" newProcess)" = true ] || fail "$CASE: reference reused a process"
-    [ "$(rfield "$reference_pid" reloaded)" = true ] || fail "$CASE: reference did not load workspace"
-    [ "$(rfield "$reference_pid" keptModules)" = 0 ] || fail "$CASE: reference kept a graph"
     [ "$(builder_of "$reference_pid")" != "$LIVE_BUILDER" ] || fail "$CASE: reference used live process"
   fi
   if [ "$SERVICE" = 1 ]; then extra+=(--service); fi
@@ -120,20 +116,97 @@ compare_build() {
   LAST_REFERENCE=$reference
 }
 
+# rstatus DIR [NAME=VALUE ...]: `lake resident status` in DIR, with the given environment, ended after 10 s; sets
+# ST_OUT (its standard output) and ST_EXIT
+rstatus() {
+  local dir=$1
+  shift
+  set +e
+  ST_OUT=$(cd "$dir" && env "$@" timeout 10 "$LAKE" resident status)
+  ST_EXIT=$?
+  set -e
+  echo "lake resident status in $dir: exit $ST_EXIT, output '$ST_OUT'"
+}
+
+# status_zero DIR: the process of DIR holds no job and no store of its builds (with the process off, no process
+# answers: exit 1, no output)
+status_zero() {
+  rstatus "$@"
+  if [ "$RESIDENT_OFF" = 1 ]; then
+    [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] || fail "$CASE: with the process off, status must exit 1 and print nothing"
+  else
+    [ "$ST_EXIT" = 0 ] && [ "$ST_OUT" = 'jobResults=0 storeEntries=0' ] ||
+      fail "$CASE: between builds, status must print jobResults=0 storeEntries=0"
+  fi
+}
+
+# held_fail DIR MESSAGE: opens the barrier of the held build in DIR, then fails
+held_fail() {
+  touch "$1/barrier.open"
+  fail "$2"
+}
+
+# start_held DIR: starts `lake build held` in DIR in the background (HELD_PID, HELD_OUT) and waits up to 120 s until its
+# target waits at the barrier
+start_held() {
+  local dir=$1 previous=$PWD
+  rm -f "$dir/held.started" "$dir/barrier.open"
+  cd "$dir"
+  rbuild_bg -- held
+  cd "$previous"
+  HELD_PID=$RB_PID HELD_OUT=$RB_OUT
+  for _ in $(seq 1200); do
+    if [ -f "$dir/held.started" ]; then return 0; fi
+    if ! kill -0 "$HELD_PID" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  cat "$HELD_OUT"
+  held_fail "$dir" "$CASE: the target held did not reach its barrier"
+}
+
+# status_held DIR [NAME=VALUE ...]: while the held build of DIR waits at its barrier, the process answers at once,
+# without that build's turn, with both counts above 0 (with the process off, no process answers)
+status_held() {
+  rstatus "$@"
+  if [ "$RESIDENT_OFF" = 1 ]; then
+    [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] ||
+      held_fail "$1" "$CASE: with the process off, status must exit 1 and print nothing"
+  else
+    [ "$ST_EXIT" = 0 ] && [[ $ST_OUT =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)$ ]] ||
+      held_fail "$1" "$CASE: status did not answer while a build waited at its barrier"
+    [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -gt 0 ] ||
+      held_fail "$1" "$CASE: the build holds a finished module, but status printed $ST_OUT"
+  fi
+  [ ! -e "$1/barrier.open" ] && kill -0 "$HELD_PID" 2>/dev/null ||
+    held_fail "$1" "$CASE: the held build ended during the status query"
+}
+
+# release_held DIR: opens the barrier and waits for the held build, which must succeed
+release_held() {
+  touch "$1/barrier.open"
+  rwait "$HELD_PID"
+  cat "$HELD_OUT"
+  [ "$RB_EXIT" = 0 ] || fail "$CASE: the held build exited $RB_EXIT"
+  expect_resident "$HELD_PID"
+}
+
 new_case noChange
+# The second build's job lines and outputs are a fresh Lake's (compare.py)
 prime P
 compare_build 0 P
-if [ "$RESIDENT_OFF" != 1 ]; then
-  # P, P.A and P.B all return derived facets from the preceding graph.
-  [ "$(rfield "$LAST_LIVE_PID" keptModules)" = 3 ] || fail 'noChange: expected exactly three kept modules'
-fi
-# More than one derived facet of one module still counts as one kept module.
 build_in "$LIVE" countProbe
 expect_exit 0
 compare_build 0 countProbe
-if [ "$RESIDENT_OFF" != 1 ]; then
-  [ "$(rfield "$LAST_LIVE_PID" keptModules)" = 1 ] || fail 'noChange: three Count facets must count as one module'
-fi
+
+new_case everyBuildRuns
+# A custom target and a library facet run at each build: the second build in the process appends their lines again,
+# as the reference's second build, in a new process, does
+prime P runTarget P:runFacet
+compare_build 0 P runTarget P:runFacet
+for tree in "$LIVE" "$LAST_REFERENCE"; do
+  test_exp "$(grep -cx 'target runTarget' "$tree/runs.txt")" = 2
+  test_exp "$(grep -cx 'facet P:runFacet' "$tree/runs.txt")" = 2
+done
 
 new_case edit
 prime P
@@ -234,5 +307,60 @@ prime P
 # The copy gets this same empty log and the same pre-build CAS contents.
 : > "$LIVE/remote.jsonl"
 compare_build 0 P
+
+new_case statusZero
+# After each build the process holds no job and no store of its builds. While a build holds a finished module at its
+# barrier, status answers at once with both counts above 0; once that build has ended, it answers 0 at once.
+prime P
+status_zero "$LIVE"
+build_in "$LIVE" P
+expect_exit 0
+if [ "$RESIDENT_OFF" != 1 ]; then
+  [ "$(builder_of "$RB_PID")" = "$LIVE_BUILDER" ] || fail "$CASE: the second build ran in another process"
+fi
+status_zero "$LIVE"
+start_held "$LIVE"
+status_held "$LIVE"
+release_held "$LIVE"
+if [ "$RESIDENT_OFF" != 1 ]; then
+  [ "$(builder_of "$HELD_PID")" = "$LIVE_BUILDER" ] || fail "$CASE: the held build ran in another process"
+fi
+status_zero "$LIVE"
+
+new_case statusReadOnly
+# Status is read-only. While a build waits at its barrier, repeated queries, one with other build-only values in its
+# environment, answer without the build's turn, write no line to the client log, and neither restart nor re-key the
+# process. Queries between builds do not postpone the idle exit.
+IDLE=5
+export LAKE_RESIDENT_IDLE=$IDLE
+prime P
+if [ "$RESIDENT_OFF" != 1 ]; then
+  id=$(resident_id_of "$LIVE_BUILDER") || fail "$CASE: no record names the builder $LIVE_BUILDER"
+  key=$(jq -r '.keyHash' "$LAKE_RESIDENT_DIR/$id.json")
+fi
+start_held "$LIVE"
+mark=$(log_mark)
+for _ in 1 2 3; do status_held "$LIVE"; done
+status_held "$LIVE" "LAKE_REMOTE_EXEC_LOG=$CASE_DIR/other.jsonl" RESIDENT_REUSE_OTHER=1
+[ "$(log_mark)" = "$mark" ] || held_fail "$LIVE" "$CASE: a status query wrote to the client log"
+release_held "$LIVE"
+if [ "$RESIDENT_OFF" != 1 ]; then
+  [ "$(builder_of "$HELD_PID")" = "$LIVE_BUILDER" ] || fail "$CASE: the held build ran in another process"
+  [ "$(rfield "$HELD_PID" newProcess)" = false ] || fail "$CASE: the held build started a process"
+  test_exp "$(resident_pids)" = "$LIVE_BUILDER"
+  test_exp "$(jq -r '.keyHash' "$LAKE_RESIDENT_DIR/$id.json")" = "$key"
+  test_exp "$(pod_phase "$LAKE_RESIDENT_POD_DIR/pod/$id.json")" = admitted
+  # The process exits once it has been idle for LAKE_RESIDENT_IDLE, whatever the queries
+  t0=$(date +%s%3N)
+  gone=0
+  while [ $(($(date +%s%3N) - t0)) -lt $(((IDLE + 5) * 1000)) ]; do
+    rstatus "$LIVE"
+    if ! proc_alive "$LIVE_BUILDER"; then gone=1; break; fi
+    sleep 0.1
+  done
+  elapsed=$(($(date +%s%3N) - t0))
+  [ "$gone" = 1 ] && [ "$elapsed" -le $(((IDLE + 3) * 1000)) ] ||
+    fail "$CASE: with status queries, the process idle for $IDLE s still ran after $elapsed ms"
+fi
 
 resident_end

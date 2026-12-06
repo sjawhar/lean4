@@ -609,7 +609,6 @@ public structure LogLine where
   reason? : Option String
   newProcess : Bool := false
   reloaded : Bool := false
-  keptModules : Nat := 0
   exit : Nat
   ms : Nat
 
@@ -620,7 +619,7 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("builderPid", Lean.toJson l.builderPid),
     ("reason", match l.reason? with | some r => Json.str r | none => Json.null),
     ("newProcess", Lean.toJson l.newProcess), ("reloaded", Lean.toJson l.reloaded),
-    ("keptModules", Lean.toJson l.keptModules), ("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)
+    ("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)
   ]
 
 end Lake.Resident
