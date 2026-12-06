@@ -1292,8 +1292,9 @@ the exact kernel data in `ownTheorems`, including proof binders and metadata. `f
 table without changing moduleDigest. Proof annotations of a theorem held in `used` or reached from it intentionally
 remain semantic. The remaining
 K1-K8 fields compare declaration entries, module entries, namespaces, whole states and instance
-classes read. `noskip` also covers unavailable metadata and reused `--incr-load` commands, whose
-reads this process cannot reconstruct. -/
+classes read. `noskip` is also set when metadata is unavailable, and for every run that loaded an
+`--incr-load` snapshot (`incrLoaded`), even one that reused no command: this process cannot
+reconstruct the reads of reused commands, and `incrLoaded` does not say whether it reused any. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest)) (closure : Digest)
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
     (incrLoaded : Bool) (path : System.FilePath) (opts : Options) : IO Unit := do

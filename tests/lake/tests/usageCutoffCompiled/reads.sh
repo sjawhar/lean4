@@ -957,6 +957,119 @@ rd_thm_unread_s0() {
 rd_thm_unread_s1() { rd_thm_a b; }
 rd_thm_unread_c_check() { rd_kept; }
 
+# These ordinary elaboration paths discard an error before rendering its hint.
+rd_field_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Discarded field-error hints must not depend on every imported declaration. -/
+example : True := by
+  first
+  | have h := fun x => x.usageCutoffField
+    exact h
+  | trivial
+EOF
+}
+rd_field_backtrack_s1() { rd_add_g; }
+rd_field_backtrack_c_check() { rd_kept; }
+
+rd_dotted_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Discarded dotted-identifier hints must not force their suggestion lookup. -/
+example : True := by
+  first
+  | have h := .usageCutoffDotted
+    exact h
+  | trivial
+EOF
+}
+rd_dotted_backtrack_s1() { rd_add_g; }
+rd_dotted_backtrack_c_check() { rd_kept; }
+
+# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups.
+rd_dotted_snapshot_s0() {
+  rd_dotted_backtrack_s0
+  printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml
+}
+rd_dotted_snapshot_s1() { rd_add_g; }
+rd_dotted_snapshot_c_check() { test -s B.snap && rd_kept; }
+
+rd_pattern_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Prechecking a double-backtick quotation can discard a constructor-expected error. -/
+macro "keepQuotedMatch" e:term : term =>
+  ``(match $e:term with | usageCutoffCtor x => x)
+EOF
+}
+rd_pattern_backtrack_s1() { rd_add_g; }
+rd_pattern_backtrack_c_check() { rd_kept; }
+
+# Rendering a no-match hint is a real read too: adding the first candidate invalidates B's guard.
+rd_field_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed field-error hint depends on candidates that imports may add. -/
+/--
+error: Invalid field notation: Type of
+  x
+is not known; cannot resolve field `usageCutoffField`
+-/
+#guard_msgs in
+example := fun x => x.usageCutoffField
+EOF
+}
+rd_field_hint_s1() { printf 'def NewHint.usageCutoffField (_ : Nat) : Nat := 0\n' >> T/A.lean; }
+rd_hint_changed() {
+  local n=${PWD##*/} log fresh
+  log=$(rd_log 1)
+  fresh="../../fresh/$n.log"
+  grep -q '^build: failed$' "../$n.obs" &&
+    grep -q '^build: failed$' "../../fresh/$n.obs" &&
+    grep -qE 'Building T\.B( |$)' "$log" &&
+    ! grep -qE '(Built|Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+    ! grep -qF "$1" "$(rd_log 0)" &&
+    grep -qF "$1" "$log" && grep -qF "$1" "$fresh" &&
+    diff -u <(grep -A3 '^Hint: ' "$fresh") \
+      <(grep -A3 '^Hint: ' "$log")
+}
+rd_field_hint_c_check() { rd_hint_changed 'Hint: Consider replacing the field projection `.usageCutoffField`'; }
+
+rd_dotted_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed dotted-identifier hint depends on the first imported candidate. -/
+/--
+error: Invalid dotted identifier notation: The expected type of `.usageCutoffDotted` could not be determined
+-/
+#guard_msgs in
+#check .usageCutoffDotted
+EOF
+}
+rd_dotted_hint_s1() { printf 'def NewHint.usageCutoffDotted : Nat := 0\n' >> T/A.lean; }
+rd_dotted_hint_c_check() { rd_hint_changed 'Hint: Using `NewHint.usageCutoffDotted'; }
+
+rd_pattern_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed constructor hint depends on the first imported candidate. -/
+/--
+error: Invalid pattern: Expected a constructor or constant marked with `[match_pattern]`
+-/
+#guard_msgs in
+example (n : Nat) : Nat := match n with
+  | usageCutoffCtor x => x
+EOF
+}
+rd_pattern_hint_s1() { printf 'inductive NewHint where\n  | usageCutoffCtor : Nat → NewHint\n' >> T/A.lean; }
+rd_pattern_hint_c_check() { rd_hint_changed 'Hint: Using `NewHint.usageCutoffCtor` would be valid:'; }
+
 rd_suggestions_a() {
   printf 'import Lean\ndef corrected : Nat := 1\nattribute [suggest_for %s] corrected\n' "$1" > T/A.lean
 }
