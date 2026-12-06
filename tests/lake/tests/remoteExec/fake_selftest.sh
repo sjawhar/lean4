@@ -684,7 +684,7 @@ def wrong_output_digest():
     b.close()
 
 
-# Project the output map like Lake's JSONL log: r19 route-lake-live-log.jsonl, MachCSLMeta.CodeK.
+# Project the output map like Lake's JSONL log.
 @case
 def usage_output_projection():
     module = "MachCSLMeta/CodeK"

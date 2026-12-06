@@ -5,7 +5,7 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 
-# K-14: the local cache writer queues an alias to the service compile's input.
+# The local cache writer queues an alias to the service compile's input.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 export LAKE_CACHE_DIR="$W/alias-cache"
 tree="$W/alias"
