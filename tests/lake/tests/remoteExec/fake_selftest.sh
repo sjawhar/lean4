@@ -415,7 +415,8 @@ def recorded_answer(name):
     with open(os.path.join(recorded, name)) as f:
         return json.load(f)
 
-# --- inline and path inputs of the same non-executable file give one action and the same UTF-8 bytes
+# --- inline and path inputs of the same file give one action and the same UTF-8 bytes; an inline file's `executable`
+# is its bit
 @case
 def inline_input_key():
     rel = "src/T/M.lean"
@@ -441,6 +442,11 @@ def inline_input_key():
     exe = result(b.call("run", by_path))
     check("a path input with an executable bit gives a different action",
           exe["cached"] is False and exe["action"] != inline["action"] and exe["stdout"] == "x", json.dumps(exe))
+    exe_files = [{"rel": rel, "contents": text, "executable": True}]
+    exe_inline = result(b.call("run", dict(by_inline, files=exe_files, skipCacheLookup=True)))
+    check("inline `executable: true` stages the file executable, with the executable path input's action",
+          exe_inline["cached"] is False and exe_inline["action"] == exe["action"] and exe_inline["stdout"] == "x",
+          json.dumps(exe_inline))
     changed = text.replace("é", "ñ").encode("utf-8")
     os.chmod(path, 0o644)
     with open(path, "wb") as f: f.write(changed)
@@ -453,7 +459,7 @@ def inline_input_key():
     check("the normalized action log includes inline and path inputs as the same triple",
           acts[0] == acts[1] and all("files" not in a for a in acts)
           and [a["inputs"] for a in acts] == [
-              [[rel, digest_of(data), False]], [[rel, digest_of(data), False]],
+              [[rel, digest_of(data), False]], [[rel, digest_of(data), False]], [[rel, digest_of(data), True]],
               [[rel, digest_of(data), True]], [[rel, digest_of(changed), False]]], json.dumps(acts))
 
 
@@ -539,6 +545,110 @@ def module_inputs():
     free = result(b.call("run", dict(inline, target="T.Free")))
     check("FAKE_MODULE_INPUTS leaves an unlisted target alone", free["exitCode"] == 0, json.dumps(free))
     b.close()
+
+
+# --- hello holds `inlineSourcePath: true` unless FAKE_INLINE_SOURCE_PATH=0; with FAKE_INLINE_SOURCE_PATH_LATER, only
+# the first connection's does
+@case
+def inline_source_path_hello():
+    answers = []
+    for env in ({}, {"FAKE_INLINE_SOURCE_PATH": "0"}):
+        b = Bridge(**env)
+        answers.append(result(b.call("hello", {"protocol": 1})).get("inlineSourcePath"))
+        b.close()
+    check("hello holds inlineSourcePath: true, and none with FAKE_INLINE_SOURCE_PATH=0", answers == [True, None],
+          str(answers))
+    state = os.path.join(work, "inline-later.state")
+    answers = []
+    for _ in range(3):
+        b = Bridge(FAKE_INLINE_SOURCE_PATH_LATER=state)
+        answers.append(result(b.call("hello", {"protocol": 1})).get("inlineSourcePath"))
+        b.close()
+    check("FAKE_INLINE_SOURCE_PATH_LATER: only the first connection's hello holds inlineSourcePath",
+          answers == [True, None, None], str(answers))
+
+
+def write_tree(root, files):
+    for rel, text in files.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f: f.write(text)
+
+
+# --- lean-remote.json as the client finds and applies it: from the first input's path, or from the inline source's
+# `path` on a connection whose hello holds inlineSourcePath; `files` join across ancestor modules, `memory` replaces
+# the platform's, and neither the inline source's `path` nor any other local path is in the action
+@case
+def workspace_files():
+    ws = os.path.join(work, "ws")
+    write_tree(ws, {"lakefile.toml": 'name = "ws"\n', "T/D.lean": "def d := 1\n", "T/M.lean": "def m := 1\n",
+                    "data/input.txt": "input\n", "data/common.txt": "common\n",
+                    "lean-remote.json": json.dumps({"moduleInputs": {
+                        "T": {"files": ["data/common.txt"]},
+                        "T.D": {"files": ["data/input.txt"], "memory": "large"},
+                        "T.M": {"files": ["data/missing.txt"]}}})})
+    d_src = os.path.join(ws, "T", "D.lean")
+    with open(d_src) as f: text = f.read()
+    run_d = sh("cat data/input.txt src/data/input.txt data/common.txt src/data/common.txt > out/out.txt",
+               outputs=["out/out.txt"], mnemonic="LeanModule", target="T.D")
+    inline = dict(run_d, files=[{"rel": "src/T/D.lean", "contents": text, "path": d_src}])
+    by_path = dict(run_d, inputs=[{"rel": "src/T/D.lean", "path": d_src}])
+    no_path = dict(run_d, files=[{"rel": "src/T/D.lean", "contents": text}])
+    log = os.path.join(work, "ws.log")
+    b = greeted(FAKE_LOG=log)
+    r1 = result(b.call("run", inline))
+    r2 = result(b.call("run", by_path))
+    r3 = result(b.call("run", no_path))
+    m_src = os.path.join(ws, "T", "M.lean")
+    missing = b.call("run", dict(by_path, target="T.M", inputs=[{"rel": "src/T/M.lean", "path": m_src}]))
+    b.close()
+    b = greeted(FAKE_LOG=log, FAKE_INLINE_SOURCE_PATH="0")
+    r4 = result(b.call("run", inline))
+    r5 = result(b.call("run", by_path))
+    b.close()
+    check("the inline source's `path` finds the declaration as the first input's path does: one action",
+          r1["exitCode"] == 0 and r1["cached"] is False and r2["cached"] is True and r2["action"] == r1["action"],
+          json.dumps([r1, r2]))
+    check("an inline source without `path` gets no declaration", r3["exitCode"] != 0 and r3["action"] != r1["action"],
+          json.dumps(r3))
+    check("FAKE_INLINE_SOURCE_PATH=0: the inline source's `path` finds no declaration, the first input's path does",
+          r4["action"] == r3["action"] and r5["action"] == r1["action"], json.dumps([r4, r5]))
+    check("a missing declared file answers INVALID", missing.get("error", {}).get("code") == "INVALID", json.dumps(missing))
+    with open(log + ".actions") as f: acts = [json.loads(line) for line in f]
+    input_d, common = digest_of(os.path.join(ws, "data", "input.txt")), digest_of(os.path.join(ws, "data", "common.txt"))
+    check("the declared files are inputs at their rel and under src/, and memory is the declared class",
+          acts[0]["inputs"] == sorted([["src/T/D.lean", digest_of(text.encode()), False],
+                                       ["data/input.txt", input_d, False], ["src/data/input.txt", input_d, False],
+                                       ["data/common.txt", common, False], ["src/data/common.txt", common, False]])
+          and acts[0]["platform"]["memory"] == "large" and acts[1] == acts[0], json.dumps(acts[:2]))
+    check("the action names no local path", ws not in json.dumps(acts), json.dumps(acts))
+
+
+# --- importSources: the source dir's `<Module/Path>.lean` of each compiled import that the request sends, at its
+# root-relative rel and under src/; a missing source and an artifact of another kind add nothing
+@case
+def workspace_import_sources():
+    ws = os.path.join(work, "wsi")
+    write_tree(ws, {"lakefile.lean": "", "pkgsrc/T/S.lean": "import T.A\n", "pkgsrc/T/A.lean": "def a := 1\n",
+                    "pkgsrc/T/C.lean": "def c := 1\n", "olean": "compiled\n",
+                    "lean-remote.json": json.dumps({"moduleInputs": {"T.S": {"importSources": True}}})})
+    olean = os.path.join(ws, "olean")
+    run_s = sh("cat pkgsrc/T/A.lean src/pkgsrc/T/A.lean > out/out.txt", outputs=["out/out.txt"],
+               mnemonic="LeanModule", target="T.S",
+               inputs=[{"rel": "src/T/S.lean", "path": os.path.join(ws, "pkgsrc", "T", "S.lean")},
+                       {"rel": "lib/wsi.0/T/A.olean", "path": olean}, {"rel": "lib/wsi.0/T/A.olean.server", "path": olean},
+                       {"rel": "lib/wsi.0/T/B.olean", "path": olean}, {"rel": "lib/wsi.0/T/C.ilean", "path": olean}])
+    log = os.path.join(work, "wsi.log")
+    b = greeted(FAKE_LOG=log)
+    r = result(b.call("run", run_s))
+    b.close()
+    a = digest_of(os.path.join(ws, "pkgsrc", "T", "A.lean"))
+    with open(log + ".actions") as f: act = json.loads(f.readline())
+    added = [i for i in act["inputs"] if not i[0].startswith("lib/") and i[0] != "src/T/S.lean"]
+    check("importSources adds each compiled import's source under the source dir, at its rel and under src/",
+          r["exitCode"] == 0 and added == [["pkgsrc/T/A.lean", a, False], ["src/pkgsrc/T/A.lean", a, False]],
+          json.dumps([r, act["inputs"]]))
+
 
 
 @case

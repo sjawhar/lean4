@@ -27,10 +27,11 @@ barrier_race() (
   trap - EXIT
 )
 
-# Report the source form of each run of the target, including requests the fake refused.
+# Report the source form of each run of the target, including requests the fake refused. An inline source carries
+# its local path as `path`, and `executable: true` exactly when the file has an executable bit.
 source_forms() {
   "$PYTHON" - "$W/$1.requests" "$2" "$3" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 log, target, tree = sys.argv[1:]
@@ -41,14 +42,36 @@ for row in map(json.loads, Path(log).read_text().splitlines()):
         continue
     inputs = row['params']['inputs']
     rels = [item['rel'] for item in inputs]
-    files = [item['contents'] for item in row['params']['files'] if item['rel'] == src]
+    files = [item for item in row['params']['files'] if item['rel'] == src]
     if len(files) == 1 and src not in rels:
-        assert files[0].encode('utf-8') == (Path(tree) / source).read_bytes(), (target, 'inline bytes')
+        assert files[0]['contents'].encode('utf-8') == (Path(tree) / source).read_bytes(), (target, 'inline bytes')
+        assert os.path.samefile(files[0]['path'], Path(tree) / source), (target, files[0].get('path'))
+        executable = os.stat(Path(tree) / source).st_mode & 0o111 != 0
+        assert files[0].get('executable', False) is executable, (target, 'executable', files[0].get('executable'))
         print('inline')
     elif not files and rels[:1] == [src] and rels.count(src) == 1 and inputs[0].get('path'):
         print('path')
     else:
         raise AssertionError((target, rels, len(files)))
+PY
+}
+
+# Report the executable bit of the source in each action of the target in the fake's action log, where the source's
+# digest must be that of its bytes.
+source_executable() {
+  "$PYTHON" - "$W/$1.requests.actions" "$2" "$3" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+log, target, tree = sys.argv[1:]
+source = target.replace('.', '/') + '.lean'
+data = (Path(tree) / source).read_bytes()
+for act in map(json.loads, Path(log).read_text().splitlines()):
+    if 'src/' + source not in act['argv']:
+        continue
+    found = [item for item in act['inputs'] if item[0] == 'src/' + source]
+    assert [item[1] for item in found] == [f'{hashlib.sha256(data).hexdigest()}/{len(data)}'], (target, found)
+    print(str(found[0][2]).lower())
 PY
 }
 
@@ -148,28 +171,46 @@ PY
   test_cmd_eq path source_forms S-3 T.B "$tree"
 )
 
-# S-4: -o must not name the by-path executable input's outputs.
+# S-4: an executable B and a plain A each go inline, B with `executable: true`, and each has the action of its
+# request by path from a copy of the tree to a client without inlineSourcePath. B's input keeps its executable bit
+# either way. By path, neither gets a key or a trace, -o names neither, and an unused edit of A recompiles B.
 (
-  echo 'S-4: executable B is not traced or exported'
+  echo 'S-4: executable and plain sources go inline with the actions of their requests by path'
   export LAKE_CACHE_DIR="$W/S-4.cache" FAKE_CAS="$W/S-4.cas"
   tree="$W/S-4"
   make_chain "$tree"
   chmod +x "$tree/T/B.lean"
-  remote_build S-4 "$tree" T.A T.B -o "$W/S-4.outputs.jsonl"
-  test_cmd_eq inline source_forms S-4 T.A "$tree"
-  test_cmd_eq path source_forms S-4 T.B "$tree"
-  assert_no_source_key "$tree/$OUT/B"
-  test_exp ! -e "$tree/$OUT/B.trace"
-  test_exp -s "$tree/$OUT/B.olean"
-  "$PYTHON" - "$W/S-4.outputs.jsonl" "$(dep_hash "$tree/$OUT/A.trace")" <<'PY'
+  remote_build S-4 "$tree" T.A T.B
+  for mod in T.A T.B; do test_cmd_eq inline source_forms S-4 "$mod" "$tree"; done
+  test_cmd_eq false source_executable S-4 T.A "$tree"
+  test_cmd_eq true source_executable S-4 T.B "$tree"
+  for mod in A B; do test_cmd usepack_has "$tree/$OUT/$mod.usepack" k; done
+  (
+    tree="$W/S-4-by-path"
+    export FAKE_INLINE_SOURCE_PATH=0 LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
+    make_chain "$tree"
+    chmod +x "$tree/T/B.lean"
+    remote_build S-4-by-path "$tree" T.A T.B -o "$W/S-4-by-path.outputs.jsonl"
+    for mod in T.A T.B; do test_cmd_eq path source_forms S-4-by-path "$mod" "$tree"; done
+    test_cmd_eq true source_executable S-4-by-path T.B "$tree"
+    check_lines S-4-by-path --modules T.A,T.B --expect 'T.A|T.B:result=executed,action=digest' \
+      --same-as "$W/S-4.jsonl:action"
+    for mod in A B; do
+      assert_no_source_key "$tree/$OUT/$mod"
+      test_exp ! -e "$tree/$OUT/$mod.trace"
+    done
+    test_exp -s "$tree/$OUT/B.olean"
+    "$PYTHON" - "$W/S-4-by-path.outputs.jsonl" <<'PY'
 import json, sys
 from pathlib import Path
 
-header, *entries = map(json.loads, Path(sys.argv[1]).read_text().splitlines())
-assert isinstance(header, str), header
-assert [key for key, _ in entries] == [sys.argv[2]], ('only A may be exported', entries)
+path = Path(sys.argv[1])
+lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+assert all(isinstance(line, str) for line in lines[:1]), lines
+assert lines[1:] == [], ('no by-path module may be exported', lines[1:])
 PY
-  recompile_after_edit S-4-edit "$tree"
+    recompile_after_edit S-4-by-path-edit "$tree"
+  )
 )
 
 # S-5: the fake returns INVALID for an inline request for B before it runs the
@@ -227,4 +268,23 @@ LEAN
   test_cmd_eq $'executed T.C\nlocal T.A\nlocal T.B\nlocal T.W' remote_results S-8
   test_cmd_eq $'T.A\nT.B\nT.W\nT.C' run_targets S-8
   test_cmd_eq inline source_forms S-8 T.B "$tree"
+)
+
+# S-10: Lake reads a source as UTF-8 text before it builds the module, so a source that is not UTF-8 fails
+# before any request: it reaches the service neither inline nor by path, and gets no key and no trace.
+(
+  echo 'S-10: a source that is not UTF-8 is never sent'
+  export LAKE_CACHE_DIR="$W/S-10.cache" FAKE_CAS="$W/S-10.cas"
+  tree="$W/S-10"
+  make_chain "$tree"
+  printf -- '-- \377\n' >> "$tree/T/B.lean"
+  status=0
+  remote_build S-10 "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'containing non UTF-8 data' "$W/S-10.out"
+  match_text 'error: build failed' "$W/S-10.out"
+  test_cmd_eq '' source_forms S-10 T.B "$tree"
+  assert_no_source_key "$tree/$OUT/B"
+  test_exp ! -e "$tree/$OUT/B.trace"
+  test_exp ! -e "$tree/$OUT/B.olean"
 )

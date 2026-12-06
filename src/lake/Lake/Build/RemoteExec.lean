@@ -133,7 +133,8 @@ public inductive SessionDecision
   /-- The service answered with a different Lean githash. Only `local` may fall back. -/
   | toolchainMismatch (message : String)
   /-- The service must not be used, whatever the fallback: the client cannot run, the daemon refuses
-  the protocol, or it did not verify that its toolchain runs this Lake's Lean. -/
+  the protocol, it did not verify that its toolchain runs this Lake's Lean, or a later connection's
+  client does not read the `path` of an inline source that this process's requests carry (`admitHello`). -/
   | refused (message : String)
 
 /-- This process's decision: `none` until the first `hello`. -/
@@ -179,6 +180,30 @@ def helloVerdict (endpoint leanGithash : String) (j : Json) : SessionDecision :=
   return .refused s!"build service at {endpoint} did not verify its toolchain: \
     {(str? "reason").getD "no reason given"}; refusing to record its outputs"
 
+/-- Whether a `hello` answer says that the client reads the `path` of an inline source (`inlineSourcePath`); a
+missing or `false` field says no. -/
+def helloInlineSourcePath (j : Json) : Bool :=
+  (j.getObjValAs? Bool "inlineSourcePath").toOption.getD false
+
+/--
+`helloInlineSourcePath` of the `hello` answer that put the service in use: `none` until a decision first becomes
+`.active` (`ensureDecision`, `awaitService`, `endProbeTimer`), which writes it while holding `remoteDecisionRef`. Later
+decisions keep it, so that every request of the process is built for one value, which `admitHello` holds each later
+connection to.
+-/
+builtin_initialize remoteInlineSourcePathRef : IO.Ref (Option Bool) ← IO.mkRef none
+
+/-- Records `helloInlineSourcePath` of `hello`, the outcome of the `hello` that made the decision `.active`, unless
+one was recorded before (see `remoteInlineSourcePathRef`). -/
+def recordInlineSourcePath (hello : Except RemoteExec.Error Json) : BaseIO Unit := do
+  let reads := hello.toOption.any helloInlineSourcePath
+  remoteInlineSourcePathRef.modify fun v? => some (v?.getD reads)
+
+/-- Whether a request may send a module's source inline (`Module.remoteRunRequest`): the `hello` that put the service
+in use said that the client reads the inline source's `path` (`remoteInlineSourcePathRef`). -/
+public def remoteInlineSourcePath : BaseIO Bool :=
+  return (← remoteInlineSourcePathRef.get) == some true
+
 /-- Records that a service in use can no longer be used, so that the end-of-build line says so
 (`remoteDecisionState`). A decision that did not put the service in use is kept. -/
 def noteUnusable (d : SessionDecision) : BaseIO Unit :=
@@ -194,12 +219,20 @@ the service gone or another toolchain. Such a `hello` refuses every request; a r
 An unreachable `hello` is recorded here only under `fail`: under `wait` and `local` the connection
 can be one that a probe (`awaitService`, the re-probe timer) has already replaced, and its stale
 answer must not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`, and
-`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule.
+`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule. Once the service is in
+use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` without it is a refusal too: that
+client would ignore the `path` of the inline sources this process sends, and with it the module's
+`lean-remote.json` declarations.
 -/
 def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) :
     BaseIO (Option String) := do
   match helloVerdict endpoint leanGithash j with
-  | .active => return none
+  | .active =>
+    unless (← remoteInlineSourcePath) && !helloInlineSourcePath j do return none
+    let msg := s!"build service at {endpoint} no longer reads the path of an inline source (its hello has no \
+      inlineSourcePath), which this build's requests need; refusing to send them"
+    noteUnusable (.refused msg)
+    return some msg
   | .unreachable msg =>
     if fallback == .fail then
       noteUnusable (.unreachable msg)
@@ -239,9 +272,12 @@ def helloOutcome (endpoint leanGithash : String) (r : Except RemoteExec.Error Js
     else .unreachable s!"build service at {endpoint} did not answer: {e.message}"
   | .ok j => helloVerdict endpoint leanGithash j
 
-/-- The verdict of the `hello` of this process's connection (started if there is none). -/
-def decide (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) : BaseIO SessionDecision := do
-  return helloOutcome endpoint leanGithash (← RemoteExec.hello client)
+/-- The verdict of the `hello` of this process's connection (started if there is none), with that `hello`'s
+outcome. -/
+def decide (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) :
+    BaseIO (SessionDecision × Except RemoteExec.Error Json) := do
+  let hello ← RemoteExec.hello client
+  return (helloOutcome endpoint leanGithash hello, hello)
 
 /-- The first delay between two probes of the service (the fallback `wait`'s and the re-probe
 timer's), in milliseconds; each next one is twice the last, up to `remoteProbeMaxDelayMs`. -/
@@ -259,11 +295,12 @@ def utcNowText : BaseIO String := do
   | .ok now => return (Std.Time.DateTime.ofTimestampWithZone now .UTC).toISO8601String
   | .error _ => return "an unknown time"
 
-/-- The verdict of a `hello` on a bridge of its own (`RemoteExec.probe`, which `stop?` can end), as
-`decide` makes it. -/
+/-- The verdict of a `hello` on a bridge of its own (`RemoteExec.probe`, which `stop?` can end), with that `hello`'s
+outcome, as `decide` makes it. -/
 def probeVerdict (client : RemoteExec.ClientConfig) (endpoint leanGithash : String)
-    (stop? : Option RemoteExec.ProbeStop := none) : BaseIO SessionDecision := do
-  return helloOutcome endpoint leanGithash (← RemoteExec.probe client stop?)
+    (stop? : Option RemoteExec.ProbeStop := none) : BaseIO (SessionDecision × Except RemoteExec.Error Json) := do
+  let hello ← RemoteExec.probe client stop?
+  return (helloOutcome endpoint leanGithash hello, hello)
 
 /-! ## The re-probe timer of the fallback `local` -/
 
@@ -293,8 +330,9 @@ def sleepUnlessStopped (stop : RemoteExec.ProbeStop) (ms : Nat) : BaseIO Bool :=
 
 /-- Ends the re-probe timer with its verdict `d` unless `stopProbeTimer` removed it first, in one
 section of `remoteDecisionRef`: removes the timer and writes `d` if the decision is still `.unreachable`
-(`.active` also moves `remoteEpochRef` on). A failure noted after the verdict then starts a new timer. -/
-def endProbeTimer (serial : Nat) (d : SessionDecision) : BaseIO Unit :=
+(`.active` also moves `remoteEpochRef` on and records the probe's outcome `hello`, `recordInlineSourcePath`).
+A failure noted after the verdict then starts a new timer. -/
+def endProbeTimer (serial : Nat) (d : SessionDecision) (hello : Except RemoteExec.Error Json) : BaseIO Unit :=
   remoteDecisionRef.atomically do
     let running ← remoteProbeTimer.atomically (m := BaseIO) do
       if let some t ← getThe (Option ProbeTimer) then
@@ -305,7 +343,9 @@ def endProbeTimer (serial : Nat) (d : SessionDecision) : BaseIO Unit :=
     unless running do return
     if let some (.unreachable _) ← getThe (Option SessionDecision) then
       set (some d : Option SessionDecision)
-      if d matches .active then remoteEpochRef.modify (· + 1)
+      if d matches .active then
+        remoteEpochRef.modify (· + 1)
+        recordInlineSourcePath hello
 
 /-- The re-probe timer's loop (see `startProbeTimer`). -/
 def probeTimerLoop (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) (serial : Nat)
@@ -314,16 +354,16 @@ def probeTimerLoop (client : RemoteExec.ClientConfig) (endpoint leanGithash : St
   repeat
     unless ← sleepUnlessStopped stop delay.toNat do return
     delay := min (2 * delay) remoteProbeMaxDelayMs
-    let verdict ← probeVerdict client endpoint leanGithash (some stop)
+    let (verdict, hello) ← probeVerdict client endpoint leanGithash (some stop)
     if ← stop.isStopped then return
     match verdict with
     | .active =>
       -- A connection whose own `hello` refuses requests goes; the next request starts a new one
       RemoteExec.dropUnless fun h => helloVerdict endpoint leanGithash h matches .active
-      endProbeTimer serial .active
+      endProbeTimer serial .active hello
       return
     | .toolchainMismatch msg =>
-      endProbeTimer serial (.toolchainMismatch msg)
+      endProbeTimer serial (.toolchainMismatch msg) hello
       return
     -- A refused service stays unused and fails nothing
     | .unreachable _ | .refused _ => pure ()
@@ -407,15 +447,17 @@ public def exitProcess (rc : UInt8) : IO α := do
 
 /--
 The decision, made once per process while holding the lock: every worker waits for the one `hello`
-instead of starting a bridge of its own, and a failed decision is kept like a good one. Under the
-fallback `local` a decision `.unreachable` starts the re-probe timer, which may change it later.
+instead of starting a bridge of its own, and a failed decision is kept like a good one. A decision
+`.active` records that `hello`'s `inlineSourcePath` (`recordInlineSourcePath`). Under the fallback
+`local` a decision `.unreachable` starts the re-probe timer, which may change it later.
 -/
 def ensureDecision (client : RemoteExec.ClientConfig) (endpoint leanGithash : String)
     (fallback : RemoteFallback) : BaseIO SessionDecision :=
   remoteDecisionRef.atomically do
     if let some d ← getThe (Option SessionDecision) then return d
-    let d ← decide client endpoint leanGithash
+    let (d, hello) ← decide client endpoint leanGithash
     set (some d : Option SessionDecision)
+    if d matches .active then recordInlineSourcePath hello
     if (d matches .unreachable _) && fallback == .compileLocally then
       startProbeTimer client endpoint leanGithash
     return d
@@ -454,10 +496,12 @@ def awaitService (client : RemoteExec.ClientConfig) (endpoint leanGithash : Stri
     repeat
       IO.sleep delay
       delay := min (2 * delay) remoteProbeMaxDelayMs
-      match ← probeVerdict client endpoint leanGithash with
+      let (verdict, hello) ← probeVerdict client endpoint leanGithash
+      match verdict with
       | .active =>
         RemoteExec.dropUnless fun h => helloVerdict endpoint leanGithash h matches .active
         set (some SessionDecision.active)
+        recordInlineSourcePath hello
         remoteEpochRef.modify (· + 1)
         return .ok ()
       | .toolchainMismatch msg =>

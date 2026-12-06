@@ -3075,15 +3075,16 @@ inductive RemoteSourceState where
 /-- One capture of the source, shared by all attempts. Only an inline request can supply key evidence. -/
 structure InlineModuleSource where
   text : String
+  /-- The source's executable bit, which the inline entry carries into the action as a path input's mode would. -/
+  executable : Bool
   state : IO.Ref RemoteSourceState
 
 def ModulePreSetup.inlineSource? (self : ModulePreSetup) : JobM (Option InlineModuleSource) := do
   let some mode ← ModuleUsage.fileMode self.srcFile | return none
-  unless mode &&& 0o111 == 0 do return none
   let .ok bytes ← (IO.FS.readBinFile self.srcFile).toBaseIO | return none
   let some text := String.fromUTF8? bytes | return none
   unless Hash.ofText text == self.srcHash do return none
-  return some {text, state := ← IO.mkRef (.inline none)}
+  return some {text, executable := mode &&& 0o111 != 0, state := ← IO.mkRef (.inline none)}
 
 def Module.retrySourceByPath (mod : Module) (presetup : ModulePreSetup) (source : InlineModuleSource)
     (params : Json) : JobM (Option Json) := do
@@ -3291,6 +3292,9 @@ partial def serviceImportsUnchanged (importArts : NameMap ImportArtifacts) (s : 
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
 platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
 by digest; otherwise they go by path. `Module.serviceFor` promotes imports with no service record.
+The source goes inline, with its local path as `path` and, when it has one, its executable bit as
+`executable: true`, only while `source?` is inline and the client reads that `path` (`remoteInlineSourcePath`);
+otherwise `source?` turns by-path, so that the compile writes no usage key.
 Returns the request and the inputs that it takes by digest, each with its local path. It fails
 when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
 module's or a package's name can make.
@@ -3350,6 +3354,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let inline? : Option InlineModuleSource ← id do
     let some source := source? | return none
     unless (← source.state.get) matches .inline _ do return none
+    -- A client that ignores `path` would find no `lean-remote.json` declaration for the module
+    unless ← remoteInlineSourcePath do
+      source.state.set .byPath
+      return none
     return some source
   let inputs := if inline?.isSome then importFiles ++ head.inputFiles else
     #[(presetup.srcFile, srcRel)] ++ importFiles ++ head.inputFiles
@@ -3364,7 +3372,11 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   let files := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
-    | some source => files.push (Json.mkObj [("rel", srcRel), ("contents", source.text)])
+    | some source =>
+      -- The client reads `path` only to find the module's root; it is not part of the action
+      let entry : List (String × Json) :=
+        [("rel", srcRel), ("contents", source.text), ("path", presetup.srcFile.toString)]
+      files.push (Json.mkObj (if source.executable then entry ++ [("executable", (true : Json))] else entry))
     | none => files
   let params := Json.mkObj [
     ("argv", (toJson argv : Json)),
