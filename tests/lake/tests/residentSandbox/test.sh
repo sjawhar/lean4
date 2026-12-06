@@ -364,8 +364,10 @@ cat "$WORK/nosandbox.out"
 test_exp "$RB_EXIT" = 0
 match_text 'Your solution is okay!' "$WORK/nosandbox.out"
 match_text 'WARNING: Sandbox disabled' "$WORK/nosandbox.out"
-lines=$(sel "$RLOG" '.workspace == $w and .at >= $t0' --arg w "$nws" --argjson t0 "$t0")
-echo "--- lines of the workspace $nws:"; echo "$lines"
+# The workspace is this case's own. As in residentLog, a line counts from 1 s before t0: the Challenge
+# client's `at` has read up to 0.5 s before t0, with the process on and with it off.
+lines=$(sel "$RLOG" '.workspace == $w and .at >= $t0 - 1000' --arg w "$nws" --argjson t0 "$t0")
+echo "--- lines of the workspace $nws (t0 $t0, t1 $t1):"; echo "$lines"
 test_exp "$(jq -c '.args' <<<"$lines" | sort | tr -d '\n')" = '["build","Challenge"]["build","Solution"]'
 test_exp "$(jq -c 'select(.reason == "sandbox")' <<<"$lines" | wc -l)" = 0
 test_exp "$(count "$RLOG" '.clientPid == $c' --argjson c "$cpid")" = 0
