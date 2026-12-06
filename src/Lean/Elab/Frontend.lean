@@ -491,7 +491,7 @@ def runFrontend
       -- imports) calls `importModules`, which in turn requires the flag to be set. Restore it.
       unsafe enableInitializersExecution
     return snap
-  let snap ← Language.Lean.processWithParsed setup old? onParsed? ctx
+  let snap ← Language.Lean.process setup old? onParsed? ctx
   let snaps := Language.toSnapshotTree snap
   let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
 

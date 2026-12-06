@@ -463,7 +463,7 @@ is parsed in order to supply additional file metadata (or abort with a given ter
 
 `old?` is a previous resulting snapshot, if any, to be reused for incremental processing.
 
-The optional observer receives the actual header and command parses, their ending state, and
+`onParsed?`, if given, receives each actual header and command parse, its ending parser state, and
 whether parsing emitted an error. Reused syntax is not reported as a fresh parse.
 -/
 /-
@@ -479,10 +479,10 @@ General notes:
   delayed by threadpool starvation. We track whether we are still on the fast-forwarding path using
   the `sync` parameter on `parseCmd` and spawn an elaboration task when we leave it.
 -/
-partial def processWithParsed
+partial def process
     (setupImports : HeaderSyntax → ProcessingT IO (Except HeaderProcessedSnapshot SetupImportsResult))
     (old? : Option InitialSnapshot)
-    (onParsed? : Option (Syntax → ModuleParserState → Bool → BaseIO Unit)) :
+    (onParsed? : Option (Syntax → ModuleParserState → Bool → BaseIO Unit) := none) :
     ProcessingM InitialSnapshot :=
   (parseHeader old?).runWithParsed (old?.map (·.ictx)) onParsed?
 where
@@ -641,18 +641,11 @@ where
       let startTime := (← IO.monoNanosNow).toFloat / 1000000000
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
-      let (headerEnv, msgLog) ← try
-        Elab.processHeaderCore (leakEnv := true)
-          stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
-          setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
-          (headerStx? := stx) (origHeaderStx? := origStx)
-          (loadPlugins? := setup.loadPlugins?)
-      catch e =>
-        let env ← mkEmptyEnvironment
-        let msg : Message := {
-          fileName := ctx.fileName, pos := ctx.fileMap.toPosition stx.startPos, data := toString e
-        }
-        pure (env, ({} : MessageLog).add msg)
+      let (headerEnv, msgLog) ← Elab.processHeaderCore (leakEnv := true)
+        stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
+        setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
+        (headerStx? := stx) (origHeaderStx? := origStx)
+        (loadPlugins? := setup.loadPlugins?)
       let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then
@@ -1060,12 +1053,6 @@ where
     -- state here for further processing on the same thread
     return cmdState
 
-/-- Processes the Lean header and commands, optionally reusing a previous snapshot. -/
-def process
-    (setupImports : HeaderSyntax → ProcessingT IO (Except HeaderProcessedSnapshot SetupImportsResult))
-    (old? : Option InitialSnapshot) : ProcessingM InitialSnapshot :=
-  processWithParsed setupImports old? none
-
 /--
 Convenience function for tool uses of the language processor that skips header handling.
 -/
@@ -1075,7 +1062,7 @@ def processCommands (inputCtx : Parser.InputContext) (parserState : Parser.Modul
     BaseIO (Task CommandParsedSnapshot) := do
   let prom ← IO.Promise.new
   let cancelTk ← IO.CancelToken.new
-  processWithParsed.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk []
+  process.parseCmd (old?.map (·.2)) parserState commandState prom (sync := true) cancelTk []
     |>.run (old?.map (·.1))
     |>.run { inputCtx with }
   return prom.result!
