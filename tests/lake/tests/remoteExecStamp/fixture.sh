@@ -85,7 +85,10 @@ stamp_of() { lean --run "$STAMPS_LEAN" get "$1/.lake/build/outputs.stamps" "$2";
 # olean_hash_line TREE MOD: MOD has a record in TREE's outputs stamp, which this prints, with a line for its `.olean`'s
 # `.hash` file: the file's device, inode, size, modification time and status-change time (8 fields)
 olean_hash_line() {
-  stamp_of "$1" "$2" | tee /dev/stderr | awk '$1 ~ /\.olean\.hash$/ && NF == 8 { n++ } END { exit n >= 1 ? 0 : 1 }'
+  local record
+  record=$(stamp_of "$1" "$2")
+  printf '%s\n' "$record"
+  awk '$1 ~ /\.olean\.hash$/ && NF == 8 { n++ } END { exit n >= 1 ? 0 : 1 }' <<< "$record"
 }
 
 # check_lines LOG ARGS...: lines_check.py's checks of a LAKE_REMOTE_EXEC_LOG file (see its docstring)
