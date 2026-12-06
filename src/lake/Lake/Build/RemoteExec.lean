@@ -501,7 +501,7 @@ public def recordUnavailableFailure : JobM Unit := do
 
 /-- One line of `LAKE_REMOTE_EXEC_LOG` but its `kind`, `target` and times (see `appendRemoteLog`). -/
 public structure RemoteOutcome where
-  /-- `cached`, `executed`, `local-cache`, `kept`, `local`, `toolchain-mismatch`, `bucket`,
+  /-- `cached`, `executed`, `local-cache`, `stamp`, `kept`, `local`, `toolchain-mismatch`, `bucket`,
   `import-failed`, `timeout`, `oom`, `disk-limit` or `error`. -/
   result : String
   action? : Option String := none
@@ -554,7 +554,7 @@ public def ofError (e : RemoteExec.Error) : RemoteOutcome :=
   | .diskLimit => killed "disk-limit"
   | _ => error e.codeText
 
-/-- The line of outputs found without a compile (`local-cache`, `bucket`, `kept`), with the action
+/-- The line of outputs found without a compile (`local-cache`, `stamp`, `bucket`, `kept`), with the action
 and outputs of their service record, if any. This can be the action of an older input. -/
 public def ofRecord (result : String) (record? : Option RemoteExec.Record) : RemoteOutcome where
   result

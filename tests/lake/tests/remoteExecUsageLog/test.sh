@@ -4,7 +4,7 @@ source ../common.sh
 source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 
-inventory=(executed cached local toolchain-mismatch local-cache bucket oom disk-limit timeout import-failed error kept)
+inventory=(executed cached local toolchain-mismatch local-cache stamp bucket oom disk-limit timeout import-failed error kept)
 
 check_lines() {
   local label=$1
@@ -50,7 +50,7 @@ make_log_tree() {
   remote_build mixed-a "$W/mixed" T.A
   LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.Local remote_build mixed "$W/mixed" T.Local
   test_exp "$(run_targets mixed | sort)" = $'T.Cached\nT.Local\nT.Run'
-  test_cmd_eq $'cached T.Cached\nexecuted T.Run\nkept T.B\nlocal T.Local\nlocal-cache T.A' remote_results mixed
+  test_cmd_eq $'cached T.Cached\nexecuted T.Run\nkept T.B\nlocal T.Local\nstamp T.A' remote_results mixed
   check_lines mixed --modules T.A,T.B,T.Cached,T.Run,T.Local \
     --expect 'T.B:result=kept,action=digest,outputs=digests,exitCode=null' \
     --expect 'T.Cached|T.Run:outputs.usage=digest,outputs.resolved=digest,exitCode=0' \
@@ -73,7 +73,7 @@ for field in ('action', 'outputs'):
     assert mixed['T.A'][field] == rows(edited)['T.A'][field], mixed['T.A']
 PY
 
-  # A fresh tree restoring the current A by input hash gets the same local-cache row.
+  # A fresh tree restoring the current A by input hash gets a local-cache row with the same record.
   make_chain "$W/restored"
   unused_edit "$W/restored"
   remote_build restored "$W/restored" T.A
