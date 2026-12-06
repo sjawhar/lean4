@@ -1,0 +1,114 @@
+3d37e400000-3d3be400000 rw-p 00000000 00:00 0 
+55fa08892000-55fa08893000 r--p 00000000 08:10 5245725                    /scratch/rel/bin/lake
+55fa08893000-55fa08895000 r-xp 00000000 08:10 5245725                    /scratch/rel/bin/lake
+55fa08895000-55fa08896000 r--p 00001000 08:10 5245725                    /scratch/rel/bin/lake
+55fa08896000-55fa08897000 rw-p 00001000 08:10 5245725                    /scratch/rel/bin/lake
+55fa43247000-55fa4327d000 rw-p 00000000 00:00 0                          [heap]
+7b1afc000000-7b1afc023000 rw-p 00000000 00:00 0 
+7b1afc023000-7b1b00000000 ---p 00000000 00:00 0 
+7b1b03fff000-7b1b44000000 rw-p 00000000 00:00 0 
+7b1b44000000-7b1b44023000 rw-p 00000000 00:00 0 
+7b1b44023000-7b1b48000000 ---p 00000000 00:00 0 
+7b1b48b99000-7b1b88b9a000 rw-p 00000000 00:00 0 
+7b1b88b9a000-7b1b88dda000 rw-p 00000000 00:00 0 
+7b1b88dda000-7b1b88e02000 r--p 00000000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7b1b88e02000-7b1b88f9f000 r-xp 00028000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7b1b88f9f000-7b1b88fed000 r--p 001c5000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7b1b88fed000-7b1b88ff1000 r--p 00212000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7b1b88ff1000-7b1b88ff3000 rw-p 00216000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7b1b88ff3000-7b1b89000000 rw-p 00000000 00:00 0 
+7b1b89000000-7b1b890e2000 r--p 00000000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b890e2000-7b1b89411000 r-xp 000e2000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b89411000-7b1b89535000 r--p 00411000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b89535000-7b1b895ac000 r--p 00534000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b895ac000-7b1b895af000 rw-p 005ab000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b895af000-7b1b895b2000 rw-p 00000000 00:00 0 
+7b1b895b2000-7b1b895dc000 rw-p 005af000 08:10 4983920                    /scratch/rel/lib/libcrypto.so.3
+7b1b89600000-7b1b8cc6e000 r--p 00000000 08:10 4983927                    /scratch/rel/lib/libleanshared.so
+7b1b8cc6e000-7b1b938e6000 r-xp 0366d000 08:10 4983927                    /scratch/rel/lib/libleanshared.so
+7b1b938e6000-7b1b93bf2000 r--p 0a2e4000 08:10 4983927                    /scratch/rel/lib/libleanshared.so
+7b1b93bf2000-7b1b93c02000 rw-p 0a5ef000 08:10 4983927                    /scratch/rel/lib/libleanshared.so
+7b1b93c02000-7b1b93ebd000 rw-p 00000000 00:00 0 
+7b1b93ef9000-7b1b93f1b000 r--p 00000000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b93f1b000-7b1b93fb8000 r-xp 00022000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b93fb8000-7b1b93fea000 r--p 000bf000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b93fea000-7b1b93ff3000 r--p 000f0000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b93ff3000-7b1b93ff8000 rw-p 000f9000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b93ff8000-7b1b94000000 rw-p 000ff000 08:10 4983926                    /scratch/rel/lib/libssl.so.3
+7b1b94000000-7b1b940a2000 r--p 00000000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b940a2000-7b1b941d3000 r-xp 000a2000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b941d3000-7b1b94261000 r--p 001d3000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b94261000-7b1b94270000 r--p 00260000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b94270000-7b1b94273000 rw-p 0026f000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b94273000-7b1b94277000 rw-p 00000000 00:00 0 
+7b1b94277000-7b1b942cc000 rw-p 00272000 08:10 4997108                    /scratch/rel/lib/libstdc++.so.6
+7b1b9431e000-7b1b94330000 r--p 00000000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7b1b94330000-7b1b943b1000 r-xp 00012000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7b1b943b1000-7b1b943fe000 r--p 00093000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7b1b943fe000-7b1b943ff000 r--p 000df000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7b1b943ff000-7b1b94400000 rw-p 000e0000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7b1b94400000-7b1b94849000 r--p 00000000 08:10 4983924                    /scratch/rel/lib/libLake_shared.so
+7b1b94849000-7b1b952ec000 r-xp 00448000 08:10 4983924                    /scratch/rel/lib/libLake_shared.so
+7b1b952ec000-7b1b9531b000 r--p 00eea000 08:10 4983924                    /scratch/rel/lib/libLake_shared.so
+7b1b9531b000-7b1b95320000 rw-p 00f18000 08:10 4983924                    /scratch/rel/lib/libLake_shared.so
+7b1b95320000-7b1b9532c000 rw-p 00000000 00:00 0 
+7b1b953a4000-7b1b953b4000 rw-p 00000000 00:00 0 
+7b1b953b4000-7b1b953ba000 rw-p 00000000 00:00 0 
+7b1b953ba000-7b1b953be000 r--p 00000000 08:10 4983921                    /scratch/rel/lib/libgcc_s.so.1
+7b1b953be000-7b1b953e1000 r-xp 00004000 08:10 4983921                    /scratch/rel/lib/libgcc_s.so.1
+7b1b953e1000-7b1b953e5000 r--p 00027000 08:10 4983921                    /scratch/rel/lib/libgcc_s.so.1
+7b1b953e5000-7b1b953e6000 r--p 0002a000 08:10 4983921                    /scratch/rel/lib/libgcc_s.so.1
+7b1b953e6000-7b1b953e9000 rw-p 0002b000 08:10 4983921                    /scratch/rel/lib/libgcc_s.so.1
+7b1b953e9000-7b1b953eb000 rw-p 00000000 00:00 0 
+7b1b953eb000-7b1b953ec000 r--p 00000000 00:175 947285                    /usr/lib/x86_64-linux-gnu/librt.so.1
+7b1b953ec000-7b1b953ed000 r-xp 00001000 00:175 947285                    /usr/lib/x86_64-linux-gnu/librt.so.1
+7b1b953ed000-7b1b953ee000 r--p 00002000 00:175 947285                    /usr/lib/x86_64-linux-gnu/librt.so.1
+7b1b953ee000-7b1b953ef000 r--p 00002000 00:175 947285                    /usr/lib/x86_64-linux-gnu/librt.so.1
+7b1b953ef000-7b1b953f0000 rw-p 00003000 00:175 947285                    /usr/lib/x86_64-linux-gnu/librt.so.1
+7b1b953f0000-7b1b953f1000 r--p 00000000 00:175 947167                    /usr/lib/x86_64-linux-gnu/libdl.so.2
+7b1b953f1000-7b1b953f2000 r-xp 00001000 00:175 947167                    /usr/lib/x86_64-linux-gnu/libdl.so.2
+7b1b953f2000-7b1b953f3000 r--p 00002000 00:175 947167                    /usr/lib/x86_64-linux-gnu/libdl.so.2
+7b1b953f3000-7b1b953f4000 r--p 00002000 00:175 947167                    /usr/lib/x86_64-linux-gnu/libdl.so.2
+7b1b953f4000-7b1b953f5000 rw-p 00003000 00:175 947167                    /usr/lib/x86_64-linux-gnu/libdl.so.2
+7b1b953f5000-7b1b953f6000 r--p 00000000 00:175 947277                    /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7b1b953f6000-7b1b953f7000 r-xp 00001000 00:175 947277                    /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7b1b953f7000-7b1b953f8000 r--p 00002000 00:175 947277                    /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7b1b953f8000-7b1b953f9000 r--p 00002000 00:175 947277                    /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7b1b953f9000-7b1b953fa000 rw-p 00003000 00:175 947277                    /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7b1b953ff000-7b1b95407000 r--p 00000000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b95407000-7b1b95423000 r-xp 00008000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b95423000-7b1b9542c000 r--p 00024000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b9542c000-7b1b9542d000 r--p 0002c000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b9542d000-7b1b9542e000 rw-p 0002d000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b9542e000-7b1b95431000 rw-p 0002f000 08:10 4983925                    /scratch/rel/lib/libuv.so.1
+7b1b95431000-7b1b95442000 r--p 00000000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b95442000-7b1b954ba000 r-xp 00011000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b954ba000-7b1b954d1000 r--p 00089000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b954d1000-7b1b954d3000 r--p 0009f000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b954d3000-7b1b954d4000 rw-p 000a1000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b954d4000-7b1b954da000 rw-p 000a3000 08:10 4983923                    /scratch/rel/lib/libgmp.so.10
+7b1b954da000-7b1b954dc000 rw-p 00000000 00:00 0 
+7b1b954dc000-7b1b954dd000 r--p 00000000 08:10 4997109                    /scratch/rel/lib/libleanshared_1.so
+7b1b954dd000-7b1b954de000 r-xp 00000000 08:10 4997109                    /scratch/rel/lib/libleanshared_1.so
+7b1b954de000-7b1b954df000 r--p 00000000 08:10 4997109                    /scratch/rel/lib/libleanshared_1.so
+7b1b954df000-7b1b954e0000 rw-p 00000000 08:10 4997109                    /scratch/rel/lib/libleanshared_1.so
+7b1b954e0000-7b1b954e1000 r--p 00000000 08:10 4983922                    /scratch/rel/lib/libleanshared_2.so
+7b1b954e1000-7b1b954e2000 r-xp 00000000 08:10 4983922                    /scratch/rel/lib/libleanshared_2.so
+7b1b954e2000-7b1b954e3000 r--p 00000000 08:10 4983922                    /scratch/rel/lib/libleanshared_2.so
+7b1b954e3000-7b1b954e4000 rw-p 00000000 08:10 4983922                    /scratch/rel/lib/libleanshared_2.so
+7b1b954e4000-7b1b954e5000 r--p 00000000 08:10 4997110                    /scratch/rel/lib/libInit_shared.so
+7b1b954e5000-7b1b954e6000 r-xp 00000000 08:10 4997110                    /scratch/rel/lib/libInit_shared.so
+7b1b954e6000-7b1b954e7000 r--p 00000000 08:10 4997110                    /scratch/rel/lib/libInit_shared.so
+7b1b954e7000-7b1b954e8000 rw-p 00000000 08:10 4997110                    /scratch/rel/lib/libInit_shared.so
+7b1b954e8000-7b1b954ea000 rw-p 00000000 00:00 0 
+7b1b954ea000-7b1b954ee000 r--p 00000000 00:00 0                          [vvar]
+7b1b954ee000-7b1b954f0000 r--p 00000000 00:00 0                          [vvar_vclock]
+7b1b954f0000-7b1b954f2000 r-xp 00000000 00:00 0                          [vdso]
+7b1b954f2000-7b1b954f3000 r--p 00000000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7b1b954f3000-7b1b95521000 r-xp 00001000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7b1b95521000-7b1b9552c000 r--p 0002f000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7b1b9552c000-7b1b9552e000 r--p 0003a000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7b1b9552e000-7b1b9552f000 rw-p 0003c000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7b1b9552f000-7b1b95530000 rw-p 00000000 00:00 0 
+7ffe8d13d000-7ffe8d15e000 rw-p 00000000 00:00 0                          [stack]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]

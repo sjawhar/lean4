@@ -1,0 +1,5 @@
+name = "resident_inventory"
+defaultTargets = ["Tiny"]
+
+[[lean_lib]]
+name = "Tiny"
