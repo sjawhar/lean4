@@ -5,7 +5,7 @@ if [[ ! -f $REMOTE_DIR/usage-cutoff.sh ]]; then service_skip; fi
 source "$REMOTE_DIR/usage-cutoff.sh"
 export LAKE_USAGE_CUTOFF_KEEP=true LAKE_USAGE_CUTOFF_TRACE=1
 
-# The `run` targets but #28's LakeHash actions (`<module>:hashes`), which hash held outputs and compile nothing.
+# The `run` targets except LakeHash actions (`<module>:hashes`), which hash held outputs and compile nothing.
 compile_targets() {
   local targets
   targets=$(run_targets "$1") || return
