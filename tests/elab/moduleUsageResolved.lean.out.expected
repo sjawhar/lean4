@@ -16,6 +16,6 @@ truncated: truncated
 trailing: trailing bytes
 duplicate: two entries of the identity ced2a81aec1f310df34ddf3620430fc4
 resolvedId = Enc.name: true
-version (some 15) resolved field false
+version (some 16) resolved field false
 digest matches true none group true
 own name true
