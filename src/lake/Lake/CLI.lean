@@ -19,6 +19,8 @@ public import Lake.CLI.Resident.Protocol
 public import Lake.CLI.Resident.Client
 public import Lake.CLI.Resident.Server
 public import Lake.CLI.Resident.State
+public import Lake.CLI.Resident.Fingerprint
+public import Lake.CLI.Resident.Graph
 public import Lake.CLI.Serve
 public import Lake.CLI.Shake
 public import Lake.CLI.Translate

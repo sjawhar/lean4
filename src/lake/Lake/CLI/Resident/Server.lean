@@ -10,6 +10,9 @@ public import Lake.Config.Workspace
 public import Lake.Load.Config
 public import Lake.Util.Log
 import Lake.CLI.Resident.Protocol
+import Lake.CLI.Resident.Graph
+import Lake.Build.Index
+import Lake.Load.Lean.Elab
 import Lake.Load.Workspace
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
@@ -110,6 +113,8 @@ structure Server where
   /-- Held by the build that runs. -/
   turn : Std.BaseMutex
   kept : IO.Ref (Option Kept)
+  /-- The derived facets' jobs of the kept workspace's builds. -/
+  graph : Graph
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
   driver : Driver
@@ -415,7 +420,9 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
         for warning in warnings do logWarning warning
         return ws
       st.kept.set none
-      let ws ← loadWorkspace config
+      st.graph.drop
+      -- The next load imports again a lakefile's imports other than Lean's and Lake's
+      let ws ← tryFinally (loadWorkspace config) forgetWorkspaceImportEnvs
       loaded.set true
       if let some opts := check.opts? then st.keep ws opts
       return ws
@@ -448,10 +455,11 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
     | .error e => do
       h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
       pure (1, false)
+  let keptModules ← st.graph.keptModules
   st.markIdle
   if ← h.alive.get then
     conn.send <| jsonFrame Frame.exit <| Json.mkObj [
-      ("exit", toJson status.toNat), ("reloaded", toJson reloaded), ("keptModules", toJson (0 : Nat))]
+      ("exit", toJson status.toNat), ("reloaded", toJson reloaded), ("keptModules", toJson keptModules)]
 
 /-- Serves one build, whose turn this connection holds. -/
 def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
@@ -464,7 +472,7 @@ def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
     let check ← st.loadInputs h.req.args
     let check ← gitChecks check
     st.runBuild h check).toBaseIO
-  st.reply conn h result
+  try st.reply conn h result finally st.graph.commit
 
 /-- Serves one connection: the `hello`, then the build in its turn. -/
 def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
@@ -523,12 +531,14 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let signalHandler ← Signal.mk 15 false
   let sigterm ← signalHandler.next
   let now ← IO.monoMsNow
+  let graph ← Graph.new
+  graphHook.set (some graph.begin)
   let st : Server := {
     dir, podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := starting.workspace
     keyHash := starting.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt := ← wallMs
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
-    turn := ← Std.BaseMutex.new, kept := ← IO.mkRef none, watched := ← IO.mkRef #[], driver
+    turn := ← Std.BaseMutex.new, kept := ← IO.mkRef none, graph, watched := ← IO.mkRef #[], driver
     lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)

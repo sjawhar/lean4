@@ -25,8 +25,22 @@ open System (FilePath)
 
 namespace Lake
 
+/--
+How a build of the resident Lake process memoizes a facet: from the facet's info and function, the
+job to store. `Lake.Resident.Graph` returns a job of an earlier build where what its function fetched
+gives the same results.
+-/
+public structure GraphHook where
+  create : (info : BuildInfo) → FetchM (Job (BuildData info.key)) → FetchM (Job (BuildData info.key))
+
+/--
+Set by the resident Lake process alone: gives each build (`Workspace.startBuild`) its `GraphHook`.
+Unset, a build memoizes each facet with its function.
+-/
+public builtin_initialize graphHook : IO.Ref (Option (BuildContext → BaseIO GraphHook)) ← IO.mkRef none
+
 /-- Recursive build function for anything in the Lake build index. -/
-def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
+def recBuildWithIndex (hook? : Option GraphHook) (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
   match info with
   | .target pkg target => do
     if let some decl := pkg.findTargetDecl? target then
@@ -45,7 +59,9 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
         let recFetch := config.fetchFn <| cast (by simp [h]) data
         if config.memoize then
           let key := BuildKey.facet target facet
-          fetchOrCreate key recFetch
+          match hook? with
+          | none => fetchOrCreate key recFetch
+          | some hook => fetchOrCreate key (hook.create (.facet target kind data facet) recFetch)
         else
           recFetch
       else
@@ -55,12 +71,16 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
       error s!"invalid target '{info}': unknown facet '{facet}'"
 
 /-- Recursive build function with memoization. -/
-def recFetchWithIndex : (info : BuildInfo) → RecBuildM (Job (BuildData info.key)) :=
- inline <| recFetchAcyclic (β := (Job <| BuildData ·.key)) BuildInfo.key recBuildWithIndex
+def recFetchWithIndex (hook? : Option GraphHook) : (info : BuildInfo) → RecBuildM (Job (BuildData info.key)) :=
+ inline <| recFetchAcyclic (β := (Job <| BuildData ·.key)) BuildInfo.key (recBuildWithIndex hook?)
 
 /--
 Run a recursive Lake build using the Lake build index
 and a topological / suspending scheduler.
 -/
 @[inline] public nonrec def FetchT.run (x : FetchT m α) : RecBuildT m α :=
-  x.run recFetchWithIndex
+  x.run (recFetchWithIndex none)
+
+/-- `FetchT.run`, with the resident Lake process's hook of the build, if any (`graphHook`). -/
+@[inline] public def FetchT.runWith (hook? : Option GraphHook) (x : FetchT m α) : RecBuildT m α :=
+  EquipT.run x (recFetchWithIndex hook?)

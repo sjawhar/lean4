@@ -24,21 +24,50 @@ open System Lean
 
 namespace Lake
 
-/- Cache for the imported header environment of Lake configuration files. -/
+/-- Whether each import is of a module of Lean's or Lake's own (`Init`, `Std`, `Lean` or `Lake`). -/
+public def coreImports (imports : Array Import) : Bool :=
+  imports.all fun imp => match imp.module.getRoot with
+    | `Init | `Std | `Lean | `Lake => true
+    | _ => false
+
+/-
+Cache for the imported header environment of Lake configuration files, by the imports and their
+`importIdentity`.
+-/
 builtin_initialize importEnvCache :
-  IO.Ref (Std.HashMap (Array Import) Environment) ← IO.mkRef {}
+  IO.Ref (Std.HashMap (Array Import × String) Environment) ← IO.mkRef {}
+
+/-- The search path, and the identity of each import's `.olean` in it. -/
+def importIdentity (imports : Array Import) : BaseIO String := do
+  let mut id := toString (← searchPathRef.get)
+  for imp in imports do
+    match ← (findOLean imp.module >>= (·.metadata)).toBaseIO with
+    | .ok m =>
+      id := id ++ s!"\n{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
+        {m.statusChanged.sec} {m.statusChanged.nsec}"
+    | .error _ => id := id ++ "\n-"
+  return id
 
 /-- Like `importModules`, but fetch the resulting import state from the cache if possible. -/
 public def importModulesUsingCache
   (imports : Array Import) (opts : Options) (trustLevel : UInt32)
 : IO Environment := do
-  if let some env := (← importEnvCache.get)[imports]? then
+  let key := (imports, ← importIdentity imports)
+  if let some env := (← importEnvCache.get)[key]? then
     return env
 
   unsafe enableInitializersExecution  -- needed for `loadExts`
   let env ← importModules (loadExts := true) imports opts trustLevel
-  importEnvCache.modify (·.insert imports env)
+  importEnvCache.modify (·.insert key env)
   return env
+
+/--
+Drops the cached environments of imports beyond Lean's and Lake's own modules (`coreImports`). The
+resident Lake process keeps none of them from one load to the next: such a module can change between
+its builds, as Lean's and Lake's cannot while it runs.
+-/
+public def forgetWorkspaceImportEnvs : BaseIO Unit :=
+  importEnvCache.modify (·.filter fun (imports, _) _ => coreImports imports)
 
 /-- Like `Lean.Elab.processHeader`, but using `importEnvCache`. -/
 -- TODO: Update to incorporate the module system
