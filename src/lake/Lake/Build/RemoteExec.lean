@@ -186,8 +186,8 @@ def helloInlineSourcePath (j : Json) : Bool :=
 /--
 `helloInlineSourcePath` of the `hello` answer that put the service in use: `none` until a decision first becomes
 `.active` (`ensureDecision`, `awaitService`, `endProbeTimer`), which writes it while holding `remoteDecisionRef`. Later
-decisions keep it, so that every request of the process is built for one value, which `admitHello` holds each later
-connection to.
+decisions keep it, so that every request of the process is built for one value. With usage cutoff enabled,
+`admitHello` holds each later connection to it.
 -/
 builtin_initialize remoteInlineSourcePathRef : IO.Ref (Option Bool) ← IO.mkRef none
 
@@ -217,16 +217,16 @@ the service gone or another toolchain. Such a `hello` refuses every request; a r
 An unreachable `hello` is recorded here only under `fail`: under `wait` and `local` the connection
 can be one that a probe (`awaitService`, the re-probe timer) has already replaced, and its stale
 answer must not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`, and
-`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule. Once the service is in
-use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` without it is a refusal too: that
-client would ignore the `path` of the inline sources this process sends, and with it the module's
-`lean-remote.json` declarations.
+`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule. With usage cutoff enabled, once the
+service is in use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` without it is a refusal too.
+That client would ignore the `path` of the inline sources this process sends, and with it the module's
+`lean-remote.json` declarations. With the cutoff off, sources go by path and do not need this capability.
 -/
-def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) :
-    BaseIO (Option String) := do
+def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usageCutoff : Bool)
+    (j : Json) : BaseIO (Option String) := do
   match helloVerdict endpoint leanGithash j with
   | .active =>
-    unless (← remoteInlineSourcePath) && !helloInlineSourcePath j do return none
+    unless usageCutoff && (← remoteInlineSourcePath) && !helloInlineSourcePath j do return none
     let msg := s!"build service at {endpoint} no longer reads the path of an inline source (its hello has no \
       inlineSourcePath), which this build's requests need; refusing to send them"
     noteUnusable (.refused msg)
@@ -256,9 +256,10 @@ public def remoteSession? : JobM (Option RemoteSession) := do
     | none => IO.FS.realPath (← getLeanInstall).sysroot
   let leanGithash := (← getLeanInstall).githash
   let helloParams ← mkHelloParams cfg sysroot leanGithash (command? := none)
+  let usageCutoff := (← getLakeEnv).usageCutoff
   let client : RemoteExec.ClientConfig := {
     exe := cfg.client, socket? := cfg.socket?, helloParams
-    admit := admitHello cfg.endpoint leanGithash cfg.fallback }
+    admit := admitHello cfg.endpoint leanGithash cfg.fallback usageCutoff }
   return some {cfg, client, sysroot, toolchain, leanGithash}
 
 /-- The verdict of a `hello` call's outcome: a call that failed with `invalid` (the client cannot
@@ -1371,17 +1372,17 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
     let some trace := depTrace.withInputs? ((depTrace.inputs.set! 0 objs).set! 1 libs) | keep
     return trace
 
-/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can replace an inline source with its path
-without rebuilding the request or promoting its inputs again. -/
+/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can give the request's by-path form, which the request's
+build kept, so that the retry promotes no input again. -/
 def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
-    (retryInvalid? : Option (Json → JobM (Option Json))) :
+    (retryInvalid? : Option (JobM (Option Json))) :
     JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
   let epoch ← remoteEpoch
   let answer ← runAction s epoch params lost
   if let some retry := retryInvalid? then
     if let .error e := answer then
       if e.code == .invalid then
-        if let some params ← retry params then
+        if let some params ← retry then
           let epoch ← remoteEpoch
           return (epoch, ← runAction s epoch params lost)
   return (epoch, answer)
@@ -1455,7 +1456,7 @@ again (`remakeLost`), which is sent once more; that answer is the result.
 -/
 public partial def runRetryingLost (s : RemoteSession)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (retryInvalid? : Option (Json → JobM (Option Json)) := none) :
+    (retryInvalid? : Option (JobM (Option Json)) := none) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
@@ -1497,7 +1498,7 @@ is taken after `build`, which promotes the request's inputs, and released while 
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
-    (retryInvalid? : Option (Json → JobM (Option Json)) := none) :
+    (retryInvalid? : Option (JobM (Option Json)) := none) :
     JobM (Except PromotionError α) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
