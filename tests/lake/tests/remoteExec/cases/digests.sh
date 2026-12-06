@@ -381,7 +381,7 @@ row_D12() (
 # promotes Rx.A holding Rx.A's input lock, its run held at the fake's barrier until the second waits for that lock;
 # the second then restores the first's promotion from the Lake cache and sends no request for Rx.A. Rx.A's action runs
 # once, both builds succeed, both trees end with the service's bytes and Rx.A's trace has the service's record, and
-# each Rx.A keeps the line `local-cache` of its replay with no record
+# each Rx.A keeps the line `stamp` of its outputs-stamp check (its files are the cache's entries) with no record
 row_D13() (
   local dep lock pa pb rca rcb
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -430,9 +430,9 @@ row_D13() (
   test_cmd record_of "$DW/D13-b/.lake/build/lib/lean/Rx/A.trace" Rx.A
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$DW/D13-b.fake.log" "inputs=$FAKE_CAS"
   check_lines "$DW/D13-a.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
   check_lines "$DW/D13-b.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 )
 
 run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13

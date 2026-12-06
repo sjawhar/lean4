@@ -32,8 +32,8 @@ same_actions() {
   usepack_alone "$W/switch-off/$OUT/B"
   for part in k u v; do usepack_has "$W/switch-off/$OUT/B.usepack" "$part"; done
 
-  # N-7: unchanged inputs replay a keep-on compile with either switch value. A
-  # fresh tree with keep off also restores the same outputs by input hash.
+  # N-7: unchanged inputs are taken (by the outputs stamp of the service's compile) from a keep-on compile with
+  # either switch value. A fresh tree with keep off restores the same outputs by input hash.
   export FAKE_CAS="$W/switch-on-cas" LAKE_CACHE_DIR="$W/switch-on-cache"
   make_chain "$W/switched-fresh"
   LAKE_USAGE_CUTOFF_KEEP=false remote_build switched-fresh "$W/switched-fresh" T.B
@@ -41,8 +41,9 @@ same_actions() {
   LAKE_USAGE_CUTOFF_KEEP=true remote_build switched-back "$W/switch-on" T.B
   for label in switched switched-back switched-fresh; do
     hello_only "$label"
+    if [ "$label" = switched-fresh ]; then result=local-cache; else result=stamp; fi
     test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
-      --expect '*:result=local-cache,exitCode=null' --same-as "$W/switch-on.jsonl:action,outputs"
+      --expect "*:result=$result,exitCode=null" --same-as "$W/switch-on.jsonl:action,outputs"
   done
 )
 

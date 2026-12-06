@@ -234,7 +234,8 @@ LAKE_REMOTE_CACHE.
 
 The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
 before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
-local-cache, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
+local-cache, stamp, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom,
+disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
 <e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
