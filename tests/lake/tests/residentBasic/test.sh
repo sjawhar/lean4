@@ -5,8 +5,10 @@ source ../resident-lib.sh
 ./clean.sh
 
 # The resident Lake process: its start, its later builds, the descriptors it does not inherit, the exits a build calls,
-# and the client's directory. The cases are the rows of plan.md's state table that name `residentBasic`: `first`,
-# `second`, `pipes`, `lowFds`, `exitCodes`, and `subdirTarget` (the gap analysis, item 9).
+# and the client's directory. The cases are the rows of plan.md's state table that name `residentBasic`: `first` (the
+# client reserves and admits the process under the pod directory's `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and
+# its pod entry locates its record), `second`, `pipes`, `lowFds`, `exitCodes`, and `subdirTarget` (the gap analysis,
+# item 9).
 
 # The process, its record and its descriptors are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -41,6 +43,7 @@ sbuild() {
   wait "$RB_PID"
   RB_EXIT=$?
   set -e
+  resident_track_scan
   echo "--- stdout of client $RB_PID (exit $RB_EXIT)"; cat "$RB_STDOUT"
   echo "--- stderr of client $RB_PID"; cat "$RB_STDERR"
   echo "--- line of client $RB_PID: $(rline "$RB_PID")"
@@ -76,15 +79,6 @@ stat_field() { sed 's/.*) //' "/proc/$1/stat" | awk -v n="$2" '{ print $(n - 2) 
 fd_links() {
   local f
   for f in /proc/"$1"/fd/*; do readlink "$f" 2>/dev/null || true; done
-}
-
-# lock_held FILE: whether a process holds a `flock` on FILE
-lock_held() {
-  "$PYTHON" -c 'import fcntl, sys
-with open(sys.argv[1], "a") as f:
-    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError: sys.exit(0)
-sys.exit(1)' "$1"
 }
 
 # inherited_fds: from lines `<n> <flags>` on stdin (the fixtures' shape: the `flags` of /proc/<pid>/fdinfo/<n> in
@@ -167,7 +161,7 @@ WS=$(pwd -P)
 
 # --- first ---
 
-echo "# first: the first build starts one process under pod.lock, which stays after its client exits"
+echo "# first: the first build reserves and admits one process under the pod directory's pod.lock; it stays after its client exits"
 t0=$(date +%s%3N)
 sbuild --
 test_exp "$RB_EXIT" = 0
@@ -179,12 +173,16 @@ if on; then
   test_exp "$B1" != "$RB_PID"
   kill -0 "$B1" 2>/dev/null || fail "the resident process $B1 ended with its first client"
   test_exp "$(resident_pids | wc -l)" = 1
-  test -f "$LAKE_RESIDENT_DIR/pod.lock" || fail "no pod.lock in $LAKE_RESIDENT_DIR"
+  test -f "$LAKE_RESIDENT_POD_DIR/pod.lock" || fail "no pod.lock in the pod directory $LAKE_RESIDENT_POD_DIR"
+  test ! -e "$LAKE_RESIDENT_DIR/pod.lock" || fail "a pod.lock in the private directory $LAKE_RESIDENT_DIR"
   rec=$(record_of "$B1") || fail "no record in $LAKE_RESIDENT_DIR names the builder $B1"
   wait_state "$rec" idle || fail "the record is not idle after the build: $(cat "$rec")"
   cat "$rec"
   id=$(basename "$rec" .json)
   [[ $id =~ ^[0-9a-f]{32}$ ]] || fail "the record's name $id is not 32 lower-case hex characters"
+  # The pod entry of the admitted process locates this record and holds no secret
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$id" "$LAKE_RESIDENT_DIR"
+  test_exp "$(pod_phase "$LAKE_RESIDENT_POD_DIR/pod/$id.json")" = admitted
   exe=$(readlink "/proc/$B1/exe")
   jq -e --arg id "$id" --argjson pid "$B1" --arg st "$(stat_field "$B1" 22)" --arg ws "$WS" --arg exe "$exe" \
     --argjson ino "$(stat -L -c %i "$exe")" --argjson size "$(stat -L -c %s "$exe")" \

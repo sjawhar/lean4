@@ -2,6 +2,14 @@
 source ../common.sh
 source ../resident-lib.sh
 
+# The resident process's life: the rows of the plan's state table that name `residentLife`. Cases: `noShellHighFd`
+# (no shell can close an inherited descriptor above 9: start-failed), `startTimeout` (no record within the start
+# timeout: start-failed), `idleDefault` and `idleSetting` (the idle period), `twoAtOnce` (two clients of one workspace
+# share one process), `killed`, `stopped` and `staleRecord` (a dead, stopped or stale process is replaced), `clientKilled`
+# and `processKilled` (a death during a build), `starterKilled` (a reservation whose client died before its process
+# was ready: a late process exits without loading, and after the reservation's deadline the next client retires the
+# slot and proves the exit before it admits a new process), and `nested` (a build inside a resident build).
+
 ./clean.sh
 mkdir -p work
 export LAKE_RESIDENT_LOG=${LAKE_RESIDENT_LOG:-$PWD/work/produced.resident.log}
@@ -14,7 +22,11 @@ export LAKE_ARTIFACT_CACHE=false LAKE_NO_CACHE=true LAKE_RESIDENT_IDLE=60
 export LAKE_RESIDENT_POD_MAX=2
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_NO_BUILD_LOCK LAKE_RESIDENT_ENV_IGNORE
 
-# fixtures/stat-{gvisor,runc}.txt were captured with cat /proc/$$/stat (the plan's command).
+# fixtures/stat-{gvisor,runc}.txt were captured with cat /proc/$$/stat (the plan's command). resident-lib.sh reads a
+# process's start time (field 22) with stat_start_time, for each checked signal and for the cleanup.
+echo 'fixtures: the start time of /proc/<pid>/stat'
+test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-gvisor.txt")" = 1021421
+test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-runc.txt")" = 505487
 # staleRecord changes a real record's startTime; it must never signal a pid with another startTime.
 
 declare -A CLIENT_OUTPUTS=()
@@ -95,6 +107,22 @@ assert_new() {
   expect_resident "$RB_PID"
   test_exp "$(builder_of "$RB_PID")" != "$OLD_BUILDER"
   test_exp "$(rfield "$RB_PID" newProcess)" = true
+}
+# reserve_and_kill DELAY_MS: starts a build at one slot (LAKE_RESIDENT_POD_MAX=1) whose client's start timeout (2 s)
+# sets its reservation's deadline and whose new process waits DELAY_MS before its first record; once the reservation
+# (RESERVED_ID) and its process (RESERVED_PID, RESERVED_START) exist, kills the client
+reserved_now() { RESERVED_ID=$(pod_reserved_id); }
+reserved_proc() { RESERVED_PID=$(resident_serve_pid "$RESERVED_ID"); }
+reserve_and_kill() {
+  local starter
+  start_build LAKE_RESIDENT_POD_MAX=1 LAKE_RESIDENT_START_TIMEOUT=2 "LAKE_RESIDENT_START_DELAY_MS=$1" -- P
+  starter=$RB_PID
+  test_cmd poll 10 reserved_now
+  test_cmd poll 10 reserved_proc
+  RESERVED_START=$(proc_start_time "$RESERVED_PID")
+  kill -KILL "$starter"
+  collect "$starter"
+  want_exit 137
 }
 
 # none + a high inherited fd, with no shell capable of closing it: D4 start-failed.
@@ -294,6 +322,49 @@ EOF
   test_exp "$(builder_of "$client")" = "$pid"
   test_exp "$(rfield "$client" exit)" = 137
   wait_gone "$pid" 5
+fi
+
+# reserved + the reserving client dies before its process is ready (S8). One slot, so a new admission needs the
+# reservation's.
+enter starterKilled
+if [ "$RESIDENT_OFF" = 1 ]; then
+  build LAKE_RESIDENT_POD_MAX=1 LAKE_RESIDENT_START_TIMEOUT=2 LAKE_RESIDENT_START_DELAY_MS=6000 -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+else
+  # The late starter: its process waits 6 s, past the reservation's deadline, so it validates the reservation and
+  # exits by itself without loading the workspace (no lakefile or module is compiled)
+  reserve_and_kill 6000
+  old_id=$RESERVED_ID old_pid=$RESERVED_PID
+  wait_gone "$old_pid" 15
+  test_exp -z "$(find . -name '*.olean')"
+  test_exp -f "$LAKE_RESIDENT_POD_DIR/pod/$old_id.json"
+  # After the deadline, the next client retires the slot, proves the exit and admits a new process
+  build LAKE_RESIDENT_POD_MAX=1 -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  new_id=$(resident_id_of "$(builder_of "$RB_PID")") || fail "no record names the new process $(builder_of "$RB_PID")"
+  test_exp "$new_id" != "$old_id"
+  test_exp ! -e "$LAKE_RESIDENT_POD_DIR/pod/$old_id.json"
+  test_cmd poll 5 files_gone "$LAKE_RESIDENT_DIR/$old_id"
+
+  # The reaper: the next client comes after the deadline, while the process still waits before its first record; it
+  # stops the checked startup group, and admits a new process only after its exit
+  stop_residents
+  reserve_and_kill 60000
+  old_id=$RESERVED_ID old_pid=$RESERVED_PID old_start=$RESERVED_START
+  sleep 2.5
+  resident_watch_start
+  build LAKE_RESIDENT_POD_MAX=1 -- P
+  resident_watch_stop
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  test_exp "$(builder_of "$RB_PID")" != "$old_pid"
+  if proc_alive "$old_pid" "$old_start"; then fail "the reservation's process $old_pid still runs after a new admission"; fi
+  test_exp ! -e "$LAKE_RESIDENT_POD_DIR/pod/$old_id.json"
+  test_cmd poll 5 files_gone "$LAKE_RESIDENT_DIR/$old_id"
 fi
 
 # any + a build inside the resident's target: local, never queue behind its own caller (S1, D4).

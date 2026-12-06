@@ -2,20 +2,45 @@
 source ../common.sh
 source ../resident-lib.sh
 
-# The resident Lake processes of one directory (one pod) number at most `LAKE_RESIDENT_POD_MAX` (S8, D1; the plan's
-# "The pod's number of processes"). Each case is a row of the plan's state table or of its test rows:
+# The resident Lake processes of one pod directory (`LAKE_RESIDENT_POD_DIR`: its `pod.lock` and its registry
+# `pod/<id>.json`) occupy at most `LAKE_RESIDENT_POD_MAX` slots, whatever `LAKE_RESIDENT_DIR` each client names (S8, D1;
+# the plan's "The pod's number of processes"). Each case is a row of the plan's state table or of its test rows:
 # - idleLongest: a client of another workspace that finds the number reached stops the process idle longest (the one
 #   whose last build ended first, not the one that started first) and starts its own.
-# - busy: where no process of the directory is idle, a client of another workspace builds as today
-#   (`reason: pod-busy`) and stops nothing.
+# - busy: where no process of the pod is idle, a client of another workspace builds as today (`reason: pod-busy`) and
+#   stops nothing.
 # - otherBuildStops: a client of another Lake build (a copy of the executable at another path) reads the record of the
 #   first one's idle process and stops it; the first one then stops the copy's process in the same way.
 # - simultaneous: 10 pairs of clients of two workspaces, started at once after a barrier with no process running,
 #   leave at most one process each time.
 # - podMax2: `LAKE_RESIDENT_POD_MAX=2` keeps the processes of two workspaces; without it, `lake resident config`
 #   gives 1, from `default`.
-# With the process off (`LAKE_RESIDENT=0` in the run), the builds of idleLongest and simultaneous run and log
-# `reason: off`, and `lake resident config` is read; the cases about live processes do not run.
+# - podDirDefault: with `LAKE_RESIDENT_POD_DIR` unset, `lake resident config` gives the uid's default pod directory,
+#   from `default`, whatever `LAKE_RESIDENT_DIR`, `XDG_RUNTIME_DIR` and `TMPDIR` say; set, even to that path, it gives
+#   `environment`.
+# - differentDirectoriesIdle: a client of another workspace and another `LAKE_RESIDENT_DIR` at the limit stops the idle
+#   process, and its own starts only after that one's exit and lock release (state table: admitted idle).
+# - differentDirectoriesBusy: the same client, where the process builds, builds as today (`reason: pod-busy`) and the
+#   build goes on (admitted building).
+# - differentDirectories: 10 barrier pairs of clients of two workspaces with two `LAKE_RESIDENT_DIR` values and one pod
+#   directory: each client is resident or `pod-busy`, and at most one process survives each pair (a replaced idle
+#   victim has exited).
+# - reservationBusy: a reservation whose process has not written its first record yet occupies the slot until its
+#   stored deadline: clients of other workspaces, with the same or another `LAKE_RESIDENT_DIR`, build as today
+#   (`reason: pod-busy`), also one whose own start timeout the reservation's age passed (reserved).
+# - idleStopRace: a SIGTERM to a process whose accepted build runs ends no build (it ends the process after the build);
+#   a client that read the victim as idle, marked it `retiring` and stopped it, keeps its slot once the victim proves
+#   busy, and builds as today (`reason: pod-busy`) (retiring).
+# - privateDirGone: a process whose private directory disappears exits and leaves its pod entry, which the next client
+#   reaps by the registered identities; a live process whose private files are gone keeps its slot (admitted).
+# - lockInode: `pod.lock` keeps its inode, and is never unlinked, across admissions.
+# - podDirIsolation: two pod directories that the test selects each keep their own idle process at limit 1, and work in
+#   one does not stop the other's process.
+# In each case that uses two private directories, the second one is the pod directory itself, so each pod entry is
+# checked to locate the record in the right private directory and to hold no secret, and the registry, where the two
+# directories coincide, to lie in its `pod` subdirectory alone. With the process off (`LAKE_RESIDENT=0` in the run),
+# each case's builds run and log `reason: off`, and `lake resident config` is read; the cases about live processes do
+# not run, and `resident_end` checks that no tracked directory holds a record.
 
 ./clean.sh
 
@@ -52,38 +77,27 @@ export LAKE_RESIDENT_MEMLIMIT="$WORK/no-limit"
 
 process_on() { [ "$RESIDENT_OFF" = 0 ]; }
 
-# alive PID: the process runs and is not a zombie.
-alive() {
-  local s
-  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-  s=${s##*) }
-  [ "${s%% *}" != Z ]
-}
+# The second private directory of the cases with two: the pod directory itself (the selectable directories coincide).
+PRIV_B=$LAKE_RESIDENT_POD_DIR
+resident_track_dir "$PRIV_B"
 
-# The pids of the running resident processes of this test's directory, found from /proc rather than from the records:
-# each process whose arguments are `<lake> resident serve ...` and whose environment holds this `LAKE_RESIDENT_DIR`.
-resident_procs() {
-  local d envs argv
-  for d in /proc/[0-9]*; do
-    { mapfile -d '' -t argv < "$d/cmdline"; } 2>/dev/null || continue
-    [ "${argv[1]:-}" = resident ] && [ "${argv[2]:-}" = serve ] || continue
-    envs=$(tr '\0' '\n' 2>/dev/null < "$d/environ") || continue
-    grep -qxF "LAKE_RESIDENT_DIR=$LAKE_RESIDENT_DIR" <<<"$envs" || continue
-    alive "${d#/proc/}" || continue
-    echo "${d#/proc/}"
-  done
-  return 0
-}
+# resident_procs [POD]: the pids of the running resident processes of pod POD (default the test's), found from /proc
+# rather than from the records
+resident_procs() { resident_serve_procs "$@"; }
 
-# procs_are [PID...]: the running resident processes of the directory are exactly these.
-procs_are() {
-  local want="" got
+# procs_in POD [PID...]: the running resident processes of pod POD are exactly these.
+procs_in() {
+  local pod=$1 want="" got
+  shift
   [ $# -eq 0 ] || want=$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')
-  got=$(resident_procs | sort -n | tr '\n' ' ')
-  [ "$got" = "$want" ] || fail "resident processes: want [${want% }], got [${got% }]"
+  got=$(resident_procs "$pod" | sort -n | tr '\n' ' ')
+  [ "$got" = "$want" ] || fail "resident processes of $pod: want [${want% }], got [${got% }]"
 }
 
-# wait_no_procs: waits up to 5 s until no resident process of the directory runs.
+# procs_are [PID...]: the running resident processes of the test's pod are exactly these.
+procs_are() { procs_in "$LAKE_RESIDENT_POD_DIR" "$@"; }
+
+# wait_no_procs: waits up to 5 s until no resident process of the pod runs.
 wait_no_procs() {
   for _ in $(seq 50); do
     [ -z "$(resident_procs)" ] && return 0
@@ -92,7 +106,7 @@ wait_no_procs() {
   fail "resident processes still run: $(resident_procs | tr '\n' ' ')"
 }
 
-# The record (`<id>.json`) whose `pid` is PID, or nothing.
+# The record (`<id>.json`) of the test's private directory whose `pid` is PID, or nothing.
 record_of() {
   local f
   for f in "$LAKE_RESIDENT_DIR"/*.json; do
@@ -108,6 +122,43 @@ rec_has_exe() {
   [ -n "$rec" ] || fail "no record of process $1"
   jq -e --arg e "$2" 'any(.lakeBuild[]; .path == $e)' <<<"$rec" >/dev/null ||
     fail "the record of process $1 does not name $2: $(jq -c '[.lakeBuild[].path]' <<<"$rec")"
+}
+
+# id_in PID DIR: the id of process PID's record in private directory DIR; fails (on stderr, so that `id=$(id_in ...)`
+# shows it) where none names it.
+id_in() { resident_id_of "$1" "$2" || { echo "FAIL: no record in $2 names the process $1" >&2; return 1; }; }
+
+# expect_phase POD ID PHASE: the pod entry ID of pod POD has admission phase PHASE.
+expect_phase() {
+  [ "$(pod_phase "$1/pod/$2.json")" = "$3" ] ||
+    fail "the pod entry $1/pod/$2.json: want phase $3; entry: $(cat "$1/pod/$2.json" 2>/dev/null)"
+}
+
+# entry_gone POD ID DIR: the registry, the private files and the secret of process ID are gone, so its slot was freed
+# after its exit.
+entry_gone() {
+  [ ! -e "$1/pod/$2.json" ] || fail "the pod entry $1/pod/$2.json of a replaced process remains: $(cat "$1/pod/$2.json")"
+  [ ! -e "$3/$2.json" ] || fail "the record $3/$2.json of a replaced process remains"
+  if [ -e "$3/$2.lock" ] && lock_held "$3/$2.lock"; then fail "the lock $3/$2.lock of a replaced process is held"; fi
+  [ ! -e "$(resident_secret "$2")" ] || fail "the secret of the replaced process $2 remains"
+}
+
+# rec_set_state FILE FROM TO: where the private record FILE has `state` FROM, writes TO in its place, in the same file
+# (so its inode, which the process may check, stays).
+rec_set_state() {
+  local j
+  j=$(jq -c --arg from "$2" --arg to "$3" 'if .state == $from then .state = $to else . end' "$1") ||
+    fail "cannot read the record $1"
+  printf '%s\n' "$j" > "$1"
+}
+
+# wait_rec_state FILE STATE SECS: waits up to SECS seconds until the private record FILE has `state` STATE.
+wait_rec_state() {
+  for _ in $(seq $(($3 * 10))); do
+    [ "$(jq -r '.state' "$1" 2>/dev/null)" = "$2" ] && return 0
+    sleep 0.1
+  done
+  fail "the record $1 did not reach state $2 within $3 s: $(cat "$1" 2>/dev/null)"
 }
 
 # await_client PID SECS: waits up to SECS seconds for the background client PID, then sets RB_EXIT; past the
@@ -340,17 +391,20 @@ case_otherBuildStops() {
   rec_has_exe "$pa" "$LAKE_EXE"
 }
 
-# start_at_barrier DIR BARRIER: starts `lake build` in DIR once BARRIER exists (polled every 10 ms, at most 30 s);
-# sets SB_PID (the client's pid: the subshell execs `lake`) and SB_OUT.
+# start_at_barrier DIR BARRIER [NAME=VALUE...]: starts `lake build` in DIR, with the given environment, once BARRIER
+# exists (polled every 10 ms, at most 30 s); sets SB_PID (the client's pid: the subshell execs `env`, which execs
+# `lake`) and SB_OUT.
 start_at_barrier() {
+  local d=$1 bar=$2
+  shift 2
   SB_OUT=$(mktemp "$RBUILDS/out.XXXXXX")
   (
-    cd "$WORK/$1"
+    cd "$WORK/$d"
     for _ in $(seq 3000); do
-      [ -e "$2" ] && break
+      [ -e "$bar" ] && break
       sleep 0.01
     done
-    exec "$LAKE" build
+    exec env "$@" "$LAKE" build
   ) > "$SB_OUT" 2>&1 &
   SB_PID=$!
 }
@@ -393,10 +447,518 @@ case_simultaneous() {
   done
 }
 
+case_podDirDefault() {
+  echo "== podDirDefault"
+  local cfg uid xdg tmpd before
+  uid=$(id -u)
+  mkdir -p "$RBUILDS/xdg" "$RBUILDS/tmp"
+  xdg=$(cd "$RBUILDS/xdg" && pwd -P)
+  tmpd=$(cd "$RBUILDS/tmp" && pwd -P)
+  before=$(ls -A "$LAKE_RESIDENT_DIR")
+  # The override unset, with another private directory, XDG_RUNTIME_DIR and TMPDIR: the uid's default pod directory
+  cfg=$(env -u LAKE_RESIDENT_POD_DIR XDG_RUNTIME_DIR="$xdg" TMPDIR="$tmpd" "$LAKE" resident config) ||
+    fail "lake resident config exited with $?"
+  grep -qxF "LAKE_RESIDENT_POD_DIR=/tmp/lake-resident-$uid (default)" <<<"$cfg" ||
+    fail "lake resident config, LAKE_RESIDENT_POD_DIR unset, LAKE_RESIDENT_DIR=$LAKE_RESIDENT_DIR: $cfg"
+  # The override and LAKE_RESIDENT_DIR unset: the private directory follows XDG_RUNTIME_DIR, the pod directory does not
+  cfg=$(env -u LAKE_RESIDENT_POD_DIR -u LAKE_RESIDENT_DIR XDG_RUNTIME_DIR="$xdg" TMPDIR="$tmpd" "$LAKE" resident config) ||
+    fail "lake resident config exited with $?"
+  grep -qxF "LAKE_RESIDENT_DIR=$xdg/lake-resident (default)" <<<"$cfg" ||
+    fail "lake resident config, LAKE_RESIDENT_DIR unset, XDG_RUNTIME_DIR=$xdg: $cfg"
+  grep -qxF "LAKE_RESIDENT_POD_DIR=/tmp/lake-resident-$uid (default)" <<<"$cfg" ||
+    fail "lake resident config, LAKE_RESIDENT_POD_DIR and LAKE_RESIDENT_DIR unset: $cfg"
+  # Set, even to the default path, its source is `environment`
+  cfg=$(LAKE_RESIDENT_POD_DIR=/tmp/lake-resident-$uid "$LAKE" resident config) || fail "lake resident config exited with $?"
+  grep -qxF "LAKE_RESIDENT_POD_DIR=/tmp/lake-resident-$uid (environment)" <<<"$cfg" ||
+    fail "lake resident config, LAKE_RESIDENT_POD_DIR set to the default: $cfg"
+  cfg=$("$LAKE" resident config) || fail "lake resident config exited with $?"
+  grep -qxF "LAKE_RESIDENT_POD_DIR=$(readlink -f "$LAKE_RESIDENT_POD_DIR") (environment)" <<<"$cfg" ||
+    fail "lake resident config, LAKE_RESIDENT_POD_DIR=$LAKE_RESIDENT_POD_DIR: $cfg"
+  # Reading the settings starts no process
+  test_exp "$(ls -A "$LAKE_RESIDENT_DIR")" = "$before"
+  if ls "$xdg"/lake-resident/*.json >/dev/null 2>&1; then fail "lake resident config wrote a record in $xdg/lake-resident"; fi
+}
+
+case_differentDirectoriesIdle() {
+  echo "== differentDirectoriesIdle"
+  local pa pb ida idb
+  mkpkg di-a Dia
+  mkpkg di-b Dib
+  stop_residents
+  inb di-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  if ! process_on; then
+    inb di-b "LAKE_RESIDENT_DIR=$PRIV_B" --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  expect_new "$RB_PID" true
+  pa=$(builder_of "$RB_PID")
+  ida=$(id_in "$pa" "$LAKE_RESIDENT_DIR")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$LAKE_RESIDENT_DIR"
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$ida" admitted
+  # A client of another workspace and another private directory, at the limit: the idle process exits, and the new one
+  # starts only after its exit (no sample of the pod's processes holds both)
+  resident_watch_start
+  inb di-b "LAKE_RESIDENT_DIR=$PRIV_B" --
+  resident_watch_stop
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  pb=$(builder_of "$RB_PID")
+  [ "$pb" != "$pa" ] || fail "di-b's build ran in di-a's process $pa"
+  procs_are "$pb"
+  entry_gone "$LAKE_RESIDENT_POD_DIR" "$ida" "$LAKE_RESIDENT_DIR"
+  idb=$(id_in "$pb" "$PRIV_B")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$idb" "$PRIV_B"
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$idb" admitted
+  registry_in_pod_only "$PRIV_B"
+}
+
+case_differentDirectoriesBusy() {
+  echo "== differentDirectoriesBusy"
+  local pa ida ca caout cb before
+  mkpkg db-a Dba
+  mkpkg db-b Dbb
+  stop_residents
+  inb db-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  if ! process_on; then
+    inb db-b "LAKE_RESIDENT_DIR=$PRIV_B" --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  pa=$(builder_of "$RB_PID")
+  ida=$(id_in "$pa" "$LAKE_RESIDENT_DIR")
+  hold_module db-a Dba "$WORK/db.started" "$WORK/db.go"
+  cd "$WORK/db-a"
+  rbuild_bg --
+  ca=$RB_PID caout=$RB_OUT
+  cd "$WORK"
+  wait_file "$WORK/db.started" 60 || fail "db-a's build did not reach its held module within 60 s"
+  before=$(cd "$PRIV_B" && ls -- *.json 2>/dev/null || true)
+  # db-a's process runs a build: db-b's client, with another private directory, builds as today and stops nothing
+  cd "$WORK/db-b"
+  rbuild_bg "LAKE_RESIDENT_DIR=$PRIV_B" --
+  cb=$RB_PID
+  cd "$WORK"
+  await_client "$cb" 60
+  expect_ok
+  match_text 'Built Dbb' "$RB_OUT"
+  expect_local "$cb" pod-busy
+  [ "$(builder_of "$cb")" = "$cb" ] || fail "client $cb: want its own pid as builderPid; line: $(rline "$cb")"
+  kill -0 "$ca" 2>/dev/null || fail "db-a's build ended before the test let its module go"
+  procs_are "$pa"
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$ida" admitted
+  test_exp "$(cd "$PRIV_B" && ls -- *.json 2>/dev/null || true)" = "$before"
+  touch "$WORK/db.go"
+  await_client "$ca" 60
+  RB_PID=$ca RB_OUT=$caout
+  expect_ok
+  expect_resident "$ca"
+  [ "$(builder_of "$ca")" = "$pa" ] || fail "db-a's build did not run in its process $pa"
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$LAKE_RESIDENT_DIR"
+  procs_are "$pa"
+}
+
+# pair_survivor_ok CLIENT DIR: where the resident process that ran client CLIENT's build still runs, its pod entry
+# locates its record in private directory DIR and holds no secret.
+pair_survivor_ok() {
+  local b id
+  [ "$(rfield "$1" handled)" = resident ] || return 0
+  b=$(builder_of "$1")
+  proc_alive "$b" || return 0
+  id=$(id_in "$b" "$2")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$id" "$2"
+}
+
+case_differentDirectories() {
+  echo "== differentDirectories"
+  local round bar pa pb oa ob ea eb procs ba bb
+  mkpkg dd-a Dda
+  mkpkg dd-b Ddb
+  for round in $(seq 10); do
+    stop_residents
+    wait_no_procs
+    bar=$WORK/dd-barrier.$round
+    start_at_barrier dd-a "$bar"
+    pa=$SB_PID oa=$SB_OUT
+    start_at_barrier dd-b "$bar" "LAKE_RESIDENT_DIR=$PRIV_B"
+    pb=$SB_PID ob=$SB_OUT
+    touch "$bar"
+    await_client "$pa" 120
+    ea=$RB_EXIT
+    await_client "$pb" 120
+    eb=$RB_EXIT
+    [ "$ea" = 0 ] || { cat "$oa"; fail "round $round: dd-a's build exited with $ea"; }
+    [ "$eb" = 0 ] || { cat "$ob"; fail "round $round: dd-b's build exited with $eb"; }
+    pair_line_ok "$pa"
+    pair_line_ok "$pb"
+    procs=$(resident_procs | tr '\n' ' ')
+    echo "round $round: dd-a $(rfield "$pa" handled) $(rfield "$pa" reason), dd-b $(rfield "$pb" handled) $(rfield "$pb" reason); resident processes: [${procs% }]"
+    [ "$(wc -w <<<"$procs")" -le 1 ] || fail "round $round: more than one resident process: ${procs% }"
+    if process_on; then
+      # Two resident results are a replacement: one client stopped the other's idle process, which has exited
+      if [ "$(rfield "$pa" handled)" = resident ] && [ "$(rfield "$pb" handled)" = resident ]; then
+        ba=$(builder_of "$pa") bb=$(builder_of "$pb")
+        [ "$ba" != "$bb" ] || fail "round $round: the builds of two workspaces ran in one process $ba"
+        if proc_alive "$ba" && proc_alive "$bb"; then fail "round $round: both processes $ba and $bb survive"; fi
+      fi
+      pair_survivor_ok "$pa" "$LAKE_RESIDENT_DIR"
+      pair_survivor_ok "$pb" "$PRIV_B"
+      registry_in_pod_only "$PRIV_B"
+    else
+      procs_are
+    fi
+  done
+}
+
+case_reservationBusy() {
+  echo "== reservationBusy"
+  local cx cxout id sx px
+  mkpkg rb-x Rbx
+  mkpkg rb-y Rby
+  mkpkg rb-z Rbz
+  stop_residents
+  wait_no_procs
+  if ! process_on; then
+    inb rb-x LAKE_RESIDENT_START_DELAY_MS=25000 LAKE_RESIDENT_START_TIMEOUT=90 --
+    expect_ok
+    expect_resident "$RB_PID"
+    inb rb-y LAKE_RESIDENT_START_TIMEOUT=1 --
+    expect_ok
+    expect_resident "$RB_PID"
+    inb rb-z "LAKE_RESIDENT_DIR=$PRIV_B" --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  # rb-x's client reserves the slot and starts a process that waits 25 s before its first record; the reservation's
+  # stored deadline comes from that client's own start timeout, 90 s
+  cd "$WORK/rb-x"
+  rbuild_bg LAKE_RESIDENT_START_DELAY_MS=25000 LAKE_RESIDENT_START_TIMEOUT=90 --
+  cx=$RB_PID cxout=$RB_OUT
+  cd "$WORK"
+  id=
+  for _ in $(seq 100); do
+    if id=$(pod_reserved_id); then break; fi
+    sleep 0.1
+  done
+  [ -n "$id" ] || fail "no reserved pod entry within 10 s: $(cat "$LAKE_RESIDENT_POD_DIR"/pod/*.json 2>/dev/null)"
+  for _ in $(seq 100); do
+    if sx=$(resident_serve_pid "$id"); then break; fi
+    sleep 0.1
+  done
+  [ -n "$sx" ] || fail "no process runs for the reservation $id"
+  # The reservation occupies the slot, though its process has no record, endpoint or lifetime lock yet
+  [ ! -e "$LAKE_RESIDENT_DIR/$id.json" ] || fail "the delayed process wrote its record before its delay ended"
+  sleep 2
+  # Another workspace with the same private directory, whose own start timeout (1 s) the reservation's age passed: the
+  # reservation's stored deadline counts, so it builds as today
+  inb rb-y LAKE_RESIDENT_START_TIMEOUT=1 --
+  expect_ok
+  expect_local "$RB_PID" pod-busy
+  [ "$(builder_of "$RB_PID")" = "$RB_PID" ] || fail "client $RB_PID: want its own pid as builderPid"
+  # Another workspace with another private directory
+  inb rb-z "LAKE_RESIDENT_DIR=$PRIV_B" --
+  expect_ok
+  expect_local "$RB_PID" pod-busy
+  # The reservation stays reserved, rb-x's client still waits for its process, and no other process started
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$id" reserved
+  kill -0 "$cx" 2>/dev/null || fail "rb-x's client ended before its process was ready"
+  procs_are "$sx"
+  # Once its process is ready, rb-x's build runs in it
+  await_client "$cx" 120
+  RB_PID=$cx RB_OUT=$cxout
+  expect_ok
+  expect_resident "$cx"
+  expect_new "$cx" true
+  px=$(builder_of "$cx")
+  test_exp "$px" = "$sx"
+  test_exp "$(id_in "$px" "$LAKE_RESIDENT_DIR")" = "$id"
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$id" admitted
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$id" "$LAKE_RESIDENT_DIR"
+  procs_are "$px"
+}
+
+case_idleStopRace() {
+  echo "== idleStopRace"
+  local pa ida rec ca caout cb retiring
+  mkpkg ir-a Ira
+  mkpkg ir-b Irb
+  stop_residents
+  inb ir-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  if ! process_on; then
+    inb ir-b --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  # The process: a SIGTERM while it runs an accepted build ends no build; the process ends after that build
+  pa=$(builder_of "$RB_PID")
+  hold_module ir-a Ira "$WORK/ir1.started" "$WORK/ir1.go"
+  cd "$WORK/ir-a"
+  rbuild_bg --
+  ca=$RB_PID caout=$RB_OUT
+  cd "$WORK"
+  wait_file "$WORK/ir1.started" 60 || fail "ir-a's build did not reach its held module within 60 s"
+  resident_signal TERM "$pa" "$(proc_start_time "$pa")"
+  sleep 2
+  proc_alive "$pa" || fail "the process $pa ended on a SIGTERM during its accepted build"
+  kill -0 "$ca" 2>/dev/null || fail "ir-a's build ended on its process's SIGTERM"
+  touch "$WORK/ir1.go"
+  await_client "$ca" 60
+  RB_PID=$ca RB_OUT=$caout
+  expect_ok
+  expect_resident "$ca"
+  [ "$(builder_of "$ca")" = "$pa" ] || fail "ir-a's build did not run in its process $pa"
+  wait_gone "$pa" 10 || fail "the process $pa did not end after the build that its SIGTERM waited for"
+
+  # The client: ir-b's client reads the victim's activity as idle (the test writes `idle` in its record while it builds,
+  # as where that read came just before the victim accepted ir-a's client), marks it `retiring` and stops it; the
+  # victim proves busy, so the client keeps its slot occupied, restores its phase and builds as today
+  mkpkg ir-a Ira
+  inb ir-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  pa=$(builder_of "$RB_PID")
+  ida=$(id_in "$pa" "$LAKE_RESIDENT_DIR")
+  rec=$LAKE_RESIDENT_DIR/$ida.json
+  hold_module ir-a Ira "$WORK/ir2.started" "$WORK/ir2.go"
+  cd "$WORK/ir-a"
+  rbuild_bg --
+  ca=$RB_PID caout=$RB_OUT
+  cd "$WORK"
+  wait_file "$WORK/ir2.started" 60 || fail "ir-a's build did not reach its held module within 60 s"
+  wait_rec_state "$rec" building 10
+  rec_set_state "$rec" building idle
+  cd "$WORK/ir-b"
+  rbuild_bg --
+  cb=$RB_PID
+  cd "$WORK"
+  retiring=0
+  for _ in $(seq 150); do
+    if [ "$(pod_phase "$LAKE_RESIDENT_POD_DIR/pod/$ida.json")" = retiring ]; then retiring=1; break; fi
+    kill -0 "$cb" 2>/dev/null || break
+    sleep 0.1
+  done
+  # The victim's true state, before the client reads it again after its stop timeout
+  rec_set_state "$rec" idle building
+  echo "ir-b's client marked the victim retiring: $retiring"
+  await_client "$cb" 60
+  expect_ok
+  expect_local "$cb" pod-busy
+  proc_alive "$pa" || fail "the victim $pa ended while its accepted build ran"
+  kill -0 "$ca" 2>/dev/null || fail "ir-a's build ended before the test let its module go"
+  expect_phase "$LAKE_RESIDENT_POD_DIR" "$ida" admitted
+  procs_are "$pa"
+  touch "$WORK/ir2.go"
+  await_client "$ca" 60
+  RB_PID=$ca RB_OUT=$caout
+  expect_ok
+  expect_resident "$ca"
+  [ "$(builder_of "$ca")" = "$pa" ] || fail "ir-a's build did not run in its process $pa"
+  if [ "$retiring" = 1 ]; then
+    wait_gone "$pa" 10 || fail "the process $pa did not end after the build that its SIGTERM waited for"
+  fi
+  # The slot frees once the process is gone or idle: ir-b's next client starts its own
+  inb ir-b --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  procs_are "$(builder_of "$RB_PID")"
+}
+
+case_privateDirGone() {
+  echo "== privateDirGone"
+  local pg pg2 pa ida pb pa2 ida2 st2 cc
+  mkpkg pg-a Pga
+  mkpkg pg-b Pgb
+  mkpkg pg-c Pgc
+  resident_new_dir pg
+  resident_new_dir pg2
+  stop_residents
+  inb pg-a "LAKE_RESIDENT_DIR=$pg" --
+  expect_ok
+  expect_resident "$RB_PID"
+  if ! process_on; then
+    inb pg-b --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  pa=$(builder_of "$RB_PID")
+  ida=$(id_in "$pa" "$pg")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$pg"
+  # The process: its private directory disappears; it exits and leaves its pod entry
+  rm -rf "$pg"
+  wait_gone "$pa" 5 || fail "the process $pa still runs 5 s after its private directory disappeared"
+  [ -f "$LAKE_RESIDENT_POD_DIR/pod/$ida.json" ] || fail "the process $pa removed its pod entry"
+  # The next client proves its exit by the registered identities, removes its entry and its secret, and starts its own
+  inb pg-b --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  pb=$(builder_of "$RB_PID")
+  procs_are "$pb"
+  [ ! -e "$LAKE_RESIDENT_POD_DIR/pod/$ida.json" ] || fail "the pod entry of the exited process $pa remains"
+  [ ! -e "$(resident_secret "$ida")" ] || fail "the secret of the exited process $pa remains"
+
+  # A live process whose private files are gone keeps its slot. Stopped, it cannot notice the loss; a client of another
+  # workspace either builds as today, or stops it with a checked kill and starts its own only after its exit.
+  stop_residents
+  inb pg-a "LAKE_RESIDENT_DIR=$pg2" --
+  expect_ok
+  expect_resident "$RB_PID"
+  pa2=$(builder_of "$RB_PID")
+  ida2=$(id_in "$pa2" "$pg2")
+  st2=$(proc_start_time "$pa2")
+  resident_signal STOP "$pa2" "$st2"
+  rm -rf "$pg2"
+  resident_watch_start
+  cd "$WORK/pg-c"
+  rbuild_bg --
+  cc=$RB_PID
+  cd "$WORK"
+  await_client "$cc" 60
+  resident_watch_stop
+  expect_ok
+  case "$(rfield "$cc" handled)" in
+    local)
+      expect_local "$cc" pod-busy
+      proc_alive "$pa2" "$st2" || fail "the process $pa2 ended, but client $cc built as today"
+      [ -f "$LAKE_RESIDENT_POD_DIR/pod/$ida2.json" ] || fail "client $cc removed the pod entry of the live process $pa2"
+      ;;
+    resident)
+      expect_new "$cc" true
+      if proc_alive "$pa2" "$st2"; then fail "client $cc started a process while $pa2 runs"; fi
+      [ "$(builder_of "$cc")" != "$pa2" ] || fail "client $cc's build ran in the stopped process $pa2"
+      [ ! -e "$LAKE_RESIDENT_POD_DIR/pod/$ida2.json" ] || fail "the pod entry of the stopped process $pa2 remains"
+      ;;
+    *) fail "client $cc: want handled resident, or local with reason pod-busy; line: $(rline "$cc")" ;;
+  esac
+  # The stopped process goes on, finds its files gone and exits
+  resident_signal CONT "$pa2" "$st2"
+  wait_gone "$pa2" 5 || fail "the process $pa2 still runs 5 s after it went on without its private directory"
+}
+
+case_lockInode() {
+  echo "== lockInode"
+  local lock ino holder
+  mkpkg li-a Lia
+  mkpkg li-b Lib
+  stop_residents
+  inb li-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  if ! process_on; then
+    inb li-b --
+    expect_ok
+    expect_resident "$RB_PID"
+    return 0
+  fi
+  lock=$LAKE_RESIDENT_POD_DIR/pod.lock
+  [ -f "$lock" ] || fail "no pod.lock in $LAKE_RESIDENT_POD_DIR"
+  ino=$(stat -c '%d:%i' "$lock")
+  # A process that holds the lock file open (on its descriptor 3) keeps its inode in use, so that a file that replaced
+  # it would show another
+  (
+    exec 3< "$lock"
+    exec sleep 300
+  ) &
+  holder=$!
+  # Admissions: two workspaces stop each other's idle process in turn, a build of a kept process, the test's stop, and
+  # another admission
+  inb li-b --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  inb li-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  inb li-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" false
+  stop_residents
+  inb li-b --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  # The path still names the first file, which was never unlinked
+  test_exp "$(stat -c '%d:%i' "$lock")" = "$ino"
+  test_exp "$(stat -L -c '%d:%i' "/proc/$holder/fd/3")" = "$ino"
+  test_exp "$(stat -L -c %h "/proc/$holder/fd/3")" = 1
+  kill "$holder"
+  wait "$holder" || true
+}
+
+case_podDirIsolation() {
+  echo "== podDirIsolation"
+  local pod2 pa pb pc pd ida idb
+  resident_new_pod_dir pod2
+  mkpkg is-a Isa
+  mkpkg is-b Isb
+  mkpkg is-c Isc
+  mkpkg is-d Isd
+  stop_residents
+  inb is-a --
+  expect_ok
+  expect_resident "$RB_PID"
+  pa=$(builder_of "$RB_PID")
+  inb is-b "LAKE_RESIDENT_POD_DIR=$pod2" --
+  expect_ok
+  expect_resident "$RB_PID"
+  pb=$(builder_of "$RB_PID")
+  process_on || return 0
+  [ "$pb" != "$pa" ] || fail "is-b's build ran in is-a's process $pa"
+  # At limit 1, each pod directory keeps its own idle process, and its own entry
+  procs_in "$LAKE_RESIDENT_POD_DIR" "$pa"
+  procs_in "$pod2" "$pb"
+  ida=$(id_in "$pa" "$LAKE_RESIDENT_DIR")
+  idb=$(id_in "$pb" "$LAKE_RESIDENT_DIR")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$LAKE_RESIDENT_DIR"
+  pod_entry_ok "$pod2" "$idb" "$LAKE_RESIDENT_DIR"
+  [ ! -e "$pod2/pod/$ida.json" ] || fail "is-a's entry is in $pod2 too"
+  [ ! -e "$LAKE_RESIDENT_POD_DIR/pod/$idb.json" ] || fail "is-b's entry is in $LAKE_RESIDENT_POD_DIR too"
+  # Work in one pod directory stops only its own process
+  inb is-c "LAKE_RESIDENT_POD_DIR=$pod2" --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  pc=$(builder_of "$RB_PID")
+  procs_in "$pod2" "$pc"
+  procs_in "$LAKE_RESIDENT_POD_DIR" "$pa"
+  inb is-d --
+  expect_ok
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  pd=$(builder_of "$RB_PID")
+  procs_in "$LAKE_RESIDENT_POD_DIR" "$pd"
+  procs_in "$pod2" "$pc"
+}
+
 case_idleLongest
 case_podMax2
+case_podDirDefault
 case_busy
 case_otherBuildStops
 case_simultaneous
+case_differentDirectoriesIdle
+case_differentDirectoriesBusy
+case_differentDirectories
+case_reservationBusy
+case_idleStopRace
+case_privateDirGone
+case_lockInode
+case_podDirIsolation
 
 resident_end

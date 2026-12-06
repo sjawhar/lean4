@@ -8,8 +8,10 @@ source ../resident-lib.sh
 # the cookie (`noCookie`, `wrongCookie`); Lake turns the process off in the sandbox of `lake check` and
 # `lake comparator`, where each sandboxed `lake build` gets one line, from the process outside (`checkSandbox`,
 # `fakeBwrap`); with `--inadvisably-no-sandbox` the build runs with the process on (`noSandbox`); a LAKE_RESIDENT_DIR
-# outside the paths the sandbox covers turns the process off (`dirCovered`); each sandbox launch mounts a tmpfs over the
-# fixed root of the secrets after every other mount (`secretHidden`).
+# outside the paths the sandbox covers turns the process off (`dirCovered`), and so does such a LAKE_RESIDENT_POD_DIR
+# (`podDirCovered`); each sandbox launch mounts a tmpfs over the fixed root of the secrets after every other mount
+# (`secretHidden`); with both selectable directories elsewhere, the process's secret is a 0600 file of the fixed 0700
+# root, and no other file holds it (`secretStore`).
 
 # The process, its record and the sandbox are Linux's
 if [ "$UNAME" != Linux ]; then
@@ -39,7 +41,7 @@ sandbox_cleanup() {
   for f in "$DEFAULT_DIR"/*.json; do
     [ -f "$f" ] || continue
     case "$(jq -r '.workspace // empty' "$f" 2>/dev/null)" in
-      "$WORK"/*) kill -KILL "$(jq -r '.pid' "$f")" 2>/dev/null ;;
+      "$WORK"/*) resident_signal KILL "$(jq -r '.pid' "$f")" "$(jq -r '.startTime' "$f")" ;;
     esac
   done
   if [ -n "$UNCOVERED" ]; then rm -rf "$UNCOVERED"; fi
@@ -384,6 +386,7 @@ echo "# dirCovered: a LAKE_RESIDENT_DIR whose real path lies outside /home, /roo
 cd "$WORK/probe"
 base=$(uncovered_base) || fail "no writable directory outside /home, /root, /run/user and /tmp (tried /var/tmp, /dev/shm)"
 UNCOVERED=$(mktemp -d "$base/lake-resident-uncovered.XXXXXX")
+resident_track_dir "$UNCOVERED"
 before=$(records)
 rbuild "LAKE_RESIDENT_DIR=$UNCOVERED" -- Probe; show
 test_exp "$RB_EXIT" = 0
@@ -404,5 +407,61 @@ echo "# dirCovered: the test's own directory, under /tmp, is covered"
 rbuild -- Probe; show
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
+
+# --- podDirCovered ---
+
+echo "# podDirCovered: a LAKE_RESIDENT_POD_DIR whose real path lies outside /home, /root, /run/user and /tmp turns the process off"
+UNCOVERED_POD=$(mktemp -d "$base/lake-resident-uncovered-pod.XXXXXX")
+resident_track_pod_dir "$UNCOVERED_POD"
+before=$(records)
+rbuild "LAKE_RESIDENT_POD_DIR=$UNCOVERED_POD" -- Probe; show
+test_exp "$RB_EXIT" = 0
+expect_local "$RB_PID" dir-not-covered
+test_exp "$(builder_of "$RB_PID")" = "$RB_PID"
+# The client touched neither a pod.lock nor a registry there
+test_exp -z "$(ls -A "$UNCOVERED_POD")"
+test_exp "$(records)" = "$before"
+
+echo "# podDirCovered: the same directory through a link under /tmp: its real path decides"
+ln -s "$UNCOVERED_POD" "$LINKDIR/pod"
+rbuild "LAKE_RESIDENT_POD_DIR=$LINKDIR/pod" -- Probe; show
+test_exp "$RB_EXIT" = 0
+expect_local "$RB_PID" dir-not-covered
+test_exp -z "$(ls -A "$UNCOVERED_POD")"
+test_exp "$(records)" = "$before"
+
+# --- secretStore ---
+
+echo "# secretStore: with both selectable directories elsewhere, the secret is a 0600 file of the fixed 0700 root, and no other file holds it"
+resident_new_dir SS_DIR
+resident_new_pod_dir SS_POD
+resident_new_dir SS_XDG
+cp -r "$HERE/probe" "$WORK/secret"
+chmod -R u+w "$WORK/secret"
+cd "$WORK/secret"
+rbuild "LAKE_RESIDENT_DIR=$SS_DIR" "LAKE_RESIDENT_POD_DIR=$SS_POD" "XDG_RUNTIME_DIR=$SS_XDG" -- Probe; show
+test_exp "$RB_EXIT" = 0
+expect_resident "$RB_PID"
+if on; then
+  sp=$(builder_of "$RB_PID")
+  sid=$(resident_id_of "$sp" "$SS_DIR") || fail "no record in $SS_DIR names the builder $sp"
+  sf=$(resident_secret "$sid")
+  root=$(resident_secret_root)
+  test_exp "$root" = "/tmp/lake-resident-$(id -u)/secrets"
+  [ -f "$sf" ] && [ ! -L "$sf" ] || fail "no secret file $sf"
+  test_exp "$(stat -c '%a %u' "$sf")" = "600 $(id -u)"
+  [ -d "$root" ] && [ ! -L "$root" ] || fail "the secret root $root is not a directory"
+  test_exp "$(stat -c '%a %u' "$root")" = "700 $(id -u)"
+  grep -qxE '[0-9a-f]{64}' "$sf" || fail "the secret of process $sid is not 64 lower-case hex characters"
+  # Neither selectable directory, nor XDG_RUNTIME_DIR, the workspace or the client log holds it (`grep -f` reads it from
+  # its file, so the secret is in no argument and is never printed)
+  if grep -rqF -f "$sf" "$SS_DIR" "$SS_POD" "$SS_XDG" "$WORK/secret" "$RLOG" 2>/dev/null; then
+    fail "the secret of process $sid is in a file outside the fixed root"
+  fi
+  # In the uid's default directory, the process's own file in the fixed root alone holds it
+  holders=$(grep -rlF -f "$sf" "$(resident_default_root)" 2>/dev/null || true)
+  test_exp "$holders" = "$sf"
+  pod_entry_ok "$SS_POD" "$sid" "$SS_DIR"
+fi
 
 resident_end
