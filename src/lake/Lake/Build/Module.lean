@@ -1729,7 +1729,7 @@ public def ltarPackArgs
 
 def Module.checkArchivable (mod : Module) (arts : ModuleOutputArtifacts) : JobM Unit := do
   if arts.untraced then
-    error s!"cannot archive {mod.name}: the build service compiled its source by path, so Lake did not write a trace"
+    error s!"cannot archive {mod.name}: no trace describes the build service's outputs of it, so Lake did not write one"
 
 structure RemoteModuleOutput where
   ext : String
@@ -3185,20 +3185,18 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
     let arts := (← hashes.arts.get).toArray.map (·.1)
     unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
-  if requireRecord && (verdict matches .recheck) then return ← build (some (verdict, setup))
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
       cacheWith? (remote? := remote?)
     | lookupOrBuild (.compile "its outputs are not what its trace describes", setup)
-  ModuleLine.checkKeptSource (if env.usageCutoff then line? else none) mod presetup
-  let remote? := if env.usageCutoff then data.remote? else none
+  ModuleLine.checkKeptSource line? mod presetup
   updateAction .replay
   data.log.replay
   unless (← getNoBuild) do
     writeBuildTrace mod.traceFile depTrace (data.outputs?.getD .null) data.log
-      (some presetup.localTrace.hash) (remote? := remote?)
+      (some presetup.localTrace.hash) (remote? := data.remote?)
     removeFileIfExists (mod.traceFile.addExtension "nobuild")
-  return .kept arts remote?
+  return .kept arts data.remote?
 
 /--
 Skips compiling a module whose trace is stale if usage cutoff applies to it
@@ -3208,7 +3206,8 @@ which vouches for those outputs under the new input hash. Otherwise, with a writ
 (`cacheWith? = some true`), restores a compile of the module the usage index offers that passes the same check
 (`Module.restoreFromUsageIndex?`), if usage cutoff can apply to the module (`Module.usageIndexApplies`): its build
 directory need not hold outputs. Each keep returns the service record of the outputs it kept, if any.
-With `requireRecord`, only index candidates that carry a service record are eligible.
+With `requireRecord`, only index candidates that carry a service record are eligible. With `line?`, the line of a
+service-mode decision, a keep whose source changed gives that line the outcome `source-changed`.
 Otherwise, runs `compile` and returns `.continued` with its result. The continuation receives the verdict and
 setup if the decision computed them, and the hashes it read; it handles its own caching. With
 `cacheWith? = some useLocalFile`, same-tree keeps verify the outputs as they save them into the cache.
@@ -3248,7 +3247,16 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
           (remote? := some record)
       | return arts
     if usage then
-      mod.writeServiceOutputs presetup inputHash cached restore (← readTraceFile mod.traceFile).log (some record)
+      let log := (← readTraceFile mod.traceFile).log
+      unless cached.cacheSkipped do
+        (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs (log := log) (remote? := some record)
+      try
+        mod.indexUsage presetup cached restore log (remote? := some record)
+      catch e =>
+        let log ← takeLogFrom e
+        let details := log.entries.foldl (fun msg entry => s!"{msg}\n- {entry.message}") ""
+        let saved := if cached.cacheSkipped then "" else "; the outputs and their mapping are in the local cache"
+        logWarning s!"{mod.name}: could not save the usage-index entry of the build-service outputs{saved}:{details}"
     else unless cached.cacheSkipped do
       (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
         (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
@@ -3267,37 +3275,35 @@ structure RemoteUsageInputs where
   untrusted? : Option Name
 
 inductive RemoteSourceState where
-  | inline (inputs? : Option RemoteUsageInputs)
+  /-- The prepared request's by-path retry parameters and, unless it was prepared under `--no-build`, its usage
+  evidence. -/
+  | inline (byPath? : Option Json) (inputs? : Option RemoteUsageInputs)
   | byPath
 
 /-- One capture of the source, shared by all attempts. Only an inline request can supply key evidence. -/
 structure InlineModuleSource where
   text : String
+  /-- The source's executable bit, which the inline entry carries into the action as a path input's mode would. -/
+  executable : Bool
   state : IO.Ref RemoteSourceState
 
 def ModulePreSetup.inlineSource? (self : ModulePreSetup) : JobM (Option InlineModuleSource) := do
   let some mode ← ModuleUsage.fileMode self.srcFile | return none
-  unless mode &&& 0o111 == 0 do return none
   let .ok bytes ← (IO.FS.readBinFile self.srcFile).toBaseIO | return none
   let some text := String.fromUTF8? bytes | return none
   unless Hash.ofText text == self.srcHash do return none
-  return some {text, state := ← IO.mkRef (.inline none)}
+  return some {text, executable := mode &&& 0o111 != 0, state := ← IO.mkRef (.inline none none)}
 
-def Module.retrySourceByPath (mod : Module) (presetup : ModulePreSetup) (source : InlineModuleSource)
-    (params : Json) : JobM (Option Json) := do
-  unless (← source.state.get) matches .inline _ do return none
-  let .arr inputs := params.getObjValD "inputs" | return none
-  let .arr files := params.getObjValD "files" | return none
+def Module.retrySourceByPath (mod : Module) (source : InlineModuleSource) : JobM (Option Json) := do
+  let .inline (some params) _ ← source.state.get | return none
   source.state.set .byPath
   logVerbose s!"{mod.name}: the build service refused the inline source; sending its path"
-  let path := remoteInputByPath (remoteSrcPath mod) presetup.srcFile
-  -- `remoteRunRequest` appends the inline source after `setup.json`.
-  return some <| (params.setObjVal! "files" (.arr files.pop)).setObjVal! "inputs" (.arr (#[path] ++ inputs))
+  return some params
 
 def inlineUsageInputs? (source? : Option InlineModuleSource) : BaseIO (Option RemoteUsageInputs) := do
   let some source := source? | return none
   match ← source.state.get with
-  | .inline inputs? => return inputs?
+  | .inline _ inputs? => return inputs?
   | .byPath => return none
 
 def Module.missingRemoteUsage? (mod : Module) (result : RemoteExec.RunResult) : Option String :=
@@ -3421,7 +3427,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
       mod.restorePromoted? (← mod.retrace presetup s) localHash?
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
     (mod.serviceRequest presetup s usage source? incompatibleSetup?) restore?
-    (retryInvalid? := source?.map (mod.retrySourceByPath presetup)) fun result => do
+    (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
       s!"{changed}; the promotion wrote nothing (build again to compile the current version)"))
@@ -3489,6 +3495,11 @@ partial def serviceImportsUnchanged (importArts : NameMap ImportArtifacts) (s : 
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
 platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
 by digest; otherwise they go by path. `Module.serviceFor` promotes imports with no service record.
+The source goes inline, with its local path as `path` and, when it has one, its executable bit as
+`executable: true`, only while `source?` is inline and the client reads that `path` (`remoteInlineSourcePath`);
+otherwise `source?` turns by-path, so that the compile writes no usage key. An inline request also saves its by-path
+form in the source state, using the same promoted inputs, and, outside `--no-build`, its usage evidence, for which it
+first fetches the import outputs that `usekeyBefore` reads.
 Returns the request and the inputs that it takes by digest, each with its local path. It fails
 when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
 module's or a package's name can make.
@@ -3551,7 +3562,11 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   outs := outs.qsort (fun a b => compare a b == .lt)
   let inline? : Option InlineModuleSource ← id do
     let some source := source? | return none
-    unless (← source.state.get) matches .inline _ do return none
+    unless (← source.state.get) matches .inline .. do return none
+    -- A client that ignores `path` would find no `lean-remote.json` declaration for the module
+    unless ← remoteInlineSourcePath do
+      source.state.set .byPath
+      return none
     return some source
   let inputs := if inline?.isSome then importFiles ++ head.inputFiles else
     #[(presetup.srcFile, srcRel)] ++ importFiles ++ head.inputFiles
@@ -3564,28 +3579,35 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     return .error e
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
-  let files := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
+  let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
-    | some source => files.push (Json.mkObj [("rel", srcRel), ("contents", source.text)])
-    | none => files
-  let params := Json.mkObj [
+    | some source =>
+      -- The client reads `path` only to find the module's root; it is not part of the action
+      let entry : List (String × Json) :=
+        [("rel", srcRel), ("contents", source.text), ("path", presetup.srcFile.toString)]
+      setupFiles.push (Json.mkObj (if source.executable then entry ++ [("executable", (true : Json))] else entry))
+    | none => setupFiles
+  let fields : List (String × Json) := [
     ("argv", (toJson argv : Json)),
     ("env", Json.mkObj [("LEAN_PATH", head.leanPath)]),
     ("workingDirectory", ""),
-    ("inputs", Json.arr inputsJson),
     ("inputDirs", Json.arr #[]),
-    ("files", Json.arr files),
     ("outputs", (toJson outs : Json)),
     ("platform", s.platformJson),
     ("timeoutSecs", (toJson s.cfg.timeoutSecs : Json)),
     ("mnemonic", "LeanModule"),
     ("target", mod.name.toString)]
-  -- An exact replay needs no usage key for the retried outputs.
-  unless (← getNoBuild) do
-    if let some source := inline? then
+  let mkParams (inputs files : Array Json) :=
+    Json.mkObj (("inputs", Json.arr inputs) :: ("files", Json.arr files) :: fields)
+  let params := mkParams inputsJson files
+  if let some source := inline? then
+    let byPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
+    -- An exact replay needs no usage key for the retried outputs, and its inputs must start no build.
+    let inputs? ← if ← getNoBuild then pure none else do
       fetchImportOutputs serviceArts (readUsage := true)
       let (modsys, untrusted?) ← usekeyBefore serviceArts
-      source.state.set (.inline (some {importArts := serviceArts, modsys, untrusted?}))
+      pure (some {importArts := serviceArts, modsys, untrusted?})
+    source.state.set (.inline (some byPath) inputs?)
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 /-- Remakes only the selected service result. A usage keep can retain a record of inputs that no
@@ -3608,7 +3630,7 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
     let request := do
       return (← mod.serviceRequest presetup s usage source?).map fun (params, inputs) =>
         (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
-    runRetryingLost s request (retryInvalid? := source?.map (mod.retrySourceByPath presetup))
+    runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath)
   let attempt ← if context == .env then
       -- The selected retry is already allowed. Its inputs must not start any builds.
       try
@@ -3771,7 +3793,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup?)
-      (retryInvalid? := source?.map (mod.retrySourceByPath presetup)) with
+      (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
     | .error e => e.leave s outcome why pos
   let result ← match r with
@@ -4612,7 +4634,7 @@ where
         unless cached do
           return ← mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
       return arts
-    match ← mod.skipOrBuild presetup savedTrace depTrace cacheWith? compile (line? := line?) with
+    match ← mod.skipOrBuild presetup savedTrace depTrace cacheWith? compile with
     | .continued arts => return arts
     | .kept arts remote? =>
       ModuleLine.noteKept line? remote?
@@ -4683,7 +4705,7 @@ where
             why := s!"the checker read an .olean with hash {hash}, \
               not {descrs.olean.hash} as recorded in the module's trace"
           else if let some arts ← acceptKept presetup setup data descrs cacheWith? then
-            if ← usageCutoffEnabled then ModuleLine.noteKept line? data.remote?
+            ModuleLine.noteKept line? data.remote?
             return (arts, cacheWith?.isSome)
           else
             why := "the module's outputs changed while the checker checked them"
@@ -4783,9 +4805,8 @@ where
       mod.clearOutputHashes
       return none
     | some arts =>
-      let remote? := if (← usageCutoffEnabled) then data.remote? else none
       some <$> buildAction (← getTrace) mod.traceFile (action := .check)
-          (localHash? := some presetup.localTrace.hash) (remote? := fun _ => remote?) do
+          (localHash? := some presetup.localTrace.hash) (remote? := fun _ => data.remote?) do
         data.log.replay
         createParentDirs mod.setupFile
         IO.FS.writeFile mod.setupFile (toJson setup).pretty

@@ -6,6 +6,7 @@
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -68,7 +69,9 @@ def check_requests(log, tree, enabled, inventory):
         if enabled:
             assert usage == [f'--usage={out}.usage'], (target, 'missing --usage', argv)
             assert records == {out + '.usage', out + '.resolved'}, (target, outputs)
-            assert files == [{'rel': source, 'contents': source_bytes.decode('utf-8')}], (target, files)
+            assert [{k: v for k, v in file.items() if k != 'path'} for file in files] == \
+                [{'rel': source, 'contents': source_bytes.decode('utf-8')}], (target, files)
+            assert os.path.samefile(files[0]['path'], tree / f'{rel}.lean'), (target, files)
             assert not inputs, (target, inputs)
         else:
             assert not usage and not records and not files, (target, req)
