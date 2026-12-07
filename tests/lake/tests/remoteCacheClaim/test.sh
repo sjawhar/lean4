@@ -83,6 +83,23 @@ exec "$(type -P curl)" "\$@"
 EOF
 chmod +x "$WORK_DIR/refuse-claim-curl.sh"
 
+# A `curl` that never sends an upload of an object (an artifact or a mapping: a `PUT` whose last
+# argument is not a claim's URL): it waits in the `open` of `hold-put.fifo`, which no process opens
+# to write, until it is killed. It runs the real `curl` for every other request.
+mkfifo "$WORK_DIR/hold-put.fifo"
+cat > "$WORK_DIR/hold-put-curl.sh" << EOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" -X PUT "*)
+    case "\${@: -1}" in
+      */a0/claim/*) ;;
+      *) : < "$WORK_DIR/hold-put.fifo"; exit 1 ;;
+    esac ;;
+esac
+exec "$(type -P curl)" "\$@"
+EOF
+chmod +x "$WORK_DIR/hold-put-curl.sh"
+
 # One machine's build, in a session of its own (so that a case can kill all of it):
 # `build.sh <tree> <cache> <log> <target>...`. The other settings come from the environment.
 # It records its process ID in `<log>.pid`, and stops the build after `$HANG_SECS` seconds, so that
@@ -628,7 +645,12 @@ case_claim_queued_killed() {
   # seen it unchanged for 5 s (its holder's process is gone), instead of waiting out the takeover
   # time (600 s): by the remote cache's clock and by its own, the claim was not stale yet.
   claim_fresh
-  CLAIM_SERVICE=slowobj start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim claimexe
+  # A's compile of `Claim.Slow` waits at the closed gate, so A's build still runs when the case
+  # kills it, however long its push takes to make a claim `queued`. A's `curl` holds each upload
+  # of an object (`hold-put-curl.sh`), so none of A's artifacts or mappings reaches the remote
+  # cache before the kill.
+  CLAIM_SERVICE=slowobj CURL="$WORK_DIR/hold-put-curl.sh" LAKE_TEST_CLAIM_GATE="$CLOSED_GATE" \
+    start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim claimexe Claim.Slow
   PID_A=$!
   # Wait until a claim of A's is `queued`, which only a compiled input gets
   test_cmd claim_check wait-state "$CLAIMS" queued --timeout $HANG_SECS
