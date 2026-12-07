@@ -442,6 +442,17 @@ def buildsHere (ctx : Ctx) (e : PodRecord) : BaseIO Bool := do
   return (← readRecord? e.pfx).any (·.state == "building")
 
 /--
+Whether another process holds the workspace build lock `lockFile` (`Workspace.withBuildLock`). A
+missing file is a free lock: the probe opens it for reading, so it creates none.
+-/
+def buildLockHeld (lockFile : FilePath) : BaseIO Bool := do
+  let .ok h ← (IO.FS.Handle.mk lockFile .read).toBaseIO | return false
+  match ← h.tryLock.toBaseIO with
+  | .ok true => discard <| h.unlock.toBaseIO; return false
+  | .ok false => return true
+  | .error _ => return false
+
+/--
 Finds or starts the resident process of the client's workspace and key: the directory, the pod
 registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
 handshake through `welcome`. `.here reason` where the client builds as today.
@@ -458,15 +469,19 @@ def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route :
     exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.lakeEnv.pushShell
   }
   -- A client that waits for its workspace's process to end a build prints, once, the line of a fresh
-  -- Lake that waits for that build's lock
+  -- Lake that waits for that build's lock. The process holds the lock only while the build runs: its
+  -- record still says `building` while it frees what the build held, when a fresh Lake prints nothing
   let mut waitLine := !(← isBuildLockDisabled)
+  let lockFile := buildLockFile (FilePath.mk ctx.workspace / defaultLakeDir)
   for _ in [0:16] do
     match ← withPodLock pdir (survey ctx) with
     | .done route => return route
     | .awaitExit entries =>
-      if waitLine && (← (entries.anyM (buildsHere ctx) : BaseIO Bool)) then
-        IO.eprintln (buildLockWaitMessage (buildLockFile (FilePath.mk ctx.workspace / defaultLakeDir)))
-        waitLine := false
+      if waitLine then
+        if ← (entries.anyM (buildsHere ctx) : BaseIO Bool) then
+          if ← buildLockHeld lockFile then
+            IO.eprintln (buildLockWaitMessage lockFile)
+            waitLine := false
       unless ← awaitExit entries do return .here "unreachable"
     | .awaitReady e sameKey => awaitReady pdir e sameKey
     | .evict victims => if let some route ← evict pdir victims then return route
