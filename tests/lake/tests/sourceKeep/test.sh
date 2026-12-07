@@ -540,13 +540,6 @@ removed_comment() {
   compare_fresh T.A
 }
 
-# with_hook HOOK CMD...: runs CMD with `wrap_lean`'s hook set to the script HOOK, then unsets it.
-with_hook() {
-  printf '%s\n' "$1" > "$CASE/after-compile"
-  "${@:2}"
-  rm -- "$CASE/after-compile"
-}
-
 mismatched_mask() {
   keep_fixture
   wrap_lean

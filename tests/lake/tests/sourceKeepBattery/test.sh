@@ -285,13 +285,15 @@ native = [l for l in libs if "Native" in os.path.basename(l)]
 if not native:
     print("no precompiled library among %s" % libs)
     sys.exit(1)
-if mode == "without-lake":
+if mode == "all":
+    left_out = []
+elif mode == "without-lake":
     left_out = [l for l in plugins if "Lake_shared" in os.path.basename(l)]
     if not left_out:
         print("no Lake library among plugins %s" % plugins)
         sys.exit(1)
 else:
-    left_out = [] if mode == "all" else native
+    left_out = native
 want = [l for l in libs if l not in left_out]
 got = s.get("sourceWatchLibraries")
 if got != want:
@@ -526,7 +528,7 @@ other_lean_lake_library() {
   esac
   native_fixture lean
   wrap_lean ffffffffffffffffffffffffffffffffffffffff
-  seed T.A
+  seed T.B
   b_setup > "$CASE/B.setup.json"
   check setup_watch "$CASE/B.setup.json" without-lake
 }

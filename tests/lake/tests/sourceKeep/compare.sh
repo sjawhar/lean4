@@ -377,7 +377,7 @@ configure_remote() {
 
 # Makes Lake run a wrapper `lean` (`LAKE_OVERRIDE_LEAN`) from a copy of the real sysroot whose other entries, and those
 # of its `bin`, link to the real ones: Lake takes the same headers, libraries and C tools from it. The wrapper runs the
-# hook script that `$CASE/after-compile` names, if any (`with_hook` in test.sh), after real Lean writes B's sidecars and
+# hook script that `$CASE/after-compile` names, if any (`with_hook`), after real Lean writes B's sidecars and
 # before Lake reads them. A service compile has neither this directory nor this environment: the wrapper names its
 # programs by absolute path. `wrap_lean GITHASH` also answers `lean --githash` with GITHASH.
 wrap_lean() {
@@ -412,4 +412,11 @@ exec "$lean" "$@"
 BASH
   } > "$LEAN_SYSROOT/bin/lean"
   chmod +x "$LEAN_SYSROOT/bin/lean"
+}
+
+# with_hook HOOK CMD...: runs CMD with `wrap_lean`'s hook set to the script HOOK, then unsets it.
+with_hook() {
+  printf '%s\n' "$1" > "$CASE/after-compile"
+  "${@:2}"
+  rm -- "$CASE/after-compile"
 }
