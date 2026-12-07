@@ -376,7 +376,7 @@ for policy in local fail; do (
       test_cmd_eq 'kept T.B' remote_results "$label" kept
     else
       test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
-        --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=local-cache'
+        --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=stamp'
     fi
   done
 ); done
