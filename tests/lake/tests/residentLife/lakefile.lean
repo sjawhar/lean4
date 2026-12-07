@@ -1,7 +1,7 @@
 module
 import Lake
 
-/-! Tests resident startup, death, cancellation, nesting, and idle exit for LINUX-2856. -/
+/-! Tests resident startup, death, cancellation, nesting, and idle exit. -/
 
 open Lake DSL
 

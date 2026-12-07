@@ -7,7 +7,7 @@
 # `--setenv` are honoured, because the command's environment is what the tests exercise. `lake
 # comparator` reaches this only through `COMPARATOR_BWRAP`, which is the documented escape hatch, so
 # it adds no new way to fake a verdict. With `FAKE_BWRAP_MOUNT_LOG` set, each flag that takes a value
-# other than `--setenv` and `--chdir` is appended to that file with its last value, in order.
+# other than `--setenv`, `--unsetenv` and `--chdir` is appended to that file with its last value, in order.
 
 set -euo pipefail
 
@@ -72,7 +72,7 @@ while [[ $# -gt 0 ]]; do
     --unsetenv) env_args+=(--unset="$2"); shift 2 ;;
     --chdir) chdir="$2"; shift 2 ;;
     -*)
-      # Drop one more argument per value the flag takes, then the flag itself
+      # Log the flag with its last value
       if [[ -n "${FAKE_BWRAP_MOUNT_LOG:-}" ]]; then
         if is_two_value_flag "$1"; then
           printf '%s %s\n' "$1" "$3" >> "$FAKE_BWRAP_MOUNT_LOG"
@@ -80,6 +80,7 @@ while [[ $# -gt 0 ]]; do
           printf '%s %s\n' "$1" "$2" >> "$FAKE_BWRAP_MOUNT_LOG"
         fi
       fi
+      # Drop one more argument per value the flag takes, then the flag itself
       is_two_value_flag "$1" && shift 2
       is_value_flag "$1" && shift
       shift

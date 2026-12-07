@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: the edited, deleted, renamed, and output-removed leaf. -/
+/-! The edited, deleted, renamed, and output-removed leaf. -/
 
 public section
 

@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: a leaf with a module dynlib because its library precompiles modules. -/
+/-! A leaf with a module dynlib because its library precompiles modules. -/
 
 public section
 

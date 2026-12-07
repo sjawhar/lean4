@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LINUX-2856: compare job verdicts, raw output SHA-256s, and optional service log lines.
+"""Compare job verdicts, raw output SHA-256s, and optional service log lines.
 
 Monitor syntax: Lake.Monitor.reportJob in src/lake/Lake/Build/Run.lean.
 Artifact kinds: ModuleOutputArtifacts in src/lake/Lake/Build/ModuleArtifacts.lean.

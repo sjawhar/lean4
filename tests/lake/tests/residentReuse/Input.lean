@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: the library's input_file dependency must invalidate derived facets. -/
+/-! The library's input_file dependency must invalidate derived facets. -/
 
 public section
 

@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: a small package for the inventory test's resident/off build check. -/
+/-! A small package for the inventory test's resident/off build check. -/
 
 public section
 

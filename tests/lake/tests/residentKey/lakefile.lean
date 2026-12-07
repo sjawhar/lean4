@@ -1,7 +1,7 @@
 module
 import Lake
 
-/-! Tests the resident process's environment, CLI options, and load inputs for LINUX-2856. -/
+/-! Tests the resident process's environment, CLI options, and load inputs. -/
 
 open Lake DSL
 

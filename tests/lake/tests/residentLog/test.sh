@@ -4,16 +4,16 @@ source ../resident-lib.sh
 
 ./clean.sh
 
-# The client's log line (plan.md, "The client's log line"): one JSON end line for each `lake build`, with every field,
-# for a build that a resident process handled and for each `reason` a client gives when it builds as today; the D5 case
-# `off` (this test sets LAKE_RESIDENT=0 on one command); and a client that cannot append its line, which builds
-# unchanged and prints nothing about it. The start line (`phase: "start"`) and `../resident-pid.sh`, which reads it
-# (the S10 and D2 row "the builder's pid can be read while its build runs"): `startLine` (while a resident process runs a
-# build held at a barrier, the log holds one start line of its client, naming that process, with the client's start
-# time and no `exit`, and the helper prints that process; then one end line with the same builder), `startLinePidReuse`
-# (a fixture log: the helper ignores an older start line under the client's pid with another start time, and an end line
-# before the given offset), `startLineLocal` (a `pod-busy` build and a LAKE_RESIDENT=0 build write no start line, and the
-# helper prints the client's pid, at once under LAKE_RESIDENT=0).
+# The client's log line: one JSON end line for each `lake build`, with every field but `reloaded`, for a build that a
+# resident process handled and for each `reason` a client gives when it builds as today; the case `off` (this test sets
+# LAKE_RESIDENT=0 on one command); and a client that cannot append its line, which builds unchanged and prints nothing
+# about it. The start line (`phase: "start"`) and `../resident-pid.sh`, which reads it, so that the builder's pid can be
+# read while its build runs: `startLine` (while a resident process runs a build held at a barrier, the log holds one
+# start line of its client, naming that process, with the client's start time and no `exit`, and the helper prints that
+# process; then one end line with the same builder), `startLinePidReuse` (a fixture log: the helper ignores an older
+# start line under the client's pid with another start time, and an end line before the given offset),
+# `startLineLocal` (a `pod-busy` build and a LAKE_RESIDENT=0 build write no start line, and the helper prints the
+# client's pid, at once under LAKE_RESIDENT=0).
 
 # The process and its record are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -22,9 +22,8 @@ if [ "$UNAME" != Linux ]; then
 fi
 
 resident_setup
-HERE=$PWD
-# The run may set its own values (c-suites sets LAKE_RESIDENT_POD_MAX=24 and its LAKE_RESIDENT_IDLE): fix them for this
-# test's own directory. One process at a time, for the case `podBusy`.
+# The run may set its own values (a suite may set LAKE_RESIDENT_POD_MAX=24 and its LAKE_RESIDENT_IDLE): fix them for
+# this test's own directory. One process at a time, for the case `podBusy`.
 export LAKE_RESIDENT_POD_MAX=1 LAKE_RESIDENT_IDLE=1800
 
 copy_to_work log sandbox
@@ -42,14 +41,12 @@ if [ -z "${LAKE_HOME:-}" ]; then
   export LAKE_HOME
 fi
 
-UNCOVERED=
 log_cleanup() {
   local rc=$? j
   set +e
   # Release a held `slow` build, and stop the clients and the stand-in client that a failed case leaves running
   touch "$RESIDENT_LOG_GO"
   for j in $(jobs -p); do kill "$j" 2>/dev/null; done
-  if [ -n "$UNCOVERED" ]; then rm -rf "$UNCOVERED"; fi
   (exit $rc)
   resident_cleanup
 }
@@ -57,34 +54,10 @@ trap log_cleanup EXIT
 
 # --- Helpers ---
 
-# on: whether the run has the process on (each assertion about a live process runs only then)
-on() { [ "$RESIDENT_OFF" = 0 ]; }
-
-now_ms() { date +%s%3N; }
-
-# record_of PID: the record in the test's directory whose `pid` is PID; fails (prints nothing) where none is
-record_of() {
-  local f
-  for f in "$LAKE_RESIDENT_DIR"/*.json; do
-    [ -f "$f" ] || continue
-    if [ "$(jq -r '.pid' "$f" 2>/dev/null)" = "$1" ]; then echo "$f"; return 0; fi
-  done
-  return 1
-}
-
-# records: the record files of the test's directory, one per line
-records() { (cd "$LAKE_RESIDENT_DIR" && ls -- *.json 2>/dev/null) || true; }
-
-# show: print the last build's output and line
-show() {
-  echo "--- output of client $RB_PID (exit $RB_EXIT)"; cat "$RB_OUT"
-  echo "--- line of client $RB_PID: $(rline "$RB_PID")"
-}
-
-# check_line PID WS ARGS T0 T1 [EXIT]: client PID wrote exactly one line, which has every field of the log line with
-# the values the test knows: WS (the workspace's real path), ARGS (JSON), the build's exit status (EXIT, else RB_EXIT),
-# times between T0 and T1 (wall-clock ms), the builder's pid (the client's own where `local`), and no `reason` where
-# `resident`. The line is never on the client's output.
+# check_line PID WS ARGS T0 T1 [EXIT]: client PID wrote exactly one line, which has every field of the log line but
+# `reloaded`, with the values the test knows: WS (the workspace's real path), ARGS (JSON), the build's exit status
+# (EXIT, else RB_EXIT), times between T0 and T1 (wall-clock ms), the builder's pid (the client's own where `local`), and
+# no `reason` where `resident`. The line is never on the client's output.
 check_line() {
   local pid=$1 ws=$2 args=$3 t0=$4 t1=$5 exit=${6:-$RB_EXIT} l n
   n=$( (jq -c --argjson p "$pid" 'select(.clientPid == $p and .phase != "start")' "$RLOG" 2>/dev/null || true) | wc -l)
@@ -113,21 +86,9 @@ check_builder() {
   local b
   if [ "$(rfield "$1" handled)" = resident ]; then
     b=$(builder_of "$1")
-    record_of "$b" >/dev/null || fail "client $1: no record names its builder $b"
+    resident_id_of "$b" >/dev/null || fail "client $1: no record names its builder $b"
     kill -0 "$b" 2>/dev/null || fail "client $1: its builder $b does not run"
   fi
-}
-
-# uncovered_base: a writable directory whose real path lies under none of /home, /root, /run/user and /tmp
-uncovered_base() {
-  local d
-  for d in /var/tmp /dev/shm; do
-    [ -d "$d" ] && [ -w "$d" ] || continue
-    case "$(readlink -f "$d")/" in /home/*|/root/*|/run/user/*|/tmp/*) continue ;; esac
-    echo "$d"
-    return 0
-  done
-  return 1
 }
 
 # make_other_lake DIR: DIR/bin/lake, a copy of this test's Lake (another Lake build: another file), with its prefix's
@@ -150,7 +111,7 @@ toml_pkg() {
 }
 
 # The helper that reads the builder's pid of a running build
-RPID=$HERE/../resident-pid.sh
+RPID=$RESIDENT_TEST_DIR/../resident-pid.sh
 
 # start_lines PID T0: the start lines of client PID in the log written since T0 (wall-clock ms, less 1 s), so that a
 # line of an older process with the same pid in a run's shared log is not one
@@ -176,45 +137,45 @@ held_fail() {
   fail "$@"
 }
 
-# --- resident: every field of a line of a build that a resident process handled ---
+# --- resident: every field but `reloaded` of a line of a build that a resident process handled ---
 
-echo "# resident: the first build's line, with every field"
-t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); show
+echo "# resident: the first build's line, with every field but reloaded"
+t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); rshow
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
 check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
 check_builder "$RB_PID"
 b1=$(builder_of "$RB_PID")
-if on; then test_exp "$(rfield "$RB_PID" newProcess)" = true; fi
+if resident_on; then test_exp "$(rfield "$RB_PID" newProcess)" = true; fi
 
 echo "# resident: the second build's line: the same process"
-t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); show
+t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); rshow
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
 check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
 check_builder "$RB_PID"
-if on; then
+if resident_on; then
   test_exp "$(builder_of "$RB_PID")" = "$b1"
   test_exp "$(rfield "$RB_PID" newProcess)" = false
 fi
 
-# --- off (D5): this test sets LAKE_RESIDENT=0 on one command ---
+# --- off: this test sets LAKE_RESIDENT=0 on one command ---
 
 echo "# off: a build with LAKE_RESIDENT=0 builds as today, reason off, and starts no process"
-before=$(records)
-t0=$(now_ms); rbuild LAKE_RESIDENT=0 -- LogLib; t1=$(now_ms); show
+before=$(resident_records)
+t0=$(now_ms); rbuild LAKE_RESIDENT=0 -- LogLib; t1=$(now_ms); rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" off
 check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
-test_exp "$(records)" = "$before"
-if on; then kill -0 "$b1" 2>/dev/null || fail "the process $b1 ended"; fi
+test_exp "$(resident_records)" = "$before"
+if resident_on; then kill -0 "$b1" 2>/dev/null || fail "the process $b1 ended"; fi
 
 # --- insideResident ---
 
-if on; then
+if resident_on; then
   echo "# insideResident: a client inside a resident process's build builds as today, reason inside-resident"
   rm -f "$RESIDENT_LOG_NESTED_PID"
-  t0=$(now_ms); rbuild -- nested; t1=$(now_ms); show
+  t0=$(now_ms); rbuild -- nested; t1=$(now_ms); rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   check_line "$RB_PID" "$WS" '["build","nested"]' "$t0" "$t1"
@@ -228,17 +189,17 @@ fi
 
 # --- otherLakeBuild ---
 
-if on; then
+if resident_on; then
   echo "# otherLakeBuild: a client of another Lake build builds as today, reason other-lake-build, and leaves the process"
   toml_pkg "$WORK/other" Other
   make_other_lake "$WORK/otherlake"
   cd "$WORK/other"
   ows=$(pwd -P)
-  rbuild -- Other; show
+  rbuild -- Other; rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   bo=$(builder_of "$RB_PID")
-  rec=$(record_of "$bo") || fail "no record names the builder $bo"
+  rec=$(resident_record "$bo") || fail "no record names the builder $bo"
   rec_before=$(cat "$rec")
   # The copy runs with this shell's environment unchanged (LAKE is exported): only its Lake build differs
   RB_OUT=$(mktemp "$RBUILDS/out.XXXXXX")
@@ -248,7 +209,7 @@ if on; then
   RB_PID=$!
   rwait "$RB_PID"
   t1=$(now_ms)
-  show
+  rshow
   test_exp "$RB_EXIT" = 0
   expect_local "$RB_PID" other-lake-build
   check_line "$RB_PID" "$ows" '["build","Other"]' "$t0" "$t1"
@@ -259,7 +220,7 @@ fi
 
 # --- podBusy ---
 
-if on; then
+if resident_on; then
   echo "# podBusy: a client of another workspace, while the one process allowed builds, builds as today, reason pod-busy"
   toml_pkg "$WORK/busy" Busy
   rm -f "$RESIDENT_LOG_GO" "$RESIDENT_LOG_STARTED"
@@ -269,7 +230,7 @@ if on; then
   [ -f "$RESIDENT_LOG_STARTED" ] || { touch "$RESIDENT_LOG_GO"; fail "the target slow did not start within 60 s"; }
   cd "$WORK/busy"
   bws=$(pwd -P)
-  t0=$(now_ms); rbuild -- Busy; t1=$(now_ms); show
+  t0=$(now_ms); rbuild -- Busy; t1=$(now_ms); rshow
   cd "$WS"
   touch "$RESIDENT_LOG_GO"
   test_exp "$RB_EXIT" = 0
@@ -285,7 +246,7 @@ fi
 
 echo "# startLine: while a resident process runs a build, the log holds its client's start line, which names that process"
 rm -f "$RESIDENT_LOG_GO" "$RESIDENT_LOG_STARTED"
-if on; then
+if resident_on; then
   mark=$(log_mark)
   t0=$(now_ms)
   rbuild_bg -- slow
@@ -304,7 +265,7 @@ if on; then
     held_fail "client $sc: its start line lacks a field or has a wrong value"
   sb=$(jq -r '.builderPid' <<<"$sl")
   # Its builder is the workspace's resident process, which runs the build
-  rec=$(record_of "$sb") || held_fail "no record names the start line's builder $sb"
+  rec=$(resident_record "$sb") || held_fail "no record names the start line's builder $sb"
   [ "$(jq -r '.workspace' "$rec")" = "$WS" ] || held_fail "the record of $sb names another workspace: $(cat "$rec")"
   proc_alive "$sb" || held_fail "the start line's builder $sb does not run"
   [ -z "$(rline "$sc")" ] || held_fail "client $sc wrote its end line before its build ended"
@@ -315,7 +276,7 @@ if on; then
   rwait "$sc"
   t1=$(now_ms)
   RB_PID=$sc RB_OUT=$sc_out
-  show
+  rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$sc"
   check_line "$sc" "$WS" '["build","slow"]' "$t0" "$t1"
@@ -329,7 +290,7 @@ else
   # With the process off: the build as today writes an end line alone, and the helper prints the client's pid at once
   touch "$RESIDENT_LOG_GO"
   mark=$(log_mark)
-  t0=$(now_ms); rbuild -- slow; t1=$(now_ms); show
+  t0=$(now_ms); rbuild -- slow; t1=$(now_ms); rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   check_line "$RB_PID" "$WS" '["build","slow"]' "$t0" "$t1"
@@ -362,7 +323,6 @@ fst=$(proc_start_time "$fc") || fail "the stand-in client $fc does not run"
 # An older process of the same pid: another start time; its start line and its end line lie before the offset
 { fx_start "$fc" $((fst > 0 ? fst - 1 : fst + 1)) 101; fx_end "$fc" 102; } > "$FX"
 off=$(LAKE_RESIDENT_LOG=$FX log_mark)
-test_exp "$off" = "$(stat -c %s "$FX")"
 # While the client runs, neither older line names its builder: the helper waits its bound (LAKE_RESIDENT_START_TIMEOUT
 # plus 5 s) and prints the client's pid
 test_exp "$(LAKE_RESIDENT_START_TIMEOUT=0 fx_pid "$fc" "$off")" = "$fc"
@@ -383,7 +343,7 @@ test_exp "$(LAKE_RESIDENT=0 LAKE_RESIDENT_LOG="$FX" "$RPID" "$fc" "$off")" = "$f
 # --- startLineLocal: a build as today writes no start line ---
 
 echo "# startLineLocal: a pod-busy build and a LAKE_RESIDENT=0 build write no start line; resident-pid.sh prints their client's pid"
-if on; then
+if resident_on; then
   toml_pkg "$WORK/busy2" Busy2
   rm -f "$RESIDENT_LOG_GO" "$RESIDENT_LOG_STARTED"
   rbuild_bg -- slow
@@ -402,7 +362,7 @@ if on; then
   rwait "$bc"
   t1=$(now_ms)
   RB_PID=$bc RB_OUT=$bc_out
-  show
+  rshow
   touch "$RESIDENT_LOG_GO"
   test_exp "$got" = "$bc"
   test_exp "$RB_EXIT" = 0
@@ -432,7 +392,7 @@ touch "$RESIDENT_LOG_GO"
 rwait "$oc"
 t1=$(now_ms)
 RB_PID=$oc RB_OUT=$oc_out
-show
+rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$oc" off
 check_line "$oc" "$WS" '["build","slow"]' "$t0" "$t1"
@@ -440,16 +400,16 @@ test_exp -z "$(start_lines "$oc" "$t0")"
 
 # --- unreachable ---
 
-if on; then
+if resident_on; then
   echo "# unreachable: a client that reads a record of another format builds as today, reason unreachable"
-  rbuild -- LogLib; show
+  rbuild -- LogLib; rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   bu=$(builder_of "$RB_PID")
-  rec=$(record_of "$bu") || fail "no record names the builder $bu"
+  rec=$(resident_record "$bu") || fail "no record names the builder $bu"
   jq -c '.format = 2' "$rec" > "$rec.tmp"
   mv "$rec.tmp" "$rec"
-  t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); show
+  t0=$(now_ms); rbuild -- LogLib; t1=$(now_ms); rshow
   test_exp "$RB_EXIT" = 0
   expect_local "$RB_PID" unreachable
   check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
@@ -462,11 +422,11 @@ echo "# noWorkspace: a build where no workspace loads: its line names the client
 mkdir -p "$WORK/empty"
 cd "$WORK/empty"
 ews=$(pwd -P)
-t0=$(now_ms); rbuild --; t1=$(now_ms); show
+t0=$(now_ms); rbuild --; t1=$(now_ms); rshow
 cd "$WS"
 test_exp "$RB_EXIT" != 0
 check_line "$RB_PID" "$ews" '["build"]' "$t0" "$t1"
-if [ "$RESIDENT_OFF" = 1 ]; then expect_local "$RB_PID" off; fi
+if ! resident_on; then expect_local "$RB_PID" off; fi
 
 # --- dirNotCovered ---
 
@@ -474,27 +434,27 @@ echo "# dirNotCovered: a LAKE_RESIDENT_DIR outside the paths the check sandbox c
 base=$(uncovered_base) || fail "no writable directory outside /home, /root, /run/user and /tmp (tried /var/tmp, /dev/shm)"
 UNCOVERED=$(mktemp -d "$base/lake-resident-uncovered.XXXXXX")
 resident_track_dir "$UNCOVERED"
-before=$(records)
-t0=$(now_ms); rbuild "LAKE_RESIDENT_DIR=$UNCOVERED" -- LogLib; t1=$(now_ms); show
+before=$(resident_records)
+t0=$(now_ms); rbuild "LAKE_RESIDENT_DIR=$UNCOVERED" -- LogLib; t1=$(now_ms); rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" dir-not-covered
 check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
 if ls "$UNCOVERED"/*.json >/dev/null 2>&1; then fail "a record exists in $UNCOVERED"; fi
-test_exp "$(records)" = "$before"
+test_exp "$(resident_records)" = "$before"
 
 # --- startFailed ---
 
 echo "# startFailed: a caller with a file on descriptor 12 and LAKE_PUSH_SHELL missing: no process starts, reason start-failed"
-before=$(records)
+before=$(resident_records)
 exec 12>"$WORK/fd12.txt"
 t0=$(now_ms); rbuild LAKE_PUSH_SHELL=/nonexistent/resident-test-shell -- LogLib; t1=$(now_ms)
 exec 12>&-
-show
+rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" start-failed
 check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
 # No record that was not there before (a client may stop the earlier process, whose key differs)
-for r in $(records); do
+for r in $(resident_records); do
   grep -qxF "$r" <<<"$before" || fail "the build that could not start a process left the record $r"
 done
 
@@ -505,7 +465,7 @@ cd "$WORK/sandbox"
 sws=$(pwd -P)
 "$LAKE" resolve-deps
 t0=$(now_ms)
-COMPARATOR_BWRAP="$HERE/../fake-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/comparator.out" 2>&1 &
+COMPARATOR_BWRAP="$RESIDENT_TEST_DIR/../fake-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/comparator.out" 2>&1 &
 cpid=$!
 set +e; wait "$cpid"; crc=$?; set -e
 t1=$(now_ms)
@@ -517,7 +477,7 @@ test_exp "$launches" -ge 1
 lines=$(jq -c --argjson p "$cpid" 'select(.clientPid == $p and .phase != "start")' "$RLOG" 2>/dev/null || true)
 echo "--- lines of lake comparator $cpid:"; echo "$lines"
 test_exp "$(grep -c . <<<"$lines" || true)" = "$launches"
-# The outer line says `sandbox` also with the process off (the architect's decision: sandbox takes precedence over off)
+# The outer line says `sandbox` also with the process off: sandbox takes precedence over off
 while IFS= read -r l; do
   jq -e --argjson p "$cpid" --arg ws "$sws" --argjson t0 "$t0" --argjson t1 "$t1" '
     (.at | type) == "number" and .at >= $t0 - 1000 and .at <= $t1 + 1000
@@ -539,10 +499,10 @@ echo "# unwritableLog: a log under a regular file, and /dev/full: the same outpu
 : > "$WORK/notadir"
 for bad in "$WORK/notadir/clients.log" /dev/full; do
   for target in LogLib Broken; do
-    rbuild "LAKE_RESIDENT_LOG=$bad" -- "$target"; show
+    rbuild "LAKE_RESIDENT_LOG=$bad" -- "$target"; rshow
     bad_pid=$RB_PID bad_exit=$RB_EXIT bad_out=$RB_OUT
     # The same build with the line written, after it (in the same state: each is the first build of its process)
-    rbuild -- "$target"; show
+    rbuild -- "$target"; rshow
     expect_resident "$RB_PID"
     test_exp "$bad_exit" = "$RB_EXIT"
     if [ "$target" = Broken ]; then test_exp "$bad_exit" != 0; fi

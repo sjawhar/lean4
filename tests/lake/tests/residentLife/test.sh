@@ -2,15 +2,22 @@
 source ../common.sh
 source ../resident-lib.sh
 
-# The resident process's life: the rows of the plan's state table that name `residentLife`. Cases: `noShellHighFd`
-# (no shell can close an inherited descriptor above 9: start-failed), `startTimeout` (no record within the start
-# timeout: start-failed), `idleDefault` and `idleSetting` (the idle period), `twoAtOnce` (two clients of one workspace
-# share one process), `killed`, `stopped` and `staleRecord` (a dead, stopped or stale process is replaced), `clientKilled`
-# and `processKilled` (a death during a build), `starterKilled` (a reservation whose client died before its process
-# was ready: a late process exits without loading, and after the reservation's deadline the next client retires the
-# slot and proves the exit before it admits a new process), and `nested` (a build inside a resident build).
+# The resident process's life. Cases: `noShellHighFd` (no shell can close an inherited descriptor above 9:
+# start-failed), `startTimeout` (no record within the start timeout: start-failed), `idleDefault` and `idleSetting` (the
+# idle period), `twoAtOnce` (two clients of one workspace share one process), `killed`, `stopped` and `staleRecord` (a
+# dead, stopped or stale process is replaced), `clientKilled` and `processKilled` (a death during a build),
+# `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
+# and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
+# process), and `nested` (a build inside a resident build).
 
 ./clean.sh
+
+# The process and its record are read from Linux's /proc
+if [ "$UNAME" != Linux ]; then
+  echo "Skipping test: the resident Lake process is read through Linux's /proc"
+  exit 0
+fi
+
 mkdir -p work
 export LAKE_RESIDENT_LOG=${LAKE_RESIDENT_LOG:-$PWD/work/produced.resident.log}
 resident_setup
@@ -22,14 +29,13 @@ export LAKE_ARTIFACT_CACHE=false LAKE_NO_CACHE=true LAKE_RESIDENT_IDLE=60
 export LAKE_RESIDENT_POD_MAX=2
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_NO_BUILD_LOCK LAKE_RESIDENT_ENV_IGNORE
 
-# fixtures/stat-{gvisor,runc}.txt were captured with cat /proc/$$/stat (the plan's command). resident-lib.sh reads a
-# process's start time (field 22) with stat_start_time, for each checked signal and for the cleanup.
+# fixtures/stat-{gvisor,runc}.txt were captured with cat /proc/$$/stat. resident-lib.sh reads a process's start time
+# (field 22) with stat_start_time, for each checked signal and for the cleanup.
 echo 'fixtures: the start time of /proc/<pid>/stat'
 test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-gvisor.txt")" = 1021421
 test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-runc.txt")" = 505487
 # staleRecord changes a real record's startTime; it must never signal a pid with another startTime.
 
-declare -A CLIENT_OUTPUTS=()
 EXTRA_PIDS=()
 GATES=()
 life_cleanup() {
@@ -43,35 +49,6 @@ life_cleanup() {
 }
 trap life_cleanup EXIT
 
-poll() {
-  local seconds=$1; shift
-  local i
-  for i in $(seq $((seconds * 10))); do
-    if "$@"; then return 0; fi
-    sleep 0.1
-  done
-  return 1
-}
-not_running() { ! kill -0 "$1" 2>/dev/null; }
-start_build() {
-  rbuild_bg "$@"
-  CLIENT_OUTPUTS[$RB_PID]=$RB_OUT
-}
-collect() {
-  local pid=$1
-  if ! poll 120 not_running "$pid"; then
-    kill -KILL "$pid" 2>/dev/null || true
-    fail "client $pid exceeded 120 s"
-  fi
-  rwait "$pid"
-  RB_PID=$pid
-  RB_OUT=${CLIENT_OUTPUTS[$pid]}
-  unset "CLIENT_OUTPUTS[$pid]"
-}
-build() { start_build "$@"; collect "$RB_PID"; }
-want_exit() {
-  if [ "$RB_EXIT" != "$1" ]; then cat "$RB_OUT"; fail "want exit $1, got $RB_EXIT"; fi
-}
 enter() {
   stop_residents
   echo "case $1"
@@ -125,7 +102,7 @@ reserve_and_kill() {
   want_exit 137
 }
 
-# none + a high inherited fd, with no shell capable of closing it: D4 start-failed.
+# none + a high inherited fd, with no shell capable of closing it: start-failed.
 enter noShellHighFd
 exec 12> inherited-file
 build LAKE_PUSH_SHELL="$PWD/no-such-shell" -- P
@@ -134,14 +111,14 @@ want_exit 0
 expect_local "$RB_PID" start-failed
 for pid in $(resident_pids); do wait_gone "$pid" 5; done
 
-# starting + the timeout passes before the delayed process's first record (S1, D4).
+# starting + the timeout passes before the delayed process's first record.
 enter startTimeout
 build LAKE_RESIDENT_START_TIMEOUT=1 LAKE_RESIDENT_START_DELAY_MS=3000 -- P
 want_exit 0
 expect_local "$RB_PID" start-failed
 for pid in $(resident_pids); do wait_gone "$pid" 5; done
 
-# S2: the default is 30 minutes, and S8's pod maximum is 1, independently of harness settings.
+# The idle default is 30 minutes, and the pod maximum is 1, independently of harness settings.
 # Reading config tests the default without a thirty-minute sleep.
 echo 'case idleDefault'
 env -u LAKE_RESIDENT_IDLE -u LAKE_RESIDENT_POD_MAX timeout 30 "$LAKE" resident config > "$WORK/default.config"
@@ -150,7 +127,7 @@ grep -Fx 'LAKE_RESIDENT_POD_MAX=1 (default)' "$WORK/default.config"
 
 # Even in the process-off run the setting's ordinary build must succeed and log reason off.
 enter idleSetting
-if [ "$RESIDENT_OFF" = 1 ]; then
+if ! resident_on; then
   build LAKE_RESIDENT_IDLE=2 -- P
   want_exit 0
   expect_resident "$RB_PID"
@@ -174,7 +151,7 @@ else
   wait_gone "$pid" 5
 fi
 
-if [ "$RESIDENT_OFF" = 0 ]; then
+if resident_on; then
   # none/starting/building + a second client: one process, one waiting line, serialized builds.
   enter twoAtOnce
   start_build LAKE_RESIDENT_START_DELAY_MS=300 -- hold
@@ -257,7 +234,7 @@ if [ "$RESIDENT_OFF" = 0 ]; then
   cat > P/Slow.lean <<EOF
 module
 
-/-! An in-flight compiler held at a bounded gate for the resident cancellation test, LINUX-2856. -/
+/-! An in-flight compiler held at a bounded gate for the resident cancellation test. -/
 
 public section
 
@@ -275,7 +252,7 @@ EOF
 module
 import P.Slow
 
-/-! This compile must not start after its resident client's cancellation, LINUX-2856. -/
+/-! This compile must not start after its resident client's cancellation. -/
 
 public section
 
@@ -285,7 +262,7 @@ EOF
 module
 import P.After
 
-/-! Orders the cancellation test's second compile after the gated one, LINUX-2856. -/
+/-! Orders the cancellation test's second compile after the gated one. -/
 EOF
   start_build -- P
   client=$RB_PID
@@ -324,10 +301,10 @@ EOF
   wait_gone "$pid" 5
 fi
 
-# reserved + the reserving client dies before its process is ready (S8). One slot, so a new admission needs the
+# reserved + the reserving client dies before its process is ready. One slot, so a new admission needs the
 # reservation's.
 enter starterKilled
-if [ "$RESIDENT_OFF" = 1 ]; then
+if ! resident_on; then
   build LAKE_RESIDENT_POD_MAX=1 LAKE_RESIDENT_START_TIMEOUT=2 LAKE_RESIDENT_START_DELAY_MS=6000 -- P
   want_exit 0
   expect_resident "$RB_PID"
@@ -367,7 +344,7 @@ else
   test_cmd poll 5 files_gone "$LAKE_RESIDENT_DIR/$old_id"
 fi
 
-# any + a build inside the resident's target: local, never queue behind its own caller (S1, D4).
+# any + a build inside the resident's target: local, never queue behind its own caller.
 # This case also runs locally with the process off, where both lines must say reason off.
 enter nested
 mkdir nested

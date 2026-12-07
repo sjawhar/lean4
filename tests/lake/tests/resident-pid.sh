@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # resident-pid.sh <clientPid> [<logOffset>]: prints the pid of the process that runs the build of the `lake build`
-# client <clientPid> (plan, "The client's log line"; dispatch://LINUX-2856/comment/2baa128e-21bb-42d9-9ef8-8921ac0f3e93).
+# client <clientPid>.
 #
 # While the client runs, it prints the `builderPid` of the newest start line (`phase: "start"`) of the client log whose
 # `clientPid` and `clientStartTime` (field 22 of /proc/<pid>/stat) are the live client's, so that an older build's line
@@ -9,7 +9,7 @@
 # `builderPid` it then prints. An end line carries no start time, so it reads end lines past <logOffset> alone: the log's
 # byte size that the test recorded with `log_mark` before it started the client (0 where none is given). With no such
 # line it prints the client's own pid, as a test of a fresh Lake takes it; under LAKE_RESIDENT=0 it prints the client's
-# pid at once. A test calls it once the client's build has started, never while the test holds the build's barrier.
+# pid at once. A test calls it once the client's build has started.
 # The log is LAKE_RESIDENT_LOG, else `clients.log` of the private directory (`resident_log`).
 
 source "$(dirname "${BASH_SOURCE[0]}")/resident-lib.sh"

@@ -1,7 +1,7 @@
 module
 import Lake
 
-/-! LINUX-2856: ordinary, precompiled, input-dependent, isolated-facet, overridden-facet, every-run and held test targets. -/
+/-! Ordinary, precompiled, input-dependent, isolated-facet, overridden-facet, every-run and held test targets. -/
 
 open System Lake DSL
 

@@ -1,6 +1,6 @@
 module
 
-/-! A small module used by the resident key tests for LINUX-2856. -/
+/-! A small module used by the resident key tests. -/
 
 public section
 

@@ -1,14 +1,14 @@
 # Helpers of the tests of the resident Lake process (`resident*` directories). Source it after `../common.sh`.
 #
-# `resident_setup` gives the test a private directory of its own under /tmp (`LAKE_RESIDENT_DIR`) and a pod directory
-# of its own under /tmp (`LAKE_RESIDENT_POD_DIR`, which holds `pod.lock` and the registry `pod/<id>.json`), so that
-# tests that run at once do not count each other's processes (dispatch://LINUX-2856/comment/459f318f-9c89-412d-b23a-50cba74fece9),
+# `resident_setup` records the test's directory in `RESIDENT_TEST_DIR`, gives the test a private directory of its own
+# under /tmp (`LAKE_RESIDENT_DIR`) and a pod directory of its own under /tmp (`LAKE_RESIDENT_POD_DIR`, which holds
+# `pod.lock` and the registry `pod/<id>.json`), so that tests that run at once do not count each other's processes,
 # and a client log: the run's `LAKE_RESIDENT_LOG` where the run sets one, else `produced.resident.log` in the test
 # directory. A test that selects more directories makes them with `resident_new_dir` and `resident_new_pod_dir`, or
 # names one it made with `resident_track_dir` and `resident_track_pod_dir`, so that the test tracks every directory it
-# owns. Where the run sets `LAKE_RESIDENT=0`, `RESIDENT_OFF` is 1: each build then runs with the process off,
-# `expect_resident` and `expect_local` assert `reason: off`, and `resident_end` asserts that no tracked pod registry and
-# no tracked private directory holds a record, and that no secret of the test's own process ids exists.
+# owns. Where the run sets `LAKE_RESIDENT=0`, `RESIDENT_OFF` is 1 and `resident_on` fails: each build then runs with
+# the process off, `expect_resident` and `expect_local` assert `reason: off`, and `resident_end` asserts that no tracked
+# pod registry and no tracked private directory holds a record, and that no secret of the test's own process ids exists.
 #
 # The test's processes are the `lake resident serve` processes and their start shells whose `--id` names a process id
 # the test tracks (each id that names a file of a tracked directory), or whose environment names a tracked directory as
@@ -16,14 +16,15 @@
 # (field 22 of /proc/<pid>/stat) is the one read, and after their exit removes only the test's own directories and the
 # secrets of its own process ids; it never removes the uid's default directory, its `pod.lock` or the secret root.
 #
-# A build's end line is the line with no `phase` (plan, "The client's log line"); `rline`, `rfield` and `builder_of`
-# read end lines only, so they skip each start line (`phase: "start"`) that a client writes while a resident process
-# runs its build. `resident-pid.sh`, beside this file, reads the start line of a running build; `log_mark` gives it the
-# log offset. This file defines functions only, so that `resident-pid.sh` sources it too.
+# A build's end line is the line with no `phase`; `rline`, `rfield` and `builder_of` read end lines only, so they skip
+# each start line (`phase: "start"`) that a client writes while a resident process runs its build. `resident-pid.sh`,
+# beside this file, reads the start line of a running build; `log_mark` gives it the log offset. This file defines
+# functions only, so that `resident-pid.sh` sources it too.
 
 resident_setup() {
   RESIDENT_TEST_DIR=$PWD
   RESIDENT_OFF=0
+  declare -gA CLIENT_OUTPUTS=()
   if [ "${LAKE_RESIDENT:-}" = 0 ]; then RESIDENT_OFF=1; fi
   RBUILDS=$(mktemp -d "${TMPDIR:-/tmp}/lake-resident-builds.XXXXXX")
   RTRACK=$RBUILDS/track
@@ -38,6 +39,12 @@ resident_setup() {
   RLOG=${LAKE_RESIDENT_LOG:-$RESIDENT_TEST_DIR/produced.resident.log}
   export LAKE_RESIDENT_LOG=$RLOG
 }
+
+# resident_on: whether the run has the process on (each assertion about a live process runs only then)
+resident_on() { [ "$RESIDENT_OFF" = 0 ]; }
+
+# now_ms: the wall-clock time in milliseconds
+now_ms() { date +%s%3N; }
 
 # --- The test's directories and processes ---
 
@@ -101,6 +108,10 @@ proc_alive() {
   [ "${f[0]:-Z}" != Z ] || return 1
   [ -z "${2:-}" ] || [ "${f[19]:-}" = "$2" ]
 }
+
+# proc_stat_field PID N: field N of /proc/PID/stat (counted after the command's closing parenthesis, which may hold
+# spaces)
+proc_stat_field() { sed 's/.*) //' "/proc/$1/stat" | awk -v n="$2" '{ print $(n - 2) }'; }
 
 # resident_signal SIG PID START: sends SIG to PID only while it runs with start time START
 resident_signal() {
@@ -186,6 +197,19 @@ stop_residents() {
 # The uid's default directory, the default private and pod directory, which holds the secret root.
 resident_default_root() { printf '%s\n' "/tmp/lake-resident-$(id -u)"; }
 
+# uncovered_base: a writable directory whose real path lies under none of /home, /root, /run/user and /tmp, the paths
+# that Lake's check sandbox covers
+uncovered_base() {
+  local d
+  for d in /var/tmp /dev/shm; do
+    [ -d "$d" ] && [ -w "$d" ] || continue
+    case "$(readlink -f "$d")/" in /home/*|/root/*|/run/user/*|/tmp/*) continue ;; esac
+    echo "$d"
+    return 0
+  done
+  return 1
+}
+
 # resident_remove_owned: removes the secret of each of the test's process ids and each tracked directory; of a tracked
 # directory that is the uid's default directory or lies in it, only the files of the test's own process ids
 resident_remove_owned() {
@@ -227,7 +251,7 @@ resident_cleanup() {
 }
 
 # The fixed root of the processes' secrets, which no setting moves and over which Lake's check sandbox mounts a tmpfs
-# after every bind (dispatch://LINUX-2856/comment/45ace1a5-8efd-44da-b369-0a85e0b13138).
+# after every bind.
 resident_secret_root() { printf '%s\n' "$(resident_default_root)/secrets"; }
 
 # The secret file of the process whose id is given.
@@ -252,6 +276,35 @@ resident_id_of() {
       printf '%s\n' "${f%.json}"
       return 0
     fi
+  done
+  return 1
+}
+
+# resident_record PID: the path of the record in the test's private directory whose `pid` is PID; returns 1 (prints
+# nothing) where none is
+resident_record() {
+  local id
+  id=$(resident_id_of "$1") || return 1
+  printf '%s\n' "$LAKE_RESIDENT_DIR/$id.json"
+}
+
+# resident_record_json PID: the content of that record, on one line; returns 1 (prints nothing) where none is
+resident_record_json() {
+  local f
+  f=$(resident_record "$1") || return 1
+  jq -c . "$f" 2>/dev/null
+}
+
+# resident_records: the names of the record files of the test's private directory, one per line
+resident_records() { (cd "$LAKE_RESIDENT_DIR" && ls -- *.json 2>/dev/null) || true; }
+
+# wait_rec_state FILE STATE SECS: waits up to SECS seconds until the private record FILE has `state` STATE; returns 1
+# where it does not
+wait_rec_state() {
+  local i
+  for i in $(seq $(($3 * 10))); do
+    [ "$(jq -r '.state' "$1" 2>/dev/null)" = "$2" ] && return 0
+    sleep 0.1
   done
   return 1
 }
@@ -387,28 +440,9 @@ wait_gone() {
   return 1
 }
 
-# rbuild [env NAME=VALUE ...] -- <lake build args>: runs `$LAKE build <args>` (with the given environment) in the
-# background and waits for it. Sets RB_PID (the client's pid), RB_EXIT, RB_OUT (a file of its stdout and stderr).
-# Never fails the script: the caller asserts.
-rbuild() {
-  local envs=()
-  while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
-  [ "${1:-}" = -- ] && shift
-  RB_OUT=$(mktemp "$RBUILDS/out.XXXXXX")
-  if [ ${#envs[@]} -gt 0 ]; then
-    env "${envs[@]}" "$LAKE" build "$@" >"$RB_OUT" 2>&1 &
-  else
-    "$LAKE" build "$@" >"$RB_OUT" 2>&1 &
-  fi
-  RB_PID=$!
-  set +e
-  wait "$RB_PID"
-  RB_EXIT=$?
-  set -e
-  resident_track_scan
-}
-
-# rbuild_bg: as rbuild, without waiting; sets RB_PID and RB_OUT. Collect it with `rwait <pid>` (sets RB_EXIT).
+# rbuild_bg [NAME=VALUE ...] -- <lake build args>: runs `$LAKE build <args>` (with the given environment) in the
+# background. Sets RB_PID (the client's pid) and RB_OUT (a file of its stdout and stderr). Collect it with
+# `rwait <pid>`.
 rbuild_bg() {
   local envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
@@ -422,12 +456,73 @@ rbuild_bg() {
   RB_PID=$!
 }
 
+# rwait PID: waits for client PID and sets RB_EXIT. Never fails the script: the caller asserts.
 rwait() {
   set +e
   wait "$1"
   RB_EXIT=$?
   set -e
   resident_track_scan
+}
+
+# rbuild [NAME=VALUE ...] -- <lake build args>: `rbuild_bg`, then `rwait`; sets RB_PID, RB_OUT and RB_EXIT.
+rbuild() { rbuild_bg "$@"; rwait "$RB_PID"; }
+
+# rshow: prints the last build's output (RB_OUT) and its client's line
+rshow() {
+  echo "--- output of client $RB_PID (exit $RB_EXIT)"; cat "$RB_OUT"
+  echo "--- line of client $RB_PID: $(rline "$RB_PID")"
+}
+
+# poll SECS CMD [ARG ...]: runs CMD every 0.1 s, for at most SECS seconds, until it succeeds; returns 1 where it never
+# does
+poll() {
+  local seconds=$1 i
+  shift
+  for i in $(seq $((seconds * 10))); do
+    if "$@"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# not_running PID: process PID has ended
+not_running() { ! kill -0 "$1" 2>/dev/null; }
+
+# wait_file PATH SECS: waits up to SECS seconds for PATH to exist; returns 1 where it does not
+wait_file() { poll "$2" test -e "$1"; }
+
+# await_client PID SECS: waits up to SECS seconds for the background client PID, then sets RB_EXIT; past the
+# deadline it kills the client and fails.
+await_client() {
+  if ! poll "$2" not_running "$1"; then
+    kill -KILL "$1" 2>/dev/null || true
+    rwait "$1"
+    fail "client $1 still ran after $2 s"
+  fi
+  rwait "$1"
+}
+
+# start_build [NAME=VALUE ...] -- ARGS: `rbuild_bg`, keeping the client's output file in CLIENT_OUTPUTS for `collect`
+start_build() {
+  rbuild_bg "$@"
+  CLIENT_OUTPUTS[$RB_PID]=$RB_OUT
+}
+
+# collect PID: `await_client PID 120` for a client of `start_build`; sets RB_PID and RB_OUT to that client's
+collect() {
+  await_client "$1" 120
+  RB_PID=$1
+  RB_OUT=${CLIENT_OUTPUTS[$1]}
+  unset "CLIENT_OUTPUTS[$1]"
+}
+
+# build [NAME=VALUE ...] -- ARGS: `start_build`, then `collect`
+build() { start_build "$@"; collect "$RB_PID"; }
+
+# want_exit CODE: the last build exited CODE; else prints its output and fails
+want_exit() {
+  if [ "$RB_EXIT" != "$1" ]; then cat "$RB_OUT"; fail "client $RB_PID: want exit $1, got $RB_EXIT"; fi
 }
 
 # The end line of client $1 (the last one with that clientPid), or nothing. A start line (`phase: "start"`) is not one.
@@ -452,7 +547,7 @@ fail() {
 expect_resident() {
   local h r
   h=$(rfield "$1" handled) r=$(rfield "$1" reason)
-  if [ "$RESIDENT_OFF" = 1 ]; then
+  if ! resident_on; then
     [ "$h" = local ] && [ "$r" = off ] || fail "client $1: want handled local, reason off; line: $(rline "$1")"
   else
     [ "$h" = resident ] || fail "client $1: want handled resident; line: $(rline "$1")"
@@ -462,9 +557,14 @@ expect_resident() {
 # expect_local <client pid> <reason>: the client built as today for <reason> (with the process off: `reason: off`).
 expect_local() {
   local h r want=$2
-  [ "$RESIDENT_OFF" = 1 ] && want=off
+  resident_on || want=off
   h=$(rfield "$1" handled) r=$(rfield "$1" reason)
   [ "$h" = local ] && [ "$r" = "$want" ] || fail "client $1: want handled local, reason $want; line: $(rline "$1")"
+}
+
+# expect_new <client pid> <true|false>: the client's line says whether its build started a new process
+expect_new() {
+  [ "$(rfield "$1" newProcess)" = "$2" ] || fail "client $1: want newProcess $2; line: $(rline "$1")"
 }
 
 # The builder's pid of client $1's finished build, from its end line.
@@ -495,7 +595,7 @@ log_mark() {
 # record, a lock or an exit status, and that no secret of the test's process ids exists.
 resident_end() {
   local d f id
-  [ "$RESIDENT_OFF" = 1 ] || return 0
+  if resident_on; then return 0; fi
   resident_track_scan
   while IFS= read -r d; do
     for f in "$d"/pod/*.json; do

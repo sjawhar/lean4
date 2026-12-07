@@ -2,10 +2,9 @@
 source ../common.sh
 source ../resident-lib.sh
 
-# The resident process exits on its own when the pod's memory, read as Legion's memory guard reads it (`AnonPages` of
-# /proc/meminfo against the cgroup's limit), passes a share below the guard's line (S9; the plan's "The memory guard
-# (S9)"). `LAKE_RESIDENT_MEMINFO` and `LAKE_RESIDENT_MEMLIMIT` point the process at files that this test writes from
-# the fixtures. Each case is a row of the plan's state table or of its test rows:
+# The resident process exits on its own when the pod's memory, read as the pod's memory guard reads it (`AnonPages` of
+# /proc/meminfo against the cgroup's limit), passes a share below the guard's line. `LAKE_RESIDENT_MEMINFO` and
+# `LAKE_RESIDENT_MEMLIMIT` point the process at files that this test writes from the fixtures. The cases:
 # - reader: the record's `memory` object for the gVisor and runc fixtures, cgroup v1 and v2 limits, no limit, a limit
 #   of 1 << 62 or more, and the default files.
 # - defaultShare: at an 8 GiB limit the default share is 5,368,709,120 bytes, 1 GiB below the guard's line (75%), and
@@ -13,16 +12,15 @@ source ../resident-lib.sh
 # - idleCross: AnonPages rises in steps of 256 MiB; the idle process outlives each step below the share and exits
 #   within 2 s of the step that passes it.
 # - quickCross: AnonPages rises by 512 MiB at once, from below the share to above it and below the guard's line; the
-#   idle process exits within 2 s, in each of 3 rounds (a reader slower than the plan's 500 ms would pass one round by
-#   chance).
+#   idle process exits within 2 s, in each of 3 rounds (a reader slower than 500 ms would pass one round by chance).
 # - buildCross: AnonPages passes the share during a build; the process does not exit during the build, the build's
 #   output, status and `.olean` files equal those of a reference build, and the process exits after the build.
 # With the process off (`LAKE_RESIDENT=0` in the run), buildCross's builds run and log `reason: off`, and
 # `lake resident config` is read; the cases that need a live process do not run.
 #
-# fixtures/ (the plan's "The four lists"): `meminfo-gvisor.txt`, `cat /proc/meminfo` in a LINUX issue pod (gVisor);
-# `limit-v1.txt`, `cat /sys/fs/cgroup/memory/memory.limit_in_bytes` there; `meminfo-runc.txt`, `cat /proc/meminfo` in a
-# runc builds-linux Job; `memory.max-number.txt`, `cat /sys/fs/cgroup/memory.max` there.
+# fixtures/: `meminfo-gvisor.txt`, `cat /proc/meminfo` in a gVisor pod; `limit-v1.txt`,
+# `cat /sys/fs/cgroup/memory/memory.limit_in_bytes` there; `meminfo-runc.txt`, `cat /proc/meminfo` in a runc CI Job;
+# `memory.max-number.txt`, `cat /sys/fs/cgroup/memory.max` there.
 # `memory.max-max.txt` is synthetic: "max" plus a newline, the unlimited value documented in
 # https://docs.kernel.org/admin-guide/cgroup-v2.html ("memory.max", "The default is max").
 
@@ -70,81 +68,30 @@ WHY='(.memory.why | type == "string" and length > 0)'
 ON8=".memory.on == true and .memory.limit == $LIMIT8 and .memory.guardLine == $GUARD8 and .memory.share == $SHARE8 and $WHY"
 OFF=".memory.on == false and $WHY"
 
-process_on() { [ "$RESIDENT_OFF" = 0 ]; }
-
-now_ms() { date +%s%3N; }
-
-# alive PID: the process runs and is not a zombie.
-alive() {
-  local s
-  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-  s=${s##*) }
-  [ "${s%% *}" != Z ]
-}
-
 # stays_alive PID MS WHAT: process PID runs for the next MS milliseconds.
 stays_alive() {
   local t0
   t0=$(now_ms)
   while [ $(($(now_ms) - t0)) -lt "$2" ]; do
-    alive "$1" || fail "process $1 exited $(($(now_ms) - t0)) ms into $3"
+    proc_alive "$1" || fail "process $1 exited $(($(now_ms) - t0)) ms into $3"
     sleep 0.05
   done
 }
 
 # gone_within PID T0 MS: process PID ends at most MS milliseconds after T0 (`now_ms`); sets GONE_MS.
 gone_within() {
-  while alive "$1"; do
+  while proc_alive "$1"; do
     [ $(($(now_ms) - $2)) -le "$3" ] || fail "process $1 still runs $(($(now_ms) - $2)) ms after the crossing (bound $3 ms)"
     sleep 0.05
   done
   GONE_MS=$(($(now_ms) - $2))
 }
 
-# The record (`<id>.json`) whose `pid` is PID, or nothing.
-record_of() {
-  local f
-  for f in "$LAKE_RESIDENT_DIR"/*.json; do
-    [ -f "$f" ] || continue
-    jq -c --argjson p "$1" 'select(.pid == $p)' "$f" 2>/dev/null || true
-  done | tail -n 1
-}
-
 # rec_ok PID COND WHAT: the record of process PID meets the jq condition COND.
 rec_ok() {
   local rec
-  rec=$(record_of "$1")
-  [ -n "$rec" ] || fail "$3: no record of process $1"
+  rec=$(resident_record_json "$1") || fail "$3: no record of process $1"
   jq -e "$2" <<<"$rec" >/dev/null || fail "$3: want $2; memory: $(jq -c .memory <<<"$rec")"
-}
-
-# await_client PID SECS: waits up to SECS seconds for the background client PID, then sets RB_EXIT; past the
-# deadline it kills the client and fails.
-await_client() {
-  for _ in $(seq $(($2 * 10))); do
-    if ! kill -0 "$1" 2>/dev/null; then rwait "$1"; return 0; fi
-    sleep 0.1
-  done
-  kill -KILL "$1" 2>/dev/null || true
-  rwait "$1"
-  fail "client $1 still ran after $2 s"
-}
-
-# wait_file PATH SECS: waits up to SECS seconds for PATH to exist.
-wait_file() {
-  for _ in $(seq $(($2 * 10))); do
-    [ -e "$1" ] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-
-expect_ok() {
-  [ "$RB_EXIT" = 0 ] || { cat "$RB_OUT"; fail "the build of client $RB_PID exited with $RB_EXIT"; }
-}
-
-expect_new() {
-  [ "$(rfield "$1" newProcess)" = "$2" ] || fail "client $1: want newProcess $2; line: $(rline "$1")"
 }
 
 need_fixture() {
@@ -183,7 +130,7 @@ mem_case() {
   echo "== $name"
   stop_residents
   ybuild "$mi" "$lim" "$@" --
-  expect_ok
+  want_exit 0
   expect_resident "$RB_PID"
   expect_new "$RB_PID" true
   MC_PID=$(builder_of "$RB_PID")
@@ -220,7 +167,7 @@ reader_default_files() {
   cd "$WORK/y"
   rbuild -u LAKE_RESIDENT_MEMINFO -u LAKE_RESIDENT_MEMLIMIT --
   cd "$WORK"
-  expect_ok
+  want_exit 0
   expect_resident "$RB_PID"
   expect_new "$RB_PID" true
   if [ "$cond" != "$OFF" ] && [ $((anon * 1024)) -ge $((lim / 100 * 75 - 1073741824 - 536870912)) ]; then
@@ -232,7 +179,7 @@ reader_default_files() {
 }
 
 case_reader() {
-  process_on || return 0
+  resident_on || return 0
   local n cond
   need_fixture meminfo-runc.txt
   need_fixture memory.max-number.txt
@@ -276,7 +223,7 @@ case_defaultShare() {
     'LAKE_RESIDENT_MEMORY_MARGIN=1073741824 (default)'; do
     grep -qxF "$l" <<<"$cfg" || fail "lake resident config lacks the line '$l': $cfg"
   done
-  process_on || return 0
+  resident_on || return 0
   mem_case "defaultShare default" "$BASE" "$LIMIT_V1" "$ON8 and .memory.guardLine - .memory.share >= 1073741824"
   mem_case "defaultShare share-setting" "$BASE" "$LIMIT_V1" \
     ".memory.on == true and .memory.guardLine == $GUARD8 and .memory.share == 4294967296" LAKE_RESIDENT_MEMORY_SHARE=50
@@ -287,7 +234,7 @@ case_defaultShare() {
 }
 
 case_idleCross() {
-  process_on || return 0
+  resident_on || return 0
   local mi=$WORK/meminfo.idle p kb t0
   cp "$BASE" "$mi"
   mem_case idleCross "$mi" "$LIMIT_V1" '.memory.on == true'
@@ -305,14 +252,14 @@ case_idleCross() {
   # Below the share again, the next build starts a new process.
   cp "$BASE" "$mi"
   ybuild "$mi" "$LIMIT_V1" --
-  expect_ok
+  want_exit 0
   expect_resident "$RB_PID"
   expect_new "$RB_PID" true
   [ "$(builder_of "$RB_PID")" != "$p" ] || fail "the build after the crossing ran in process $p"
 }
 
 case_quickCross() {
-  process_on || return 0
+  resident_on || return 0
   local mi=$WORK/meminfo.quick p t0 round
   for round in 1 2 3; do
     cp "$BASE" "$mi"
@@ -360,9 +307,9 @@ case_buildCross() {
   rm -f "$started" "$go"
   cp "$BASE" "$mi"
   ybuild "$mi" "$LIMIT_V1" --
-  expect_ok
+  want_exit 0
   expect_resident "$RB_PID"
-  if process_on; then
+  if resident_on; then
     expect_new "$RB_PID" true
     p=$(builder_of "$RB_PID")
   fi
@@ -375,17 +322,17 @@ case_buildCross() {
   c=$RB_PID cout=$RB_OUT
   cd "$WORK"
   wait_file "$started" 60 || fail "the build did not reach its held module within 60 s"
-  if process_on; then
+  if resident_on; then
     set_meminfo "$mi" AnonPages $((SHARE8_KB + STEP_KB))
     stays_alive "$p" 1500 "a build, with AnonPages above the share"
     kill -0 "$c" 2>/dev/null || fail "the build ended before the test let its module go"
   fi
   touch "$go"
   await_client "$c" 60
-  expect_ok
+  want_exit 0
   expect_resident "$c"
   [ "$(rfield "$c" exit)" = 0 ] || fail "client $c: want exit 0; line: $(rline "$c")"
-  if process_on; then
+  if resident_on; then
     [ "$(builder_of "$c")" = "$p" ] || fail "the build did not run in process $p"
     gone_within "$p" "$(now_ms)" 2000
     echo "buildCross: process $p exited $GONE_MS ms after its client"
@@ -396,9 +343,9 @@ case_buildCross() {
   rbuild LAKE_RESIDENT_MEMINFO="$mi" LAKE_RESIDENT_MEMLIMIT="$LIMIT_V1" LAKE_RESIDENT_POD_MAX=2 --
   rout=$RB_OUT
   cd "$WORK"
-  expect_ok
+  want_exit 0
   expect_resident "$RB_PID"
-  if process_on; then expect_new "$RB_PID" true; fi
+  if resident_on; then expect_new "$RB_PID" true; fi
   norm_out "$cout" > "$WORK/bc.out"
   norm_out "$rout" > "$WORK/bc-ref.out"
   diff -u "$WORK/bc-ref.out" "$WORK/bc.out" || fail "the build's output differs from the reference build's"

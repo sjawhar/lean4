@@ -17,6 +17,13 @@ source ../common.sh
 source ../resident-lib.sh
 
 ./clean.sh
+
+# The process and its record are read from Linux's /proc
+if [ "$UNAME" != Linux ]; then
+  echo "Skipping test: the resident Lake process is read through Linux's /proc"
+  exit 0
+fi
+
 mkdir -p work
 export LAKE_RESIDENT_LOG=${LAKE_RESIDENT_LOG:-$PWD/work/produced.resident.log}
 resident_setup
@@ -39,7 +46,6 @@ RAN_CASES=0
 (cd "$WORK" && test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Fixtures.lean" "$RESIDENT_TEST_DIR/fixtures")
 
 # These cases change the real client's limits, signals, and executable through the CLI.
-declare -A CLIENT_OUTPUTS=()
 GATES=()
 key_cleanup() {
   local rc=$? pid gate
@@ -51,37 +57,8 @@ key_cleanup() {
 }
 trap key_cleanup EXIT
 
-poll() {
-  local seconds=$1; shift
-  local i
-  for i in $(seq $((seconds * 10))); do
-    if "$@"; then return 0; fi
-    sleep 0.1
-  done
-  return 1
-}
-not_running() { ! kill -0 "$1" 2>/dev/null; }
 wait_input_exit() {
   poll 1 not_running "$1" || not_running "$1" || fail "resident $1 survived a changed input for 1 s"
-}
-start_build() {
-  rbuild_bg "$@"
-  CLIENT_OUTPUTS[$RB_PID]=$RB_OUT
-}
-collect() {
-  local pid=$1
-  if ! poll 120 not_running "$pid"; then
-    kill -KILL "$pid" 2>/dev/null || true
-    fail "client $pid exceeded 120 s"
-  fi
-  rwait "$pid"
-  RB_PID=$pid
-  RB_OUT=${CLIENT_OUTPUTS[$pid]}
-  unset "CLIENT_OUTPUTS[$pid]"
-}
-build() { start_build "$@"; collect "$RB_PID"; }
-want_exit() {
-  if [ "$RB_EXIT" != "$1" ]; then cat "$RB_OUT"; fail "want exit $1, got $RB_EXIT"; fi
 }
 enter() {
   stop_residents
@@ -102,26 +79,18 @@ first() {
 }
 same_builder() {
   expect_resident "$RB_PID"
-  if [ "$RESIDENT_OFF" = 0 ]; then
+  if resident_on; then
     test_exp "$(builder_of "$RB_PID")" = "$OLD_BUILDER"
     test_exp "$(rfield "$RB_PID" newProcess)" = false
   fi
 }
 new_builder() {
   expect_resident "$RB_PID"
-  if [ "$RESIDENT_OFF" = 0 ]; then
+  if resident_on; then
     test_exp "$(builder_of "$RB_PID")" != "$OLD_BUILDER"
     test_exp "$(rfield "$RB_PID" newProcess)" = true
     wait_gone "$OLD_BUILDER" 5
   fi
-}
-record_for() {
-  local f
-  for f in "$LAKE_RESIDENT_DIR"/*.json; do
-    [ -f "$f" ] || continue
-    if jq -e --argjson p "$1" '.pid == $p' "$f" >/dev/null; then printf '%s\n' "$f"; return 0; fi
-  done
-  return 1
 }
 replace_identity() { cp "$1" "$1.new"; mv "$1.new" "$1"; }
 
@@ -199,7 +168,7 @@ run_cases() {
   done
 }
 
-# idle + another environment: terminate the old process and inherit the new values (S2).
+# idle + another environment: terminate the old process and inherit the new values.
 case_envChange() {
   enter envChange
   first RESIDENT_KEY_VALUE=one -- observe
@@ -217,7 +186,7 @@ case_envChange-lakeSetting() {
   new_builder
 }
 
-# idle + changed /proc/self/limits (D2 condition 4). The wrapper execs Lake, preserving RB_PID.
+# idle + changed /proc/self/limits. The wrapper execs Lake, preserving RB_PID.
 case_limitsChange() {
   enter limitsChange
   first -- observe
@@ -228,7 +197,7 @@ case_limitsChange() {
   LAKE=$ORIGINAL_LAKE
   want_exit 0
   new_builder
-  if [ "$RESIDENT_OFF" = 0 ]; then
+  if resident_on; then
     grep -Eq '^Max file size[[:space:]]+1024000[[:space:]]+1024000[[:space:]]+bytes' \
       "/proc/$(builder_of "$RB_PID")/limits"
   fi
@@ -245,7 +214,7 @@ case_limitsChange-signals() {
   LAKE=$ORIGINAL_LAKE
   want_exit 0
   if grep -q '^SigIgn:' /proc/self/status; then new_builder; else same_builder; fi
-  if [ "$RESIDENT_OFF" = 0 ] && grep -q '^SigIgn:' /proc/self/status; then
+  if resident_on && grep -q '^SigIgn:' /proc/self/status; then
     sigign=$(grep '^SigIgn:' "/proc/$(builder_of "$RB_PID")/status")
     sigign=${sigign#*:}
     test_exp "$((16#${sigign//[[:space:]]/} & (1 << 24)))" -ne 0
@@ -274,7 +243,7 @@ copy_lake() {
   ln -s "$LEAN_SYSROOT/bin/lean" "$dest/bin/lean"
 }
 
-# idle + different executable paths: leave the first process alone, build locally (S1, D4).
+# idle + different executable paths: leave the first process alone, build locally.
 case_otherLakeBuild() {
   enter otherLakeBuild
   LAKE=$WORK/lake-a/bin/lake
@@ -284,7 +253,7 @@ case_otherLakeBuild() {
   LAKE=$ORIGINAL_LAKE
   want_exit 0
   expect_local "$RB_PID" other-lake-build
-  if [ "$RESIDENT_OFF" = 0 ]; then test_cmd kill -0 "$OLD_BUILDER"; fi
+  if resident_on; then test_cmd kill -0 "$OLD_BUILDER"; fi
 }
 
 # idle + same paths, changed ctime: start a new process, never other-lake-build.
@@ -301,9 +270,9 @@ case_lakeBuildChangeRace() {
   rm "$WORK/lake-a/bin/ctime-link"
 }
 
-# idle + mapped executable identity change: the timer exits before any next build (S2).
+# idle + mapped executable identity change: the timer exits before any next build.
 case_lakeBuildChange() {
-  [ "$RESIDENT_OFF" = 0 ] || return 0
+  resident_on || return 0
   enter lakeBuildChange
   LAKE=$WORK/lake-a/bin/lake
   first -- observe
@@ -315,8 +284,9 @@ case_lakeBuildChange() {
   new_builder
 }
 
-# Each loadInputs-* case changes one input of the load that S2 does not name (the state table, "The load") so that
-# the result changes: the case's process gives the result of a fresh Lake on the same changed tree (S1).
+# Each loadInputs-* case changes one input of the load that neither the key nor the root's lakefile, manifest or
+# toolchain covers, so that the result changes: the case's process gives the result of a fresh Lake on the same
+# changed tree.
 
 # A dependency's lakefile gives its description, which the root's target depInfo reads from the loaded workspace.
 dep_lakefile() {
@@ -572,7 +542,7 @@ case_lakeEnvBuildOnly() {
   jq -es 'any(.[]; .target == "P" and .kind == "lean")' service-b.jsonl >/dev/null
 }
 
-# idle + root file identity changes: timer exits within its 1 s polling interval (S2).
+# idle + root file identity changes: timer exits within its 1 s polling interval.
 root_change() {
   local input=$1
   enter "${input}Change"
@@ -587,7 +557,7 @@ root_change() {
     toolchain) file=lean-toolchain ;;
   esac
   replace_identity "$file"
-  if [ "$RESIDENT_OFF" = 0 ]; then wait_input_exit "$OLD_BUILDER"; fi
+  if resident_on; then wait_input_exit "$OLD_BUILDER"; fi
   build -- observe
   want_exit 0
   new_builder
@@ -602,7 +572,7 @@ case_lakefileChange-toml() {
   printf 'name = "residentKey"\n[[lean_lib]]\nname = "P"\n' > lakefile.toml
   first -- P
   replace_identity lakefile.toml
-  if [ "$RESIDENT_OFF" = 0 ]; then wait_input_exit "$OLD_BUILDER"; fi
+  if resident_on; then wait_input_exit "$OLD_BUILDER"; fi
   build -- P
   want_exit 0
   new_builder
@@ -610,7 +580,7 @@ case_lakefileChange-toml() {
 
 # building + another environment: request an exit, finish the first build, then replace the process.
 case_envChangeWhileBusy() {
-  [ "$RESIDENT_OFF" = 0 ] || return 0
+  resident_on || return 0
   enter envChangeWhileBusy
   start_build RESIDENT_KEY_VALUE=one -- hold
   first_client=$RB_PID
@@ -639,12 +609,12 @@ case_envChangeWhileBusy() {
   test_exp "$(head -n 1 observed)" = two
 }
 
-# Changed record protocol format: no resident build is sent (shape table, D4).
+# Changed record protocol format: no resident build is sent.
 case_formatMismatch() {
-  [ "$RESIDENT_OFF" = 0 ] || return 0
+  resident_on || return 0
   enter formatMismatch
   first -- observe
-  record=$(record_for "$OLD_BUILDER")
+  record=$(resident_record "$OLD_BUILDER")
   jq '.format = 2' "$record" > "$record.new"
   mv "$record.new" "$record"
   build -- observe
@@ -652,7 +622,7 @@ case_formatMismatch() {
   expect_local "$RB_PID" unreachable
 }
 
-# S2's build options take effect per invocation, not the first build's options.
+# Build options take effect per invocation, not the first build's options.
 case_optionChange() {
   enter optionChange
   first -- warn
@@ -676,14 +646,14 @@ case_reconfigure() {
   same_value configured two
 }
 
-# D5: the test's own LAKE_RESIDENT=0 command must really fall back, even with a live process.
+# The test's own LAKE_RESIDENT=0 command must really fall back, even with a live process.
 case_offSetting() {
   enter offSetting
   first -- observe
   build LAKE_RESIDENT=0 -- observe
   want_exit 0
   expect_local "$RB_PID" off
-  if [ "$RESIDENT_OFF" = 0 ]; then test_cmd kill -0 "$OLD_BUILDER"; fi
+  if resident_on; then test_cmd kill -0 "$OLD_BUILDER"; fi
 }
 
 run_cases envChange envChange-lakeSetting limitsChange limitsChange-signals ignoredVar

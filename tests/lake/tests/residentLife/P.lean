@@ -1,6 +1,6 @@
 module
 
-/-! A small module for the resident lifecycle tests for LINUX-2856. -/
+/-! A small module for the resident lifecycle tests. -/
 
 public section
 

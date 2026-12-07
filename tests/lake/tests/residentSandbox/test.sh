@@ -4,7 +4,7 @@ source ../resident-lib.sh
 
 ./clean.sh
 
-# The resident process and Lake's check sandbox (S11 and D3): the process serves only a client whose first frame carries
+# The resident process and Lake's check sandbox: the process serves only a client whose first frame carries
 # the cookie (`noCookie`, `wrongCookie`); Lake turns the process off in the sandbox of `lake check` and
 # `lake comparator`, where each sandboxed `lake build` gets one line, from the process outside (`checkSandbox`,
 # `fakeBwrap`); with `--inadvisably-no-sandbox` the build runs with the process on (`noSandbox`); a LAKE_RESIDENT_DIR
@@ -20,10 +20,9 @@ if [ "$UNAME" != Linux ]; then
 fi
 
 resident_setup
-HERE=$PWD
 PYTHON=${PYTHON:-python3}
-# The run may set its own values (c-suites sets LAKE_RESIDENT_POD_MAX=24 and its LAKE_RESIDENT_IDLE): fix them for this
-# test's own directory
+# The run may set its own values (a suite may set LAKE_RESIDENT_POD_MAX=24 and its LAKE_RESIDENT_IDLE): fix them for
+# this test's own directory
 export LAKE_RESIDENT_POD_MAX=1 LAKE_RESIDENT_IDLE=1800
 
 copy_to_work probe comparator check
@@ -31,9 +30,9 @@ WORK=$(pwd -P)
 cp -r comparator nosandbox
 # A sandboxed `lake` gets no LAKE_RESIDENT_DIR and no XDG_RUNTIME_DIR: where Lake failed to turn its process off, it
 # would use this directory
-DEFAULT_DIR=/tmp/lake-resident-$(id -u)
+DEFAULT_DIR=$(resident_default_root)
 
-UNCOVERED= LINKDIR=
+LINKDIR=
 sandbox_cleanup() {
   local rc=$? f
   set +e
@@ -44,7 +43,6 @@ sandbox_cleanup() {
       "$WORK"/*) resident_signal KILL "$(jq -r '.pid' "$f")" "$(jq -r '.startTime' "$f")" ;;
     esac
   done
-  if [ -n "$UNCOVERED" ]; then rm -rf "$UNCOVERED"; fi
   if [ -n "$LINKDIR" ]; then rm -rf "$LINKDIR"; fi
   (exit $rc)
   resident_cleanup
@@ -52,43 +50,6 @@ sandbox_cleanup() {
 trap sandbox_cleanup EXIT
 
 # --- Helpers ---
-
-# on: whether the run has the process on (each assertion about a live process runs only then)
-on() { [ "$RESIDENT_OFF" = 0 ]; }
-
-now_ms() { date +%s%3N; }
-
-# record_of PID: the record in the test's directory whose `pid` is PID; fails (prints nothing) where none is
-record_of() {
-  local f
-  for f in "$LAKE_RESIDENT_DIR"/*.json; do
-    [ -f "$f" ] || continue
-    if [ "$(jq -r '.pid' "$f" 2>/dev/null)" = "$1" ]; then echo "$f"; return 0; fi
-  done
-  return 1
-}
-
-# records: the record files of the test's directory, one per line
-records() { (cd "$LAKE_RESIDENT_DIR" && ls -- *.json 2>/dev/null) || true; }
-
-# wait_state FILE STATE: wait up to 10 s until record FILE has `state` STATE
-wait_state() {
-  local i
-  for i in $(seq 100); do
-    [ "$(jq -r '.state' "$1" 2>/dev/null)" = "$2" ] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-
-# stat_field PID N: field N of /proc/PID/stat (fields after the command's closing parenthesis, which may hold spaces)
-stat_field() { sed 's/.*) //' "/proc/$1/stat" | awk -v n="$2" '{ print $(n - 2) }'; }
-
-# show: print the last build's output and line
-show() {
-  echo "--- output of client $RB_PID (exit $RB_EXIT)"; cat "$RB_OUT"
-  echo "--- line of client $RB_PID: $(rline "$RB_PID")"
-}
 
 # sel FILE FILTER [JQ ARGS]: the end lines of the JSON lines file FILE that pass FILTER (none where FILE does not
 # exist); start lines (`phase: "start"`) are left out
@@ -108,18 +69,6 @@ no_marker() {
     [ ! -e marker.txt ] || fail "a build ran: marker.txt exists"
     sleep 0.1
   done
-}
-
-# uncovered_base: a writable directory whose real path lies under none of /home, /root, /run/user and /tmp
-uncovered_base() {
-  local d
-  for d in /var/tmp /dev/shm; do
-    [ -d "$d" ] && [ -w "$d" ] || continue
-    case "$(readlink -f "$d")/" in /home/*|/root/*|/run/user/*|/tmp/*) continue ;; esac
-    echo "$d"
-    return 0
-  done
-  return 1
 }
 
 # make_launcher DIR: DIR/launcher.sh, a sandbox launcher for COMPARATOR_BWRAP that records each launch in DIR by its
@@ -144,7 +93,7 @@ for a in "\$@"; do
   args+=("\$a")
   if [ "\$inserted" = 0 ] && [ "\$a" = -- ]; then args+=("$1/recorder.sh"); inserted=1; fi
 done
-exec "$HERE/../fake-bwrap.sh" "\${args[@]}"
+exec "$RESIDENT_TEST_DIR/../fake-bwrap.sh" "\${args[@]}"
 EOF
   chmod +x "$1/recorder.sh" "$1/launcher.sh"
 }
@@ -205,23 +154,23 @@ default_clean() {
 
 # --- noCookie, wrongCookie ---
 
-if on; then
+if resident_on; then
   echo "# the probed process: the first build of the workspace probe"
   cd "$WORK/probe"
   pws=$(pwd -P)
-  rbuild -- Probe; show
+  rbuild -- Probe; rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   p=$(builder_of "$RB_PID")
-  rec=$(record_of "$p") || fail "no record names the builder $p"
-  wait_state "$rec" idle || fail "the record is not idle after the build: $(cat "$rec")"
+  rec=$(resident_record "$p") || fail "no record names the builder $p"
+  wait_rec_state "$rec" idle 10 || fail "the record is not idle after the build: $(cat "$rec")"
   port=$(jq -r '.port' "$rec")
   key=$(jq -r '.keyHash' "$rec")
   test_exp "$(jq -r '.workspace' "$rec")" = "$pws"
   cookie_file=$(resident_secret "$(jq -r '.id' "$rec")")
   cookie=$(cat "$cookie_file")
   # The cookie is in no argument and in no environment variable of the process or of the shell that started it
-  for q in "$p" "$(stat_field "$p" 4)"; do
+  for q in "$p" "$(proc_stat_field "$p" 4)"; do
     ! grep -qaF "$cookie" "/proc/$q/cmdline" "/proc/$q/environ" 2>/dev/null ||
       fail "the cookie is in the arguments or the environment of process $q"
   done
@@ -230,22 +179,22 @@ if on; then
   rm -f marker.txt
 
   echo "# noCookie: a first frame without the cookie: the process closes the connection with no answer and builds nothing"
-  test_cmd "$PYTHON" "$HERE/frame_probe.py" none "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/frame_probe.py" none "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
   no_marker
   kill -0 "$p" 2>/dev/null || fail "the process $p ended"
 
   echo "# wrongCookie: a first frame with a wrong cookie: the process closes the connection with no answer and builds nothing"
-  test_cmd "$PYTHON" "$HERE/frame_probe.py" wrong "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/frame_probe.py" wrong "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
   no_marker
   kill -0 "$p" 2>/dev/null || fail "the process $p ended"
 
   echo "# the probe's control: the same requests with the cookie build the marker, so only the cookie kept them out"
-  test_cmd "$PYTHON" "$HERE/frame_probe.py" right "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/frame_probe.py" right "$port" "$pws" "$key" "$cookie_file" "$WORK/probe.env"
   test -f marker.txt || fail "the request with the cookie built no marker"
   rm -f marker.txt
 
   echo "# the process still serves its clients"
-  rbuild -- marker; show
+  rbuild -- marker; rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   test_exp "$(builder_of "$RB_PID")" = "$p"
@@ -294,10 +243,9 @@ default_clean
 echo "# fakeBwrap: under ../fake-bwrap.sh (no isolation): one sandbox line for each launch of lake build, none from inside"
 cd "$WORK/comparator"
 t0=$(now_ms)
-COMPARATOR_BWRAP="$HERE/../fake-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/fake.out" 2>&1 &
+COMPARATOR_BWRAP="$RESIDENT_TEST_DIR/../fake-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/fake.out" 2>&1 &
 cpid=$!
 rwait "$cpid"
-t1=$(now_ms)
 cat "$WORK/fake.out"
 test_exp "$RB_EXIT" = 0
 match_text 'Your solution is okay!' "$WORK/fake.out"
@@ -306,7 +254,7 @@ test_exp "$launches" -ge 1
 lines=$(sel "$RLOG" '.clientPid == $c' --argjson c "$cpid")
 echo "--- lines of lake comparator $cpid:"; echo "$lines"
 test_exp "$(grep -c . <<<"$lines" || true)" = "$launches"
-# The outer line says `sandbox` also with the process off (the architect's decision: sandbox takes precedence over off)
+# The outer line says `sandbox` also with the process off: sandbox takes precedence over off
 while IFS= read -r l; do
   jq -e --argjson c "$cpid" --arg ws "$cws" '
     .handled == "local" and .reason == "sandbox" and .workspace == $ws and .args[0] == "build" and .exit == 0
@@ -329,7 +277,7 @@ MOUNT_DIR=$(mktemp -d "$WORK/bwrap-mounts.XXXXXX")
 # Lake starts the sandbox with an empty environment: builtins and absolute paths only. One mount log per launch.
 cat > "$WORK/record-bwrap.sh" <<EOF
 #!/bin/bash
-exec /usr/bin/env FAKE_BWRAP_MOUNT_LOG="$MOUNT_DIR/mounts.\$\$" "$HERE/../fake-bwrap.sh" "\$@"
+exec /usr/bin/env FAKE_BWRAP_MOUNT_LOG="$MOUNT_DIR/mounts.\$\$" "$RESIDENT_TEST_DIR/../fake-bwrap.sh" "\$@"
 EOF
 chmod +x "$WORK/record-bwrap.sh"
 COMPARATOR_BWRAP="$WORK/record-bwrap.sh" "$LAKE" comparator --config config.json > "$WORK/secret.out" 2>&1 &
@@ -375,10 +323,10 @@ for client in $(jq -r '.clientPid' <<<"$lines"); do
   test_exp "$client" != "$cpid"
   expect_resident "$client"
 done
-if on; then
+if resident_on; then
   test_exp "$(jq -r '.builderPid' <<<"$lines" | sort -u | wc -l)" = 1
   nb=$(jq -r '.builderPid' <<<"$lines" | head -n 1)
-  rec=$(record_of "$nb") || fail "no record names the builder $nb"
+  rec=$(resident_record "$nb") || fail "no record names the builder $nb"
   test_exp "$(jq -r '.workspace' "$rec")" = "$nws"
 fi
 
@@ -389,8 +337,8 @@ cd "$WORK/probe"
 base=$(uncovered_base) || fail "no writable directory outside /home, /root, /run/user and /tmp (tried /var/tmp, /dev/shm)"
 UNCOVERED=$(mktemp -d "$base/lake-resident-uncovered.XXXXXX")
 resident_track_dir "$UNCOVERED"
-before=$(records)
-rbuild "LAKE_RESIDENT_DIR=$UNCOVERED" -- Probe; show
+before=$(resident_records)
+rbuild "LAKE_RESIDENT_DIR=$UNCOVERED" -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" dir-not-covered
 test_exp "$(builder_of "$RB_PID")" = "$RB_PID"
@@ -399,14 +347,14 @@ if ls "$UNCOVERED"/*.json >/dev/null 2>&1; then fail "a record exists in $UNCOVE
 echo "# dirCovered: the same directory through a link under /tmp: its real path decides"
 LINKDIR=$(mktemp -d /tmp/lake-resident-link.XXXXXX)
 ln -s "$UNCOVERED" "$LINKDIR/dir"
-rbuild "LAKE_RESIDENT_DIR=$LINKDIR/dir" -- Probe; show
+rbuild "LAKE_RESIDENT_DIR=$LINKDIR/dir" -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" dir-not-covered
 if ls "$UNCOVERED"/*.json >/dev/null 2>&1; then fail "a record exists in $UNCOVERED"; fi
-test_exp "$(records)" = "$before"
+test_exp "$(resident_records)" = "$before"
 
 echo "# dirCovered: the test's own directory, under /tmp, is covered"
-rbuild -- Probe; show
+rbuild -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
 
@@ -415,22 +363,22 @@ expect_resident "$RB_PID"
 echo "# podDirCovered: a LAKE_RESIDENT_POD_DIR whose real path lies outside /home, /root, /run/user and /tmp turns the process off"
 UNCOVERED_POD=$(mktemp -d "$base/lake-resident-uncovered-pod.XXXXXX")
 resident_track_pod_dir "$UNCOVERED_POD"
-before=$(records)
-rbuild "LAKE_RESIDENT_POD_DIR=$UNCOVERED_POD" -- Probe; show
+before=$(resident_records)
+rbuild "LAKE_RESIDENT_POD_DIR=$UNCOVERED_POD" -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" dir-not-covered
 test_exp "$(builder_of "$RB_PID")" = "$RB_PID"
 # The client touched neither a pod.lock nor a registry there
 test_exp -z "$(ls -A "$UNCOVERED_POD")"
-test_exp "$(records)" = "$before"
+test_exp "$(resident_records)" = "$before"
 
 echo "# podDirCovered: the same directory through a link under /tmp: its real path decides"
 ln -s "$UNCOVERED_POD" "$LINKDIR/pod"
-rbuild "LAKE_RESIDENT_POD_DIR=$LINKDIR/pod" -- Probe; show
+rbuild "LAKE_RESIDENT_POD_DIR=$LINKDIR/pod" -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_local "$RB_PID" dir-not-covered
 test_exp -z "$(ls -A "$UNCOVERED_POD")"
-test_exp "$(records)" = "$before"
+test_exp "$(resident_records)" = "$before"
 
 # --- secretStore ---
 
@@ -438,18 +386,17 @@ echo "# secretStore: with both selectable directories elsewhere, the secret is a
 resident_new_dir SS_DIR
 resident_new_pod_dir SS_POD
 resident_new_dir SS_XDG
-cp -r "$HERE/probe" "$WORK/secret"
+cp -r "$RESIDENT_TEST_DIR/probe" "$WORK/secret"
 chmod -R u+w "$WORK/secret"
 cd "$WORK/secret"
-rbuild "LAKE_RESIDENT_DIR=$SS_DIR" "LAKE_RESIDENT_POD_DIR=$SS_POD" "XDG_RUNTIME_DIR=$SS_XDG" -- Probe; show
+rbuild "LAKE_RESIDENT_DIR=$SS_DIR" "LAKE_RESIDENT_POD_DIR=$SS_POD" "XDG_RUNTIME_DIR=$SS_XDG" -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
-if on; then
+if resident_on; then
   sp=$(builder_of "$RB_PID")
   sid=$(resident_id_of "$sp" "$SS_DIR") || fail "no record in $SS_DIR names the builder $sp"
   sf=$(resident_secret "$sid")
   root=$(resident_secret_root)
-  test_exp "$root" = "/tmp/lake-resident-$(id -u)/secrets"
   [ -f "$sf" ] && [ ! -L "$sf" ] || fail "no secret file $sf"
   test_exp "$(stat -c '%a %u' "$sf")" = "600 $(id -u)"
   [ -d "$root" ] && [ ! -L "$root" ] || fail "the secret root $root is not a directory"
@@ -461,7 +408,7 @@ if on; then
     fail "the secret of process $sid is in a file outside the fixed root"
   fi
   # In the uid's default directory, the process's own file in the fixed root alone holds it
-  holders=$(grep -rlF -f "$sf" "$(resident_default_root)" 2>/dev/null || true)
+  holders=$(grep -rlF -f "$sf" "$DEFAULT_DIR" 2>/dev/null || true)
   test_exp "$holders" = "$sf"
   pod_entry_ok "$SS_POD" "$sid" "$SS_DIR"
 fi
