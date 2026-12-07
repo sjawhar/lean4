@@ -105,6 +105,8 @@ structure Status where
   idleSince : Nat
   /-- Whether the process exits once no connection is served. -/
   exitRequested : Bool := false
+  /-- Whether the client of the build that runs is connected; `none` between builds. -/
+  clientAlive? : Option (IO.Ref Bool) := none
 
 /-- What the process holds of its builds, which `lake resident status` counts. -/
 structure HeldState where
@@ -205,6 +207,17 @@ def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit :=
       else if checkFiles then pure (← st.changed? (idle := true)).isSome
       else pure false
     if due then shutdown st.pfx st.id
+
+/-- Exits on `SIGTERM` during a build whose client has gone where no other client is connected: the
+build's connection is the only one counted (`connections` counts each client from its accept to its
+end, one that waits in `awaitTurn` too). The process defers `SIGTERM` for the build of a client, and a
+build with no client ends as `lake` ends on the signal; `shutdown` removes the record first and exits. -/
+def Server.exitIfOrphaned (st : Server) : IO Unit :=
+  st.status.atomically do
+    let s ← get
+    unless s.phase != .idle && s.connections == 1 && (← st.sigterm.isResolved) do return
+    let some alive := s.clientAlive? | return
+    unless ← alive.get do shutdown st.pfx st.id
 
 /-- Reads the pod's memory, keeps the reading for the record, and says whether `AnonPages` has
 reached the share. -/
@@ -439,7 +452,7 @@ structure Handled where
 Reads and decodes the `build` frame, makes the process's environment and directory the client's,
 resets the process's state, sets up the build's output streams, and has each store of the build
 counted (`buildStoreObserver`). The client sends nothing more: the end of its connection cancels the
-build, as `--fail-fast` does.
+build, as `--fail-fast` does, and lets `SIGTERM` end the process at once (`exitIfOrphaned`).
 -/
 def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let some (type, payload) ← conn.readFrame? (some 60000) | return none
@@ -448,10 +461,12 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let .ok req := BuildRequest.fromJson? json | return none
   let cancelTk ← IO.CancelToken.new
   let alive ← IO.mkRef true
+  st.status.atomically (modify fun s => {s with clientAlive? := some alive})
   let watch ← conn.socket.recv? 1
   discard <| IO.mapTask (t := watch.result?) fun _ => do
     alive.set false
     cancelTk.set
+    st.exitIfOrphaned
   applyRequest st.pid req
   let out := outStream conn 1 req.stdoutTty alive
   let err := outStream conn 2 req.stderrTty alive
@@ -490,7 +505,7 @@ idle period starts here, just before the `exit` frame. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
   st.watched.set (← snapshot st.watchedFiles)
-  st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now})
+  st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now, clientAlive? := none})
   discard <| (st.writeRecord .idle now).toBaseIO
 
 /-- The number of entries of `store`. -/
@@ -697,6 +712,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
         let s ← get
         if s.phase == .idle then st.writeRecord .idle s.idleSince
     finally st.turn.unlock
+  discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) st.timerLoop
   st.acceptLoop listener
   return 0
