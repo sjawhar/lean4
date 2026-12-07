@@ -2909,7 +2909,7 @@ check could have accepted them. Outputs a kept-module check accepted keep that l
 (`ModuleOutputDescrs.keptFrom?`); a module excluded from kept checks takes none of them. Fails, as a usage skip does,
 if the module's source changed during the build (`Module.checkSourceUnchanged`). Replays the log of the restored
 compile and writes the module's trace with it and `depTrace`, as a restore from the cache by input hash does
-(`writeFetchTrace`); the trace records the module's source (`Module.needsRestoredSource`) only if the restored
+(`writeFetchTrace`); the trace records the module's source hash (`Module.needsRestoredSource`) only if the restored
 `.usekey` names the module's local hash and `depTrace`. Returns the outputs, which are in the cache; the caller
 records them under the module's input hash with that log.
 -/
@@ -3027,9 +3027,8 @@ be the saved local hash (`ModulePreSetup.localHashWithSource?`): every other loc
 the source once and takes two verdicts over that text: its source verdict against the records of that compile
 (`Module.sourceRecords`, which the `.usekey`'s `local` and `input` must name), and the usage verdict with the saved
 local hash in place of the new one (`Module.usageVerdict`). The source keep also requires import provides digests to
-match so the retained `.usage` still describes the imports. The text
-must be the one the input hash covers (`Module.checkSourceUnchanged`) and the file the one `recFetchInput` read, before and
-after the decision.
+match so the retained `.usage` still describes the imports. The text must be the one the input hash covers
+(`Module.checkSourceUnchanged`) and the file the one `recFetchInput` read, before and after the decision.
 
 A kept module's outputs go through `keepOutputs?`, as a usage skip's do, and its saved log is replayed. Its `.usekey`
 is rewritten with the new local and input hashes (`Module.rebindSourceRecords`), its records are cached again, and its
@@ -3067,8 +3066,7 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
   -- the source among the trace's top-level inputs by the caption `recFetchInput` gives it, and only where one input
   -- has it: a service mode's timeout rule appends an input (`RemoteSession.mixTimeout`), so no fixed distance from
   -- the end of the inputs names the source. A nested input serializes as its own inputs, never as a hash. A trace with
-  -- no such input takes the source hash a restore recorded (`BuildMetadata.source?`): the trace is the module's own,
-  -- so it names the module's source by its hash alone.
+  -- no such input takes the source hash a restore recorded (`BuildMetadata.source?`).
   let srcPath := presetup.srcFile.toString
   let oldSource? : Option Hash :=
     match data.inputs.filterMap (fun (caption, val) => if caption == srcPath then some val else none) with
@@ -4825,7 +4823,7 @@ where
   -- archive's next to its trace. The usage-cutoff sidecars stay, because only an archive that
   -- `lake cache push` packed holds them: a killed unpack can leave old ones, which then do not bind
   -- the unpacked `.olean` (`.usekey`), so the cutoff compiles the module. As after a restore from the
-  -- cache, the unpacked trace records the module's source (`Module.recordUnpackedSource`) if the module
+  -- cache, the unpacked trace records the module's source hash (`Module.recordUnpackedSource`) if the module
   -- needs it (`Module.needsRestoredSource`) and its `.usekey` names its local hash and `inputHash`. If
   -- the unpack fails, the module's outputs, their `.hash` files and its trace are removed, so that a
   -- retry cannot replay a partial result.

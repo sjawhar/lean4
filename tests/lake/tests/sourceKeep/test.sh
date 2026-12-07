@@ -313,10 +313,14 @@ check_index_restore() {
   check match_pat "usage index: restored (${names}) \\(" "$CASE/edit.log"
 }
 
-# Builds T.A in the current tree, a copy of the seed's sources with no build directory, and checks that B was restored
-# from the cache as KIND says, with the seed's bytes.
+# restore_here DIR KIND [fetched]: copies the current tree's sources into DIR, with no build directory, builds T.A
+# there, and checks that B was restored from the cache as KIND says, with the seed's bytes. `fetched` skips the seed
+# tree's fetch of held outputs, which an earlier call did.
 restore_here() {
-  local kind=$1
+  local dir=$1 kind=$2 seed=${3:-fetch}
+  mkdir -p "$dir"
+  cp -r T lakefile.toml Check.lean "$dir/"
+  cd "$dir"
   test ! -e "$LIB"
   build_edit T.A
   check test "$BUILD_RC" = 0
@@ -338,7 +342,7 @@ restore_here() {
   esac
   # With lazy service outputs, either tree can still hold B's files, whose bytes `cmp` reads.
   check fetch_held
-  check fetch_held_in "$CASE/pkg"
+  if [[ $seed == fetch ]]; then check fetch_held_in "$CASE/pkg"; fi
   check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
   check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
 }
@@ -412,10 +416,7 @@ PY
     input=$(json_field depHash < "$LIB/B.trace")
     rm -- "$LAKE_CACHE_DIR/outputs/test/$input.json"
   fi
-  mkdir "$CASE/restored"
-  cp -r T lakefile.toml Check.lean "$CASE/restored/"
-  cd "$CASE/restored"
-  restore_here "$kind"
+  restore_here "$CASE/restored" "$kind"
   case $source_record in
     missing|with-path)
       "$PYTHON" - "$LIB/B.trace" "$source_record" "$(pwd -P)/T/B.lean" <<'PY'
@@ -437,12 +438,9 @@ PY
       ;;
     elsewhere)
       # A restore of B in a tree at another absolute path writes the same entry, which keeps B there too.
-      local first=$PWD second="$CASE/moved/again/tree"
-      mkdir -p "$second"
-      cp -r T lakefile.toml Check.lean "$second/"
-      cd "$second"
-      restore_here "$kind"
-      check_source_entries "$first" "$second"
+      local first=$PWD
+      restore_here "$CASE/moved/again/tree" "$kind" fetched
+      check_source_entries "$first" "$PWD"
       ;;
   esac
 
