@@ -57,6 +57,8 @@ key_cleanup() {
 }
 trap key_cleanup EXIT
 
+# wait_input_exit PID: process PID exits within 1 s of a change of an input. Its timer reads the inputs only while it is
+# idle, which it is once it has freed what its last build held: a case waits for that (`wait_idle`) before the change.
 wait_input_exit() {
   poll 1 not_running "$1" || not_running "$1" || fail "resident $1 survived a changed input for 1 s"
 }
@@ -276,6 +278,7 @@ case_lakeBuildChange() {
   enter lakeBuildChange
   LAKE=$WORK/lake-a/bin/lake
   first -- observe
+  wait_idle "$OLD_BUILDER"
   touch "$WORK/lake-a/bin/lake"
   wait_input_exit "$OLD_BUILDER"
   build -- observe
@@ -556,6 +559,7 @@ root_change() {
     manifest) file=lake-manifest.json ;;
     toolchain) file=lean-toolchain ;;
   esac
+  if resident_on; then wait_idle "$OLD_BUILDER"; fi
   replace_identity "$file"
   if resident_on; then wait_input_exit "$OLD_BUILDER"; fi
   build -- observe
@@ -571,6 +575,7 @@ case_lakefileChange-toml() {
   rm lakefile.lean
   printf 'name = "residentKey"\n[[lean_lib]]\nname = "P"\n' > lakefile.toml
   first -- P
+  if resident_on; then wait_idle "$OLD_BUILDER"; fi
   replace_identity lakefile.toml
   if resident_on; then wait_input_exit "$OLD_BUILDER"; fi
   build -- P
@@ -614,7 +619,12 @@ case_formatMismatch() {
   resident_on || return 0
   enter formatMismatch
   first -- observe
+  # The process writes its record again once it reads idle, and once it has computed its Lake build's SHA-256s after
+  # its first build: either write would undo the edit
+  wait_idle "$OLD_BUILDER"
   record=$(resident_record "$OLD_BUILDER")
+  poll 60 jq -e 'all(.lakeBuild[]; has("sha256"))' "$record" >/dev/null ||
+    fail "the record has no SHA-256 of its Lake build within 60 s: $(cat "$record")"
   jq '.format = 2' "$record" > "$record.new"
   mv "$record.new" "$record"
   build -- observe

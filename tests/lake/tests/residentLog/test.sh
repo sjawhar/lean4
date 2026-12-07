@@ -14,6 +14,9 @@ source ../resident-lib.sh
 # start line under the client's pid with another start time, and an end line before the given offset),
 # `startLineLocal` (a `pod-busy` build and a LAKE_RESIDENT=0 build write no start line, and the helper prints the
 # client's pid, at once under LAKE_RESIDENT=0).
+# A process's record reads `idle` only once the process has freed what its last build held, which it does after that
+# build's `exit` frame: before a client that must stop an idle process, and before a case edits a process's record, a
+# case waits for that (`wait_idle`).
 
 # The process and its record are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -195,6 +198,7 @@ if resident_on; then
   make_other_lake "$WORK/otherlake"
   cd "$WORK/other"
   ows=$(pwd -P)
+  wait_idle "$b1"
   rbuild -- Other; rshow
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
@@ -224,6 +228,7 @@ if resident_on; then
   echo "# podBusy: a client of another workspace, while the one process allowed builds, builds as today, reason pod-busy"
   toml_pkg "$WORK/busy" Busy
   rm -f "$RESIDENT_LOG_GO" "$RESIDENT_LOG_STARTED"
+  wait_idle "$bo"
   rbuild_bg -- slow
   slow_pid=$RB_PID slow_out=$RB_OUT
   for _ in $(seq 600); do [ -f "$RESIDENT_LOG_STARTED" ] && break; sleep 0.1; done
@@ -406,6 +411,8 @@ if resident_on; then
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   bu=$(builder_of "$RB_PID")
+  # The process writes its record again once it reads idle, which would undo the edit
+  wait_idle "$bu"
   rec=$(resident_record "$bu") || fail "no record names the builder $bu"
   jq -c '.format = 2' "$rec" > "$rec.tmp"
   mv "$rec.tmp" "$rec"
@@ -427,6 +434,7 @@ cd "$WS"
 test_exp "$RB_EXIT" != 0
 check_line "$RB_PID" "$ews" '["build"]' "$t0" "$t1"
 if ! resident_on; then expect_local "$RB_PID" off; fi
+bw=$(builder_of "$RB_PID")
 
 # --- dirNotCovered ---
 
@@ -445,6 +453,8 @@ test_exp "$(resident_records)" = "$before"
 # --- startFailed ---
 
 echo "# startFailed: a caller with a file on descriptor 12 and LAKE_PUSH_SHELL missing: no process starts, reason start-failed"
+# The process of noWorkspace's build holds the pod's one slot: the client stops it only once it reads idle
+if resident_on; then wait_idle "$bw"; fi
 before=$(resident_records)
 exec 12>"$WORK/fd12.txt"
 t0=$(now_ms); rbuild LAKE_PUSH_SHELL=/nonexistent/resident-test-shell -- LogLib; t1=$(now_ms)

@@ -354,6 +354,8 @@ if ls "$UNCOVERED"/*.json >/dev/null 2>&1; then fail "a record exists in $UNCOVE
 test_exp "$(resident_records)" = "$before"
 
 echo "# dirCovered: the test's own directory, under /tmp, is covered"
+# noSandbox's process, of another workspace, holds the pod's one slot: the client stops it only once it reads idle
+if resident_on; then wait_idle "$nb"; fi
 rbuild -- Probe; rshow
 test_exp "$RB_EXIT" = 0
 expect_resident "$RB_PID"
