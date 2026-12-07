@@ -1159,10 +1159,10 @@ COMMANDS:
 
 `lake resident status` prints `jobResults=<n> storeEntries=<n>`: how many jobs of the
 builds that the process holds have finished, and how many entries their build stores
-have. Between two builds both are 0, since a process frees what a build held before the
-build ends. Without a process of this workspace and Lake it prints nothing and exits
-with 1. It starts, stops and waits for no process, loads no workspace, and writes no
-line to the client log.
+have. The process frees what a build held just after the build ends, so between two
+builds both are 0 once it has done so. Without a process of this workspace and Lake it
+prints nothing and exits with 1. It starts, stops and waits for no process, loads no
+workspace, and writes no line to the client log.
 "
 
 def helpEnv :=

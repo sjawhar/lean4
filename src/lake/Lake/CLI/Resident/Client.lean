@@ -231,9 +231,9 @@ def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
 
 /--
 Whether entry `e`, whose processes have not exited, builds nothing, at two looks at its private
-record 500 ms apart: a process that ends a build says `idle` for a moment before it answers its
-client and exits. With `idleOnly` the record must say `idle`; else any state but `building`, or no
-record, counts.
+record 500 ms apart: a process that ends a build says `idle` for a moment, once it has answered its
+client and freed what the build held, before it exits. With `idleOnly` the record must say `idle`;
+else any state but `building`, or no record, counts.
 -/
 def stuck (e : PodRecord) (idleOnly := false) : BaseIO Bool := do
   let quiet : BaseIO Bool := do

@@ -309,6 +309,17 @@ wait_rec_state() {
   return 1
 }
 
+# wait_idle PID: waits up to 10 s until the record of process PID in the test's private directory reads `state` idle.
+# A process sends a build's `exit` frame before it frees what the build held, and its record reads idle only once it
+# has; fails where no record names PID or it does not read idle
+wait_idle() {
+  local id rec
+  id=$(resident_id_of "$1") || fail "no record in $LAKE_RESIDENT_DIR names the process $1"
+  rec=$LAKE_RESIDENT_DIR/$id.json
+  wait_rec_state "$rec" idle 10 ||
+    fail "the record of process $1 does not read idle within 10 s: $(cat "$rec" 2>/dev/null)"
+}
+
 # resident_serve_procs [POD]: the pids of the live `lake resident serve` processes (not their start shells) whose
 # environment names POD (default the test's pod directory) as LAKE_RESIDENT_POD_DIR
 resident_serve_procs() {

@@ -41,9 +41,9 @@ import Init.While
 
 `lake resident serve --id <id>` holds the loaded workspace of one key (`Lake.CLI.Resident.Key`)
 and runs the builds that its clients send, one at a time, as `lake build` runs them, with each
-build's environment, directory and output the client's. Before a build's `exit` frame it frees what
-the build held, so that between builds it holds no job of a build. A status query
-(`lake resident status`) counts what it holds, without a build's turn.
+build's environment, directory and output the client's. After a build's `exit` frame, still in the
+build's turn, it frees what the build held, so that between builds it holds no job of a build. A
+status query (`lake resident status`) counts what it holds, without a build's turn.
 -/
 
 open System Lean Std.Internal.UV
@@ -87,7 +87,8 @@ inductive Phase where
   | idle
   /-- A build's driver runs. -/
   | building
-  /-- A build's driver has returned, and the process frees what the build held (`Server.endBuild`). -/
+  /-- From the end of a build, before its `exit` frame (`Server.markFreeing`), until the process has
+  freed what the build held (`Server.endBuild`), in the build's turn. -/
   | freeing
   deriving BEq
 
@@ -101,7 +102,7 @@ structure Status where
   phase : Phase := .idle
   /-- The connections that a handler serves. -/
   connections : Nat := 0
-  /-- The end of the last build, by the monotonic clock. -/
+  /-- When the process last moved to `idle` (`Server.markIdle`), by the monotonic clock. -/
   idleSince : Nat
   /-- Whether the process exits once no connection is served. -/
   exitRequested : Bool := false
@@ -313,7 +314,7 @@ def Server.awaitTurn (st : Server) (conn : Conn) : IO Unit := do
         discard <| (conn.send (outFrame 2 line.toUTF8)).toBaseIO
       break
     | .freeing => break
-    -- The holder of the turn has just taken it, or has sent its `exit` and releases it
+    -- The holder of the turn has just taken it, or has freed what its build held and releases it
     | .idle => IO.sleep 10
   st.turn.lock
 
@@ -561,11 +562,17 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
     discard <| IO.setStderr prevErr
   return (rc, ← loaded.get)
 
+/-- Moves the process to `freeing` at the end of a build, before its `exit` frame: takes the identities of the
+watched files as the build left them, so that an edit during the freeing ends the process at its next build
+(`changed?`), and has a build that comes from then on wait for the turn silently (`awaitTurn`). -/
+def Server.markFreeing (st : Server) : BaseIO Unit := do
+  st.watched.set (← snapshot st.watchedFiles)
+  st.status.atomically (modify fun s => {s with phase := .freeing})
+
 /-- Moves the process back to `idle` and publishes its idle record (with each file's SHA-256 once computed). The
-idle period starts here, just before the `exit` frame. -/
+idle period starts here, once the process has freed what the build held. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
-  st.watched.set (← snapshot st.watchedFiles)
   st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now, clientAlive? := none})
   discard <| (st.writeRecord .idle now).toBaseIO
 
@@ -574,14 +581,14 @@ def storeSize (store : BuildStore) : Nat :=
   DPHashMap.foldl (fun n _ _ => n + 1) 0 store
 
 /--
-Frees what a build held before its client learns that it ended: empties the stores of its jobs on a
-task of their own, which it awaits, and gives each value that `processState` classes `reset` the
-value of a new process, with the process's own standard error in place of the client's. A store
-that a job of the build filled again stays counted: the process then runs no other build
-(`serveBuild`) and exits once its clients have their answers. Then moves the process back to `idle`.
+Frees what a build held, after its `exit` frame and in its turn, so that a build that comes meanwhile
+waits for it: empties the stores of its jobs on a task of their own, which it awaits, and gives each
+value that `processState` classes `reset` the value of a new process, with the process's own standard
+error in place of the client's. A store that a job of the build filled again stays counted: the
+process then runs no other build (`serveBuild`) and exits once its clients have their answers. Then
+moves the process back to `idle`.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
-  st.status.atomically (modify fun s => {s with phase := .freeing})
   let held ← st.held.atomically get
   let freeing ← BaseIO.asTask (prio := .dedicated) do
     for store in held.stores do store.set {}
@@ -620,8 +627,8 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
     ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)]
 
 /-- From the build's end through the write of the `exit` frame: the build's status is the exit code
-that it called an exit with (`exitBuild`), else that of `lake`. The build's output goes out before what
-the build held is freed (`endBuild`), and the frame after it. -/
+that it called an exit with (`exitBuild`), else that of `lake`. The build's output goes out, then the
+process moves to `freeing` (`markFreeing`), then the frame; `handle` frees what the build held after it. -/
 def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.Error (UInt32 × Bool)) : IO Unit := do
   let exited ← buildExit.get
   buildExit.set .process
@@ -633,14 +640,13 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
     | .error e => do
       h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
       pure (1, false)
-  h.buf.flush
-  st.endBuild
   h.buf.flush (close := true)
+  st.markFreeing
   if ← h.alive.get then
     conn.send <| jsonFrame Frame.exit <| Json.mkObj [
       ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
 
-/-- Serves one build, whose turn this connection holds. -/
+/-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`). -/
 def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
   -- No build runs on stores that an earlier build's `endBuild` could not empty
   unless (← st.held.atomically get).stores.isEmpty do
@@ -662,7 +668,8 @@ def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
 def Server.leave (st : Server) : BaseIO Unit :=
   st.status.atomically (modify fun s => {s with connections := s.connections - 1})
 
-/-- Serves one connection: the `hello`, then a status query at once, or a build in its turn. -/
+/-- Serves one connection: the `hello`, then a status query at once, or a build in its turn, which it
+keeps until it has freed what the build held (`endBuild`). -/
 def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
   let conn ← Conn.new socket
   match ← (st.greet conn).toBaseIO with
@@ -679,7 +686,9 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
         st.writeRecord .building 0
         st.serveBuild conn
       finally
-        if (← st.status.atomically get).phase != .idle then st.endBuild
+        -- A build that ended with no `exit` frame: an early return of `serveBuild`, or an exception
+        if (← st.status.atomically get).phase == .building then st.markFreeing
+        st.endBuild
         st.turn.unlock
     catch _ => pure ()
   | _ => pure ()

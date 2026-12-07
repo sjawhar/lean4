@@ -41,6 +41,8 @@ source ../resident-lib.sh
 # the registry, where the two directories coincide, to lie in its `pod` subdirectory alone. With the process off
 # (`LAKE_RESIDENT=0` in the run), each case's builds run and log `reason: off`, and `lake resident config` is read; the
 # cases about live processes do not run, and `resident_end` checks that no tracked directory holds a record.
+# A process's record reads `idle` only once the process has freed what its last build held, which it does after that
+# build's `exit` frame: before a client that must stop an idle process, a case waits for that (`wait_idle`).
 
 ./clean.sh
 
@@ -193,7 +195,7 @@ case_idleLongest() {
   inb il-a --
   want_exit 0
   expect_resident "$RB_PID"
-  if resident_on; then expect_new "$RB_PID" true; pa=$(builder_of "$RB_PID"); fi
+  if resident_on; then expect_new "$RB_PID" true; pa=$(builder_of "$RB_PID"); wait_idle "$pa"; fi
   inb il-b --
   want_exit 0
   expect_resident "$RB_PID"
@@ -222,6 +224,8 @@ case_idleLongest() {
   expect_resident "$RB_PID"
   expect_new "$RB_PID" false
   [ "$(builder_of "$RB_PID")" = "$pa" ] || fail "il-a's second build did not run in its process $pa"
+  wait_idle "$pa"
+  wait_idle "$pb"
   inb il-c LAKE_RESIDENT_POD_MAX=2 --
   want_exit 0
   expect_resident "$RB_PID"
@@ -318,6 +322,7 @@ case_otherBuildStops() {
   expect_new "$RB_PID" true
   pa=$(builder_of "$RB_PID")
   rec_has_exe "$pa" "$LAKE_EXE"
+  wait_idle "$pa"
   LAKE=$lake2
   inb ob-b --
   LAKE=$lake1
@@ -328,6 +333,7 @@ case_otherBuildStops() {
   [ "$pb" != "$pa" ] || fail "the copy's build ran in the first Lake build's process $pa"
   procs_are "$pb"
   rec_has_exe "$pb" "$exe2"
+  wait_idle "$pb"
   # The first Lake build reads the copy's record in turn.
   inb ob-a --
   want_exit 0
@@ -446,6 +452,7 @@ case_differentDirectoriesIdle() {
   ida=$(id_in "$pa" "$LAKE_RESIDENT_DIR")
   pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$LAKE_RESIDENT_DIR"
   expect_phase "$LAKE_RESIDENT_POD_DIR" "$ida" admitted
+  wait_idle "$pa"
   # A client of another workspace and another private directory, at the limit: the idle process exits, and the new one
   # starts only after its exit (no sample of the pod's processes holds both)
   resident_watch_start
@@ -822,10 +829,12 @@ case_lockInode() {
   holder=$!
   # Admissions: two workspaces stop each other's idle process in turn, a build of a kept process, the test's stop, and
   # another admission
+  wait_idle "$(builder_of "$RB_PID")"
   inb li-b --
   want_exit 0
   expect_resident "$RB_PID"
   expect_new "$RB_PID" true
+  wait_idle "$(builder_of "$RB_PID")"
   inb li-a --
   want_exit 0
   expect_resident "$RB_PID"
@@ -875,6 +884,7 @@ case_podDirIsolation() {
   pod_entry_ok "$pod2" "$idb" "$LAKE_RESIDENT_DIR"
   [ ! -e "$pod2/pod/$ida.json" ] || fail "is-a's entry is in $pod2 too"
   [ ! -e "$LAKE_RESIDENT_POD_DIR/pod/$idb.json" ] || fail "is-b's entry is in $LAKE_RESIDENT_POD_DIR too"
+  wait_idle "$pb"
   # Work in one pod directory stops only its own process
   inb is-c "LAKE_RESIDENT_POD_DIR=$pod2" --
   want_exit 0
@@ -883,6 +893,7 @@ case_podDirIsolation() {
   pc=$(builder_of "$RB_PID")
   procs_in "$pod2" "$pc"
   procs_in "$LAKE_RESIDENT_POD_DIR" "$pa"
+  wait_idle "$pa"
   inb is-d --
   want_exit 0
   expect_resident "$RB_PID"

@@ -120,9 +120,11 @@ rstatus() {
   echo "lake resident status in $dir: exit $ST_EXIT, output '$ST_OUT'"
 }
 
-# status_zero DIR: the process of DIR holds no job and no store of its builds (with the process off, no process
-# answers: exit 1, no output)
+# status_zero DIR: the process of DIR (LIVE_BUILDER) holds no job and no store of its builds once its record reads idle,
+# since it frees what a build held after the build's `exit` frame (with the process off, no process answers: exit 1, no
+# output)
 status_zero() {
+  if resident_on; then wait_idle "$LIVE_BUILDER"; fi
   rstatus "$@"
   if ! resident_on; then
     [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] || fail "$CASE: with the process off, status must exit 1 and print nothing"
@@ -301,8 +303,9 @@ prime P
 compare_build 0 P
 
 new_case statusZero
-# After each build the process holds no job and no store of its builds. While a build holds a finished module at its
-# barrier, status answers at once with both counts above 0; once that build has ended, it answers 0 at once.
+# Once the process has freed what a build held, after that build's `exit` frame, it holds no job and no store of its
+# builds. While a build holds a finished module at its barrier, status answers at once with both counts above 0; once
+# that build has ended and the process's record reads idle again, it answers 0.
 prime P
 status_zero "$LIVE"
 build_in "$LIVE" P

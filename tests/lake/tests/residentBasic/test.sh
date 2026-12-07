@@ -228,6 +228,9 @@ if resident_on; then
   kill -TERM "$ref_b"
   wait_gone "$ref_b" 10
 fi
+# The process frees what a build held after the build's `exit` frame, still in that build's turn: the second build of
+# each pair starts as soon as the first one's client exits, so it may come during that freeing and then waits for it,
+# with no waiting line.
 for pair in 1 2 3; do
   d=$(mktemp -d "$RBUILDS/pair.XXXXXX")
   set +e
