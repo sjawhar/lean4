@@ -256,7 +256,7 @@ row_L5h() (
 )
 
 # L5c: under the fallback, with the usage cutoff, a change of Rx.A that Rx.B does not use: Rx.A compiles,
-# and Rx.B's compile is skipped (`Replayed`), with no record
+# and Rx.B's compile is skipped (`Replayed`): its row is `kept`, with no record
 row_L5c() (
   enter L5c
   export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1 LAKE_USAGE_CUTOFF=1
@@ -266,7 +266,7 @@ row_L5c() (
   log_to L5c
   test_out "Replayed Rx.B" -v build Rx
   lines L5c --modules "$MODS" --expect 'Rx.A:result=local,action=null,outputs=null,exitCode=0' \
-    --expect 'Rx.B:result=local-cache,action=null,outputs=null,code=null'
+    --expect 'Rx.B:result=kept,action=null,outputs=null,exitCode=null,code=null'
 )
 
 # L6: the service does not answer: the fallback compiles every module, with no record and exit code 0
