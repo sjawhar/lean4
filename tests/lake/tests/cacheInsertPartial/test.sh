@@ -113,13 +113,15 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # would have if such names held only the process ID and a counter, `<entry>.<pid>.0.tmp`, as two
 # Lake processes with the same ID (e.g., in two containers that share the cache) would. The process
 # is the resident Lake process that runs the build, which a `--no-build` of the same key starts
-# first, else `lake` (`../resident-pid.sh`).
+# first, else `lake` (`../resident-pid.sh`). The cache is emptied after that `--no-build`, so that the
+# build below writes the entry into an empty cache, as without the resident process.
 mkdir -p cache4/artifacts
 mark=$(source ../../resident-lib.sh && log_mark)
 (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
 warm=$!
 wait $warm || true
 builder=$(../../resident-pid.sh "$warm" "$mark")
+rm -rf cache4 && mkdir -p cache4/artifacts
 (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
 pid=$!
 [ "$builder" != "$warm" ] || builder=$pid
