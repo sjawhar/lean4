@@ -95,7 +95,7 @@ The standard error of a child that Lake starts with its own: `.inherit`, or in a
 Lake process, whose own standard error is null, `.piped`, which `forwardChildStderr` copies to the
 client's.
 -/
-public def childStderr : BaseIO IO.Process.Stdio := do
+def childStderr : BaseIO IO.Process.Stdio := do
   return if (← buildExit.get) matches .resident _ then .piped else .inherit
 
 /-- The handle of a piped standard stream. -/
@@ -106,7 +106,7 @@ def handle? : (stdio : IO.Process.Stdio) → stdio.toHandleType → Option IO.FS
 
 /-- Copies a child's standard error to the client's, on a thread of its own, where `childStderr`
 piped it. -/
-public def forwardChildStderr (stderr : IO.Process.Stdio) (h : stderr.toHandleType) : BaseIO Unit := do
+def forwardChildStderr (stderr : IO.Process.Stdio) (h : stderr.toHandleType) : BaseIO Unit := do
   let some handle := handle? stderr h | return
   let .resident client ← buildExit.get | return
   discard <| IO.asTask (prio := .dedicated) (copyToStream handle client)
@@ -115,6 +115,17 @@ public def forwardChildStderr (stderr : IO.Process.Stdio) (h : stderr.toHandleTy
 public structure ChildWithStderr (stdin stdout : IO.Process.Stdio) where
   stderr : IO.Process.Stdio
   child : IO.Process.Child {stdin, stdout, stderr}
+
+/--
+Spawns a process with `spawnProc`, with Lake's own standard error (`childStderr`) in place of
+`args.stderr`: in a build of the resident Lake process, a pipe that is copied to the client's.
+-/
+public def spawnProcWithStderr (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
+    IO (ChildWithStderr args.stdin args.stdout) := do
+  let stderr ← childStderr
+  let child ← spawnProc (inheritBuildLock := inheritBuildLock) {args with stderr}
+  forwardChildStderr stderr child.stderr
+  return {stderr, child}
 
 /--
 Runs a process to completion with `spawnProc`, writing its standard output and error to the calling

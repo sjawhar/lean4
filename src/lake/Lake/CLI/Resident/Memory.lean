@@ -27,9 +27,6 @@ namespace Lake.Resident
 /-- A limit at or above this is no limit (the guard's `noLimit`). -/
 def noLimit : Nat := 2 ^ 62
 
-public def defaultGuardPercent : Nat := 75
-public def defaultMemoryMargin : Nat := 1073741824
-
 /-- The settings of the reading (each a `LAKE_RESIDENT_*` variable; unset means the default). -/
 public structure MemorySettings where
   /-- `LAKE_RESIDENT_MEMINFO`, else `/proc/meminfo`. -/
@@ -44,11 +41,9 @@ public structure MemorySettings where
   margin : Nat
 
 public def MemorySettings.read : BaseIO MemorySettings := do
-  let path? (name : String) : BaseIO (Option FilePath) := do
-    return ((← IO.getEnv name).filter (!·.isEmpty)).map FilePath.mk
   return {
-    meminfo := (← path? "LAKE_RESIDENT_MEMINFO").getD (FilePath.mk "/proc/meminfo")
-    limitFile? := ← path? "LAKE_RESIDENT_MEMLIMIT"
+    meminfo := (← envPath? "LAKE_RESIDENT_MEMINFO").getD defaultMeminfo
+    limitFile? := ← envPath? "LAKE_RESIDENT_MEMLIMIT"
     sharePercent? := ← envNat? "LAKE_RESIDENT_MEMORY_SHARE"
     guardPercent := (← envNat? "LAKE_RESIDENT_GUARD_PERCENT").getD defaultGuardPercent
     margin := (← envNat? "LAKE_RESIDENT_MEMORY_MARGIN").getD defaultMemoryMargin

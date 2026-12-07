@@ -31,10 +31,13 @@ unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_RESIDENT_ENV_IGNORE
 read -r ONLY_CASE <<<"${RESIDENT_KEY_CASES:-}" || true
 RAN_CASES=0
 
-# Fixtures captured by the plan's commands, not synthetic /proc output:
+# Fixtures.lean parses these files of fixtures/, captured from /proc, not synthetic output:
 # limits{,-fsize}-{gvisor,runc}.txt: cat /proc/self/limits, also under ulimit -f 1000.
 # status{,-xfsz}-{gvisor,runc}.txt: cat /proc/self/status, also under trap '' XFSZ.
-# maps-{release,static}-gvisor.txt: cat /proc/<lake-pid>/maps during lake env sleep 30.
+# maps-{release,static}-{gvisor,runc}.txt: cat /proc/<lake-pid>/maps during lake env sleep 30.
+# work/ has no lakefile, so this `lake env` loads no workspace.
+(cd "$WORK" && test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Fixtures.lean" "$RESIDENT_TEST_DIR/fixtures")
+
 # These cases change the real client's limits, signals, and executable through the CLI.
 declare -A CLIENT_OUTPUTS=()
 GATES=()

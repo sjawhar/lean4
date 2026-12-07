@@ -207,17 +207,14 @@ def ProbeStop.watch (s : ProbeStop)
 def ProbeStop.unwatch (s : ProbeStop) : BaseIO Unit :=
   s.state.atomically do modify fun (stopped, _) => (stopped, none)
 
-/-- Starts a bridge (`lean-remote bridge`, with `--socket` if set) with `spawnProc`, its messages on
-Lake's standard error (`childStderr`); with `setsid`, in a session and process group of its own. -/
+/-- Starts a bridge (`lean-remote bridge`, with `--socket` if set) with `spawnProcWithStderr`, its
+messages on Lake's standard error; with `setsid`, in a session and process group of its own. -/
 def spawnBridge (cfg : ClientConfig) (setsid : Bool) (inheritBuildLock := true) :
     BaseIO (Except Error (ChildWithStderr .piped .piped)) := do
   let args := #["bridge"] ++ (cfg.socket?.elim #[] fun s => #["--socket", s.toString])
-  let stderr ← childStderr
-  match ← (spawnProc (inheritBuildLock := inheritBuildLock)
-      {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr, setsid}).toBaseIO with
-  | .ok child =>
-    forwardChildStderr stderr child.stderr
-    return .ok {stderr, child}
+  match ← (spawnProcWithStderr (inheritBuildLock := inheritBuildLock)
+      {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, setsid}).toBaseIO with
+  | .ok child => return .ok child
   | .error e => return .error {code := .invalid, message := s!"LAKE_REMOTE_EXEC is set but `{cfg.exe}` cannot run: {e}"}
 
 /-- Says `hello` on a bridge just started, before any other request (contract C5.1): writes the

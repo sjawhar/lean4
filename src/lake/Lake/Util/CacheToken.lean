@@ -105,13 +105,12 @@ output: the thread that reads that output then stays blocked until the process c
 -/
 def run (cmd : String) : BaseIO (Except RunError String) := do
   let act : IO (Option (String × UInt32)) := do
-    let stderr ← childStderr
-    let child ← spawnProc (inheritBuildLock := false) {
+    let proc : ChildWithStderr .null .piped ← spawnProcWithStderr (inheritBuildLock := false) {
       cmd := "sh", args := #["-c", cmd]
-      stdin := .null, stdout := .piped, stderr
+      stdin := .null, stdout := .piped
       setsid := true
     }
-    forwardChildStderr stderr child.stderr
+    let child := proc.child
     let deadline := (← IO.monoMsNow) + timeLimitMs
     let output ← IO.asTask (prio := .dedicated) do
       let out ← child.stdout.readToEnd

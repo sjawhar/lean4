@@ -141,22 +141,31 @@ private def sites (label : String) (decls : Array (Name × ConstantInfo))
   sameNames label actual (table.map (·.1))
 
 private def spawns (decls : Array (Name × ConstantInfo)) (table : Array (Name × String)) : IO Unit := do
-  sites "spawns" decls #[`Lake.spawnProc, `Lake.outputProc, `Lake.runProc] table
+  sites "spawns" decls #[`Lake.spawnProc, `Lake.spawnProcWithStderr, `Lake.outputProc, `Lake.runProc] table
   -- src/lake/Lake/Util/Proc.lean, Lake.spawnProc is the single raw spawn boundary.
   for (name, info) in decls do
     if references info #[`IO.Process.spawn, `IO.Process.output, `IO.Process.run] then
       check (userName name == `Lake.spawnProc) s!"spawns: {userName name} bypasses Lake.spawnProc"
 
-private def fields (env : Environment) (label structName : Name)
+private def fields (env : Environment) (decls : Array (Name × ConstantInfo)) (label structName : Name)
     (table : Array (Name × Lake.Resident.FieldClass)) : IO Unit := do
   -- src/Lean/Structure.lean, getStructureFieldsFlattened: the short field names, inherited ones included.
   let some _ := getStructureInfo? env structName
     | throw <| IO.userError s!"{label}: structure metadata is missing"
   let actual := getStructureFieldsFlattened env structName false
-  for (_, cls) in table do
-    match cls with
-    | .load | .buildOnly => pure ()
   sameNames label.toString actual (table.map (·.1))
+  -- src/lake/Lake/CLI/Resident/Server.lean, envLoadView: the resident process compares exactly the
+  -- `load` fields before it keeps a workspace, so its body reads each `load` field and no other.
+  let some (_, view) := decls.find? (userName ·.1 == `Lake.Resident.envLoadView)
+    | throw <| IO.userError s!"{label}: Lake.Resident.envLoadView is missing"
+  let read := actual.filter fun field => references view #[structName ++ field]
+  for (field, cls) in table do
+    match cls with
+    | .load =>
+      check (read.contains field) s!"{label}: {field} is load, but envLoadView does not read it"
+    | .buildOnly =>
+      check (!read.contains field) s!"{label}: {field} is buildOnly, but envLoadView reads it"
+  IO.println s!"residentInventory {label}: envLoadView reads {read.size} fields"
 
 end ResidentInventory
 
@@ -168,7 +177,7 @@ def main : IO Unit := do
   sites "exits" decls #[`IO.Process.exit, `IO.Process.forceExit, `Lake.exitProcess]
     (← evalIn (Array (Name × String)) env `Lake.Resident.exitSites)
   spawns decls (← evalIn (Array (Name × String)) env `Lake.Resident.spawnSites)
-  fields env `lakeEnv `Lake.Env
+  fields env decls `lakeEnv `Lake.Env
     (← evalIn (Array (Name × Lake.Resident.FieldClass)) env `Lake.Resident.lakeEnvFields)
 
 end

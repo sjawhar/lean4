@@ -163,7 +163,10 @@ public def exitSites : Array (Name × String) := #[
   (`Lake.Resident.shutdown, "the resident process's own end, between builds or before its admission")
 ]
 
-/-- Each caller of `spawnProc`, `outputProc` or `runProc`, with where its child's output goes in a resident build. -/
+/--
+Each caller of `spawnProc`, `spawnProcWithStderr`, `outputProc` or `runProc`, with where its child's
+output goes in a resident build.
+-/
 public def spawnSites : Array (Name × String) := #[
   (`Lake.outputProc, "captured by the caller"),
   (`Lake.runProc, "captured by the caller"),
@@ -172,6 +175,8 @@ public def spawnSites : Array (Name × String) := #[
   (`Lake.captureProc?, "captured by the caller"),
   (`Lake.testProc, "null"),
   (`Lake.runForwarded, "piped, and written to the calling thread's streams: the client's in a resident build"),
+  (`Lake.spawnProcWithStderr, "standard error `childStderr`: piped and copied to the client's; standard \
+    input and output as its caller gives them"),
   (`Lake.runCompiler, "captured by the caller"),
   (`Lake.startBuildPush, "null; the push writes its own log"),
   (`Lake.runForegroundPush, "captured into the push's log"),

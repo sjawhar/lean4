@@ -67,13 +67,13 @@ public def waitWithin (task : Task α) (ms : Nat) : IO (Option α) := do
   timer.stop
   return r
 
-/-- A connection, with the bytes it has received and not read yet. -/
+/-- A connection, with the bytes it has received and the offset of the first one not read yet. -/
 public structure Conn where
   socket : TCP.Socket
-  pending : IO.Ref ByteArray
+  pending : IO.Ref (ByteArray × Nat)
 
 public def Conn.new (socket : TCP.Socket) : BaseIO Conn :=
-  return {socket, pending := ← IO.mkRef .empty}
+  return {socket, pending := ← IO.mkRef (.empty, 0)}
 
 /-- Connects to `127.0.0.1:port`, waiting at most `ms` milliseconds. -/
 public def Conn.connect (port : Nat) (ms : Nat) : IO Conn := do
@@ -105,7 +105,9 @@ def Conn.receive (c : Conn) (ms? : Option Nat) : IO Bool := do
       return false
   match r with
   | some (.ok (some bytes)) =>
-    c.pending.modify (· ++ bytes)
+    -- Read bytes are dropped only when more arrive: a read copies only the bytes it returns
+    c.pending.modify fun (buf, off) =>
+      if off == 0 then (buf ++ bytes, 0) else (buf.extract off buf.size ++ bytes, 0)
     return true
   | some (.error e) => throw e
   | _ => return false
@@ -113,10 +115,10 @@ def Conn.receive (c : Conn) (ms? : Option Nat) : IO Bool := do
 /-- Reads `n` bytes; `none` where the connection ends first or `deadline?` (monotonic ms) passes. -/
 def Conn.readExact (c : Conn) (n : Nat) (deadline? : Option Nat) : IO (Option ByteArray) := do
   repeat
-    let buf ← c.pending.get
-    if buf.size ≥ n then
-      c.pending.set (buf.extract n buf.size)
-      return some (buf.extract 0 n)
+    let (buf, off) ← c.pending.get
+    if buf.size - off ≥ n then
+      c.pending.set (buf, off + n)
+      return some (buf.extract off (off + n))
     let now ← IO.monoMsNow
     if deadline?.any (now ≥ ·) then return none
     unless ← c.receive (deadline?.map (· - now)) do return none

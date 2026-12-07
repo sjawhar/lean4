@@ -9,6 +9,7 @@ prelude
 public import Lake.Load.Config
 import Lean.Compiler.IR.CompilerM
 import Lean.Elab.Frontend
+import Lake.Build.Infos
 import Lake.DSL.Extensions
 import Lake.Util.JsonObject
 import Init.System.Platform
@@ -25,7 +26,7 @@ open System Lean
 namespace Lake
 
 /-- Whether each import is of a module of Lean's or Lake's own (`Init`, `Std`, `Lean` or `Lake`). -/
-public def coreImports (imports : Array Import) : Bool :=
+def coreImports (imports : Array Import) : Bool :=
   imports.all fun imp => match imp.module.getRoot with
     | `Init | `Std | `Lean | `Lake => true
     | _ => false
@@ -43,8 +44,7 @@ def importIdentity (imports : Array Import) : BaseIO String := do
   for imp in imports do
     match ← (findOLean imp.module >>= (·.metadata)).toBaseIO with
     | .ok m =>
-      id := id ++ s!"\n{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
-        {m.statusChanged.sec} {m.statusChanged.nsec}"
+      id := id ++ "\n" ++ sourceStampIdentity m
     | .error _ => id := id ++ "\n-"
   return id
 

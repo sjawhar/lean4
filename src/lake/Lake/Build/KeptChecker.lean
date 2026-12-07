@@ -194,17 +194,14 @@ partial def watch (self : KeptChecker) : IO Unit := do
 def start (self : KeptChecker) (gen : Nat) : IO Running := do
   -- The writer task writes to this child's `stdin`: the child `Child.takeStdin` returns has lost
   -- `setsid`, so its `kill` would reach the checker only
-  let stderr ← childStderr
-  let child ← spawnProc (inheritBuildLock := false) {
+  let proc : Proc ← spawnProcWithStderr (inheritBuildLock := false) {
     cmd := self.cmd
     env := #[("LEAN_SYSROOT", some self.sysroot.toString)]
-    stdin := .piped, stdout := .piped, stderr
+    stdin := .piped, stdout := .piped
     -- a process group of its own, so that a kill also reaches the checker's own children, which
     -- would otherwise hold its pipes open
     setsid := true
   }
-  forwardChildStderr stderr child.stderr
-  let proc : Proc := {stderr, child}
   let outbox : Std.CloseableChannel (Nat × String) ← Std.CloseableChannel.new
   discard <| IO.asTask (prio := .dedicated) (self.readReplies proc gen)
   discard <| IO.asTask (prio := .dedicated) (self.writeRequests proc.child.stdin outbox gen)

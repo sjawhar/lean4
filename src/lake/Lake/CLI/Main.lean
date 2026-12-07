@@ -1074,9 +1074,7 @@ protected def build : CliM PUnit := do
     | none, some _ => error "`--package` requires `-o`"
     | none, none => return none
   let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
-  let buildConfig := match opts.resident? with
-    | some h => {buildConfig with cancelTk? := some h.cancelTk}
-    | none => buildConfig
+  let buildConfig := {buildConfig with cancelTk? := opts.resident?.map Resident.BuildHooks.cancelTk}
   -- Say `hello` to the build service at the build's start, so its GetCapabilities carries the
   -- build's invocation id (contract C5.1). A no-op when service mode is off. A refused service, or a
   -- confirmed mismatch under `wait` or `fail`, fails each module that needs a build: its message shows

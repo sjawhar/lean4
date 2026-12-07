@@ -76,22 +76,28 @@ def mappedPath? (line : String) : Option String :=
   if fields.length < 6 then none else some (" ".intercalate (fields.drop 5))
 
 /--
-The files of this process's Lake build: `/proc/self/exe` and each file mapped into the process
-(`/proc/self/maps`) that lies under the executable's install prefix (the parent of its `bin`
-directory), sorted by path. For a release's stub `lake`, these are `bin/lake` and the shared
-libraries of `lib`; for a static `lake`, its executable alone.
+The paths of the Lake build whose executable's real path is `exe`, from the text `maps` of its
+process's `/proc/<pid>/maps`: `exe` and each mapped file that lies under the executable's install
+prefix (the parent of its `bin` directory), sorted. For a release's stub `lake`, these are `bin/lake`
+and the shared libraries of `lib`; for a static `lake`, its executable alone.
 -/
-public def lakeBuildFiles : IO (Array LakeBuildFile) := do
-  let exe ← IO.FS.realPath (← IO.appPath)
+public def lakeBuildPaths (exe : FilePath) (maps : String) : Array String := Id.run do
   let pfx := ((exe.parent.bind (·.parent)).map (·.toString)).getD exe.toString
   let mut paths : Array String := #[exe.toString]
-  if let .ok maps ← (IO.FS.readFile "/proc/self/maps").toBaseIO then
-    for line in maps.splitOn "\n" do
-      if let some path := mappedPath? line then
-        if path.startsWith (pfx ++ "/") && !paths.contains path then
-          paths := paths.push path
-  paths := paths.qsort (· < ·)
-  paths.filterMapM fun (path : String) => return (← fileId? (FilePath.mk path)).map fun id => {path, id}
+  for line in maps.splitOn "\n" do
+    if let some path := mappedPath? line then
+      if path.startsWith (pfx ++ "/") && !paths.contains path then
+        paths := paths.push path
+  return paths.qsort (· < ·)
+
+/-- The files of this process's Lake build (`lakeBuildPaths` of `/proc/self/exe` and `/proc/self/maps`). -/
+public def lakeBuildFiles : IO (Array LakeBuildFile) := do
+  let exe ← IO.FS.realPath (← IO.appPath)
+  let maps := match ← (IO.FS.readFile "/proc/self/maps").toBaseIO with
+    | .ok text => text
+    | .error _ => ""
+  (lakeBuildPaths exe maps).filterMapM fun (path : String) =>
+    return (← fileId? (FilePath.mk path)).map fun id => {path, id}
 
 public def LakeBuildFile.toJsonFields (f : LakeBuildFile) : List (String × Json) :=
   ("path", Json.str f.path) :: f.id.toJsonFields
@@ -156,13 +162,17 @@ public def Key.toJson (k : Key) : Json :=
   Json.mkObj [
     ("env", Json.mkObj (k.env.toList.map fun (name, value) => (name, Json.str value))),
     ("limits", Json.str k.limits),
-    ("sigIgn", match k.sigIgn? with | some s => Json.str s | none => Json.null),
+    ("sigIgn", Lean.toJson k.sigIgn?),
     ("toolchain", Json.mkObj [("file", fileIdJson k.toolchainFile?), ("sysroot", Json.str k.sysroot)])
   ]
 
 /-- The key's hash, which the record and the `hello` carry. -/
 public def Key.hash (k : Key) : String :=
   (sha256Bytes k.toJson.compress.toUTF8).hex
+
+/-- The `SigIgn` line of the text `status` of a `/proc/<pid>/status`, where the kernel gives one. -/
+public def sigIgnOf? (status : String) : Option String :=
+  (status.splitOn "\n").find? (·.startsWith "SigIgn:")
 
 /-- The key of this process, with the environment `env`, for the workspace `wsDir`. -/
 public def readKey (env : Array (String × String)) (wsDir sysroot : FilePath) : BaseIO Key := do
@@ -172,7 +182,7 @@ public def readKey (env : Array (String × String)) (wsDir sysroot : FilePath) :
     | .ok text => text
     | .error _ => ""
   let sigIgn? := match ← (IO.FS.readFile "/proc/self/status").toBaseIO with
-    | .ok text => (text.splitOn "\n").find? (·.startsWith "SigIgn:")
+    | .ok text => sigIgnOf? text
     | .error _ => none
   return {
     env, limits, sigIgn?

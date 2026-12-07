@@ -91,6 +91,11 @@ inductive Phase where
   | freeing
   deriving BEq
 
+/-- The record's `state` of a process in phase `p`. -/
+def Phase.recordState : Phase → String
+  | .idle => "idle"
+  | _ => "building"
+
 /-- What the process does at the moment. -/
 structure Status where
   phase : Phase := .idle
@@ -146,12 +151,12 @@ structure Server where
 
 def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
-def Server.writeRecord (st : Server) (state : String) (idleSince : Nat) (waitSha256 := false) : IO Unit := do
+def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) (waitSha256 := false) : IO Unit := do
   let sha256s ← if waitSha256 || (← IO.hasFinished st.sha256s) then IO.wait st.sha256s else pure #[]
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
-    keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state, idleSince
-    startedAt := st.startedAt
+    keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
+    idleSince, startedAt := st.startedAt
   }
   Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.get).toJson)
 
@@ -222,7 +227,6 @@ structure BuildRequest where
   env : Array (String × String)
   stdoutTty : Bool
   stderrTty : Bool
-  clientPid : Nat
 
 def BuildRequest.fromJson? (j : Json) : Except String BuildRequest := do
   let env ← (← (← j.getObjVal? "env").getObj?).toArray.mapM fun (name, value) => do
@@ -233,7 +237,6 @@ def BuildRequest.fromJson? (j : Json) : Except String BuildRequest := do
     env
     stdoutTty := (j.getObjValAs? Bool "stdoutTty").toOption.getD false
     stderrTty := (j.getObjValAs? Bool "stderrTty").toOption.getD false
-    clientPid := (j.getObjValAs? Nat "clientPid").toOption.getD 0
   }
 
 /-- The `mismatch` frame that names `part`, the part of a `hello` that differs. -/
@@ -242,8 +245,8 @@ def Server.mismatch (st : Server) (part : String) : ByteArray :=
 
 /-- What a client asks for in its `hello`. -/
 inductive Greeting where
-  /-- A build, with the `hello` that gives its key. -/
-  | build (hello : Json)
+  /-- A build. -/
+  | build
   /-- The counts of `lake resident status` (`Server.answerStatus`). -/
   | status
 
@@ -274,9 +277,9 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   if let some part := part? then
     conn.send (st.mismatch part)
     return none
-  let state := if s.phase == .idle then "idle" else "building"
+  let state := s.phase.recordState
   conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
-  return some (if isBuild then .build hello else .status)
+  return some (if isBuild then .build else .status)
 
 /--
 Waits for the build's turn. A client that waits behind a build whose driver runs gets, once, the line
@@ -293,20 +296,13 @@ def Server.awaitTurn (st : Server) (conn : Conn) : IO Unit := do
         let lakeDir := match ← st.kept.get with
           | some k => k.ws.root.lakeDir
           | none => FilePath.mk st.workspace / defaultLakeDir
-        let line := s!"waiting for another Lake process building this workspace to finish \
-          (lock: {lakeDir / "build.lock"})\n"
+        let line := buildLockWaitMessage (buildLockFile lakeDir) ++ "\n"
         discard <| (conn.send (outFrame 2 line.toUTF8)).toBaseIO
       break
     | .freeing => break
     -- The holder of the turn has just taken it, or has sent its `exit` and releases it
     | .idle => IO.sleep 10
   st.turn.lock
-
-/-- Checks the key, and the files of the process's Lake build and workspace that it watches, before
-the build: the part that differs, if any. -/
-def Server.keyCheck (st : Server) (hello : Json) : BaseIO (Option String) := do
-  if (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then return some "key"
-  st.changed?
 
 /-- Makes the process's environment and directory the client's, with `LAKE_RESIDENT_SERVER`. Only
 the thread that runs the build reads them, and no job of an earlier build runs. -/
@@ -361,18 +357,18 @@ def loadFiles (ws : Workspace) (opts : BuildOptions) : BaseIO (Array FilePath) :
             files := files.push entry.path
   return files
 
-/-- The state of each dependency that is a `git` repository. -/
+/-- The state of each dependency that is a `git` repository, each read on a task of its own. -/
 def gitStates (ws : Workspace) : BaseIO (Array GitState) := do
-  let mut states := #[]
-  for pkg in ws.packages do
-    if pkg.wsIdx == 0 then continue
-    let repo : GitRepo := ⟨pkg.dir⟩
-    unless ← repo.gitExists do continue
-    states := states.push {
-      name := pkg.prettyName, dir := pkg.dir, url? := ← repo.getRemoteUrl?
-      head? := ← repo.getHeadRevision?, dirty := ← repo.hasDiff
-    }
-  return states
+  let tasks : Array (Task (Option GitState)) ← ws.packages.filterMapM fun pkg => do
+    if pkg.wsIdx == 0 then return none
+    some <$> BaseIO.asTask (prio := .dedicated) do
+      let repo : GitRepo := ⟨pkg.dir⟩
+      unless ← repo.gitExists do return none
+      return some {
+        name := pkg.prettyName, dir := pkg.dir, url? := ← repo.getRemoteUrl?
+        head? := ← repo.getHeadRevision?, dirty := ← repo.hasDiff
+      }
+  tasks.filterMapM IO.wait
 
 /-- `ws` with the `Lake.Env` of this build, whose fields that the load reads are those of its load. -/
 def withEnv (ws : Workspace) (env : Lake.Env) : Workspace where
@@ -494,7 +490,7 @@ def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
   st.watched.set (← snapshot st.watchedFiles)
   st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now})
-  discard <| (st.writeRecord "idle" now (waitSha256 := true)).toBaseIO
+  discard <| (st.writeRecord .idle now (waitSha256 := true)).toBaseIO
 
 /-- The number of entries of `store`. -/
 def storeSize (store : BuildStore) : Nat :=
@@ -566,13 +562,13 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
       ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
 
 /-- Serves one build, whose turn this connection holds. -/
-def Server.serveBuild (st : Server) (conn : Conn) (hello : Json) : IO Unit := do
+def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
   -- No build runs on stores that an earlier build's `endBuild` could not empty
   unless (← st.held.atomically get).stores.isEmpty do
     conn.send (st.mismatch "exiting")
     return
   let some h ← st.handling conn | return
-  if let some part ← st.keyCheck hello then
+  if let some part ← st.changed? then
     conn.send (st.mismatch part)
     st.status.atomically (modify fun s => {s with exitRequested := true})
     return
@@ -595,13 +591,13 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     st.leave
     discard <| (st.answerStatus conn).toBaseIO
     return
-  | .ok (some (.build hello)) =>
+  | .ok (some .build) =>
     try
       st.awaitTurn conn
       try
         st.status.atomically (modify fun s => {s with phase := .building})
-        st.writeRecord "building" 0
-        st.serveBuild conn hello
+        st.writeRecord .building 0
+        st.serveBuild conn
       finally
         if (← st.status.atomically get).phase != .idle then st.endBuild
         st.turn.unlock
@@ -690,7 +686,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
-  st.writeRecord "idle" now
+  st.writeRecord .idle now
   discard <| IO.asTask (prio := .dedicated) st.timerLoop
   st.acceptLoop listener
   return 0

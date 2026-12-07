@@ -51,6 +51,10 @@ public def wallMs : BaseIO Nat := do
 public def envNat? (name : String) : BaseIO (Option Nat) := do
   return (← IO.getEnv name).bind (·.trimAscii.toNat?)
 
+/-- The variable `name` as a path; `none` where it is unset or empty. -/
+public def envPath? (name : String) : BaseIO (Option FilePath) := do
+  return ((← IO.getEnv name).filter (!·.isEmpty)).map FilePath.mk
+
 /-- The default pod-wide root when `LAKE_RESIDENT_POD_DIR` is unset: `/tmp/lake-resident-<uid>`. -/
 public def defaultPodRoot : BaseIO FilePath := do
   match ← Std.Internal.UV.System.osGetPasswd.toBaseIO with
@@ -63,8 +67,7 @@ The one pod-wide root for `pod.lock` and `pod/<id>.json`: `LAKE_RESIDENT_POD_DIR
 `TMPDIR` say. Every reader and writer of the pod lock and pod records uses this.
 -/
 public def podRoot : BaseIO FilePath := do
-  if let some dir ← IO.getEnv "LAKE_RESIDENT_POD_DIR" then
-    unless dir.isEmpty do return FilePath.mk dir
+  if let some dir ← envPath? "LAKE_RESIDENT_POD_DIR" then return dir
   defaultPodRoot
 
 public def podLockFile (root : FilePath) : FilePath := root / "pod.lock"
@@ -72,8 +75,7 @@ public def podRecordFile (root : FilePath) (id : String) : FilePath := root / "p
 
 /-- The directory when `LAKE_RESIDENT_DIR` is unset: `$XDG_RUNTIME_DIR/lake-resident`, else `defaultPodRoot`. -/
 public def defaultDir : BaseIO FilePath := do
-  if let some run ← IO.getEnv "XDG_RUNTIME_DIR" then
-    unless run.isEmpty do return FilePath.mk run / "lake-resident"
+  if let some run ← envPath? "XDG_RUNTIME_DIR" then return run / "lake-resident"
   defaultPodRoot
 
 /-- The settings of the resident process (each a `LAKE_RESIDENT*` variable; unset means the default). -/
@@ -98,10 +100,14 @@ public structure Settings where
 public def defaultIdleSecs : Nat := 1800
 public def defaultPodMax : Nat := 1
 public def defaultStartTimeoutSecs : Nat := 10
+public def defaultStartDelayMs : Nat := 0
+public def defaultGuardPercent : Nat := 75
+public def defaultMemoryMargin : Nat := 1073741824
+public def defaultMeminfo : FilePath := "/proc/meminfo"
 
 public def Settings.read : BaseIO Settings := do
-  let dir ← match ← IO.getEnv "LAKE_RESIDENT_DIR" with
-    | some dir => if dir.isEmpty then defaultDir else pure (FilePath.mk dir)
+  let dir ← match ← envPath? "LAKE_RESIDENT_DIR" with
+    | some dir => pure dir
     | none => defaultDir
   return {
     on := (← IO.getEnv "LAKE_RESIDENT") != some "0"
@@ -109,9 +115,9 @@ public def Settings.read : BaseIO Settings := do
     dir
     idleSecs := (← envNat? "LAKE_RESIDENT_IDLE").getD defaultIdleSecs
     podMax := max 1 ((← envNat? "LAKE_RESIDENT_POD_MAX").getD defaultPodMax)
-    log? := (← IO.getEnv "LAKE_RESIDENT_LOG").filter (!·.isEmpty) |>.map FilePath.mk
+    log? := ← envPath? "LAKE_RESIDENT_LOG"
     startTimeoutSecs := (← envNat? "LAKE_RESIDENT_START_TIMEOUT").getD defaultStartTimeoutSecs
-    startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD 0
+    startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD defaultStartDelayMs
   }
 
 /-- The cgroup v1 file of the memory limit, which Legion's memory guard reads. -/
@@ -142,9 +148,7 @@ limit and directory show the values that a client uses: the limit as it reads it
 of the directory. Reading them creates nothing and starts no process.
 -/
 public def configLines : BaseIO (Array String) := do
-  let dir ← match ← IO.getEnv "LAKE_RESIDENT_DIR" with
-    | some dir => pure (FilePath.mk dir)
-    | none => defaultDir
+  let settings ← Settings.read
   let memLimit := if (← cgroupV1Limit.pathExists) then cgroupV1Limit else cgroupV2Limit
   let defaults : Array (String × String) := #[
     ("LAKE_RESIDENT", "1"),
@@ -153,26 +157,35 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_POD_MAX", toString defaultPodMax),
     ("LAKE_RESIDENT_POD_DIR", (← defaultPodRoot).toString),
     ("LAKE_RESIDENT_MEMORY_SHARE", ""),
-    ("LAKE_RESIDENT_GUARD_PERCENT", "75"),
-    ("LAKE_RESIDENT_MEMORY_MARGIN", "1073741824"),
-    ("LAKE_RESIDENT_MEMINFO", "/proc/meminfo"),
+    ("LAKE_RESIDENT_GUARD_PERCENT", toString defaultGuardPercent),
+    ("LAKE_RESIDENT_MEMORY_MARGIN", toString defaultMemoryMargin),
+    ("LAKE_RESIDENT_MEMINFO", defaultMeminfo.toString),
     ("LAKE_RESIDENT_MEMLIMIT", memLimit.toString),
-    ("LAKE_RESIDENT_LOG", (dir / "clients.log").toString),
+    ("LAKE_RESIDENT_LOG", (settings.dir / "clients.log").toString),
     ("LAKE_RESIDENT_START_TIMEOUT", toString defaultStartTimeoutSecs),
-    ("LAKE_RESIDENT_START_DELAY_MS", "0"),
+    ("LAKE_RESIDENT_START_DELAY_MS", toString defaultStartDelayMs),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", "")
   ]
-  let podMax := (← Settings.read).podMax
   let pod ← podRoot
   let podDir := ((← realPathOf? pod).getD pod).toString
   defaults.mapM fun (name, dflt) => do
     let some value ← IO.getEnv name | return s!"{name}={dflt} (default)"
     let value :=
-      if name == "LAKE_RESIDENT_POD_MAX" then toString podMax
+      if name == "LAKE_RESIDENT_POD_MAX" then toString settings.podMax
       else if name == "LAKE_RESIDENT_POD_DIR" then podDir
       else value
     return s!"{name}={value} (environment)"
+
+/-- The rights of a private directory: mode `0700`. -/
+def privateDirRights : IO.FileRight := {user := {read := true, write := true, execution := true}}
+
+/-- Creates the directory `dir` with mode `0700` where it does not exist; `false` where that fails. -/
+def ensurePrivateDir (dir : FilePath) : BaseIO Bool := do
+  unless ← dir.isDir do
+    if (← (IO.FS.createDirAll dir).toBaseIO) matches .error _ then return false
+    discard <| (IO.setAccessRights dir privateDirRights).toBaseIO
+  return true
 
 /--
 The real path of the directory `dir`, created with mode `0700` where it does not exist, where it lies
@@ -181,9 +194,7 @@ under `sandboxTmpfsRoots`; `none` where it does not (the process is then off for
 public def resolveDir (dir : FilePath) : BaseIO (Option FilePath) := do
   let some path ← realPathOf? dir | return none
   unless isCovered path do return none
-  unless ← path.isDir do
-    if (← (IO.FS.createDirAll path).toBaseIO) matches .error _ then return none
-    discard <| (IO.setAccessRights path {user := {read := true, write := true, execution := true}}).toBaseIO
+  unless ← ensurePrivateDir path do return none
   return some path
 
 /--
@@ -192,10 +203,7 @@ it lies under `sandboxTmpfsRoots`; `none` where it does not.
 -/
 public def resolvePodRoot : BaseIO (Option FilePath) := do
   let some root ← resolveDir (← podRoot) | return none
-  let reg := root / "pod"
-  unless ← reg.isDir do
-    if (← (IO.FS.createDirAll reg).toBaseIO) matches .error _ then return none
-    discard <| (IO.setAccessRights reg {user := {read := true, write := true, execution := true}}).toBaseIO
+  unless ← ensurePrivateDir (root / "pod") do return none
   return some root
 
 /--
@@ -222,11 +230,10 @@ public def secretRoot : BaseIO FilePath :=
 
 /-- Creates `/tmp/lake-resident-<uid>` and `/tmp/lake-resident-<uid>/secrets` (mode `0700`) where missing. -/
 public def ensureSecretRoot : IO FilePath := do
-  let base ← defaultPodRoot
-  let root := base / "secrets"
-  for d in [base, root] do
-    unless ← d.isDir do IO.FS.createDirAll d
-    discard <| (IO.setAccessRights d {user := {read := true, write := true, execution := true}}).toBaseIO
+  let root ← secretRoot
+  for d in [← defaultPodRoot, root] do
+    IO.FS.createDirAll d
+    discard <| (IO.setAccessRights d privateDirRights).toBaseIO
   return root
 
 public def secretFile (root : FilePath) (id : String) : FilePath := root / id
@@ -257,7 +264,7 @@ public structure Record where
   lakeBuild : Array LakeBuildFile
   /-- `0` until the process listens. -/
   port : Nat
-  /-- `starting` (until its admission), `idle`, `building` or `exiting`. -/
+  /-- `starting` (until its admission), `idle` or `building`. -/
   state : String
   /-- The end of the last build, by the monotonic clock (milliseconds). -/
   idleSince : Nat
@@ -305,10 +312,14 @@ public def Record.fromJson? (j : Json) : Except String Record := do
 public def writeRecord (pfx : FilePath) (json : Json) : IO Unit :=
   writeFileAtomic (recordFile pfx) json.compress
 
+/-- The JSON of `file`; `none` where it is missing or does not parse. -/
+def readJson? (file : FilePath) : BaseIO (Option Json) := do
+  let .ok text ← (IO.FS.readFile file).toBaseIO | return none
+  return (Json.parse text).toOption
+
 /-- Reads the record of `pfx`; `none` where it is missing or does not parse. -/
 public def readRecord? (pfx : FilePath) : BaseIO (Option Record) := do
-  let .ok text ← (IO.FS.readFile (recordFile pfx)).toBaseIO | return none
-  let .ok json := Json.parse text | return none
+  let some json ← readJson? (recordFile pfx) | return none
   return (Record.fromJson? json).toOption
 
 /-- Whether `s` is an id: 32 lower-case hexadecimal digits. -/
@@ -395,24 +406,26 @@ public def serveProcs (id : String) : BaseIO (Array Nat) := do
     if runsServe id (text.splitOn nul) then pids := pids.push pid
   return pids
 
+/-- Runs `check` every `step` milliseconds until it gives a value, for up to `ms` milliseconds. -/
+public def pollFor (ms step : Nat) (check : BaseIO (Option α)) : BaseIO (Option α) := do
+  let deadline := (← IO.monoMsNow) + ms
+  repeat
+    if let some a ← check then return some a
+    if (← IO.monoMsNow) ≥ deadline then return none
+    IO.sleep step.toUInt32
+  return none
+
 /-- Waits up to `ms` milliseconds until the process `pid` with start time `startTime` is gone (reaped). -/
 public def waitGone (pid startTime ms : Nat) : BaseIO Bool := do
-  let deadline := (← IO.monoMsNow) + ms
-  repeat
-    unless ← existsAs pid startTime do return true
-    if (← IO.monoMsNow) ≥ deadline then return false
-    IO.sleep 20
-  return false
+  let gone ← pollFor ms 20 do
+    return if (← existsAs pid startTime) then none else some ()
+  return gone.isSome
 
 /-- Waits up to `ms` milliseconds for the exit status that the shell of the process `pfx` writes. -/
-public def waitExitStatus (pfx : FilePath) (ms : Nat) : BaseIO (Option Nat) := do
-  let deadline := (← IO.monoMsNow) + ms
-  repeat
-    if let .ok text ← (IO.FS.readFile (exitFile pfx)).toBaseIO then
-      if let some status := text.trimAscii.toNat? then return some status
-    if (← IO.monoMsNow) ≥ deadline then return none
-    IO.sleep 20
-  return none
+public def waitExitStatus (pfx : FilePath) (ms : Nat) : BaseIO (Option Nat) :=
+  pollFor ms 20 do
+    let .ok text ← (IO.FS.readFile (exitFile pfx)).toBaseIO | return none
+    return text.trimAscii.toNat?
 
 /-- Whether a process holds the lock `<id>.lock` of `pfx`. -/
 public def lockHeld (pfx : FilePath) : BaseIO Bool := do
@@ -503,8 +516,7 @@ public def removePodRecord (root : FilePath) (id : String) : BaseIO Unit :=
 
 /-- Reads the pod-wide record of `id` in `root`; `none` where it is missing or does not parse. -/
 public def readPodRecord? (root : FilePath) (id : String) : BaseIO (Option PodRecord) := do
-  let .ok text ← (IO.FS.readFile (podRecordFile root id)).toBaseIO | return none
-  let .ok json := Json.parse text | return none
+  let some json ← readJson? (podRecordFile root id) | return none
   return (PodRecord.fromJson? json).toOption
 
 /--
@@ -513,8 +525,7 @@ and a `startTime` of its own a process that runs: the entry of a Lake build that
 record into the registry.
 -/
 public def foreignEntryRuns (root : FilePath) (id : String) : BaseIO Bool := do
-  let .ok text ← (IO.FS.readFile (podRecordFile root id)).toBaseIO | return false
-  let .ok json := Json.parse text | return false
+  let some json ← readJson? (podRecordFile root id) | return false
   let .ok proc := ProcId.fromJson? json | return false
   proc.runs
 
@@ -617,7 +628,7 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("at", Lean.toJson l.atMs), ("clientPid", Lean.toJson l.clientPid), ("workspace", Json.str l.workspace),
     ("args", Json.arr (l.args.toArray.map Json.str)), ("handled", Json.str l.handled),
     ("builderPid", Lean.toJson l.builderPid),
-    ("reason", match l.reason? with | some r => Json.str r | none => Json.null),
+    ("reason", Lean.toJson l.reason?),
     ("newProcess", Lean.toJson l.newProcess), ("reloaded", Lean.toJson l.reloaded),
     ("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)
   ]

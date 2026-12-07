@@ -43,6 +43,8 @@ structure Run where
   settings : Settings
   /-- The directory, once resolved: its `clients.log` is the default log. -/
   dir? : Option FilePath := none
+  /-- This process's start time (field 22 of `/proc/<pid>/stat`), once read. -/
+  startTime? : Option Nat := none
   atMs : Nat
   started : Nat
   pid : Nat
@@ -60,10 +62,9 @@ def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option 
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
 def Run.writeStart (r : Run) (builderPid : Nat) (newProcess : Bool) : BaseIO Unit := do
-  let clientStartTime := ((← procInfo? r.pid).map (·.startTime)).getD 0
   appendLogLine (r.settings.logFile r.dir?) <| Json.mkObj [
     ("phase", Json.str "start"), ("at", Lean.toJson (← wallMs)), ("clientPid", Lean.toJson r.pid),
-    ("clientStartTime", Lean.toJson clientStartTime),
+    ("clientStartTime", Lean.toJson (r.startTime?.getD 0)),
     ("workspace", Json.str r.workspace), ("args", Json.arr (r.args.toArray.map Json.str)),
     ("handled", Json.str "resident"), ("builderPid", Lean.toJson builderPid),
     ("newProcess", Lean.toJson newProcess)
@@ -222,12 +223,9 @@ def retire (root : FilePath) (e : PodRecord) (sig? : Option String) : IO PodReco
 
 /-- Waits up to `ms` milliseconds until every process of entry `e` has exited (`PodRecord.gone`). -/
 def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
-  let deadline := (← IO.monoMsNow) + ms
-  repeat
-    if ← e.gone then return true
-    if (← IO.monoMsNow) ≥ deadline then return false
-    IO.sleep 50
-  return false
+  let gone ← pollFor ms 50 do
+    return if (← e.gone) then some () else none
+  return gone.isSome
 
 /--
 Whether entry `e`, whose processes have not exited, builds nothing, at two looks at its private
@@ -442,14 +440,14 @@ registry under `pod.lock`, the checks that a process is alive, the key, the conn
 handshake through `welcome`. `.here reason` where the client builds as today.
 -/
 def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route := do
-  let some dir ← resolveDir settings.dir | return .here "dir-not-covered"
+  let some dir := run.dir? | return .here "dir-not-covered"
   let some pdir ← resolvePodRoot | return .here "dir-not-covered"
   let env ← Std.Internal.UV.System.osEnviron
   let key ← readKey env opts.wsDir opts.lakeEnv.lean.sysroot
-  let some me ← procInfo? run.pid | return .here "unreachable"
+  let some startTime := run.startTime? | return .here "unreachable"
   let ctx : Ctx := {
     settings, dir, podRoot := pdir, secretRoot := ← secretRoot, workspace := run.workspace, key, keyHash := key.hash
-    lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime := me.startTime}
+    lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime}
     exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.lakeEnv.pushShell
   }
   for _ in [0:16] do
@@ -481,7 +479,7 @@ def nextFrame (conn : Conn) : IO (Option (UInt8 × ByteArray)) :=
 /-- How the build ended for the client. -/
 inductive Ended
   /-- The `exit` frame. -/
-  | exit (status : Nat) (reloaded : Bool)
+  | exit (status : Nat)
   /-- The process refused the build after its `hello`: it is to exit. -/
   | mismatch
   /-- The connection ended with no `exit`: the process died, with the status its shell recorded. -/
@@ -508,7 +506,7 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
       let status := (json.getObjValAs? Nat "exit").toOption.getD 1
       let reloaded := (json.getObjValAs? Bool "reloaded").toOption.getD false
       run.write "resident" pid none status newProcess reloaded
-      return .exit status reloaded
+      return .exit status
     else if type == Frame.mismatch then
       return .mismatch
     else
@@ -544,7 +542,8 @@ public def client (args : List String) (opts? : Except String BuildOptions) (bui
   unless settings.on do return ← run.buildHere "off" buildHere
   if (← IO.getEnv "LAKE_RESIDENT_SERVER").isSome then return ← run.buildHere "inside-resident" buildHere
   let .ok opts := opts? | run.buildHere "unreachable" buildHere
-  let run := {run with dir? := ← resolveDir settings.dir}
+  let run := {run with
+    dir? := ← resolveDir settings.dir, startTime? := (← procInfo? run.pid).map (·.startTime)}
   for _ in [0:3] do
     match ← (connect settings opts run).toBaseIO with
     | .error _ => return ← run.buildHere "unreachable" buildHere
@@ -555,7 +554,7 @@ public def client (args : List String) (opts? : Except String BuildOptions) (bui
         discard <| waitGone pid startTime 2000
         continue
       match ← (reply conn run pid pfx newProcess).toBaseIO with
-      | .ok (.exit status ..) => return status.toUInt32
+      | .ok (.exit status) => return status.toUInt32
       | .ok (.died status) =>
         reraise status
         return status.toUInt32

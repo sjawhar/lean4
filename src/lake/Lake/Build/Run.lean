@@ -667,6 +667,14 @@ def finalizeBuild
     else
       throw (IO.userError e)
 
+/-- The workspace build lock of the workspace whose Lake directory is `lakeDir`. -/
+public def buildLockFile (lakeDir : FilePath) : FilePath :=
+  lakeDir / "build.lock"
+
+/-- What Lake prints while it waits for the workspace build lock `lockFile`. -/
+public def buildLockWaitMessage (lockFile : FilePath) : String :=
+  s!"waiting for another Lake process building this workspace to finish (lock: {lockFile})"
+
 /--
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
@@ -682,7 +690,7 @@ and each promotion to the build service.
 public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
   if (← isBuildLockDisabled) then
     return ← act
-  let lockFile := ws.root.lakeDir / "build.lock"
+  let lockFile := buildLockFile ws.root.lakeDir
   let h? ← try
     IO.FS.createDirAll ws.root.lakeDir
     pure (some (← IO.FS.Handle.mk lockFile .append))
@@ -691,8 +699,7 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     pure none
   let some h := h? | act
   unless (← h.tryLock) do
-    IO.eprintln s!"waiting for another Lake process building this workspace to finish \
-      (lock: {lockFile})"
+    IO.eprintln (buildLockWaitMessage lockFile)
     h.lock
   h.setInheritable true
   buildLockHandle.set (some h)
