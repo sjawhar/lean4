@@ -4,6 +4,9 @@ defaultTargets = ["Lake", "lake"]
 
 [[lean_lib]]
 name = "Lake"
+# Every module of Lake, as a toolchain's `libLake_shared` holds them, so that a test file run with `lean --run` can
+# call Lake's native code (`lake_plugin` in tests/common.sh)
+roots = ["Lake", "Lake.All"]
 defaultFacets = ["shared"]
 # `Lake.Check` links the export parser, which lives beside `src/lake`
 needs = ["LeanExport"]

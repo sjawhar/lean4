@@ -120,8 +120,10 @@ partial def awaitExit {cfg : IO.Process.StdioConfig} (child : IO.Process.Child c
     awaitExit child deadline
 
 /-- How many requests wait for their answer with a build worker lent to the task pool, at once
-(see `call`): as many as the read broker lends for reads and a slot wait lends (`maxLentSlotWaits`),
-so that a build whose jobs are all in a daemon round trip cannot take an unbounded number of threads. -/
+(see `call`): as many as the read broker lends for reads and a blocking slot wait lends
+(`maxLentSlotWaits`), so that a build whose blocking waits are all in a daemon round trip cannot take
+an unbounded number of threads. A job that waits on `callTask`'s answer holds no worker and is not
+counted. -/
 def maxLentCalls : Nat := 1024
 
 /-- How many requests wait with their worker lent (see `call`). -/
@@ -329,17 +331,17 @@ public def killBridge : BaseIO Unit :=
       reap conn.child
     set (none : Option Conn)
 
-/-- Sends one request and waits for its answer, lending this build's worker to the task pool while
-the daemon answers — by the base's one rule `Lake.lendingWorkers`, the same bounded `IO.wait`/
-`IO.waitAny` path a broker read (`ReadBroker.send`) and a slot wait (`takeBuildSlot`) use. Without
-it, a job blocked on a round trip would keep a worker from compiling the modules whose results are
-already in; only `maxLentCalls` requests lend at once, the rest wait holding their worker. -/
-public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO (Except Error Json) := do
+/-- Writes one request on this process's connection, started (with its `hello`) if there is none, and
+returns the task of its answer without waiting for it: the task holds what `call` returns. A request
+that is written sets `Lake.lendingWorkers`, from which on the build's blocking waits lend their
+workers. A request that could not be written is a finished task holding why. -/
+public def callTask (cfg : ClientConfig) (method : String) (params : Json) :
+    BaseIO (Task (Except Error Json)) := do
   let conn ← match ← getConn cfg with
     | .ok c => pure c
-    | .error e => return .error e
+    | .error e => return .pure (.error e)
   if let some why ← cfg.admit conn.hello then
-    return .error {code := .unavailable, message := why}
+    return .pure (.error {code := .unavailable, message := why})
   let id ← conn.nextId.modifyGet fun n => (n, n + 1)
   let promise ← IO.Promise.new
   conn.pending.atomically (modify (·.insert id promise))
@@ -349,14 +351,26 @@ public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO 
         | throw (IO.userError "the bridge is closed")
       h.putStrLn line; h.flush).toBaseIO then
     conn.pending.atomically (modify (·.erase id))
-    return .error {code := .unavailable, message := s!"writing to the lean-remote bridge: {e}"}
+    return .pure (.error {code := .unavailable, message := s!"writing to the lean-remote bridge: {e}"})
   lendingWorkers.set true
+  return promise.resultD <|
+    .error {code := .unavailable, message := "the lean-remote bridge dropped the request"}
+
+/-- Sends one request and waits for its answer on this thread: the blocking form of `callTask`, whose
+answer a job can wait for holding no worker instead. While the daemon answers, it lends this build's
+worker to the task pool — by the base's one rule `Lake.lendingWorkers`, the same bounded `IO.wait`/
+`IO.waitAny` path a broker read (`ReadBroker.send`) and a blocking slot wait (`takeBuildSlot`) use.
+Without it, a job blocked on a round trip would keep a worker from compiling the modules whose
+results are already in; only `maxLentCalls` requests lend at once, the rest wait holding their
+worker. -/
+public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO (Except Error Json) := do
+  let answer ← callTask cfg method params
+  if ← IO.hasFinished answer then return answer.get
   let borrow ← waiters.modifyGet fun n => if n < maxLentCalls then (true, n + 1) else (false, n)
-  let r? ← if borrow then
-      (try IO.wait promise.result? finally waiters.modify (· - 1))
-    else
-      IO.waitAny [promise.result?]
-  return r?.getD (.error {code := .unavailable, message := "the lean-remote bridge dropped the request"})
+  if borrow then
+    try IO.wait answer finally waiters.modify (· - 1)
+  else
+    IO.waitAny [answer]
 
 /-! ## Typed results (contract C5.1) -/
 

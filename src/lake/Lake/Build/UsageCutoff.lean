@@ -315,32 +315,44 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
 
 end UsageLayout
 
-/-- The parts of a module's `.usage` that its importers' checks read (`importUsage?`), which its `.usekey` carries
-(`UsekeySidecar.importer`): a `UsageSidecar` without the lists only the module's own checks read. -/
+/-- The fields of a module's `.usage` that only some checks of its importers read (`UsageImport.body`): the body of
+its importers' binding of it (`UsageImport`). -/
+public structure UsageImportBody where
+  own : NameMap ModuleUsage.Digest
+  provides : Array Name × Array Name
+  indirect : Array Name
+  /-- `Lean.ModuleUsage.providedIds provides`, computed when a dependent's `UsageSidecar.resolvedUnchanged` first
+  asks about the module, at most once per body: every holder of the binding shares its body. -/
+  providedIds : Thunk (Array (ModuleUsage.Digest × UInt8))
+  /-- `Lean.ModuleUsage.resolvedId` of each name of `indirect`, computed once per body as `providedIds` is. -/
+  indirectIds : Thunk (Array ModuleUsage.Digest)
+  /-- The low 32 bits of the `Name.hash` of each kernel constant of `provides`, in its order, computed once per body as
+  `providedIds` is: scalars, so that `UsageSidecar.kernelDisjoint` scans them without following a pointer each. -/
+  kernelLows : Thunk (Array UInt32)
+  specKeys : Array (ModuleUsage.Digest × Name)
+
+/--
+The parts of a module's `.usage` that its importers' checks read (`importUsage?`), which its `.usekey` carries
+(`UsekeySidecar.importer`): a `UsageSidecar` without the lists only the module's own checks read. A binding holds the
+head, which the checks read directly, and its body (`UsageImportBody`) as `deferred`, which only `UsageImport.body`
+reads. The build keeps a `.usekey`'s binding with the bytes of the key in the place of its body
+(`SidecarKept UsekeySidecar`), and parses them the first time a check reads the body (`UsekeySidecar.bodyOfBytes`).
+-/
 public structure UsageImport where
   moduleDigest : ModuleUsage.Digest
   closure : ModuleUsage.Digest
   /-- Each direct import's `closure` as the module's compile imported it (`UsageSidecar.importedClosures`):
   `closureEdgesCurrent` compares them with the imports' current ones. -/
   importedClosures : Array (Name × ModuleUsage.Digest)
-  own : NameMap ModuleUsage.Digest
   providesDigest : ModuleUsage.Digest
-  provides : Array Name × Array Name
-  indirect : Array Name
-  /-- `Lean.ModuleUsage.providedIds provides`, computed when a dependent's `UsageSidecar.resolvedUnchanged` first
-  asks about the module, at most once per parse: every importer shares the parse the build's sidecar cache keeps. -/
-  providedIds : Thunk (Array (ModuleUsage.Digest × UInt8))
-  /-- `Lean.ModuleUsage.resolvedId` of each name of `indirect`, computed once per parse as `providedIds` is. -/
-  indirectIds : Thunk (Array ModuleUsage.Digest)
-  /-- The low 32 bits of the `Name.hash` of each kernel constant of `provides`, in its order, computed once per parse as
-  `providedIds` is: scalars, so that `UsageSidecar.kernelDisjoint` scans them without following a pointer each. -/
-  kernelLows : Thunk (Array UInt32)
-  specKeys : Array (ModuleUsage.Digest × Name)
+  /-- The body, or why it does not parse. Read only by `UsageImport.body` and `UsekeySidecar.bodyOfBytes`. -/
+  deferred : Thunk (Except String UsageImportBody)
   deriving TypeName
 
 /-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
-holds them under the same names and in the same form. Its names share their prefixes (`intern`): the build keeps the
-parse (`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
+holds them under the same names and in the same form, with the body parsed (`deferred` evaluated). Its names share
+their prefixes (`intern`): the build keeps a module-system file's parse (`BuildContext.sidecarCache`) and the body of
+a key that a check read (`UsekeySidecar.bodyOfBytes`), and the names of a module have long prefixes in common. -/
 instance : FromJson UsageImport where
   fromJson? j := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
@@ -361,12 +373,29 @@ instance : FromJson UsageImport where
       let importedClosures ← importedClosures.mapM fun (n, d) => return (← intern n.name, d)
       return ((kernel, exported), own, indirect, specKeys, importedClosures)
     let (provides, own, indirect, specKeys, importedClosures) := interned.run' {}
-    return {
-      moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys
+    let body : UsageImportBody := {
+      own, provides, indirect, specKeys
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
     }
+    return { moduleDigest, closure, importedClosures, providesDigest, deferred := .pure (.ok body) }
+
+/-- Whether the checks log which closure records they took and which bodies they read (`UsageImport.body`): with
+`LAKE_USAGE_CUTOFF_TRACE` (`Lake.Env.logUsageCutoffRecords`) and `-v` only, for the usage-cutoff tests, which match
+these lines. -/
+public def logsUsageCutoffRecords : JobM Bool :=
+  return (← getLakeEnv).logUsageCutoffRecords && (← getIsVerbose)
+
+/-- The body of the binding `imp`, which a key's binding that the build keeps parses from the key's bytes the first
+time a check reads it (`UsekeySidecar.bodyOfBytes`). Fails if it does not parse. With the checks' trace
+(`logsUsageCutoffRecords`), logs `usage cutoff: body <moduleDigest>` at each call, so the distinct digests of these
+lines are the importees whose body a check read. -/
+public def UsageImport.body (imp : UsageImport) : JobM UsageImportBody := do
+  if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: body {imp.moduleDigest.hex}"
+  match imp.deferred.get with
+  | .ok body => pure body
+  | .error e => error s!"usage cutoff: the body of an importee's usage record does not parse: {e}"
 
 /-- The `importer` object of the module's `.usekey` (`UsekeySidecar.importer`): `u`'s fields that `UsageImport`
 reads, in the form the `.usage` holds them. -/
@@ -498,11 +527,37 @@ def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar
   | none => parseUsageSidecar.parse UsageSidecar ModuleUsage.usageVersion bytes
 
 /--
+The body of the importer of the `.usekey` whose bytes are `bytes`, parsed as the first read of the key parsed it
+(`parseUsageSidecar.parse`), or why it does not parse: what the build's binding of a key gives
+(`SidecarKept UsekeySidecar`) the first time a check reads its body (`UsageImport.body`). Not inlined, so that a heap
+profile names the bodies that checks read.
+-/
+@[noinline] def UsekeySidecar.bodyOfBytes (bytes : ByteArray) : Except String UsageImportBody := do
+  let some key ← parseUsageSidecar.parse UsekeySidecar usekeyVersion bytes
+    | throw s!"not a usage key of format version {usekeyVersion}"
+  key.importer.deferred.get
+
+/-- What the build keeps (`readUsageSidecarStamped`) of a usage-cutoff record that it parsed from `bytes`. -/
+class SidecarKept (α : Type) where
+  keep : α → ByteArray → α
+
+/-- A key's importer keeps its head and, in the place of its body, the key's bytes, which it parses again only when a
+check reads the body (`UsekeySidecar.bodyOfBytes`): checks read the head of most keys, and their body seldom. -/
+instance : SidecarKept UsekeySidecar where
+  keep key bytes :=
+    { key with importer := { key.importer with deferred := .mk fun _ => UsekeySidecar.bodyOfBytes bytes } }
+
+/-- A module-system file's `.usage` keeps its parse: its bytes hold the module's whole usage record. -/
+instance : SidecarKept UsageImport where
+  keep imp _ := imp
+
+/--
 Reads a usage-cutoff sidecar, as `readUsageSidecar` does, with the stamp of the file its value stands for: the file's
 current stamp when the build's parse is reused, else the stamp of the read if it stands for the bytes
-(`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand.
+(`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand. A read
+that parses the bytes keeps of the parse what `SidecarKept` keeps, and returns the value it keeps.
 -/
-def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [SidecarKept α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α × Option ModuleUsage.FileStamp) := do
   if let some (digest, cached, stamp) ← stampedSidecar? path then
     if expected?.any (· != digest) then return (none, none)
@@ -517,8 +572,9 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : N
         modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, cached))
         return (some value, stamp?)
     let some value ← parseUsageSidecar α version path bytes | return (none, stamp?)
-    modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk value))
-    return (some value, stamp?)
+    let kept := SidecarKept.keep value bytes
+    modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk kept))
+    return (some kept, stamp?)
 
 /--
 Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version
@@ -527,7 +583,7 @@ from). If it exists but is not valid, logs a warning and returns `none`, so the 
 the build's parse of the same contents (`BuildContext.sidecarCache`), without reading the file while its stamp is the
 one recorded with that parse.
 -/
-def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecar (α : Type) [FromJson α] [TypeName α] [SidecarKept α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
 
@@ -898,11 +954,6 @@ def parallelMap (xs : Array α) (f : α → BaseIO β) : JobM (Array β) := do
     out := out ++ (← IO.wait chunk)
   return out
 
-/-- Whether the checks log which closure records they took: with `LAKE_USAGE_CUTOFF_TRACE`
-(`Lake.Env.logUsageCutoffRecords`) and `-v` only, for the usage-cutoff tests, which match these lines. -/
-public def logsUsageCutoffRecords : JobM Bool :=
-  return (← getLakeEnv).logUsageCutoffRecords && (← getIsVerbose)
-
 /-- The build's reads of closures (`BuildContext.usageFacts`) as they are now: a pass of a decision takes one snapshot
 and looks its records up in it without a lock. -/
 public def usageFactsSnapshot [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] : m UsageFacts := do
@@ -1087,7 +1138,8 @@ What a build first read of an imported module's sidecars (`readImportSidecars`),
 under the module's `.usage`. Every importer-side read without `kept` fills it, if it is empty: `importUsage?`, in any
 module's check or `Module.writeUsekey`, and the usage index's pre-filter (`usagePrefilter`). A module's reads of its
 own sidecars do not. In a build no other process writes to, an importee's view is what every check of the build reads
-of it, since a module is checked after its whole closure is done, and built at most once per build.
+of it, since a module is checked after its whole closure is done, and built at most once per build. A view holds the
+binding that the read kept (`SidecarKept`).
 -/
 structure UsageView where
   read? : Option (Option ModuleUsage.Digest × UsageImport)
@@ -1403,7 +1455,7 @@ def KeyedBindings.now (b : KeyedBindings) (hashes : ContentHashes) (e : ClosureE
 
 /--
 `Lean.ModuleUsage.specProviders` of the specialization-cache keys a module looked up (`lookups`, the first components
-of `UsageSidecar.specLookups`) over the keys (`UsageImport.specKeys`) of its closure's non-module workspace modules,
+of `UsageSidecar.specLookups`) over the keys (`UsageImportBody.specKeys`) of its closure's non-module workspace modules,
 which `specKeys? m` gives, or `none` if it gives none for one.
 -/
 def specProvidersIn (lookups : Array ModuleUsage.Digest) (importArts : NameMap ImportArtifacts)
@@ -1433,7 +1485,7 @@ def UsageSidecar.specProvidersUnchanged (usage : UsageSidecar) (hashes : Content
   for e in view.entries do
     if e.keyed?.isNone then continue
     let some (_, imp) ← bound.usage? hashes importArts e | return false
-    modules := modules.push (e.name, imp.specKeys)
+    modules := modules.push (e.name, (← imp.body).specKeys)
   return ModuleUsage.specProviders (usage.specLookups.map (·.1)) modules == usage.specLookups
 
 /-- The direct workspace imports of the module, sorted by `Name.quickLt`, each once. -/
@@ -1631,8 +1683,8 @@ where
 
 /-- A filter of the hashes of `claims` (`UsageSidecar.kernelDisjoint`): the bit `h &&& mask` of its bytes is set for
 each claimed hash `h`, at least 32 bits per claim and at most `2 ^ 32` bits, so that most constants that are not claimed
-are told apart by one bit instead of a lookup, and the low 32 bits of a hash (`UsageImport.kernelLows`) select the same
-bit as the whole hash. -/
+are told apart by one bit instead of a lookup, and the low 32 bits of a hash (`UsageImportBody.kernelLows`) select the
+same bit as the whole hash. -/
 def claimFilter (claims : Std.HashMap UInt64 (Array Name)) : ByteArray × UInt64 := Id.run do
   let bits := min (2 ^ 32) (max 512 (32 * claims.size).nextPowerOfTwo)
   let mut b := ByteArray.emptyWithCapacity (bits / 8)
@@ -1648,15 +1700,15 @@ def claimFilter (claims : Std.HashMap UInt64 (Array Name)) : ByteArray × UInt64
 @[inline] def claimFilterMayHave (f : ByteArray × UInt64) (h : UInt64) : Bool :=
   f.1.get! ((h &&& f.2) >>> 3).toNat &&& ((1 : UInt8) <<< (h &&& 7).toUInt8) != 0
 
-/-- Whether module `k`, bound to `imp`, declares a kernel constant that another module claims (`kernelDisjoint`'s
-`clash`): the claim filter (`claimFilter`) tests the low bits of each constant's hash (`UsageImport.kernelLows`), and
-only a constant it may hold is looked up. -/
+/-- Whether module `k`, whose binding has the body `body`, declares a kernel constant that another module claims
+(`kernelDisjoint`'s `clash`): the claim filter (`claimFilter`) tests the low bits of each constant's hash
+(`UsageImportBody.kernelLows`), and only a constant it may hold is looked up. -/
 def declaresClaimed (filter : ByteArray × UInt64) (claims : Std.HashMap UInt64 (Array Name)) (k : Name)
-    (imp : UsageImport) : Bool := Id.run do
-  let lows := imp.kernelLows.get
+    (body : UsageImportBody) : Bool := Id.run do
+  let lows := body.kernelLows.get
   for i in [0:lows.size] do
     if claimFilterMayHave filter lows[i]!.toUInt64 then
-      if let some n := imp.provides.1[i]? then
+      if let some n := body.provides.1[i]? then
         if claims[n.hash]?.any (·.any (· != k)) then return true
   return false
 
@@ -1738,7 +1790,7 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
   let mut clashes := false
   for (m, imp) in changed do
     let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2)
-    for n in imp.provides.1 do
+    for n in (← imp.body).provides.1 do
       if (declared.binSearch (n, default) (Name.quickLt ·.1 ·.1)).isSome then continue
       if usage.provides.1.binSearchContains n Name.quickLt then clashes := true
       claims := claims.alter n.hash fun ms? => some ((ms?.getD #[]).push m)
@@ -1793,7 +1845,7 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
       modsys := modsys.push (e.name, ← partsDigest (contentHash hashes) parts, parts)
     | some _ =>
       let some (_, imp) ← replayRun (← known.now hashes e) | return false
-      clashes := clashes || declaresClaimed filter claims e.name imp
+      unless clashes || claims.isEmpty do clashes := declaresClaimed filter claims e.name (← imp.body)
     toolchain := toolchain ++ imports
   for r in ← parallelRuns modsys modsysClash do
     let some c ← replayRun r | return false
@@ -1908,8 +1960,9 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
         | none => pure none
     let some table := table? | return false
     let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2.map (·.1))
-    unless table.providerUnchanged m imp.providedIds.get declared do return false
-    if imp.indirectIds.get.any table.entries.contains then return false
+    let body ← imp.body
+    unless table.providerUnchanged m body.providedIds.get declared do return false
+    if body.indirectIds.get.any table.entries.contains then return false
     changed := changed.push (m, imp)
   if changed.isEmpty then return true
   usage.kernelDisjoint presetup hashes importArts changed
@@ -2109,8 +2162,10 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   for (m, consts) in usage.used do
     unless ← inWorkspace m do continue
     let some (_, imp) ← importUsage? hashes importArts m | return .recheck
+    if consts.isEmpty then continue
+    let own := (← imp.body).own
     for (c, d) in consts do
-      unless imp.own.find? c == some d do return .recheck
+      unless own.find? c == some d do return .recheck
   unless (← usage.specProvidersUnchanged hashes importArts) do return .recheck
   -- `resolvedUnchanged` read every workspace module of the closure, so a module importers do not trust is kept
   if (← untrustedClosureModule? hashes importArts).isSome then return .recheck
@@ -2502,8 +2557,9 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
   for (m, consts) in usage.used do
     if (← findModule? m).isNone then continue
     let some (_, imp) ← importee? m | return .usage
+    let own ← if consts.isEmpty then pure {} else (·.own) <$> imp.body
     let (current, same) := consts.foldl (init := (PrefilterUsage.digestsSeed, true)) fun (h, same) (c, d) =>
-      let d? := imp.own.find? c
+      let d? := own.find? c
       (PrefilterUsage.mixDigest h d?, same && d? == some d)
     memo.modify fun s => { s with digests := s.digests.insert (PrefilterUsage.usedKey m consts) current }
     unless same do return .usage
@@ -2514,7 +2570,7 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     unless imp.moduleDigest == digest && keyOlean?.all (· == oleanHash) do return .usage
   unless usage.specLookups.isEmpty do
     let providers ← specProvidersIn (usage.specLookups.map (·.1)) importArts
-      fun m => return (← importee? m).map (·.2.specKeys)
+      fun m => do (← importee? m).mapM fun (_, imp) => (·.specKeys) <$> imp.body
     unless providers == some usage.specLookups do return .usage
   unless (← modsysHash hashes importArts) == key.modsys do return .usage
   return .passed key.olean
