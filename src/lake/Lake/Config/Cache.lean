@@ -575,12 +575,12 @@ def usageIndexFiles (dir : FilePath) (select : String → Bool) : IO (Array (Fil
     | .eq => p.toString < q.toString
 
 /--
-Records a compile in the usage index (`usageIndexDir`): `out`, its outputs entry, with `log`, the log of the compile
-as the cache keeps it (`cachedLog?`), which a lookup that restores the compile replays, as the file `name`, the hash
-of its dependency state (`Module.indexUsage`), with no cache service, so that it resolves only against this cache, and
-`compact?`, if given, as its compact usage record (`usageIndexCompactFile`), written first, so that a lookup that
-finds the entry finds the record too. Each file is written whole under a temporary name and renamed onto its own: a
-reader sees the old complete file or the new one, and two writers of one name write the outputs of compiles of the
+Records a compile in the usage index (`usageIndexDir`): `out`, its outputs entry, with the service record of those
+outputs (`remote?`), if any, and the cached build `log` (`cachedLog?`), which a restore replays. The entry's `name`
+is the hash of its dependency state (`Module.indexUsage`). It names no cache service, so it resolves only against
+this cache. `compact?`, if given, is its compact usage record (`usageIndexCompactFile`), written first so a lookup
+that finds the entry finds the record too. Each file is written under a temporary name and renamed onto its own.
+A reader sees the old complete file or the new one, and two writers of one name write the outputs of compiles of the
 same dependency state, either of which is valid. A rewrite makes the file recent again. Then removes the files beyond
 the `usageIndexSize` most recently written with their records, temporary files an hour older than this one (left by
 a writer that stopped), and records as old whose file is gone. Two writers that trim at once can remove more than
@@ -588,7 +588,7 @@ needed, which loses a candidate or its record (the lookup then reads the `.usage
 removes them: a file whose artifacts were pruned from the cache no longer resolves and ages out.
 -/
 public def writeUsageIndex (cache : Cache) (scope : String) (localHash name : Hash) (out : Json)
-    (log : Log := {}) (compact? : Option ByteArray := none) : IO Unit := do
+    (log : Log := {}) (compact? : Option ByteArray := none) (remote? : Option RemoteExec.Record := none) : IO Unit := do
   let dir := cache.usageIndexDir scope localHash
   IO.FS.createDirAll dir
   let file := cache.usageIndexFile scope localHash name
@@ -599,7 +599,7 @@ public def writeUsageIndex (cache : Cache) (scope : String) (localHash name : Ha
     IO.FS.writeBinFile t compact
     IO.FS.rename t (usageIndexCompactFile file)
   let t ← tmp "json"
-  IO.FS.writeFile t (toJson {data := out, log? := cachedLog? log : CacheOutput}).pretty
+  IO.FS.writeFile t (toJson {data := out, log? := cachedLog? log, remote? : CacheOutput}).pretty
   IO.FS.rename t file
   let files ← usageIndexFiles dir (·.endsWith ".json")
   for (old, _) in files.extract usageIndexSize files.size do
