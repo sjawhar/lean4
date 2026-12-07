@@ -127,6 +127,11 @@ public structure ModuleOutputArtifacts where
   usekey? : Option Artifact := none
   /-- See `ModuleOutputDescrs.keptFrom?`. -/
   keptFrom? : Option Hash := none
+  /--
+  No trace describes these service outputs: the source went by path, or the promoted inputs could not be traced.
+  Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
+  -/
+  untraced : Bool := false
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where

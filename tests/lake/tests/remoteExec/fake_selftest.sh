@@ -11,7 +11,7 @@ export WORK
 trap 'rm -rf "$WORK"' EXIT
 
 "$PYTHON" - <<'PY'
-import hashlib, json, os, shutil, signal, subprocess, sys, time
+import hashlib, json, os, select, shutil, signal, subprocess, sys, time
 
 fake = os.environ["FAKE"]
 work = os.environ["WORK"]
@@ -34,14 +34,21 @@ class Bridge:
                                   pass_fds=pass_fds)
         self.id = 0
 
-    def call(self, method, params):
+    def send(self, method, params):
         self.id += 1
         self.p.stdin.write(json.dumps({"id": self.id, "method": method, "params": params}) + "\n")
         self.p.stdin.flush()
+        return self.id
+
+    def receive(self):
         line = self.p.stdout.readline()
         if not line:
             return None
         return json.loads(line)
+
+    def call(self, method, params):
+        self.send(method, params)
+        return self.receive()
 
     def close(self):
         self.p.stdin.close()
@@ -407,6 +414,292 @@ def sh(script, **kw):
 def recorded_answer(name):
     with open(os.path.join(recorded, name)) as f:
         return json.load(f)
+
+# --- inline and path inputs of the same file give one action and the same UTF-8 bytes; an inline file's `executable`
+# is its bit
+@case
+def inline_input_key():
+    rel = "src/T/M.lean"
+    path = os.path.join(work, "inline.lean")
+    text = 'def m : String := "é"\r\n'
+    data = text.encode("utf-8")
+    with open(path, "wb") as f: f.write(data)
+    os.chmod(path, 0o644)
+    action = sh(f"if test -x {rel}; then printf x; fi; cat {rel} > out/out.txt", outputs=["out/out.txt"])
+    by_path = dict(action, inputs=[{"rel": rel, "path": path}])
+    by_inline = dict(action, files=[{"rel": rel, "contents": text}])
+    log = os.path.join(work, "inline.log")
+    b = greeted(FAKE_LOG=log)
+    inline = result(b.call("run", by_inline))
+    path_hit = result(b.call("run", by_path))
+    check("inline and equivalent path inputs share the action key and cache entry",
+          inline["cached"] is False and path_hit["cached"] is True and inline["action"] == path_hit["action"],
+          json.dumps([inline, path_hit]))
+    check("the inline input is non-executable and its bytes are exactly UTF-8",
+          inline["exitCode"] == 0 and inline["stdout"] == "" and inline["outputs"][0]["digest"] == digest_of(data),
+          json.dumps(inline))
+    os.chmod(path, 0o755)
+    exe = result(b.call("run", by_path))
+    check("a path input with an executable bit gives a different action",
+          exe["cached"] is False and exe["action"] != inline["action"] and exe["stdout"] == "x", json.dumps(exe))
+    exe_files = [{"rel": rel, "contents": text, "executable": True}]
+    exe_inline = result(b.call("run", dict(by_inline, files=exe_files, skipCacheLookup=True)))
+    check("inline `executable: true` stages the file executable, with the executable path input's action",
+          exe_inline["cached"] is False and exe_inline["action"] == exe["action"] and exe_inline["stdout"] == "x",
+          json.dumps(exe_inline))
+    changed = text.replace("é", "ñ").encode("utf-8")
+    os.chmod(path, 0o644)
+    with open(path, "wb") as f: f.write(changed)
+    edit = result(b.call("run", by_path))
+    check("different bytes give a different action for the same rel and executable bit",
+          edit["cached"] is False and edit["action"] != inline["action"]
+          and edit["outputs"][0]["digest"] == digest_of(changed), json.dumps(edit))
+    b.close()
+    with open(log + ".actions") as f: acts = [json.loads(line) for line in f]
+    check("the normalized action log includes inline and path inputs as the same triple",
+          acts[0] == acts[1] and all("files" not in a for a in acts)
+          and [a["inputs"] for a in acts] == [
+              [[rel, digest_of(data), False]], [[rel, digest_of(data), False]], [[rel, digest_of(data), True]],
+              [[rel, digest_of(data), True]], [[rel, digest_of(changed), False]]], json.dumps(acts))
+
+
+def wait_for_mark(b, path):
+    """Wait for a barrier marker, unless the bridge answers first."""
+    deadline = time.monotonic() + 5
+    while not os.path.exists(path):
+        if time.monotonic() >= deadline or select.select([b.p.stdout], [], [], 0.01)[0]:
+            return False
+    return True
+
+
+@case
+def input_barrier_target():
+    prefix = os.path.join(work, "input-target")
+    path, log = prefix + ".input", prefix + ".log"
+    b = greeted(FAKE_INPUT_BARRIER=prefix, FAKE_INPUT_BARRIER_TARGET="input-held", FAKE_LOG=log)
+    free = b.call("run", req)
+    check("FAKE_INPUT_BARRIER_TARGET leaves another target's run alone",
+          free.get("result", {}).get("exitCode") == 0 and not os.path.exists(prefix + ".ready"), json.dumps(free))
+    with open(path, "wb") as f: f.write(b"before")
+    r = sh("cat input > output", inputs=[{"rel": "input", "path": path}], outputs=["output"], target="input-held")
+    run_id = b.send("run", r)
+    held = wait_for_mark(b, prefix + ".ready") and not select.select([b.p.stdout], [], [], 0.1)[0]
+    with open(path, "wb") as f: f.write(b"after")
+    open(prefix + ".go", "w").close()
+    ans = b.receive()
+    b.close()
+    with open(log + ".actions") as f: acts = [json.loads(line) for line in f]
+    after = digest_of(b"after")
+    check("the input barrier marks .ready and waits for .go before hashing or staging inputs",
+          held and ans["id"] == run_id and result(ans)["outputs"][0]["digest"] == after
+          and acts[-1]["inputs"] == [["input", after, False]], json.dumps([ans, acts[-1]]))
+
+
+@case
+def answer_barrier():
+    prefix = os.path.join(work, "answer")
+    cas = os.path.join(work, "answer-cas")
+    b = greeted(FAKE_CAS=cas, FAKE_ANSWER_BARRIER=prefix, FAKE_ANSWER_BARRIER_TARGET="answer-held")
+    free = b.call("run", req)
+    check("FAKE_ANSWER_BARRIER_TARGET leaves another target's answer alone",
+          free.get("result", {}).get("exitCode") == 0 and not os.path.exists(prefix + ".ran"), json.dumps(free))
+    r = sh("printf answer > output", outputs=["output"], target="answer-held")
+    digest = digest_of(b"answer")
+    for cached in (False, True):
+        run_id = b.send("run", dict(r, noExecute=cached))
+        held = (wait_for_mark(b, prefix + ".ran") and os.path.isfile(os.path.join(cas, digest.split("/")[0]))
+                and not select.select([b.p.stdout], [], [], 0.1)[0])
+        if held and cached:
+            # The answer must survive losing the cache entry after .ran.
+            os.remove(cache_entry)
+        open(prefix + ".answer", "w").close()
+        ans = b.receive()
+        res = result(ans)
+        if not cached:
+            cache_entry = os.path.join(cas, "ac", res["action"].split("/")[0])
+        check(f"the answer barrier marks .ran and waits for .answer (cached={cached})",
+              held and ans["id"] == run_id and res["cached"] is cached and res["outputs"][0]["digest"] == digest,
+              json.dumps(ans))
+        if os.path.exists(prefix + ".ran"): os.remove(prefix + ".ran")
+        os.remove(prefix + ".answer")
+    b.close()
+
+
+@case
+def module_inputs():
+    rel = "src/T/M.lean"
+    path_input = {"rel": rel, "path": src}
+    other = {"rel": "extra", "path": src}
+    r = sh(f"cat {rel}", inputs=[path_input, other], target="T.M")
+    with open(src, encoding="utf-8") as f: text = f.read()
+    inline = dict(r, inputs=[other], files=[{"rel": rel, "contents": text}])
+    b = greeted(FAKE_MODULE_INPUTS="T.Other,T.M")
+    good = result(b.call("run", r))
+    check("FAKE_MODULE_INPUTS accepts the module source as the first path input", good["exitCode"] == 0, json.dumps(good))
+    for label, bad in (("inline source", inline), ("source after another input", dict(r, inputs=[other, path_input])),
+                       ("first source by digest", dict(r, inputs=[{"rel": rel, "digest": want}, other]))):
+        err = b.call("run", bad).get("error", {})
+        check(f"FAKE_MODULE_INPUTS rejects {label} even for a cached action",
+              err.get("code") == "INVALID" and err.get("message") ==
+              'module "T.M": source "src/T/M.lean" is missing from the first input', json.dumps(err))
+    free = result(b.call("run", dict(inline, target="T.Free")))
+    check("FAKE_MODULE_INPUTS leaves an unlisted target alone", free["exitCode"] == 0, json.dumps(free))
+    b.close()
+
+
+# --- hello holds `inlineSourcePath: true` unless FAKE_INLINE_SOURCE_PATH=0; with FAKE_INLINE_SOURCE_PATH_LATER, only
+# the first connection's does
+@case
+def inline_source_path_hello():
+    answers = []
+    for env in ({}, {"FAKE_INLINE_SOURCE_PATH": "0"}):
+        b = Bridge(**env)
+        answers.append(result(b.call("hello", {"protocol": 1})).get("inlineSourcePath"))
+        b.close()
+    check("hello holds inlineSourcePath: true, and none with FAKE_INLINE_SOURCE_PATH=0", answers == [True, None],
+          str(answers))
+    state = os.path.join(work, "inline-later.state")
+    answers = []
+    for _ in range(3):
+        b = Bridge(FAKE_INLINE_SOURCE_PATH_LATER=state)
+        answers.append(result(b.call("hello", {"protocol": 1})).get("inlineSourcePath"))
+        b.close()
+    check("FAKE_INLINE_SOURCE_PATH_LATER: only the first connection's hello holds inlineSourcePath",
+          answers == [True, None, None], str(answers))
+
+
+def write_tree(root, files):
+    for rel, text in files.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f: f.write(text)
+
+
+# --- lean-remote.json as the client finds and applies it: from the first input's path, or from the inline source's
+# `path` on a connection whose hello holds inlineSourcePath; `files` join across ancestor modules, `memory` replaces
+# the platform's, and neither the inline source's `path` nor any other local path is in the action
+@case
+def workspace_files():
+    ws = os.path.join(work, "ws")
+    write_tree(ws, {"lakefile.toml": 'name = "ws"\n', "T/D.lean": "def d := 1\n", "T/M.lean": "def m := 1\n",
+                    "data/input.txt": "input\n", "data/common.txt": "common\n",
+                    "lean-remote.json": json.dumps({"moduleInputs": {
+                        "T": {"files": ["data/common.txt"]},
+                        "T.D": {"files": ["data/input.txt"], "memory": "large"},
+                        "T.M": {"files": ["data/missing.txt"]}}})})
+    d_src = os.path.join(ws, "T", "D.lean")
+    with open(d_src) as f: text = f.read()
+    run_d = sh("cat data/input.txt src/data/input.txt data/common.txt src/data/common.txt > out/out.txt",
+               outputs=["out/out.txt"], mnemonic="LeanModule", target="T.D")
+    inline = dict(run_d, files=[{"rel": "src/T/D.lean", "contents": text, "path": d_src}])
+    by_path = dict(run_d, inputs=[{"rel": "src/T/D.lean", "path": d_src}])
+    no_path = dict(run_d, files=[{"rel": "src/T/D.lean", "contents": text}])
+    log = os.path.join(work, "ws.log")
+    b = greeted(FAKE_LOG=log)
+    r1 = result(b.call("run", inline))
+    r2 = result(b.call("run", by_path))
+    r3 = result(b.call("run", no_path))
+    m_src = os.path.join(ws, "T", "M.lean")
+    missing = b.call("run", dict(by_path, target="T.M", inputs=[{"rel": "src/T/M.lean", "path": m_src}]))
+    b.close()
+    b = greeted(FAKE_LOG=log, FAKE_INLINE_SOURCE_PATH="0")
+    r4 = result(b.call("run", inline))
+    r5 = result(b.call("run", by_path))
+    b.close()
+    check("the inline source's `path` finds the declaration as the first input's path does: one action",
+          r1["exitCode"] == 0 and r1["cached"] is False and r2["cached"] is True and r2["action"] == r1["action"],
+          json.dumps([r1, r2]))
+    check("an inline source without `path` gets no declaration", r3["exitCode"] != 0 and r3["action"] != r1["action"],
+          json.dumps(r3))
+    check("FAKE_INLINE_SOURCE_PATH=0: the inline source's `path` finds no declaration, the first input's path does",
+          r4["action"] == r3["action"] and r5["action"] == r1["action"], json.dumps([r4, r5]))
+    check("a missing declared file answers INVALID", missing.get("error", {}).get("code") == "INVALID", json.dumps(missing))
+    with open(log + ".actions") as f: acts = [json.loads(line) for line in f]
+    input_d, common = digest_of(os.path.join(ws, "data", "input.txt")), digest_of(os.path.join(ws, "data", "common.txt"))
+    check("the declared files are inputs at their rel and under src/, and memory is the declared class",
+          acts[0]["inputs"] == sorted([["src/T/D.lean", digest_of(text.encode()), False],
+                                       ["data/input.txt", input_d, False], ["src/data/input.txt", input_d, False],
+                                       ["data/common.txt", common, False], ["src/data/common.txt", common, False]])
+          and acts[0]["platform"]["memory"] == "large" and acts[1] == acts[0], json.dumps(acts[:2]))
+    check("the action names no local path", ws not in json.dumps(acts), json.dumps(acts))
+
+
+# --- importSources: the source dir's `<Module/Path>.lean` of each compiled import that the request sends, at its
+# root-relative rel and under src/; a missing source and an artifact of another kind add nothing
+@case
+def workspace_import_sources():
+    ws = os.path.join(work, "wsi")
+    write_tree(ws, {"lakefile.lean": "", "pkgsrc/T/S.lean": "import T.A\n", "pkgsrc/T/A.lean": "def a := 1\n",
+                    "pkgsrc/T/C.lean": "def c := 1\n", "olean": "compiled\n",
+                    "lean-remote.json": json.dumps({"moduleInputs": {"T.S": {"importSources": True}}})})
+    olean = os.path.join(ws, "olean")
+    run_s = sh("cat pkgsrc/T/A.lean src/pkgsrc/T/A.lean > out/out.txt", outputs=["out/out.txt"],
+               mnemonic="LeanModule", target="T.S",
+               inputs=[{"rel": "src/T/S.lean", "path": os.path.join(ws, "pkgsrc", "T", "S.lean")},
+                       {"rel": "lib/wsi.0/T/A.olean", "path": olean}, {"rel": "lib/wsi.0/T/A.olean.server", "path": olean},
+                       {"rel": "lib/wsi.0/T/B.olean", "path": olean}, {"rel": "lib/wsi.0/T/C.ilean", "path": olean}])
+    log = os.path.join(work, "wsi.log")
+    b = greeted(FAKE_LOG=log)
+    r = result(b.call("run", run_s))
+    b.close()
+    a = digest_of(os.path.join(ws, "pkgsrc", "T", "A.lean"))
+    with open(log + ".actions") as f: act = json.loads(f.readline())
+    added = [i for i in act["inputs"] if not i[0].startswith("lib/") and i[0] != "src/T/S.lean"]
+    check("importSources adds each compiled import's source under the source dir, at its rel and under src/",
+          r["exitCode"] == 0 and added == [["pkgsrc/T/A.lean", a, False], ["src/pkgsrc/T/A.lean", a, False]],
+          json.dumps([r, act["inputs"]]))
+
+
+
+@case
+def wrong_output_digest():
+    usage, resolved = "lib/t/T/B.usage", "lib/t/T/B.resolved"
+    r = sh(f"printf usage > {usage}; printf resolved > {resolved}", outputs=[usage, resolved], target="T.B")
+    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="T.B:usage")
+    good = {usage: digest_of(b"usage"), resolved: digest_of(b"resolved")}
+    wrong = result(b.call("run", r))
+    hit = result(b.call("run", r))
+    free = result(b.call("run", dict(r, target="U.B")))
+    got = {o["rel"]: o["digest"] for o in wrong["outputs"]}
+    check("FAKE_WRONG_OUTPUT_DIGEST changes only the selected target and output kind, including on a cache hit",
+          wrong["exitCode"] == 0 and wrong["cached"] is False and got[usage] != good[usage]
+          and got[resolved] == good[resolved] and hit["cached"] is True and hit["outputs"] == wrong["outputs"]
+          and free["cached"] is True and {o["rel"]: o["digest"] for o in free["outputs"]} == good,
+          json.dumps([wrong, hit, free]))
+    path = os.path.join(work, "materialized-usage")
+    mat = {"files": [{"digest": got[usage], "path": path}]}
+    m = result(b.call("materialize", mat))
+    check("materializing the reported wrong digest returns the original bytes",
+          m == {"written": 1, "present": 0, "bytes": len(b"usage")} and digest_of(path) == good[usage], json.dumps(m))
+    none = result(b.call("run", sh("true", outputs=[usage], target="T.B")))
+    failed = result(b.call("run", sh(f"printf failed > {usage}; exit 3", outputs=[usage], target="T.B")))
+    check("the wrong-digest fixture preserves no-output and failed results",
+          none["outputs"] is None and failed["exitCode"] == 3 and failed["outputs"][0]["digest"] == digest_of(b"failed"),
+          json.dumps([none, failed]))
+    b.close()
+    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="")
+    miss = b.call("materialize", mat)
+    check("the wrong digest cannot be materialized without the opt-in",
+          miss.get("error", {}).get("code") == "NOT_FOUND", json.dumps(miss))
+    b.close()
+
+
+# Project the output map like Lake's JSONL log.
+@case
+def usage_output_projection():
+    module = "MachCSLMeta/CodeK"
+    paths = {k: f"lib/pkg/{module}.{k}" for k in ("olean", "ilean", "usage", "resolved")}
+    paths["c"] = f"ir/pkg/{module}.c"
+    script = "; ".join(f"printf %s {kind} > {path}" for kind, path in paths.items())
+    b = greeted()
+    r = result(b.call("run", sh(script, outputs=list(paths.values()), target="MachCSLMeta.CodeK", mnemonic="LeanModule")))
+    b.close()
+    kinds = {path: kind for kind, path in paths.items()}
+    outputs = {kinds[o["rel"]]: o["digest"] for o in r["outputs"]}
+    check("a successful run projects to the live Lake log's output kinds, including usage and resolved",
+          r["exitCode"] == 0 and not r["cached"] and outputs == {k: digest_of(k.encode("ascii")) for k in paths},
+          json.dumps(outputs))
+
 
 # --- the action key covers timeoutSecs and each input's executable bit (by path the file's mode, by digest
 # the request's `executable`), as the REAPI action and its input root do; not the mnemonic or the target
