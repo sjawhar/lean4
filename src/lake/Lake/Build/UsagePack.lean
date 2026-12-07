@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Basic
 import Std.Time.DateTime.Timestamp
+import Init.System.Platform
 
 /-!
 # Packed usage-cutoff sidecars
@@ -55,17 +56,37 @@ public inductive Part
   | resolved
   deriving BEq, Inhabited
 
-/-- The part that the sidecar path `sidecar` names by its extension (`.usekey`, `.usage`, `.resolved`), if any. -/
+/-- The length in characters of the fixed ASCII record suffix of `s` (`.usekey`, `.usage`, `.resolved`), or zero if
+it has none. -/
+def recordSuffixSize (s : String) : Nat :=
+  if s.endsWith ".usekey" then 7 else
+  if s.endsWith ".usage" then 6 else
+  if s.endsWith ".resolved" then 9 else 0
+
+/-- The part named by the sidecar's extension (`.usekey`, `.usage`, `.resolved`), if any. -/
 public def Part.ofSidecar? (sidecar : FilePath) : Option Part :=
+  if !System.Platform.isWindows && recordSuffixSize sidecar.toString == 0 then none else
   match sidecar.extension with
   | some "usekey" => some .usekey
   | some "usage" => some .usage
   | some "resolved" => some .resolved
   | _ => none
 
-/-- The pack that holds the record of the sidecar path `sidecar`: the same path with the extension `usepack`. -/
+/-- The path string with its record suffix replaced by `.usepack`, when this equals `FilePath.withExtension ext`.
+Returns `none` on Windows, for a non-record filename, and for a direct child of the POSIX root. -/
+def replaceRecordExt? (s : String) : Option String := do
+  guard !System.Platform.isWindows
+  let n := recordSuffixSize s
+  guard (n != 0)
+  let stem := s.dropEnd n
+  guard (!stem.isEmpty && !stem.endsWith '/' && (!stem.startsWith '/' || (stem.drop 1).contains '/'))
+  return stem.copy ++ ("." ++ ext)
+
+/-- The pack path, exactly `sidecar.withExtension ext`. -/
 public def packOf (sidecar : FilePath) : FilePath :=
-  sidecar.withExtension ext
+  match replaceRecordExt? sidecar.toString with
+  | some pack => ⟨pack⟩
+  | none => sidecar.withExtension ext
 
 /-- The size and the digest (32 hex digits) of a part, as a header records them. -/
 structure Entry where
@@ -271,11 +292,19 @@ public def sidecarFile (sidecar : FilePath) : IO FilePath := do
   let pack := packOf sidecar
   return if (Part.ofSidecar? sidecar).isSome && (← pack.pathExists) then pack else sidecar
 
-/-- `Lean.ModuleUsage.fileStamp` of the file that `readSidecar sidecar` reads (`sidecarFile`). -/
-public def sidecarStamp (sidecar : FilePath) : IO (Option ModuleUsage.FileStamp) := do
-  if (Part.ofSidecar? sidecar).isSome then
-    if let some s ← ModuleUsage.fileStamp (packOf sidecar) then return some s
-  ModuleUsage.fileStamp sidecar
+/-- The pack of the record named by `path`, or `none` for a non-record path. -/
+public def recordPack? (path : FilePath) : Option FilePath :=
+  if (Part.ofSidecar? path).isSome then some (packOf path) else none
+
+/-- The pack's stamp when `pack?` names a pack with a stamp; otherwise the stamp of `path` itself. -/
+public def stampVia (path : FilePath) (pack? : Option FilePath) : IO (Option ModuleUsage.FileStamp) := do
+  if let some pack := pack? then
+    if let some s ← ModuleUsage.fileStamp pack then return some s
+  ModuleUsage.fileStamp path
+
+/-- The stamp of the file that `readSidecar sidecar` reads: its pack when it has a stamp, otherwise the sidecar. -/
+public def sidecarStamp (sidecar : FilePath) : IO (Option ModuleUsage.FileStamp) :=
+  stampVia sidecar (recordPack? sidecar)
 
 /--
 `sidecarStamp` of the `.usekey` record path `usekey`, but `none` when its pack holds no `.usekey` or is not a pack of
