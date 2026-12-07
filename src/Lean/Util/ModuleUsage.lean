@@ -463,8 +463,8 @@ def moduleUsed (env : Environment) (extra : NameSet) (nodes := ownNodes env (own
 
 private opaque ConstWalkerPointed : NonemptyType
 
-/-- The state of `usedFromInfoTrees`'s walk, in `src/library/usage_digest.cpp`: the subterms visited, the metavariable
-context of the last walk, and the constants met. -/
+/-- The state of the walks of `usedFromInfoTrees` and `reachedByRefs`, in `src/library/usage_digest.cpp`: the subterms
+visited and their number, the metavariable context of the last walk, and the constants met. -/
 private def ConstWalker : Type := ConstWalkerPointed.type
 
 private instance : Nonempty ConstWalker := by exact ConstWalkerPointed.property
@@ -479,9 +479,11 @@ a walk under another `mctx` (by pointer) begins. -/
 @[extern "lean_usage_const_walker_walk"]
 private opaque ConstWalker.walk (w : @& ConstWalker) (mctx : @& MetavarContext) (e : @& Expr) : BaseIO Unit
 
-/-- `walk` for a term without metavariables, on a walker that `walk` never ran on. -/
-@[extern "lean_usage_const_walker_walk_closed"]
-private opaque ConstWalker.walkClosed (w : @& ConstWalker) (e : @& Expr) : BaseIO Unit
+/-- `walk` for a term without metavariables, on a walker that `walk` never ran on, while the walks of `w` have visited
+fewer than `limit` subterms in all: `false` if it stopped on reaching `limit` with subterms of `e` left to look at,
+else `true`. The constants of the subterms it visited are met. -/
+@[extern "lean_usage_const_walker_walk_within"]
+private opaque ConstWalker.walkWithin (w : @& ConstWalker) (e : @& Expr) (limit : @& Nat) : BaseIO Bool
 
 /-- The constants the walks met after the first `start` of them, in the order they were met. -/
 @[extern "lean_usage_const_walker_names_from"]
@@ -1102,48 +1104,61 @@ private def threeNameDigestLt (a b : Name × Name × Name × Digest) : Bool :=
   Name.quickLt a.1 b.1 || (a.1 == b.1 &&
     (Name.quickLt a.2.1 b.2.1 || (a.2.1 == b.2.1 && Name.quickLt a.2.2.1 b.2.2.1)))
 
-/-- The names of `targets` that the kernel references of `roots` reach. A reached imported constant with a digest
-leads on to the constants of its type and value (`ConstantInfo.getUsedConstantsAsSet`), its inductive's block, its
-constructor's inductive, and its recursor rules' constructors and right-hand sides: part of its `refs`, whose
-digests its own digest covers. A constant without a digest in its first declaring module leads nowhere, since no
-digest covers its references. Provider lookups are raw, so the walk records no resolved name. It stops once every
-target is reached, and visits each subterm once (`ConstWalker`); the imported constants of `env` hold every term
-it walks. -/
-private def reachedByRefs (env : Environment) (s : State) (roots : NameSet) (targets : NameHashSet) :
+register_builtin_option usage.referenceWalkBudget : Nat := {
+  defValue := 262144
+  descr    := "number of subterms that the usage writer's walk of the kernel references of a module's used \
+    constants visits at most; a by-name read that the walk has not reached by then stays recorded"
+}
+
+/-- The names of `targets` that the kernel references of `roots` reach within `budget` visited subterms. A reached
+imported constant with a digest leads on to the constants of its type and value (`ConstantInfo.getUsedConstantsAsSet`),
+its inductive's block, its constructor's inductive, and its recursor rules' constructors and right-hand sides: part of
+its `refs`, whose digests its own digest covers. A constant without a digest in its first declaring module leads
+nowhere, since no digest covers its references. Provider lookups are raw, so the walk records no resolved name. The
+walk goes breadth first from `roots`, in their order, and visits each subterm once (`ConstWalker`); the imported
+constants of `env` hold every term it walks. It stops once every target is reached, or once it has visited `budget`
+subterms: a count, not a time, so that the result does not depend on the machine's load. A target it has not reached
+then stays in `found` (`readDigests`). -/
+private def reachedByRefs (env : Environment) (s : State) (roots : NameSet) (targets : NameHashSet) (budget : Nat) :
     BaseIO NameHashSet := do
   let mut left := (targets : Std.HashSet Name).size
   if left == 0 then return {}
   let w ← ConstWalker.new
   let mut met := 0
   let mut seen : NameHashSet := {}
-  let mut todo : Array Name := #[]
+  let mut queue : Array Name := #[]
   for r in roots do
     seen := seen.insert r
-    todo := todo.push r
+    queue := queue.push r
+  let mut next := 0
   let mut reached : NameHashSet := {}
   while left > 0 do
-    let some n := todo.back? | break
-    todo := todo.pop
+    let some n := queue[next]? | break
+    next := next + 1
     let some (ci, i) := env.findImportedRaw? n | continue
     unless (s.findAt? i n).isSome do continue
-    w.walkClosed ci.type
-    if let some v := ci.value? (allowOpaque := true) then w.walkClosed v
+    let mut complete ← w.walkWithin ci.type budget
+    if complete then
+      if let some v := ci.value? (allowOpaque := true) then complete ← w.walkWithin v budget
     let direct : Array Name := match ci with
       | .inductInfo i => i.all.toArray
       | .ctorInfo k => #[k.induct]
       | .recInfo r => r.rules.foldl (·.push ·.ctor) r.all.toArray
       | _ => #[]
     if let .recInfo r := ci then
-      for rl in r.rules do w.walkClosed rl.rhs
+      for rl in r.rules do
+        unless complete do break
+        complete ← w.walkWithin rl.rhs budget
     let new ← w.namesFrom met
     met := met + new.size
     for m in direct ++ new do
       if seen.contains m then continue
       seen := seen.insert m
-      todo := todo.push m
+      queue := queue.push m
       if targets.contains m then
         reached := reached.insert m
         left := left - 1
+    unless complete do break
   return reached
 
 /-- `rows` with the `extScopes` rows of `modules`, in their order, appended to each `(extension, namespace)` key it
@@ -1191,7 +1206,7 @@ private def readDigests (env : Environment) (used : Array (Name × Array (Name �
           targets := targets.insert owner
   -- A name the kernel references of a `used` node reach changes that node's digest, which `used` checks.
   let covered ← profileitIO "usage reference closure" opts
-    (reachedByRefs env s usedNames targets : IO NameHashSet)
+    (reachedByRefs env s usedNames targets (usage.referenceWalkBudget.get opts) : IO NameHashSet)
   out := { out with found := found.toArray.flatMap fun (m, cs) =>
     cs.toArray.filterMap fun (n, d) => if covered.contains n then none else some (m, n, d) }
   if ← Lean.foundAll then
@@ -1286,8 +1301,9 @@ Recording starts after import initialization, before header diagnostics inspect 
 Selected entries containing references set `noskip`; merely exporting an unread reference does not.
 Ordered imported headers have separate provider digests and `readHeaders` observations; ordinary
 constant folds do not acquire those observations.
-`found` excludes names already in `used` and names their kernel references reach (`reachedByRefs`), whose changes
-change a `used` digest, preserving the existing recheck decision. For other theorems it combines semantic own with
+`found` excludes names already in `used` and names their kernel references reach within `usage.referenceWalkBudget`
+visited subterms (`reachedByRefs`), whose changes change a `used` digest, preserving the existing recheck decision; a
+name the walk has not reached by then stays in `found`. For other theorems it combines semantic own with
 the exact kernel data in `ownTheorems`, including proof binders and metadata. `foundAll` likewise includes that exact
 table without changing moduleDigest. Proof annotations of a theorem held in `used` or reached from it intentionally
 remain semantic. The remaining

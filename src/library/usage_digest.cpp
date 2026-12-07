@@ -7,6 +7,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <chrono>
 #include <ctime>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -921,6 +922,7 @@ class const_walker {
     ptr_set                m_seen;      // the name objects in `m_names`
     std::vector<object *>  m_names;
     std::vector<object *>  m_todo;
+    size_t                 m_visited = 0;   // subterms visited by all walks
     object *               m_mctx = nullptr;  // held, so that its address is not reused while it is compared
 
     void use(name const & n) {
@@ -954,14 +956,20 @@ public:
     ~const_walker() { if (m_mctx) lean_dec(m_mctx); }
 
     /* Visits `root`'s subterms not visited yet: `const` and `proj` nodes add their names, and metavariables their
-    assignments under `m_mctx`, if set. */
-    void walk(b_obj_arg root) {
+    assignments under `m_mctx`, if set. Returns `false`, having stopped, if `m_visited` reaches `limit` while subterms
+    are left to look at. */
+    bool walk(b_obj_arg root, size_t limit = SIZE_MAX) {
         m_todo.push_back(root);
         while (!m_todo.empty()) {
+            if (m_visited >= limit) {
+                m_todo.clear();
+                return false;
+            }
             object * o = m_todo.back();
             m_todo.pop_back();
             expr const & e = TO_REF(expr, o);
             if (!(has_mvar(e) ? m_opened : m_closed).insert(o)) continue;
+            m_visited++;
             switch (e.kind()) {
             case expr_kind::Lambda: case expr_kind::Pi:
                 m_todo.push_back(binding_body(e).raw()); m_todo.push_back(binding_domain(e).raw()); break;
@@ -976,6 +984,7 @@ public:
             default: break;
             }
         }
+        return true;
     }
 
     /* `walk` under `mctx`: the subterms with metavariables visited under another context are visited again. */
@@ -1022,10 +1031,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_walk(b_obj_arg w, b_obj_a
     return box(0);
 }
 
-// `walk` without a metavariable context, for a walker that `walk` with one never ran on: kernel terms.
-extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_walk_closed(b_obj_arg w, b_obj_arg e) {
-    to_const_walker(w).walk(e);
-    return box(0);
+// `walk` without a metavariable context, for a walker that `walk` with one never ran on: kernel terms. A `limit` that
+// is not a scalar is no limit.
+extern "C" LEAN_EXPORT uint8 lean_usage_const_walker_walk_within(b_obj_arg w, b_obj_arg e, b_obj_arg limit) {
+    return to_const_walker(w).walk(e, lean_is_scalar(limit) ? lean_unbox(limit) : SIZE_MAX);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_names_from(b_obj_arg w, b_obj_arg start) {
