@@ -8,6 +8,8 @@ prelude
 public import Lake.CLI.Resident.Dir
 import Lake.CLI.Resident.Protocol
 import Lake.Build.Claim
+import Lake.Build.InputLock
+import Lake.Build.Run
 import Lake.Util.Proc
 import Lake.Util.IO
 import Std.Internal.UV.System
@@ -434,6 +436,11 @@ def survey (ctx : Ctx) : IO Step := do
   let victims := (idle.qsort (fun a b => a.2 < b.2)).extract 0 need
   return .evict (← victims.mapM fun (v, _) => retire root v (some "15"))
 
+/-- Whether `e` is an entry of the client's workspace whose process runs and says it builds. -/
+def buildsHere (ctx : Ctx) (e : PodRecord) : BaseIO Bool := do
+  unless e.workspace == ctx.workspace && (← e.serverRuns) do return false
+  return (← readRecord? e.pfx).any (·.state == "building")
+
 /--
 Finds or starts the resident process of the client's workspace and key: the directory, the pod
 registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
@@ -450,10 +457,17 @@ def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route :
     lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime}
     exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.lakeEnv.pushShell
   }
+  -- A client that waits for its workspace's process to end a build prints, once, the line of a fresh
+  -- Lake that waits for that build's lock
+  let mut waitLine := !(← isBuildLockDisabled)
   for _ in [0:16] do
     match ← withPodLock pdir (survey ctx) with
     | .done route => return route
-    | .awaitExit entries => unless ← awaitExit entries do return .here "unreachable"
+    | .awaitExit entries =>
+      if waitLine && (← (entries.anyM (buildsHere ctx) : BaseIO Bool)) then
+        IO.eprintln (buildLockWaitMessage (buildLockFile (FilePath.mk ctx.workspace / defaultLakeDir)))
+        waitLine := false
+      unless ← awaitExit entries do return .here "unreachable"
     | .awaitReady e sameKey => awaitReady pdir e sameKey
     | .evict victims => if let some route ← evict pdir victims then return route
     | .started shell e => return ← finishStart ctx shell e
