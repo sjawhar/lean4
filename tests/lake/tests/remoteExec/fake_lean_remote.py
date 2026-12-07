@@ -9,14 +9,29 @@ returned. Like a connected bridge, it ignores SIGINT, SIGHUP, SIGTERM and SIGPIP
 outlives a client killed with its process group.
 
 Its answers have the shapes of the live bridge's (see `recorded/`). A result names its action by a
-key over the argv, environment, inline files, declared outputs, platform, working directory,
-`timeoutSecs` and each input's digest and executable bit (an input by path: its file's mode, as the
-bridge reads it; by digest: the request's `executable`), but not the mnemonic or the target. A stream
-that is empty has no digest; `outputs` is null when the action wrote no declared output; `metadata`
-has the execution's times. The action cache stores a result that exited 0, and one that exited
-nonzero when the request declares outputs (a compile failure), never one that a signal ended. An
-input given only by digest that the CAS lacks answers UNAVAILABLE with `missing`, as the bridge does
-before it executes an action.
+key over the argv, environment, declared outputs, platform, working directory, `timeoutSecs` and the
+input root: each entry's relative path, digest and executable bit. An inline file contributes its
+UTF-8 bytes and its `executable` (default false), and is staged with that mode, but not its `path`; a
+path input takes its file's mode; a digest input uses the request's `executable`. Neither the mnemonic
+nor the target is in the key. An empty stream has no digest;
+`outputs` is null when the action wrote no declared output, and `metadata` has the execution's times.
+The action cache stores results that exited 0 and compile failures that declare outputs, never ones
+that a signal ended. If the CAS lacks an input given only by digest, the bridge answers UNAVAILABLE
+with `missing` before it executes the action.
+
+Like the client, it applies the module's `lean-remote.json` declaration to a `LeanModule` run. It
+finds the module's root from the source's local path: the first input `src/<Target/Path>.lean` with a
+`path`, or else, only if this connection's `hello` answered `inlineSourcePath: true`, the `path` of the
+inline file with that rel. Without one, as for an older client's inline source, it applies none. The
+source directory is that path without `/<Target/Path>.lean`; the root is the nearest directory at or
+above it with `.git`, `lakefile.lean` or `lakefile.toml`. From `<root>/lean-remote.json`
+(`{"moduleInputs": {MODULE: {...}}}`) it takes `files` (relative to the root) of the module and of each
+ancestor module, and for the exact module `importSources` and `memory`. `importSources: true` adds the
+source `<source dir>/<Module/Path>.lean`, relative to the root, of each compiled import that the request
+sends as `lib/<package>/<Module/Path>.<ext>` (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`),
+if it exists. Each file is an input at its rel and at `src/<rel>`, with its digest and executable bit,
+in the action's input root and its key; `memory` replaces the platform's. A declared file that is
+missing, a symlink or not a regular file answers INVALID.
 
 Knobs, all through the environment:
   FAKE_CAS            directory of the content store and the action cache; persists across Lake runs
@@ -38,6 +53,10 @@ Knobs, all through the environment:
   FAKE_UNVERIFIED    `1`: `hello` reports the client's githash but toolchainVerified is false
   FAKE_HELLO_SEQUENCE `refused-later` or `mismatch-after-outage`: capabilities across connections
   FAKE_HELLO_STATE    the counter file for FAKE_HELLO_SEQUENCE
+  FAKE_INLINE_SOURCE_PATH  `0`: `hello` answers without `inlineSourcePath` (default: `true`), as a client
+                      that ignores the `path` of an inline source
+  FAKE_INLINE_SOURCE_PATH_LATER  a file counting connections: `hello` answers `inlineSourcePath: true` on
+                      the first connection and without it on every later one, as a client replaced mid-build
   FAKE_HELLO_DELAY_S  every `hello` answers this many seconds late
   FAKE_FIELDS         `today` (the default: the fields the live bridge sends today) or `new` (also the
                       fields of contract C5.1 v7, `terminationSignal` and `limits`), for the answers
@@ -71,8 +90,17 @@ Knobs, all through the environment:
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
+  FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
+                      with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
+  FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
+  FAKE_ANSWER_BARRIER file prefix: mark <prefix>.ran after the action ran or its cached result was
+                      found, then wait for <prefix>.answer before answering
+  FAKE_ANSWER_BARRIER_TARGET  if set, restrict the answer barrier to this target
+  FAKE_MODULE_INPUTS  comma-separated targets whose first input must be the path input
+                      `src/<Target/Path>.lean`; answer INVALID otherwise, as the bridge does for a
+                      declaration in its `config.json`
   FAKE_CONCURRENT     `1`: answer each request after `hello` on a thread of its own, as the daemon
                       does, so requests overlap (default: one at a time, in order)
   FAKE_INFLIGHT       file taking the most `run` requests that were in progress at once
@@ -101,16 +129,22 @@ SLOW_WRITE_GO = os.environ.get("FAKE_SLOW_WRITE_GO")
 CANCELLED = "cancelled, because the client closed its connection"
 DOWN_FILE = os.environ.get("FAKE_DOWN_FILE")
 FIELDS = os.environ.get("FAKE_FIELDS") or "today"
+MODULE_INPUTS = set(filter(None, os.environ.get("FAKE_MODULE_INPUTS", "").split(",")))
+WRONG_OUTPUT_TARGET, _, WRONG_OUTPUT_KIND = os.environ.get("FAKE_WRONG_OUTPUT_DIGEST", "").rpartition(":")
 # The `timeoutSecs` of a request that gives none
 DEFAULT_TIMEOUT_S = 3600
 # FAKE_DISK_TARGET's `writtenBytes`: the 101 GiB that the recorded disk-limit action (`fill --gib 101`) writes
 DISK_FILL_BYTES = 101 << 30
+WORKSPACE_INPUTS = "lean-remote.json"
+IMPORT_EXTS = (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir")
 
 _lock = threading.Lock()   # the in-flight counters, the log files and the CAS
 _out = threading.Lock()    # whole response lines on stdout
 _inflight = 0
 _max_inflight = 0
 _gone = threading.Event()  # end of input: the client is gone
+_wrong_output_digests = {}  # reported digest -> original digest, only for the opt-in fixture
+_inline_source_path = False  # this connection's `hello` answered `inlineSourcePath: true`
 
 
 class Err(Exception):
@@ -129,6 +163,10 @@ def file_digest(p):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk); n += len(chunk)
     return f"{h.hexdigest()}/{n}"
+
+
+def bytes_digest(data):
+    return f"{hashlib.sha256(data).hexdigest()}/{len(data)}"
 
 
 def tmp_name(path):
@@ -179,8 +217,7 @@ def enforced(target):
 
 def stream_digests(out, err):
     """The digests of an action's streams, as the bridge gives them: none for an empty stream."""
-    return {k: f"{hashlib.sha256(b).hexdigest()}/{len(b)}" for k, b in (("stdoutDigest", out), ("stderrDigest", err))
-            if b}
+    return {k: bytes_digest(b) for k, b in (("stdoutDigest", out), ("stderrDigest", err)) if b}
 
 
 def metadata(queued, started, ended, done):
@@ -240,6 +277,131 @@ def undeclared():
         os.remove(tmp)
 
 
+def wait_at_barrier(kind, mark, release, target):
+    var = f"FAKE_{kind.upper()}_BARRIER"
+    prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
+    if not prefix or (only and target != only): return
+    open(prefix + "." + mark, "w").close()
+    release_path = prefix + "." + release
+    deadline = time.monotonic() + 30
+    while not os.path.exists(release_path):
+        if time.monotonic() >= deadline:
+            raise Err("TIMEOUT", f"test {kind} barrier was not released")
+        if _gone.wait(0.01): check_gone()
+
+
+def check_module_inputs(p, target):
+    if target not in MODULE_INPUTS: return
+    src = "src/" + target.replace(".", "/") + ".lean"
+    first = p["inputs"][0] if p["inputs"] else {}
+    if first.get("rel") != src or not first.get("path"):
+        raise Err("INVALID", f'module "{target}": source "{src}" is missing from the first input')
+
+
+def module_relative(rel):
+    """Whether `rel` is a path the client takes as relative: no empty, `.` or `..` component, no `\\` or NUL."""
+    return (bool(rel) and not rel.startswith("/") and not any(c in rel for c in "\\\0")
+            and all(part not in ("", ".", "..") for part in rel.split("/")))
+
+
+def source_local_path(p, src):
+    """The local path of the module source `src` from which the client finds the module's root (see the top)."""
+    first = p["inputs"][0] if p["inputs"] else {}
+    if first.get("rel") == src: return first.get("path")
+    if not _inline_source_path: return None
+    return next((f.get("path") for f in p.get("files", []) if f["rel"] == src), None)
+
+
+def module_root(local, stem):
+    """The root and the source directory (relative to the root, "" for the root itself) that the client finds from
+    the source's local path `local`, or None."""
+    if not local or not os.path.isabs(local) or local.endswith(("/", "/.")) or ".." in local.split("/"):
+        return None
+    local, suffix = os.path.normpath(local), f"/{stem}.lean"
+    if not local.endswith(suffix): return None
+    d = src_dir = local[:-len(suffix)] or "/"
+    while True:
+        if os.path.lexists(os.path.join(d, ".git")) or any(
+                os.path.isfile(os.path.join(d, m)) for m in ("lakefile.lean", "lakefile.toml")):
+            rel = os.path.relpath(src_dir, d)
+            return d, "" if rel == "." else rel
+        if d == "/": return None
+        d = os.path.dirname(d)
+
+
+def import_stem(rel):
+    """The module path of a compiled import sent as `lib/<package>/<Module/Path>.<ext>`, or None."""
+    artifact = rel[len("lib/"):] if rel.startswith("lib/") else ""
+    if not module_relative(artifact) or "/" not in artifact: return None
+    module = artifact.split("/", 1)[1]
+    return next((module[:-len(e)] for e in IMPORT_EXTS if module.endswith(e) and module_relative(module[:-len(e)])),
+                None)
+
+
+def input_identity(i):
+    """The digest and executable bit of an input, as the action key takes them."""
+    return file_digest(i["path"]) if i.get("path") else i["digest"], executable(i)
+
+
+def apply_declaration(p):
+    """`p` with its module's `lean-remote.json` declaration applied (see the top)."""
+    target = p.get("target") or ""
+    if p.get("mnemonic") != "LeanModule" or not target: return p
+    stem = target.replace(".", "/")
+    found = module_root(source_local_path(p, f"src/{stem}.lean"), stem)
+    if found is None: return p
+    root, src_dir = found
+    decl_path = os.path.join(root, WORKSPACE_INPUTS)
+    if not os.path.lexists(decl_path): return p
+    parts = target.split(".")
+    try:
+        with open(decl_path) as f: decls = json.load(f)["moduleInputs"]
+        entries = [decls.get(".".join(parts[:n])) or {} for n in range(1, len(parts) + 1)]
+        rels = [rel for e in entries for rel in e.get("files", [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Err("INVALID", f"{decl_path}: {e}")
+    for rel in rels:
+        local = os.path.join(root, rel) if module_relative(rel) else None
+        if not local or os.path.islink(local) or not os.path.isfile(local):
+            raise Err("INVALID", f'module "{target}": declared file "{rel}" is missing or not a regular file in {root}')
+    if entries[-1].get("importSources") is True:
+        prefix = src_dir + "/" if src_dir else ""
+        for i in p["inputs"]:
+            imp = import_stem(i["rel"])
+            if imp is None: continue
+            rel = f"{prefix}{imp}.lean"
+            local = os.path.join(root, rel)
+            if os.path.islink(local): raise Err("INVALID", f'module "{target}": import source "{rel}" is a symlink')
+            if os.path.isfile(local): rels.append(rel)
+    taken = {i["rel"]: i for i in p["inputs"]}
+    inline = {rel: (bytes_digest(data), x) for rel, data, x in inline_files(p)}
+    added = {}
+    for rel in dict.fromkeys(rels):
+        decl = {"rel": rel, "path": os.path.join(root, rel)}
+        mine = input_identity(decl)
+        for dest in (rel, "src/" + rel):
+            if dest in taken: other = input_identity(taken[dest])
+            elif dest in inline: other = inline[dest]
+            else:
+                added.setdefault(dest, dict(decl, rel=dest)); continue
+            if other != mine:
+                raise Err("INVALID", f'module "{target}": declared file "{rel}" conflicts with Lake input at "{dest}"')
+    platform = p.get("platform")
+    if entries[-1].get("memory"): platform = dict(platform or {}, memory=entries[-1]["memory"])
+    return dict(p, inputs=p["inputs"] + list(added.values()), platform=platform)
+
+
+def misreport_output_digests(res):
+    # Change only the response; the action cache and CAS keep the original digests.
+    for out in res["outputs"] or []:
+        if out["rel"].endswith("." + WRONG_OUTPUT_KIND):
+            digest = out["digest"]
+            wrong = f"{int(digest[0], 16) ^ 1:x}" + digest[1:]
+            with _lock:
+                _wrong_output_digests[wrong] = digest
+            out["digest"] = wrong
+
+
 def run(p):
     global _inflight, _max_inflight
     check_gone()
@@ -249,6 +411,8 @@ def run(p):
             if not os.path.exists(DOWN_FILE + ".tripped"):
                 open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
     check_down()
+    check_module_inputs(p, target)
+    p = apply_declaration(p)
     if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
     error_target, sep, code = (os.environ.get("FAKE_ERROR_TARGET") or "").rpartition(":")
     if sep and error_target == target: raise Err(code, f"{target}: the service answered {code}")
@@ -265,17 +429,13 @@ def run(p):
                 with open(INFLIGHT_FILE, "w") as f: f.write(str(_max_inflight))
     try:
         if SLEEP and _gone.wait(SLEEP): check_gone()
-        barrier = os.environ.get("FAKE_INPUT_BARRIER")
-        if barrier:
-            open(barrier + ".ready", "w").close()
-            deadline = time.monotonic() + 30
-            while not os.path.exists(barrier + ".go"):
-                if time.monotonic() >= deadline:
-                    raise Err("TIMEOUT", "test input barrier was not released")
-                if _gone.wait(0.01): check_gone()
+        wait_at_barrier("input", "ready", "go", target)
         res = run_action(p)
+        if WRONG_OUTPUT_TARGET and target == WRONG_OUTPUT_TARGET and res["exitCode"] == 0:
+            misreport_output_digests(res)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
+        wait_at_barrier("answer", "ran", "answer", target)
         return res
     finally:
         with _lock:
@@ -287,12 +447,19 @@ def executable(i):
     return os.stat(i["path"]).st_mode & 0o111 != 0 if i.get("path") else bool(i.get("executable"))
 
 
-def action_key(p):
+def inline_files(p):
+    return [(f["rel"], f["contents"].encode("utf-8"), f.get("executable") is True) for f in p.get("files", [])]
+
+
+def action_key(p, files=None):
     """The key of `p`'s action in the action cache: the SHA-256 of the line it logs to FAKE_LOG.actions."""
-    act = {k: p.get(k) for k in ("argv", "env", "files", "outputs", "platform", "workingDirectory")}
+    act = {k: p.get(k) for k in ("argv", "env", "outputs", "platform", "workingDirectory")}
     act["timeoutSecs"] = p.get("timeoutSecs", DEFAULT_TIMEOUT_S)
-    act["inputs"] = sorted([i["rel"], file_digest(i["path"]) if i.get("path") else i["digest"], executable(i)]
-                           for i in p["inputs"])
+    inputs = [[i["rel"], file_digest(i["path"]) if i.get("path") else i["digest"], executable(i)]
+              for i in p["inputs"]]
+    inputs.extend([rel, bytes_digest(data), x] for rel, data, x in (inline_files(p) if files is None else files))
+    inputs.sort()
+    act["inputs"] = inputs
     line = json.dumps(act, sort_keys=True)
     append_line(LOG and LOG + ".actions", line)
     return hashlib.sha256(line.encode()).hexdigest()
@@ -339,7 +506,8 @@ def tree_bytes(root):
 
 
 def run_action(p):
-    key = action_key(p)
+    files = inline_files(p)
+    key = action_key(p, files)
     ac = os.path.join(CAS, "ac", key)
     if os.path.exists(ac) and not p.get("skipCacheLookup"):
         res = json.load(open(ac)); res["cached"] = True; return res
@@ -352,9 +520,10 @@ def run_action(p):
             dst = os.path.join(root, i["rel"]); os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(i.get("path") or blob_path(i["digest"]), dst)
             if executable(i): os.chmod(dst, 0o755)
-        for f in p.get("files", []):
-            dst = os.path.join(root, f["rel"]); os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "w") as h: h.write(f["contents"])
+        for rel, data, x in files:
+            dst = os.path.join(root, rel); os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as h: h.write(data)
+            if x: os.chmod(dst, 0o755)
         for o in p["outputs"]: os.makedirs(os.path.join(root, os.path.dirname(o)), exist_ok=True)
         enforce = enforced(p.get("target"))
         staged = tree_bytes(root) if enforce else 0
@@ -399,8 +568,12 @@ def materialize(p):
             raise Err(code, f"fake: a materialize of *{suffix} answers {code}")
     for f in p["files"]:
         check_gone()                    # no write into the workspace starts after end of input
-        src = blob_path(f["digest"])
-        if os.path.exists(f["path"]) and file_digest(f["path"]) == f["digest"]:
+        digest = f["digest"]
+        if WRONG_OUTPUT_TARGET:
+            with _lock:
+                digest = _wrong_output_digests.get(digest, digest)
+        src = blob_path(digest)
+        if os.path.exists(f["path"]) and file_digest(f["path"]) == digest:
             present += 1; continue
         if not os.path.exists(src): raise Err("NOT_FOUND", "blob not in the CAS", [f["digest"]])
         os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
@@ -411,15 +584,17 @@ def materialize(p):
             while not (_gone.is_set() and os.path.exists(SLOW_WRITE_GO)) and time.monotonic() < deadline:
                 time.sleep(0.01)
         shutil.copyfile(src, tmp)
-        if file_digest(tmp) != f["digest"]: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
+        if file_digest(tmp) != digest: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
-        written += 1; nbytes += int(f["digest"].split("/")[1])
+        written += 1; nbytes += int(digest.split("/")[1])
     return {"written": written, "present": present, "bytes": nbytes}
 
 
 def hello(p):
+    global _inline_source_path
     time.sleep(float(os.environ.get("FAKE_HELLO_DELAY_S") or 0))
     res = hello_answer(p)
+    _inline_source_path = res.get("inlineSourcePath") is True
     # The answer too, with its time, so a test can tell when the service answered again
     append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time()})
     return res
@@ -428,7 +603,7 @@ def hello(p):
 def hello_answer(p):
     sequence = os.environ.get("FAKE_HELLO_SEQUENCE")
     later = (os.environ.get("FAKE_UNREACHABLE_LATER") or os.environ.get("FAKE_UNVERIFIED_LATER")
-             or os.environ.get("FAKE_HELLO_STATE"))
+             or os.environ.get("FAKE_HELLO_STATE") or os.environ.get("FAKE_INLINE_SOURCE_PATH_LATER"))
     nth = 1
     if later:
         with _lock, open(later, "a+") as f:
@@ -453,6 +628,9 @@ def hello_answer(p):
         res.pop("toolchainVerified", None); res.pop("toolchainGithash", None)
     if os.environ.get("FAKE_UNVERIFIED") == "1" or (sequence == "refused-later" and nth > 1):
         res["toolchainVerified"] = False
+    if os.environ.get("FAKE_INLINE_SOURCE_PATH") != "0" and not (
+            nth > 1 and os.environ.get("FAKE_INLINE_SOURCE_PATH_LATER")):
+        res["inlineSourcePath"] = True
     return res
 
 

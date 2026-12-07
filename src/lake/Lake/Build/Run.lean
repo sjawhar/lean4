@@ -424,6 +424,7 @@ re-checked instead of compiled (`Module.usageVerdict`).
 -/
 def mkKeptCheck (ws : Workspace) : IO (Option KeptChecker × Lean.NameSet) := do
   let checker? ← do
+    if ws.lakeEnv.usageCutoff && !ws.lakeEnv.usageCutoffKeep then pure none else
     let some cmd := (← IO.getEnv "LAKE_KEPT_CHECKER") | pure none
     if cmd.isEmpty then pure none else
     unless ws.lakeEnv.usageCutoff do
@@ -616,6 +617,8 @@ def finalizeBuild
     -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
+    let env := bctx.workspace.lakeEnv
+    print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
     flush mctx.out
   -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
   -- (e.g. `lake exe` runs).
