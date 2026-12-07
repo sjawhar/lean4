@@ -6,7 +6,7 @@ source ../resident-lib.sh
 # `pod/<id>.json`) occupy at most `LAKE_RESIDENT_POD_MAX` slots, whatever `LAKE_RESIDENT_DIR` each client names. The
 # cases, with the admission phase (and the process's activity) that each covers in parentheses:
 # - idleLongest: a client of another workspace that finds the number reached stops the process idle longest (the one
-#   whose last build ended first, not the one that started first) and starts its own.
+#   that went idle first, not the one that started first) and starts its own.
 # - busy: where no process of the pod is idle, a client of another workspace builds as today (`reason: pod-busy`) and
 #   stops nothing.
 # - otherBuildStops: a client of another Lake build (a copy of the executable at another path) reads the record of the
@@ -206,7 +206,8 @@ case_idleLongest() {
   procs_are "$pb"
 
   # With room for two, a third workspace's client stops the process idle longest: il-a's process started first but
-  # ran the last build, so il-b's goes.
+  # went idle last, so il-b's goes. A process goes idle only once it has freed what its build held, so the case waits
+  # for il-b's to be idle before il-a's second build.
   stop_residents
   inb il-a LAKE_RESIDENT_POD_MAX=2 --
   want_exit 0
@@ -219,13 +220,13 @@ case_idleLongest() {
   expect_new "$RB_PID" true
   pb=$(builder_of "$RB_PID")
   procs_are "$pa" "$pb"
+  wait_idle "$pb"
   inb il-a LAKE_RESIDENT_POD_MAX=2 --
   want_exit 0
   expect_resident "$RB_PID"
   expect_new "$RB_PID" false
   [ "$(builder_of "$RB_PID")" = "$pa" ] || fail "il-a's second build did not run in its process $pa"
   wait_idle "$pa"
-  wait_idle "$pb"
   inb il-c LAKE_RESIDENT_POD_MAX=2 --
   want_exit 0
   expect_resident "$RB_PID"
