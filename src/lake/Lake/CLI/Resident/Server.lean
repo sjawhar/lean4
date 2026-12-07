@@ -36,6 +36,7 @@ import Std.Data.TreeMap.Raw.Basic
 import Init.Data.String.TakeDrop
 import Init.Data.Array.QSort
 import Init.While
+import Init.System.Platform
 
 /-! # The resident Lake process
 
@@ -581,12 +582,36 @@ def storeSize (store : BuildStore) : Nat :=
   DPHashMap.foldl (fun n _ _ => n + 1) 0 store
 
 /--
+Gives the pages of what a build freed back to the system. Under mimalloc an object freed on another
+thread goes back to the page of the thread that allocated it, and only that thread gives an empty page
+back (`Lean.ModuleUsage.releaseThreadMemory`), so the pages of the task pool's idle workers would stay
+resident until the next build. One task on each worker of the pool as the runtime starts it
+(`LEAN_NUM_THREADS` where it names a number above zero, else the machine's processors) waits until
+all have started, at most 100 ms, so that no worker runs two of them, then releases its worker's
+pages; then the calling thread releases its own.
+-/
+def releasePoolMemory : BaseIO Unit := do
+  let n := (← envNat? "LEAN_NUM_THREADS").getD 0
+  let workers := if n > 0 then n else max 1 (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  let started ← IO.mkRef 0
+  let tasks ← (Array.range workers).mapM fun _ => BaseIO.asTask do
+    started.modify (· + 1)
+    let deadline := (← IO.monoMsNow) + 100
+    repeat
+      if (← started.get) ≥ workers || (← IO.monoMsNow) ≥ deadline then break
+      IO.sleep 1
+    ModuleUsage.releaseThreadMemory
+  for task in tasks do IO.wait task
+  ModuleUsage.releaseThreadMemory
+
+/--
 Frees what a build held, after its `exit` frame and in its turn, so that a build that comes meanwhile
-waits for it: empties the stores of its jobs on a task of their own, which it awaits, and gives each
+waits for it: empties the stores of its jobs on a task of their own, which it awaits, gives each
 value that `processState` classes `reset` the value of a new process, with the process's own standard
-error in place of the client's. A store that a job of the build filled again stays counted: the
-process then runs no other build (`serveBuild`) and exits once its clients have their answers. Then
-moves the process back to `idle`.
+error in place of the client's, and gives the freed pages back to the system (`releasePoolMemory`,
+on this thread too, which ran the build's driver). A store that a job of the build filled again stays
+counted: the process then gives no pages back, runs no other build (`serveBuild`) and exits once its
+clients have their answers. Then moves the process back to `idle`.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
@@ -596,8 +621,9 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   let left ← IO.wait freeing
   st.held.atomically (set ({stores := left} : HeldState))
   resetProcessState st.stderr
-  unless left.isEmpty do
-    st.status.atomically (modify fun s => {s with exitRequested := true})
+  -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
+  if left.isEmpty then releasePoolMemory
+  else st.status.atomically (modify fun s => {s with exitRequested := true})
   st.markIdle
 
 /--
