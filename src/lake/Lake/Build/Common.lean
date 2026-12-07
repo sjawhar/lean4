@@ -80,11 +80,11 @@ public structure BuildMetadata where
   -/
   localHash? : Option Hash := none
   /--
-  For a module, the path and hash of its source file, for `Module.sourceKeep?`, that a restore of this exact input
-  recorded: from the cache, through the usage index, or from the module's own archive. A compile records the source
-  in `inputs` instead.
+  For a module, the hash of its source file, for `Module.sourceKeep?`, that a restore of this exact input recorded:
+  from the cache, through the usage index, or from the module's own archive. It names no path, since the trace file is
+  the module's own. A compile records the source in `inputs` instead.
   -/
-  source? : Option (String × Hash) := none
+  source? : Option Hash := none
   /--
   The build service's record of the outputs (`remote`), for outputs that a service action made. It
   is kept out of `outputs?` too, and an archive does not keep it.
@@ -135,8 +135,8 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   let log ← obj.getD "log" {}
   let synthetic ← obj.getD "synthetic" false
   let localHash? ← obj.get? "localHash"
-  let source? ← obj.get? "source"
   -- A record that does not parse is no record: the trace still describes its outputs
+  let source? : Option Hash := (obj.get? "source").toOption.join
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
   return {depHash, inputs, outputs?, log, synthetic, localHash?, source?, remote?, fromArchive}
@@ -258,12 +258,12 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
 
 /--
 Write a trace from a cache entry, preserving its log, service record, and archive mark, then replay the log.
-`source?` records the module's source path and hash for `Module.sourceKeep?`, on a restore of the exact input.
+`source?` records the module's source hash for `Module.sourceKeep?`, on a restore of the exact input.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
   (remote? : Option RemoteExec.Record := none) (fromArchive := false)
-  (source? : Option (String × Hash) := none)
+  (source? : Option Hash := none)
 : JobM Unit := do
   let data := {BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive with source?}
   data.writeFile path

@@ -313,6 +313,54 @@ check_index_restore() {
   check match_pat "usage index: restored (${names}) \\(" "$CASE/edit.log"
 }
 
+# Builds T.A in the current tree, a copy of the seed's sources with no build directory, and checks that B was restored
+# from the cache as KIND says, with the seed's bytes.
+restore_here() {
+  local kind=$1
+  test ! -e "$LIB"
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_no_build A
+  check_no_build B
+  case $kind in
+    files) check grep -Fx -- "trace: restored artifact from cache to: $(pwd -P)/$LIB/B.olean" "$CASE/edit.log" ;;
+    index) check_index_restore ;;
+    *)
+      if [[ $SERVICE == 1 ]]; then
+        # B's mapping resolves per file from its service record, which still names the removed `.olean`; a packed
+        # archive is refused (`needRecord` in `Module.fetchRemote`), so the usage index restores B.
+        check_action Replayed
+        if [[ $kind == packed-archive ]]; then check_index_restore; fi
+      else
+        check_action Unpacked
+      fi
+      ;;
+  esac
+  # With lazy service outputs, either tree can still hold B's files, whose bytes `cmp` reads.
+  check fetch_held
+  check fetch_held_in "$CASE/pkg"
+  check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
+  check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
+}
+
+# check_source_entries FIRST SECOND: B's traces in the restored trees FIRST and SECOND have the same `source` entry, a
+# string that holds no path, and neither trace holds the absolute path of its own tree.
+check_source_entries() {
+  check "$PYTHON" - "$LIB/B.trace" "$(cd -- "$1" && pwd -P)" "$(cd -- "$2" && pwd -P)" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+entries = []
+for tree in sys.argv[2:]:
+    data = (Path(tree) / sys.argv[1]).read_bytes()
+    assert tree.encode() not in data, (tree, data)
+    entries.append(json.loads(data)['source'])
+assert entries[0] == entries[1], entries
+assert isinstance(entries[0], str) and '/' not in entries[0] and '\\' not in entries[0], entries[0]
+PY
+}
+
 keep_after_restore() {
   local kind=$1 source_record=${2:-present} ir=.lake/build/ir/T
   keep_fixture
@@ -367,55 +415,49 @@ PY
   mkdir "$CASE/restored"
   cp -r T lakefile.toml Check.lean "$CASE/restored/"
   cd "$CASE/restored"
-  test ! -e "$LIB"
-  build_edit T.A
-  check test "$BUILD_RC" = 0
-  check_no_build A
-  check_no_build B
-  case $kind in
-    files) check grep -Fx -- "trace: restored artifact from cache to: $(pwd -P)/$LIB/B.olean" "$CASE/edit.log" ;;
-    index) check_index_restore ;;
-    *)
-      if [[ $SERVICE == 1 ]]; then
-        # B's mapping resolves per file from its service record, which still names the removed `.olean`; a packed
-        # archive is refused (`needRecord` in `Module.fetchRemote`), so the usage index restores B.
-        check_action Replayed
-        if [[ $kind == packed-archive ]]; then check_index_restore; fi
-      else
-        check_action Unpacked
-      fi
-      ;;
-  esac
-  # With lazy service outputs, either tree can still hold B's files, whose bytes `cmp` reads.
-  check fetch_held
-  check fetch_held_in "$CASE/pkg"
-  check cmp "$CASE/pkg/$LIB/B.olean" "$LIB/B.olean"
-  check cmp "$CASE/pkg/$LIB/B.usepack" "$LIB/B.usepack"
-  if [[ $source_record == missing ]]; then
-    "$PYTHON" - "$LIB/B.trace" <<'PY'
+  restore_here "$kind"
+  case $source_record in
+    missing|with-path)
+      "$PYTHON" - "$LIB/B.trace" "$source_record" "$(pwd -P)/T/B.lean" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-p = Path(sys.argv[1])
+p, record, source_file = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 trace = json.loads(p.read_text())
 assert trace['localHash'] and not trace['inputs']
-del trace['source']
+if record == 'missing':
+    del trace['source']
+else:
+    # A `[path, hash]` entry: the source's absolute path in this tree beside its hash
+    assert isinstance(trace['source'], str), trace['source']
+    trace['source'] = [source_file, trace['source']]
 p.write_text(json.dumps(trace))
 PY
-  fi
+      ;;
+    elsewhere)
+      # A restore of B in a tree at another absolute path writes the same entry, which keeps B there too.
+      local first=$PWD second="$CASE/moved/again/tree"
+      mkdir -p "$second"
+      cp -r T lakefile.toml Check.lean "$second/"
+      cd "$second"
+      restore_here "$kind"
+      check_source_entries "$first" "$second"
+      ;;
+  esac
 
   # This cache was populated only for the original text.
   replace_once T/B.lean '-- red' '-- tan'
   build_edit T.A
   check test "$BUILD_RC" = 0
-  if [[ $source_record == missing ]]; then
-    check_action Built
-    check test "$(grep -Eo 'source keep: decision T\.B .*' "$CASE/edit.log" || true)" \
-      = 'source keep: decision T.B no-record'
-  else
-    check_keep
-  fi
+  case $source_record in
+    missing|with-path)
+      check_action Built
+      check test "$(grep -Eo 'source keep: decision T\.B .*' "$CASE/edit.log" || true)" \
+        = 'source keep: decision T.B no-record'
+      ;;
+    *) check_keep ;;
+  esac
   check_no_build A
   check_answer 7
   compare_fresh T.A
@@ -647,6 +689,8 @@ run_stamp_row K-14-base-format member_format 14 16
 run_row K-15 k15
 run_stamp_row keep-after-cache-restore keep_after_restore files
 run_stamp_row keep-after-cache-restore-no-source-record keep_after_restore files missing
+run_stamp_row keep-after-cache-restore-path-source keep_after_restore files with-path
+run_stamp_row keep-after-cache-restore-elsewhere keep_after_restore files elsewhere
 run_stamp_row keep-after-mapped-archive-restore keep_after_restore mapped-archive
 run_stamp_row keep-after-packed-archive-restore keep_after_restore packed-archive
 run_stamp_row keep-after-index-restore keep_after_restore index

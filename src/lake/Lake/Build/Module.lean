@@ -2874,17 +2874,13 @@ def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM B
 
 /--
 Whether a trace that a restore from the cache, or an unpack of the module's own archive, writes records the module's
-source (`ModulePreSetup.restoredSource`): only a module eligible for a source keep (`Module.sourceKeep?`) needs it.
+source hash (`BuildMetadata.source?`): only a module eligible for a source keep (`Module.sourceKeep?`) needs it.
 -/
 def Module.needsRestoredSource (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
   return presetup.srcStamp?.isSome && (← mod.usageIndexApplies presetup)
 
-/-- The module's source path and hash, as a restored trace records them for `Module.sourceKeep?`. -/
-def ModulePreSetup.restoredSource (presetup : ModulePreSetup) : String × Hash :=
-  (presetup.srcFile.toString, presetup.srcHash)
-
 /--
-Adds the module's local hash and source (`ModulePreSetup.restoredSource`) to `savedTrace`, the trace that an unpack of
+Adds the module's local hash and source hash (`BuildMetadata.source?`) to `savedTrace`, the trace that an unpack of
 an archive of the module's input `inputHash` wrote: an archive's trace keeps neither, and `Module.sourceKeep?` needs
 both. Only these two keys are added, so the trace still has no `inputs` or `synthetic`. Returns the trace as it then is;
 a trace of another input, or a file that is no JSON object, stays as it is.
@@ -2896,7 +2892,7 @@ def Module.recordUnpackedSource (mod : Module) (presetup : ModulePreSetup) (inpu
   let .ok contents ← (IO.FS.readFile mod.traceFile).toBaseIO | return savedTrace
   let .ok trace@(.obj _) := Json.parse contents | return savedTrace
   let localHash := presetup.localTrace.hash
-  let source := presetup.restoredSource
+  let source := presetup.srcHash
   let trace := (trace.setObjVal! "localHash" (toJson localHash)).setObjVal! "source" (toJson source)
   IO.FS.writeFile mod.traceFile trace.pretty
   return .ok {data with localHash? := some localHash, source? := some source}
@@ -2948,10 +2944,10 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
       return none
     ModuleLine.checkKeptSource line? mod presetup
     -- The source keep reads only records that name this local and input hash (`Module.sourceRecords`)
-    let source? : Option (String × Hash) ← id do
+    let source? : Option Hash ← id do
       unless (← mod.needsRestoredSource presetup) do return none
       if (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some depTrace.hash) then
-        return some presetup.restoredSource
+        return some presetup.srcHash
       return none
     writeFetchTrace mod.traceFile depTrace.hash
       (toJson {arts.descrs.withoutRecords with ltar? := none}) log
@@ -3025,12 +3021,13 @@ inductive SkipOrBuildResult (α : Type) where
 Keeps the outputs of the module's last compile for an edit of its source alone: an edit of a comment, or of the text
 after the last command, that leaves every token its bytes and its byte offset.
 
-The saved trace must name the source's hash under the path `recFetchInput` captions it with, and the module's local
-hash with that source hash in its place must be the saved local hash (`ModulePreSetup.localHashWithSource?`): every
-other local input is unchanged. Lake then reads the source once and takes two verdicts over that text: its source
-verdict against the records of that compile (`Module.sourceRecords`, which the `.usekey`'s `local` and `input` must
-name), and the usage verdict with the saved local hash in place of the new one (`Module.usageVerdict`). The source
-keep also requires import provides digests to match so the retained `.usage` still describes the imports. The text
+The saved trace must name the source's hash, in its inputs under the path `recFetchInput` captions it with or, in a
+restored trace, alone (`BuildMetadata.source?`), and the module's local hash with that source hash in its place must
+be the saved local hash (`ModulePreSetup.localHashWithSource?`): every other local input is unchanged. Lake then reads
+the source once and takes two verdicts over that text: its source verdict against the records of that compile
+(`Module.sourceRecords`, which the `.usekey`'s `local` and `input` must name), and the usage verdict with the saved
+local hash in place of the new one (`Module.usageVerdict`). The source keep also requires import provides digests to
+match so the retained `.usage` still describes the imports. The text
 must be the one the input hash covers (`Module.checkSourceUnchanged`) and the file the one `recFetchInput` read, before and
 after the decision.
 
@@ -3039,9 +3036,9 @@ is rewritten with the new local and input hashes (`Module.rebindSourceRecords`),
 trace is written with the new input, the saved outputs, log and service record: the module is then what a compile of
 the new text would leave. With `LAKE_USAGE_CUTOFF_TRACE=1`, logs `source keep: decision <module> <kept | reason>` for
 every source edit that reaches the verdict. For a stale saved trace that Lake can parse, a missing or unusable source
-hash or a missing local hash gives `no-record` unless the source or local inputs are known to be unchanged.
-A malformed `source` or `localHash` field invalidates the trace. Lake logs no source decision if the trace is missing
-or invalid, or under `--no-build`.
+hash or a missing local hash gives `no-record` unless the source or local inputs are known to be unchanged. A `source`
+field that is not a hash gives no source hash, but a malformed `localHash` field invalidates the trace. Lake logs no
+source decision if the trace is missing or invalid, or under `--no-build`.
 Returns `none` when outputs are not kept, under `--no-build`, and when the file system gives no stamp of the source
 (Windows), which leaves no way to tell the file the decision read from one written over it. It also returns `none`, and
 logs no decision, when the selected `lean`'s githash is not Lake's: the check relexes the new text with the lexer
@@ -3070,12 +3067,13 @@ def Module.sourceKeep? (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
   -- the source among the trace's top-level inputs by the caption `recFetchInput` gives it, and only where one input
   -- has it: a service mode's timeout rule appends an input (`RemoteSession.mixTimeout`), so no fixed distance from
   -- the end of the inputs names the source. A nested input serializes as its own inputs, never as a hash. A trace with
-  -- no such input takes the source a cache restore recorded for the same path (`BuildMetadata.source?`).
+  -- no such input takes the source hash a restore recorded (`BuildMetadata.source?`): the trace is the module's own,
+  -- so it names the module's source by its hash alone.
   let srcPath := presetup.srcFile.toString
   let oldSource? : Option Hash :=
     match data.inputs.filterMap (fun (caption, val) => if caption == srcPath then some val else none) with
     | #[src] => (fromJson? (α := Hash) src).toOption
-    | #[] => data.source?.bind fun (path, hash) => if path == srcPath then some hash else none
+    | #[] => data.source?
     | _ => none
   let logDecision (reason : String) : JobM PUnit := do
     -- Without a local hash, the guard above already checked the trace flag.
@@ -4297,7 +4295,7 @@ where
         -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
         -- Only a restore of this build's own input knows its local inputs, not an alias's earlier compile.
         let exact := inputHash?.isNone
-        let source? := if exact && (← mod.needsRestoredSource presetup) then some presetup.restoredSource else none
+        let source? := if exact && (← mod.needsRestoredSource presetup) then some presetup.srcHash else none
         writeFetchTrace mod.traceFile inputHash
           (toJson arts.descrs.withoutRecords) hit.log
           (if exact then some presetup.localTrace.hash else none) (remote? := hit.remote?)
