@@ -139,6 +139,51 @@ LEAN
   changed_value '/-- red -/' '/-- tan -/' red tan
 }
 
+doc_tactic() {
+  fixture s
+  cat > T/B.lean <<'LEAN'
+import Lean
+/-! Read a docstring from the same module in a tactic. -/
+/-- red -/
+def documented := 1
+open Lean Elab Tactic in
+def s : String := by
+  run_tac do
+    let some doc ← findDocString? (← getEnv) ``documented | throwError "missing docstring"
+    (← getMainGoal).assign (mkStrLit doc.trimAscii.toString)
+LEAN
+  changed_value '/-- red -/' '/-- tan -/' red tan
+}
+
+doc_eval() {
+  local size
+  fixture s
+  cat > T/B.lean <<'LEAN'
+import Lean
+/-! Print a docstring from the same module with `#eval`. -/
+/-- red -/
+def documented := 1
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let some doc ← findDocString? (← getEnv) ``documented | throwError "missing docstring"
+  IO.println s!"B-doc: {doc.trimAscii}"
+def s := "fixed"
+LEAN
+  size=$(wc -c < T/B.lean)
+  seed T.A
+  match_text 'B-doc: red' "$CASE/seed.log"
+  replace_once T/B.lean '/-- red -/' '/-- tan -/'
+  test "$(wc -c < T/B.lean)" = "$size"
+  build_edit T.A
+  check test "$BUILD_RC" = 0
+  check_action Built
+  check_verdict 'changed retained bytes'
+  check match_text 'B-doc: tan' "$CASE/edit.log"
+  check_no_build A
+  check observe_value fixed "$CASE/value.obs"
+  compare_fresh T.A
+}
+
 sorry_move() {
   fixture s
   printf '%s\n' '/-! An importer uses a declaration with a position-bearing sorry. -/' \
@@ -542,6 +587,8 @@ run_row S-6 file_map_read
 run_row S-7 macro_read
 run_row S-8 exit_edit
 run_row S-9 doc_read
+run_row S-9-tactic doc_tactic
+run_row S-9-eval doc_eval
 run_row S-10 sorry_move
 run_row S-11 header_reader
 run_row S-12-lean-library precompiled_import lean
