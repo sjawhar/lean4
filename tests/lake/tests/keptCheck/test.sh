@@ -18,6 +18,7 @@ if [ "$OS" = Windows_NT ]; then
 fi
 
 STUB="$PWD/stub.sh"
+RPID="$PWD/../resident-pid.sh"
 mkdir -p work && cd work
 export LAKE_ARTIFACT_CACHE=false
 unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_KEPT_CHECKER_TIMEOUT STUB_MODE STUB_VERDICTS
@@ -730,7 +731,8 @@ test_exp ! -e t55o.log
 # Interrupting Lake (`SIGINT` to its process group, as a terminal's Ctrl-C does) while the checker is
 # busy: the checker, in a session of its own, does not get the signal, but its standard input reaches
 # its end when Lake dies, and it stops (as the stub does in `mute-once`); it never held the workspace
-# build lock, so the next build does not wait
+# build lock, so the next build does not wait. Lake is the resident Lake process that runs the build,
+# whose process group is its own, else the script's `lake` (`../resident-pid.sh`).
 mkp t50
 test_run -d t50 build P
 seta t50 2
@@ -745,20 +747,25 @@ set +m
 # (the stub stops answering at its first request, whichever candidate that is)
 for _ in $(seq 3000); do [ -s t50.log ] && break; sleep 0.1; done
 test_exp -s t50.log
-test_cmd kill -INT -- "-$script_pid"
+lake_builder=$("$RPID" "$(pgrep -P "$script_pid")")
+lake_group=$(ps -o pgid= -p "$lake_builder" | tr -d ' ')
+test_cmd kill -INT -- "-$script_pid" $([ "$lake_group" = "$script_pid" ] || echo "-$lake_group")
 if wait "$script_pid"; then rc=0; else rc=$?; fi
 test_exp "$rc" = 130
 test_exp ! -e t50.after
 stub_pid=$(head -1 t50.log.pids)
 for _ in $(seq 3000); do kill -0 "$stub_pid" 2>/dev/null || break; sleep 0.1; done
 test_cmd_fails kill -0 "$stub_pid"
+for _ in $(seq 3000); do kill -0 "$lake_builder" 2>/dev/null || break; sleep 0.1; done
+test_cmd_fails kill -0 "$lake_builder"
 if timeout 600 "$LAKE" -d t50 build P --no-build > t50nb.out 2>&1; then rc=0; else rc=$?; fi
 test_cmd cat t50nb.out
 test_exp "$rc" = 3
 test_cmd_fails grep -q 'waiting for another Lake process' t50nb.out
 # ... and so with `SIGTERM` to Lake's process group, which is what `timeout` sends (to its own group:
 # Lake's, not the checker's). It is sent once the checker has a request, however long the build takes
-# to get there
+# to get there. A resident Lake process exits on it once its build has ended, which its client's end
+# cancels.
 mkp t51
 test_run -d t51 build P
 seta t51 2
@@ -769,12 +776,16 @@ lake_pid=$!
 set +m
 for _ in $(seq 3000); do [ -s t51.log ] && break; sleep 0.1; done
 test_exp -s t51.log
-test_cmd kill -TERM -- "-$lake_pid"
+lake_builder=$("$RPID" "$lake_pid")
+lake_group=$(ps -o pgid= -p "$lake_builder" | tr -d ' ')
+test_cmd kill -TERM -- "-$lake_pid" $([ "$lake_group" = "$lake_pid" ] || echo "-$lake_group")
 if wait "$lake_pid"; then rc=0; else rc=$?; fi
 test_exp "$rc" = 143
 stub_pid=$(head -1 t51.log.pids)
 for _ in $(seq 3000); do kill -0 "$stub_pid" 2>/dev/null || break; sleep 0.1; done
 test_cmd_fails kill -0 "$stub_pid"
+for _ in $(seq 3000); do kill -0 "$lake_builder" 2>/dev/null || break; sleep 0.1; done
+test_cmd_fails kill -0 "$lake_builder"
 if timeout 600 "$LAKE" -d t51 build P --no-build > t51nb.out 2>&1; then rc=0; else rc=$?; fi
 test_exp "$rc" = 3
 test_cmd_fails grep -q 'waiting for another Lake process' t51nb.out

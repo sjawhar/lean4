@@ -49,7 +49,7 @@ case_2() {
   # so once t1's Lake is killed, t2 takes the lock and compiles `P.X` while that `lean` still runs
   case_dir 2
   probe mkp P.X
-  local lock map orphans p
+  local lock map orphans p b1 b2
   lock="$(lock_path "$HASH_P_X")"
   map="$(mapping_path "$HASH_P_X")"
   mkp t1
@@ -60,13 +60,15 @@ case_2() {
   start_lake t2 t2 build P.X
   wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
   show_locks "$lock"
-  orphans="$(pgrep -P "$PID_t1" -x lean || true)"
+  b1="$(builder t1)"
+  b2="$(builder t2)"
+  orphans="$(pgrep -P "$b1" -x lean || true)"
   echo "the lean of t1: ${orphans:-none}"
   test_exp -n "$orphans"
   EXTRA_PIDS+=($orphans)
-  test_cmd kill -9 "$PID_t1"
+  test_cmd kill -9 "$b1"
   wait_lake t1 10
-  wait_until 30 "t2 (pid $PID_t2) holds $lock" is_held_by "$lock" "$PID_t2"
+  wait_until 30 "t2 (pid $b2) holds $lock" is_held_by "$lock" "$b2"
   wait_until 60 "t2 compiles P.X (the second compile)" counter_is 2 "$COUNTER"
   show_locks "$lock"
   for p in $orphans; do expect_running "the orphaned lean of t1" "$p"; done
@@ -88,7 +90,7 @@ case_3() {
   # mapping exists (`StallPublish.c`), and is killed there. t2 then compiles `P.X` itself.
   case_dir 3
   probe mkp P.X
-  local lock map marker
+  local lock map marker b1
   lock="$(lock_path "$HASH_P_X")"
   map="$(mapping_path "$HASH_P_X")"
   marker="$CASE_DIR/publish.marker"
@@ -107,9 +109,10 @@ case_3() {
   echo "t1 stalls on the creation of $(cat "$marker")"
   test_exp ! -e "$map"
   expect_cached "$(lib_file t1 P.X olean)"
-  expect_held "$lock" "$PID_t1"
+  b1="$(builder t1)"
+  expect_held "$lock" "$b1"
   expect_blocked "$lock"
-  test_cmd stop_tree "$PID_t1"
+  test_cmd stop_tree "$b1"
   wait_lake t2 60
   expect_rc t2 0
   match_pat 'Built P\.X( |$)' t2.log
@@ -174,7 +177,7 @@ case_5() {
   # input's lock once its outputs are in the cache, not at its exit, so the two waits end.
   case_dir 5
   probe mkab A B
-  local lock_a lock_b start t left
+  local lock_a lock_b start t left b1 b2 b3 b4
   lock_a="$(lock_path "$HASH_A")"
   lock_b="$(lock_path "$HASH_B")"
   for t in t1 t2 t3 t4; do mkab "$t"; done
@@ -182,22 +185,26 @@ case_5() {
   start=$SECONDS
   LEAN_NUM_THREADS=2 start_lake t1 t1 build r1
   LEAN_NUM_THREADS=2 start_lake t3 t3 build r2
-  wait_until 60 "t1 compiles A" compiled_by "$COUNTER_A" "$PID_t1"
-  wait_until 60 "t3 compiles B" compiled_by "$COUNTER_B" "$PID_t3"
-  wait_until 60 "t1 (pid $PID_t1) holds A's lock" is_held_by "$lock_a" "$PID_t1"
-  wait_until 60 "t3 (pid $PID_t3) holds B's lock" is_held_by "$lock_b" "$PID_t3"
+  b1="$(builder t1)"
+  b3="$(builder t3)"
+  wait_until 60 "t1 compiles A" compiled_by "$COUNTER_A" "$b1"
+  wait_until 60 "t3 compiles B" compiled_by "$COUNTER_B" "$b3"
+  wait_until 60 "t1 (pid $b1) holds A's lock" is_held_by "$lock_a" "$b1"
+  wait_until 60 "t3 (pid $b3) holds B's lock" is_held_by "$lock_b" "$b3"
   # Past the gate, t1 requests `B` and t3 requests `A`, while their first compiles still run
   test_cmd touch "$CROSS_GATE"
-  wait_until 60 "t1 (pid $PID_t1) is blocked on B's lock" is_blocked_by "$lock_b" "$PID_t1"
-  wait_until 60 "t3 (pid $PID_t3) is blocked on A's lock" is_blocked_by "$lock_a" "$PID_t3"
+  wait_until 60 "t1 (pid $b1) is blocked on B's lock" is_blocked_by "$lock_b" "$b1"
+  wait_until 60 "t3 (pid $b3) is blocked on A's lock" is_blocked_by "$lock_a" "$b3"
   LEAN_NUM_THREADS=2 start_lake t2 t2 build r1
   LEAN_NUM_THREADS=2 start_lake t4 t4 build r2
-  wait_until 60 "t2 (pid $PID_t2) is blocked on A's lock" is_blocked_by "$lock_a" "$PID_t2"
-  wait_until 60 "t4 (pid $PID_t4) is blocked on B's lock" is_blocked_by "$lock_b" "$PID_t4"
+  b2="$(builder t2)"
+  b4="$(builder t4)"
+  wait_until 60 "t2 (pid $b2) is blocked on A's lock" is_blocked_by "$lock_a" "$b2"
+  wait_until 60 "t4 (pid $b4) is blocked on B's lock" is_blocked_by "$lock_b" "$b4"
   show_locks "$lock_a"
   show_locks "$lock_b"
-  expect_held "$lock_a" "$PID_t1"
-  expect_held "$lock_b" "$PID_t3"
+  expect_held "$lock_a" "$b1"
+  expect_held "$lock_b" "$b3"
   # Only t1 and t3 compile
   expect_eq "compiles of A before \$GO" 1 "$(lines "$COUNTER_A")"
   expect_eq "compiles of B before \$GO" 1 "$(lines "$COUNTER_B")"

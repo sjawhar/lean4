@@ -268,6 +268,13 @@ start_lake() {
   echo "  $name is process $pid"
 }
 
+# builder NAME -- prints, while the build NAME runs, the process ID of the Lake process that runs
+# it: the resident Lake process that runs it, else the `lake` of `start_lake` (`../resident-pid.sh`)
+builder() {
+  local var="PID_$1"
+  "$IL_DIR/../resident-pid.sh" "${!var}"
+}
+
 # show_lake NAME -- prints what the build NAME wrote, and puts both streams in `NAME.log`
 show_lake() {
   cat "$CASE_DIR/$1.out" "$CASE_DIR/$1.err" > "$CASE_DIR/$1.log"

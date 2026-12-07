@@ -111,13 +111,21 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # A file at a temporary name that another Lake process could also use is not this process's: Lake
 # neither removes it nor fails. Here the file has the name that the run's first temporary file
 # would have if such names held only the process ID and a counter, `<entry>.<pid>.0.tmp`, as two
-# Lake processes with the same ID (e.g., in two containers that share the cache) would.
+# Lake processes with the same ID (e.g., in two containers that share the cache) would. The process
+# is the resident Lake process that runs the build, which a `--no-build` of the same key starts
+# first, else `lake` (`../resident-pid.sh`).
 mkdir -p cache4/artifacts
+mark=$(source ../../resident-lib.sh && log_mark)
+(LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
+warm=$!
+wait $warm || true
+builder=$(../../resident-pid.sh "$warm" "$mark")
 (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
 pid=$!
-PLANTED="cache4/artifacts/$TEXT_ENTRY.$pid.0.tmp"
+[ "$builder" != "$warm" ] || builder=$pid
+PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
 echo planted > "$PLANTED"
-echo "\$ (sleep 2; lake build out) & # pid $pid, with $PLANTED"
+echo "\$ (sleep 2; lake build out) & # pid $pid, Lake $builder, with $PLANTED"
 rc=0
 wait $pid || rc=$?
 cat planted.out

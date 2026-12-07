@@ -12,6 +12,10 @@ fi
 # A `lean` whose Lake was killed (`kill -9`) keeps running and writes its outputs into the tree
 # when it finishes. The next build of that tree must not run until it has: otherwise the orphan
 # replaces the outputs that build compiled from the current source with those of the old one.
+# The Lake that runs a build is the resident Lake process that runs it, else the `lake` that the
+# test started (`../resident-pid.sh`).
+
+RPID="$PWD/../resident-pid.sh"
 
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -46,9 +50,10 @@ mkp t; setx t 1 "$WAIT_GO"
 "$LAKE" -d t build P.D P.E > a.log 2>&1 &
 lake_a=$!
 test_cmd wait_until test -f "$STARTED"
-orphans=$(pgrep -P "$lake_a" -x lean || true)
+builder_a=$("$RPID" "$lake_a")
+orphans=$(pgrep -P "$builder_a" -x lean || true)
 test_exp -n "$orphans"
-test_cmd kill -9 "$lake_a"
+test_cmd kill -9 "$builder_a"
 wait "$lake_a" || true
 # Build `X.v := 2` in the tree; let the orphan finish once this build has either waited or finished
 setx t 2
