@@ -914,8 +914,9 @@ public:
 
 /* `Lean.ModuleUsage.ConstWalker`, and `Lean.exprConsts` without a metavariable context. Every expression and name it
 records is reachable from the terms the caller holds for the whole walk (for `usedFromInfoTrees`, which takes them
-borrowed (`@&`), the info trees: their terms and the assignments of their metavariable contexts; for `exprConsts`, its
-borrowed argument), so pointers stay valid and distinct without references. */
+borrowed (`@&`), the info trees: their terms and the assignments of their metavariable contexts; for `reachedByRefs`,
+the imported constants of its `env`; for `exprConsts`, its borrowed argument), so pointers stay valid and distinct
+without references. */
 class const_walker {
     ptr_set                m_closed;    // visited subterms without metavariables
     ptr_set                m_opened;    // visited subterms with metavariables, under `m_mctx`

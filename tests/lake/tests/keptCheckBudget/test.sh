@@ -60,7 +60,7 @@ test_run -d t2 build P
 seta t2 2
 export STUB_LOG="$PWD/t2.log"
 LAKE_KEPT_CHECKER="$STUB" LAKE_KEPT_EXCLUDE="$PWD/exclude" test_out 'Built P.C' -d t2 build P
-match_text 'not asked: a declaration it read by name' produced.out
+match_text 'not asked: a declaration it read by name, A.w, changed' produced.out
 no_match_text 'Checked P.C' produced.out
 test_cmd_fails grep -qsx P.C t2.log
 # ... and its `.olean` is the one a build from scratch makes

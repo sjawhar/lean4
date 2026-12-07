@@ -1146,9 +1146,7 @@ private def reachedByRefs (env : Environment) (s : State) (roots : NameSet) (tar
       | .recInfo r => r.rules.foldl (·.push ·.ctor) r.all.toArray
       | _ => #[]
     if let .recInfo r := ci then
-      for rl in r.rules do
-        unless complete do break
-        complete ← w.walkWithin rl.rhs budget
+      if complete then complete ← r.rules.allM (w.walkWithin ·.rhs budget)
     let new ← w.namesFrom met
     met := met + new.size
     for m in direct ++ new do
