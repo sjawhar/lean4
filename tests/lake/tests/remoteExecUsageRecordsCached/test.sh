@@ -3,7 +3,7 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# R3: the two trees share only the fake's action cache, not Lake's cache or build outputs.
+# The two trees share only the fake's action cache, not Lake's cache or build outputs.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 make_records "$W/seed"
 LAKE_CACHE_DIR="$W/seed-cache" remote_build seed "$W/seed" "${record_targets[@]}"

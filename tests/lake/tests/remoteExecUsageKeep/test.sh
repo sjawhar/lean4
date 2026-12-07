@@ -41,7 +41,7 @@ local_keeps() {
   done
 }
 
-# K-1/K-4/K-11: one executed dependency, no run of B, and B replays its own log and record.
+# One executed dependency, no run of B, and B replays its own log and record.
 make_chain "$W/service"
 make_chain "$W/local"
 remote_build seed "$W/service" T.C
@@ -62,14 +62,14 @@ test_exp "$(dep_hash "$W/seed-B.trace")" != "$(dep_hash "$W/service/$OUT/B.trace
 build_at local-unused "$W/local" -v T.C
 test_cmd_eq "$(remote_results unused kept)" local_keeps local-unused "$W/local"
 
-# K-16: unchanged inputs replay the trace, rather than making another keep decision.
+# Unchanged inputs replay the trace, rather than making another keep decision.
 remote_build replay "$W/service" -v T.B
 hello_only replay
 match_text 'Replayed T.B' "$W/replay.out"
 test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results replay
 assert_record "$W/seed-B.trace" "$W/service/$OUT/B.trace" "$W/replay.jsonl"
 
-# K-17: the importer needs a compile, but it takes the kept .olean by path, without a promotion.
+# The importer needs a compile, but it takes the kept .olean by path, without a promotion.
 cp -r "$W/service" "$W/importer"
 printf '\ndef cEdit : Nat := c + 1\n' >> "$W/importer/T/C.lean"
 remote_build importer "$W/importer" T.C
@@ -85,7 +85,7 @@ imp, = (i for i in req['inputs'] if i['rel'] == 'lib/cutoff.0/T/B.olean')
 assert (tree / imp['path']).resolve() == (tree / out / 'B.olean').resolve(), imp
 PY
 
-# K-2/K-6: a used edit runs B before C, and the unused/used/revert sequence agrees with local mode.
+# A used edit runs B before C, and the unused/used/revert sequence agrees with local mode.
 for row in used revert; do
   snapshot_traces "local-$row" "$W/local"
   if [ "$row" = used ]; then value=2; else value=1; fi
@@ -100,7 +100,7 @@ for row in used revert; do
   test_cmd_eq "$(remote_results "$row" kept)" local_keeps "local-$row" "$W/local"
 done
 
-# K-3: separate trees and Lake caches share only the fake action cache.
+# Separate trees and Lake caches share only the fake action cache.
 (
   export FAKE_CAS="$W/cached-cas"
   make_chain "$W/cache-prime"
@@ -117,7 +117,7 @@ done
   assert_record "$W/cached-B.trace" "$W/cached/$OUT/B.trace" "$W/cached-edit.jsonl"
 )
 
-# K-5 and K-21 have different caches. The local build in K-21 proves the recordless
+# The service and local arms have different caches. The local arm proves the recordless
 # candidate passes the cutoff; it is the lack of a service record that excludes it.
 for mode in service local; do (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -169,7 +169,7 @@ PY
   test_exp -f "$LAKE_CACHE_DIR/outputs/cutoff/$hash.json"
 ); done
 
-# K-7a: touching the old outputs and the replacement's artifacts cannot affect B's decision.
+# Touching the old outputs and the replacement's artifacts cannot affect B's decision.
 make_chain "$W/touched"
 remote_build touch-seed "$W/touched" T.B
 touch -t 200001010000 "$W/touched/$OUT/A.olean" "$W/touched/$OUT/A.usepack"
@@ -194,7 +194,7 @@ make_shared() {
   printf '/-! The shared input. -/\ndef sharedValue : Nat := 1\n' > "$dir/dep/D.lean"
 }
 
-# K-7b: two workspaces use the same module; restore the exact times, not its old contents.
+# Two workspaces use the same module; restore the exact times, not its old contents.
 shared="$W/mtimes"
 make_shared "$shared"
 printf 'import D\n/-! A use of the shared definition. -/\ndef b : Nat := sharedValue\n' > "$shared/first/T/B.lean"
@@ -221,7 +221,7 @@ remote_build mtime-edited "$shared/first" T.B
 test_cmd_eq T.B run_targets mtime-edited
 test_cmd_eq 'executed T.B' remote_results mtime-edited executed
 
-# K-8: E has compiled against D, then Slow holds the request before M's decision.
+# E has compiled against D, then Slow holds the request before M's decision.
 # The second workspace changes D before Lake checks whether to keep M's proof.
 for edit in unused used; do (
   shared="$W/race-$edit"
@@ -297,7 +297,7 @@ for edit in unused used; do (
   if usepack_has "$pack" k; then echo 'FAILURE: raced T.M has a key'; exit 1; fi
 )
 
-# K-9a/b/c: down at startup, unavailable only for B, and wait until a probe sees the outage.
+# Down at startup, unavailable only for B, and wait until a probe sees the outage.
 make_chain "$W/unreachable"
 remote_build unreachable-seed "$W/unreachable" T.B
 unused_edit "$W/unreachable"
@@ -341,7 +341,7 @@ for part in k u v; do usepack_has "$W/fallback/$OUT/B.usepack" "$part"; done
   test_cmd_eq 1 grep -cE 'usage cutoff: decision T\.B$' "$W/wait.out"
 )
 
-# K-9d: a stale B can keep under fail even when startup already knows the service is down.
+# A stale B can keep under fail even when startup already knows the service is down.
 make_chain "$W/fail-down"
 remote_build fail-down-seed "$W/fail-down" T.B
 unused_edit "$W/fail-down"
@@ -350,7 +350,7 @@ FAKE_UNREACHABLE=1 remote_status 0 fail-down "$W/fail-down" T.B
 hello_only fail-down
 test_cmd_eq $'kept T.B\nlocal-cache T.A' remote_results fail-down
 
-# K-10: build A to completion before each arm. --no-build neither sends B nor
+# Build A to completion before each arm. --no-build neither sends B nor
 # commits a new trace, mapping or index entry, including on a successful replay.
 for policy in local fail; do (
   export LAKE_CACHE_DIR="$W/nobuild-$policy-cache" FAKE_CAS="$W/nobuild-$policy-cas"
@@ -381,9 +381,9 @@ for policy in local fail; do (
   done
 ); done
 
-# K-13: use the actual release Lake, not a synthetic trace with files removed.
+# Use the actual release Lake, not a synthetic trace with files removed.
 if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
-  echo 'REFERENCE NOT RUN: K-13 requires C_SOURCE_REFERENCE_LAKE (release Lake)'
+  echo 'REFERENCE NOT RUN: the replay of a release build requires C_SOURCE_REFERENCE_LAKE (release Lake)'
 else (
   export FAKE_CAS="$W/release-cas"
   test_exp -x "$C_SOURCE_REFERENCE_LAKE"
@@ -405,7 +405,7 @@ else (
   for part in k u v; do usepack_has "$W/release/$OUT/B.usepack" "$part"; done
 ); fi
 
-# K-15: keep only the checker-accepted candidate in the index. It has the service
+# Keep only the checker-accepted candidate in the index. It has the service
 # compile's record and olean, not the outputs of a new compile of the recheck state.
 (
   tree="$W/checked"
@@ -450,31 +450,48 @@ PY
   done
 )
 
-# K-18/K-22: a local, recordless B is not eligible for the service decision even
-# when the edit is unused. Under local, its job can keep after sending the action.
-for arm in stale fallback; do (
+# A recordless B cannot keep its own outputs: stale sends it when no indexed service compile passes,
+# restored recovers an indexed service compile, and fallback can keep locally after sending the action.
+for arm in stale fallback restored; do (
   export FAKE_CAS="$W/recordless-$arm-cas"
   tree="$W/recordless-$arm"
   make_chain "$tree"
+  if [ "$arm" = restored ]; then
+    export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/recordless-restored-cache"
+    remote_build recordless-restored-service "$tree" T.B
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recordless-restored-service
+    cp "$tree/$OUT/B.trace" "$W/recordless-restored-seed.trace"
+    cp "$tree/$OUT/B.olean" "$W/recordless-restored-seed.olean"
+    write_a "$tree" 2
+  fi
   LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build "recordless-$arm-seed" "$tree" T.B
   test_cmd_eq $'executed T.A\nlocal T.B' remote_results "recordless-$arm-seed"
   "$PYTHON" -c 'import json,sys; assert json.load(open(sys.argv[1])).get("remote") is None' "$tree/$OUT/B.trace"
+  if [ "$arm" = restored ]; then write_a "$tree" 1; fi
   unused_edit "$tree"
   if [ "$arm" = stale ]; then
     LAKE_USAGE_CUTOFF_TRACE=1 remote_build recordless-stale "$tree" -v T.B
     test_cmd_eq $'T.A\nT.B' run_targets recordless-stale
     test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recordless-stale
     no_match_pat 'usage cutoff: decision T\.B$' "$W/recordless-stale.out"
-  else
+  elif [ "$arm" = fallback ]; then
     LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build recordless-fallback "$tree" -v T.B
     test_cmd_eq $'T.A\nT.B' run_targets recordless-fallback
     test_cmd_eq $'executed T.A\nkept T.B' remote_results recordless-fallback
     match_text 'Replayed T.B' "$W/recordless-fallback.out"
     match_pat '^lake: usage cutoff: on, keep on; .* 1 kept$' "$W/recordless-fallback.out"
+  else
+    remote_build recordless-restored "$tree" -v T.B
+    test_cmd_eq T.A run_targets recordless-restored
+    test_cmd_eq $'executed T.A\nkept T.B' remote_results recordless-restored
+    match_text 'usage index: restored' "$W/recordless-restored.out"
+    assert_record "$W/recordless-restored-seed.trace" "$tree/$OUT/B.trace" "$W/recordless-restored.jsonl"
+    test_cmd cmp "$W/recordless-restored-seed.olean" "$tree/$OUT/B.olean"
+    test_exp "$(dep_hash "$W/recordless-restored-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
   fi
 ); done
 
-# K-19: with restore off, a current A comes from the cache before compiling B.
+# With restore off, a current A comes from the cache before compiling B.
 keys() {
   local mod
   for mod in A B C; do
@@ -504,7 +521,7 @@ keys() {
   test_cmd_eq "$(remote_results norestore-service-a kept)" local_keeps norestore-local "$W/norestore-local"
 )
 
-# K-20: local checker accept during a service outage keeps the record for replay and importing.
+# Local checker accept during a service outage keeps the record for replay and importing.
 make_recheck "$W/accept-fallback"
 remote_build accept-seed "$W/accept-fallback" T.B
 cp "$W/accept-fallback/$OUT/B.trace" "$W/accept-seed.trace"
@@ -524,7 +541,7 @@ printf 'import T.B\n/-! An importer of the checked proof. -/\ndef c : a = 0 := b
 remote_build accept-importer "$W/accept-fallback" T.C
 test_cmd_eq T.C run_targets accept-importer
 
-# K-23: an unverified service cannot run C, but is not needed to keep B.
+# An unverified service cannot run C, but is not needed to keep B.
 make_chain "$W/refused"
 remote_build refused-seed "$W/refused" T.C
 unused_edit "$W/refused"
@@ -540,3 +557,108 @@ import json, sys
 row, = (r for r in map(json.loads, open(sys.argv[1])) if r['target'] == 'T.C')
 assert row['code'] == 'toolchain-unverified' and row['exitCode'] is None, row
 PY
+
+# A stale B whose own records give `recheck` is looked up in the usage index before it is sent. B's first
+# compile (a = 1 - 1) is indexed; `2 - 2` sends B again; `1 - 1` with an unused edit (so that no input hash
+# repeats) makes B's saved trace give `recheck`, and the index restores the first compile with its record.
+(
+  tree="$W/recheck-index"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/recheck-index-cache" FAKE_CAS="$W/recheck-index-cas"
+  make_recheck "$tree"
+  remote_build recheck-index-seed "$tree" T.B
+  test_cmd_eq $'T.A\nT.B' run_targets recheck-index-seed
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recheck-index-seed
+  cp "$tree/$OUT/B.trace" "$W/recheck-index-seed.trace"
+  cp "$tree/$OUT/B.olean" "$W/recheck-index-seed.olean"
+  write_a "$tree" '2 - 2'
+  remote_build recheck-index-changed "$tree" T.B
+  test_cmd_eq $'T.A\nT.B' run_targets recheck-index-changed
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recheck-index-changed
+  write_a "$tree" '1 - 1'
+  unused_edit "$tree"
+  remote_build recheck-index-restored "$tree" -v T.B
+  test_cmd_eq T.A run_targets recheck-index-restored
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results recheck-index-restored
+  match_text 'usage index: restored' "$W/recheck-index-restored.out"
+  assert_record "$W/recheck-index-seed.trace" "$tree/$OUT/B.trace" "$W/recheck-index-restored.jsonl"
+  test_cmd cmp "$W/recheck-index-seed.olean" "$tree/$OUT/B.olean"
+  test_exp "$(dep_hash "$W/recheck-index-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+)
+
+# A stale B whose saved trace does not parse is looked up in the usage index before it is sent, as a missing trace
+# is. The index restores B's service compile with its record; a candidate without a record, from a local compile, is
+# not eligible, so the lookup finds no match and B is sent.
+for arm in restored sent; do (
+  tree="$W/invalid-$arm"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/invalid-$arm-cache" FAKE_CAS="$W/invalid-$arm-cas"
+  make_chain "$tree"
+  if [ "$arm" = restored ]; then
+    remote_build invalid-restored-seed "$tree" T.B
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results invalid-restored-seed
+    cp "$tree/$OUT/B.trace" "$W/invalid-restored-seed.trace"
+    cp "$tree/$OUT/B.olean" "$W/invalid-restored-seed.olean"
+  else
+    build_at invalid-sent-seed "$tree" T.B
+  fi
+  printf 'not a trace' > "$tree/$OUT/B.trace"
+  unused_edit "$tree"
+  remote_build "invalid-$arm" "$tree" -v T.B
+  if [ "$arm" = restored ]; then
+    test_cmd_eq T.A run_targets invalid-restored
+    test_cmd_eq $'executed T.A\nkept T.B' remote_results invalid-restored
+    match_text 'usage index: restored' "$W/invalid-restored.out"
+    assert_record "$W/invalid-restored-seed.trace" "$tree/$OUT/B.trace" "$W/invalid-restored.jsonl"
+    test_cmd cmp "$W/invalid-restored-seed.olean" "$tree/$OUT/B.olean"
+    test_exp "$(dep_hash "$W/invalid-restored-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+  else
+    test_cmd_eq $'T.A\nT.B' run_targets invalid-sent
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results invalid-sent
+    match_text 'usage index: no match' "$W/invalid-sent.out"
+  fi
+); done
+
+# An archive restore marks B's readable trace, but an unused edit can restore the service compile
+# from the usage index without sending B. The archive-only cache leaves the service index untouched.
+# Given the cache from before that restore, minus its usage index, the same tree sends B rather than
+# keeping the archive's outputs, though the cache can still restore their records.
+(
+  seed="$W/archive-index-seed"
+  tree="$W/archive-index"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_CACHE_DIR="$W/archive-index-cache" FAKE_CAS="$W/archive-index-cas"
+  make_chain "$seed"
+  remote_build archive-index-seed "$seed" T.B -o "$W/archive-index-outputs.jsonl"
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results archive-index-seed
+  cp "$seed/$OUT/B.trace" "$W/archive-index-seed.trace"
+  cp "$seed/$OUT/B.olean" "$W/archive-index-seed.olean"
+  mkdir -p "$W/archive-only-cache/artifacts"
+  cp "$LAKE_CACHE_DIR/artifacts/"*.ltar "$W/archive-only-cache/artifacts/"
+  LAKE_CACHE_DIR="$W/archive-only-cache" test_run -d "$seed" cache add "$W/archive-index-outputs.jsonl"
+  make_chain "$tree"
+  LAKE_CACHE_DIR="$W/archive-only-cache" remote_build archive-unpack "$tree" --no-build T.B
+  hello_only archive-unpack
+  test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results archive-unpack
+  "$PYTHON" - "$tree/$OUT/B.trace" <<'PY'
+import json, sys
+trace = json.load(open(sys.argv[1]))
+assert trace['fromArchive'] is True and trace.get('remote') is None, trace
+PY
+  unused_edit "$tree"
+  cp -r "$tree" "$W/archive-index-sent"
+  cp -r "$LAKE_CACHE_DIR" "$W/archive-sent-cache"
+  rm -rf "$W/archive-sent-cache/usage-index"
+  remote_build archive-index-restored "$tree" -v T.B
+  test_cmd_eq T.A run_targets archive-index-restored
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results archive-index-restored
+  match_text 'usage index: restored' "$W/archive-index-restored.out"
+  assert_record "$W/archive-index-seed.trace" "$tree/$OUT/B.trace" "$W/archive-index-restored.jsonl"
+  test_cmd cmp "$W/archive-index-seed.olean" "$tree/$OUT/B.olean"
+  test_exp "$(dep_hash "$W/archive-index-seed.trace")" != "$(dep_hash "$tree/$OUT/B.trace")"
+  LAKE_CACHE_DIR="$W/archive-sent-cache" FAKE_CAS="$W/archive-sent-cas" \
+    remote_build archive-index-sent "$W/archive-index-sent" -v T.B
+  test_cmd_eq $'T.A\nT.B' run_targets archive-index-sent
+  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results archive-index-sent
+  no_match_text 'usage index: restored' "$W/archive-index-sent.out"
+)
