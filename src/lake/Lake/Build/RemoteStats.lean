@@ -49,6 +49,7 @@ unavailable-service attempts, for Lean modules and other actions together (`retr
 It does not count the individual requests within an attempt: promotions and lost-input recovery
 (`runRetryingLost`, `rerunLostBlob`) can send requests again without restarting the job's action.
 A `hello` that only asks whether the service answers is not counted.
+The usage-cutoff summary also counts modules that the cutoff kept instead of compiling.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
 toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it
 stays only to keep the line's format.
@@ -58,6 +59,7 @@ public structure RemoteStats where
   cached : Nat := 0
   executed : Nat := 0
   localBuilt : Nat := 0
+  kept : Nat := 0
   otherCached : Nat := 0
   otherExecuted : Nat := 0
   otherLocal : Nat := 0
@@ -77,6 +79,10 @@ public def addLean (self : RemoteStats) (cached : Bool) : RemoteStats :=
 /-- Records one locally compiled Lean module (the fallback). -/
 public def addLeanLocal (self : RemoteStats) : RemoteStats :=
   {self with localBuilt := self.localBuilt + 1}
+
+/-- Records one `kept` module result. -/
+public def addKept (self : RemoteStats) : RemoteStats :=
+  {self with kept := self.kept + 1}
 
 /-- Records one result of the service for a C object or a shared library (`other actions`). -/
 public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
@@ -100,6 +106,12 @@ public def line (self : RemoteStats) : String :=
   s!"lake: remote: {self.state}; {self.cached} cached (0 from manifest), \
     {self.executed} executed, {self.localBuilt} local; other actions: {self.otherCached} cached, \
     {self.otherExecuted} executed, {self.otherLocal} local"
+
+/-- The usage-cutoff summary printed after `line`. -/
+public def usageCutoffLine (self : RemoteStats) (usage keep : Bool) : String :=
+  let flag (b : Bool) := if b then "on" else "off"
+  s!"lake: usage cutoff: {flag usage}, keep {flag keep}; \
+    {self.executed} executed, {self.cached} cached, {self.localBuilt} local, {self.kept} kept"
 
 end RemoteStats
 end Lake
