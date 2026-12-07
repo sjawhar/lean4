@@ -426,17 +426,75 @@ def gitChecks (check : LoadCheck) : BaseIO LoadCheck := do
     if g.dirty then some s!"{g.name}: repository has local changes:\n  {g.dir}" else none
   return {check with kept? := some (withEnv k.ws opts.lakeEnv, warnings)}
 
-/-- A stream that sends what the build writes to the client as `out` frames on `fd` (1 or 2). What the
-build writes after the client left, or after it called an exit (`exitBuild`), is dropped. -/
-def outStream (conn : Conn) (fd : UInt8) (tty : Bool) (alive : IO.Ref Bool) : IO.FS.Stream :=
-  let write (bytes : ByteArray) : IO Unit := do
-    if bytes.isEmpty || !(← alive.get) then return
-    if (← buildExit.get) matches .exited _ then return
-    try conn.send (outFrame fd bytes) catch _ => alive.set false
-  {
-    flush := pure (), read := fun _ => pure .empty, write, getLine := pure ""
-    putStr := fun s => write s.toUTF8, isTty := pure tty
-  }
+/-- The bytes of a build's output that wait at most before they are sent. -/
+def outChunk : Nat := 65536
+
+/-- How long a build's output that is no terminal's waits at most before it is sent, in milliseconds. -/
+def outFlushMs : UInt32 := 20
+
+/-- What waits: each run of one stream's bytes, and their size. -/
+abbrev Pending := Array (UInt8 × Array ByteArray) × Nat
+
+/--
+A build's output to its client: both streams, in the order the build writes them, sent as `out` frames on
+`fd` 1 or 2. A frame is a send that its writer awaits, and a no-change build writes a line for each
+message of each module it replays, so the bytes of a stream that is no terminal's wait: they go out as one
+frame for each run of one stream's bytes once `outChunk` bytes wait, every `outFlushMs`
+(`OutBuffer.flusher`) and at the build's end (`Server.reply`). A terminal's stream sends each write and
+each flush at once, after what waits. What the build writes after the client left, after it called an
+exit (`exitBuild`) or after the buffer closed, is dropped.
+-/
+structure OutBuffer where
+  conn : Conn
+  alive : IO.Ref Bool
+  /-- What waits, one stream's run at a time. -/
+  pending : Std.Mutex Pending
+  /-- Set, under `pending`'s lock, where the buffer closed: the flusher stops. -/
+  closed : IO.Ref Bool
+
+def OutBuffer.new (conn : Conn) (alive : IO.Ref Bool) : BaseIO OutBuffer :=
+  return {conn, alive, pending := ← Std.Mutex.new (#[], 0), closed := ← IO.mkRef false}
+
+/-- Sends what waits, in order, one frame for each run; `pending`'s lock is held. -/
+def OutBuffer.sendPending (b : OutBuffer) : Std.AtomicT Pending IO Unit := do
+  let (runs, _) ← modifyGet fun s => (s, ((#[], 0) : Pending))
+  for (fd, parts) in runs do
+    unless ← b.alive.get do return
+    let bytes := parts.foldl (· ++ ·) (ByteArray.emptyWithCapacity (parts.foldl (· + ·.size) 0))
+    try b.conn.send (outFrame fd bytes) catch _ => b.alive.set false
+
+/-- Sends what waits; with `close`, the buffer then takes nothing more. -/
+def OutBuffer.flush (b : OutBuffer) (close := false) : IO Unit :=
+  b.pending.atomically do
+    if close then b.closed.set true
+    b.sendPending
+
+/-- Adds what the build writes on `fd` to what waits, and sends all that waits where the stream is a
+terminal's or `outChunk` bytes wait. -/
+def OutBuffer.write (b : OutBuffer) (fd : UInt8) (tty : Bool) (bytes : ByteArray) : IO Unit := do
+  if bytes.isEmpty || !(← b.alive.get) then return
+  if (← buildExit.get) matches .exited _ then return
+  b.pending.atomically do
+    if ← b.closed.get then return
+    let (runs, size) ← modifyGet fun s => (s, ((#[], 0) : Pending))
+    let runs := if runs.back?.any (·.1 == fd) then
+        runs.modify (runs.size - 1) fun (_, parts) => (fd, parts.push bytes)
+      else runs.push (fd, #[bytes])
+    set ((runs, size + bytes.size) : Pending)
+    if tty || size + bytes.size ≥ outChunk then b.sendPending
+
+/-- Sends what waits every `outFlushMs`, until the buffer closes. -/
+partial def OutBuffer.flusher (b : OutBuffer) : IO Unit := do
+  IO.sleep outFlushMs
+  unless ← b.closed.get do
+    b.flush
+    b.flusher
+
+/-- The stream of `fd` (1 or 2): a terminal's flush sends what waits; another's leaves it to the flusher. -/
+def OutBuffer.stream (b : OutBuffer) (fd : UInt8) (tty : Bool) : IO.FS.Stream := {
+  flush := if tty then b.flush else pure (), read := fun _ => pure .empty, write := b.write fd tty
+  getLine := pure "", putStr := fun s => b.write fd tty s.toUTF8, isTty := pure tty
+}
 
 /-- A build that `handling` set up. -/
 structure Handled where
@@ -445,6 +503,7 @@ structure Handled where
   cancelTk : IO.CancelToken
   /-- Whether the client's connection is open. -/
   alive : IO.Ref Bool
+  buf : OutBuffer
   out : IO.FS.Stream
   err : IO.FS.Stream
 
@@ -468,12 +527,14 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
     cancelTk.set
     st.exitIfOrphaned
   applyRequest st.pid req
-  let out := outStream conn 1 req.stdoutTty alive
-  let err := outStream conn 2 req.stderrTty alive
+  let buf ← OutBuffer.new conn alive
+  discard <| IO.asTask (prio := .dedicated) buf.flusher
+  let out := buf.stream 1 req.stdoutTty
+  let err := buf.stream 2 req.stderrTty
   resetProcessState err
   buildStoreObserver.set <| some fun store =>
     st.held.atomically (modify fun h => {h with stores := h.stores.push store})
-  return some {req, cancelTk, alive, out, err}
+  return some {req, cancelTk, alive, buf, out, err}
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
 it. Returns the exit code of `lake` and whether the build loaded the workspace. -/
@@ -559,8 +620,8 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
     ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)]
 
 /-- From the build's end through the write of the `exit` frame: the build's status is the exit code
-that it called an exit with (`exitBuild`), else that of `lake`. What the build held is freed before
-the frame (`endBuild`). -/
+that it called an exit with (`exitBuild`), else that of `lake`. The build's output goes out before what
+the build held is freed (`endBuild`), and the frame after it. -/
 def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.Error (UInt32 × Bool)) : IO Unit := do
   let exited ← buildExit.get
   buildExit.set .process
@@ -572,7 +633,9 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
     | .error e => do
       h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
       pure (1, false)
+  h.buf.flush
   st.endBuild
+  h.buf.flush (close := true)
   if ← h.alive.get then
     conn.send <| jsonFrame Frame.exit <| Json.mkObj [
       ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
@@ -585,6 +648,7 @@ def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
     return
   let some h ← st.handling conn | return
   if let some part ← st.changed? then
+    h.buf.flush (close := true)
     conn.send (st.mismatch part)
     st.status.atomically (modify fun s => {s with exitRequested := true})
     return
