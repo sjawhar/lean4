@@ -25,9 +25,11 @@ source ../common.sh
 # each importing its predecessor and declaring VIEWS_DECLS constants that the next one uses: cold builds of N1 and N2
 # modules, then a warm build of the N2 package after an edit of one constant's value in the middle of the chain. Rule
 # 1: the cold build of N2 modules parses no body. Rule 2: the warm build parses VIEWS_WARM_BODIES bodies, derived
-# below. Each digest of a build's lines must be an importee's of a module the build decided. Per build it checks (e),
-# and (d) for the cold builds; after the seed and after each build it prints the disk that the case's directories
-# take; from N1 to N2 modules it prints (b), unbounded. It checks neither (a) nor (c): D1 is in place, and no module
+# below. Each digest of a build's lines must be an importee's of a module the build decided. Per build it checks (e)
+# and prints (d) for the cold builds; after the seed and after each build it prints the disk that the case's directories
+# take; from N1 to N2 modules it prints (b), unbounded. With the trace, each closure read also logs a line for each
+# module it takes from the build's earlier reads (`bindFacts`), and a build keeps its log to its end, so the case's
+# peaks, its (b) and its wall times include those lines. It checks neither (a) nor (c): D1 is in place, and no module
 # waits.
 
 if [ "$UNAME" != Linux ]; then
@@ -80,28 +82,34 @@ SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
 SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
 SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
-# The `views` case's wall references, for its cold builds, come from runs without row F's change; until those runs, a
-# line marked UNMEASURED holds a loose default.
-VIEWS_WALL_REF_S_128=${VIEWS_WALL_REF_S_128:-120}                               # UNMEASURED
-VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-120}                               # UNMEASURED
+# The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs without row F's change
+# (lbp-l22-laketests-full-20261206t235648z-6accd3). Its (d) is printed and never asserted: F1 does not make a cold build
+# faster, so with F1 the case sits at its reference, and a pool Job's first run is slower on both sides alike (at 128
+# modules 1.358 s with F1 and 1.363 s without it in lbp-l22-laketests-full-20261207t022638z-5bdc9d and -6595fb, 1.54
+# times the reference, against 0.78 to 0.88 s in their other runs). Rule 1 is what fails a build that parses every
+# body.
+VIEWS_WALL_REF_S_128=${VIEWS_WALL_REF_S_128:-0.886}
+VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-7.334}
 # The `views` case's D, the constants that each module of its chain declares (`gen.py --decls`). Its counts of bodies
 # do not depend on D, which is small so that the case takes little disk and time.
 VIEWS_DECLS=16
 # K, the module `Mx.M<K>` of the chain whose constant `m<K>_0` the warm build's edit gives another value
 VIEWS_EDITED=$((N2 / 2))
 # Rule 2's count, the bodies that the warm build parses, by the readers of a body (`UsageImport.body`'s callers, at
-# lines 1488, 1793, 1848, 1963, 2166, 2560 and 2573 of Lake's `Build/UsageCutoff.lean`). A digest is Merkle-closed over
-# the constants it refers to (`Lean.ModuleUsage`), so the edit changes the digest of each `m<i>_0` from i = K on, and
-# M<K> to M<N2-1> get new `.olean`s; the modules before M<K> keep their traces and are replayed. Each of M<K> to
-# M<N2-1> is decided once (`usage cutoff: decision`) and compiles, in chain order. M<K>'s decision ends at its changed
-# local inputs, before any reader. For i > K, the edit changes no name, compiler table or import, so M<i>'s closure
-# digest, its imports' recorded closures and every closure module's provides digest are unchanged, and its decision
-# reaches the loop over the constants it used (line 2166): it reads the body of M<i-1>, the only workspace module it
-# used constants of, finds `m<i-1>_0`'s digest changed and decides `recheck`. No other reader runs: line 1963 reads a
-# body only for a closure module whose provides digest changed, and lines 1793 and 1848 only after it; line 1488 comes
-# after the `recheck`; lines 2560 and 2573, the usage index's pre-filter, need a writable artifact cache, which the case
-# does not set. So the build reads the bodies of M<K> to M<N2-2>, each the binding that its compile in this build wrote,
-# with a digest of its own, and no other body of a decided module's closure.
+# these lines of Lake's `Build/UsageCutoff.lean`: 1488 in `UsageSidecar.specProvidersUnchanged`, 1793 and 1848 in
+# `UsageSidecar.kernelDisjoint`, 1963 in `UsageSidecar.resolvedUnchanged`, 2166 in `Module.usageVerdict`, 2560 and 2573
+# in `usagePrefilter`). A digest is Merkle-closed over the constants it refers to (`Lean.ModuleUsage`), so the edit
+# changes the digest of each `m<i>_0` from i = K on, and M<K> to M<N2-1> get new `.olean`s; the modules before M<K> keep
+# their traces and are replayed. Each of M<K> to M<N2-1> is decided once (`usage cutoff: decision`) and compiles, in
+# chain order. M<K>'s decision ends at its changed local inputs, before any reader. For i > K, the edit changes no name,
+# compiler table or import, so M<i>'s closure digest, its imports' recorded closures and every closure module's provides
+# digest are unchanged, and its decision reaches the loop over the constants it used (line 2166): it reads the body of
+# M<i-1>, the only workspace module it used constants of, finds `m<i-1>_0`'s digest changed and decides `recheck`. No
+# other reader runs: line 1963 reads a body only for a closure module whose provides digest changed, and lines 1793 and
+# 1848 only after it; line 1488 comes after the `recheck`; lines 2560 and 2573, the usage index's pre-filter, need a
+# writable artifact cache, which the case does not set. So the build reads the bodies of M<K> to M<N2-2>, each the
+# binding that its compile in this build wrote, with a digest of its own, and no other body of a decided module's
+# closure.
 VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
@@ -109,6 +117,7 @@ for v in THREADS_BOUND \
     VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES}; do
   echo "remoteExecMemory: $v=${!v}"
 done
+echo "remoteExecMemory: REMOTE_EXEC_MEMORY_WALL=${REMOTE_EXEC_MEMORY_WALL:-} ((d) is checked only if it is 1)"
 
 # A module that the service fails fails the build; none is compiled on this machine
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
@@ -132,6 +141,21 @@ check() {
 }
 # scaled X F: X times F
 scaled() { awk -v x="$1" -v f="$2" 'BEGIN { print x * f }'; }
+# wall_line LABEL WALL REF: prints (d), WALL against 1.1 x the reference REF (a variable's name), as not asserted
+wall_line() {
+  echo "remoteExecMemory: $1 (d) wall_s=$2, against $(scaled "${!3}" 1.1) (1.1 x $3; wall: not asserted): printed only"
+}
+# check_wall LABEL WALL REF: (d), WALL at most 1.1 x the reference REF, a median of pool-Job runs. Checked with
+# REMOTE_EXEC_MEMORY_WALL=1, which the pool's runs set, and otherwise printed only (wall_line): a shared CI runner's
+# wall times differ by more than two times between runs of the same code. The line says which (`wall: asserted` or
+# `wall: not asserted`), so that a record shows what kind of run it is.
+check_wall() {
+  if [ "${REMOTE_EXEC_MEMORY_WALL:-}" = 1 ]; then
+    check "$1 (d) wall_s" "$2" "<=" "$(scaled "${!3}" 1.1)" "1.1 x $3; wall: asserted"
+  else
+    wall_line "$@"
+  fi
+}
 # field FILE KEY: KEY's value in peak_rss.py's JSON line in FILE
 field() { "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
 # variant_env VARIANT: the settings of VARIANT (base, cutoff, cache, or views, the `views` case's), as VAR=VALUE words
@@ -230,10 +254,7 @@ build_case() {
   check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
   ref="${upper}_INFLIGHT_REF_$n"
   check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
-  if [ "$variant" = base ]; then
-    ref="${upper}_WALL_REF_S_$n"
-    check "case=$label n=$n (d) wall_s" "$wall" "<=" "$(scaled "${!ref}" 1.1)" "1.1 x $ref"
-  fi
+  if [ "$variant" = base ]; then check_wall "case=$label n=$n" "$wall" "${upper}_WALL_REF_S_$n"; fi
 }
 
 # slope_kib CASE: (b), the slope of the case's peak anonymous memory in KiB per module, from its build of N1 modules to
@@ -274,14 +295,13 @@ imports = {}
 for name in os.listdir(os.path.join(pkg, "Mx")):
     with open(os.path.join(pkg, "Mx", name)) as f:
         imports["Mx." + os.path.splitext(name)[0]] = [l.split()[1] for l in f if l.startswith("import ")]
+# The key is the pack's first part, after its header line (`Lake/Build/UsagePack.lean`)
 def key_digest(m):
     with open(os.path.join(pkg, ".lake", "build", "lib", "lean", *m.split(".")) + ".usepack", "rb") as f:
-        data = f.read()
-    end = data.index(b"\n")
-    k = next(w for w in data[:end].split() if w.startswith(b"k="))[2:]
-    if k == b"-":
-        return None
-    return json.loads(data[end + 1:end + 1 + int(k.split(b":")[0])])["importer"]["moduleDigest"]
+        k = next(w for w in f.readline().split() if w.startswith(b"k="))[2:]
+        if k == b"-":
+            return None
+        return json.loads(f.read(int(k.split(b":")[0])))["importer"]["moduleDigest"]
 seen, todo = set(), [i for m in decided for i in imports.get(m, [])]
 while todo:
     m = todo.pop()
@@ -309,21 +329,18 @@ views_disk() {
 
 # views_build LABEL N [SUMMARY]: `lake build -v Mx` of the chain package work/views-N of N modules, with the usage
 # cutoff and its trace on, through the fake; prints its figures, the bytes of its keys, the size of its package, its
-# disk, its count of bodies (body_count) and its decisions, and checks (e), (d) for a cold build (LABEL `views`), and
-# that each digest of its body lines is an importee's of a module it decided. SUMMARY is finish_build's. A build that
-# fails counts a failure and returns 1.
+# disk, its count of bodies (body_count) and its decisions, (d) for a cold build (LABEL `views`), printed only, and
+# checks (e) and that each digest of its body lines is an importee's of a module it decided. SUMMARY is finish_build's.
+# A build that fails counts a failure and returns 1.
 views_build() {
-  local label=$1 n=$2 dir="$WORK/views-$2" anon threads wall reading res decided strays ref
+  local label=$1 n=$2 dir="$WORK/views-$2" anon threads wall reading res decided strays
   echo "\$ lake -d work/views-$n build -v Mx"
   start_build "$dir" $(variant_env views) LAKE_USAGE_CUTOFF_TRACE=1 -v
   finish_build "$label" "$n" "$dir" "${@:3}" || return 1
   echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
     "usekey_bytes=$(usekey_bytes "$dir") decls=$VIEWS_DECLS package_kib=$(du -sk "$dir" | cut -f1)"
   check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
-  if [ "$label" = views ]; then
-    ref="VIEWS_WALL_REF_S_$n"
-    check "case=$label n=$n (d) wall_s" "$wall" "<=" "$(scaled "${!ref}" 1.1)" "1.1 x $ref"
-  fi
+  if [ "$label" = views ]; then wall_line "case=$label n=$n" "$wall" "VIEWS_WALL_REF_S_$n"; fi
   views_disk "$label-$n" "$dir"
   if ! res=$(views_bodies "$dir") || ! [[ $res =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
     echo "remoteExecMemory: case=$label n=$n: its body lines could not be read: FAIL"
@@ -338,9 +355,9 @@ views_build() {
 # actions the `views` seed left in the fake's action cache, and for N2 modules rule 1. The package of N2 modules stays
 # for views_warm; another goes, as the seed's does. A build that fails counts a failure and returns 1.
 views_cold() {
-  local n=$1 dir="$WORK/views-$1"
+  local n=$1 dir="$WORK/views-$1" body_count
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --chain --decls "$VIEWS_DECLS"
-  views_build views "$n" || { rm -rf "$dir" "$dir.cache"; return 1; }
+  views_build views "$n" || return 1
   if [ "$n" = "$N2" ]; then
     check "case=views n=$n rule 1 body_digests" "$body_count" "=" 0 "a cold build parses no body"
   else
@@ -350,16 +367,14 @@ views_cold() {
 
 # views_warm: gives `m<K>_0` (K = VIEWS_EDITED) of the package that views_cold left the value `m<K-1>_0 + 1`, builds
 # the package again with its Lake cache, in which M<K> to M<N2-1> compile through the fake, which runs them, and checks
-# rule 2; then the package goes. A build that fails counts a failure and returns 1.
+# rule 2. A build that fails counts a failure and returns 1.
 views_warm() {
-  local dir="$WORK/views-$N2" k=$VIEWS_EDITED def
+  local dir="$WORK/views-$N2" k=$VIEWS_EDITED def body_count
   def="noncomputable def m${k}_0 : Nat := m$((k - 1))_0"
   echo "\$ sed -i 's/^$def\$/& + 1/' work/views-$N2/Mx/M$k.lean"
   sed_i "s/^$def\$/& + 1/" "$dir/Mx/M$k.lean"
-  match_text "$def + 1" "$dir/Mx/M$k.lean" || { failures=$((failures + 1)); rm -rf "$dir" "$dir.cache"; return 1; }
-  views_build views-warm "$N2" "0 cached (0 from manifest), $((N2 - k)) executed, 0 local;" ||
-    { rm -rf "$dir" "$dir.cache"; return 1; }
-  rm -rf "$dir" "$dir.cache"
+  match_text "$def + 1" "$dir/Mx/M$k.lean" || { failures=$((failures + 1)); return 1; }
+  views_build views-warm "$N2" "0 cached (0 from manifest), $((N2 - k)) executed, 0 local;" || return 1
   check "case=views-warm n=$N2 rule 2 body_digests" "$body_count" "=" "$VIEWS_WARM_BODIES" "VIEWS_WARM_BODIES"
 }
 
@@ -416,7 +431,7 @@ fail_fast
 views_start=$SECONDS
 seed views --chain --decls "$VIEWS_DECLS"
 echo "remoteExecMemory: case=views seed n=$N2 wall_s=$((SECONDS - views_start))" \
-  "package_kib=$(du -sk "$WORK/seed-views" | cut -f1) cas_kib=$(du -sk "$WORK/cas" | cut -f1)"
+  "package_kib=$(du -sk "$WORK/seed-views" | cut -f1)"
 views_disk seed "$WORK/seed-views"
 rm -rf "$WORK/seed-views" "$WORK/seed-views.cache"
 if views_cold "$N1" && views_cold "$N2"; then
