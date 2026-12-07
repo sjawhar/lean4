@@ -136,6 +136,9 @@ if resident_on; then
   id=$(resident_id_of "$B1") || fail "no record in $LAKE_RESIDENT_DIR names the builder $B1"
   rec=$LAKE_RESIDENT_DIR/$id.json
   wait_rec_state "$rec" idle 10 || fail "the record is not idle after the build: $(cat "$rec")"
+  # The record gets each Lake build file's SHA-256 once the process has computed them, after its first build
+  poll 60 jq -e 'all(.lakeBuild[]; has("sha256"))' "$rec" >/dev/null ||
+    fail "the record has no SHA-256 of its Lake build within 60 s: $(cat "$rec")"
   cat "$rec"
   [[ $id =~ ^[0-9a-f]{32}$ ]] || fail "the record's name $id is not 32 lower-case hex characters"
   # The pod entry of the admitted process locates this record and holds no secret

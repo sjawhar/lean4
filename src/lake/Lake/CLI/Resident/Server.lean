@@ -151,8 +151,8 @@ structure Server where
 
 def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
-def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) (waitSha256 := false) : IO Unit := do
-  let sha256s ← if waitSha256 || (← IO.hasFinished st.sha256s) then IO.wait st.sha256s else pure #[]
+def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) : IO Unit := do
+  let sha256s ← if ← IO.hasFinished st.sha256s then IO.wait st.sha256s else pure #[]
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
@@ -485,12 +485,13 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
     discard <| IO.setStderr prevErr
   return (rc, ← loaded.get)
 
-/-- Moves the process back to `idle` and publishes its idle records (with each file's SHA-256). -/
+/-- Moves the process back to `idle` and publishes its idle record (with each file's SHA-256 once computed). The
+idle period starts here, just before the `exit` frame. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
   st.watched.set (← snapshot st.watchedFiles)
   st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now})
-  discard <| (st.writeRecord .idle now (waitSha256 := true)).toBaseIO
+  discard <| (st.writeRecord .idle now).toBaseIO
 
 /-- The number of entries of `store`. -/
 def storeSize (store : BuildStore) : Nat :=
@@ -687,6 +688,15 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord .idle now
+  -- The record gets the Lake build's SHA-256s once they are computed. The writer waits for a build that holds the
+  -- turn, and holds the status so that no exit removes the record under it.
+  discard <| IO.mapTask (t := sha256s) (prio := .dedicated) fun _ => do
+    st.turn.lock
+    try
+      st.status.atomically do
+        let s ← get
+        if s.phase == .idle then st.writeRecord .idle s.idleSince
+    finally st.turn.unlock
   discard <| IO.asTask (prio := .dedicated) st.timerLoop
   st.acceptLoop listener
   return 0
