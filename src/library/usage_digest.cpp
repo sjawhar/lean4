@@ -107,7 +107,7 @@ public:
     }
 };
 
-/* Open-addressing map from object pointers to digests. Keys are objects reachable from the borrowed root,
+/* Open-addressing map from object pointers to digests. Keys are objects reachable from the call's borrowed arguments,
 so they stay alive, and distinct, for the whole call. */
 class ptr_digest_map {
     struct slot { object * k; digest v; };
@@ -314,13 +314,15 @@ class object_digester {
         if (o && !lean_is_scalar(o) && !m_done.find(o)) m_todo.push_back(o);
     }
 public:
+    /* False if `root` reaches a reference. The memo outlives a run, failed or not, so one digester can take several
+    roots of one call. */
     bool run(object * root, digest & result) {
         push(root);
         while (!m_todo.empty()) {
             object * o = m_todo.back();
             if (m_done.find(o)) { m_todo.pop_back(); continue; }
             unsigned tag = lean_ptr_tag(o);
-            if (tag == LeanRef) return false;
+            if (tag == LeanRef) { m_todo.clear(); return false; }
             size_t pending = m_todo.size();
             if (tag <= LeanMaxCtorTag) {
                 for (unsigned i = 0; i < lean_ctor_num_objs(o); ++i) push(lean_ctor_get(o, i));
@@ -411,6 +413,24 @@ extern "C" LEAN_EXPORT obj_res lean_usage_obj_digest(b_obj_arg o) {
     object * result = lean_alloc_ctor(1, 1, 0);
     lean_ctor_set(result, 0, mk_digest_obj(d));
     return result;
+#endif
+}
+
+/* `lean_usage_obj_digest` of each element of `values`, by one digester, so an object several elements share is hashed
+once. */
+extern "C" LEAN_EXPORT obj_res lean_usage_obj_digests(b_obj_arg values) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("usage digests require OpenSSL");
+#else
+    size_t n = lean_array_size(values);
+    object_digester od;
+    // Every run before any allocation: a run throws on a closure or external object.
+    std::vector<std::pair<bool, digest>> ds(n);
+    for (size_t i = 0; i < n; i++) ds[i].first = od.run(lean_array_cptr(values)[i], ds[i].second);
+    object * r = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; i++)
+        lean_array_set_core(r, i, ds[i].first ? mk_option_some(mk_digest_obj(ds[i].second)) : mk_option_none());
+    return r;
 #endif
 }
 

@@ -718,55 +718,79 @@ private def ownHeaderDigest (env : Environment) : Digest :=
     (fun (e : Enc) _ ci => e.u8 1 |>.name ci.name) e
   (e.u8 0 |>.array (irExtraConstNames env .private) fun e n => e.name n).finish
 
-/-- The scoped registration helper guarantees this entry shape; no object-layout guessing. -/
-private unsafe def scopeDigestsUnsafe (entries : Array EnvExtensionEntry) : Array (Name × Digest) := Id.run do
+private unsafe def nonScalarUnsafe {α : Type} (value : α) : NonScalar := unsafeCast value
+
+/-- `value`, of a boxed type, as an element of the array `objDigests` takes. -/
+@[implemented_by nonScalarUnsafe]
+private opaque nonScalar {α : Type} (value : α) : NonScalar
+
+/-- Each namespace's scoped entries of `entries`, as one array. The scoped registration helper guarantees this entry
+shape; no object-layout guessing. -/
+private unsafe def scopeGroupsUnsafe (entries : Array EnvExtensionEntry) : Array (Name × NonScalar) := Id.run do
   let entries : Array (ScopedEnvExtension.Entry EnvExtensionEntry) := unsafeCast entries
   let mut groups : NameMap (Array (ScopedEnvExtension.Entry EnvExtensionEntry)) := {}
   for e in entries do
     if let .scoped ns _ := e then groups := groups.insert ns ((groups.find? ns).getD #[] |>.push e)
-  return groups.toArray.map fun (ns, es) => (ns, entryDigest es)
+  return groups.toArray.map fun (ns, es) => (ns, unsafeCast es)
 
-@[implemented_by scopeDigestsUnsafe]
-private opaque scopeDigests (entries : Array EnvExtensionEntry) : Array (Name × Digest)
+@[implemented_by scopeGroupsUnsafe]
+private opaque scopeGroups (entries : Array EnvExtensionEntry) : Array (Name × NonScalar)
 
 /-- Private-level exports, exactly as ordinary importers load them. Hashing forces thunks/tasks
-before writeModule, while their user code can still record imported reads. -/
+before writeModule, while their user code can still record imported reads. One `objDigests` call digests every value
+of the pass, so the whole pass shares one memo. -/
 private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
-  let mut out : OwnReadDigests := { headerDigest := ownHeaderDigest env }
+  -- Each row holds the index in `values` of the value whose digest it takes.
+  let mut values : Array NonScalar := #[]
+  let mut mods : Array (Name × Nat) := #[]
+  let mut decls : Array (Name × Name × Nat) := #[]
+  let mut scopes : Array (Name × Name × Nat) := #[]
   for ext in (← persistentEnvExtensionsRef.get) do
     let policy := ext.usagePolicy
     unless policy.moduleEntries do continue
     let entries := (ext.exportedEntriesForOutput env).private
     unless entries.isEmpty do
-      out := { out with extMods := out.extMods.push (ext.name, entryDigest entries) }
+      mods := mods.push (ext.name, values.size)
+      values := values.push (nonScalar entries)
       if policy.declKeyed && !digestedOwnTables.contains ext.name then
         if let some key := ext.entryKey? then
           for (n, entry) in entriesByKey key entries do
-            out := { out with extDecls := out.extDecls.push (ext.name, n, entryDigest (some entry)) }
+            decls := decls.push (ext.name, n, values.size)
+            values := values.push (nonScalar (some entry))
       if policy.namespaceKeyed then
         if let some key := ext.entryKey? then
           for (ns, entry) in entriesByKey key entries do
-            out := { out with extScopes := out.extScopes.push (ext.name, ns, entryDigest (some entry)) }
+            scopes := scopes.push (ext.name, ns, values.size)
+            values := values.push (nonScalar (some entry))
       if policy.scoped then
-        for (ns, d) in scopeDigests entries do
-          out := { out with extScopes := out.extScopes.push (ext.name, ns, d) }
+        for (ns, es) in scopeGroups entries do
+          scopes := scopes.push (ext.name, ns, values.size)
+          values := values.push es
+  let mut theorems : Array (Name × Nat) := #[]
+  (theorems, values) := env.checked.get.constants.foldStage2
+    (fun (acc : Array (Name × Nat) × Array NonScalar) n ci =>
+      match acc, ci with
+      | (rows, vs), .thmInfo _ => (rows.push (n, vs.size), vs.push (nonScalar ci))
+      | acc, _ => acc) (theorems, values)
   let entries := (Meta.instanceExtension.ext.exportedEntriesRaw env).private
   let mut instances : NameMap (Array (ScopedEnvExtension.Entry Meta.InstanceEntry)) := {}
   for e in entries do
     let a := match e with | .global a | .scoped _ a => a
     if let some (Meta.DiscrTree.Key.const cls _) := a.keys[0]? then
       instances := instances.insert cls ((instances.find? cls).getD #[] |>.push e)
-  let theorems := env.checked.get.constants.foldStage2
-    (fun (rows : Array (Name × Digest)) n ci =>
-      match ci with
-      | .thmInfo _ => rows.push (n, entryDigest ci)
-      | _ => rows) #[]
-  return { out with
-    extDecls := out.extDecls.qsort twoNameDigestLt
-    extMods := out.extMods.qsort nameDigestLt
-    extScopes := out.extScopes.qsort twoNameDigestLt
-    ownTheorems := theorems.qsort nameDigestLt
-    extInsts := instances.toArray.map (fun (cls, es) => (cls, entryDigest es)) }
+  let mut insts : Array (Name × Nat) := #[]
+  for (cls, es) in instances.toArray do
+    insts := insts.push (cls, values.size)
+    values := values.push (nonScalar es)
+  let digests := objDigests values
+  let digestAt (i : Nat) : Digest := digests[i]!.getD unvouchedDigest
+  return {
+    headerDigest := ownHeaderDigest env
+    extMods := (mods.map fun (e, i) => (e, digestAt i)).qsort nameDigestLt
+    extDecls := (decls.map fun (e, n, i) => (e, n, digestAt i)).qsort twoNameDigestLt
+    extScopes := (scopes.map fun (e, ns, i) => (e, ns, digestAt i)).qsort twoNameDigestLt
+    extInsts := insts.map fun (cls, i) => (cls, digestAt i)
+    ownTheorems := (theorems.map fun (n, i) => (n, digestAt i)).qsort nameDigestLt }
 
 /-- Stores `own` (`localDigests env`), the module's `closureDigest`, its `ownProvides` and the digest of those with
 its `ownIndirect` for the extensions to export, and its `TableRecord` for `tableExt`. Without it, the `.olean` carries

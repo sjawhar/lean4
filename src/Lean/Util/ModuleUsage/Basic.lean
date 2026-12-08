@@ -60,6 +60,12 @@ its observable identity, including aliases across separately stored entries, is 
 @[never_extract, extern "lean_usage_obj_digest"]
 opaque objDigest {α : Type} (value : @& α) : Option Digest
 
+/-- The digest `objDigest` gives each element of `values`, taken with one memo for the whole array, so an object
+several elements share is hashed once. The memo is keyed by address, which is sound because the array holds every
+element alive for the call. A value of another boxed type reaches it through `unsafeCast` to `NonScalar`. -/
+@[never_extract, extern "lean_usage_obj_digests"]
+opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
+
 /-- The fixed marker for an absent extension entry or an absent module entry array. -/
 def absentEntryDigest : Digest := ⟨0, 0⟩
 
