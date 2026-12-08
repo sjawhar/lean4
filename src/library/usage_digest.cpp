@@ -1259,9 +1259,14 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
-    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first
+    if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
+    /* One probe suffices: reads are switched on only after resolved-name recording and neither is switched off, so
+    this thread noted every name in its found set as resolved. */
+    if (!get_seen_found().insert(n)) return x;
     lean_usage_note_resolved(n, box(0));
-    note_single(get_seen_found(), *g_found, n);
+    lock_guard<mutex> lock(g_reads_mutex);
+    if (g_found->insert(n)) lean_mark_mt(n);
     return x;
 }
 extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
