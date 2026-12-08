@@ -45,7 +45,8 @@ public def registerOrderedTagAttribute (name : Name) (descr : String)
 public def OrderedTagAttribute.hasTag (attr : OrderedTagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
   | some modIdx => noteUsageDecl attr.ext.name decl <|
-    (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
+    -- In tagging order (see `exportEntriesFn`), so not sorted for a binary search
+    (attr.ext.getModuleEntriesRaw env modIdx).contains decl
   | none        => (attr.ext.getState env).contains decl
 
 /-- Get all tagged declaration names, both those imported and those in the current module. -/
