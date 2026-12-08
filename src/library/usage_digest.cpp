@@ -1090,15 +1090,18 @@ public:
         return false;
     }
     /* Adds `n` unless the set holds an equal name; returns whether it did. */
-    bool insert(b_obj_arg n) {
+    bool insert(b_obj_arg n) { bool same; return insert(n, same); }
+    /* As `insert(n)`, and sets `same` to whether the name the set holds is the object `n` itself. */
+    bool insert(b_obj_arg n, bool & same) {
         uint64_t h = lean_name_hash(n);
         size_t i = h & m_mask;
         while (object * o = m_slots[i].m_name) {
-            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) return false;
+            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) { same = o == n; return false; }
             i = (i + 1) & m_mask;
         }
         lean_inc(n);
         m_slots[i] = {n, h};
+        same = true;
         if (2 * ++m_size > m_mask) grow();
         return true;
     }
@@ -1163,7 +1166,16 @@ static atomic<bool> g_digested_ready(false);
 static resolved_set * g_entry_extensions = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index; set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_found);
+struct found_reads {
+    static constexpr unsigned cache_bits = 10;
+    resolved_set names;
+    // Per thread, and only of objects `names` holds a reference to: no other object can have a cached address.
+    object * cache[size_t(1) << cache_bits] = {};
+    object *& cache_slot(b_obj_arg n) {
+        return cache[(reinterpret_cast<uint64_t>(n) * 0x9E3779B97F4A7C15ull) >> (64 - cache_bits)];
+    }
+};
+MK_THREAD_LOCAL_GET_DEF(found_reads, get_seen_found);
 struct state_bits {
     std::vector<uint64_t> words;
     bool insert(size_t idx) {
@@ -1261,9 +1273,15 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
+    found_reads & seen = get_seen_found();
+    object *& cached = seen.cache_slot(n);
+    if (cached == n) return x;
     /* One probe suffices: reads are switched on only after resolved-name recording and neither is switched off, so
     this thread noted every name in its found set as resolved. */
-    if (!get_seen_found().insert(n)) return x;
+    bool same;
+    bool added = seen.names.insert(n, same);
+    if (same) cached = n;
+    if (!added) return x;
     lean_usage_note_resolved(n, box(0));
     lock_guard<mutex> lock(g_reads_mutex);
     if (g_found->insert(n)) lean_mark_mt(n);
