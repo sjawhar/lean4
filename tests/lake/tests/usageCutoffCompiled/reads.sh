@@ -192,18 +192,15 @@ open Lean
   logInfo m!"duplicate value: {(dupValue? (← getEnv) \`foo $1).getD 0}"
 EOF
 }
+rd_dupkey_c_check() { rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'; }
 rd_dupkey_last_s0() {
   rd_package; rd_dupkey_attr; rd_dupkey_a 2 'attribute [my_dup 1] foo'; rd_dupkey_b true
 }
 rd_dupkey_last_s1() { rd_dupkey_a 2 ''; }
-rd_dupkey_last_c_check() {
-  rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'
-}
+rd_dupkey_last_c_check() { rd_dupkey_c_check; }
 rd_dupkey_first_s0() { rd_package; rd_dupkey_attr; rd_dupkey_a 1 ''; rd_dupkey_b false; }
 rd_dupkey_first_s1() { rd_dupkey_a 2 'attribute [my_dup 1] foo'; }
-rd_dupkey_first_c_check() {
-  rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'
-}
+rd_dupkey_first_c_check() { rd_dupkey_c_check; }
 
 rd_dupscope_attr() {
   cat > T/Attr.lean <<'EOF'
