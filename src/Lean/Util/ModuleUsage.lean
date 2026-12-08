@@ -705,10 +705,19 @@ private builtin_initialize extDigestsExt :
 private def entryDigest {α : Type} (value : α) : Digest :=
   (objDigest value).getD unvouchedDigest
 
-/-- The entries by key; the last entry of each key is kept. -/
+/-- Each key's entries, in their order in `entries`. -/
 private def entriesByKey (key : EnvExtensionEntry → Name) (entries : Array EnvExtensionEntry) :
-    NameMap EnvExtensionEntry :=
-  entries.foldl (fun m entry => m.insert (key entry) entry) {}
+    NameMap (Array EnvExtensionEntry) := Id.run do
+  let mut indices : NameMap Nat := {}
+  let mut groups : Array (Array EnvExtensionEntry) := #[]
+  for e in entries do
+    let n := key e
+    if let some i := indices.find? n then
+      groups := groups.modify i (·.push e)
+    else
+      indices := indices.insert n groups.size
+      groups := groups.push #[e]
+  return indices.foldl (init := {}) fun rows n i => rows.insert n groups[i]!
 
 /-- Match private-level module output without allocating a second array of kernel names. -/
 private def ownHeaderDigest (env : Environment) : Digest :=
@@ -720,6 +729,12 @@ private def ownHeaderDigest (env : Environment) : Digest :=
 
 /-- `value`, of a boxed type, as an element of the array `objDigests` takes. -/
 private def nonScalar {α : Type} (value : α) : NonScalar := unsafe unsafeCast value
+
+/-- Preserve singleton rows' `some entry` representation; repeated keys cover the whole ordered group. -/
+private def keyedEntriesValue (entries : Array EnvExtensionEntry) : NonScalar :=
+  match entries with
+  | #[entry] => nonScalar (some entry)
+  | _ => nonScalar entries
 
 /-- Each namespace's scoped entries of `entries`, as one array. The scoped registration helper guarantees this entry
 shape; no object-layout guessing. -/
@@ -757,14 +772,14 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
       let mut scopeRows : Array (Name × Nat) := #[]
       if policy.declKeyed && !digestedOwnTables.contains ext.name then
         if let some key := ext.entryKey? then
-          for (n, entry) in entriesByKey key entries do
+          for (n, es) in entriesByKey key entries do
             declRows := declRows.push (n, values.size)
-            values := values.push (nonScalar (some entry))
+            values := values.push (keyedEntriesValue es)
       if policy.namespaceKeyed then
         if let some key := ext.entryKey? then
-          for (ns, entry) in entriesByKey key entries do
+          for (ns, es) in entriesByKey key entries do
             scopeRows := scopeRows.push (ns, values.size)
-            values := values.push (nonScalar (some entry))
+            values := values.push (keyedEntriesValue es)
       if policy.scoped then
         for (ns, es) in scopeGroups entries do
           scopeRows := scopeRows.push (ns, values.size)
@@ -1251,19 +1266,18 @@ private def readDigests (env : Environment) (used : Array (Name × Array (Name �
       let i ← env.getModuleIdx? m
       let d ← s.importedModuleDigest? i
       return (m, kernelModuleReadDigest d ds.ownTheorems) }
-  let mut entryIndexes : Std.HashMap (Name × ModuleIdx) (NameMap EnvExtensionEntry) := {}
+  let mut entryIndexes : Std.HashMap (Name × ModuleIdx) (NameMap (Array EnvExtensionEntry)) := {}
   for (extName, n) in (← usageReadDecls) do
     let some i := env.getModuleIdxFor? n | continue
     unless s.hasEntries i do continue
     unless entryIndexes.contains (extName, i) do
       let some ext := exts.find? (·.name == extName) | out := { out with complete := false }; continue
       let some key := ext.entryKey? | out := { out with complete := false }; continue
-      -- Reverse insertion keeps each key's first entry; only entries actually read are digested.
-      let index := (ext.getModuleEntriesRaw env i).foldr
-        (fun e index => index.insert (key e) e) ({} : NameMap EnvExtensionEntry)
+      -- Only entries actually read are digested.
+      let index := entriesByKey key (ext.getModuleEntriesRaw env i)
       entryIndexes := entryIndexes.insert (extName, i) index
-    let entry := entryIndexes[(extName, i)]?.bind (·.find? n)
-    let d := entry.elim absentEntryDigest (fun e => entryDigest (some e))
+    let entries := entryIndexes[(extName, i)]?.bind (·.find? n)
+    let d := entries.elim absentEntryDigest (fun es => entryDigest (keyedEntriesValue es))
     out := { out with readDecls := out.readDecls.push (extName, env.header.moduleNames[i]!, n, d) }
   for (extName, m) in (← usageReadModules) do
     let some i := env.getModuleIdx? m | continue

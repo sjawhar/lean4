@@ -1685,10 +1685,11 @@ def takeNewEntries (newEntries oldEntries : List α) : List α :=
 /-- Imported-read coverage derived by extension registration helpers. New generic extensions
 conservatively expose imported sigma and module entries. -/
 structure ImportReadPolicy where
+  /-- A read of declaration key `n` may depend only on entries keyed by `n` (`entryKey?`), using
+  `find?`, `findRev?`, `filter` or `contains`. Its record covers all of them. -/
   declKeyed : Bool := false
-  /-- Each exported entry is keyed by a namespace name (`entryKey?`): a read of one namespace
-  records `(extension, namespace)` and is compared with that key's `extScopes` row in each
-  import. -/
+  /-- A read of namespace key `n` may depend only on entries keyed by `n` (`entryKey?`), using
+  `find?`, `findRev?`, `filter` or `contains`. Its record covers all of them in each import. -/
   namespaceKeyed : Bool := false
   «scoped» : Bool := false
   stateImports : Bool := true

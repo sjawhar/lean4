@@ -145,6 +145,119 @@ rd_param_s0() { rd_package; rd_param_attr; rd_param_a 1 1; rd_param_b; }
 rd_param_s1() { rd_param_a 2 1; }
 rd_param_c_check() { rd_compiled && rd_message 'param: 2'; }
 
+rd_dupkey_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+/-! A user extension whose declaration keys can repeat. -/
+open Lean
+initialize myDup : SimplePersistentEnvExtension (Name × Nat) Unit ←
+  registerSimplePersistentEnvExtension
+    (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      addEntryFn := fun _ _ => ()
+      addImportedFn := fun _ => ()
+    }
+syntax (name := my_dup) "my_dup" num : attr
+initialize registerBuiltinAttribute {
+  name := `my_dup
+  descr := "read-matrix duplicate declaration key"
+  add := fun decl stx _ => do
+    match stx with
+    | `(attr| my_dup $value:num) =>
+      modifyEnv fun env => myDup.addEntry env (decl, value.getNat)
+    | _ => throwError "unexpected my_dup attribute"
+}
+def dupValue? (env : Environment) (n : Name) (last : Bool) : Option Nat := do
+  let i ← env.getModuleIdxFor? n
+  let entries := myDup.getModuleEntriesRaw env i
+  let entry ← noteUsageDecl myDup.name n <|
+    if last then entries.findRev? (·.1 == n) else entries.find? (·.1 == n)
+  return entry.2
+EOF
+}
+rd_dupkey_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+/-! Export every entry, including repeated declaration keys, in insertion order. -/
+def foo : Nat := 0
+attribute [my_dup $1] foo
+$2
+EOF
+}
+rd_dupkey_b() {
+  cat > T/B.lean <<EOF
+import T.A
+/-! Read one of a declaration's duplicate entries. -/
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"duplicate value: {(dupValue? (← getEnv) \`foo $1).getD 0}"
+EOF
+}
+rd_dupkey_last_s0() {
+  rd_package; rd_dupkey_attr; rd_dupkey_a 2 'attribute [my_dup 1] foo'; rd_dupkey_b true
+}
+rd_dupkey_last_s1() { rd_dupkey_a 2 ''; }
+rd_dupkey_last_c_check() {
+  rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'
+}
+rd_dupkey_first_s0() { rd_package; rd_dupkey_attr; rd_dupkey_a 1 ''; rd_dupkey_b false; }
+rd_dupkey_first_s1() { rd_dupkey_a 2 'attribute [my_dup 1] foo'; }
+rd_dupkey_first_c_check() {
+  rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'
+}
+
+rd_dupscope_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+/-! A user extension whose namespace keys can repeat. -/
+open Lean
+initialize myDupScope : SimplePersistentEnvExtension (Name × Nat) (Array (Name × Nat)) ←
+  registerSimplePersistentEnvExtension
+    (usagePolicy := { namespaceKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      addEntryFn := fun entries entry => entries.push entry
+      addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+    }
+syntax (name := my_dup_scope) "my_dup_scope" num : attr
+initialize registerBuiltinAttribute {
+  name := `my_dup_scope
+  descr := "read-matrix duplicate namespace key"
+  add := fun decl stx _ => do
+    match stx with
+    | `(attr| my_dup_scope $value:num) =>
+      modifyEnv fun env => myDupScope.addEntry env (decl.getPrefix, value.getNat)
+    | _ => throwError "unexpected my_dup_scope attribute"
+}
+def dupScopeValues (env : Environment) (ns : Name) : Array Nat :=
+  noteUsageScope myDupScope.name ns <|
+    ((myDupScope.getStateRaw env).filter (·.1 == ns)).map Prod.snd
+EOF
+}
+rd_dupscope_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+/-! Change a non-last entry of a repeated namespace key. -/
+namespace N
+def a : Nat := 0
+def b : Nat := 0
+attribute [my_dup_scope $1] a
+attribute [my_dup_scope 2] b
+end N
+EOF
+}
+rd_dupscope_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Read all entries for one namespace. -/
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"namespace values: {repr (dupScopeValues (← getEnv) `N)}"
+EOF
+}
+rd_dupscope_s0() { rd_package; rd_dupscope_attr; rd_dupscope_a 1; rd_dupscope_b; }
+rd_dupscope_s1() { rd_dupscope_a 3; }
+rd_dupscope_c_check() {
+  rd_compiled && rd_message 'namespace values: #\[1, 2\]' 0 && rd_message 'namespace values: #\[3, 2\]'
+}
+
 rd_enum_attr() {
   cat > T/Attr.lean <<'EOF'
 import Lean
