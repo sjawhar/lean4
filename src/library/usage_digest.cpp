@@ -50,6 +50,10 @@ namespace {
 constexpr size_t digest_size = 16;
 struct digest { unsigned char b[digest_size]; };
 
+inline size_t ptr_index(object const * k, unsigned shift) {
+    return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> shift);
+}
+
 #ifndef LEAN_EMSCRIPTEN
 class hasher {
     SHA256_CTX    m_ctx;
@@ -115,7 +119,7 @@ class ptr_digest_map {
     size_t            m_size = 0;
     unsigned          m_shift;
     size_t index(object * k) const {
-        return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> m_shift);
+        return ptr_index(k, m_shift);
     }
     void place(object * k, digest const & v) {
         size_t mask = m_slots.size() - 1;
@@ -902,7 +906,7 @@ class ptr_set {
     uint64_t          m_gen = 1;
     unsigned          m_shift;
     size_t index(object * k) const {
-        return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> m_shift);
+        return ptr_index(k, m_shift);
     }
     bool live(slot const & s) const { return s.m_gen == m_gen; }
     void place(object * k) {
@@ -1192,7 +1196,7 @@ struct found_reads {
     // Per thread, and only of objects `names` holds a reference to: no other object can have a cached address.
     object * cache[size_t(1) << cache_bits] = {};
     object *& cache_slot(b_obj_arg n) {
-        return cache[(reinterpret_cast<uint64_t>(n) * 0x9E3779B97F4A7C15ull) >> (64 - cache_bits)];
+        return cache[ptr_index(n, 64 - cache_bits)];
     }
 };
 MK_THREAD_LOCAL_GET_DEF(found_reads, get_seen_found);
@@ -1231,10 +1235,13 @@ MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
 
-void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
-    if (!seen.insert(n)) return;
+void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
     if (all.insert(n)) lean_mark_mt(n);
+}
+void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
+    if (!seen.insert(n)) return;
+    note_all(all, n);
 }
 void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
     read_pair p{name(ext, true), name(key, true)};
@@ -1291,20 +1298,18 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
-    // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first
+    // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
+    // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
     found_reads & seen = get_seen_found();
     object *& cached = seen.cache_slot(n);
     if (cached == n) return x;
-    /* One probe suffices: reads are switched on only after resolved-name recording and neither is switched off, so
-    this thread noted every name in its found set as resolved. */
     bool same;
     bool added = seen.names.insert(n, same);
     if (same) cached = n;
     if (!added) return x;
     lean_usage_note_resolved(n, box(0));
-    lock_guard<mutex> lock(g_reads_mutex);
-    if (g_found->insert(n)) lean_mark_mt(n);
+    note_all(*g_found, n);
     return x;
 }
 extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
