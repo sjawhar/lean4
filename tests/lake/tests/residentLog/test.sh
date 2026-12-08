@@ -13,7 +13,10 @@ source ../resident-lib.sh
 # process; then one end line with the same builder), `startLinePidReuse` (a fixture log: the helper ignores an older
 # start line under the client's pid with another start time, and an end line before the given offset),
 # `startLineLocal` (a `pod-busy` build and a LAKE_RESIDENT=0 build write no start line, and the helper prints the
-# client's pid, at once under LAKE_RESIDENT=0).
+# client's pid, at once under LAKE_RESIDENT=0). Two builds that a resident process runs: `envError` (a build whose
+# `Lake.Env` Lake rejects: the process prints Lake's error and exits 1, with a fresh Lake's output) and `ownPid` (under
+# a preload whose `getpid()` gives 4242, the client's line names its real pid, and its builder is the process of the
+# record that names it).
 # A process's record reads `idle` only once the process has freed what its last build held, which it does after that
 # build's `exit` frame: before a client that must stop an idle process, and before a case edits a process's record, a
 # case waits for that (`wait_idle`).
@@ -402,6 +405,40 @@ test_exp "$RB_EXIT" = 0
 expect_local "$oc" off
 check_line "$oc" "$WS" '["build","slow"]' "$t0" "$t1"
 test_exp -z "$(start_lines "$oc" "$t0")"
+
+# --- envError: a build whose Lake.Env Lake rejects ---
+
+echo "# envError: with an invalid LAKE_USAGE_CUTOFF_KEEP, a resident process prints Lake's error and exits 1, as a fresh Lake does"
+# A fresh Lake's output: the process off on this command
+rbuild LAKE_RESIDENT=0 LAKE_USAGE_CUTOFF_KEEP=nope -- LogLib; rshow
+test_exp "$RB_EXIT" = 1
+expect_local "$RB_PID" off
+match_text "'LAKE_USAGE_CUTOFF_KEEP'" "$RB_OUT"
+fresh_out=$RB_OUT
+t0=$(now_ms); rbuild LAKE_USAGE_CUTOFF_KEEP=nope -- LogLib; t1=$(now_ms); rshow
+test_exp "$RB_EXIT" = 1
+expect_resident "$RB_PID"
+check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
+check_builder "$RB_PID"
+diff -u "$fresh_out" "$RB_OUT" || fail "client $RB_PID printed another output than a fresh Lake"
+
+# --- ownPid: a client and a process take their pids from /proc/self ---
+
+echo "# ownPid: under a preload whose getpid() gives 4242, the client's line names its real pid, and its builder is the process of its record"
+# remoteCacheClaim's preload: getpid() gives 4242, and /proc/4242/exe reads as /proc/self/exe
+cc -shared -fPIC -o "$WORK/same-pid.so" "$RESIDENT_TEST_DIR/../remoteCacheClaim/SamePidLake.c" -ldl ||
+  fail "cc could not build the preload ../remoteCacheClaim/SamePidLake.c"
+# RB_PID is `$!`: `env` runs Lake in its own process, so it is the client's real pid
+t0=$(now_ms); rbuild "LD_PRELOAD=$WORK/same-pid.so" -- LogLib; t1=$(now_ms); rshow
+test_exp "$RB_EXIT" = 0
+expect_resident "$RB_PID"
+check_line "$RB_PID" "$WS" '["build","LogLib"]' "$t0" "$t1"
+check_builder "$RB_PID"
+if resident_on; then
+  bp=$(builder_of "$RB_PID")
+  bid=$(resident_id_of "$bp") || fail "no record names the builder $bp"
+  test_exp "$(resident_serve_pid "$bid")" = "$bp"
+fi
 
 # --- unreachable ---
 

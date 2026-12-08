@@ -105,7 +105,7 @@ public def LakeBuildFile.toJsonFields (f : LakeBuildFile) : List (String × Json
 public def LakeBuildFile.fromJson? (j : Json) : Except String LakeBuildFile := do
   return {path := ← j.getObjValAs? String "path", id := ← FileId.fromJson? j}
 
-/-- The options of a `lake build` command line that a client and the resident process read. -/
+/-- The options of a `lake build` command line that the resident process reads (a client reads `ClientOptions`). -/
 public structure BuildOptions where
   /-- The workspace root: the real path that `mkLoadConfig` gives. -/
   wsDir : FilePath

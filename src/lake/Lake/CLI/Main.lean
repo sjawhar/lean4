@@ -1601,9 +1601,10 @@ def nullStream : IO.FS.Stream :=
   {flush := pure (), read := fun _ => pure .empty, write := fun _ => pure (),
    getLine := pure "", putStr := fun _ => pure (), isTty := pure false}
 
-/-- Reads the options of a `lake build` command line without loading the workspace or printing.
-`none` where the command is not `lake build` (or wants help). -/
-def buildOptions? (sawBuild : IO.Ref Bool) : CliM (Option Resident.BuildOptions) := do
+/-- Reads the options of a `lake build` command line, with the installs that `findInstall?` gives,
+without loading the workspace or printing. `none` where the command is not `lake build` (or wants
+help). -/
+def buildLine? (sawBuild : IO.Ref Bool) : CliM (Option LakeOptions) := do
   match (← getArgs) with
   | [] | ["--version"] => return none
   | _ =>
@@ -1616,26 +1617,48 @@ def buildOptions? (sawBuild : IO.Ref Bool) : CliM (Option Resident.BuildOptions)
     if (← getWantsHelp) then return none
     let opts ← getThe LakeOptions
     let (elanInstall?, leanInstall?, lakeInstall?) ← findInstall?
-    let opts := {opts with elanInstall?, leanInstall?, lakeInstall?}
-    let config ← mkLoadConfig opts
-    return some {
-      wsDir := config.wsDir
-      lakeEnv := config.lakeEnv
-      rootDir? := opts.rootDirArg?
-      configFile? := opts.configFileArg?
-      configOpts := opts.configOpts.toList.toArray.map fun (k, v) => (k.toString, v)
-      packagesFiles := opts.packagesFiles
-      updateToolchain := opts.updateToolchain
-      reconfigure := opts.reconfigure
-      updateDeps := opts.updateDeps
-    }
+    return some {opts with elanInstall?, leanInstall?, lakeInstall?}
 
-/-- Reads the options of a `lake build` command line silently; `none` where the command is not `lake build`. -/
-def readBuildOptions (args : List String) : BaseIO (Option (Except String Resident.BuildOptions)) := do
+/-- The options of the `lake build` of `opts` that the resident process reads. -/
+def LakeOptions.residentOptions (opts : LakeOptions) : EIO CliError Resident.BuildOptions := do
+  let config ← mkLoadConfig opts
+  return {
+    wsDir := config.wsDir
+    lakeEnv := config.lakeEnv
+    rootDir? := opts.rootDirArg?
+    configFile? := opts.configFileArg?
+    configOpts := opts.configOpts.toList.toArray.map fun (k, v) => (k.toString, v)
+    packagesFiles := opts.packagesFiles
+    updateToolchain := opts.updateToolchain
+    reconfigure := opts.reconfigure
+    updateDeps := opts.updateDeps
+  }
+
+/--
+What the client of the `lake build` of `opts` reads to find its resident process. Where Lake rejects
+the `Lake.Env` (`CliError.invalidEnv`) once the workspace root resolves, the client still sends the
+build: the process prints that error and exits as a fresh Lake does.
+-/
+def LakeOptions.clientOptions (opts : LakeOptions) : EIO CliError Resident.ClientOptions := do
+  match ← opts.residentOptions.toBaseIO with
+  | .ok build => return build.toClient
+  | .error (.invalidEnv msg) =>
+    -- `mkLoadConfig` resolved the root before it computed the `Lake.Env`
+    let some wsDir ← resolvePath? opts.rootDir | throw (.invalidEnv msg)
+    return {wsDir, sysroot := (← opts.getLeanInstall).sysroot, pushShell := ← Env.computePushShell}
+  | .error e => throw e
+
+/-- Reads a `lake build` command line silently, with `mk` of its options; `none` where the command is
+not `lake build`. -/
+def readBuildOptions (mk : LakeOptions → EIO CliError α) (args : List String) :
+    BaseIO (Option (Except String α)) := do
   let sawBuild ← IO.mkRef false
   let prevErr ← IO.setStderr nullStream
+  let line : CliM (Option α) := do
+    let some opts ← buildLine? sawBuild | return none
+    return some (← mk opts)
   let r ← try
-    ((buildOptions? sawBuild).run' args |>.run' {args}).run.toBaseIO
+    (line.run' args |>.run' {args}).run.toBaseIO
   finally
     discard <| IO.setStderr prevErr
   let saw ← sawBuild.get
@@ -1663,7 +1686,7 @@ def runResident : List String → BaseIO ExitCode
 | ["serve", "--id", id] => do
   paceTaskPool
   let driver : Resident.Driver := {
-    readOptions := readBuildOptions
+    readOptions := readBuildOptions LakeOptions.residentOptions
     run := fun args hooks => runLake args (oneShot := false) (some hooks)
   }
   match ← (Resident.serve id driver).toBaseIO with
@@ -1695,6 +1718,6 @@ public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
       else
         return rc
     if oneShot then
-      if let some opts? ← readBuildOptions args then
+      if let some opts? ← readBuildOptions LakeOptions.clientOptions args then
         return ← Resident.client args opts? runLocal
     runLocal

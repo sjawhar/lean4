@@ -40,6 +40,20 @@ open System Lean
 
 namespace Lake.Resident
 
+/-- What the client reads of its `lake build` command line to find its resident process. -/
+public structure ClientOptions where
+  /-- The workspace root: the real path that `mkLoadConfig` gives. -/
+  wsDir : FilePath
+  /-- The Lean sysroot that `findInstall?` gives (`Key.sysroot`). -/
+  sysroot : FilePath
+  /-- The shell that starts a process where `/bin/sh` cannot (`Lake.Env.pushShell`). -/
+  pushShell : FilePath
+
+/-- The client's options of a command line whose `Lake.Env` Lake computes. -/
+public def BuildOptions.toClient (opts : BuildOptions) : ClientOptions :=
+  {wsDir := opts.wsDir, sysroot := opts.lakeEnv.lean.sysroot,
+   pushShell := opts.lakeEnv.pushShell}
+
 /-- One `lake build` of a client, for its log line. -/
 structure Run where
   settings : Settings
@@ -457,16 +471,16 @@ Finds or starts the resident process of the client's workspace and key: the dire
 registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
 handshake through `welcome`. `.here reason` where the client builds as today.
 -/
-def connect (settings : Settings) (opts : BuildOptions) (run : Run) : IO Route := do
+def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route := do
   let some dir := run.dir? | return .here "dir-not-covered"
   let some pdir ← resolvePodRoot | return .here "dir-not-covered"
   let env ← Std.Internal.UV.System.osEnviron
-  let key ← readKey env opts.wsDir opts.lakeEnv.lean.sysroot
+  let key ← readKey env opts.wsDir opts.sysroot
   let some startTime := run.startTime? | return .here "unreachable"
   let ctx : Ctx := {
     settings, dir, podRoot := pdir, secretRoot := ← secretRoot, workspace := run.workspace, key, keyHash := key.hash
     lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime}
-    exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.lakeEnv.pushShell
+    exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.pushShell
   }
   -- A client that waits for its workspace's process to end a build prints, once, the line of a fresh
   -- Lake that waits for that build's lock. The process holds the lock only while the build runs: its
@@ -544,19 +558,19 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
   run.write "resident" pid none status newProcess
   return .died status
 
-/-- Ends this process as a signal `status - 128` would where `status` says so, as the shell sees a
-process that the signal ended (the process's status was its shell's). -/
-def reraise (status : Nat) : BaseIO Unit := do
+/-- Ends this process, whose pid is `pid`, as a signal `status - 128` would where `status` says so,
+as the shell sees a process that the signal ended (the process's status was its shell's). -/
+def reraise (pid status : Nat) : BaseIO Unit := do
   if 128 < status && status < 128 + 65 then
-    signal (← IO.Process.getPID).toNat (toString (status - 128))
+    signal pid (toString (status - 128))
     IO.sleep 2000
 
 /--
 The `lake build` client: sends the build to the resident process of its workspace and key, or
-builds as today with `buildHere` where a rule says so. `opts?` are the options of its command line,
-or why they do not parse. Appends its line to the client log.
+builds as today with `buildHere` where a rule says so. `opts?` is what it reads of its command line,
+or why that does not parse. Appends its line to the client log.
 -/
-public def client (args : List String) (opts? : Except String BuildOptions) (buildHere : BaseIO UInt32) :
+public def client (args : List String) (opts? : Except String ClientOptions) (buildHere : BaseIO UInt32) :
     BaseIO UInt32 := do
   let settings ← Settings.read
   if settings.sandbox then return ← buildHere
@@ -565,7 +579,7 @@ public def client (args : List String) (opts? : Except String BuildOptions) (bui
     | .ok opts => opts.wsDir.toString
     | .error _ => (cwd?.map (·.toString)).getD ""
   let run : Run := {
-    settings, args, atMs := ← wallMs, started := ← IO.monoMsNow, pid := (← IO.Process.getPID).toNat
+    settings, args, atMs := ← wallMs, started := ← IO.monoMsNow, pid := ← selfPid
     workspace
   }
   unless settings.on do return ← run.buildHere "off" buildHere
@@ -585,7 +599,7 @@ public def client (args : List String) (opts? : Except String BuildOptions) (bui
       match ← (reply conn run pid pfx newProcess).toBaseIO with
       | .ok (.exit status) => return status.toUInt32
       | .ok (.died status) =>
-        reraise status
+        reraise run.pid status
         return status.toUInt32
       | .ok .mismatch | .error _ =>
         -- The process exits once it has no client: search again

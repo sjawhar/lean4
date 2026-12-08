@@ -750,7 +750,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   if settings.startDelayMs > 0 then IO.sleep settings.startDelayMs.toUInt32
   let some entry ← readPodRecord? pdir id | return 1
   unless entry.dir == dir.toString && entry.record == (recordFile pfx).toString do return 1
-  let pid := (← IO.Process.getPID).toNat
+  let pid ← selfPid
   let some info ← procInfo? pid | return 1
   let me : ProcId := {pid, startTime := info.startTime}
   let memorySettings ← MemorySettings.read

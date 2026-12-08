@@ -346,6 +346,16 @@ public def procInfo? (pid : Nat) : BaseIO (Option ProcInfo) := do
   let some startTime := fields[19]?.bind (·.toNat?) | return none
   return some {state, ppid, startTime}
 
+/--
+This process's pid as `/proc` names it: the target of `/proc/self`, which names the process in its
+own pid namespace also where `getpid` gives another value (as under a preload that replaces it);
+`IO.Process.getPID` where `/proc/self` cannot be read.
+-/
+public def selfPid : BaseIO Nat := do
+  if let .ok path ← (IO.FS.realPath "/proc/self").toBaseIO then
+    if let some pid := path.fileName.bind (·.toNat?) then return pid
+  return (← IO.Process.getPID).toNat
+
 /-- Whether the process `pid` runs with start time `startTime`, and is not a zombie. -/
 public def runsAs (pid startTime : Nat) : BaseIO Bool := do
   if pid == 0 then return false

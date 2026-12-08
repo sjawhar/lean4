@@ -283,7 +283,7 @@ def runSandBoxedBuild (spawnArgs : SandboxArgs) : M Unit := do
         | .ok p => p.toString
         | .error _ => projectDir.toString
       Lake.Resident.appendLogLine (settings.logFile dir?) <| Lake.Resident.LogLine.toJson {
-        atMs, clientPid := (← IO.Process.getPID).toNat, workspace := ws
+        atMs, clientPid := ← Lake.Resident.selfPid, workspace := ws
         args := spawnArgs.args.toList, handled := "local", builderPid
         reason? := some "sandbox", exit := ret.toNat, ms
       }
