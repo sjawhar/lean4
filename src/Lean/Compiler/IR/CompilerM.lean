@@ -11,7 +11,9 @@ public import Lean.Compiler.ExportAttr
 public import Lean.Compiler.LCNF.PublicDeclsExt
 import Lean.Compiler.InitAttr
 import all Lean.Compiler.ModPkgExt
-import all Lean.Environment  -- for the raw extension readers of `exportIREntries` and `findInterpDecl`
+-- For the raw extension readers of `exportIREntries`, `findInterpDecl` and `findInterpDeclBoxed`, and those that
+-- `findExtEntry?` inlines into `findEnvDecl`.
+import all Lean.Environment
 import Init.Data.Format.Macro
 import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
 

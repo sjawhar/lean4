@@ -13,15 +13,19 @@ rd_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
 rd_message() {
   grep -qE "^info: T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
 }
-rd_compiled() {
-  local log n=${PWD##*/} observer=${1:-B}
+# B compiled, whether or not its messages change: for a reader whose result reaches B's own output, not a message.
+rd_built() {
+  local n=${PWD##*/} log
   log=$(rd_log 1)
-  grep -q '^build: ok$' "../$n.obs" &&
-    grep -qE 'Built T\.B( |$)' "$log" &&
-    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+  grep -q '^build: ok$' "../$n.obs" && grep -qE 'Built T\.B( |$)' "$log" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log"
+}
+rd_compiled() {
+  local observer=${1:-B}
+  rd_built &&
     # A successful compile must actually observe different data, not just rerun the same message.
     ! diff -q <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 0)") \
-      <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$log")
+      <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 1)")
 }
 rd_kept() {
   local n=${PWD##*/} status=Replayed
@@ -662,14 +666,6 @@ rd_match_other_s0() { rd_package; rd_match_s1; rd_match_b; }
 rd_match_other_s1() { rd_match_a new $'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
 rd_match_other_c_check() { rd_kept && rd_message 'matchers: [1-9][0-9]*: .*g.*'; }
 
-# B compiled, whether or not its messages change: for a reader whose result reaches B's own output, not a message.
-rd_built() {
-  local n=${PWD##*/} log
-  log=$(rd_log 1)
-  grep -q '^build: ok$' "../$n.obs" && grep -qE 'Built T\.B( |$)' "$log" &&
-    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log"
-}
-
 # `isClass` of a name computed at run time: A turns the structure into a class (`rd_class`), or adds another class
 # (`rd_class_key_other`).
 rd_class_a() { printf 'import Lean\n%s MyCls (α : Type) where x : α\n' "$1" > T/A.lean; }
@@ -685,7 +681,7 @@ rd_class_s0() { rd_package; rd_class_a structure; rd_class_b; }
 rd_class_s1() { rd_class_a class; }
 rd_class_c_check() { rd_compiled && rd_message 'class: false' 0 && rd_message 'class: true'; }
 rd_class_key_other_s0() { rd_package; rd_class_a class; rd_class_b; }
-rd_class_key_other_s1() { printf 'class MyCls2 (α : Type) where y : α\n' >> T/A.lean; }
+rd_class_key_other_s1() { rd_class_other_s1; }
 rd_class_key_other_c_check() { rd_kept && rd_message 'class: true'; }
 
 # `getOutParamPositions?`: A makes the class's second parameter an `outParam` (`rd_outparam`), or adds another class
@@ -783,15 +779,7 @@ rd_ns_register_other_c_check() { rd_kept; }
 
 # `activateScoped` alone: B opens `Foo` and reads nothing else. A changes the scoped entry of `Foo` (`rd_scoped_key`),
 # which a later read in B would see, or adds one in another namespace (`rd_scoped_other`).
-rd_scoped_key_a() {
-  cat > T/A.lean <<EOF
-import T.Attr
-namespace Foo
-run_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env \`Foo $1
-end Foo
-$2
-EOF
-}
+rd_scoped_key_a() { rd_scoped_a "$1"; printf '%s\n' "$2" >> T/A.lean; }
 rd_scoped_key_s0() {
   rd_package; rd_scoped_attr; rd_scoped_key_a 1 ''
   printf 'import T.A\nopen Foo\n#eval show Lean.CoreM Unit from Lean.logInfo "opened"\n' > T/B.lean

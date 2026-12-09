@@ -178,7 +178,7 @@ def classification : List (Name × UsageClass × String) := [
     further bookkeeping entry, never to decide what code is generated. That entry is `.olean` data: each module's \
     entries are in its provides digest (`ModuleUsage.ownIndirect`), which Lake checks against `resolved`."),
   (Lean.mkPrivateNameCore `Lean.Structure `Lean.structureExt, .R1,
-    "`registerStructure` (src/Lean/Structure.lean:111-122) and `setStructureParents` (:128-131) are called \
+    "`registerStructure` (src/Lean/Structure.lean:118-129) and `setStructureParents` (:135-138) are called \
     only by the `structure` elaborator for the structure it declares (src/Lean/Elab/Structure.lean:1303,1558). \
     The entry is not a function of the kernel data alone: whether a parent is a subobject or a copied \
     parent, and the parent projections, come from elaborating the `extends` clause \
@@ -540,9 +540,9 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
       "Only for references `findLocalDecl` finds, i.e. the module's own IR (src/Lean/Compiler/IR/Meta.lean:32-40).")]),
   (`Lean.structureExt, [
     (`Lean.registerStructure, .ownDeclDigest,
-      "Called only by the `structure` elaborator for the structure it declares (src/Lean/Elab/Structure.lean:1303). It has no imported-module check, only a panic if the local state already has the name (src/Lean/Structure.lean:115-116), but the extension's state holds only this module's entries (:91) and `getStructureInfo?` answers an imported name from its own module's entries (:134-137), so an entry written for an imported name is never read; the entry for an own structure is in `attrsEnc`."),
+      "Called only by the `structure` elaborator for the structure it declares (src/Lean/Elab/Structure.lean:1303). It has no imported-module check, only a panic if the local state already has the name (src/Lean/Structure.lean:122-123), but the extension's state holds only this module's entries (:92) and `getStructureInfo?` answers an imported name from its own module's entries (:141-145), so an entry written for an imported name is never read; the entry for an own structure is in `attrsEnc`."),
     (`Lean.setStructureParents, .ownDeclDigest,
-      "Sole caller src/Lean/Elab/Structure.lean:1558; throws unless the structure is in this module's state (src/Lean/Structure.lean:128-131).")])
+      "Sole caller src/Lean/Elab/Structure.lean:1558; throws unless the structure is in this module's state (src/Lean/Structure.lean:135-138).")])
 ]
 
 /-- Coverage of a process-global value the compile reads (a reached constant with an initializer that is not a
@@ -1245,8 +1245,10 @@ def normalize (n : Name) : Name :=
 
 /-- Each raw boundary has a reason. This is not a prefix exemption for its callers. Both the
 pre-cutover projections and renamed storage of the recording accessor pairs are covered. A raw reader is file-private
-(its callers reach it through `import all` of its file, each inventoried separately), or it is a projection of sealed
-storage (`sealedSlots`). -/
+(its callers reach it through `import all` of its file, each inventoried separately), a projection of sealed
+storage (`sealedSlots`), or a field of imported data that public code reaches only through a recording read
+(`ModuleData` through `EnvironmentHeader.moduleData`, `importedEntriesRaw` through its extension's public getter,
+`allImportedConstsRaw` through the recording `ImportedConsts` functions). -/
 def rawAccessors : List (Name × String) := [
   (`Lean.EnvExtension.getStateImpl, "erased extension-state array lookup"),
   (`Lean.EnvExtension.modifyStateImpl, "erased state passed to a transformer, without a getter"),
@@ -1495,7 +1497,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       ExtraModUses.lean:26-35 ignores addEntry's imported-state input; :66-74 drops imported state", [
     `Lean.SimplePersistentEnvExtension.getEntries, `Lean.recordIndirectModUse,
     `Lean.copyExtraModUses, `Lean.recordExtraModUseCore, `Lean.getLocalExtraModUses]),
-  (.noImportedData, "Structure.lean:88-94 initializes state without imports; :111-131 accesses only \
+  (.noImportedData, "Structure.lean:90-96 initializes state without imports; :98-138 accesses only \
       those current-module structures, through structureState", [
     `Lean.registerStructure, `Lean.setStructureParents, `Lean.structureState]),
   (.noImportedData, "local compiler bookkeeping; the per-site walk stops below name the state evidence", [
@@ -1718,12 +1720,9 @@ def sealedSlots : List (Name × Nat × String) := [
 
 /-- The type of the field `i` of a constructor of type `ty` with `numParams` parameters. -/
 def ctorFieldType? (ty : Expr) (numParams i : Nat) : Option Expr :=
-  go ty (numParams + i)
-where
-  go : Expr → Nat → Option Expr
-    | .forallE _ d _ _, 0 => some d
-    | .forallE _ _ b _, n + 1 => go b n
-    | _, _ => none
+  match ty.getForallBodyMaxDepth (numParams + i) with
+  | .forallE _ d _ _ => some d
+  | _ => none
 
 /-- An error for each `sealedSlots` field whose type is not `SealedData`. -/
 def checkSealedSlots (env : Environment) : Array String := Id.run do

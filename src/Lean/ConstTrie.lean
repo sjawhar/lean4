@@ -243,8 +243,9 @@ public opaque LookupCache.numLive : BaseIO Nat
 opaque SealedDataImpl (α : Type) : NonemptyType.{0}
 
 /--
-An `α` that only this module, and `Lean.Environment` through `import all`, can read back (`SealedData.get`): imported
-data whose every other read goes through a function that records it for the usage data. The type is opaque, so that
+An `α` that only this module, and the precise readers that `SealedData.get` names (in `Lean.Environment` and
+`Lean.Util.ModuleUsage`, through `import all`), can read back: imported data whose every other read goes through a
+function that records it for the usage data. The type is opaque, so that
 neither a projection nor `cases` takes a stored value apart. A private field type would not do: `cases` takes a value
 of any inductive type apart in any file, private or not.
 -/

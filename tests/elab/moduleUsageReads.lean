@@ -85,15 +85,18 @@ def moduleObservation (j : Json) : IO Json := do
   for row in exact do e := e.name (← decodeName row[0]!) |>.digest (← decodeDigest row[1]!)
   return toJson e.finish.hex
 
-def attrs : String := r##"import Lean
-open Lean
--- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
+/-- The `private%` elaborator and the `Lean.ModuleUsage.objDigest` shim, for the source of a test module. -/
+def objDigestShim : String :=
+  r##"-- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
 open Lean Elab Term in
 elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
 /-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
 @[never_extract] def Lean.ModuleUsage.objDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
   (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
-initialize declExt : MapDeclarationExtension Nat ← mkMapDeclarationExtension `declExt
+"##
+
+def attrs : String := "import Lean\nopen Lean\n" ++ objDigestShim ++
+  r##"initialize declExt : MapDeclarationExtension Nat ← mkMapDeclarationExtension `declExt
 initialize stateExt : SimplePersistentEnvExtension Nat (Array Nat) ←
   registerSimplePersistentEnvExtension {
     name := `stateExt
@@ -563,14 +566,7 @@ run_cmd Lean.Elab.Command.liftCoreM do
   }
 "##).replace "BINDER" binder |>.replace "KIND" kind |>.replace "MARKER" (toString marker)
 
-def theoremReader : String := r##"open Lean
--- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
-open Lean Elab Term in
-elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
-/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
-@[never_extract] def Lean.ModuleUsage.objDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
-  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
-run_cmd do
+def theoremReader : String := "open Lean\n" ++ objDigestShim ++ r##"run_cmd do
   let n := Name.str .anonymous ("observ" ++ "ed")
   let some ci := (← getEnv).find? n | throwError "missing observed theorem"
   let .thmInfo info := ci | throwError "expected a theorem"

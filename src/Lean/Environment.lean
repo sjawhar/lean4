@@ -223,8 +223,7 @@ read (`ModuleData.entries`). -/
 def EnvironmentHeader.moduleData (header : EnvironmentHeader) : Array ModuleData :=
   noteUsageHeaders header.moduleNames <| noteFoundAll header.moduleDataSealed.get
 
-/-- `moduleData`, under the name of the field that stored it before the usage data covered its reads: the read
-records what `moduleData` records. -/
+/-- `moduleData` under another name. Despite its name, the read records what `moduleData` records. -/
 def EnvironmentHeader.moduleDataRaw (header : EnvironmentHeader) : Array ModuleData :=
   header.moduleData
 
