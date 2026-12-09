@@ -299,8 +299,14 @@ public:
 /* Hash the representation that ordinary module compaction preserves, never an inferred Lean
 type. In particular, Expr.Data is ordinary constructor scalar storage here. */
 class object_digester {
+    /* Also holds the digests of the boxed scalars of at least `small_scalars`: a scalar's key is odd, so it never
+    equals an object's address. */
     ptr_digest_map m_done;
     std::vector<object *> m_todo;
+    static constexpr size_t small_scalars = 256;
+    /* `m_small[v]`, the digest of the boxed scalar `v`, is set once bit `v` of `m_small_known` is. */
+    digest   m_small[small_scalars];
+    uint64_t m_small_known[small_scalars / 64] = {};
 
     static object * deferred_value(object * o) {
         switch (lean_ptr_tag(o)) {
@@ -310,14 +316,31 @@ class object_digester {
         default: return nullptr;
         }
     }
+    digest scalar_digest(object * o) {
+        size_t v = lean_unbox(o);
+        if (v < small_scalars) {
+            uint64_t bit = uint64_t(1) << (v % 64);
+            if (!(m_small_known[v / 64] & bit)) {
+                m_small[v] = hasher(50).u64(v).finish();
+                m_small_known[v / 64] |= bit;
+            }
+            return m_small[v];
+        }
+        if (digest const * d = m_done.find(o)) return *d;
+        digest r = hasher(50).u64(v).finish();
+        m_done.insert(o, r);
+        return r;
+    }
     digest get(object * o) {
-        if (lean_is_scalar(o)) return hasher(50).u64(lean_unbox(o)).finish();
+        if (lean_is_scalar(o)) return scalar_digest(o);
         return *m_done.find(o);
     }
     void push(object * o) {
         if (o && !lean_is_scalar(o) && !m_done.find(o)) m_todo.push_back(o);
     }
 public:
+    // User-provided, so that `object_digester()` does not zero `m_small`.
+    object_digester() {}
     /* False if `root` reaches a reference. The memo outlives a run, failed or not, so one digester can take several
     roots of one call. */
     bool run(object * root, digest & result) {
