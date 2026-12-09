@@ -4,7 +4,7 @@ source ../common.sh
 ./clean.sh
 
 # Tests that a one-shot `lake build` and a build with `forgetContext` unset give the same results
-# when they fetch every module from the shared remote cache (LINUX-3136): the setup of
+# when they fetch every module from the shared remote cache: the setup of
 # `../remoteCacheRead` (its mock server, package and seeder), compared with `../forgetStore/lib.sh`.
 
 # `../remoteCache/lib.sh` prints `SKIPPED:` and passes without these; this comparison needs them.
@@ -21,7 +21,7 @@ fi
 source ../remoteCache/lib.sh
 
 # As `../forgetStore/test.sh`, but the package's own `enableArtifactCache` holds the fetches.
-export LAKE_USAGE_CUTOFF=false MACHCSL_LAKE_REMOTE=off
+export LAKE_USAGE_CUTOFF=false
 unset LAKE_REMOTE_EXEC LAKE_KEPT_CHECKER LAKE_RESTORE_ARTIFACTS LAKE_ARTIFACT_CACHE
 
 cp -r "$TEST_DIR/../forgetStore/driver" "$TEST_DIR/../forgetStore/lib.sh" "$WORK_DIR/"

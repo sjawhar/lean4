@@ -4,7 +4,7 @@ source ../common.sh
 ./clean.sh
 
 # Tests that a one-shot `lake build` (`BuildConfig.forgetContext` set) and a build with
-# `forgetContext` unset give the same results (LINUX-3136): the same exit code, the same modules,
+# `forgetContext` unset give the same results: the same exit code, the same modules,
 # the same log once durations and `[n/m]` counters are removed (job blocks and the failed-target
 # list in any order), and byte-equal files under `.lake/build` (`lib.sh`). The `driver` package's
 # scripts run `Lake.cli (oneShot := false)` inside the tested `lake`. Both arms of a row build the
@@ -13,9 +13,9 @@ source ../common.sh
 copy_to_work driver ws ws-fail lib.sh
 source ./lib.sh
 
-# One environment for every build. Lake reads no `MACHCSL_LAKE_REMOTE`; its build service is off
-# while `LAKE_REMOTE_EXEC` is unset (`Lake/Config/Env.lean:392-396`).
-export LAKE_USAGE_CUTOFF=false MACHCSL_LAKE_REMOTE=off
+# One environment for every build. Lake's build service is off while `LAKE_REMOTE_EXEC` is unset
+# (`Lake/Config/Env.lean:392-396`).
+export LAKE_USAGE_CUTOFF=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_KEPT_CHECKER LAKE_RESTORE_ARTIFACTS
 ARM_CACHE="$PWD/arm-cache"
 export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$ARM_CACHE"

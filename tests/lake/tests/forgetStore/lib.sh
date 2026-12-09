@@ -1,4 +1,4 @@
-# Helpers that compare two captured Lake builds (LINUX-3136). A run directory holds `rc` (the
+# Helpers that compare two captured Lake builds. A run directory holds `rc` (the
 # exit code), `log` (stdout and stderr) and `build/` (a copy of the workspace's `.lake/build`).
 
 PYTHON="${PYTHON:-python3}"
