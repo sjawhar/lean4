@@ -1,19 +1,23 @@
 # Helpers that compare two captured Lake builds (LINUX-3136). A run directory holds `rc` (the
 # exit code), `log` (stdout and stderr) and `build/` (a copy of the workspace's `.lake/build`).
 
+PYTHON="${PYTHON:-python3}"
+
 # Files under `.lake/build/` whose bytes are not compared; they stay in the path inventory.
 # `outputs.stamps` records each output's device, inode, size and modification time
 # (`Module.outputsStampFile`, `Lake/Config/Module.lean:165-171`), which differ for every new file.
 FORGET_STORE_BYTE_EXCLUSIONS=(outputs.stamps)
 
-# _forget_store_log MODE LOG [VERB]: the log operations, on bytes. A job line is the line that
+# _forget_store_log MODE LOG [ARG...]: the log operations, on bytes; `modules-all LOG DIR VERB...`
+# writes to each DIR/VERB.modules what `built_modules LOG VERB` prints. A job line is the line that
 # `Monitor.reportJob` prints: `<icon> [<n>/<m>][ (Optional)] <verb> <caption>[ (<time>)]`, with the
 # icons of `LogLevel.icon` and `reportJob`, the verbs of `JobAction.verb` (`Build/Job/Basic.lean`)
 # and `Canceled`, and the times of `reportJob.formatTime` (`Lake/Build/Run.lean:169-212`). A summary
 # line is one that `reportResult` prints (`Lake/Build/Run.lean:388-403`).
 _forget_store_log() {
-  "${PYTHON:-python3}" - "$@" <<'PY'
+  "$PYTHON" - "$@" <<'PY'
 import json
+import os
 import re
 import sys
 
@@ -44,17 +48,28 @@ def strip_time(line):
 def text(b):
     return b.decode("utf-8", "surrogateescape")
 
+def modules():
+    # The module names of the job lines, by verb
+    names = {}
+    for line in lines:
+        m = JOB.match(body(strip_time(line)))
+        if m and re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_.']*", m.group(2)):
+            names.setdefault(m.group(1), set()).add(m.group(2))
+    return names
+
+def listing(names):
+    return b"".join(name + b"\n" for name in sorted(names))
+
 out = sys.stdout.buffer
 if mode == "durations":
     out.write(b"".join(strip_time(line) for line in lines))
 elif mode == "modules":
-    verb = sys.argv[3].encode()
-    names = []
-    for line in lines:
-        m = JOB.match(body(strip_time(line)))
-        if m and m.group(1) == verb and re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_.']*", m.group(2)):
-            names.append(m.group(2))
-    out.write(b"".join(name + b"\n" for name in sorted(set(names))))
+    out.write(listing(modules().get(sys.argv[3].encode(), ())))
+elif mode == "modules-all":
+    names = modules()
+    for verb in sys.argv[4:]:
+        with open(os.path.join(sys.argv[3], verb + ".modules"), "wb") as f:
+            f.write(listing(names.get(verb.encode(), ())))
 elif mode == "normalize":
     # Each record is one line of JSON: a run of job blocks (each a job line and the payload lines
     # under it, whole) as a sorted list, the target list under a failure header as a sorted list,
@@ -118,7 +133,7 @@ strip_job_durations() { _forget_store_log durations "$1"; }
 # _forget_store_inventory RUN: `<class>\t<path>` for each file and symbolic link under RUN/build,
 # sorted by path; writes the paths alone to RUN/paths.
 _forget_store_inventory() {
-  "${PYTHON:-python3}" - "$1" <<'PY'
+  "$PYTHON" - "$1" <<'PY'
 import os
 import sys
 
@@ -156,7 +171,7 @@ PY
 # COMPARE_WHY to a summary, and returns 1. Writes its intermediate files into both runs.
 compare_builds() {
   local left=$1 right=$2 run verb path name skip
-  local -a why=()
+  local -a why=() verbs=(Built Replayed Unpacked Reused Fetched Checked)
   COMPARE_WHY=
   for run in "$left" "$right"; do
     [ -f "$run/rc" ] && [ -f "$run/log" ] && [ -d "$run/build" ] || {
@@ -167,11 +182,11 @@ compare_builds() {
     echo "compare_builds: exit codes differ: $(cat "$left/rc") vs $(cat "$right/rc")"
     why+=("exit codes differ")
   fi
-  for verb in Built Replayed Unpacked Reused Fetched Checked; do
-    built_modules "$left/log" "$verb" > "$left/$verb.modules" &&
-      built_modules "$right/log" "$verb" > "$right/$verb.modules" || {
-        COMPARE_WHY="could not read the logs"; return 2;
-      }
+  _forget_store_log modules-all "$left/log" "$left" "${verbs[@]}" &&
+    _forget_store_log modules-all "$right/log" "$right" "${verbs[@]}" || {
+      COMPARE_WHY="could not read the logs"; return 2;
+    }
+  for verb in "${verbs[@]}"; do
     if ! diff -u "$left/$verb.modules" "$right/$verb.modules"; then
       echo "compare_builds: $verb modules differ"
       why+=("$verb modules differ")

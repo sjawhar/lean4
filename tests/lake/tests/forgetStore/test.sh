@@ -88,7 +88,7 @@ rejected() {
 
 # flip_byte FILE: changes one bit of the middle byte of FILE.
 flip_byte() {
-  "${PYTHON:-python3}" - "$1" << 'PY'
+  "$PYTHON" - "$1" << 'PY'
 import os, sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
@@ -176,7 +176,7 @@ row_payload() {
   cp -R results/fail-retained results/neg-payload || return
   # Change one character of the first error message under a job line (a payload line that the
   # normalization keeps whole), keeping its `error: ` prefix.
-  "${PYTHON:-python3}" - results/neg-payload/log << 'PY' || fail "no error payload line in results/fail-retained/log" || return
+  "$PYTHON" - results/neg-payload/log << 'PY' || fail "no error payload line in results/fail-retained/log" || return
 import re, sys
 path = sys.argv[1]
 lines = open(path, "rb").read().splitlines(keepends=True)
@@ -203,7 +203,7 @@ row_same_mode_fail() {
 row_fail_list_reversal() {
   [ -f results/fail-same-1/rc ] || fail "results/fail-same-1 was not captured" || return
   cp -R results/fail-same-1 results/fail-reversed || return
-  "${PYTHON:-python3}" - results/fail-reversed/log << 'PY' || fail "results/fail-same-1/log does not list two different failed targets" || return
+  "$PYTHON" - results/fail-reversed/log << 'PY' || fail "results/fail-same-1/log does not list two different failed targets" || return
 import sys
 path = sys.argv[1]
 lines = open(path, "rb").read().splitlines(keepends=True)
@@ -224,10 +224,12 @@ PY
 }
 
 FAILED=0
+ROWS=0
 row() {
   local name=$1
   shift
   echo "# $name"
+  ROWS=$((ROWS + 1))
   WHY=
   export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$ARM_CACHE"
   if "$@"; then
@@ -251,5 +253,5 @@ row neg-control-job-block-payload row_payload
 row same-mode-fail-control row_same_mode_fail
 row fail-list-reversal row_fail_list_reversal
 
-echo "$FAILED of 12 rows failed"
+echo "$FAILED of $ROWS rows failed"
 [ "$FAILED" = 0 ]
