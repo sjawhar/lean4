@@ -546,7 +546,14 @@ def Workspace.startBuild
   -- Each caller ends the build with `writeStamps`
   startStampWrites
   let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
-  let compute := Job.async build (caption := caption)
+  let compute : SpawnM (Job α) := do
+    let job ← Job.async build (caption := caption)
+    if bctx.forgetContext then
+      SpawnM.ofFn fun _ _ _ store ctx _ => do
+        Runtime.forget store
+        Runtime.forget ctx
+        Runtime.forget job
+    return job
   compute.run.run'.run bctx |>.run nilTrace
 
 /--

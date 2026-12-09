@@ -72,9 +72,13 @@ public structure BuildConfig extends LogConfig where
   -/
   macosxDeploymentTarget? : Option String := none
   /--
-  Whether to leave the build context (`BuildContext`, with the usage-cutoff caches) allocated after the build
-  (`Runtime.forget`) instead of freeing it. Freeing the caches of a large workspace takes seconds on one thread, so a
-  command that exits right after its build sets this (`lake build`). A process that runs more builds must not.
+  Whether to leave the build's state allocated after the build (`Runtime.forget`) instead of freeing it: the build
+  context (`BuildContext`, with the usage-cutoff caches) and, in `Workspace.startBuild`, the finished build store, the
+  build context it runs with and the top-level job. Freeing them for a large workspace takes seconds on one thread, so
+  a command that exits right after its build sets this (`lake build`). A process that runs more builds must not.
+  Lake then never frees these objects, so an object that only they hold is never finalized. For example, an unresolved
+  `IO.Promise` in a target's result never resolves to `none`, and a thread outside the build's jobs that waits on it
+  synchronously keeps the process from exiting.
   -/
   forgetContext : Bool := false
 
