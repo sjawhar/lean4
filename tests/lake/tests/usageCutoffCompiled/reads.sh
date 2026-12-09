@@ -168,9 +168,8 @@ initialize registerBuiltinAttribute {
 }
 def dupValue? (env : Environment) (n : Name) (last : Bool) : Option Nat := do
   let i ← env.getModuleIdxFor? n
-  let entries := myDup.getModuleEntriesRaw env i
-  let entry ← noteUsageDecl myDup.name n <|
-    if last then entries.findRev? (·.1 == n) else entries.find? (·.1 == n)
+  let entries := myDup.findModuleEntries env i n Prod.fst
+  let entry ← if last then entries.back? else entries[0]?
   return entry.2
 EOF
 }
@@ -662,6 +661,148 @@ rd_match_c_check() { rd_compiled && rd_message 'matchers: [1-9][0-9]*: .*g.*'; }
 rd_match_other_s0() { rd_package; rd_match_s1; rd_match_b; }
 rd_match_other_s1() { rd_match_a new $'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
 rd_match_other_c_check() { rd_kept && rd_message 'matchers: [1-9][0-9]*: .*g.*'; }
+
+# B compiled, whether or not its messages change: for a reader whose result reaches B's own output, not a message.
+rd_built() {
+  local n=${PWD##*/} log
+  log=$(rd_log 1)
+  grep -q '^build: ok$' "../$n.obs" && grep -qE 'Built T\.B( |$)' "$log" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log"
+}
+
+# `isClass` of a name computed at run time: A turns the structure into a class (`rd_class`), or adds another class
+# (`rd_class_key_other`).
+rd_class_a() { printf 'import Lean\n%s MyCls (α : Type) where x : α\n' "$1" > T/A.lean; }
+rd_class_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"class: {isClass (← getEnv) (Name.str .anonymous "MyCls")}"
+EOF
+}
+rd_class_s0() { rd_package; rd_class_a structure; rd_class_b; }
+rd_class_s1() { rd_class_a class; }
+rd_class_c_check() { rd_compiled && rd_message 'class: false' 0 && rd_message 'class: true'; }
+rd_class_key_other_s0() { rd_package; rd_class_a class; rd_class_b; }
+rd_class_key_other_s1() { printf 'class MyCls2 (α : Type) where y : α\n' >> T/A.lean; }
+rd_class_key_other_c_check() { rd_kept && rd_message 'class: true'; }
+
+# `getOutParamPositions?`: A makes the class's second parameter an `outParam` (`rd_outparam`), or adds another class
+# with one (`rd_outparam_other`).
+rd_outparam_a() {
+  printf 'import Lean\nclass MyOut (α : Type) (β : %s) where f : α → β\n%s' "$1" "$2" > T/A.lean
+}
+rd_outparam_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"outParams: {repr (getOutParamPositions? (← getEnv) (Name.str .anonymous "MyOut"))}"
+EOF
+}
+rd_outparam_s0() { rd_package; rd_outparam_a Type ''; rd_outparam_b; }
+rd_outparam_s1() { rd_outparam_a 'outParam Type' ''; }
+rd_outparam_c_check() { rd_compiled && rd_message 'outParams: some #\[\]' 0 && rd_message 'outParams: some #\[1\]'; }
+rd_outparam_other_s0() { rd_package; rd_outparam_a 'outParam Type' ''; rd_outparam_b; }
+rd_outparam_other_s1() {
+  rd_outparam_a 'outParam Type' $'class MyOut2 (α : Type) (β : outParam Type) where g : α → β\n'
+}
+rd_outparam_other_c_check() { rd_kept && rd_message 'outParams: some #\[1\]'; }
+
+# The instance-name readers, each on its own: B logs `$1` about `myInst`. A changes `myInst` (`rd_isinst`,
+# `rd_instprio`, `rd_instkind`), or adds another instance (their `_other` cases). `$1` of `rd_instname_a` declares it.
+rd_instname_a() {
+  printf 'import Lean\nset_option warn.classDefReducibility false\nclass MyC (α : Type) where x : α\n%s myInst : MyC Nat := ⟨1⟩\n' \
+    "$1" > T/A.lean
+}
+rd_instname_b() {
+  cat > T/B.lean <<EOF
+import T.A
+open Lean Meta
+#eval show CoreM Unit from do
+  let n := Name.str .anonymous "myInst"
+  logInfo m!"instance: {$1}"
+EOF
+}
+rd_instname_other() { printf 'instance (priority := low) myOther : MyC Bool := ⟨true⟩\n' >> T/A.lean; }
+rd_isinst_s0() { rd_package; rd_instname_a def; rd_instname_b 'isInstanceCore (← getEnv) n'; }
+rd_isinst_s1() { rd_instname_a instance; }
+rd_isinst_c_check() { rd_compiled && rd_message 'instance: false' 0 && rd_message 'instance: true'; }
+rd_isinst_other_s0() { rd_package; rd_instname_a instance; rd_instname_b 'isInstanceCore (← getEnv) n'; }
+rd_isinst_other_s1() { rd_instname_other; }
+rd_isinst_other_c_check() { rd_kept && rd_message 'instance: true'; }
+rd_instprio_s0() { rd_package; rd_instname_a instance; rd_instname_b '(← getInstancePriority? n).getD 0'; }
+rd_instprio_s1() { rd_instname_a 'instance (priority := low)'; }
+rd_instprio_c_check() { rd_compiled && rd_message 'instance: 1000' 0 && rd_message 'instance: 100'; }
+rd_instprio_other_s0() { rd_instprio_s0; }
+rd_instprio_other_s1() { rd_instname_other; }
+rd_instprio_other_c_check() { rd_kept && rd_message 'instance: 1000'; }
+rd_instkind_s0() { rd_package; rd_instname_a instance; rd_instname_b '(← getInstanceAttrKind? n).isSome'; }
+rd_instkind_s1() { rd_instname_a def; }
+rd_instkind_c_check() { rd_compiled && rd_message 'instance: true' 0 && rd_message 'instance: false'; }
+rd_instkind_other_s0() { rd_instkind_s0; }
+rd_instkind_other_s1() { rd_instname_other; }
+rd_instkind_other_c_check() { rd_kept && rd_message 'instance: true'; }
+
+# `Meta.Match.Extension.getMatcherInfo?` of a matcher named at run time: A gives `g`'s match a second discriminant
+# (`rd_matchinfo`), or adds another function with a match (`rd_matchinfo_other`).
+rd_matchinfo_a() { printf 'import Lean\n%s%s' "$1" "$2" > T/A.lean; }
+rd_matchinfo_g1() { printf 'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
+rd_matchinfo_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := Name.str (Name.str .anonymous "g") "match_1"
+  logInfo m!"matcher: {repr ((Meta.Match.Extension.getMatcherInfo? (← getEnv) n).map (·.numDiscrs))}"
+EOF
+}
+rd_matchinfo_s0() { rd_package; rd_matchinfo_a "$(rd_matchinfo_g1)"$'\n' ''; rd_matchinfo_b; }
+rd_matchinfo_s1() {
+  rd_matchinfo_a $'def g (n m : Nat) : Nat := match n, m with | 0, _ => 1 | _, _ => 2\n' ''
+}
+rd_matchinfo_c_check() { rd_compiled && rd_message 'matcher: some 1' 0 && rd_message 'matcher: some 2'; }
+rd_matchinfo_other_s0() { rd_matchinfo_s0; }
+rd_matchinfo_other_s1() {
+  rd_matchinfo_a "$(rd_matchinfo_g1)"$'\n' $'def h (n : Nat) : Nat := match n with | 0 => 3 | _ => 4\n'
+}
+rd_matchinfo_other_c_check() { rd_kept && rd_message 'matcher: some 1'; }
+
+# `registerNamespace` alone: B declares `Foo.y`, which registers `Foo` unless an import declares it publicly, as A then
+# does. Its result is B's own namespace entries, not a message, so the check is that B compiled.
+rd_ns_register_s0() {
+  rd_package; rd_ns_a 'def f : Nat := 1'
+  printf 'import T.A\ndef Foo.y : Nat := 1\n' > T/B.lean
+}
+rd_ns_register_s1() { printf 'def Foo.x : Nat := 1\n' >> T/A.lean; }
+rd_ns_register_c_check() { rd_built; }
+rd_ns_register_other_s0() { rd_ns_register_s0; }
+rd_ns_register_other_s1() { printf 'def Bar.x : Nat := 1\n' >> T/A.lean; }
+rd_ns_register_other_c_check() { rd_kept; }
+
+# `activateScoped` alone: B opens `Foo` and reads nothing else. A changes the scoped entry of `Foo` (`rd_scoped_key`),
+# which a later read in B would see, or adds one in another namespace (`rd_scoped_other`).
+rd_scoped_key_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+namespace Foo
+run_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env \`Foo $1
+end Foo
+$2
+EOF
+}
+rd_scoped_key_s0() {
+  rd_package; rd_scoped_attr; rd_scoped_key_a 1 ''
+  printf 'import T.A\nopen Foo\n#eval show Lean.CoreM Unit from Lean.logInfo "opened"\n' > T/B.lean
+}
+rd_scoped_key_s1() { rd_scoped_key_a 2 ''; }
+rd_scoped_key_c_check() { rd_built; }
+rd_scoped_other_s0() { rd_scoped_key_s0; }
+rd_scoped_other_s1() {
+  rd_scoped_key_a 1 $'namespace Bar\nrun_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env `Bar 7\nend Bar'
+}
+rd_scoped_other_c_check() { rd_kept && rd_message opened; }
 
 rd_find_computed_s0() {
   rd_package; rd_find_a 1 10

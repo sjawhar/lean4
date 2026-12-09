@@ -10,6 +10,7 @@ public import Lean.CoreM
 public import Lean.Compiler.MetaAttr  -- TODO: public because of specializations
 import Init.Data.Range.Polymorphic.Stream
 public import Lean.Util.UsedByChecks  -- public: `recordExtraModUse*` are specialized at their callers
+import all Lean.Environment  -- for the raw state reader of `indirectModUseIdxs` below
 
 /-!
 Infrastructure for recording extra import dependencies not implied by the environment constants for
@@ -37,6 +38,12 @@ public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension Indir
 
 public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array IndirectModUse :=
   indirectModUseExt.getModuleEntries env modIdx
+
+/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: the
+extra module use `recordExtraModUseFromDecl` records for each is the read's only effect. Not inlined, so that
+`recordExtraModUseFromDecl`, which its callers specialize, reaches no private declaration of another module. -/
+@[noinline] private def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
+  (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
 
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]
 
@@ -131,7 +138,7 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    for modIdx in (indirectModUseExt.getStateRaw (asyncMode := .local) env)[declName]?.getD #[] do
+    for modIdx in indirectModUseIdxs env declName do
       recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←

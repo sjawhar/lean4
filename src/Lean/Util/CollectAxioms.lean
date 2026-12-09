@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.MonadEnv
+import all Lean.Environment  -- for the raw state reader of `exportedAxiomsState` below
 
 namespace Lean
 
@@ -175,11 +176,17 @@ builtin_initialize exportedAxiomsExt :
     asyncMode     := .mainOnly
   }
 
+/-- The state of `exportedAxiomsExt`, read unrecorded: its lookups of imported declarations record each name
+(`ExportedAxiomsState.find?`). Not inlined, so that `collectAxioms`, which its callers specialize, reaches no private
+declaration of another module. -/
+@[noinline] private def exportedAxiomsState (env : Environment) : ExportedAxiomsState :=
+  exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env
+
 /-- Runs `exportedAxiomsExt`'s export for the current module and stores its entries (`storedExportedAxioms?`), which
 the export then returns. Call it once the module's kernel constants are final: one added later gets no entry, and
 importers walk its body instead. -/
 public def storeExportedAxioms (env : Environment) : Environment :=
-  let s := exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env
+  let s := exportedAxiomsState env
   let entries := (exportedAxiomsExt.exportEntriesFn env { s with localEntries? := none }).private
   exportedAxiomsExt.modifyState (asyncMode := .mainOnly) env ({ · with localEntries? := some entries })
 
@@ -187,13 +194,13 @@ public def storeExportedAxioms (env : Environment) : Environment :=
 axioms for a declaration that uses one of these names from them, so the usage digests cover them
 (`Lean.ModuleUsage.ownNodes`). -/
 public def storedExportedAxioms? (env : Environment) : Option (Array (Name × Array Name)) :=
-  (exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env).localEntries?
+  (exportedAxiomsState env).localEntries?
 
 /-- Collect all axioms transitively used by a constant. -/
 public def collectAxioms [Monad m] [MonadEnv m] (constName : Name) : m (Array Name) := do
   let env ← getEnv
   let privateEnv := env.setExporting false
-  let s := exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env
+  let s := exportedAxiomsState env
   return CollectAxioms.runM privateEnv do
     CollectAxioms.collectAndGet s.find? constName
 

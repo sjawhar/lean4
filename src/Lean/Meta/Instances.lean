@@ -14,6 +14,7 @@ import Lean.Meta.CollectFVars
 import Init.While
 import Lean.OriginalConstKind
 import Lean.ProjFns
+import all Lean.ScopedEnvExtension  -- for the raw state reader of the instance-name readers below
 public section
 
 namespace Lean.Meta

@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Meta.Basic
+import all Lean.Environment  -- for the raw state reader of `getMatcherInfo?`
 
 public section
 
@@ -144,7 +145,8 @@ def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo :
   -- avoid blocking on async decls whose names look nothing like matchers
   let .str _ s := declName.eraseMacroScopes | none
   guard <| s.startsWith "match_"
-  noteFound declName <| (extension.getStateRaw (asyncDecl := declName) env).map.find? declName
+  noteFound declName <|
+    (PersistentEnvExtension.getStateRaw (asyncDecl := declName) extension env).2.map.find? declName
 
 end Extension
 

@@ -29,6 +29,7 @@ public import Lean.AuxRecursor
 public import Lean.Meta.Match.MatcherInfo
 import Lean.ProjFns
 import Lean.OriginalConstKind
+import all Lean.Environment  -- for the usage writer's raw readers of the current module's compiled entries
 public section
 
 /-!
@@ -429,8 +430,9 @@ def compiledNames (env : Environment) (lc : LocalCompiled) : NameSet :=
   let s := (LCNF.baseExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
   let s := (LCNF.monoExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
   let s := (LCNF.impureSigExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.specExtension.getStateRaw env).specInfo.foldl (fun s n _ => s.insert n) s
-  (LCNF.UnreachableBranches.functionSummariesExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (PersistentEnvExtension.getStateRaw LCNF.specExtension env).2.specInfo.foldl (fun s n _ => s.insert n) s
+  (PersistentEnvExtension.getStateRaw LCNF.UnreachableBranches.functionSummariesExt env).2.foldl
+    (fun s n _ => s.insert n) s
 
 /-- The current module's compiled entries for `x`, which importers inline, specialize or call: its LCNF base
 and mono declarations, impure signature, IR declarations, specialization info and dead-branch summary, and the
@@ -444,8 +446,9 @@ def entriesEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : 
   let s := s.opt ((LCNF.impureSigExt.getStateRaw env).find? x) LCNFEnc.signature
   let ds := lc.ir.getD x #[]
   let s := ds.foldl IREnc.decl (s.nat ds.size)
-  let s := s.opt ((LCNF.specExtension.getStateRaw env).specInfo.find? x) specEntryEnc
-  let s := s.opt ((LCNF.UnreachableBranches.functionSummariesExt.getStateRaw env).find? x) summaryEnc
+  let s := s.opt ((PersistentEnvExtension.getStateRaw LCNF.specExtension env).2.specInfo.find? x) specEntryEnc
+  let s := s.opt ((PersistentEnvExtension.getStateRaw LCNF.UnreachableBranches.functionSummariesExt env).2.find? x)
+    summaryEnc
   let s := s.opt (LCNF.findTrivialStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findTrivialImpureStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findImpureType? env x) CEnc.ty

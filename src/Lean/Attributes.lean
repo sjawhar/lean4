@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.CoreM
 public import Lean.Compiler.MetaAttr
+import all Lean.Environment  -- for the raw extension readers of `hasTag`, `getParamFromExt?` and `getValue`
 
 public section
 

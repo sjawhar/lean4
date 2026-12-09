@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Environment
+import all Lean.Environment  -- for the raw readers of the package probes below
 import Lean.Compiler.NameMangling
 
 set_option doc.verso true
@@ -44,12 +45,19 @@ initialize modPkgExt : ModuleEnvExtension (Option PkgId) ←
 public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
   modPkgExt.getStateByIdx? env idx |>.join
 
-/-- Package metadata probe for import initialization, which is not a user observation. -/
-public def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
+/--
+`getModulePackageByIdx?` without its record of a read of module `idx`'s entries (`noteUsageModule`).
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the init-attribute runner (`runInitAttrForMod`), which runs at import,
+before recording starts.
+-/
+private def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
   (modPkgExt.getModuleEntriesRaw env idx)[0]?.join
 
-/-- Returns the package (if any) of the current module. -/
-@[inline] public def Environment.getModulePackage? (env : Environment) : Option PkgId :=
+/-- Returns the package (if any) of the current module. Its state holds no imported data, so the read records
+nothing. -/
+public def Environment.getModulePackage? (env : Environment) : Option PkgId :=
   modPkgExt.getStateRaw env
 
 /-- Sets the package of the current module. -/

@@ -56,15 +56,22 @@ def twoNameDigestLt (a b : Name × Name × Digest) : Bool :=
 
 /-- The deterministic digest of an ordinary serializable Lean value, including all constructor
 scalar bytes. Deferred values are forced as in module compaction. A reference returns `none`:
-its observable identity, including aliases across separately stored entries, is not hashed. -/
+its observable identity, including aliases across separately stored entries, is not hashed.
+
+A read through this records nothing: it digests any value, imported data that no public function hands out included,
+such as `SealedData`. Only the usage writer, the recording functions of this file, and these precise readers, which
+`import all` this file, may call it: the usage writer (`ModuleUsage.lean`). -/
 @[never_extract, extern "lean_usage_obj_digest"]
-opaque objDigest {α : Type} (value : @& α) : Option Digest
+private opaque objDigest {α : Type} (value : @& α) : Option Digest
 
 /-- The digest `objDigest` gives each element of `values`, taken with one memo for the whole array, so an object
 several elements share is hashed once. The memo is keyed by address, which is sound because the array holds every
-element alive for the call. A value of another boxed type reaches it through `unsafeCast` to `NonScalar`. -/
+element alive for the call. A value of another boxed type reaches it through `unsafeCast` to `NonScalar`.
+
+A read through this records nothing, as for `objDigest`. Only the usage writer, the recording functions of this file,
+and these precise readers, which `import all` this file, may call it: the usage writer (`ModuleUsage.lean`). -/
 @[never_extract, extern "lean_usage_obj_digests"]
-opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
+private opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
 
 /-- The fixed marker for an absent extension entry or an absent module entry array. -/
 def absentEntryDigest : Digest := ⟨0, 0⟩

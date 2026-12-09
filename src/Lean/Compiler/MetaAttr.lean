@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.EnvExtension
+import all Lean.Environment  -- for the raw readers of `isDeclMeta` and the usage writer's probes below
 
 public section
 
@@ -59,7 +60,7 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
     (noteFound inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
       guard <| declMetaExt.getModuleEntriesRaw env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
-    (declMetaExt.getStateRaw env).contains inferFor
+    (PersistentEnvExtension.getStateRaw declMetaExt env).2.contains inferFor
 
 /-- Marks a declaration to be exported for interpretation. -/
 def setDeclMeta (env : Environment) (declName : Name) : Environment :=
@@ -72,13 +73,19 @@ def setDeclMeta (env : Environment) (declName : Name) : Environment :=
 def declMetaEntries (env : Environment) (i? : Option ModuleIdx) : Array Name :=
   match i? with
   | some i => declMetaExt.getModuleEntries env i
-  | none => (declMetaExt.getStateRaw env).toArray
+  | none => (PersistentEnvExtension.getStateRaw declMetaExt env).2.toArray
 
-/-- Audited output reader of the same module entries, without creating a K5 observation. -/
-def declMetaEntriesRaw (env : Environment) (i? : Option ModuleIdx) : Array Name :=
+/--
+`declMetaEntries` without its record of a read of module `i`'s entries (`noteUsageModule`).
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the usage writer's cross-table probe
+(`ModuleUsage.TableEntries.ofModule`).
+-/
+private def declMetaEntriesRaw (env : Environment) (i? : Option ModuleIdx) : Array Name :=
   match i? with
   | some i => declMetaExt.getModuleEntriesRaw env i
-  | none => (declMetaExt.getStateRaw env).toArray
+  | none => (PersistentEnvExtension.getStateRaw declMetaExt env).2.toArray
 
 /-- The current module's `setDeclMeta` marks as its `.olean` exports them at the private level: what an importer
 reads as `declMetaEntries env (some i)` for it. -/

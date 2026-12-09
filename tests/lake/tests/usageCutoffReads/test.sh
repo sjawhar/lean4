@@ -8,6 +8,9 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_scoped rd_open_scoped rd_ns rd_ns_other rd_simp rd_importmodules
   rd_modentries rd_impentries rd_moddoc rd_struct rd_find rd_inst rd_inst_other rd_class_other
   rd_match rd_match_other rd_find_computed rd_find_async rd_contains rd_find_miss rd_fold
+  rd_class rd_class_key_other rd_outparam rd_outparam_other rd_isinst rd_isinst_other rd_instprio rd_instprio_other
+  rd_instkind rd_instkind_other rd_matchinfo rd_matchinfo_other rd_ns_register rd_ns_register_other
+  rd_scoped_key rd_scoped_other
   rd_thm_annotations rd_thm_fold rd_thm_unread
   rd_field_backtrack rd_dotted_backtrack rd_dotted_snapshot rd_pattern_backtrack
   rd_field_hint rd_dotted_hint rd_pattern_hint

@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.LCNF.PublicDeclsExt
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
 
 public section
 

@@ -6,6 +6,8 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.ScopedEnvExtension
+import all Lean.Environment  -- for the raw readers of `getReducibilityStatusCore`
+import all Lean.ScopedEnvExtension  -- for the scoped raw state reader of `getReducibilityStatusCore`
 public section
 namespace Lean
 

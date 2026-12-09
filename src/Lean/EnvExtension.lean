@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Environment
+import all Lean.Environment  -- for the raw extension readers of the precise readers below
 
 public section
 
@@ -86,10 +87,12 @@ def getState {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension �
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : σ :=
   (PersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) ext env).2
 
+/-- `getState`, under the name of the reader that skipped its record before the usage data covered state reads: the
+read records what `getState` records. -/
 def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
     (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode)
     (asyncDecl : Name := .anonymous) : σ :=
-  (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl) ext env).2
+  ext.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) env
 
 /-- Set the current state of the given `SimplePersistentEnvExtension`. This change is *not* persisted across files. -/
 def setState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (s : σ) : Environment :=
@@ -134,7 +137,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
     assert! env.getModuleIdxFor? declName |>.isNone -- See comment at `TagDeclarationExtension`
     -- Only the state visible on this branch, as in `MapDeclarationExtension.insert`: a tag added on
     -- the still-running branch of `declName` is missed, which only costs a superfluous log entry.
-    if ext.getStateRaw (asyncMode := .local) env |>.contains declName then
+    if (PersistentEnvExtension.getStateRaw (asyncMode := .local) ext env).2.contains declName then
       env
     else
       ext.addEntry (asyncDecl := declName) (log := .decl declName) env declName
@@ -144,7 +147,8 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
   match env.getModuleIdxFor? declName with
   | some modIdx => noteUsageDecl ext.name declName <|
     (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
-  | none        => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  | none        =>
+    (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
 end TagDeclarationExtension
 

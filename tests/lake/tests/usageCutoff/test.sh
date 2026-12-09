@@ -138,8 +138,11 @@ built_or_restored Test.B
 printf 'def a := 2\ntheorem ta : a = 2 := rfl\ndef unrelated := 4\n' > Test/A.lean
 LAKE_USAGE_CUTOFF=0 test_out "Built Test.B" build Test.B
 for ext in usepack usage resolved usekey; do test_exp ! -e .lake/build/lib/lean/Test/B.$ext; done
-printf '%s\n' 'import Lean' 'import Test.B' 'open Lean Elab Command' '#eval show CommandElabM Unit from do' \
-  '  logInfo m!"{((← getEnv).getModuleIdx? `Test.B).map (ModuleUsage.state (← getEnv)).hasEntries}"' \
+printf '%s\n' 'import Lean' 'import Test.B' 'open Lean Elab Command' 'open Term in' \
+  'elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)' \
+  '#eval show CommandElabM Unit from do' \
+  '  let state := private% Lean.Util.ModuleUsage Lean.ModuleUsage.state' \
+  '  logInfo m!"{((← getEnv).getModuleIdx? `Test.B).map (state (← getEnv)).hasEntries}"' \
   > Test/Inspect.lean
 test_cmd_out "some (false)" "$LAKE" env lean Test/Inspect.lean
 # the next cutoff-on build compiles B (or restores a cutoff-on compile of it from the cache's usage index) instead of

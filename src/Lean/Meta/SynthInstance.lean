@@ -14,6 +14,7 @@ public import Lean.Meta.Check
 import Init.While
 import Lean.Util.CollectFVars
 import Lean.Util.UsedByChecks
+import all Lean.ScopedEnvExtension  -- for the raw state reader of `getInstances`, which records the class it reads
 
 public section
 namespace Lean.Meta

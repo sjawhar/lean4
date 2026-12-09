@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Attributes
+import all Lean.Environment  -- for the raw state reader of the scope-stack operations below
 
 public section
 
@@ -289,7 +290,14 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
   | top :: _ => top.state
   | _        => unreachable!
 
-def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
+/--
+`getState` without its record of a read of the extension's imported state.
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: `getReducibilityStatusCore`'s scoped half (`ReducibilityAttrs.lean`),
+`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstances`.
+-/
+private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
     (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)
     (genRecorded := false) : σ :=
   match ext.ext.getStateRaw (asyncMode := asyncMode) (genRecorded := genRecorded) env |>.stateStack with

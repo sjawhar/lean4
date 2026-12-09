@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.EnvExtension
+import all Lean.Environment  -- for the raw state reader of `registerNamespace` and `isNamespace`
 
 namespace Lean
 

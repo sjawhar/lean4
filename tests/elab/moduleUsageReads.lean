@@ -18,6 +18,11 @@ Theorem `found` rows combine semantic `own` and exact data; names in `used` keep
 Each module observation combines moduleDigest with ownTheorems when that table is nonempty.
 The other closure-valued records use the same pair encoding, restricted to modules with entries.
 -/
+
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
+@[never_extract, extern "lean_usage_obj_digest"]
+opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
+
 open Lean ModuleUsage
 
 namespace ModuleUsageReads

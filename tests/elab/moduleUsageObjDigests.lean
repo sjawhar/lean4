@@ -5,6 +5,15 @@ although one memo spans the whole array. An element that reaches an `IO.Ref` (di
 objects that a later element shares; the later element still gets its own digest. A separately allocated copy of an
 earlier element gets that element's digest.
 -/
+
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
+@[never_extract, extern "lean_usage_obj_digest"]
+opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
+
+/-- `ModuleUsage.objDigests`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
+@[never_extract, extern "lean_usage_obj_digests"]
+opaque Lean.ModuleUsage.objDigests (values : @& Array NonScalar) : Array (Option Lean.ModuleUsage.Digest)
+
 open Lean ModuleUsage
 
 namespace ModuleUsageObjDigests

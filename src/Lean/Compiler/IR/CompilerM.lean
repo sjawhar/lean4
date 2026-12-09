@@ -11,8 +11,9 @@ public import Lean.Compiler.ExportAttr
 public import Lean.Compiler.LCNF.PublicDeclsExt
 import Lean.Compiler.InitAttr
 import all Lean.Compiler.ModPkgExt
+import all Lean.Environment  -- for the raw extension readers of `exportIREntries` and `findInterpDecl`
 import Init.Data.Format.Macro
-import Lean.Compiler.LCNF.Basic
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
 
 public section
 
@@ -151,7 +152,7 @@ private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) declName <|>
     -- (closure of) `meta def`; opaque exports must come second
     findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) declName
-  | none => declMapExt.getStateRaw env |>.find? declName
+  | none => (PersistentEnvExtension.getStateRaw declMapExt env).2.find? declName
 
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
 @[export lean_ir_find_env_decl_boxed]
@@ -167,7 +168,7 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   | some modIdx =>
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) boxed <|>
     findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) boxed
-  | none => declMapExt.getStateRaw env |>.find? boxed
+  | none => (PersistentEnvExtension.getStateRaw declMapExt env).2.find? boxed
 
 @[export lean_has_compile_error]
 private def hasCompileError (env : Environment) (constName : Name) : Bool :=

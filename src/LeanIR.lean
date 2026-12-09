@@ -48,7 +48,7 @@ def mkIRData (env : Environment) : IO ModuleData := do
   let irExtNames := irEntries.map (·.1)
   let modEntries := (← mkModuleData env .private).entriesRaw.filter (!irExtNames.contains ·.1)
   return { env.header with
-    entriesRaw := irEntries ++ modEntries
+    entriesSealed := .mk (irEntries ++ modEntries)
     constants := default
     constNames := default
     -- make sure to include all names in case only `.ir` is loaded
@@ -130,7 +130,7 @@ public def main (args : List String) : IO UInt32 := do
   let newState := is.importedEntriesRaw[modIdx]!.foldl (fun (decls, m) d => if isExtern env (unbox d.name) then (d::decls, m.insert d.name d) else (decls, m)) is.state
   let env := Lean.IR.declMapExt.toEnvExtension.setState (asyncMode := .sync) env { is with state := newState }
 
-  let some mod := env.header.moduleDataRaw[modIdx]? | unreachable!
+  let some mod := env.header.moduleData[modIdx]? | unreachable!
   -- Make sure we record the actual IR dependencies, not ourselves
   let env := { env with base.private.header.imports := mod.imports }
   let _ : MonadExceptOf _ CoreM := MonadAlwaysExcept.except

@@ -124,10 +124,6 @@ def noteFoundAllNative {α : Type} (x : α) : α := x
 def noteFoundAll {α : Type} (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundAllNative x
 
-@[extern "lean_usage_register_extension"]
-private def registerUsageExtensionNative (idx : @& Nat) (name : @& Name) (policy : UInt8) :
-    BaseIO Unit := pure ()
-
 /-- The `noteUsageState` kind of public access to a persistent extension's `EnvExtension` wrapper
 (`EnvExtension.getState`, `modifyState`). It also selects the extension for the all-extension-entries
 accessor. -/
@@ -138,11 +134,6 @@ def usageStatePublic : UInt8 := 2
 
 /-- The `noteUsageState` kind of the extension's exporter reading its state. -/
 def usageStateExporter : UInt8 := 4
-
-/-- Registers persistent extension `idx`'s read policy as the set of `noteUsageState` kinds that record
-(`usageStateWrapper`, `usageStatePublic`, `usageStateExporter`, or-ed together). -/
-@[inline] def registerUsageExtension (idx : @& Nat) (name : @& Name) (policy : UInt8) : BaseIO Unit :=
-  unless Internal.isStage0 () do registerUsageExtensionNative idx name policy
 
 @[never_extract, extern "lean_usage_note_decl"]
 def noteUsageDeclNative {α : Type} (ext n : @& Name) (x : α) : α := x
@@ -172,8 +163,8 @@ def noteUsageHeaders {α : Type} (modules : @& Array Name) (x : α) : α :=
 def noteUsageStateNative {α : Type} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8)
     (x : α) : α := x
 
-/-- Records a read of an extension's imported state when its registered policy holds `kind` (see
-`registerUsageExtension`). -/
+/-- Records a read of an extension's imported state when the read policy its registration gave it holds `kind`
+(`registerPersistentEnvExtension`). -/
 @[inline, never_extract]
 def noteUsageState {α : Type} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x

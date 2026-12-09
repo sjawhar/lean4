@@ -10,7 +10,8 @@ public import Lean.AddDecl
 public import Lean.Elab.InfoTree.Main
 import Init.Data.Range.Polymorphic.Stream
 import Lean.Compiler.NameMangling
-import Lean.Compiler.ModPkgExt
+import all Lean.Compiler.ModPkgExt  -- for `getModulePackageByIdxRaw?`
+import all Lean.Environment  -- for the raw readers of the init-attribute runner and the snapshot probe below
 
 public section
 
@@ -217,8 +218,14 @@ unsafe def runInitAttrsForModules
     if h : modIdx < env.header.modules.size then
       runInitAttrForMod env opts env.header.modules[modIdx] modIdx
 
-/-- Snapshot bookkeeping reconstructs import initialization, not an observation by user code. -/
-def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
+/--
+`getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
+`--incr-save` snapshot, which reconstructs import initialization.
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the snapshot writer of `runFrontend` (`Elab/Frontend.lean`).
+-/
+private def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
   let mut idxs := Array.emptyWithCapacity env.header.modules.size
   for modIdx in 0...env.header.modules.size do
     if !(regularInitAttr.ext.getModuleEntriesRaw env modIdx).isEmpty
@@ -228,7 +235,7 @@ def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
 
 /--
 Returns the indices of modules in `env.header.modules` whose `regularInitAttr` has non-empty
-entries. These reads are recorded; snapshot output uses `getRegularInitAttrModIdxsRaw`.
+entries. These reads are recorded; the snapshot writer uses `getRegularInitAttrModIdxsRaw`.
 -/
 def getRegularInitAttrModIdxs (env : Environment) : Array Nat := Id.run do
   let mut idxs := Array.emptyWithCapacity env.header.modules.size

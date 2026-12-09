@@ -7,6 +7,8 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.InferType
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
 
 public section
 

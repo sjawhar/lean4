@@ -65,6 +65,10 @@ row fails the test. The hooks are the values that hold code the compile calls (`
 with its built-in value at every compile or private, so that a module that installs other code there gets every
 digested import as an extra use (`recordCompilerCode`).
 -/
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the census calls its native code. -/
+@[never_extract, extern "lean_usage_obj_digest"]
+opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
+
 open Lean
 
 /-- Coverage class a registered persistent environment extension is assigned, per the classes the
@@ -1141,10 +1145,11 @@ def checkExtensions : CoreM Unit := do
           stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}; got \
           declKeyed={actual.declKeyed}, namespaceKeyed={actual.namespaceKeyed}, scoped={actual.scoped}, \
           stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}"
+    -- The recording readers: nothing records in this test, whose process writes no usage data.
     for (moduleName, i) in env.header.moduleNames.zipIdx do
-      if (ModuleUsage.objDigest (e.getModuleEntriesRaw (level := .private) env i)).isNone then
+      if (ModuleUsage.objDigest (e.getModuleEntries (level := .private) env i)).isNone then
         errors := errors.push s!"reference-bearing imported extension entry: {e.name} in {moduleName}"
-      if (ModuleUsage.objDigest (e.getModuleIREntriesRaw env i)).isNone then
+      if (ModuleUsage.objDigest (e.getModuleIREntries env i)).isNone then
         errors := errors.push s!"reference-bearing imported IR extension entry: {e.name} in {moduleName}"
   let own := ModuleUsage.digestedOwnTables.map userName
   let cross := ModuleUsage.digestedCrossTables.map userName
@@ -1234,29 +1239,38 @@ def normalize (n : Name) : Name :=
 #guard normalize ((addMacroScope `M `f._lam_0 3).str "_boxed") == addMacroScope `M `f 3
 
 /-- Each raw boundary has a reason. This is not a prefix exemption for its callers. Both the
-pre-cutover projections and renamed storage of the recording accessor pairs are covered. -/
+pre-cutover projections and renamed storage of the recording accessor pairs are covered. A raw reader is file-private
+(its callers reach it through `import all` of its file, each inventoried separately), or it is a projection of sealed
+storage (`sealedSlots`). -/
 def rawAccessors : List (Name × String) := [
   (`Lean.EnvExtension.getStateImpl, "erased extension-state array lookup"),
   (`Lean.EnvExtension.modifyStateImpl, "erased state passed to a transformer, without a getter"),
-  (`Lean.EnvExtension.modifyStateRaw, "EnvExtension.modifyState without its wrapper record (kind 1); each caller \
-    gives the transformer no imported entries: a persistent extension's writers pass their callback σ alone, \
-    and setState reads nothing"),
+  (`Lean.EnvExtension.modifyStateRaw, "EnvExtension.modifyState without its wrapper record (kind 1), private to \
+    Environment.lean; each caller gives the transformer no imported entries: a persistent extension's writers pass \
+    their callback σ alone, and setState reads nothing"),
   (`Lean.EnvExtension.getStateUnsafe, "unsafe state lookup implementing the public accessor"),
-  (`Lean.EnvExtension.getStateRaw, "non-recording state lookup for audited internal callers"),
+  (`Lean.EnvExtension.getStateRaw, "non-recording state lookup, private to Environment.lean"),
   (`Lean.EnvExtension.getStateRawUnsafe, "raw state lookup with async/dependency checks preserved"),
-  (`Lean.PersistentEnvExtension.exportedEntriesRaw, "audited exporter input; user code still records"),
-  (`Lean.Environment.findImportedRaw?, "imported kernel data without a record, for the usage data's writers"),
-  (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording"),
-  (`Lean.SimplePersistentEnvExtension.getStateRaw, "raw simple state for precise/internal readers"),
-  (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state for precise/internal readers"),
-  (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries for K4/K1 readers"),
-  (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries for K1 readers"),
+  (`Lean.PersistentEnvExtension.exportedEntriesRaw, "exporter output without a state record, private to \
+    Environment.lean; user code in the exporter still records"),
+  (`Lean.Environment.findImportedUnrecorded?, "imported kernel data without a record, private to Environment.lean, \
+    for the usage writer's reference walk"),
+  (`Lean.Environment.getImportedKernelDuplicates, "every imported duplicate kernel name with its declarers, private \
+    to Environment.lean, for the usage writer"),
+  (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording, private to Environment.lean"),
+  (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state, private to ScopedEnvExtension.lean"),
+  (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries, private to Environment.lean"),
+  (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries, private to Environment.lean"),
+  (`Lean.exportedAxiomsState, "exportedAxiomsExt's state with its imported entries, private to CollectAxioms.lean"),
+  (`Lean.indirectModUseIdxs, "indirectModUseExt's imported declarers, private to ExtraModUses.lean"),
+  (`Lean.SealedData.get, "unseals sealed imported data, private to ConstTrie.lean"),
   (`Lean.PersistentEnvExtensionState.importedEntries, "all imported extension entries"),
   (`Lean.PersistentEnvExtensionState.importedEntriesRaw, "renamed imported-entry storage"),
   (`Lean.EnvironmentHeader.moduleData, "pre-cutover imported module-data projection"),
-  (`Lean.EnvironmentHeader.moduleDataRaw, "renamed imported module-data storage"),
+  (`Lean.EnvironmentHeader.moduleDataSealed, "sealed imported module-data storage"),
   (`Lean.ModuleData.entries, "pre-cutover extension-entry projection"),
-  (`Lean.ModuleData.entriesRaw, "renamed extension-entry storage"),
+  (`Lean.ModuleData.entriesSealed, "sealed extension-entry storage"),
+  (`Lean.ModuleData.entriesRaw, "unsealing extension-entry reader, private to Environment.lean"),
   (`Lean.ModuleData.imports, "ordered imported-module headers"),
   (`Lean.ModuleData.constNames, "all imported kernel names"),
   (`Lean.ModuleData.constants, "all imported kernel values"),
@@ -1266,6 +1280,7 @@ def rawAccessors : List (Name × String) := [
   (`Lean.Kernel.Environment.allImportedConsts, "pre-cutover full imported-constant view"),
   (`Lean.Kernel.Environment.allImportedConstsRaw, "renamed full imported-constant view"),
   (`Lean.ImportedConsts.root, "unrecorded imported trie storage"),
+  (`Lean.ImportedConsts.node, "unseals the imported trie root, private to ConstTrie.lean"),
   (`Lean.ImportedConsts.findEntry?, "uncached imported value and provider lookup"),
   (`Lean.ImportedConsts.findEntryCached?, "cached imported value and provider lookup"),
   (`Lean.ImportedConsts.findConstCached?, "cached imported kernel-value lookup"),
@@ -1284,22 +1299,26 @@ def rawAccessors : List (Name × String) := [
 
 def coarseAccessors : List Name := [
   `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.PersistentEnvExtension.getState,
-  `Lean.SimplePersistentEnvExtension.getState, `Lean.ScopedEnvExtension.getState,
+  `Lean.SimplePersistentEnvExtension.getState, `Lean.SimplePersistentEnvExtension.getStateRaw,
+  `Lean.ScopedEnvExtension.getState,
   `Lean.SimpleScopedEnvExtension.getState, `Lean.PersistentEnvExtension.getModuleEntries,
   `Lean.PersistentEnvExtension.getModuleIREntries, `Lean.Meta.getGlobalInstancesIndex,
-  `Lean.Meta.getErasedInstances,
+  `Lean.Meta.getErasedInstances, `Lean.EnvironmentHeader.moduleDataRaw,
   `Lean.PersistentEnvExtension.exportedEntries, `Lean.noteUsageHeaders]
 
 /-- Reviewed boundaries. Existing compiler-writer rows below are also checked transitively. -/
 def siteGroups : List (SiteClass × String × List Name) := [
-  (.recorder, "recording primitive or audited raw half; every caller is inventoried separately", [
+  (.recorder, "recording primitive, a recording alias under a pre-cutover raw name, or a raw half private to its \
+      file; every caller is inventoried separately", [
     `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.EnvExtension.getStateRaw,
     `Lean.PersistentEnvExtension.getState, `Lean.PersistentEnvExtension.getStateRaw,
     `Lean.EnvExtension.getStateRawUnsafe, `Lean.PersistentEnvExtension.exportedEntriesRaw,
     `Lean.EnvExtension.modifyState,
     `Lean.SimplePersistentEnvExtension.getStateRaw, `Lean.ScopedEnvExtension.getStateRaw,
     `Lean.ImportedConsts.findRaw?, `Lean.ImportedConsts.findEntryCachedRaw?,
-    `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedRaw?,
+    `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
+    `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
+    `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
@@ -1346,9 +1365,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.hasTrivialImpureStructure?, `Lean.Compiler.LCNF.nameToImpureType,
     `Lean.Compiler.LCNF.Irrelevant.hasTrivialStructure?, `Lean.ParametricAttribute.getParam?]),
   (.recordsK1, "imported kernel constant found by name, recorded per declaration by \
-      ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp)", [
+      ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp); \
+      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?", [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
-    `Lean.Environment.findTask]),
+    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
   (.recordsK3, "public all-import traversal records foundAll", [
@@ -1413,6 +1433,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
     `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
     `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.specLookups,
+    `Lean.ModuleUsage.tableDigest, `Lean.ModuleUsage.computedTableDigest, `Lean.ModuleUsage.importedTableDigest,
+    `Lean.ModuleUsage.moduleUsed, `Lean.ModuleUsage.localDigestsOf, `Lean.ModuleUsage.ReadSnapshot.take,
     `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
@@ -1420,6 +1442,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
+  (.usageInternal, "Environment.lean getImportedKernelDuplicates is private to that file; only the usage writer \
+      (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [
+    `Lean.Environment.getImportedKernelDuplicates]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
@@ -1433,7 +1458,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.forceLazyImportedViews, `Lean.Environment.dropImportedLookupCaches,
     `Lean.Environment.mkConst2ModIdx, `Lean.const2ModIdxMemo, `Lean.const2ModIdxMemoUnsafe,
     `Lean.runInitAttrsForModules, `Lean.runInitAttrForMod, `Lean.runInitAttrs]),
-  (.importMachinery, "ModPkgExt.lean package probe used by initializer dispatch before executing user code", [
+  (.importMachinery, "ModPkgExt.lean getModulePackageByIdxRaw? is private to that file; only the initializer \
+      dispatch (runInitAttrForMod), at import before recording starts, opens it", [
     `Lean.Environment.getModulePackageByIdxRaw?]),
   (.noImportedData, "raw trie implementation; its outer lookup/fold records the read", [
     `Lean.ImportedConsts.findValAux, `Lean.ImportedConsts.findEntryAux,
@@ -1441,7 +1467,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.modIdxCore, `Lean.ImportedConsts.foldlMAux,
     `Lean.ImportedConsts.foldlEntriesMAux, `Lean.ImportedConsts.withCache,
     `Lean.ImportedConsts.modifyAt, `Lean.ImportedConsts.forceExpanded,
-    `Lean.ImportedConsts.mkMerged, `Lean.ImportedConsts.mergeModuleTreesLazy]),
+    `Lean.ImportedConsts.mkMerged, `Lean.ImportedConsts.mergeModuleTreesLazy,
+    `Lean.ImportedConsts.node, `Lean.ImportedConsts.ofNode]),
   (.noImportedData, "Environment.lean modifyStateImpl only applies f, as the state writers' row says. \
       Import setup may also call this raw transformer before recording starts", [
     `Lean.EnvExtension.modifyStateImpl]),
@@ -1461,21 +1488,22 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.SimplePersistentEnvExtension.getEntries, `Lean.recordIndirectModUse,
     `Lean.copyExtraModUses, `Lean.recordExtraModUseCore, `Lean.getLocalExtraModUses]),
   (.noImportedData, "Structure.lean:88-94 initializes state without imports; :111-131 accesses only \
-      those current-module structures", [
-    `Lean.registerStructure, `Lean.setStructureParents]),
+      those current-module structures, through structureState", [
+    `Lean.registerStructure, `Lean.setStructureParents, `Lean.structureState]),
   (.noImportedData, "local compiler bookkeeping; the per-site walk stops below name the state evidence", [
     `Lean.Compiler.LCNF.getLocalDeclAt?, `Lean.Compiler.LCNF.checkTemplateVisibility,
     `Lean.Compiler.LCNF.checkTemplateVisibility.go,
     `Lean.IR.findLocalDecl, `Lean.IR.hasCompileError, `Lean.IR.getDecls,
-    `Lean.IR.exportIREntries, `Lean.Environment.getImportedKernelDuplicates,
+    `Lean.IR.exportIREntries,
     `Lean.Environment.getModulePackage?, `Lean.Environment.setModulePackage]),
   (.noImportedData, "CompilerM.lean getIRExtraConstNames reads declMapExt's local entry list, never imported \
       entries", [
     `Lean.IR.getIRExtraConstNames]),
-  (.noImportedData, "a structure update copies the imported view into the new value without reading it", [
+  (.noImportedData, "a structure update copies the imported view into the new value without reading it; \
+      ModuleData.withEntries copies a module's other fields around the entries it stores", [
     `Lean.Kernel.Environment.add, `Lean.Kernel.Environment.enableDiag, `Lean.Kernel.Environment.markQuotInit,
     `Lean.Kernel.Environment.resetDiag, `Lean.Kernel.Environment.setDiagnostics,
-    `Lean.Environment.setMainModule, `Lean.ensureExtensionsArraySize]),
+    `Lean.Environment.setMainModule, `Lean.ensureExtensionsArraySize, `Lean.ModuleData.withEntries]),
   (.noImportedData, "Environment.lean registerPersistentEnvExtensionUnsafe builds the wrapper, whose replay \
       callback copies its imported entries into the next state without reading them", [
     `Lean.registerPersistentEnvExtensionUnsafe]),
@@ -1671,6 +1699,41 @@ def rawProjectionSlots : List (Name × Nat × String) := [
   (`Lean.ModuleData, 2, "kernel names"), (`Lean.ModuleData, 3, "kernel values"),
   (`Lean.ModuleData, 4, "compiled names"), (`Lean.ModuleData, 5, "extension entries"),
   (`Lean.ModuleData, 6, "kernel trie"), (`Lean.ModuleData, 7, "compiled-name trie")]
+
+/-- Storage of imported data that no public function hands out unrecorded: `cases` on the structure takes the field
+out whatever its privacy, and takes a value of any inductive field type apart, a private one included, so each such
+field has the opaque type `SealedData`, which nothing outside its module can unseal. -/
+def sealedSlots : List (Name × Nat × String) := [
+  (`Lean.EnvironmentHeader, 9, "imported moduleData array"),
+  (`Lean.ModuleData, 5, "extension entries"),
+  (`Lean.ImportedConsts, 0, "imported trie root")]
+
+/-- The type of the field `i` of a constructor of type `ty` with `numParams` parameters. -/
+def ctorFieldType? (ty : Expr) (numParams i : Nat) : Option Expr :=
+  go ty (numParams + i)
+where
+  go : Expr → Nat → Option Expr
+    | .forallE _ d _ _, 0 => some d
+    | .forallE _ _ b _, n + 1 => go b n
+    | _, _ => none
+
+/-- An error for each `sealedSlots` field whose type is not `SealedData`. -/
+def checkSealedSlots (env : Environment) : Array String := Id.run do
+  let mut errors : Array String := #[]
+  for (structureName, index, why) in sealedSlots do
+    let some (.inductInfo ind) := env.find? structureName
+      | errors := errors.push s!"sealed slot names no structure: {structureName}"; continue
+    let [ctorName] := ind.ctors
+      | errors := errors.push s!"sealed slot structure has no single constructor: {structureName}"; continue
+    let some (.ctorInfo ctor) := env.find? ctorName
+      | errors := errors.push s!"sealed slot constructor is missing: {ctorName}"; continue
+    match ctorFieldType? ctor.type ctor.numParams index with
+    | some ty =>
+      unless ty.getAppFn.constName? == some ``Lean.SealedData do
+        errors := errors.push s!"imported-data storage {structureName}.{index} ({why}) has type {ty}, not the \
+          opaque `SealedData`: `cases` on the structure would hand it out unrecorded"
+    | none => errors := errors.push s!"sealed slot field is missing: {structureName}.{index} ({why})"
+  return errors
 
 def rawProjections (env : Environment) (constants : List (Name × ConstantInfo)) :
     Std.HashMap (Name × Nat) Name :=
@@ -1906,6 +1969,7 @@ def checkReadSites : CoreM Unit := do
     if why.isEmpty then errors := errors.push s!"raw projection slot has no reason: {structureName}.{index}"
     unless projections.contains (structureName, index) do
       errors := errors.push s!"raw projection slot disappeared: {structureName}.{index} ({why})"
+  errors := errors ++ checkSealedSlots env
   for (caller, allowed, why) in findExtReaders do
     if why.isEmpty || allowed.isEmpty then errors := errors.push s!"unexplained findExtEntry? caller: {caller}"
     for ext in allowed do

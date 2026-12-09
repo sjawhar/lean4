@@ -14,6 +14,7 @@ import Lean.Compiler.LCNF.Level
 import Lean.Compiler.LCNF.Closure
 import Lean.Meta.Transform
 import Lean.Util.UsedByChecks
+import all Lean.Environment  -- for the raw readers of the cache, whose lookups record their keys
 import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
@@ -59,7 +60,7 @@ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
 (`recordSpecLookup`): which modules in the closure provide the key decides which code the compile uses. -/
 public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
   recordSpecLookup key
-  let cache := specCacheExt.getStateRaw (← getEnv)
+  let cache := (PersistentEnvExtension.getStateRaw specCacheExt (← getEnv)).2
   if let some declName := cache.current.find? key then
     return some declName
   -- Building the imported map is not charged to the caller's heartbeats. It is forced in an IO step

@@ -11,11 +11,11 @@ public import Lean.Language.Lean
 public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
-import Lean.Compiler.InitAttr  -- for `runInitAttrsForModules` on snapshot load
+import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
-import Lean.Util.ModuleUsage
+import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
 import Lean.Util.UsedByChecks
 
 public section
@@ -406,7 +406,7 @@ def runFrontend
       let stored := if usageFileName?.isSome then storeExportedAxioms env else env
       let usage? := usageFileName?.map fun usageFileName =>
         let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
-        let own := ModuleUsage.localDigests stored nodes
+        let own := ModuleUsage.localDigestsOf stored nodes
         let provides := ModuleUsage.ownProvides stored
         let indirect := ModuleUsage.ownIndirect stored
         (usageFileName, nodes, own, ModuleUsage.closureDigest stored own provides, provides, indirect)
