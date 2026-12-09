@@ -2309,8 +2309,13 @@ def entryKey? (ext : PersistentEnvExtension α β σ) : Option (α → Name) :=
   -- Only registration writes this slot, using this extension's exported entry type.
   unsafe unsafeCast ((importReadMetadata? ext.toEnvExtension.idx).bind (·.entryKey?))
 
-/-- `EnvExtension.getStateImpl` for an index past `exts`, which only panics. Out of line, so that its `Inhabited`
-argument is built on that path alone, not at every call of the getters below. -/
+/--
+`EnvExtension.getStateImpl` for an index past `exts`, which only panics. Out of line, so that its `Inhabited` argument
+is built on that path alone, not at every call of the getters below.
+
+A read through this records nothing. Only `getModuleEntriesRaw`, `getModuleIREntriesRaw` and `getStateRaw` of this
+file may call it.
+-/
 @[noinline] private unsafe def stateOutOfRange {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (exts : Array EnvExtensionState) : PersistentEnvExtensionState α σ :=
   ext.toEnvExtension.getStateImpl exts
