@@ -252,7 +252,7 @@ public def SealedData (α : Type) : Type := (SealedDataImpl α).type
 
 public instance : Nonempty (SealedData α) := (SealedDataImpl α).property
 
-@[inline] private unsafe def SealedData.mkUnsafe (a : α) : SealedData α := unsafeCast a
+@[inline] unsafe def SealedData.mkUnsafe (a : α) : SealedData α := unsafeCast a
 
 /-- Seals `a`. -/
 @[implemented_by SealedData.mkUnsafe]
@@ -260,7 +260,7 @@ public opaque SealedData.mk (a : α) : SealedData α
 
 public instance [Inhabited α] : Inhabited (SealedData α) := ⟨.mk default⟩
 
-@[inline] private unsafe def SealedData.getUnsafe [Inhabited α] (s : SealedData α) : α := unsafeCast s
+@[inline] unsafe def SealedData.getUnsafe [Inhabited α] (s : SealedData α) : α := unsafeCast s
 
 /--
 The value that `s` seals.
@@ -321,10 +321,10 @@ public structure ImportedConsts (α : Type) where
   private root : SealedData (ImportedNode α)
 
 /-- The root node of `t`. -/
-@[inline] private def ImportedConsts.node (t : ImportedConsts α) : ImportedNode α := t.root.get
+@[inline] def ImportedConsts.node (t : ImportedConsts α) : ImportedNode α := t.root.get
 
 /-- The view whose root is `n`. -/
-@[inline] private def ImportedConsts.ofNode (n : ImportedNode α) : ImportedConsts α := ⟨.mk n⟩
+@[inline] def ImportedConsts.ofNode (n : ImportedNode α) : ImportedConsts α := ⟨.mk n⟩
 
 namespace ImportedConsts
 

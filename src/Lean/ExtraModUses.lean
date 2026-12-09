@@ -42,7 +42,7 @@ public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array I
 /-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: the
 extra module use `recordExtraModUseFromDecl` records for each is the read's only effect. Not inlined, so that
 `recordExtraModUseFromDecl`, which its callers specialize, reaches no private declaration of another module. -/
-@[noinline] private def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
+@[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
   (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
 
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]

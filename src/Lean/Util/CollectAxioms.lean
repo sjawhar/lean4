@@ -179,7 +179,7 @@ builtin_initialize exportedAxiomsExt :
 /-- The state of `exportedAxiomsExt`, read unrecorded: its lookups of imported declarations record each name
 (`ExportedAxiomsState.find?`). Not inlined, so that `collectAxioms`, which its callers specialize, reaches no private
 declaration of another module. -/
-@[noinline] private def exportedAxiomsState (env : Environment) : ExportedAxiomsState :=
+@[noinline] def exportedAxiomsState (env : Environment) : ExportedAxiomsState :=
   exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env
 
 /-- Runs `exportedAxiomsExt`'s export for the current module and stores its entries (`storedExportedAxioms?`), which
