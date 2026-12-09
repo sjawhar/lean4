@@ -19,10 +19,6 @@ Each module observation combines moduleDigest with ownTheorems when that table i
 The other closure-valued records use the same pair encoding, restricted to modules with entries.
 -/
 
-/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
-@[never_extract, extern "lean_usage_obj_digest"]
-opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
-
 open Lean ModuleUsage
 
 namespace ModuleUsageReads
@@ -91,6 +87,12 @@ def moduleObservation (j : Json) : IO Json := do
 
 def attrs : String := r##"import Lean
 open Lean
+-- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
+open Lean Elab Term in
+elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
+@[never_extract] def Lean.ModuleUsage.objDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
+  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
 initialize declExt : MapDeclarationExtension Nat ← mkMapDeclarationExtension `declExt
 initialize stateExt : SimplePersistentEnvExtension Nat (Array Nat) ←
   registerSimplePersistentEnvExtension {
@@ -562,6 +564,12 @@ run_cmd Lean.Elab.Command.liftCoreM do
 "##).replace "BINDER" binder |>.replace "KIND" kind |>.replace "MARKER" (toString marker)
 
 def theoremReader : String := r##"open Lean
+-- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
+open Lean Elab Term in
+elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
+@[never_extract] def Lean.ModuleUsage.objDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
+  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
 run_cmd do
   let n := Name.str .anonymous ("observ" ++ "ed")
   let some ci := (← getEnv).find? n | throwError "missing observed theorem"

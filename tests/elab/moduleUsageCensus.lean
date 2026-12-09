@@ -65,9 +65,14 @@ row fails the test. The hooks are the values that hold code the compile calls (`
 with its built-in value at every compile or private, so that a module that installs other code there gets every
 digested import as an extra use (`recordCompilerCode`).
 -/
-/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the census calls its native code. -/
-@[never_extract, extern "lean_usage_obj_digest"]
-opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
+-- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
+open Lean Elab Term in
+elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
+
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. Not named after it: the census maps
+each private constant to its user name. -/
+@[never_extract] def censusObjDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
+  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
 
 open Lean
 
@@ -1147,9 +1152,9 @@ def checkExtensions : CoreM Unit := do
           stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}"
     -- The recording readers: nothing records in this test, whose process writes no usage data.
     for (moduleName, i) in env.header.moduleNames.zipIdx do
-      if (ModuleUsage.objDigest (e.getModuleEntries (level := .private) env i)).isNone then
+      if (censusObjDigest (e.getModuleEntries (level := .private) env i)).isNone then
         errors := errors.push s!"reference-bearing imported extension entry: {e.name} in {moduleName}"
-      if (ModuleUsage.objDigest (e.getModuleIREntries env i)).isNone then
+      if (censusObjDigest (e.getModuleIREntries env i)).isNone then
         errors := errors.push s!"reference-bearing imported IR extension entry: {e.name} in {moduleName}"
   let own := ModuleUsage.digestedOwnTables.map userName
   let cross := ModuleUsage.digestedCrossTables.map userName

@@ -6,13 +6,17 @@ objects that a later element shares; the later element still gets its own digest
 earlier element gets that element's digest.
 -/
 
-/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
-@[never_extract, extern "lean_usage_obj_digest"]
-opaque Lean.ModuleUsage.objDigest {α : Type} (value : @& α) : Option Lean.ModuleUsage.Digest
+-- The private declaration `n` of module `m`: `objDigest` and `objDigests` are private to the usage writer.
+open Lean Elab Term in
+elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)
 
-/-- `ModuleUsage.objDigests`, which `Lean.Util.ModuleUsage.Basic` keeps private; the test calls its native code. -/
-@[never_extract, extern "lean_usage_obj_digests"]
-opaque Lean.ModuleUsage.objDigests (values : @& Array NonScalar) : Array (Option Lean.ModuleUsage.Digest)
+/-- `ModuleUsage.objDigest`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
+@[never_extract] def Lean.ModuleUsage.objDigest {α : Type} (value : α) : Option Lean.ModuleUsage.Digest :=
+  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) value
+
+/-- `ModuleUsage.objDigests`, which `Lean.Util.ModuleUsage.Basic` keeps private. -/
+@[never_extract] def Lean.ModuleUsage.objDigests (values : Array NonScalar) : Array (Option Lean.ModuleUsage.Digest) :=
+  (private% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigests) values
 
 open Lean ModuleUsage
 
