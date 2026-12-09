@@ -1,0 +1,6 @@
+name = "bad"
+defaultTargets = ["Bad"]
+
+[[lean_lib]]
+name = "Bad"
+roots = ["Bad.One", "Bad.Two"]
