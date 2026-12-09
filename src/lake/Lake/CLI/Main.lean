@@ -110,8 +110,8 @@ public structure LakeOptions where
   builtinOnly : Bool := false
   samplyRaw : Bool := false
   samplyNoServe : Bool := false
-  /-- Whether the process exits after this command (`main`), so a build may leave its context allocated
-  (`BuildConfig.forgetContext`). -/
+  /-- Whether the process exits after this command (`main`), so a build may leave its context, build store and job
+  graph allocated (`BuildConfig.forgetContext`). -/
   oneShot : Bool := false
 
 def LakeOptions.outLv (opts : LakeOptions) : LogLevel :=

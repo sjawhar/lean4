@@ -546,8 +546,16 @@ def Workspace.startBuild
   -- Each caller ends the build with `writeStamps`
   startStampWrites
   let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
-  let compute := Job.async build (caption := caption)
-  compute.run.run'.run bctx |>.run nilTrace
+  let compute : SpawnM (Job α) := do
+    if bctx.forgetContext then
+      SpawnM.ofFn fun _ _ _ store ctx _ => do
+        Runtime.forget store
+        Runtime.forget ctx
+    Job.async build (caption := caption)
+  let job ← compute.run.run'.run bctx |>.run nilTrace
+  if bctx.forgetContext then
+    Runtime.forget job
+  return job
 
 /--
 Atomically replace the status left by remote mapping reads in one build, with `stopped` if the
