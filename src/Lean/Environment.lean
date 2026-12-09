@@ -2309,6 +2309,12 @@ def entryKey? (ext : PersistentEnvExtension α β σ) : Option (α → Name) :=
   -- Only registration writes this slot, using this extension's exported entry type.
   unsafe unsafeCast ((importReadMetadata? ext.toEnvExtension.idx).bind (·.entryKey?))
 
+/-- `EnvExtension.getStateImpl` for an index past `exts`, which only panics. Out of line, so that its `Inhabited`
+argument is built on that path alone, not at every call of the getters below. -/
+@[noinline] private unsafe def stateOutOfRange {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+    (exts : Array EnvExtensionState) : PersistentEnvExtensionState α σ :=
+  ext.toEnvExtension.getStateImpl exts
+
 /--
 Returns the data saved by `ext.exportEntriesFn` when `m` was elaborated. See docs on the function for
 details. When using the module system, `level` can be used to select the level of data to retrieve,
@@ -2329,12 +2335,12 @@ private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : Persiste
   let exts := match level with
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
-  -- safety: as in `getStateRawUnsafe`. Through `getStateImpl` only to panic: its `Inhabited` argument would be
-  -- allocated on every call.
+  -- safety: as in `getStateRawUnsafe`. Through `getStateImpl` only to panic (`stateOutOfRange`): its `Inhabited`
+  -- argument would be allocated on every call.
   unsafe
     let s : PersistentEnvExtensionState α σ :=
       if h : ext.toEnvExtension.idx < exts.size then unsafeCast exts[ext.toEnvExtension.idx]
-      else ext.toEnvExtension.getStateImpl exts
+      else ext.stateOutOfRange exts
     s.importedEntriesRaw[m]!
 
 /--
@@ -2351,7 +2357,7 @@ private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : Persis
   unsafe
     let s : PersistentEnvExtensionState α σ :=
       if h : ext.toEnvExtension.idx < exts.size then unsafeCast exts[ext.toEnvExtension.idx]
-      else ext.toEnvExtension.getStateImpl exts
+      else ext.stateOutOfRange exts
     -- `importedEntries` is empty for extensions without any IR entries
     s.importedEntriesRaw[m]?.getD #[]
 
@@ -2423,7 +2429,7 @@ private def getStateRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExt
     | some exts =>
       let s : PersistentEnvExtensionState α σ :=
         if h : ext.toEnvExtension.idx < exts.size then unsafeCast exts[ext.toEnvExtension.idx]
-        else ext.toEnvExtension.getStateImpl exts
+        else ext.stateOutOfRange exts
       some s.state
     | none => none
   state?.getD default
