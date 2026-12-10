@@ -1176,9 +1176,8 @@ of them on a line `named <path>` after it. `lake resident status --place <file>`
 instead, for each path of the file (one to a line), one line: the path, a tab and where
 the watch places an event on it: `module <module>`, `key <key>...`, `none <class>
 <reason>` or `unplaced <why>`, the fields separated by tabs. Without a process of this
-workspace and Lake it prints nothing
-and exits with 1. It starts, stops and waits for no process, loads no workspace, and
-writes no line to the client log.
+workspace and Lake it prints nothing and exits with 1. It starts, stops and waits for no
+process, loads no workspace, and writes no line to the client log.
 "
 
 def helpEnv :=

@@ -734,6 +734,33 @@ public def nameOf? (bs : ByteArray) (lo hi : Nat) :
     (natOf j "d", natOf j "i", natOf j "pd", natOf j "pi", natOf j "c", natOf j "f") | return some (p, none)
   return some (p, some (d, i, pd, pi, c, f))
 
+/-- The `f` of a line: read as `nameFields?` or `stampFields?` reads it, else by `Json.parse`. -/
+def lineF? (l : String) : Option Nat :=
+  let bs := l.toUTF8
+  match nameFields? bs 0 bs.size with
+  | some (_, _, _, _, _, _, f) => some f
+  | none => match stampFields? bs 0 bs.size with
+    | some (_, _, _, _, f, _) => some f
+    | none => (Json.parse l).toOption.bind (natOf · "f")
+
+/-- A name line's `p` and `f`, where it has both: read as `nameFields?` reads it, else by `Json.parse`. -/
+def namePF? (l : String) : Option (String × Nat) :=
+  let bs := l.toUTF8
+  match nameFields? bs 0 bs.size with
+  | some (p, _, _, _, _, _, f) => some (p, f)
+  | none => do
+    let j ← (Json.parse l).toOption
+    return (← strOf j "p", ← natOf j "f")
+
+/-- A stamp line's `dir` and `f`, where it has both: read as `stampFields?` reads it, else by `Json.parse`. -/
+def stampDirF? (l : String) : Option (String × Nat) :=
+  let bs := l.toUTF8
+  match stampFields? bs 0 bs.size with
+  | some (dir, _, _, _, f, _) => some (dir, f)
+  | none => do
+    let j ← (Json.parse l).toOption
+    return (← strOf j "dir", ← natOf j "f")
+
 /-- A stamp line's fields, read as `stampFields?` reads them, else by `Json.parse`. -/
 public def stampOf? (l : String) : Option (String × Nat × Nat × Nat × Nat × Nat) := Id.run do
   let bs := l.toUTF8
@@ -744,20 +771,29 @@ public def stampOf? (l : String) : Option (String × Nat × Nat × Nat × Nat ×
     (natOf j "d", natOf j "i", natOf j "c", natOf j "f", natOf j "k") | return none
   return some (dir, d, i, c, f, k)
 
+/-- The header of the bytes `bs`, whose non-empty lines are `bounds` (`lineBounds`), where it is the link record's. -/
+public def headerAt? (bs : ByteArray) (bounds : Array (Nat × Nat)) : Option Json := do
+  let (lo, hi) ← bounds[0]?
+  headerOf #[← String.fromUTF8? (bs.extract lo hi)]
+
+/-- Folds `f` over each name line of the record `bs` (a tree's `<key>.jsonl`): its `p`, `d`, `i`, `pd`, `pi`, `c` and
+`f`; `none` where the record's header is not the link record's (`v` 1). A line that does not parse (a last line that a
+flush is still writing) is left out. -/
+public def foldNames? {σ : Type} (bs : ByteArray) (init : σ) (f : σ → String × Nat × Nat × Nat × Nat × Nat × Nat → σ) :
+    Option σ := Id.run do
+  let bounds := lineBounds bs
+  if (headerAt? bs bounds).isNone then return none
+  let mut acc := init
+  for (lo, hi) in bounds[1:] do
+    if let some (p, some (d, i, pd, pi, c, n)) := nameOf? bs lo hi then
+      acc := f acc (p, d, i, pd, pi, c, n)
+  return some acc
+
 /-- Each name line of the record `text` (a tree's `<key>.jsonl`): its `p`, `d`, `i`, `pd`, `pi`, `c` and `f`. A record
 whose header is not the link record's (`v` 1) names nothing, and a line that does not parse (a last line that a flush
 is still writing) is left out. -/
-public def parseNames (text : String) : Array (String × Nat × Nat × Nat × Nat × Nat × Nat) := Id.run do
-  let bs := text.toUTF8
-  let bounds := lineBounds bs
-  let some (lo, hi) := bounds[0]? | return #[]
-  let some first := String.fromUTF8? (bs.extract lo hi) | return #[]
-  if (headerOf #[first]).isNone then return #[]
-  let mut out := #[]
-  for (lo, hi) in bounds.extract 1 bounds.size do
-    if let some (p, some (d, i, pd, pi, c, f)) := nameOf? bs lo hi then
-      out := out.push (p, d, i, pd, pi, c, f)
-  return out
+public def parseNames (text : String) : Array (String × Nat × Nat × Nat × Nat × Nat × Nat) :=
+  (foldNames? text.toUTF8 #[] Array.push).getD #[]
 
 /-- Each stamp line of the record `text` (a tree's `<key>.dirs.jsonl`): its `dir`, `d`, `i`, `c`, `f` and `k`, as
 `parseNames` reads the names. -/
@@ -765,7 +801,7 @@ public def parseStamps (text : String) : Array (String × Nat × Nat × Nat × N
   let ls := textLines text
   if (headerOf ls).isNone then return #[]
   let mut out := #[]
-  for l in ls.extract 1 ls.size do
+  for l in ls[1:] do
     if let some s := stampOf? l then out := out.push s
   return out
 
@@ -778,13 +814,21 @@ public structure Stamp where
   k : Nat
   deriving Inhabited
 
+/-- Each directory's latest stamp line (the largest `f`; of two, the later) among the lines `ls`. -/
+def latestOf (ls : Subarray String) : Std.HashMap String Stamp := Id.run do
+  let mut latest : Std.HashMap String Stamp := {}
+  for l in ls do
+    let some (dir, d, i, c, f, k) := stampOf? l | continue
+    if (latest[dir]?).all (·.f ≤ f) then latest := latest.insert dir {d, i, c, f, k}
+  return latest
+
 /-- The stamp lines of the lines of a `.dirs.jsonl` after its header: each directory's latest line (the largest `f`),
 and each line by its directory and `f`. -/
 public def readStamps (ls : Array String) :
     Std.HashMap String Stamp × Std.HashMap (String × Nat) Stamp := Id.run do
   let mut latest : Std.HashMap String Stamp := {}
   let mut byFlush : Std.HashMap (String × Nat) Stamp := {}
-  for l in ls.extract 1 ls.size do
+  for l in ls[1:] do
     let some (dir, d, i, c, f, k) := stampOf? l | continue
     let s : Stamp := {d, i, c, f, k}
     byFlush := byFlush.insert (dir, f) s
@@ -793,7 +837,7 @@ public def readStamps (ls : Array String) :
 
 /-- The largest flush number of the lines `ls`. -/
 def maxFlush (ls : Array String) : Nat :=
-  ls.foldl (fun (m : Nat) l => max m (((Json.parse l).toOption.bind (natOf · "f")).getD 0)) 0
+  ls.foldl (fun (m : Nat) l => max m ((lineF? l).getD 0)) 0
 
 /-- The carry's check: each directory of the tree's own `.dirs.jsonl` whose latest stamp line the check found as the
 directory is (device, inode, status-change time), with that line's `f` and `k`, and the directories whose latest line
@@ -801,19 +845,14 @@ the check found changed. -/
 public structure Carry where
   held : Std.HashMap String (Nat × Nat) := {}
   changed : Std.HashSet String := {}
-  /-- The stamped directories that the check `lstat`ed. -/
-  checked : Nat := 0
   /-- The check's time, in nanoseconds. -/
   ns : Nat := 0
   deriving Inhabited
 
 /-- What a build's flush did. -/
 public structure Flush where
-  /-- The check's time (the watch log's `carryNs`) and the directories it `lstat`ed. -/
+  /-- The check's time (the watch log's `carryNs`). -/
   carryNs : Nat := 0
-  checked : Nat := 0
-  /-- The names the flush wrote. -/
-  names : Nat := 0
   error? : Option String := none
   deriving Inhabited
 
@@ -850,19 +889,16 @@ def carryCheck (cacheDir root : FilePath) : BaseIO Carry := do
   let ls := textLines text
   if (headerOf ls).isNone then
     return (← done {})
-  let (latest, _) := readStamps ls
   let mut held : Std.HashMap String (Nat × Nat) := {}
   let mut changed : Std.HashSet String := {}
-  let mut checked := 0
-  for (dir, s) in latest do
-    checked := checked + 1
+  for (dir, s) in latestOf ls[1:] do
     match ← (FilePath.mk dir).symlinkMetadata.toBaseIO with
     | .ok md =>
       if md.device.toNat == s.d && md.inode.toNat == s.i && timeNs md.statusChanged == s.c then
         held := held.insert dir (s.f, s.k)
       else changed := changed.insert dir
     | .error _ => changed := changed.insert dir
-  done {held, changed, checked}
+  done {held, changed}
 
 end LinkRecord
 
@@ -884,28 +920,34 @@ public def linkCarryCheck : BaseIO Unit := do
 
 namespace LinkRecord
 
-/-- Writes `lines` to the file `file` of the tree at `root`: appended where the file has the record's header, else in
-a new file with the header (`tmp` names the replacement of a file that has another one). -/
-def appendLines (root file tmp : FilePath) (text : String) (lines : Array String) : IO Unit := do
+/-- The record's text of a file whose lines after its header are `body`. -/
+def headed (root : FilePath) (body : String) : String :=
+  withHeader root body.utf8ByteSize ++ "\n" ++ body
+
+/-- Replaces `file` with the header and `body`, by a new file `tmp` renamed into place. -/
+def replaceWith (root file tmp : FilePath) (body : String) : IO Unit := do
+  IO.FS.writeFile tmp (headed root body)
+  IO.FS.rename tmp file
+
+/-- Writes `lines` to the file `file` of the tree at `root`, whose header is `header?` and which is `empty` or not:
+appended where the file has the record's header, else in a new file with the header (`tmp` names the replacement of a
+file that has another one). -/
+def appendLines (root file tmp : FilePath) (header? : Option Json) (empty : Bool) (lines : Array String) :
+    IO Unit := do
   if lines.isEmpty then return
   let body := joinLines lines
-  if (headerOf (textLines text)).isSome then
+  if header?.isSome || empty then
     let h ← IO.FS.Handle.mk file .append
-    h.putStr body
-    h.flush
-  else if text.isEmpty then
-    let h ← IO.FS.Handle.mk file .append
-    h.putStr (withHeader root body.utf8ByteSize ++ "\n" ++ body)
+    h.putStr (if header?.isSome then body else headed root body)
     h.flush
   else
     -- A file that this Lake does not read (another `v`, or no header) is replaced
-    IO.FS.writeFile tmp (withHeader root body.utf8ByteSize ++ "\n" ++ body)
-    IO.FS.rename tmp file
+    replaceWith root file tmp body
 
-/-- Whether a flush rewrites a file: larger than twice its header's `size`, and than 1 MiB. -/
-def tooBig (text : String) : Bool :=
-  let size := text.utf8ByteSize
-  match headerOf (textLines text) with
+/-- Whether a flush rewrites a file of `size` bytes whose header is `header?`: larger than twice its header's `size`,
+and than 1 MiB. -/
+def tooBig (size : Nat) (header? : Option Json) : Bool :=
+  match header? with
   | some h => size > 2 * (natOf h "size").getD 0 && size > 1048576
   | none => false
 
@@ -921,17 +963,21 @@ def flushCore (cacheDir root : FilePath) (names : Array LinkName) (carry : Carry
     let namesText ← if ← namesFile.pathExists then IO.FS.readFile namesFile else pure ""
     let dirsText ← if ← dirsFile.pathExists then IO.FS.readFile dirsFile else pure ""
     let oldNames := textLines namesText
-    let oldDirs := if (headerOf (textLines dirsText)).isSome then textLines dirsText else #[]
-    let (latest, _) := readStamps oldDirs
+    let dirsLs := textLines dirsText
+    let namesHeader? := headerOf oldNames
+    let dirsHeader? := headerOf dirsLs
+    let oldDirs := if dirsHeader?.isSome then dirsLs else #[]
+    let latest := latestOf oldDirs[1:]
     let f := max (maxFlush oldNames) (maxFlush oldDirs) + 1
     let nameLines := names.map (nameLine · f)
     let mut seen : Std.HashSet FilePath := {}
     let mut stampLines : Array String := #[]
     for n in names do
-      if seen.contains n.dir then continue
-      seen := seen.insert n.dir
-      let .ok d ← n.dir.symlinkMetadata.toBaseIO | continue
-      let ds := n.dir.toString
+      let nd := n.path.parent.getD "/"
+      if seen.contains nd then continue
+      seen := seen.insert nd
+      let .ok d ← nd.symlinkMetadata.toBaseIO | continue
+      let ds := nd.toString
       let mut k := f
       if let some l := latest[ds]? then
         if let some (cf, ck) := carry.held[ds]? then
@@ -939,17 +985,16 @@ def flushCore (cacheDir root : FilePath) (names : Array LinkName) (carry : Carry
           if l.f == cf then k := ck
       stampLines := stampLines.push (stampLine ds d.device.toNat d.inode.toNat (timeNs d.statusChanged) f k)
     let nonce ← IO.monoNanosNow
-    if tooBig namesText || tooBig dirsText then
+    if tooBig namesText.utf8ByteSize namesHeader? || tooBig dirsText.utf8ByteSize dirsHeader? then
       -- The rewrite: the latest stamp line of each directory and the stamp lines of the kept names' flushes; the last
       -- line of each path whose `f` is at least the `k` of its directory's latest stamp line
       let allDirs := (oldDirs.extract 1 oldDirs.size) ++ stampLines
-      let (latest', _) := readStamps (#[""] ++ allDirs)
-      let allNames := (if (headerOf oldNames).isSome then oldNames.extract 1 oldNames.size else #[]) ++ nameLines
+      let latest' := latestOf allDirs.toSubarray
+      let allNames := (if namesHeader?.isSome then oldNames.extract 1 oldNames.size else #[]) ++ nameLines
       let mut last : Std.HashMap String (Nat × Nat) := {}
       let mut idx := 0
       for l in allNames do
-        if let some j := (Json.parse l).toOption then
-          if let (some p, some lf) := (strOf j "p", natOf j "f") then last := last.insert p (idx, lf)
+        if let some (p, lf) := namePF? l then last := last.insert p (idx, lf)
         idx := idx + 1
       let mut keep : Std.HashSet Nat := {}
       let mut named : Std.HashSet (String × Nat) := {}
@@ -964,17 +1009,13 @@ def flushCore (cacheDir root : FilePath) (names : Array LinkName) (carry : Carry
         idx := idx + 1
       let mut keptDirs : Array String := #[]
       for l in allDirs do
-        let some j := (Json.parse l).toOption | continue
-        let (some ds, some lf) := (strOf j "dir", natOf j "f") | continue
+        let some (ds, lf) := stampDirF? l | continue
         if (latest'[ds]?).any (·.f == lf) || named.contains (ds, lf) then keptDirs := keptDirs.push l
       for (file, ls) in [(dirsFile, keptDirs), (namesFile, keptNames)] do
-        let body := joinLines ls
-        let tmp := dir / s!"{file.fileName.getD key}.{nonce}.tmp"
-        IO.FS.writeFile tmp (withHeader real body.utf8ByteSize ++ "\n" ++ body)
-        IO.FS.rename tmp file
+        replaceWith real file (dir / s!"{file.fileName.getD key}.{nonce}.tmp") (joinLines ls)
     else
-      appendLines real dirsFile (dir / s!"{key}.dirs.{nonce}.tmp") dirsText stampLines
-      appendLines real namesFile (dir / s!"{key}.names.{nonce}.tmp") namesText nameLines
+      appendLines real dirsFile (dir / s!"{key}.dirs.{nonce}.tmp") dirsHeader? dirsText.isEmpty stampLines
+      appendLines real namesFile (dir / s!"{key}.names.{nonce}.tmp") namesHeader? namesText.isEmpty nameLines
   finally
     lock.unlock
 
@@ -991,13 +1032,18 @@ public def flushLinkRecord (cacheDir root : FilePath) : BaseIO LinkRecord.Flush 
   let names ← takeLinkNames
   let carry ← linkCarryState.atomically (modifyGet fun s => (s.carry?.getD {}, {s with carry? := none, tree? := none}))
   linkCarryDone.set false
-  let mut out : Flush := {carryNs := carry.ns, checked := carry.checked, names := names.size}
+  let mut out : Flush := {carryNs := carry.ns}
   unless names.isEmpty do
     if let .error e ← (flushCore cacheDir root names carry).toBaseIO then
       out := {out with error? := some s!"could not write the link record of {root} in {recordDir cacheDir}: {e}"}
   let flushed := out
   linkCarryState.atomically (modify fun s => {s with lastFlush := flushed})
   return out
+
+/-- Flushes to the record of the tree that `LinkRecord.beginLinkBuild` set, where one is set (`flushLinkRecord`). -/
+public def flushLinkTree : BaseIO (Option LinkRecord.Flush) := do
+  let some (cacheDir, root) ← linkCarryState.atomically (return (← get).tree?) | return none
+  return some (← flushLinkRecord cacheDir root)
 
 /-- What the last flush of the link record in this process did, which it leaves empty. -/
 public def takeLinkFlush : BaseIO LinkRecord.Flush :=

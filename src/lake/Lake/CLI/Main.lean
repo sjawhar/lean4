@@ -559,9 +559,23 @@ def serviceNotFound (service : String) (configuredServices : Array CacheServiceC
 def endpointDeprecation : String :=
    "configuring the cache service via environment variables is deprecated; use --service instead"
 
+/--
+The link record's start of a `lake cache` command that links (rule 9, "The carry"): the tree is `--dir`'s, on the Lake
+cache of the command's environment, else the tree's own, and the carry's check comes before the command's first link.
+Where the environment cannot be computed, no tree is set and the command's flush (`withLinkFlush`) writes nothing.
+-/
+def beginCacheLinks (opts : LakeOptions) : CliM PUnit := do
+  try
+    let lakeEnv ← opts.computeEnv
+    let cache := lakeEnv.lakeCache?.getD ⟨opts.rootDir / defaultLakeDir / "cache"⟩
+    LinkRecord.beginLinkBuild cache.dir opts.rootDir
+    linkCarryCheck
+  catch _ => pure ()
+
 protected def get : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   let mappings? ← takeArg?
   noArgsRem do
   let cfg ← mkLoadConfig opts
@@ -762,6 +776,7 @@ protected def put : CliM PUnit := do
   processOptions lakeOption
   let file ← takeArg "mappings"
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   let some scope := opts.scope?
     | error "the `--scope` or `--repo` option must be set"
   if opts.rev?.isSome then
@@ -784,6 +799,7 @@ protected def add : CliM PUnit := do
   processOptions lakeOption
   let file ← takeArg "mappings"
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   noArgsRem do
   let cfg ← mkLoadConfig opts
   let ws ← loadWorkspace cfg
@@ -808,6 +824,7 @@ def stagingOutputsFile := "outputs.jsonl"
 protected def stage : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   let mappingsFile ← FilePath.mk <$> takeArg "mappings"
   let stagingDir ← FilePath.mk <$> takeArg "staging directory"
   noArgsRem do
@@ -845,6 +862,7 @@ protected def stage : CliM PUnit := do
 protected def unstage : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   let stagingDir ← FilePath.mk <$> takeArg "staging directory"
   let pkg? ← takeArg?
   noArgsRem do
@@ -915,6 +933,7 @@ protected def unstage : CliM PUnit := do
 protected def putStaged : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
+  beginCacheLinks opts
   let stagingDir ← FilePath.mk <$> takeArg "staging directory"
   let some rev := opts.rev?
     | error "the `--rev` option must be set"
@@ -953,7 +972,6 @@ protected def push : CliM PUnit := do
   LinkRecord.beginLinkBuild cache.dir opts.rootDir
   linkCarryCheck
   let left ← pushRemoteCache lakeEnv lakeCfg cache opts.wait opts.follow?
-  if let some e := (← flushLinkRecord cache.dir opts.rootDir).error? then logVerbose e
   if left > 0 then
     logError s!"{left} queue entries could not be uploaded; they remain in {cache.pushQueueFile}"
     exit 1
@@ -978,18 +996,13 @@ protected def help : CliM PUnit := do
 end cache
 
 /--
-Runs the `lake cache` command `x`, then flushes the names that its hard links made to the link record of the tree at
-`--dir` (`flushLinkRecord`), on the Lake cache of the command's environment, else the tree's own; with no carry,
-where the command made no check before its first link (`lake cache push` makes one).
+Runs the `lake cache` command `x`, then, also where `x` fails, flushes the names that its hard links made to the link
+record of the tree that the command's start set (`beginCacheLinks`, or `lake cache push`'s own start), with its carry.
 -/
-def withLinkFlush (x : CliM PUnit) : CliM PUnit := do
-  x
-  try
-    let opts ← getThe LakeOptions
-    let lakeEnv ← opts.computeEnv
-    let cache := lakeEnv.lakeCache?.getD ⟨opts.rootDir / defaultLakeDir / "cache"⟩
-    if let some e := (← flushLinkRecord cache.dir opts.rootDir).error? then logVerbose e
-  catch _ => pure ()
+def withLinkFlush (x : CliM PUnit) : CliM PUnit :=
+  try x finally
+    if let some flush ← flushLinkTree then
+      if let some e := flush.error? then logVerbose e
 
 def cacheCli : (cmd : String) → CliM PUnit
 | "add"         => withLinkFlush cache.add
@@ -1716,7 +1729,7 @@ def runResident : List String → BaseIO ExitCode
   let .ok text ← (IO.FS.readFile file).toBaseIO
     | discard <| (IO.eprintln s!"error: cannot read {file}").toBaseIO
       return 1
-  let paths := (text.splitOn "\n").filter (!·.isEmpty) |>.toArray
+  let paths := LinkRecord.textLines text
   let some reply ← Resident.status paths | return 1
   -- One line for each path asked about, and nothing else
   for line in reply.place do discard <| (IO.println line).toBaseIO

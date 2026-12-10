@@ -223,7 +223,6 @@ the device and inode of the name's directory, and the file's status-change time 
 that the link is part of ended. -/
 public structure LinkName where
   path : FilePath
-  dir : FilePath
   dev : UInt64
   ino : UInt64
   pdev : UInt64
@@ -258,7 +257,7 @@ public def timeNs (t : IO.FS.SystemTime) : Nat :=
 def linkNameOf (path : FilePath) (md : IO.FS.Metadata) : IO LinkName := do
   let dir := path.parent.getD "/"
   let d ← dir.symlinkMetadata
-  return {path, dir, dev := md.device, ino := md.inode, pdev := d.device, pino := d.inode,
+  return {path, dev := md.device, ino := md.inode, pdev := d.device, pino := d.inode,
           ctime := timeNs md.statusChanged}
 
 /-- Puts the name that the link {lean}`m` made into this process's list, as it stands at {lean}`name` (the link's own,

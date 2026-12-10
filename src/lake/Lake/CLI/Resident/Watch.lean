@@ -7,6 +7,7 @@ module
 prelude
 public import Lake.Config.Workspace
 public import Lean.Data.PersistentHashMap
+public import Lean.Data.PersistentHashSet
 import Lake.Build.Infos
 import Lake.Build.Facets
 import Lake.Config.Module
@@ -16,6 +17,7 @@ import Lake.Config.InstallPath
 import Lake.Config.Env
 import Lake.Load.Workspace
 import Lake.Util.IO
+import Lake.CLI.Resident.Dir
 import Std.Sync.Mutex
 import Std.Data.HashSet
 import Init.Data.String.TakeDrop
@@ -151,7 +153,8 @@ public structure WatchEvent where
   name : String
   deriving Inhabited
 
-def u32At (bs : ByteArray) (i : Nat) : UInt32 :=
+/-- The little-endian 32-bit number at `i` in `bs`. -/
+public def u32At (bs : ByteArray) (i : Nat) : UInt32 :=
   bs[i]!.toUInt32 ||| (bs[i + 1]!.toUInt32 <<< 8) ||| (bs[i + 2]!.toUInt32 <<< 16) ||| (bs[i + 3]!.toUInt32 <<< 24)
 
 /-- The events of the bytes of the descriptor's reads: each a 16-byte header (`wd`, `mask`, `cookie`, `len`), then
@@ -203,10 +206,64 @@ public inductive Placed where
   | fallback (reason : String)
   deriving Inhabited
 
-/-- What the placement reads beside the workspace: whether a module's source is one that a module of the kept results
-has, and the module whose shared library (`dynlibFile`) a path is. -/
+/-- The paths of a package that the placement compares, as `lexNorm` gives them. -/
+public structure PkgPaths where
+  pkg : Package
+  buildDir : String
+  /-- `leanLibDir` and `irDir`, under which a module's files lie. -/
+  modDirs : Array String
+  /-- The output directories: `leanLibDir`, `irDir`, `binDir`, `staticLibDir` and `sharedLibDir`. -/
+  outDirs : Array String
+  includeDir : String
+  /-- Each library's static, static export and shared library file, then each executable's file, with its key. -/
+  files : Array (String × BuildKey)
+
+/-- The paths of a workspace that the placement compares, as `lexNorm` gives them, computed once for each load. -/
+public structure PlaceIndex where
+  /-- The files that the load reads: each package's configuration file and manifest, its `lean-toolchain` and its two
+  lakefile paths, and the workspace's package overrides. -/
+  loadFiles : Std.HashSet String := {}
+  /-- The compiled configurations' directory, `.lake/config`. -/
+  configDir : String := ""
+  pkgs : Array PkgPaths := #[]
+  cacheOutputs : String := ""
+  cacheArtifacts : String := ""
+  cacheDir : String := ""
+  /-- Each library's source root. -/
+  srcDirs : Array (LeanLib × String) := #[]
+
+public instance : Inhabited PlaceIndex := ⟨{}⟩
+
+/-- The placement's paths of `ws`. -/
+public def PlaceIndex.of (ws : Workspace) : PlaceIndex := Id.run do
+  let norm (p : FilePath) : String := (lexNorm p).toString
+  let mut loadFiles : Std.HashSet String := {}
+  for pkg in ws.packages do
+    for f in [pkg.configFile, pkg.manifestFile, pkg.dir / "lean-toolchain", pkg.dir / "lakefile.lean",
+        pkg.dir / "lakefile.toml"] do
+      loadFiles := loadFiles.insert (norm f)
+  loadFiles := loadFiles.insert (norm ws.packageOverridesFile)
+  let pkgs := ws.packages.map fun pkg =>
+    let libFiles := pkg.leanLibs.foldl (init := (#[] : Array (String × BuildKey))) fun out lib =>
+      out.push (norm lib.staticLibFile, .facet lib.key LeanLib.staticFacet)
+        |>.push (norm lib.staticExportLibFile, .facet lib.key LeanLib.staticExportFacet)
+        |>.push (norm lib.sharedLibFile, .facet lib.key LeanLib.sharedFacet)
+    let files := pkg.leanExes.foldl (init := libFiles) fun out exe =>
+      out.push (norm exe.file, .facet exe.key LeanExe.exeFacet)
+    ({pkg, buildDir := norm pkg.buildDir, modDirs := #[norm pkg.leanLibDir, norm pkg.irDir]
+      outDirs := #[pkg.leanLibDir, pkg.irDir, pkg.binDir, pkg.staticLibDir, pkg.sharedLibDir].map norm
+      includeDir := norm pkg.bootstrapIncludeDir, files} : PkgPaths)
+  let srcDirs := ws.packages.foldl (init := (#[] : Array (LeanLib × String))) fun out pkg =>
+    pkg.leanLibs.foldl (init := out) fun out lib => out.push (lib, norm lib.srcDir)
+  let cache := ws.lakeCache
+  return {loadFiles, configDir := norm (ws.root.lakeDir / "config"), pkgs, cacheOutputs := norm cache.outputsDir,
+          cacheArtifacts := norm cache.artifactDir, cacheDir := norm cache.dir, srcDirs}
+
+/-- What the placement reads beside the workspace: its paths (`PlaceIndex`), whether a module's source is one that a
+module of the kept results has, and the module whose shared library (`dynlibFile`) a path is. -/
 public structure PlaceCtx where
   ws : Workspace
+  idx : PlaceIndex
   known : Module → BaseIO Bool
   dynlibOwner : FilePath → Option Module
 
@@ -228,16 +285,16 @@ public def linkKeys (mod : Module) : Array BuildKey :=
   #[.facet mod.key Module.linkInfoExportFacet, .facet mod.key Module.linkInfoNoExportFacet,
     .facet mod.key Module.dynlibFacet]
 
-/-- The module of the package `pkg` whose file `base` (a path under its `leanLibDir` or `irDir`, without `.hash` or a
+/-- The module of the package of `pp` whose file `base` (a path under its `leanLibDir` or `irDir`, without `.hash` or a
 native `.trace`) is, by the module's own file functions. -/
-def outputModule? (pkg : Package) (base : String) : Option Module := Id.run do
-  for dir in [pkg.leanLibDir, pkg.irDir] do
-    let some rel := relUnder? (lexNorm dir).toString base | continue
+def outputModule? (pp : PkgPaths) (base : String) : Option Module := Id.run do
+  for dir in pp.modDirs do
+    let some rel := relUnder? dir base | continue
     let relPath := "/".intercalate rel
     for ext in moduleExts do
       unless relPath.endsWith ext do continue
       let stem := (relPath.dropEnd ext.length).toString
-      let some mod := pkg.findModule? (nameOfComponents (stem.splitOn "/")) | continue
+      let some mod := pp.pkg.findModule? (nameOfComponents (stem.splitOn "/")) | continue
       if (moduleFiles mod).any fun f => (lexNorm f).toString == base then return some mod
   return none
 
@@ -249,15 +306,9 @@ def libCovers (lib : LeanLib) (pre : Name) : Bool :=
       | .one n => pre.isPrefixOf n
       | .submodules n | .andSubmodules n => pre.isPrefixOf n || n.isPrefixOf pre
 
-/-- The files that the load reads, by path: each package's configuration file and manifest and its `lean-toolchain`,
-and the workspace's package overrides (the compiled configurations are under `.lake/config`). -/
-def isLoadFile (ws : Workspace) (p : String) : Bool :=
-  ws.packages.any (fun pkg =>
-    (lexNorm pkg.configFile).toString == p || (lexNorm pkg.manifestFile).toString == p ||
-      (lexNorm (pkg.dir / "lean-toolchain")).toString == p ||
-      (lexNorm (pkg.dir / "lakefile.lean")).toString == p || (lexNorm (pkg.dir / "lakefile.toml")).toString == p) ||
-    (lexNorm ws.packageOverridesFile).toString == p ||
-    (relUnder? (lexNorm (ws.root.lakeDir / "config")).toString p).isSome
+/-- Whether the load reads the file `p`: one of `loadFiles`, or a compiled configuration under `.lake/config`. -/
+def PlaceIndex.isLoadFile (idx : PlaceIndex) (p : String) : Bool :=
+  idx.loadFiles.contains p || (relUnder? idx.configDir p).isSome
 
 /-- The class of rule 4 of a path that names nothing, by its name alone, if it has one. -/
 def nameClass? (name : String) : Option (String × String) :=
@@ -275,77 +326,74 @@ def otherPath : Placed :=
 A directory event (`IN_ISDIR`) names the `modules` key of each library that covers it and the directory, whose
 modules the kept results give; the watch adds its watches itself. -/
 public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Placed := do
-  let ws := ctx.ws
+  let idx := ctx.idx
   let ps := p.toString
   let name := p.fileName.getD ""
   let isDir := has mask IN_ISDIR
   let removal := has mask IN_DELETE || has mask IN_MOVED_FROM
-  if isLoadFile ws ps then
+  if idx.isLoadFile ps then
     return .nothing "load" "a file that the load reads: the check of the load's inputs at the next build decides"
   if let some (cls, why) := nameClass? name then return .nothing cls why
   let mut keys : Array BuildKey := #[]
   let mut dirs : Array FilePath := #[]
   let mut claimed := false
   -- The build and output directories (rule 2), before the source roots, which leave out `.lake`
-  for pkg in ws.packages do
-    let buildDir := (lexNorm pkg.buildDir).toString
-    let outDirs := #[pkg.leanLibDir, pkg.irDir, pkg.binDir, pkg.staticLibDir, pkg.sharedLibDir].map
-      (lexNorm · |>.toString)
-    unless (relUnder? buildDir ps).isSome || outDirs.any (relUnder? · ps |>.isSome) do continue
+  for pp in idx.pkgs do
+    unless (relUnder? pp.buildDir ps).isSome || pp.outDirs.any (relUnder? · ps |>.isSome) do continue
     claimed := true
-    if (relUnder? (lexNorm pkg.bootstrapIncludeDir).toString ps).isSome || ps == (lexNorm pkg.bootstrapIncludeDir).toString then
+    if (relUnder? pp.includeDir ps).isSome || ps == pp.includeDir then
       return .nothing "bootstrap" "a bootstrap package's header, whose trace the reuse decision compares at each build"
     if isDir then
       -- Each module whose outputs lie under it (`dirs`), and the `modules` key of each library of the package
       dirs := dirs.push p
-      for lib in pkg.leanLibs do keys := keys.push (.facet lib.key LeanLib.modulesFacet)
+      for lib in pp.pkg.leanLibs do keys := keys.push (.facet lib.key LeanLib.modulesFacet)
       continue
     let base := if ps.endsWith ".hash" then (ps.dropEnd 5).toString else ps
-    let base := if base.endsWith ".trace" && !base.endsWith ".ir.trace" &&
-        !((outputModule? pkg base).isSome) then (base.dropEnd 6).toString else base
-    for lib in pkg.leanLibs do
-      if base == (lexNorm lib.staticLibFile).toString then keys := keys.push (.facet lib.key LeanLib.staticFacet)
-      if base == (lexNorm lib.staticExportLibFile).toString then
-        keys := keys.push (.facet lib.key LeanLib.staticExportFacet)
-      if base == (lexNorm lib.sharedLibFile).toString then keys := keys.push (.facet lib.key LeanLib.sharedFacet)
-    for exe in pkg.leanExes do
-      if base == (lexNorm exe.file).toString then keys := keys.push (.facet exe.key LeanExe.exeFacet)
-    let mod? := (outputModule? pkg base).orElse fun _ =>
-      (ctx.dynlibOwner (FilePath.mk base)).filter (·.pkg.keyName == pkg.keyName)
+    -- A `.trace` that is no module's own file is a native file's: it names that file
+    let (base, outMod?) :=
+      if base.endsWith ".trace" && !base.endsWith ".ir.trace" then
+        match outputModule? pp base with
+        | some mod => (base, some mod)
+        | none =>
+          let file := (base.dropEnd 6).toString
+          (file, outputModule? pp file)
+      else (base, outputModule? pp base)
+    for (f, key) in pp.files do
+      if base == f then keys := keys.push key
+    let mod? := outMod?.orElse fun _ =>
+      (ctx.dynlibOwner (FilePath.mk base)).filter (·.pkg.keyName == pp.pkg.keyName)
     if let some mod := mod? then
       keys := keys.push mod.key ++ linkKeys mod
   if claimed then
     if keys.isEmpty && dirs.isEmpty then return otherPath
     return .names keys #[] dirs
   -- The Lake cache: its mappings and entries name the units whose kept results hold them
-  let cache := ws.lakeCache
-  if (relUnder? (lexNorm cache.outputsDir).toString ps).isSome || (relUnder? (lexNorm cache.artifactDir).toString ps).isSome then
+  if (relUnder? idx.cacheOutputs ps).isSome || (relUnder? idx.cacheArtifacts ps).isSome then
     if isDir then return .nothing "other" "a directory of the Lake cache"
     return .names #[] #[p] #[]
-  if (relUnder? (lexNorm cache.dir).toString ps).isSome then
+  if (relUnder? idx.cacheDir ps).isSome then
     return .nothing "other" "a file of the Lake cache that no kept key's function reads"
   -- The source roots, less the paths with a component that starts with `.`
   let mut hidden := false
-  for pkg in ws.packages do
-    for lib in pkg.leanLibs do
-      let some rel := relUnder? (lexNorm lib.srcDir).toString ps | continue
-      if rel.any (·.startsWith ".") then
-        hidden := true
-        continue
-      if isDir then
-        if libCovers lib (nameOfComponents rel) then
-          keys := keys.push (.facet lib.key LeanLib.modulesFacet)
-          dirs := dirs.push p
-        continue
-      unless name.endsWith ".lean" do continue
-      let some last := rel.getLast? | continue
-      let modName := nameOfComponents (rel.dropLast ++ [(last.dropEnd 5).toString])
-      unless lib.isBuildableModule modName do continue
-      let mod : Module := {lib, name := modName}
-      unless (lexNorm mod.leanFile).toString == ps do continue
-      keys := keys.push mod.key
-      if removal || !(← ctx.known mod) then
+  for (lib, srcDir) in idx.srcDirs do
+    let some rel := relUnder? srcDir ps | continue
+    if rel.any (·.startsWith ".") then
+      hidden := true
+      continue
+    if isDir then
+      if libCovers lib (nameOfComponents rel) then
         keys := keys.push (.facet lib.key LeanLib.modulesFacet)
+        dirs := dirs.push p
+      continue
+    unless name.endsWith ".lean" do continue
+    let some last := rel.getLast? | continue
+    let modName := nameOfComponents (rel.dropLast ++ [(last.dropEnd 5).toString])
+    unless lib.isBuildableModule modName do continue
+    let mod : Module := {lib, name := modName}
+    unless (lexNorm mod.leanFile).toString == ps do continue
+    keys := keys.push mod.key
+    if removal || !(← ctx.known mod) then
+      keys := keys.push (.facet lib.key LeanLib.modulesFacet)
   if !keys.isEmpty || !dirs.isEmpty then return .names keys #[] dirs
   if hidden then
     return .nothing "hidden" "a path with a component that starts with `.`, which holds no module (an editor's file)"
@@ -399,9 +447,12 @@ public structure Named where
   count : Nat := 0
   /-- The paths in the order they were named, at most 1,000. -/
   order : Array String := #[]
-  keys : PersistentHashMap BuildKey Unit := {}
+  keys : PersistentHashSet BuildKey := {}
+  /-- The paths of the Lake cache and the directories that the placements named, each once, in the order they came. -/
   cache : Array FilePath := #[]
   dirs : Array FilePath := #[]
+  cacheSet : PersistentHashSet String := {}
+  dirSet : PersistentHashSet String := {}
   fallback? : Option String := none
   deriving Inhabited
 
@@ -409,16 +460,21 @@ public structure Named where
 public structure WatchState where
   fd : UInt32
   ws? : Option Workspace := none
+  /-- The placement's paths of `ws?` (`PlaceIndex.of`), computed at each setup. -/
+  idx : PlaceIndex := {}
   roots : Array Root := #[]
   /-- Each live watch's directory, and whether it lies under a source root. -/
   wds : PersistentHashMap UInt32 (FilePath × Bool) := {}
   dirWds : PersistentHashMap String UInt32 := {}
+  /-- Each directory whose watch could not be added in a way that loses events, with whether it lies under a source
+  root: each build's start adds it again and is a `gap`. -/
+  failed : PersistentHashMap String Bool := {}
   /-- The symbolic links that the walk met under the covered roots. -/
-  links : PersistentHashMap String Unit := {}
+  links : PersistentHashSet String := {}
   named : Named := {}
   maxNamed : Nat
-  /-- The setup's time, in milliseconds (`watchSetupMs`). -/
-  setupMs : Nat := 0
+  /-- The last setup's time, in milliseconds (`watchSetupMs`); none before the first setup. -/
+  setupMs? : Option Nat := none
   deriving Inhabited
 
 /-- The watch: its descriptor and state, under a lock, since the timer, a build's start, its hook and its end each
@@ -443,8 +499,14 @@ def Named.add (n : Named) (maxNamed : Nat) (p : String) (byStat : Bool) (keys : 
     if n.count ≥ maxNamed then return n.fall "overflow"
     n := {n with paths := n.paths.insert p byStat, count := n.count + 1,
                  order := if n.order.size < 1000 then n.order.push p else n.order}
-  return {n with keys := keys.foldl (fun m k => m.insert k ()) n.keys, cache := n.cache ++ cache,
-                 dirs := n.dirs ++ dirs}
+  n := {n with keys := keys.foldl (fun (m : PersistentHashSet BuildKey) k => m.insert k) n.keys}
+  for c in cache do
+    unless n.cacheSet.contains c.toString do
+      n := {n with cache := n.cache.push c, cacheSet := n.cacheSet.insert c.toString}
+  for d in dirs do
+    unless n.dirSet.contains d.toString do
+      n := {n with dirs := n.dirs.push d, dirSet := n.dirSet.insert d.toString}
+  return n
 
 /-- What one drain placed: the units and paths of its events, and whether it found a fallback. -/
 public structure Drained where
@@ -455,33 +517,38 @@ public structure Drained where
   deriving Inhabited
 
 /-- Adds the watches of `dir` and of each directory under it (none whose name starts with `.` under a source root),
-recording each symbolic link it meets, and gives the files and directories it listed, which a caller that adds a new
-directory takes as created; `false` where an addition failed in a way that loses events (`gap`). A directory that is
-gone (`ENOENT`) adds nothing. -/
-partial def addTree (s : WatchState) (dir : FilePath) (source : Bool) :
+recording each symbolic link it meets and each directory whose addition failed in a way that loses events (`failed`);
+with `collect`, gives the files and directories it listed, which a caller that adds a new directory takes as created;
+`false` where an addition failed in a way that loses events (`gap`). A directory that is gone (`ENOENT`) adds nothing.
+-/
+partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
     BaseIO (WatchState × Array (FilePath × Bool) × Bool) := do
   match callResult (← inotifyAddWatch s.fd dir.toString watchMask) with
-  | .error e => return (s, #[], e == ENOENT)
+  | .error e =>
+    if e == ENOENT then return ({s with failed := s.failed.erase dir.toString}, #[], true)
+    return ({s with failed := s.failed.insert dir.toString source}, #[], false)
   | .ok wd =>
-    let mut s := {s with wds := s.wds.insert wd (dir, source), dirWds := s.dirWds.insert dir.toString wd}
+    let mut s := {s with wds := s.wds.insert wd (dir, source), dirWds := s.dirWds.insert dir.toString wd,
+                         failed := s.failed.erase dir.toString}
     let .ok entries ← dir.readDir.toBaseIO | return (s, #[], true)
     let mut listed : Array (FilePath × Bool) := #[]
     let mut ok := true
+    -- In name order: where an addition fails (`ENOSPC`), the order decides which directories have a watch
     for e in entries.qsort (·.fileName < ·.fileName) do
       let p := lexNorm e.path
       let .ok md ← p.symlinkMetadata.toBaseIO | continue
       match md.type with
       | .symlink =>
-        s := {s with links := s.links.insert p.toString ()}
-        listed := listed.push (p, false)
+        s := {s with links := s.links.insert p.toString}
+        if collect then listed := listed.push (p, false)
       | .dir =>
-        listed := listed.push (p, true)
+        if collect then listed := listed.push (p, true)
         if source && e.fileName.startsWith "." then continue
-        let (s', more, ok') ← addTree s p source
+        let (s', more, ok') ← addTree s p source collect
         s := s'
-        listed := listed ++ more
+        if collect then listed := listed ++ more
         ok := ok && ok'
-      | _ => listed := listed.push (p, false)
+      | _ => if collect then listed := listed.push (p, false)
     return (s, listed, ok)
 
 /-- Removes every watch and adds those of the covered roots of `ws` (rule 2), after the first load and after every new
@@ -491,26 +558,23 @@ public def Watch.setup (w : Watch) (ws : Workspace) : BaseIO Unit := do
   w.state.atomically do
     let s ← get
     for (wd, _) in s.wds.toList do inotifyRmWatch s.fd wd
-    let mut s : WatchState := {fd := s.fd, ws? := some ws, maxNamed := s.maxNamed}
+    let mut s : WatchState := {fd := s.fd, ws? := some ws, idx := PlaceIndex.of ws, maxNamed := s.maxNamed}
     let mut roots := coveredRoots ws
     let mut gap := false
     for i in [0:roots.size] do
       let r := roots[i]!
-      if let some wd := s.dirWds.find? r.path.toString then
-        roots := roots.set! i {r with wd? := some wd}
-        continue
-      let (s', _, ok) ← addTree s r.path r.source
-      s := s'
-      unless ok do gap := true
+      unless s.dirWds.contains r.path.toString do
+        let (s', _, ok) ← addTree s r.path r.source false
+        s := s'
+        unless ok do gap := true
       roots := roots.set! i {r with wd? := s.dirWds.find? r.path.toString}
     let named : Named := if gap then ({} : Named).fall "gap" else {}
-    set {s with roots, named, setupMs := (← IO.monoMsNow) - t0}
+    set {s with roots, named, setupMs? := some ((← IO.monoMsNow) - t0)}
 
 /-- Whether the drain is held (`LAKE_RESIDENT_WATCH_DRAIN_HOLD` names a file that exists). -/
 def drainHeld : BaseIO Bool := do
-  let some f ← IO.getEnv "LAKE_RESIDENT_WATCH_DRAIN_HOLD" | return false
-  if f.isEmpty then return false
-  (FilePath.mk f).pathExists
+  let some f ← envPath? "LAKE_RESIDENT_WATCH_DRAIN_HOLD" | return false
+  f.pathExists
 
 /-- The root of the watch `wd`, if it is one. -/
 def WatchState.rootOf? (s : WatchState) (wd : UInt32) : Option Nat :=
@@ -544,12 +608,12 @@ def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) :
   if has e.mask IN_CREATE || has e.mask IN_MOVED_TO then
     if let .ok md ← p.symlinkMetadata.toBaseIO then
       if md.type == .symlink then
-        return ({s with links := s.links.insert ps ()}, #[(ps, .fallback "unplaced")])
+        return ({s with links := s.links.insert ps}, #[(ps, .fallback "unplaced")])
   let placed ← placePath ctx p e.mask
   if has e.mask IN_ISDIR && (has e.mask IN_CREATE || has e.mask IN_MOVED_TO) then
     -- A new directory: its watches first, then each entry it lists, taken as created
     if source && e.name.startsWith "." then return (s, #[(ps, placed)])
-    let (s, listed, ok) ← addTree s p source
+    let (s, listed, ok) ← addTree s p source true
     let mut out : Array (String × Placed) := #[(ps, placed)]
     unless ok do out := out.push (ps, .fallback "gap")
     for (q, isDir) in listed do
@@ -559,15 +623,18 @@ def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) :
   return (s, #[(ps, placed)])
 
 /-- Reads the watch's descriptor until it is empty (unless the drain is held) and places each event over the kept
-workspace (`placePath`); gives what this drain placed, which `Named` also collects for the next build. -/
-public def Watch.drain (w : Watch) (mkCtx : Workspace → PlaceCtx) : BaseIO Drained := do
+workspace (`placePath`); gives what this drain placed, each cache path and directory once, which `Named` also collects
+for the next build. -/
+public def Watch.drain (w : Watch) (mkCtx : Workspace → PlaceIndex → PlaceCtx) : BaseIO Drained := do
   if ← drainHeld then return {}
   w.state.atomically do
     let s ← get
     let some ws := s.ws? | return {}
-    let ctx := mkCtx ws
+    let ctx := mkCtx ws s.idx
     let mut s := s
     let mut out : Drained := {}
+    let mut cacheSeen : Std.HashSet String := {}
+    let mut dirSeen : Std.HashSet String := {}
     repeat
       let (err, bytes) ← inotifyRead s.fd 65536
       if err != 0 then
@@ -583,7 +650,15 @@ public def Watch.drain (w : Watch) (mkCtx : Workspace → PlaceCtx) : BaseIO Dra
           match pl with
           | .names keys cache dirs =>
             s := {s with named := s.named.add s.maxNamed p false keys cache dirs}
-            out := {out with keys := out.keys ++ keys, cache := out.cache ++ cache, dirs := out.dirs ++ dirs}
+            out := {out with keys := out.keys ++ keys}
+            for c in cache do
+              unless cacheSeen.contains c.toString do
+                cacheSeen := cacheSeen.insert c.toString
+                out := {out with cache := out.cache.push c}
+            for d in dirs do
+              unless dirSeen.contains d.toString do
+                dirSeen := dirSeen.insert d.toString
+                out := {out with dirs := out.dirs.push d}
           | .nothing .. => pure ()
           | .fallback r =>
             s := {s with named := s.named.fall r}
@@ -605,7 +680,8 @@ public def Watch.nameByStat (w : Watch) (named : Named) (p : String) : BaseIO Na
 The watch's start of a build (rule 6, first bullet): adds the watches of each covered root that has no live watch
 where it exists now, each with its walk, and reads the real path of each root. A root that exists now and had no live
 watch since the last build's start, or whose watch ended, is a `gap`; a root whose real path differs from the last
-build's (both existing) is a `reload`, after which the watches are those of the new paths.
+build's (both existing) is a `reload`, after which the watches are those of the new paths. Each directory whose watch
+could not be added (`failed`) is added again, and the build is a `gap` either way, since writes under it went unseen.
 -/
 public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
   let ws? ← w.state.atomically (return (← get).ws?)
@@ -620,13 +696,20 @@ public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
       if r.lost && exists_ then reason? := reason?.orElse fun _ => some "gap"
       if r.wd?.isNone && exists_ then
         reason? := reason?.orElse fun _ => some "gap"
-        let (s', _, _) ← addTree s r.path r.source
+        let (s', _, _) ← addTree s r.path r.source false
         s := s'
         r := {r with wd? := s.dirWds.find? r.path.toString}
       if let (some a, some b) := (r.real?, real?) then
         if a != b then reason? := some "reload"
       r := {r with real? := real?, lost := false}
       s := {s with roots := s.roots.set! i r}
+    for (d, source) in s.failed.toList do
+      reason? := reason?.orElse fun _ => some "gap"
+      if s.dirWds.contains d then
+        s := {s with failed := s.failed.erase d}
+      else
+        let (s', _, _) ← addTree s (FilePath.mk d) source false
+        s := s'
     set s
     return reason?
   if reload == some "reload" then
@@ -658,11 +741,17 @@ public def Watch.covers (w : Watch) (p : FilePath) : BaseIO Bool := do
 
 /-- The symbolic links that the walk met under the covered roots. -/
 public def Watch.links (w : Watch) : BaseIO (Array String) :=
-  w.state.atomically do return (← get).links.toList.map (·.1) |>.toArray
+  w.state.atomically do return (← get).links.toList.toArray
 
-/-- Whether each root has a live watch (the setup gave each one that exists a watch). -/
-public def Watch.setupMs (w : Watch) : BaseIO Nat :=
-  w.state.atomically do return (← get).setupMs
+/-- The last setup's time, in milliseconds (`watchSetupMs`); none before the first setup. -/
+public def Watch.setupMs? (w : Watch) : BaseIO (Option Nat) :=
+  w.state.atomically do return (← get).setupMs?
+
+/-- The workspace of the watch, with its placement's paths, once a load set it up. -/
+public def Watch.workspace? (w : Watch) : BaseIO (Option (Workspace × PlaceIndex)) :=
+  w.state.atomically do
+    let s ← get
+    return s.ws?.map (·, s.idx)
 
 /-! ## The placement's library entry point and texts -/
 
@@ -693,8 +782,9 @@ def decisionText (pl : Placed) : String :=
 /--
 The library entry point to the watch's event decoder and placement function: the workspace at `root`, loaded as
 `lake` loads it, the watch descriptors' directories `watches`, the bytes `bytes` of the descriptor's reads, and the
-failed watch additions `failed` (directory and `errno`). One decision for each event, then for each failed addition. A
-source is a module's where its file exists (the process asks its kept results instead).
+failed watch additions `failed` (directory and `errno`). One decision for each event, then one for each failed addition:
+`gap`, or `nothing other` for a directory that is gone (`ENOENT`), which loses no event, as the watch's own additions
+decide (`addTree`). A source is a module's where its file exists (the process asks its kept results instead).
 -/
 public def placeEvents (root : String) (watches : Array (Int × String)) (bytes : ByteArray)
     (failed : Array (String × Nat)) : IO (Array String) := do
@@ -706,9 +796,10 @@ public def placeEvents (root : String) (watches : Array (Int × String)) (bytes 
     | .error e => throw <| IO.userError s!"placeEvents: {e}"
   let some wsDir ← resolvePath? root | throw <| IO.userError s!"placeEvents: no directory {root}"
   let some ws ← (loadWorkspace {lakeEnv := env, wsDir}).run?' | throw <| IO.userError s!"placeEvents: no workspace"
-  let ctx : PlaceCtx := {ws, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  let idx := PlaceIndex.of ws
+  let ctx : PlaceCtx := {ws, idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
   let toWd (i : Int) : UInt32 := if i < 0 then (0 - (-i).toNat.toUInt32) else i.toNat.toUInt32
-  let mut s : WatchState := {fd := 0, ws? := some ws, maxNamed := 100000}
+  let mut s : WatchState := {fd := 0, ws? := some ws, idx, maxNamed := 100000}
   for (wd, dir) in watches do
     s := {s with wds := s.wds.insert (toWd wd) (lexNorm dir, false), dirWds := s.dirWds.insert (lexNorm dir).toString (toWd wd)}
   let mut out : Array String := #[]
@@ -724,8 +815,9 @@ public def placeEvents (root : String) (watches : Array (Int × String)) (bytes 
         if e.name.isEmpty then pl? := some (.fallback "unplaced")
         else pl? := some (← placePath ctx (lexNorm (dir / e.name)) e.mask)
     out := out.push (decisionText (pl?.getD otherPath))
-  for _ in failed do
-    out := out.push (decisionText (.fallback "gap"))
+  for (_, errno) in failed do
+    out := out.push <| decisionText <|
+      if errno == ENOENT.toNat then .nothing "other" "a directory that is gone, which loses no event" else .fallback "gap"
   return out
 
 end Lake.Resident

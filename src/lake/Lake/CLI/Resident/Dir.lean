@@ -281,6 +281,8 @@ public structure Record where
   idleSince : Nat
   /-- The start, by the wall clock (milliseconds). -/
   startedAt : Nat
+  /-- The watch's last setup time in milliseconds (`watchSetupMs`), once the watch has been set up. -/
+  watchSetupMs? : Option Nat := none
   deriving Inhabited
 
 def lakeBuildJson (files : Array LakeBuildFile) (sha256s : Array (Option String)) : Json :=
@@ -291,13 +293,13 @@ def lakeBuildJson (files : Array LakeBuildFile) (sha256s : Array (Option String)
 
 /-- The record's JSON, with the SHA-256 of each file of its Lake build where `sha256s` holds it, and its memory reading. -/
 public def Record.toJson (r : Record) (sha256s : Array (Option String) := #[]) (memory : Json := Json.null) : Json :=
-  Json.mkObj [
+  Json.mkObj <| [
     ("format", Lean.toJson r.format), ("id", Json.str r.id), ("pid", Lean.toJson r.pid),
     ("startTime", Lean.toJson r.startTime), ("workspace", Json.str r.workspace),
     ("keyHash", Json.str r.keyHash), ("lakeBuild", lakeBuildJson r.lakeBuild sha256s),
     ("port", Lean.toJson r.port), ("state", Json.str r.state), ("idleSince", Lean.toJson r.idleSince),
     ("startedAt", Lean.toJson r.startedAt), ("memory", memory)
-  ]
+  ] ++ (r.watchSetupMs?.map fun ms => [("watchSetupMs", Lean.toJson ms)]).getD []
 
 /-- Reads a record. A record of another format gives its `format`, `workspace` and `pid` alone. -/
 public def Record.fromJson? (j : Json) : Except String Record := do
@@ -317,6 +319,7 @@ public def Record.fromJson? (j : Json) : Except String Record := do
     state := ← j.getObjValAs? String "state"
     idleSince := (j.getObjValAs? Nat "idleSince").toOption.getD 0
     startedAt := (j.getObjValAs? Nat "startedAt").toOption.getD 0
+    watchSetupMs? := (j.getObjValAs? Nat "watchSetupMs").toOption
   }
 
 /-- Writes a record by a new file that replaces it. -/

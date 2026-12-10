@@ -325,17 +325,9 @@ public def keepRows : Array KeepRow := #[
 def rowMap : Std.HashMap Name KeepRow :=
   keepRows.foldl (fun m r => m.insert r.facet r) {}
 
-/-- The first component of a name: a facet's kind (`module` of `module.olean.server`). -/
-def nameRoot : Name → Name
-  | .str .anonymous s => .str .anonymous s
-  | .num .anonymous n => .num .anonymous n
-  | .str p _ => nameRoot p
-  | .num p _ => nameRoot p
-  | .anonymous => .anonymous
-
 /-- The module facets of the table. -/
 def moduleRows : Array KeepRow :=
-  keepRows.filter (nameRoot ·.facet == Module.facetKind)
+  keepRows.filter (·.facet.getRoot == Module.facetKind)
 
 /-- The row of a key's facet, if it is a facet of the table. -/
 @[inline] def rowOf? : BuildKey → Option KeepRow
@@ -676,7 +668,7 @@ def fillLib (snap : BuildStore) (lib : LeanLib) (f : Name) : BaseIO Fill := do
     for m in mods do
       x := x.push (mkey m Module.transImportsFacet)
     -- Each module's `transImports` as its result gives it: a module whose result the store does not hold gives the key
-    -- alone, so that a build that runs it fills this row again (plan, `walkFirstRun`)
+    -- alone, so that a build that runs it fills this row again
     for m in mods do
       let imps := (← resultIn? snap m.transImports).getD #[]
       for imp in imps do
@@ -742,7 +734,7 @@ def resolve (ws : Workspace) : BuildKey → Tgt × Name
   | .facet (.packageTarget p t) f =>
     match ws.findPackageByKey? p with
     | some pkg =>
-      let kind := nameRoot f
+      let kind := f.getRoot
       if kind == LeanLib.facetKind then
         match pkg.toPackage.findLeanLib? t with
         | some lib => (.lib lib, f)
@@ -893,15 +885,11 @@ public structure Kept where
 @[inline] def pushU32 (bs : ByteArray) (v : UInt32) : ByteArray :=
   bs.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
 
-@[inline] def getU32 (bs : ByteArray) (i : Nat) : UInt32 :=
-  (bs.get! i).toUInt32 ||| (bs.get! (i + 1)).toUInt32 <<< 8 ||| (bs.get! (i + 2)).toUInt32 <<< 16 |||
-    (bs.get! (i + 3)).toUInt32 <<< 24
-
 /-- The units that unit `u` fetches. -/
 def Kept.down (k : Kept) (u : KUnit) : Array Nat := Id.run do
   let mut out : Array Nat := #[]
   for i in [u.lo:u.hi] do
-    out := out.push (getU32 k.edges (4 * i)).toNat
+    out := out.push (u32At k.edges (4 * i)).toNat
   return out
 
 /-- The units above each unit, from the stored edges. -/
@@ -912,22 +900,27 @@ def Kept.up (k : Kept) : Array (Array Nat) := Id.run do
       if v < up.size then up := up.modify v (·.push i)
   return up
 
+/-- Whether the kept store holds a key of the unit `u`. -/
+def Kept.holdsUnit (k : Kept) (u : BuildKey) : Bool :=
+  (k.unitIdx[u]?).any fun i => (k.units[i]?).any (·.keys > 0)
+
 /-- Whether the kept store holds a key of the module `m`'s unit. -/
 def Kept.hasModule (k : Kept) (m : Module) : Bool :=
-  (k.unitIdx[m.key]?).any fun i => (k.units[i]?).any (·.keys > 0)
+  k.holdsUnit m.key
 
 /-- The module of the kept module unit whose shared library (`dynlibFile`) is `p`. -/
 def Kept.dynlibOwner (k : Kept) (p : FilePath) : Option Module :=
+  let ps := (lexNorm p).toString
   k.units.findSome? fun u =>
     if u.isModule && u.keys > 0 then
-      (moduleOf? k.ws u.key).filter fun m => (lexNorm m.dynlibFile).toString == (lexNorm p).toString
+      (moduleOf? k.ws u.key).filter fun m => (lexNorm m.dynlibFile).toString == ps
     else none
 
-/-- The context of rule 4's placement over the kept results `k?` and the workspace `ws`. -/
-def placeCtx (k? : Option Kept) (ws : Workspace) : PlaceCtx :=
+/-- The context of rule 4's placement over the kept results `k?` and the workspace `ws`, whose paths are `idx`. -/
+def placeCtx (k? : Option Kept) (ws : Workspace) (idx : PlaceIndex) : PlaceCtx :=
   match k? with
-  | some k => {ws, known := fun m => return k.hasModule m, dynlibOwner := k.dynlibOwner}
-  | none => {ws, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  | some k => {ws, idx, known := fun m => return k.hasModule m, dynlibOwner := k.dynlibOwner}
+  | none => {ws, idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
 
 /-- The records of a build, newest first in each hook's mutex. Consing copies no previous records, even after the
 mutex's reference has become multi-threaded. The keep groups them only after the hooks are unset. -/
@@ -968,7 +961,6 @@ public structure Summary where
 
 /-- A build of the process. -/
 public structure Build where
-  index : Nat
   fallback? : Option String
   ws : Workspace
   storeRef : IO.Ref BuildStore
@@ -980,7 +972,7 @@ public structure Build where
   prev? : Option Kept
   /-- The units above each unit of `prev?`. -/
   up : Array (Array Nat) := #[]
-  /-- The dirty units of `prev?`, by index, and the classes of each (`classBits`). -/
+  /-- The dirty units of `prev?`, by index, and the classes of each (`classNamed` and the seed bits). -/
   dirty : Array Bool := #[]
   classes : Array UInt8 := #[]
   /-- The named units that `prev?` does not hold. -/
@@ -996,6 +988,8 @@ public structure Build where
   dropped : IO.Ref (PersistentHashSet BuildKey)
   /-- The units of `prev?` that a drain inside the build named, by index. -/
   drainNamed : IO.Ref (Std.HashSet Nat)
+  /-- The cache paths of the module units of `prev?` in `keptStore`, once computed (`Build.cacheOwners`). -/
+  moduleOwners : IO.Ref (Option (Std.HashMap String Nat))
   refetched : IO.Ref Nat
   cfg : String
   includes : UInt64
@@ -1017,9 +1011,8 @@ def reportOnlyVars : Array String :=
 (the client's): a build in which one differs from the last build's is a fallback (`options`). -/
 def ignoredValues : BaseIO (Array (String × Option String)) := do
   let mut out : Array (String × Option String) := #[]
-  for name in ((← IO.getEnv "LAKE_RESIDENT_ENV_IGNORE").getD "").splitOn "," do
-    let name := name.trimAscii.toString
-    if name.isEmpty || reportOnlyVars.contains name || out.any (·.1 == name) then continue
+  for name in envIgnoreNames ((← IO.getEnv "LAKE_RESIDENT_ENV_IGNORE").getD "") do
+    if reportOnlyVars.contains name || out.any (·.1 == name) then continue
     out := out.push (name, ← IO.getEnv name)
   return out.qsort (·.1 < ·.1)
 
@@ -1134,7 +1127,6 @@ of the keys that its row fetches, in the row's order, as Lake registers a key's 
 def Build.walk (b : Build) (root : BuildKey) (ctx : BuildContext) : BaseIO Unit := do
   let branches := (b.prev?.map (·.cacheBranch)).getD {}
   let live ← b.storeRef.get
-  if ← b.isReached root then return
   -- Each entry is a key and whether the keys that its row fetches were walked
   let mut stack : Array (BuildKey × Bool) := #[(root, false)]
   while !stack.isEmpty do
@@ -1181,37 +1173,67 @@ def nativeFileOf (ws : Workspace) (store : BuildStore) (key : BuildKey) : BaseIO
   | (.exe exe, f) => if f == LeanExe.exeFacet then resultIn? store exe.exe else return none
   | _ => return none
 
-/-- The unit of each Lake cache entry and mapping of a kept result in `store` (the kept store, which a build's `Kept`
-leaves out), by path. -/
-def Kept.cacheOwners (k : Kept) (store : BuildStore) : BaseIO (Std.HashMap String Nat) := do
+/-- The outputs of a module's `elabArts` that its cache entries hold. -/
+def elabOutputs (arts : ModuleOutputArtifacts) : Array Artifact :=
+  #[some arts.olean, arts.oleanServer?, arts.oleanPrivate?, some arts.ilean, arts.irSig?, arts.ir?, arts.c?,
+    arts.bc?].filterMap id
+
+/-- The unit of each Lake cache entry and mapping of a kept module result in `store` (the kept store, which a build's
+`Kept` leaves out), by path; of two units, the later. -/
+def Kept.moduleOwners (k : Kept) (store : BuildStore) : BaseIO (Std.HashMap String Nat) := do
   let cache := k.ws.lakeCache
   let mut owners : Std.HashMap String Nat := {}
   for i in [0:k.units.size] do
     let u := k.units[i]!
     if u.keys == 0 then continue
-    if let some mod := moduleOf? k.ws u.key then
-      let some job := store.getInfo? mod.elabArts | continue
-      if let some arts ← resultIn? store mod.elabArts then
-        let outs := #[some arts.olean, arts.oleanServer?, arts.oleanPrivate?, some arts.ilean, arts.irSig?, arts.ir?,
-          arts.c?, arts.bc?].filterMap id
-        for a in outs do owners := owners.insert (lexNorm (cache.artifactDir / a.descr.relPath)).toString i
-      if ← IO.hasFinished job.task then
-        let s := match job.task.get with
-          | .ok _ s => s
-          | .error _ s => s
-        owners := owners.insert (lexNorm (cache.outputsFile mod.pkg.cacheScope s.trace.hash)).toString i
-    else
-      let some file ← nativeFileOf k.ws store u.key | continue
-      let some data ← traceData (FilePath.mk (file.toString ++ ".trace")) | continue
-      if let some d := (SavedTrace.ok data).artifactDescr? then
-        owners := owners.insert (lexNorm (cache.artifactDir / d.relPath)).toString i
-      if let some pkg := pkgOf? k.ws u.key then
-        owners := owners.insert (lexNorm (cache.outputsFile pkg.cacheScope data.depHash)).toString i
+    let some mod := moduleOf? k.ws u.key | continue
+    let some job := store.getInfo? mod.elabArts | continue
+    if let some arts ← resultIn? store mod.elabArts then
+      for a in elabOutputs arts do owners := owners.insert (lexNorm (cache.artifactDir / a.descr.relPath)).toString i
+    if ← IO.hasFinished job.task then
+      owners := owners.insert (lexNorm (cache.outputsFile mod.pkg.cacheScope job.task.get.state.trace.hash)).toString i
   return owners
 
-/-- The units of `k` that the drained `keys`, `cache` paths and `dirs` name, by index; `store` is the kept store. -/
-def Kept.namedUnits (k : Kept) (store : BuildStore) (keys : Array BuildKey) (cache dirs : Array FilePath) :
-    BaseIO (Array Nat) := do
+/-- `owners` with the unit of each Lake cache entry and mapping of a kept native result in `store`, from its trace as
+it reads now; of two units, the later. -/
+def Kept.nativeOwners (k : Kept) (store : BuildStore) (owners : Std.HashMap String Nat) :
+    BaseIO (Std.HashMap String Nat) := do
+  let cache := k.ws.lakeCache
+  let put (owners : Std.HashMap String Nat) (p : FilePath) (i : Nat) :=
+    let ps := (lexNorm p).toString
+    if (owners[ps]?).any (· > i) then owners else owners.insert ps i
+  let mut owners := owners
+  for i in [0:k.units.size] do
+    let u := k.units[i]!
+    if u.keys == 0 || (moduleOf? k.ws u.key).isSome then continue
+    let some file ← nativeFileOf k.ws store u.key | continue
+    let some data ← traceData (nativeTraceFile file) | continue
+    if let some d := (SavedTrace.ok data).artifactDescr? then
+      owners := put owners (cache.artifactDir / d.relPath) i
+    if let some pkg := pkgOf? k.ws u.key then
+      owners := put owners (cache.outputsFile pkg.cacheScope data.depHash) i
+  return owners
+
+/-- The unit of each Lake cache entry and mapping of a kept result in `store`, by path; of two units, the later. -/
+def Kept.cacheOwners (k : Kept) (store : BuildStore) : BaseIO (Std.HashMap String Nat) := do
+  k.nativeOwners store (← k.moduleOwners store)
+
+/-- `Kept.cacheOwners` of a build's kept store `store`, with the module part computed once into `memo`: the store does
+not change during the build, and the keep kept no key whose job had not finished. -/
+def Kept.cacheOwnersIn (k : Kept) (store : BuildStore) (memo : IO.Ref (Option (Std.HashMap String Nat))) :
+    BaseIO (Std.HashMap String Nat) := do
+  let mods ← match ← memo.get with
+    | some m => pure m
+    | none => do
+      let m ← k.moduleOwners store
+      memo.set (some m)
+      pure m
+  k.nativeOwners store mods
+
+/-- The units of `k` that the drained `keys`, `cache` paths and `dirs` name, by index; `owners` gives the unit of each
+cache path (`Kept.cacheOwnersIn`). -/
+def Kept.namedUnits (k : Kept) (owners : BaseIO (Std.HashMap String Nat)) (keys : Array BuildKey)
+    (cache dirs : Array FilePath) : BaseIO (Array Nat) := do
   let mut out : Array Nat := #[]
   for key in keys do
     if let some i := k.unitIdx[key]? then out := out.push i
@@ -1224,10 +1246,16 @@ def Kept.namedUnits (k : Kept) (store : BuildStore) (keys : Array BuildKey) (cac
       let files := (#[mod.leanFile] ++ moduleFiles mod).map (lexNorm · |>.toString)
       if files.any fun f => ds.any (f.startsWith ·) then out := out.push i
   unless cache.isEmpty do
-    let owners ← k.cacheOwners store
+    let owners ← owners
     for p in cache do
       if let some i := owners[(lexNorm p).toString]? then out := out.push i
   return out
+
+/-- Takes the kept keys `drop` out of the build's store, which records them as dropped. -/
+def Build.dropKeys (b : Build) (drop : Array BuildKey) : BaseIO Unit := do
+  unless drop.isEmpty do
+    b.storeRef.modify fun s => drop.foldl (·.erase ·) s
+    b.dropped.modify fun s => drop.foldl (·.insert ·) s
 
 /-- Takes out of the build's store the kept keys that it has not reached of the units `units` and of each unit above
 them, under the walk's lock (rule 6, "A write that the build itself makes"); gives the units of `units` that lost a
@@ -1254,9 +1282,7 @@ def Build.dropUnits (b : Build) (units : Array Nat) : BaseIO (Array Nat) := do
         if ← b.isReached key then reached := true else drop := drop.push key
     -- A named unit that the build had reached keeps what it reached, and the next build checks it
     if drop.size > before && seeds[i]! && !reached then lost := lost.push i
-  unless drop.isEmpty do
-    b.storeRef.modify fun s => drop.foldl (·.erase ·) s
-    b.dropped.modify fun s => drop.foldl (·.insert ·) s
+  b.dropKeys drop
   return lost
 
 /-- Takes every kept key that the build has not reached out of its store: a drain inside the build found a fallback. -/
@@ -1265,8 +1291,7 @@ def Build.dropUnreached (b : Build) : BaseIO Unit := do
   let mut drop : Array BuildKey := #[]
   for key in keys do
     unless ← b.isReached key do drop := drop.push key
-  b.storeRef.modify fun s => drop.foldl (·.erase ·) s
-  b.dropped.modify fun s => drop.foldl (·.insert ·) s
+  b.dropKeys drop
 
 /-- A drain of the watch `w` inside build `b`, which holds the walk's lock: takes out of the build's store the keys that
 it has not reached of each unit that the drain names and of each unit above it, or of every unit where the watch holds a
@@ -1276,7 +1301,7 @@ def Build.drainIn (b : Build) (w : Watch) : BaseIO Unit := do
   if drained.fallback then b.dropUnreached
   else if let some k := b.prev? then
     unless drained.keys.isEmpty && drained.cache.isEmpty && drained.dirs.isEmpty do
-      let idx ← k.namedUnits b.keptStore drained.keys drained.cache drained.dirs
+      let idx ← k.namedUnits (k.cacheOwnersIn b.keptStore b.moduleOwners) drained.keys drained.cache drained.dirs
       -- A unit whose keys the build had all reached keeps them for this build: the next build checks it
       let lost ← b.dropUnits idx
       b.drainNamed.modify fun s => lost.foldl (·.insert ·) s
@@ -1293,7 +1318,6 @@ public structure Reuse where
   build : IO.Ref (Option Build)
   /-- The fallback reason of the next build that a load gave (`first`, `reload`). -/
   pending : IO.Ref (Option String)
-  builds : IO.Ref Nat
   loads : IO.Ref Nat
   cpus : Nat
 
@@ -1305,14 +1329,15 @@ public def Reuse.new (settings : Settings) : BaseIO Reuse := do
       | none => pure (none, "unavailable")
     else pure (none, "off")
   return {watch?, state, kept := ← IO.mkRef none, build := ← IO.mkRef none, pending := ← IO.mkRef none,
-          builds := ← IO.mkRef 0, loads := ← IO.mkRef 0, cpus := ← cpuCount}
+          loads := ← IO.mkRef 0, cpus := ← cpuCount}
 
 /-- Whether the process keeps results between builds. -/
 public def Reuse.active (r : Reuse) : Bool := r.watch?.isSome
 
-/-- Whether the process holds kept results. -/
-public def Reuse.keeping (r : Reuse) : BaseIO Bool :=
-  return (← r.kept.get).isSome
+/-- The watch's last setup time in milliseconds (`watchSetupMs`), where the watch is on and has been set up. -/
+public def Reuse.setupMs? (r : Reuse) : BaseIO (Option Nat) := do
+  let some w := r.watch? | return none
+  w.setupMs?
 
 /-- A new load of the workspace (`ws`): the kept results hold the old workspace's objects, so the next build is a
 fallback (`first` at the process's first load, else `reload`), and the watches are those of `ws` (rule 2). -/
@@ -1331,7 +1356,7 @@ public def Reuse.beforeLoad (r : Reuse) : BaseIO Unit := do
   if (← r.pending.get).isNone then r.pending.set (some "reload")
 
 /-- The context of the watch's placement now: over the kept results, else the workspace alone. -/
-def Reuse.ctxNow (r : Reuse) : BaseIO (Workspace → PlaceCtx) := do
+def Reuse.ctxNow (r : Reuse) : BaseIO (Workspace → PlaceIndex → PlaceCtx) := do
   let k? ← r.kept.get
   return placeCtx k?
 
@@ -1347,9 +1372,7 @@ public def Reuse.drain (r : Reuse) : BaseIO Unit := do
 /-- The watch log of this build (`LAKE_RESIDENT_WATCH_LOG` in the client's environment), where it is set and lies in
 no covered directory. -/
 def watchLogFile? (w : Watch) (err : IO.FS.Stream) : BaseIO (Option FilePath) := do
-  let some f ← IO.getEnv "LAKE_RESIDENT_WATCH_LOG" | return none
-  if f.isEmpty then return none
-  let p : FilePath := f
+  let some p ← envPath? "LAKE_RESIDENT_WATCH_LOG" | return none
   let p ← match ← (absolutePath p).toBaseIO with
     | .ok p => pure p
     | .error _ => pure p
@@ -1418,6 +1441,10 @@ def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
 
 /-! ## The start of a build (rule 6) -/
 
+/-- One `lstat`: the file's metadata, or none where it does not exist or cannot be read. -/
+def lstat? (p : FilePath) : BaseIO (Option IO.FS.Metadata) := do
+  return (← p.symlinkMetadata.toBaseIO).toOption
+
 /-- The kept results of `k`'s sources that differ from their `lstat` now (`readSourceStamp?`'s identity, a link count
 above 1, or no regular file): the named units with their paths, and whether the read found the source with more than
 one link, which makes its class `linked` (rule 5, "How each key is classed") rather than `named`. -/
@@ -1428,12 +1455,12 @@ def namedSources (k : Kept) : BaseIO (Array (Nat × FilePath × Bool)) := do
     if u.keys > 0 then
       if let some (p, id) := u.src? then srcs := srcs.push (i, p, id)
   let found ← parallel srcs fun c => c.filterMapM fun (i, p, id) => do
-    match ← p.symlinkMetadata.toBaseIO with
-    | .ok md =>
+    match ← lstat? p with
+    | some md =>
       let now := SrcId.ofMetadata md
       if !now.file then return some (i, p, false)
       if !now.same id || now.links > 1 then return some (i, p, now.links > 1) else return none
-    | .error _ => return some (i, p, false)
+    | none => return some (i, p, false)
   return found.flatten
 
 /--
@@ -1443,7 +1470,6 @@ the store that it starts with, and its hooks.
 public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildContext) : BaseIO Unit := do
   buildStartHook.set none
   let some w := r.watch? | return
-  let index ← r.builds.modifyGet fun n => (n + 1, n + 1)
   let ws := ctx.workspace
   let watchLog? ← watchLogFile? w (← IO.getStderr)
   let cfg := cfgView ctx.toBuildConfig
@@ -1467,17 +1493,17 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   -- The C compiler's identity (`CcIdentity.lean`), where the kept results hold a native key: a difference from the
   -- keeping build's is a fallback (`options`), since the compiler's files lie outside the watch
   let mut cc? : Option Hash := none
-  if fallback?.isNone then
-    if let some k := prev? then
-      if k.native then
-        cc? ← ccIdentity ws.lakeEnv.lean.cc
-        if cc?.isNone || cc? != k.cc? then fallback? := some "options"
+  if let some k := prev? then
+    if fallback?.isNone && k.native then
+      cc? ← ccIdentity ws.lakeEnv.lean.cc
+      if cc?.isNone || cc? != k.cc? then fallback? := some "options"
+  let moduleOwners ← IO.mkRef (none : Option (Std.HashMap String Nat))
   let new (fallback? : Option String) (start keptStore : BuildStore) (prev? : Option Kept) (named : Named) :
       BaseIO Build := do
     return {
-      index, fallback?, ws, storeRef, start, keptStore, prev?, named, recs := ← BuildRecs.new,
+      fallback?, ws, storeRef, start, keptStore, prev?, named, recs := ← BuildRecs.new,
       reached := ← Shards.new 64 {}, walkLock := ← Std.Mutex.new (), dropped := ← IO.mkRef {},
-      drainNamed := ← IO.mkRef {},
+      drainNamed := ← IO.mkRef {}, moduleOwners,
       refetched := ← IO.mkRef 0, cfg, includes, cc?, ignored, watchLog?, summary := ← IO.mkRef none
     }
   if fallback?.isSome then prev? := none
@@ -1497,8 +1523,8 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     named ← w.nameByStat named p.toString
   let n := k.units.size
   let up := k.up
-  let namedKeys := named.keys.toList.map (·.1) |>.toArray
-  let namedIdx ← k.namedUnits store namedKeys named.cache named.dirs
+  let namedKeys := named.keys.toList.toArray
+  let namedIdx ← k.namedUnits (k.cacheOwnersIn store moduleOwners) namedKeys named.cache named.dirs
   let mut isNamed := Array.replicate n false
   for i in namedIdx do
     if i < n then isNamed := isNamed.set! i true
@@ -1569,9 +1595,10 @@ public def Reuse.handling (r : Reuse) : BaseIO Unit := do
 /-! ## A build's line (rule 7) -/
 
 /-- Whether a key of the module unit `u` reaches a key of a kind that is never kept by a chain of the rows' fetches,
-filled in against `snap` (rule 7's `target`), within `limit` rows. -/
-def reachesNeverKept (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (snap : BuildStore) (u : BuildKey)
-    (limit := 4096) : BaseIO Bool := do
+filled in against `snap` (rule 7's `target`), within `limit` rows. `memo` holds the rows that earlier calls of the same
+summary filled in: a row depends only on the workspace, `branches`, `snap` and its key. -/
+def reachesNeverKept (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (snap : BuildStore)
+    (memo : IO.Ref (Std.HashMap BuildKey Fill)) (u : BuildKey) (limit := 4096) : BaseIO Bool := do
   let mut stack : Array BuildKey := classFacets.map (BuildKey.facet u ·)
   let mut seen : Std.HashSet BuildKey := {}
   while !stack.isEmpty && seen.size < limit do
@@ -1579,7 +1606,12 @@ def reachesNeverKept (ws : Workspace) (branches : PersistentHashMap BuildKey Boo
     stack := stack.pop
     if seen.contains key then continue
     seen := seen.insert key
-    let x ← fillRow ws branches snap key
+    let x ← match (← memo.get)[key]? with
+      | some x => pure x
+      | none => do
+        let x ← fillRow ws branches snap key
+        memo.modify (·.insert key x)
+        pure x
     if x.lakefile then return true
     for f in x.keys do
       if (neverKept? f).isSome then return true
@@ -1596,9 +1628,7 @@ def quiet (job : OpaqueJob) : BaseIO Bool := do
 /-- Whether a job made output: it ended with an action above a replay (an unpack, a fetch, a check, a build). -/
 def madeOutput (job : OpaqueJob) : BaseIO Bool := do
   unless ← IO.hasFinished job.task do return false
-  match job.task.get with
-  | .ok _ s => return s.action > .replay
-  | .error _ s => return s.action > .replay
+  return job.task.get.state.action > .replay
 
 /-- The watch's fields of the build that ran (at its end, before its `exit` frame), with each module's outcome: each
 module that the build reached is `reused` (its unit was clean at the build's start and none of its kept keys ran),
@@ -1632,19 +1662,17 @@ public def Reuse.summary (r : Reuse) : BaseIO WatchLine := do
       | none => if b.namedNew.contains u then classNamed else 0
     | none => 0
   -- Whether the kept store held a key of the unit at the build's start
-  let keptAtStart (u : BuildKey) : Bool := match b.prev? with
-    | some k => (k.unitIdx[u]?).any fun i => (k.units[i]?).any (·.keys > 0)
-    | none => false
+  let keptAtStart (u : BuildKey) : Bool := b.prev?.any (·.holdsUnit u)
   let mut modules : Array ModuleOutcome := #[]
   let mut seen : Std.HashSet BuildKey := {}
   let branches := (b.prev?.map (·.cacheBranch)).getD {}
   let final ← b.storeRef.get
+  let fills ← IO.mkRef ({} : Std.HashMap BuildKey Fill)
   let us := (ranUnits.toArray.map (·.1)) ++ reachedUnits.toArray
   for u in us do
-    unless u matches .packageModule .. do continue
+    let .packageModule _ m := u | continue
     if seen.contains u then continue
     seen := seen.insert u
-    let .packageModule _ m := u | continue
     let keysRun := ranUnits.getD u 0
     let mut cls := classesOf u
     -- `reused`: its unit was kept and clean at the build's start, and none of its kept keys ran (a key that the kept
@@ -1656,7 +1684,7 @@ public def Reuse.summary (r : Reuse) : BaseIO WatchLine := do
     -- A module that the start did not class `named` or `target` (its unit held no kept key, or a drop inside the
     -- build took its keys) is `target` where its rows, filled in against the build's store, reach such a key
     if outcome != "reused" && b.prev?.isSome && cls &&& (classNamed ||| bitTarget) == 0 then
-      if ← reachesNeverKept b.ws branches final u then cls := cls ||| bitTarget
+      if ← reachesNeverKept b.ws branches final fills u then cls := cls ||| bitTarget
     let reason? := if outcome == "reused" || b.prev?.isNone then none else some (firstReason cls)
     modules := modules.push {module := m, outcome, keysRun, reason?, target := cls &&& bitTarget != 0}
   modules := modules.qsort (·.module.toString < ·.module.toString)
@@ -1761,21 +1789,17 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
   let mut latestC : Std.HashMap (Nat × Nat) Nat := {}
   let mut ownStamps : Std.HashMap (Nat × String × Nat) LinkRecord.Stamp := {}
   let mut latestStamps : Std.HashMap (Nat × String) LinkRecord.Stamp := {}
-  let mut record := 0
   for e in entries do
     unless e.fileName.endsWith ".jsonl" && !e.fileName.endsWith ".dirs.jsonl" do continue
-    let .ok text ← (IO.FS.readFile e.path).toBaseIO | continue
-    let bs := text.toUTF8
+    let .ok bs ← (IO.FS.readBinFile e.path).toBaseIO | continue
+    unless bs.validateUTF8 do continue
     let bounds := LinkRecord.lineBounds bs
-    let first := match bounds[0]? with
-      | some (lo, hi) => (String.fromUTF8? (bs.extract lo hi)).map (#[·]) |>.getD #[]
-      | none => #[]
-    if (LinkRecord.headerOf first).isNone then continue
-    record := record + 1
+    if (LinkRecord.headerAt? bs bounds).isNone then continue
     out := {out with records := out.records + 1}
+    let record := out.records
     let base := (e.fileName.dropEnd 6).toString
     let mut wanted : Std.HashSet (String × Nat) := {}
-    for (lo, hi) in bounds.extract 1 bounds.size do
+    for (lo, hi) in bounds[1:] do
       let some (p, nums?) := LinkRecord.nameOf? bs lo hi | continue
       let some (d, i, pd, pi, c, f) := nums? | continue
       unless ids.contains (d, i) do continue
@@ -1812,11 +1836,11 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
       let dirMd ← match dirMds[ds]? with
         | some m => pure m
         | none => do
-          let m := (← (FilePath.mk ds).symlinkMetadata.toBaseIO).toOption.map fun dm =>
+          let m := (← lstat? (FilePath.mk ds)).map fun dm =>
             (dm.device.toNat, dm.inode.toNat, timeNs dm.statusChanged)
           dirMds := dirMds.insert ds m
           pure m
-      let pathMd := (← (FilePath.mk p).symlinkMetadata.toBaseIO).toOption.map fun md =>
+      let pathMd := (← lstat? (FilePath.mk p)).map fun md =>
         (md.device.toNat, md.inode.toNat)
       let mut pathCounted := false
       for nl in nls do
@@ -1847,12 +1871,6 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
   return {out with linked}
 
 /-! ## The keep (rule 5) -/
-
-/-- One `lstat`: the file's metadata, or none where it does not exist or cannot be read. -/
-def lstat? (p : FilePath) : BaseIO (Option IO.FS.Metadata) := do
-  match ← p.symlinkMetadata.toBaseIO with
-  | .ok md => return some md
-  | .error _ => return none
 
 /-- The checked files of a unit whose link count is above Lake's own of rule 5 without the records (the candidates of
 rule 9's read). -/
@@ -1891,8 +1909,7 @@ def moduleLinked (ws : Workspace) (store : BuildStore) (mod : Module)
       out := out ++ candidate p md lake
   let some job := store.getInfo? mod.elabArts | return out
   let some arts ← resultIn? store mod.elabArts | return out
-  let outs := #[some arts.olean, arts.oleanServer?, arts.oleanPrivate?, some arts.ilean, arts.irSig?, arts.ir?,
-    arts.c?, arts.bc?].filterMap id
+  let outs := elabOutputs arts
   unless lakeStat?.isSome do
     for a in outs do
       out := out ++ (← outputLinked a.path (some (cache.artifactDir / a.descr.relPath)))
@@ -1905,10 +1922,7 @@ def moduleLinked (ws : Workspace) (store : BuildStore) (mod : Module)
         out := out ++ candidate hashFile h 1
   let mut files := #[mod.traceFile]
   if ← IO.hasFinished job.task then
-    let s := match job.task.get with
-      | .ok _ s => s
-      | .error _ s => s
-    files := files.push (cache.outputsFile mod.pkg.cacheScope s.trace.hash)
+    files := files.push (cache.outputsFile mod.pkg.cacheScope job.task.get.state.trace.hash)
   for p in files do
     if let some md ← lstat? p then
       out := out ++ candidate p md 1
@@ -1920,7 +1934,7 @@ hash. -/
 def nativeLinked (ws : Workspace) (store : BuildStore) (key : BuildKey) : BaseIO (Array LinkCandidate) := do
   let some file ← nativeFileOf ws store key | return #[]
   let cache := ws.lakeCache
-  let traceFile := FilePath.mk (file.toString ++ ".trace")
+  let traceFile := nativeTraceFile file
   let data? ← traceData traceFile
   let entry? := data?.bind fun d => (SavedTrace.ok d).artifactDescr?.map (cache.artifactDir / ·.relPath)
   let mut out ← outputLinked file entry?
@@ -1958,8 +1972,8 @@ structure UnitFill where
 
 /-- The index of a keep's fills (`ModIndex`): the module of each of `units` that is a module's unit, and the modules of
 each name that the header of one of them imports, each found once, on Lake's thread pool. -/
-def moduleIndex (cpus : Nat) (ws : Workspace) (store : BuildStore) (us : Array BuildKey) : BaseIO ModIndex := do
-  let found ← parallelCpus cpus us fun c => do
+def moduleIndex (cpus : Nat) (ws : Workspace) (store : BuildStore) (units : Array BuildKey) : BaseIO ModIndex := do
+  let found ← parallelCpus cpus units fun c => do
     let mut mods : Array (BuildKey × Module) := #[]
     let mut names : Std.HashSet Name := {}
     for u in c do
@@ -2152,18 +2166,8 @@ structure ClassPass where
   units : Std.HashSet BuildKey
   bad : Array BuildKey
 
-/-- The ranges `[lo, hi)` that split `[0, size)` into one chunk for each of `cpus` processors. -/
-def ranges (cpus size : Nat) : Array (Nat × Nat) := Id.run do
-  let n := max 1 ((size + cpus - 1) / cpus)
-  let mut out : Array (Nat × Nat) := #[]
-  let mut lo := 0
-  while lo < size do
-    out := out.push (lo, min size (lo + n))
-    lo := lo + n
-  return out
-
 /-- The keep of build `b` (rule 5): the kept state, and the keep's figures. -/
-def Build.keep (b : Build) (cpus : Nat) (watch : Watch) : BaseIO (Kept × KeepStats) := do
+def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
   let recsSnap ← b.recs.snap
   let final ← b.storeRef.get
   let service := (← serviceModules).foldl (fun (s : NameSet) n => s.insert n) {}
@@ -2395,7 +2399,6 @@ def Build.keep (b : Build) (cpus : Nat) (watch : Watch) : BaseIO (Kept × KeepSt
       | none => ccIdentity b.ws.lakeEnv.lean.cc
     else pure none
   st := {st with linkedUnits := (units.filter fun u => u.keys > 0 && u.linked).size}
-  let _ := watch
   return ({ws := b.ws, store, unitIdx, units, edges, recs, cfg := b.cfg, includes := b.includes, native, cc?,
            cacheBranch := branch, ignored := b.ignored, serviceKeys}, st)
 
@@ -2423,16 +2426,12 @@ what rule 5 keeps, with its units, edges and records, and the build's object in 
 kept store, which the process counts as what it holds, or none where it keeps nothing.
 -/
 public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := do
-  buildStartHook.set none
-  storeHook.set none
-  setRecordHooks none
+  resetKeepHooks
   let some w := r.watch? | do
     -- With no watch (`off`, `unavailable`) the build's object gives the watch's value alone (rule 7)
-    if let some f ← IO.getEnv "LAKE_RESIDENT_WATCH_LOG" then
-      unless f.isEmpty do
-        appendWatchLog (some (FilePath.mk f)) #[Json.mkObj [("kind", "build"), ("watch", toJson r.state),
-          ("named", Json.arr #[]), ("namedCount", toJson (0 : Nat)), ("tableMismatch", toJson (0 : Nat)),
-          ("modules", Json.arr #[])]]
+    appendWatchLog (← envPath? "LAKE_RESIDENT_WATCH_LOG") #[Json.mkObj [("kind", "build"), ("watch", toJson r.state),
+      ("named", Json.arr #[]), ("namedCount", toJson (0 : Nat)), ("tableMismatch", toJson (0 : Nat)),
+      ("modules", Json.arr #[])]]
     return none
   let some b ← r.build.modifyGet fun b => (b, none) | do
     match ← r.kept.get with
@@ -2445,7 +2444,7 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
       discard <| r.summary
       pure ((← b.summary.get).getD {line := {watch := r.state}})
   let carryNs := (← takeLinkFlush).carryNs
-  let (kept, st) ← IO.wait (← BaseIO.asTask (prio := .dedicated) (b.keep r.cpus w))
+  let (kept, st) ← b.keep r.cpus
   w.endBuild
   appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carryNs))
   r.kept.set (some kept)
@@ -2457,25 +2456,23 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
 fallback where one is due), the count of paths named since the last build and at most 100 of them, and with `place`
 where the watch places an event on each of those paths. -/
 public def Reuse.statusFields (r : Reuse) (place : Array String) : BaseIO (List (String × Json)) := do
-  let k? ← r.kept.get
-  let placeLines ← match r.watch? with
-    | some w => do
-      let ws? ← w.state.atomically (return (← get).ws?)
-      match ws? with
-      | some ws =>
-        let ctx := placeCtx k? ws
-        let owners ← match k? with
-          | some k => k.cacheOwners k.store
-          | none => pure {}
-        let ownerOf (p : FilePath) : Option BuildKey := do
-          let i ← owners[(lexNorm p).toString]?
-          let k ← k?
-          return (← k.units[i]?).key
-        place.mapM fun (p : String) => do return placeLine p (← placePath ctx (lexNorm (FilePath.mk p)) 0) ownerOf
-      | none => pure (place.map fun p => s!"{p}\tunplaced\tthe process has no workspace")
-    | none => pure (place.map fun p => s!"{p}\tunplaced\tthe watch is {r.state}")
   let some w := r.watch? | return [("watch", toJson r.state), ("named", toJson (0 : Nat)),
-    ("namedPaths", toJson (#[] : Array String)), ("place", toJson placeLines)]
+    ("namedPaths", toJson (#[] : Array String)),
+    ("place", toJson (place.map fun p => s!"{p}\tunplaced\tthe watch is {r.state}"))]
+  let k? ← r.kept.get
+  let placeLines ← match ← w.workspace? with
+    | some (ws, idx) => do
+      let ctx := placeCtx k? ws idx
+      -- The units of the cache paths, which only a placement reads
+      let owners ← match k? with
+        | some k => if place.isEmpty then pure {} else k.cacheOwners k.store
+        | none => pure {}
+      let ownerOf (p : FilePath) : Option BuildKey := do
+        let i ← owners[(lexNorm p).toString]?
+        let k ← k?
+        return (← k.units[i]?).key
+      place.mapM fun (p : String) => do return placeLine p (← placePath ctx (lexNorm (FilePath.mk p)) 0) ownerOf
+    | none => pure (place.map fun p => s!"{p}\tunplaced\tthe process has no workspace")
   r.drain
   let named ← w.state.atomically (return (← get).named)
   let pending ← r.pending.get

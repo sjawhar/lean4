@@ -124,7 +124,7 @@ structure HeldState where
   /-- Job results held outside those stores; the process's own builds hold none. -/
   retained : Array OpaqueJob := #[]
   /-- The kept store of the last build, between builds, where the watch is on (`Reuse.endBuild`). -/
-  kept? : Option (IO.Ref BuildStore) := none
+  keptStore? : Option (IO.Ref BuildStore) := none
 
 structure Server where
   podRoot : FilePath
@@ -174,7 +174,7 @@ def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) : IO Unit
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
-    idleSince, startedAt := st.startedAt
+    idleSince, startedAt := st.startedAt, watchSetupMs? := ← st.reuse.setupMs?
   }
   Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.get).toJson)
 
@@ -552,7 +552,7 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let out := buf.stream 1 req.stdoutTty
   let err := buf.stream 2 req.stderrTty
   resetProcessState err
-  st.held.atomically (modify fun h => {h with kept? := none})
+  st.held.atomically (modify fun h => {h with keptStore? := none})
   buildStoreObserver.set <| some fun store =>
     st.held.atomically (modify fun h => {h with stores := h.stores.push store})
   st.reuse.handling
@@ -727,11 +727,11 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
   let freeing ← BaseIO.asTask (prio := .dedicated) do
     -- The keep (`Reuse.endBuild`) reads the build's store before it is emptied
-    let kept? ← st.reuse.endBuild
+    let keptStore? ← st.reuse.endBuild
     for store in held.stores do store.set {}
-    return (kept?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
-  let (kept?, left) ← IO.wait freeing
-  st.held.atomically (set ({stores := left, kept?} : HeldState))
+    return (keptStore?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
+  let (keptStore?, left) ← IO.wait freeing
+  st.held.atomically (set ({stores := left, keptStore?} : HeldState))
   resetProcessState st.stderr
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
   if left.isEmpty then releasePoolMemory
@@ -745,7 +745,7 @@ its retained results have finished, and how many entries those stores have. It w
 def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
   let mut jobResults := 0
   let mut storeEntries := 0
-  for store in held.stores ++ held.kept?.toArray do
+  for store in held.stores ++ held.keptStore?.toArray do
     let tasks := DPHashMap.foldl (fun ts _ job => ts.push job.task.toOpaque) (#[] : Array OpaqueJobTask)
       (← store.get)
     storeEntries := storeEntries + tasks.size

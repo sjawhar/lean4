@@ -709,6 +709,7 @@ def Cache.insertEntry
     | .error _ => return true
   else
     cacheIO <| createParentDirs entry
+  -- The oldest entry for the directory: the list grows at its head
   if let some (_, e) := (← noHardLinkDirs.get).foldl
       (fun found x => if x.1 == cache.artifactDir then some x else found) none then
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link an earlier \

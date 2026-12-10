@@ -3411,8 +3411,9 @@ def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
     if m.numLinks > 2 then linked := linked.push (path, m, 2)
     stamp := stamp ++ s!"{descr.relPath} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec}\n"
     if hashFiles then
-      let .ok h ← (FilePath.mk (path.toString ++ ".hash")).metadata.toBaseIO | return none
-      if h.numLinks > 1 then linked := linked.push (FilePath.mk (path.toString ++ ".hash"), h, 1)
+      let hashPath := FilePath.mk (path.toString ++ ".hash")
+      let .ok h ← hashPath.metadata.toBaseIO | return none
+      if h.numLinks > 1 then linked := linked.push (hashPath, h, 1)
       stamp := stamp ++ s!"{descr.relPath}.hash {h.device} {h.inode} {h.byteSize} {h.modified.sec} \
         {h.modified.nsec} {h.statusChanged.sec} {h.statusChanged.nsec}\n"
     files := files.push (descr, path, m)

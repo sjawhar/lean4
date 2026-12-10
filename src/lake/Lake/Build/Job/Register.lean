@@ -94,7 +94,8 @@ Stray I/O, logs, and errors produced by `x` will be wrapped into the job.
   [OptDataKind α] (caption : String) (x : FetchM (Job α)) (optional := false)
 : FetchM (Job α) := do
   let job ← ensureJob x
-  noteRegistered {job with caption, optional}.toOpaque
+  let job := {job with caption, optional}
+  noteRegistered job.toOpaque
   registerJob caption job optional
 
 /--

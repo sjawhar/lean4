@@ -794,7 +794,7 @@ public builtin_initialize remoteStatHook : IO.Ref (Option (BuildKey → (RemoteS
 
 /-- The key on top of the job's call stack, if any: the key whose function the job continues. -/
 @[inline] public def topKey : JobM (Option BuildKey) :=
-  JobM.ofFn fun _ _ stack _ _ s => return .ok stack.head? s
+  return (← getCallStack).head?
 
 /-- Applies `f` to the build's `remoteStats` (`stats`): the one writer of a job's statistics, which the reuse of a kept
 key calls again. -/
@@ -1225,7 +1225,7 @@ public def nativeArtifact? (file : FilePath) : BaseIO (Option NativeArtifact) :=
   nativeArtifacts.atomically ((·.find? file) <$> get)
 
 /-- The trace file of the native artifact at `file`, as `buildArtifactUnlessUpToDate` names it. -/
-def nativeTraceFile (file : FilePath) : FilePath :=
+public def nativeTraceFile (file : FilePath) : FilePath :=
   FilePath.mk (file.toString ++ ".trace")
 
 /-- Ends a promotion of the native artifact `a`, whose file now holds the service's output `art` with the service's

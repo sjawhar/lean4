@@ -138,14 +138,17 @@ log's path and a test's hold of the watch, which change no build's result. -/
 public def builtinIgnored : Array String :=
   #["PI_TOOL_CALL_ID", "_", "OLDPWD", "PWD", "SHLVL", "LAKE_RESIDENT_WATCH_LOG", "LAKE_RESIDENT_WATCH_DRAIN_HOLD"]
 
+/-- The names of a `LAKE_RESIDENT_ENV_IGNORE` value `list`: comma-separated, trimmed, the empty ones left out. -/
+public def envIgnoreNames (list : String) : Array String :=
+  (list.splitOn ",").foldl (init := #[]) fun names name =>
+    let name := name.trimAscii.toString
+    if name.isEmpty then names else names.push name
+
 /-- The variables that the key leaves out: `builtinIgnored` and those `LAKE_RESIDENT_ENV_IGNORE` names. -/
-public def ignoredVars (env : Array (String × String)) : Array String := Id.run do
-  let mut names := builtinIgnored
-  if let some (_, list) := env.find? (·.1 == "LAKE_RESIDENT_ENV_IGNORE") then
-    for name in list.splitOn "," do
-      let name := name.trimAscii.toString
-      unless name.isEmpty do names := names.push name
-  return names
+public def ignoredVars (env : Array (String × String)) : Array String :=
+  match env.find? (·.1 == "LAKE_RESIDENT_ENV_IGNORE") with
+  | some (_, list) => builtinIgnored ++ envIgnoreNames list
+  | none => builtinIgnored
 
 /-- What a resident process and its clients must share, but for the workspace and the Lake build. -/
 public structure Key where

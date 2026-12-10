@@ -69,15 +69,31 @@ structure Run where
   /-- Where an old process handed the build over before its load (`configImport`): its imports then. -/
   handoverImports? : Option Nat := none
 
+/-- The fields of a resident build's `exit` frame that its line gives. -/
+structure ExitFields where
+  reloaded : Bool := false
+  configImports : Nat := 0
+  missedHandover : Bool := false
+  peakKiB? : Option Nat := none
+  watch : WatchLine := {}
+
+/-- The line's fields of the `exit` frame `json`. -/
+def ExitFields.ofJson (json : Json) : ExitFields where
+  reloaded := (json.getObjValAs? Bool "reloaded").toOption.getD false
+  configImports := (json.getObjValAs? Nat "configImports").toOption.getD 0
+  missedHandover := (json.getObjValAs? Bool "missedHandover").toOption.getD false
+  peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
+  watch := WatchLine.ofJson json
+
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
-    (newProcess reloaded : Bool := false) (configImports : Nat := 0) (missedHandover := false)
-    (peakKiB? : Option Nat := none) (watch : WatchLine := {}) : BaseIO Unit := do
+    (newProcess : Bool := false) (fields : ExitFields := {}) : BaseIO Unit := do
   let ms := (← IO.monoMsNow) - r.started
   appendLogLine (r.settings.logFile r.dir?) <| LogLine.toJson {
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
-    reason?, newProcess, reloaded, configImports, handoverImports? := r.handoverImports?, missedHandover
-    peakKiB?, watch, exit, ms
+    reason?, newProcess, reloaded := fields.reloaded, configImports := fields.configImports
+    handoverImports? := r.handoverImports?, missedHandover := fields.missedHandover, peakKiB? := fields.peakKiB?
+    watch := fields.watch, exit, ms
   }
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
@@ -552,12 +568,7 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
     else if type == Frame.exit then
       let json := (parsePayload? payload).getD Json.null
       let status := (json.getObjValAs? Nat "exit").toOption.getD 1
-      let reloaded := (json.getObjValAs? Bool "reloaded").toOption.getD false
-      let configImports := (json.getObjValAs? Nat "configImports").toOption.getD 0
-      let missedHandover := (json.getObjValAs? Bool "missedHandover").toOption.getD false
-      let peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
-      run.write "resident" pid none status newProcess reloaded configImports missedHandover peakKiB?
-        (WatchLine.ofJson json)
+      run.write "resident" pid none status newProcess (ExitFields.ofJson json)
       return .exit status
     else if type == Frame.mismatch then
       let json := (parsePayload? payload).getD Json.null

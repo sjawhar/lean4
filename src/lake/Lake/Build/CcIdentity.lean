@@ -287,6 +287,4 @@ resident process reads at the start of a build whose kept results hold a native 
 it.
 -/
 public def ccIdentity (cc : FilePath) : BaseIO (Option Hash) := do
-  match (← IO.wait (← compilerMemo.task (cc.toString, "c") (computeCompilerHash cc "c"))) with
-  | .ok hash => return some hash
-  | .error _ => return none
+  return (← IO.wait (← compilerMemo.task (cc.toString, "c") (computeCompilerHash cc "c"))).toOption
