@@ -11,7 +11,10 @@
 # What a case asserts about the build's results (its exit, its job lines less their times and its outputs, against the
 # fresh Lake's) fails the case at once. What it asserts about the watch (the line's watch fields, the watch log, the
 # status reply's `watch` and `named`, `lake resident status --place`) is recorded (`WATCH-FAIL:` lines) and fails the
-# case at its end, so that a run shows each of a case's watch assertions and that the rest of the case ran.
+# case at its end, so that a run shows each of a case's watch assertions and that the rest of the case ran. At the first
+# such failure on a build, the case prints that build's state and that of the previous build of its process
+# (`show_failed_build`). The run prints once, at its start, the runner's inotify limits and the inotify instances that
+# the user holds (`inotify:`).
 #
 # With LAKE_RESIDENT=0 (the run with the process off) every build runs with the process off: each line gives
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
@@ -56,8 +59,27 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
   linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild sameOutputFields)
+# inotify_line: one `inotify:` line, the runner's inotify limits (`absent` where a file does not exist) and the inotify
+# instances that the user's processes hold (descriptors whose link is `anon_inode:inotify`, or gVisor's
+# `anon_inode:[inotifyfd:<n>]`)
+inotify_line() {
+  local f v line=inotify: p fd n=0
+  for f in max_user_instances max_user_watches max_queued_events; do
+    v=$(cat "/proc/sys/fs/inotify/$f" 2>/dev/null) || v=absent
+    line+=" $f=$v"
+  done
+  # One `readlink` for each descriptor: given them all at once, the issue pod's readlink (uutils') printed none
+  for p in /proc/[0-9]*; do
+    [ -O "$p" ] || continue
+    for fd in "$p"/fd/*; do
+      case $(readlink "$fd" 2>/dev/null) in anon_inode:inotify | 'anon_inode:[inotifyfd:'*) n=$((n + 1)) ;; esac
+    done
+  done
+  echo "$line user_instances=$n"
+}
 if [ -z "${RESIDENT_WATCH_CASE:-}" ]; then
   ./clean.sh
+  inotify_line
   failed=()
   for c in ${RESIDENT_WATCH_CASES:-${ALL_CASES[*]}}; do
     rc=0
@@ -92,6 +114,8 @@ WB_FIRST=1
 BUILDER=
 WFAILS=()
 WOBJ='{}'
+# The watch log object of each build that `wobj` read, by client pid; the builds whose state a failure printed
+declare -A WOBJS=() SHOWN=()
 declare -A BGS=()
 track_bg() {
   local started
@@ -115,6 +139,7 @@ wfail() {
   resident_on || return 0
   WFAILS+=("$*")
   echo "WATCH-FAIL: $CASE: $*"
+  show_failed_build
 }
 # wexp WHAT GOT WANT: records a failure where GOT is not WANT
 wexp() {
@@ -336,6 +361,27 @@ show_build() {
     echo "client $1: its watch log object: $(jq -c '{watch, named, namedCount, modules}' <<<"$2" 2>/dev/null)"
   fi
 }
+# prev_build PID: the client pid of the build before client PID's that the client log gives the same builder, if any
+prev_build() {
+  [ -f "$RLOG" ] || return 0
+  jq -rs --argjson p "$1" '[.[] | select(.phase != "start")] as $l
+    | ($l | map(.clientPid == $p) | rindex(true)) as $i
+    | if $i == null or $l[$i].builderPid == null then empty
+      else $l[$i].builderPid as $b | [$l[:$i][] | select(.builderPid == $b)] | last | .clientPid // empty end' \
+    "$RLOG" 2>/dev/null || true
+}
+# show_failed_build: once for each build that a watch assertion fails on (client RB_PID), the state of the previous
+# build of its process, where the client log has one, and its own (`show_build`): what started each build, a fallback's
+# reason as `watch`, a new process or a reload
+show_failed_build() {
+  local p=${RB_PID:-} prev
+  if [ -z "$p" ] || [ -n "${SHOWN[$p]:-}" ]; then return 0; fi
+  SHOWN[$p]=1
+  prev=$(prev_build "$p")
+  echo "--- the build of client $p, which a watch assertion fails on; the previous build of its process: ${prev:-none}"
+  if [ -n "$prev" ]; then show_build "$prev" "${WOBJS[$prev]:-}"; fi
+  show_build "$p" "${WOBJS[$p]:-}"
+}
 
 # --- The watch log ---
 
@@ -355,6 +401,7 @@ wobj() {
       WOBJ='{}'
     fi
     WOBJ_FOR=$RB_PID
+    WOBJS[$RB_PID]=$WOBJ
   fi
 }
 # wq FILTER: jq FILTER (raw output) of the last build's watch log object
@@ -948,7 +995,7 @@ case_ancestorRetarget() {
 case_editDuringBuild() {
   enter targets
   warm --
-  local before held_obj
+  local before
   before=$(sha256sum "$(olean T.M)" | cut -d' ' -f1)
   rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
   WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
@@ -965,16 +1012,10 @@ case_editDuringBuild() {
   test_exp "$(sha256sum "$(olean T.M)" | cut -d' ' -f1)" = "$before"
   wtable
   wmod T.M reused
-  held_obj=$WOBJ
   against_fresh -- T
   wmod T.M dirty named
   # The watch's event names the source; a head that drops a build's events leaves it to rule 6's stat (`by: stat`)
   wnamed "$TREE/T/M.lean" watch
-  # On a failure, what started each build: a fallback's reason as `watch`, a new process or a reload
-  if [ ${#WFAILS[@]} -gt 0 ]; then
-    show_build "$held" "$held_obj"
-    show_build "$RB_PID" "$WOBJ"
-  fi
 }
 
 # during_hold COMMAND...: a build of `hold`, which waits once `T.M` is built; COMMAND runs while it waits, as another
