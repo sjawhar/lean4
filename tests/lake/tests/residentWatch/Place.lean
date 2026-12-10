@@ -1,0 +1,190 @@
+import Lean
+
+/-!
+LINUX-2856, rule 4 of the watch ("Placing an event"), on the inotify events of `fixtures/`, captured
+from the kernel as the process reads them (the kit's `writers/events.sh`, under gVisor and under
+runc): the placement function places each event against the plain package in the directory given,
+and this script checks each decision against rule 4. It also feeds it an event of a descriptor
+that is not in the map and an event with no name where one is needed (`unplaced`), and an `EACCES`
+and an `ENOSPC` result of `inotify_add_watch` (`gap`).
+
+`lean --run Place.lean <fixtures> <tree>`, in `lake env`, calls `Lake.Resident.placeEvents`, whose
+arguments are the workspace root, the watch descriptor-to-directory map, the bytes of the events,
+and failed watch additions (directory and errno). It returns one decision per event, then per
+failed addition. This is the library entry point to the watch's event decoder and placement
+function; it is looked up by name so that this test still elaborates before the watch exists.
+A decision is `names <unit> ...` (`module:<module>` for a module's own unit, `key:<key>` for
+another unit, by `Lake.BuildKey.toString`), `nothing <class>` (a class of rule 4 that names
+nothing), or `fallback <reason>` (`overflow`, `unplaced`, `gap`).
+-/
+
+open System Lean
+
+namespace Place
+
+def IN_MODIFY : UInt32 := 0x2
+def IN_ATTRIB : UInt32 := 0x4
+def IN_CLOSE_WRITE : UInt32 := 0x8
+def IN_MOVED_TO : UInt32 := 0x80
+def IN_CREATE : UInt32 := 0x100
+def IN_DELETE : UInt32 := 0x200
+def IN_Q_OVERFLOW : UInt32 := 0x4000
+def IN_ISDIR : UInt32 := 0x40000000
+
+def has (mask bit : UInt32) : Bool := mask &&& bit != 0
+
+structure Event where
+  wd : Int
+  mask : UInt32
+  name : String
+
+def u32At (bs : ByteArray) (i : Nat) : UInt32 :=
+  bs[i]!.toUInt32 ||| (bs[i + 1]!.toUInt32 <<< 8) ||| (bs[i + 2]!.toUInt32 <<< 16) ||| (bs[i + 3]!.toUInt32 <<< 24)
+
+def wdOf (w : UInt32) : Int :=
+  if w ≥ 0x80000000 then (w.toNat : Int) - 0x100000000 else w.toNat
+
+/-- The events of the bytes of the descriptor's reads: each a 16-byte header, then its padded name. -/
+partial def events (bs : ByteArray) (i : Nat := 0) (acc : Array Event := #[]) : Array Event :=
+  if i + 16 > bs.size then acc else
+  let len := (u32At bs (i + 12)).toNat
+  let raw := bs.extract (i + 16) (i + 16 + len)
+  let upTo := (List.range raw.size).find? (raw[·]! == 0) |>.getD raw.size
+  let name := (String.fromUTF8? (raw.extract 0 upTo)).getD "?"
+  events bs (i + 16 + len) (acc.push { wd := wdOf (u32At bs i), mask := u32At bs (i + 4), name })
+
+def le32 (n : UInt32) : ByteArray :=
+  ⟨#[n.toUInt8, (n >>> 8).toUInt8, (n >>> 16).toUInt8, (n >>> 24).toUInt8]⟩
+
+def eventBytes (wd : Int) (mask : UInt32) (name : String) : ByteArray :=
+  let raw := if name.isEmpty then ByteArray.empty else name.toUTF8 ++ ⟨#[0]⟩
+  let raw := raw ++ ⟨Array.replicate ((16 - raw.size % 16) % 16) 0⟩
+  let w : UInt32 := if wd < 0 then (wd + 0x100000000).toNat.toUInt32 else wd.toNat.toUInt32
+  le32 w ++ le32 mask ++ le32 0 ++ le32 raw.size.toUInt32 ++ raw
+
+/-- What rule 4 gives for an event: the units it must name (`module:<m>`, or `*<suffix>` for a key that ends with
+it), that it names nothing, a fallback, or no constraint. -/
+inductive Want where
+  | names (units : List String)
+  | nothing
+  | fallback (reason : String)
+  | any
+
+def Want.ok (want : Want) (decision : String) : Bool :=
+  let words := decision.splitOn " "
+  match want with
+  | .names units =>
+    words.head? == some "names" && units.all fun u =>
+      if u.startsWith "*" then words.any (·.endsWith (String.mk (u.toList.drop 1))) else words.contains u
+  | .nothing => words.head? == some "nothing"
+  | .fallback reason => words == ["fallback", reason]
+  | .any => true
+
+def Want.describe : Want → String
+  | .names units => s!"names {" ".intercalate units}"
+  | .nothing => "nothing <class>"
+  | .fallback reason => s!"fallback {reason}"
+  | .any => "any"
+
+/-- Rule 4 on the plain package (library `W` with the globs `W.*`, `Warn`) for an event in the directory `rel`
+(relative to the tree) on `name`. -/
+def want (rel : String) (e : Event) : Want :=
+  let change := has e.mask IN_MODIFY || has e.mask IN_ATTRIB || has e.mask IN_CLOSE_WRITE || has e.mask IN_MOVED_TO
+  if e.wd == -1 && has e.mask IN_Q_OVERFLOW then .fallback "overflow" else
+  match rel, e.name with
+  | "W", "A.lean" | "W", "B.lean" | "W", "C.lean" =>
+    if change then .names [s!"module:W.{String.mk (e.name.toList.take (e.name.length - 5))}"] else .any
+  | "W", "New.lean" => .names ["*W:modules"]
+  | "W", "Old.lean" => if has e.mask IN_DELETE then .names ["*W:modules", "module:W.Old"] else .any
+  | "W", "Sub" | "W", "Fresh" => if has e.mask IN_ISDIR then .names ["*W:modules"] else .any
+  | "W", ".C.tmp" => .nothing
+  | "W/Sub", "D.lean" => .names ["*W:modules", "module:W.Sub.D"]
+  | "W/Fresh", "E.lean" => .names ["*W:modules"]
+  | ".lake/build/lib/lean/W", "A.olean" => if change then .names ["module:W.A"] else .any
+  | "", "notes.txt" => .nothing
+  | _, _ => .any
+
+def check (fails : IO.Ref (Array String)) (ok : Bool) (message : String) : IO Unit := do
+  unless ok do
+    IO.println s!"FAIL: placeFixtures: {message}"
+    fails.modify (·.push message)
+
+/-- The watches of a fixture's decoded `.jsonl` (`writers/probe.py`): each `watch` row's descriptor and directory. -/
+def watches (text : String) : Array (Int × String) := Id.run do
+  let mut out := #[]
+  for line in text.splitOn "\n" do
+    let .ok j := Json.parse line | continue
+    match j.getObjValAs? String "kind" with
+    | .ok "watch" => pure ()
+    | _ => continue
+    let (.ok wd, .ok path) := (j.getObjValAs? Int "wd", j.getObjValAs? String "path") | continue
+    out := out.push (wd, path)
+  return out
+
+/-- The library entry point to the event decoder and placement function, including failed watch additions. -/
+abbrev Placer := String → Array (Int × String) → ByteArray → Array (String × Nat) → IO (Array String)
+
+private unsafe def evalUnsafe (env : Environment) : IO Placer :=
+  IO.ofExcept <| env.evalConst Placer {} `Lake.Resident.placeEvents (checkMeta := false)
+
+@[implemented_by evalUnsafe]
+opaque evalPlacer (env : Environment) : IO Placer
+
+def place (placer : Option Placer) (tree : FilePath) (bytes : ByteArray)
+    (ws : Array (Int × String)) (errors : Array (String × Nat)) : IO (Option (Array String)) := do
+  let some f := placer | return none
+  return some (← f tree.toString ws bytes errors)
+
+end Place
+
+open Place in
+def main (args : List String) : IO UInt32 := do
+  let [fixtures, tree] := args | throw <| IO.userError "usage: lean --run Place.lean <fixtures> <tree>"
+  let fixtures : FilePath := fixtures
+  let tree : FilePath ← IO.FS.realPath tree
+  let fails : IO.Ref (Array String) ← IO.mkRef #[]
+  let env ← importModules #[{ module := `Lake }, { module := `Lake.CLI.Main }] {}
+  let placer ← if env.contains `Lake.Resident.placeEvents then some <$> evalPlacer env else pure none
+  check fails placer.isSome "Lake.Resident.placeEvents is missing"
+  for label in ["gvisor", "runc"] do
+    let bin := fixtures / s!"events-{label}.bin"
+    let jsonl := fixtures / s!"events-{label}.jsonl"
+    check fails ((← bin.pathExists) && (← jsonl.pathExists)) s!"{label}: no fixture {bin} with its .jsonl"
+    unless (← bin.pathExists) && (← jsonl.pathExists) do continue
+    let ws := watches (← IO.FS.readFile jsonl)
+    if ws.isEmpty then
+      check fails false s!"{label}: the fixture has no watch"
+      continue
+    let root := ws[0]!.2
+    -- Each watch's directory, relative to the capture's root, put under the tree
+    let rel (path : String) : String := String.mk ((path.toList.drop root.length).dropWhile (· == '/'))
+    let mapped := ws.map fun (wd, path) =>
+      let r := rel path
+      (wd, if r.isEmpty then tree.toString else (tree / r).toString)
+    let bytes ← IO.FS.readBinFile bin
+    let evs := events bytes
+    check fails (!evs.isEmpty) s!"{label}: the fixture holds no event"
+    match ← place placer tree bytes mapped #[] with
+    | none => check fails false s!"{label}: no placement function"
+    | some lines =>
+      check fails (lines.size == evs.size) s!"{label}: {lines.size} decisions for {evs.size} events"
+      for e in evs, line in lines do
+        let dir := (ws.find? (·.1 == e.wd)).map (rel ·.2) |>.getD "?"
+        let w := want dir e
+        let decision := line
+        check fails (w.ok decision) s!"{label}: {dir}/{e.name} (mask {e.mask}): want {w.describe}, got {decision}"
+  -- An event of a descriptor not in the map, and an event with no name where rule 4 needs one
+  let bytes := eventBytes 999 IN_MODIFY "A.lean" ++ eventBytes 2 IN_CREATE ""
+  let ws := #[(1, tree.toString), (2, (tree / "W").toString)]
+  let errors := #[((tree / "W").toString, 13), ((tree / ".lake" / "build").toString, 28)]
+  match ← place placer tree bytes ws errors with
+  | none => check fails false "synthetic: no placement function"
+  | some decisions =>
+    check fails (decisions.size == 4) s!"synthetic: {decisions.size} decisions for 2 events and 2 failed watches"
+    check fails (decisions[0]? == some "fallback unplaced") s!"an event of a descriptor not in the map: {decisions[0]?}"
+    check fails (decisions[1]? == some "fallback unplaced") s!"an event with no name: {decisions[1]?}"
+    check fails (decisions[2]? == some "fallback gap") s!"inotify_add_watch EACCES: {decisions[2]?}"
+    check fails (decisions[3]? == some "fallback gap") s!"inotify_add_watch ENOSPC: {decisions[3]?}"
+  let n := (← fails.get).size
+  IO.println s!"placeFixtures: {n} failures"
+  return if n == 0 then 0 else 1

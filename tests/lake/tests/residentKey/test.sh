@@ -632,6 +632,36 @@ case_fetchedLakefile() {
   same_output
 }
 
+# leanDep's lakefile gets another import after a build that kept the workspace, its configuration `.olean` left in
+# place: the check takes the key from the header, not from the imports of that stale `.olean`, finds it not cached and
+# hands the build over. The dependency's imports array is then no longer the root's, so the fresh process imports both
+# and ends after the build, as in `newArray`.
+case_headerChanged() {
+  local olean
+  enter headerChanged
+  dep_info
+  first -- depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  import_fields 1 null
+  build -- depInfo
+  want_exit 0
+  same_builder
+  # The configuration `.olean` of the one Lean dependency (the root's is `.lake/config/0`; tomlDep's is TOML)
+  olean=(.lake/config/[1-9]*/lakefile.olean)
+  test_exp "${#olean[@]}" = 1
+  test_exp -f "${olean[0]}"
+  printf 'module\nimport Lake\nimport Lean.Data.Json\nopen Lake DSL\n\npublic section\n\npackage leanDep where\n  description := "%s"\n' \
+    two > leanDep/lakefile.lean.new
+  mv leanDep/lakefile.lean.new leanDep/lakefile.lean
+  test_exp -f "${olean[0]}"
+  against_fresh -- depInfo
+  both_exit 0
+  handed_over 2
+  same_output
+  same_value depInfo 'two one'
+  if resident_on; then poll 5 not_running "$OLD_BUILDER" || fail "resident $OLD_BUILDER survived two imports by 5 s"; fi
+}
+
 # A `module` root beside leanDep's lakefile, which is no `module`: two imports arrays. Each build starts a fresh
 # process, whose first load imports both as a fresh Lake does and which ends after the build. The build's peak sits
 # beside a fresh Lake's for the same tree: `peakKiB` is the resident process's own `VmHWM` at its `exit` frame, and
@@ -854,7 +884,7 @@ run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
   loadInputs-packageOverrides loadInputs-lakeConfig loadInputs-packagesFile loadInputs-packagesOption \
   loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv secondImport newArray fetchedLakefile \
-  twoArrays \
+  headerChanged twoArrays \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
   formatMismatch optionChange reconfigure offSetting

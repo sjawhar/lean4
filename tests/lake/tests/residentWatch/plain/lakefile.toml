@@ -1,0 +1,9 @@
+name = "watch"
+defaultTargets = ["W", "Warn"]
+
+[[lean_lib]]
+name = "W"
+globs = ["W.*"]
+
+[[lean_lib]]
+name = "Warn"

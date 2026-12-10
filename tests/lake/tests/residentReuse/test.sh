@@ -58,6 +58,8 @@ new_case() {
   # A separate local cache for every case prevents a previous case repairing removed outputs.
   export LAKE_CACHE_DIR=$CASE_DIR/cache
   SERVICE=0
+  # The S1 cases, which assert that no result is kept, set the watch off (S12's setting) on all their commands
+  unset LAKE_RESIDENT_WATCH
 }
 
 prime() {
@@ -185,6 +187,7 @@ release_held() {
 }
 
 new_case noChange
+export LAKE_RESIDENT_WATCH=0
 # The second build's job lines and outputs are a fresh Lake's (compare.py)
 prime P
 compare_build 0 P
@@ -193,6 +196,7 @@ want_exit 0
 compare_build 0 countProbe
 
 new_case everyBuildRuns
+export LAKE_RESIDENT_WATCH=0
 # A custom target and a library facet run at each build: the second build in the process appends their lines again,
 # as the reference's second build, in a new process, does
 prime P runTarget P:runFacet
@@ -294,6 +298,7 @@ compare_build 0 --rehash P
 test_cmd cmp "$CASE_DIR/original.hash" "$hash_file"
 
 new_case serviceLog
+export LAKE_RESIDENT_WATCH=0
 SERVICE=1
 SYSROOT=$("$LAKE" env printenv LEAN_SYSROOT)
 prime P
@@ -303,6 +308,7 @@ prime P
 compare_build 0 P
 
 new_case statusZero
+export LAKE_RESIDENT_WATCH=0
 # Once the process has freed what a build held, after that build's `exit` frame, it holds no job and no store of its
 # builds. While a build holds a finished module at its barrier, status answers at once with both counts above 0; once
 # that build has ended and the process's record reads idle again, it answers 0.
@@ -323,6 +329,7 @@ fi
 status_zero "$LIVE"
 
 new_case statusReadOnly
+export LAKE_RESIDENT_WATCH=0
 # Status is read-only. While a build waits at its barrier, repeated queries, one with other build-only values in its
 # environment, answer without the build's turn, write no line to the client log, and neither restart nor re-key the
 # process. Queries between builds do not postpone the idle exit.
