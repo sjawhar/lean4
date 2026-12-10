@@ -1239,15 +1239,17 @@ private def reachedByRefs (env : Environment) (s : State) (roots : NameSet) (tar
     unless complete do break
   return reached
 
-/-- `rows` with the `extScopes` rows of `modules`, in their order, appended to each `(extension, namespace)` key it
-holds: a module adds `(module, digest)` from its first row for the key. One pass over `modules`, whatever the number of
-keys; a reader of a key records `readClosureDigest` of the key's rows. `modules` names each module once. -/
-def addScopeRows {α : Type} (modules : Array (Name × α)) (extScopes : α → Array (Name × Name × Digest))
-    (rows : Std.HashMap (Name × Name) (Array (Name × Digest))) : Std.HashMap (Name × Name) (Array (Name × Digest)) :=
+/-- `rows` with the rows of `modules` (`rowsOf`, keyed by `row`), in their order, appended to each key it holds: a
+module adds `(module, digest)` from its first row for the key. One pass over `modules`, whatever the number of keys; a
+reader of a key records `readClosureDigest` of the key's rows. `modules` names each module once. -/
+@[specialize] def addKeyedRows {α β κ : Type} [BEq κ] [Hashable κ] (modules : Array (Name × α))
+    (rowsOf : α → Array β) (row : β → κ × Digest) (rows : Std.HashMap κ (Array (Name × Digest))) :
+    Std.HashMap κ (Array (Name × Digest)) :=
   if rows.isEmpty then rows else
   modules.foldl (init := rows) fun rows (m, a) =>
-    (extScopes a).foldl (init := rows) fun rows (e, n, d) =>
-      rows.modify (e, n) fun ms => if ms.back?.any (·.1 == m) then ms else ms.push (m, d)
+    (rowsOf a).foldl (init := rows) fun rows r =>
+      let (k, d) := row r
+      rows.modify k fun ms => if ms.back?.any (·.1 == m) then ms else ms.push (m, d)
 
 /-- The digests of the reads in `reads`, the snapshot `writeUsage` took after exporters, deferred-value forcing and
 module serialization. All probes here are unrecorded: they do not turn the writer's own bookkeeping into a module's
@@ -1312,24 +1314,17 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     let some d := importedAt? i | out := { out with complete := false }; continue
     let digest := (d.extMods.find? (·.1 == extName)).map (·.2) |>.getD absentEntryDigest
     out := { out with readModules := out.readModules.push (extName, m, digest) }
-  -- Maps each key of `keys` to `(module, digest)` from the first row for it in each module of `imported` that has
-  -- one, in `imported` order: one pass over `imported`, as in `addScopeRows`.
-  let rowsByKey (keys : Array Name) (rows : ImportReadDigests → Array (Name × Digest)) :
-      Std.HashMap Name (Array (Name × Digest)) :=
-    if keys.isEmpty then {} else
-    imported.foldl (init := keys.foldl (fun acc k => acc.insert k #[]) {}) fun acc (m, ds) =>
-      (rows ds).foldl (init := acc) fun acc (k, d) =>
-        acc.modify k fun ms => if ms.back?.any (·.1 == m) then ms else ms.push (m, d)
-  let stateRows := rowsByKey reads.states (·.extMods)
+  let stateRows := addKeyedRows imported (·.extMods) id <| reads.states.foldl (fun rows k => rows.insert k #[]) {}
   for extName in reads.states do
     out := { out with readStates := out.readStates.push (extName,
       readClosureDigest (stateRows.getD extName #[])) }
   let readScopes := reads.scopes
-  let scopeRows := addScopeRows imported (·.extScopes) <| readScopes.foldl (fun rows k => rows.insert k #[]) {}
+  let scopeRows := addKeyedRows imported (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
+    readScopes.foldl (fun rows k => rows.insert k #[]) {}
   for (extName, ns) in readScopes do
     out := { out with readScopes := out.readScopes.push (extName, ns,
       readClosureDigest (scopeRows.getD (extName, ns) #[])) }
-  let instRows := rowsByKey reads.instances (·.extInsts)
+  let instRows := addKeyedRows imported (·.extInsts) id <| reads.instances.foldl (fun rows k => rows.insert k #[]) {}
   for cls in reads.instances do
     out := { out with readInstances := out.readInstances.push (cls,
       readClosureDigest (instRows.getD cls #[])) }

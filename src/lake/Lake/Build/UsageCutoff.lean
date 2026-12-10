@@ -2280,19 +2280,21 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       unless (digest (current.map fun (m, imp) =>
           (m, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
         return .compile "it read every imported declaration, and a module of its closure changed"
-    let closure (select : UsageImport → Option ModuleUsage.Digest) :=
-      digest <| current.filterMap fun (m, imp) => (m, ·) <$> select imp
+    let stateRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
+      usage.readStates.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
     for (ext, recorded) in usage.readStates do
-      let now := closure fun imp => (imp.extMods.find? (·.1 == ext)).map (·.2)
+      let now := digest (stateRows.getD ext #[])
       unless now.vouchedEq recorded do
         return .compile s!"the {ext} entries of its closure changed"
-    let scopeRows := ModuleUsage.addScopeRows current (·.extScopes) <|
+    let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
       usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
     for (ext, ns, recorded) in usage.readScopes do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
         return .compile s!"the {ext} entries of namespace {ns} in its closure changed"
+    let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
+      usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
     for (cls, recorded) in usage.readInstances do
-      let now := closure fun imp => (imp.extInsts.find? (·.1 == cls)).map (·.2)
+      let now := digest (instRows.getD cls #[])
       unless now.vouchedEq recorded do
         return .compile s!"the instances of {cls} in its closure changed"
   readImports hashes importArts <| ← usage.used.filterMapM fun (m, _) => do
