@@ -3734,8 +3734,18 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             | none =>
               match s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
               | true, some record, some descrs =>
-                let arts := (mod.outputArtifacts descrs (fun _ => 0) (some record)).1
-                pure {arts with ltar? := ← mod.verifiedLocalLtar?}
+                let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
+                -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
+                let mut hashes : Std.TreeMap String Hash := {}
+                for (descr, file) in files do
+                  unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
+                let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
+                  (hashes := hashes)
+                -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
+                pure {arts with
+                  usepack? := saved.usepack?, usage? := saved.usage?
+                  resolved? := saved.resolved?, usekey? := saved.usekey?
+                  keptFrom? := savedTrace.keptFrom?}
               | _, _, _ => computeLocalArtifacts
           if let some record := remote? then
             mod.registerServiceReplay s record (pure presetup) (arts? := some arts)

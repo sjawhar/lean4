@@ -187,15 +187,15 @@ files_match "$W/seed" "$tree" T.A:c
   test_exp -f "$tree/.lake/build/ir/T/B.c"
 )
 
-# An eager replay must rehash changed C bytes before deciding whether its object is current.
-(
-  export LAKE_REMOTE_EXEC_LAZY=0 LAKE_ARTIFACT_CACHE=false
-  new_chain eager-rehash
-  tree="$W/eager-rehash"
+# An eager and a lazy replay must each rehash changed C bytes before deciding whether its object is current.
+rehash_case() (
+  local name=$1 tree=$W/$1
+  export LAKE_REMOTE_EXEC_LAZY=$2 LAKE_ARTIFACT_CACHE=false
+  new_chain "$name"
   c="$tree/.lake/build/ir/T/A.c"
   obj="$c.o.export"
-  service_at eager-rehash-seed "$tree" build +T.A:c.o.export
-  test_cmd cp "$obj" "$W/eager-rehash-original.o"
+  service_at "$name-seed" "$tree" build +T.A:c.o.export
+  test_cmd cp "$obj" "$W/$name-original.o"
   # Replace the read-only output. Keep its timestamp so only the changed bytes can invalidate the object.
   test_cmd cp "$c" "$c.edited"
   test_cmd chmod u+w "$c.edited"
@@ -204,12 +204,14 @@ files_match "$W/seed" "$tree" T.A:c
   test_cmd mv "$c.edited" "$c"
   # Force a local C compile so that promotion cannot overwrite the edited C.
   FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local \
-    service_at eager-rehash-read "$tree" build --rehash +T.A:c.o.export
-  test_cmd_eq 'local-cache T.A' remote_results eager-rehash-read
+    service_at "$name-read" "$tree" build --rehash +T.A:c.o.export
+  test_cmd_eq 'local-cache T.A' remote_results "$name-read"
   test_exp -f "$obj"
-  test_cmd_fails cmp -s "$obj" "$W/eager-rehash-original.o"
+  test_cmd_fails cmp -s "$obj" "$W/$name-original.o"
   match_text 'int lake_rehash_probe = 1;' "$c"
 )
+rehash_case eager-rehash 0
+rehash_case lazy-rehash 1
 
 # A disabled artifact cache cannot supply hashes for a service result with no live trace.
 (
