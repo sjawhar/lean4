@@ -4,7 +4,7 @@ source ../common.sh
 source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
-source ../remoteExec/restore.sh
+source "$HERE/../remoteExec/restore.sh"
 
 # A module of a library that precompiles its modules, restored from the shared Lake cache in service mode: the native
 # action that compiles its C file takes the restored `.c` by path, and the service gets no request for the module.

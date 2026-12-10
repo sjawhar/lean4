@@ -4,7 +4,7 @@ source ../common.sh
 source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
-source ../remoteExec/restore.sh
+source "$HERE/../remoteExec/restore.sh"
 use_base_lake
 
 # In service mode with LAKE_REMOTE_CACHE set, Lake restores a module that the shared Lake cache holds, with the plain

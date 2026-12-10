@@ -948,8 +948,8 @@ remote cache is not read (see `getArtifactsUsingCache?`).
 : JobM (Option (CacheHit α)) := do
   if let some a ← getArtifactsUsingTrace? inputHash savedTrace pkg then
     let fromArchive := savedTrace.fromArchive
-    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive,
-      fromRemoteRestore := savedTrace.fromRemoteCache}
+    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?,
+      fromRemoteRestore := savedTrace.fromRemoteCache, fromArchive}
   getArtifactsUsingCache? inputHash pkg target srcHash? remoteRead
 
 /-- **For internal use only.** -/
