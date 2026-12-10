@@ -454,7 +454,8 @@ commit_origin() {
   git -C origin -c user.name=test -c user.email=test@example.com commit -qam "$1"
 }
 
-# --update loads again at each build that gives it: each takes the newest commit of the required branch.
+# --update loads again at each build that gives it: each takes the newest commit of the required branch. Such a load can
+# fetch lakefiles that the process never read, so the process hands each such build to a fresh one (`handed_over`).
 case_loadInputs-update() {
   local dep text
   enter loadInputs-update
@@ -466,7 +467,7 @@ case_loadInputs-update() {
     commit_origin "$text"
     against_fresh -- --update observe
     both_exit 0
-    same_builder
+    handed_over 1
     test_exp "$(git -C "$FRESH/.lake/packages/gitDep" rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
     test_exp "$(git -C "$dep" rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
   done
@@ -487,6 +488,180 @@ case_loadInputs-lakeEnv() {
   same_builder
   test_exp "$(git -C "$FRESH/.lake/packages/gitDep" remote get-url origin)" = "$PWD/mirror"
   test_exp "$(git -C "$dep" remote get-url origin)" = "$PWD/mirror"
+}
+
+# The configuration import ("Lifetime (S2)"): a process that has imported Lake's configuration environment hands a build
+# whose load could import it again to a fresh process before the load (a `mismatch` frame with part `configImport`), as
+# an import after a process's first copies every `.olean` that it reads; a process whose load imported twice ends after
+# its build, whose `exit` frame gives its peak resident size (`peakKiB`). Each case reads the log line's import fields.
+# import_fields IMPORTS HANDOVER: the last build's line gives `configImports` IMPORTS (any where empty),
+# `handoverImports` HANDOVER (null: no handover, with `handover` null; else `handover` configImport) and
+# `missedHandover` false, with the process on
+import_fields() {
+  local want=configImport
+  resident_on || return 0
+  if [ -n "$1" ]; then test_exp "$(rfield "$RB_PID" configImports)" = "$1"; fi
+  test_exp "$(rfield "$RB_PID" handoverImports)" = "$2"
+  if [ "$2" = null ]; then want=null; fi
+  test_exp "$(rfield "$RB_PID" handover)" = "$want"
+  test_exp "$(rfield "$RB_PID" missedHandover)" = false
+}
+# handed_over [IMPORTS]: the case's process handed the last build over (`handoverImports` 1) to a fresh process, which
+# imported IMPORTS times (any where none is given); OLD_BUILDER becomes the fresh process
+handed_over() {
+  new_builder
+  import_fields "${1:-}" 1
+  OLD_BUILDER=$(builder_of "$RB_PID")
+}
+# same_output: the case's build printed what the fresh build printed, less job times and the fresh tree's path
+same_output() {
+  test_exp "$(sed -E 's/ \([0-9.]+m?s\)//' "$RB_OUT")" = \
+    "$(sed -E -e "s|$FRESH|$PWD|g" -e 's/ \([0-9.]+m?s\)//' "$FRESH_OUT")"
+}
+# path_build DIR [ARGS]: against_fresh with LEAN_PATH=$PWD/DIR, which the key ignores here; both exit 0
+path_build() {
+  local dir=$PWD/$1
+  shift
+  against_fresh LAKE_RESIDENT_ENV_IGNORE=LEAN_PATH "LEAN_PATH=$dir" -- "$@"
+  both_exit 0
+}
+# plain_dep DIR DESCRIPTION: a lakefile of package leanDep in DIR that is no `module`: its `import Lake` is exported,
+# which gives another imports array than a `module` lakefile's (`src/Lean/Elab/Import.lean:38`)
+plain_dep() {
+  printf 'import Lake\nopen Lake DSL\n\npackage leanDep where\n  description := "%s"\n' "$2" > "$1/lakefile.lean.new"
+  mv "$1/lakefile.lean.new" "$1/lakefile.lean"
+}
+
+# Changes of the search path alone (the `importIdentity` of the same imports); the target searchPath writes the loaded
+# workspace's LEAN_PATH.
+case_secondImport() {
+  enter secondImport
+  cat >> lakefile.lean <<'EOF'
+
+target searchPath pkg : Unit := Job.async do
+  IO.FS.writeFile (pkg.dir / "searchPath") <| ", ".intercalate <|
+    (← getWorkspace).lakeEnv.initLeanPath.map (·.toString)
+EOF
+  printf 'name = "residentKey"\n[[lean_lib]]\nname = "P"\n' > noLeanConfig.toml
+  mkdir path-1 path-2 path-3
+  first LAKE_RESIDENT_ENV_IGNORE=LEAN_PATH "LEAN_PATH=$PWD/path-1" -- searchPath
+  test_exp "$(cat searchPath)" = "$PWD/path-1"
+  import_fields 1 null
+  path_build path-2 searchPath
+  handed_over 1
+  same_output
+  same_value searchPath "$PWD/path-2"
+  # -R elaborates both lakefiles again under the same identity, with no import
+  path_build path-2 -R searchPath
+  same_builder
+  import_fields 1 null
+  same_value searchPath "$PWD/path-2"
+  path_build path-1 searchPath
+  handed_over 1
+  same_output
+  same_value searchPath "$PWD/path-1"
+  # A TOML root that requires nothing imports nothing: the same process, which drops path-1's environment
+  path_build path-3 -f noLeanConfig.toml P
+  same_builder
+  import_fields 1 null
+  path_build path-1 searchPath
+  handed_over 1
+  same_output
+  same_value searchPath "$PWD/path-1"
+}
+
+# leanDep's lakefile gains `module` after a build that kept the workspace: its imports array is no longer the root's.
+# The fresh process imports both arrays and ends after the build, and so does the next build's.
+case_newArray() {
+  enter newArray
+  dep_info
+  sed -e '/^module$/d' -e '/^public section$/d' lakefile.lean > lakefile.lean.new
+  mv lakefile.lean.new lakefile.lean
+  plain_dep leanDep one
+  first -- depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  import_fields 1 null
+  build -- depInfo
+  want_exit 0
+  same_builder
+  describe leanDep two
+  against_fresh -- depInfo
+  both_exit 0
+  handed_over 2
+  same_output
+  same_value depInfo 'two one'
+  if resident_on; then poll 5 not_running "$OLD_BUILDER" || fail "resident $OLD_BUILDER survived two imports by 5 s"; fi
+  against_fresh -- depInfo
+  both_exit 0
+  new_builder
+  import_fields 2 null
+  same_value depInfo 'two one'
+}
+
+# Loads that can read a lakefile that the process never read: `--update`; a package of the manifest with no directory,
+# which the load clones; `-f` naming a TOML root that requires leanDep under another search path; and
+# `.lake/package-overrides.json` loading leanDep from a lakefile that is no `module`.
+case_fetchedLakefile() {
+  enter fetchedLakefile
+  make_git_dep resident
+  printf 'name = "residentKey"\n[[require]]\nname = "leanDep"\npath = "leanDep"\n[[lean_lib]]\nname = "P"\n' \
+    > depRoot.toml
+  cp -r leanDep leanDepPlain
+  plain_dep leanDepPlain plain
+  mkdir path-1 path-2
+  first LAKE_RESIDENT_ENV_IGNORE=LEAN_PATH "LEAN_PATH=$PWD/path-1" -- observe
+  import_fields 1 null
+  commit_origin two
+  path_build path-1 --update observe
+  handed_over
+  same_output
+  test_exp "$(git -C "$FRESH/.lake/packages/gitDep" rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
+  test_exp "$(git -C .lake/packages/gitDep rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
+  rm -rf .lake/packages/gitDep
+  path_build path-1 observe
+  handed_over
+  same_output
+  test_exp -d .lake/packages/gitDep
+  path_build path-2 -f depRoot.toml P
+  handed_over
+  same_output
+  # Under path-2, whose environment of `import Lake` the process holds: only the overridden lakefile is new
+  override_lean_dep | sed 's|leanDepAlt|leanDepPlain|' > .lake/package-overrides.json
+  path_build path-2 observe
+  handed_over
+  same_output
+}
+
+# A `module` root beside leanDep's lakefile, which is no `module`: two imports arrays. Each build starts a fresh
+# process, whose first load imports both as a fresh Lake does and which ends after the build. The build's peak sits
+# beside a fresh Lake's for the same tree: `peakKiB` is the resident process's own `VmHWM` at its `exit` frame, and
+# `peak_kib` gives `ru_maxrss` of `wait4` for the fresh `lake`, which also counts the children that it waited for.
+case_twoArrays() {
+  local peak
+  enter twoArrays
+  dep_info
+  plain_dep leanDep plain
+  peak=$(mktemp "$RBUILDS/peak.XXXXXX")
+  for _ in 1 2 3; do
+    FRESH=$WORK/$CASE-fresh
+    rm -rf "$FRESH"
+    cp -a . "$FRESH"
+    build -- depInfo
+    want_exit 0
+    expect_resident "$RB_PID"
+    test_exp "$(cat depInfo)" = 'plain one'
+    (cd "$FRESH" && LAKE_RESIDENT=0 peak_kib "$peak" "$LAKE" build depInfo > fresh.out 2>&1) ||
+      { cat "$FRESH/fresh.out"; fail "the fresh build of twoArrays failed"; }
+    test_exp "$(cat "$FRESH/depInfo")" = 'plain one'
+    if resident_on; then
+      test_exp "$(rfield "$RB_PID" newProcess)" = true
+      import_fields 2 null
+      poll 5 not_running "$(builder_of "$RB_PID")" || fail "resident $(builder_of "$RB_PID") survived two imports"
+      echo "twoArrays peak: peakKiB $(rfield "$RB_PID" peakKiB) (VmHWM of the resident process), fresh Lake" \
+        "ru_maxrss $(cat "$peak") KiB (the fresh lake and the children it waited for)"
+      test_exp "$(rfield "$RB_PID" peakKiB)" -le $(($(cat "$peak") + $(cat "$peak") / 4))
+    fi
+  done
 }
 
 git_check() {
@@ -678,7 +853,8 @@ copy_lake "$WORK/lake-b"
 run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
   loadInputs-packageOverrides loadInputs-lakeConfig loadInputs-packagesFile loadInputs-packagesOption \
-  loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv \
+  loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv secondImport newArray fetchedLakefile \
+  twoArrays \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
   formatMismatch optionChange reconfigure offSetting

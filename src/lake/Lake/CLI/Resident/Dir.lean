@@ -630,6 +630,14 @@ public structure LogLine where
   reason? : Option String
   newProcess : Bool := false
   reloaded : Bool := false
+  /-- The process's imports of Lake's configuration environment in its life, after this build. -/
+  configImports : Nat := 0
+  /-- Where an old process handed this build over before its load (`configImport`): its imports. -/
+  handoverImports? : Option Nat := none
+  /-- Whether this build's load imported again, which the process's check should have handed over. -/
+  missedHandover : Bool := false
+  /-- The process's `VmHWM` at the build's `exit` frame, in KiB, where the process ends after the build. -/
+  peakKiB? : Option Nat := none
   exit : Nat
   ms : Nat
 
@@ -640,6 +648,10 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("builderPid", Lean.toJson l.builderPid),
     ("reason", Lean.toJson l.reason?),
     ("newProcess", Lean.toJson l.newProcess), ("reloaded", Lean.toJson l.reloaded),
+    ("configImports", Lean.toJson l.configImports),
+    ("handover", Lean.toJson (l.handoverImports?.map fun _ => "configImport")),
+    ("handoverImports", Lean.toJson l.handoverImports?), ("missedHandover", Lean.toJson l.missedHandover),
+    ("peakKiB", Lean.toJson l.peakKiB?),
     ("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)
   ]
 

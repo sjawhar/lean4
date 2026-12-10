@@ -623,3 +623,16 @@ resident_end() {
   done < "$RTRACK/ids"
   return 0
 }
+
+# peak_kib FILE CMD [ARG ...]: runs CMD, writes to FILE the peak resident size of CMD and of the children that it
+# waited for (`ru_maxrss` of `wait4`, in KiB), and exits with CMD's status
+peak_kib() {
+  "${PYTHON:-python3}" -c 'import os, sys
+pid = os.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+_, status, usage = os.wait4(pid, 0)
+with open(sys.argv[1], "w") as f:
+    f.write(f"{usage.ru_maxrss}\n")
+sys.exit(os.waitstatus_to_exitcode(status))' "$@"
+}

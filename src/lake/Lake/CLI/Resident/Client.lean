@@ -66,14 +66,18 @@ structure Run where
   pid : Nat
   workspace : String
   args : List String
+  /-- Where an old process handed the build over before its load (`configImport`): its imports then. -/
+  handoverImports? : Option Nat := none
 
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
-    (newProcess reloaded : Bool := false) : BaseIO Unit := do
+    (newProcess reloaded : Bool := false) (configImports : Nat := 0) (missedHandover := false)
+    (peakKiB? : Option Nat := none) : BaseIO Unit := do
   let ms := (← IO.monoMsNow) - r.started
   appendLogLine (r.settings.logFile r.dir?) <| LogLine.toJson {
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
-    reason?, newProcess, reloaded, exit, ms
+    reason?, newProcess, reloaded, configImports, handoverImports? := r.handoverImports?, missedHandover
+    peakKiB?, exit, ms
   }
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
@@ -523,8 +527,9 @@ def nextFrame (conn : Conn) : IO (Option (UInt8 × ByteArray)) :=
 inductive Ended
   /-- The `exit` frame. -/
   | exit (status : Nat)
-  /-- The process refused the build after its `hello`: it is to exit. -/
-  | mismatch
+  /-- The process refused the build after its `hello`: it is to exit. Where its load could import
+  Lake's configuration environment again (part `configImport`), its imports then. -/
+  | mismatch (configImports? : Option Nat)
   /-- The connection ended with no `exit`: the process died, with the status its shell recorded. -/
   | died (status : Nat)
 
@@ -548,10 +553,16 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
       let json := (parsePayload? payload).getD Json.null
       let status := (json.getObjValAs? Nat "exit").toOption.getD 1
       let reloaded := (json.getObjValAs? Bool "reloaded").toOption.getD false
-      run.write "resident" pid none status newProcess reloaded
+      let configImports := (json.getObjValAs? Nat "configImports").toOption.getD 0
+      let missedHandover := (json.getObjValAs? Bool "missedHandover").toOption.getD false
+      let peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
+      run.write "resident" pid none status newProcess reloaded configImports missedHandover peakKiB?
       return .exit status
     else if type == Frame.mismatch then
-      return .mismatch
+      let json := (parsePayload? payload).getD Json.null
+      if (json.getObjValAs? String "part").toOption == some "configImport" then
+        return .mismatch (some ((json.getObjValAs? Nat "configImports").toOption.getD 0))
+      return .mismatch none
     else
       break
   let status := (← waitExitStatus pfx 2000).getD 1
@@ -585,7 +596,7 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
   unless settings.on do return ← run.buildHere "off" buildHere
   if (← IO.getEnv "LAKE_RESIDENT_SERVER").isSome then return ← run.buildHere "inside-resident" buildHere
   let .ok opts := opts? | run.buildHere "unreachable" buildHere
-  let run := {run with
+  let mut run := {run with
     dir? := ← resolveDir settings.dir, startTime? := (← procInfo? run.pid).map (·.startTime)}
   for _ in [0:3] do
     match ← (connect settings opts run).toBaseIO with
@@ -601,7 +612,11 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
       | .ok (.died status) =>
         reraise run.pid status
         return status.toUInt32
-      | .ok .mismatch | .error _ =>
+      | .ok (.mismatch configImports?) =>
+        -- A process whose load could import again hands the build over: a fresh process runs it
+        if let some n := configImports? then run := {run with handoverImports? := some n}
+        discard <| waitGone pid startTime 60000
+      | .error _ =>
         -- The process exits once it has no client: search again
         discard <| waitGone pid startTime 60000
   run.buildHere "unreachable" buildHere

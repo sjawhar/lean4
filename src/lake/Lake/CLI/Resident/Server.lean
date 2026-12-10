@@ -29,6 +29,11 @@ import Lake.Util.Git
 import Lake.Util.IO
 import Lake.Util.Sha256
 import Lake.Config.InstallPath
+import Lake.Config.Defaults
+import Lake.Load.Manifest
+import Lake.Load.Toml
+import Init.Data.String.Legacy
+import Init.Data.String.Search
 import Std.Internal.UV.Signal
 import Std.Internal.UV.System
 import Std.Sync.Mutex
@@ -143,6 +148,9 @@ structure Server where
   kept : IO.Ref (Option Kept)
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
+  /-- Set where this build's load imported Lake's configuration environment again, which
+  `importsAgain` should have handed over (`beforeImportEnv`). -/
+  missedHandover : IO.Ref Bool
   driver : Driver
   /-- The process's own standard error, which no client's build writes to. -/
   stderr : IO.FS.Stream
@@ -254,9 +262,9 @@ def BuildRequest.fromJson? (j : Json) : Except String BuildRequest := do
     stderrTty := (j.getObjValAs? Bool "stderrTty").toOption.getD false
   }
 
-/-- The `mismatch` frame that names `part`, the part of a `hello` that differs. -/
-def Server.mismatch (st : Server) (part : String) : ByteArray :=
-  jsonFrame Frame.mismatch (Json.mkObj [("part", Json.str part), ("pid", toJson st.pid)])
+/-- The `mismatch` frame that names `part`, the part of a `hello` that differs, with `fields`. -/
+def Server.mismatch (st : Server) (part : String) (fields : List (String × Json) := []) : ByteArray :=
+  jsonFrame Frame.mismatch (Json.mkObj ([("part", Json.str part), ("pid", toJson st.pid)] ++ fields))
 
 /-- What a client asks for in its `hello`. -/
 inductive Greeting where
@@ -538,6 +546,92 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
     st.held.atomically (modify fun h => {h with stores := h.stores.push store})
   return some {req, cancelTk, alive, buf, out, err}
 
+/-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel`: `rel` where it
+has an extension, else `rel` with `.lean`, else with `.toml`; `none` where there is none. -/
+def resolveConfig? (dir rel : FilePath) : BaseIO (Option FilePath) := do
+  let file := dir / rel
+  let files := if file.extension.isSome then [file] else [file.addExtension "lean", file.addExtension "toml"]
+  files.findM? (·.pathExists)
+
+/-- The packages that the TOML configuration file `file` of the package in `dir` requires; `none` where
+it cannot be read or parsed. -/
+def tomlRequires? (lakeEnv : Lake.Env) (wsDir dir file : FilePath) : BaseIO (Option (Array Name)) := do
+  let (config?, _) ← (loadTomlConfig {lakeEnv, wsDir, pkgDir := dir, relConfigFile := file, configFile := file}).run? {}
+  return config?.map (·.depConfigs.map (·.name))
+
+/-- The directory of the package of `entry`, as `PackageEntry.materialize` makes it. -/
+def entryDir (wsDir relPkgsDir : FilePath) (entry : PackageEntry) : FilePath :=
+  match entry.src with
+  | .path dir copy => if copy then wsDir / relPkgsDir / entry.dirName else wsDir / dir
+  | .git (subDir? := subDir?) .. =>
+    let gitDir := wsDir / relPkgsDir / entry.dirName
+    match subDir? with
+    | some subDir => gitDir / subDir
+    | none => gitDir
+
+/--
+Whether this build's load could import Lake's configuration environment again, in a process that has
+imported it (`importEnvMisses`): the import would copy the imported files, so the build goes to a
+fresh process instead (`serveBuild`). The check lists the configuration files that the load would read
+from the inputs that the load reads, with no import: the root that it loads (`-f`), and each package
+that the root requires, which the root's `lake-manifest.json`, `.lake/package-overrides.json` and the
+`--packages` files locate, in the order that `Workspace.materializeDeps` reads them. A TOML
+configuration names its requirements; a Lean one is elaborated to give them, so it may require each
+package that those files name. The load could import again where, under the build's search path, a
+`lakefile.lean`'s key is not in `importEnvCache` (`configImportCached`), where a package's directory
+is missing (the load clones it), where one of those inputs cannot be read or parsed, or with
+`--update`. A process that keeps no workspace could.
+-/
+def Server.importsAgain (st : Server) (check : LoadCheck) : IO Bool := do
+  if check.kept?.isSome || (← importEnvMissCount) == 0 then return false
+  let some opts := check.opts? | return false
+  let some k ← st.kept.get | return true
+  if opts.updateDeps then return true
+  -- The load's search path, which `loadWorkspaceRoot` sets again
+  searchPathRef.set opts.lakeEnv.leanSearchPath
+  let wsDir := opts.wsDir
+  let some root ← resolveConfig? wsDir (opts.configFile?.getD defaultConfigFile) | return true
+  let .ok (some manifest) ← (Manifest.load? (wsDir / defaultManifestFile)).toBaseIO | return true
+  let mut entries := mkNameMap PackageEntry
+  let mut names : Array Name := #[]
+  let mut sources := #[manifest.packages]
+  for file in #[k.ws.packageOverridesFile] ++ opts.packagesFiles do
+    let .ok more ← (Manifest.tryLoadEntries file).toBaseIO | return true
+    sources := sources.push more
+  for source in sources do
+    for entry in source do
+      entries := entries.insert entry.name entry
+      names := names.push entry.name
+  let relPkgsDir := manifest.packagesDir?.getD k.ws.relPkgsDir
+  let mut configs : Array (FilePath × FilePath) := #[(wsDir, root)]
+  let mut seen : NameSet := {}
+  let mut i := 0
+  while i < configs.size do
+    let (dir, file) := configs[i]!
+    i := i + 1
+    let mut required := names
+    if file.extension == some "lean" then
+      unless ← configImportCached file do return true
+    else
+      let some toml ← tomlRequires? opts.lakeEnv wsDir dir file | return true
+      required := toml
+    for name in required do
+      if seen.contains name then continue
+      seen := seen.insert name
+      let some entry := entries.find? name | return true
+      let pkgDir := entryDir wsDir relPkgsDir entry
+      unless ← pkgDir.isDir do return true
+      let some config ← resolveConfig? pkgDir entry.configFile | return true
+      configs := configs.push (pkgDir, config)
+  return false
+
+/-- Ends a load: drops the imported environments that the next load must not reuse, and, once the
+process has imported, has a later import record that `importsAgain` missed it (`missedHandover`). -/
+def Server.endLoad (st : Server) : BaseIO Unit := do
+  -- The next load imports again a lakefile's imports other than Lean's and Lake's
+  forgetWorkspaceImportEnvs
+  if (← importEnvMissCount) > 0 then beforeImportEnv.set (st.missedHandover.set true)
+
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
 it. Returns the exit code of `lake` and whether the build loaded the workspace. -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
@@ -549,8 +643,7 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
         for warning in warnings do logWarning warning
         return ws
       st.kept.set none
-      -- The next load imports again a lakefile's imports other than Lean's and Lake's
-      let ws ← tryFinally (loadWorkspace config) forgetWorkspaceImportEnvs
+      let ws ← tryFinally (loadWorkspace config) st.endLoad
       loaded.set true
       if let some opts := check.opts? then st.keep ws opts
       return ws
@@ -652,9 +745,18 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   conn.send <| jsonFrame Frame.status <| Json.mkObj [
     ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)]
 
+/-- This process's peak resident size (`VmHWM` of `/proc/self/status`), in KiB. -/
+def selfPeakKiB? : BaseIO (Option Nat) := do
+  let .ok text ← (IO.FS.readFile "/proc/self/status").toBaseIO | return none
+  for line in text.splitOn "\n" do
+    if line.startsWith "VmHWM:" then
+      return ((line.splitOn " ").filter (!·.isEmpty))[1]?.bind (·.toNat?)
+  return none
+
 /-- From the build's end through the write of the `exit` frame: the build's status is the exit code
 that it called an exit with (`exitBuild`), else that of `lake`. The build's output goes out, then the
-process moves to `freeing` (`markFreeing`), then the frame; `handle` frees what the build held after it. -/
+process moves to `freeing` (`markFreeing`), then the frame; `handle` frees what the build held after it.
+Where the process ends after the build (`serveBuild`), the frame gives its peak resident size. -/
 def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.Error (UInt32 × Bool)) : IO Unit := do
   let exited ← buildExit.get
   buildExit.set .process
@@ -669,10 +771,17 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
   h.buf.flush (close := true)
   st.markFreeing
   if ← h.alive.get then
-    conn.send <| jsonFrame Frame.exit <| Json.mkObj [
-      ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
+    let configImports ← importEnvMissCount
+    let peak? ← if configImports > 1 then selfPeakKiB? else pure none
+    conn.send <| jsonFrame Frame.exit <| Json.mkObj <| [
+      ("exit", toJson status.toNat), ("reloaded", toJson reloaded),
+      ("configImports", toJson configImports), ("missedHandover", toJson (← st.missedHandover.get))] ++
+      (peak?.map fun peak => ("peakKiB", toJson peak)).toList
 
-/-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`). -/
+/-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`), or up to a
+`mismatch` frame where a change ends the process first, or where the build's load could import Lake's
+configuration environment again (`importsAgain`, part `configImport`): the client then sends the build
+to a fresh process. -/
 def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
   -- No build runs on stores that an earlier build's `endBuild` could not empty
   unless (← st.held.atomically get).stores.isEmpty do
@@ -684,11 +793,19 @@ def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
     conn.send (st.mismatch part)
     st.status.atomically (modify fun s => {s with exitRequested := true})
     return
-  let result ← (show IO (UInt32 × Bool) from do
-    let check ← st.loadInputs h.req.args
-    let check ← gitChecks check
-    st.runBuild h check).toBaseIO
+  st.missedHandover.set false
+  let check ← (do gitChecks (← st.loadInputs h.req.args)).toBaseIO
+  if let .ok check := check then
+    if ← st.importsAgain check then
+      h.buf.flush (close := true)
+      conn.send (st.mismatch "configImport" [("configImports", toJson (← importEnvMissCount))])
+      st.status.atomically (modify fun s => {s with exitRequested := true})
+      return
+  let result ← (show IO (UInt32 × Bool) from do st.runBuild h (← IO.ofExcept check)).toBaseIO
   st.reply conn h result
+  -- A load that imported twice, a first load's two imports arrays or a missed handover: the process
+  -- holds no copy of the imported files past this build
+  if (← importEnvMissCount) > 1 then st.status.atomically (modify fun s => {s with exitRequested := true})
 
 /-- Ends the service of a connection. -/
 def Server.leave (st : Server) : BaseIO Unit :=
@@ -797,8 +914,8 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
-    watched := ← IO.mkRef #[], driver, stderr := ← IO.getStderr, memorySettings, memory, lockHandle
-    signalHandler
+    watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, driver, stderr := ← IO.getStderr
+    memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord .idle now

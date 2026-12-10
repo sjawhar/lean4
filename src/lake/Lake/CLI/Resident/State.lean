@@ -112,9 +112,13 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.nameExt, extension),
   (`Lake.dirExt, extension),
   (`Lake.optsExt, extension),
-  (`Lake.importEnvCache, .kept "the imported environments of Lean's and Lake's own modules, which do \
-    not change while the process runs; the process drops any other after each load \
-    (`forgetWorkspaceImportEnvs`)"),
+  (`Lake.importEnvCache, .kept "the imported environments of Lean's and Lake's own modules under the \
+    current search path, which do not change while the process runs; the process drops any other after \
+    each load (`forgetWorkspaceImportEnvs`)"),
+  (`Lake.importEnvMisses, .kept "the process's imports of Lake's configuration environment over its \
+    life (`configImports`): the process ends after a build that makes it pass one (`Server.serveBuild`)"),
+  (`Lake.beforeImportEnv, .kept "set once the process has finished a load that imported: a later import \
+    records that the check before the load missed it (`Server.importsAgain`, `missedHandover`)"),
   (`Lake.buildSlots, .reset),
   (`Lake.lentSlotWaits, .reset),
   (`Lake.CacheToken.cached, .reset),

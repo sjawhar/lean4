@@ -38,6 +38,20 @@ Cache for the imported header environment of Lake configuration files, by the im
 builtin_initialize importEnvCache :
   IO.Ref (Std.HashMap (Array Import × String) Environment) ← IO.mkRef {}
 
+/--
+The imports that `importModulesUsingCache` has made in this process, its cache's misses. Each after
+the first copies every `.olean` that it reads (about 1.2 GB for `import Lake`): the first's mappings
+hold the files' base addresses, and Lake never frees an import's regions.
+-/
+builtin_initialize importEnvMisses : IO.Ref Nat ← IO.mkRef 0
+
+/--
+Runs before each import of `importModulesUsingCache`. The resident Lake process sets it once it has
+finished a load that imported: the check before its loads should have handed over a build that
+imports again (`Lake.Resident.Server.importsAgain`), so this records that it missed one.
+-/
+public builtin_initialize beforeImportEnv : IO.Ref (BaseIO Unit) ← IO.mkRef (pure ())
+
 /-- The search path, and the identity of each import's `.olean` in it. -/
 def importIdentity (imports : Array Import) : BaseIO String := do
   let mut id := toString (← searchPathRef.get)
@@ -56,18 +70,44 @@ public def importModulesUsingCache
   if let some env := (← importEnvCache.get)[key]? then
     return env
 
+  let before ← beforeImportEnv.get
+  before
   unsafe enableInitializersExecution  -- needed for `loadExts`
+  importEnvMisses.modify (· + 1)
   let env ← importModules (loadExts := true) imports opts trustLevel
   importEnvCache.modify (·.insert key env)
   return env
 
+/-- The imports that `importModulesUsingCache` has made in this process (`importEnvMisses`). -/
+public def importEnvMissCount : BaseIO Nat :=
+  importEnvMisses.get
+
 /--
-Drops the cached environments of imports beyond Lean's and Lake's own modules (`coreImports`). The
-resident Lake process keeps none of them from one load to the next: such a module can change between
-its builds, as Lean's and Lake's cannot while it runs.
+Whether the load of the Lean configuration file `configFile` would find its imported environment in
+`importEnvCache` under the current search path: the key of `importModulesUsingCache`, from the file's
+header, with no import. A file that cannot be read or whose header does not parse has none.
 -/
-public def forgetWorkspaceImportEnvs : BaseIO Unit :=
-  importEnvCache.modify (·.filter fun (imports, _) _ => coreImports imports)
+public def configImportCached (configFile : FilePath) : BaseIO Bool := do
+  let .ok input ← (IO.FS.readFile configFile).toBaseIO | return false
+  let inputCtx := Parser.mkInputContext input configFile.toString
+  let .ok (header, _, messages) ← (Parser.parseHeader inputCtx).toBaseIO | return false
+  if messages.hasErrors then return false
+  let imports := Elab.headerToImports header
+  return (← importEnvCache.get).contains (imports, ← importIdentity imports)
+
+/--
+Drops the cached environments of imports beyond Lean's and Lake's own modules (`coreImports`), and
+those whose `importIdentity` is no longer current, as after a change of the search path. The
+resident Lake process keeps none of the former from one load to the next: such a module can change
+between its builds, as Lean's and Lake's cannot while it runs.
+-/
+public def forgetWorkspaceImportEnvs : BaseIO Unit := do
+  let mut kept : Std.HashMap (Array Import × String) Environment := {}
+  for ((imports, identity), env) in (← importEnvCache.get) do
+    if coreImports imports then
+      if identity == (← importIdentity imports) then
+        kept := kept.insert (imports, identity) env
+  importEnvCache.set kept
 
 /-- Like `Lean.Elab.processHeader`, but using `importEnvCache`. -/
 -- TODO: Update to incorporate the module system
