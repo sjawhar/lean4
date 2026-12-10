@@ -1312,19 +1312,27 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     let some d := importedAt? i | out := { out with complete := false }; continue
     let digest := (d.extMods.find? (·.1 == extName)).map (·.2) |>.getD absentEntryDigest
     out := { out with readModules := out.readModules.push (extName, m, digest) }
-  let closure (select : ImportReadDigests → Option Digest) : Digest :=
-    readClosureDigest <| imported.filterMap fun (m, ds) => (m, ·) <$> select ds
+  -- Maps each key of `keys` to `(module, digest)` from the first row for it in each module of `imported` that has
+  -- one, in `imported` order: one pass over `imported`, as in `addScopeRows`.
+  let rowsByKey (keys : Array Name) (rows : ImportReadDigests → Array (Name × Digest)) :
+      Std.HashMap Name (Array (Name × Digest)) :=
+    if keys.isEmpty then {} else
+    imported.foldl (init := keys.foldl (fun acc k => acc.insert k #[]) {}) fun acc (m, ds) =>
+      (rows ds).foldl (init := acc) fun acc (k, d) =>
+        acc.modify k fun ms => if ms.back?.any (·.1 == m) then ms else ms.push (m, d)
+  let stateRows := rowsByKey reads.states (·.extMods)
   for extName in reads.states do
     out := { out with readStates := out.readStates.push (extName,
-      closure fun ds => (ds.extMods.find? (·.1 == extName)).map (·.2)) }
+      readClosureDigest (stateRows.getD extName #[])) }
   let readScopes := reads.scopes
   let scopeRows := addScopeRows imported (·.extScopes) <| readScopes.foldl (fun rows k => rows.insert k #[]) {}
   for (extName, ns) in readScopes do
     out := { out with readScopes := out.readScopes.push (extName, ns,
       readClosureDigest (scopeRows.getD (extName, ns) #[])) }
+  let instRows := rowsByKey reads.instances (·.extInsts)
   for cls in reads.instances do
     out := { out with readInstances := out.readInstances.push (cls,
-      closure fun ds => (ds.extInsts.find? (·.1 == cls)).map (·.2)) }
+      readClosureDigest (instRows.getD cls #[])) }
   for m in reads.headers do
     let some i := env.getModuleIdx? m | continue
     unless s.hasEntries i do continue

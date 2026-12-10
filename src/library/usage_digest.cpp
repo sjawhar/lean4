@@ -299,10 +299,18 @@ public:
 /* Hash the representation that ordinary module compaction preserves, never an inferred Lean
 type. In particular, Expr.Data is ordinary constructor scalar storage here. */
 class object_digester {
+    /* An object under way, whose children `next - 1` down to 0 are still to enter. */
+    struct frame {
+        object * o;
+        size_t   next;
+        bool     memo;  // whether `o`'s digest goes into `m_done`
+    };
     /* Also holds the digests of the boxed scalars of at least `small_scalars`: a scalar's key is odd, so it never
     equals an object's address. */
     ptr_digest_map m_done;
-    std::vector<object *> m_todo;
+    std::vector<frame> m_stack;
+    /* The digests of the entered children of the objects of `m_stack`, each object's last child lowest. */
+    std::vector<digest> m_vals;
     static constexpr size_t small_scalars = 256;
     /* `m_small[v]`, the digest of the boxed scalar `v`, is set once bit `v` of `m_small_known` is. */
     digest   m_small[small_scalars];
@@ -331,74 +339,113 @@ class object_digester {
         m_done.insert(o, r);
         return r;
     }
-    digest get(object * o) {
-        if (lean_is_scalar(o)) return scalar_digest(o);
-        return *m_done.find(o);
+    /* Child `i` of `o`, an object that `enter` gave children. */
+    static object * child(object * o, size_t i) {
+        unsigned tag = lean_ptr_tag(o);
+        if (tag <= LeanMaxCtorTag) return lean_ctor_get(o, static_cast<unsigned>(i));
+        if (tag == LeanArray) return lean_array_cptr(o)[i];
+        return deferred_value(o);
     }
-    void push(object * o) {
-        if (o && !lean_is_scalar(o) && !m_done.find(o)) m_todo.push_back(o);
+    /* Starts the digest of `o`, which is not a scalar: pushes it on `m_vals` if known, else pushes a frame for `o`,
+    forcing a deferred value. False, with both stacks cleared, if `o` is a reference. */
+    bool enter(object * o) {
+        if (o == nullptr) {  // in no Lean value; hashes as the zero digest
+            m_vals.push_back(digest{});
+            return true;
+        }
+        // A count of exactly one (-1 when multi-threaded) means that only the parent we came from reaches `o`.
+        int rc = lean_internal_get_rc(o);
+        bool memo = rc != 1 && rc != -1;
+        if (memo) {
+            if (digest const * d = m_done.find(o)) {
+                m_vals.push_back(*d);
+                return true;
+            }
+        }
+        unsigned tag = lean_ptr_tag(o);
+        if (tag == LeanRef) {
+            m_stack.clear();
+            m_vals.clear();
+            return false;
+        }
+        size_t n = 0;
+        if (tag <= LeanMaxCtorTag) n = lean_ctor_num_objs(o);
+        else if (tag == LeanArray) n = lean_array_size(o);
+        else if (tag == LeanThunk || tag == LeanTask || tag == LeanPromise) n = deferred_value(o) != nullptr;
+        m_stack.push_back(frame{o, n, memo});
+        return true;
+    }
+    /* The digest of `o`, whose entered children's digests end `m_vals`; pops those. */
+    digest node_digest(object * o) {
+        size_t top = m_vals.size();
+        // Field order reads `m_vals` downwards: children were entered last first.
+        auto child_digest = [&](object * c) { return lean_is_scalar(c) ? scalar_digest(c) : m_vals[--top]; };
+        unsigned tag = lean_ptr_tag(o);
+        hasher h(51);
+        h.u64(tag);
+        if (tag <= LeanMaxCtorTag) {
+            unsigned n = lean_ctor_num_objs(o);
+            h.u64(n);
+            for (unsigned i = 0; i < n; ++i) h.dig(child_digest(lean_ctor_get(o, i)));
+            size_t prefix = sizeof(lean_ctor_object) + n * sizeof(void *);
+            size_t scalars = lean_object_data_byte_size(o) - prefix;
+            h.str(reinterpret_cast<char const *>(lean_ctor_scalar_cptr(o)), scalars);
+        } else {
+            switch (tag) {
+            case LeanArray:
+                h.u64(lean_array_size(o));
+                for (size_t i = 0; i < lean_array_size(o); ++i) h.dig(child_digest(lean_array_cptr(o)[i]));
+                break;
+            case LeanScalarArray:
+                h.u64(lean_sarray_elem_size(o)).str(
+                    reinterpret_cast<char const *>(lean_sarray_cptr(o)),
+                    lean_sarray_size(o) * lean_sarray_elem_size(o));
+                break;
+            case LeanString:
+                h.u64(lean_string_len(o)).str(lean_string_cstr(o), lean_string_size(o) - 1);
+                break;
+            case LeanMPZ:
+                h.nat_val(TO_REF(nat, o));
+                break;
+            case LeanThunk: case LeanTask: case LeanPromise: {
+                object * v = deferred_value(o);
+                h.u8(v != nullptr);
+                if (v) h.dig(child_digest(v));
+                break;
+            }
+            default:
+                throw exception("usage digest cannot store a closure or external object");
+            }
+        }
+        m_vals.resize(top);
+        return h.finish();
     }
 public:
     // User-provided, so that `object_digester()` does not zero `m_small`.
     object_digester() {}
     /* False if `root` reaches a reference. The memo outlives a run, failed or not, so one digester can take several
-    roots of one call. */
+    roots of one call. Depth first, each object's children last first, with explicit stacks: terms can nest deeper
+    than the C stack allows. */
     bool run(object * root, digest & result) {
-        push(root);
-        while (!m_todo.empty()) {
-            object * o = m_todo.back();
-            if (m_done.find(o)) { m_todo.pop_back(); continue; }
-            unsigned tag = lean_ptr_tag(o);
-            if (tag == LeanRef) { m_todo.clear(); return false; }
-            size_t pending = m_todo.size();
-            if (tag <= LeanMaxCtorTag) {
-                for (unsigned i = 0; i < lean_ctor_num_objs(o); ++i) push(lean_ctor_get(o, i));
-            } else if (tag == LeanArray) {
-                for (size_t i = 0; i < lean_array_size(o); ++i) push(lean_array_cptr(o)[i]);
-            } else if (tag == LeanThunk || tag == LeanTask || tag == LeanPromise) {
-                push(deferred_value(o));
-            }
-            if (m_todo.size() != pending) continue;
-            hasher h(51);
-            h.u64(tag);
-            if (tag <= LeanMaxCtorTag) {
-                unsigned n = lean_ctor_num_objs(o);
-                h.u64(n);
-                for (unsigned i = 0; i < n; ++i) h.dig(get(lean_ctor_get(o, i)));
-                size_t prefix = sizeof(lean_ctor_object) + n * sizeof(void *);
-                size_t scalars = lean_object_data_byte_size(o) - prefix;
-                h.str(reinterpret_cast<char const *>(lean_ctor_scalar_cptr(o)), scalars);
-            } else {
-                switch (tag) {
-                case LeanArray:
-                    h.u64(lean_array_size(o));
-                    for (size_t i = 0; i < lean_array_size(o); ++i) h.dig(get(lean_array_cptr(o)[i]));
-                    break;
-                case LeanScalarArray:
-                    h.u64(lean_sarray_elem_size(o)).str(
-                        reinterpret_cast<char const *>(lean_sarray_cptr(o)),
-                        lean_sarray_size(o) * lean_sarray_elem_size(o));
-                    break;
-                case LeanString:
-                    h.u64(lean_string_len(o)).str(lean_string_cstr(o), lean_string_size(o) - 1);
-                    break;
-                case LeanMPZ:
-                    h.nat_val(TO_REF(nat, o));
-                    break;
-                case LeanThunk: case LeanTask: case LeanPromise: {
-                    object * v = deferred_value(o);
-                    h.u8(v != nullptr);
-                    if (v) h.dig(get(v));
-                    break;
-                }
-                default:
-                    throw exception("usage digest cannot store a closure or external object");
-                }
-            }
-            m_todo.pop_back();
-            m_done.insert(o, h.finish());
+        if (lean_is_scalar(root)) {
+            result = scalar_digest(root);
+            return true;
         }
-        result = get(root);
+        if (!enter(root)) return false;
+        while (!m_stack.empty()) {
+            frame & f = m_stack.back();
+            if (f.next != 0) {
+                object * c = child(f.o, --f.next);
+                if (!lean_is_scalar(c) && !enter(c)) return false;
+                continue;
+            }
+            digest d = node_digest(f.o);
+            if (f.memo) m_done.insert(f.o, d);
+            m_stack.pop_back();
+            m_vals.push_back(d);
+        }
+        result = m_vals.back();
+        m_vals.pop_back();
         return true;
     }
 };
