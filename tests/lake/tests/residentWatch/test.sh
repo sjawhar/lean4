@@ -49,7 +49,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
-  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild)
+  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild sameOutputFields)
 if [ -z "${RESIDENT_WATCH_CASE:-}" ]; then
   ./clean.sh
   failed=()
@@ -286,14 +286,19 @@ against_fresh() {
   test_cmd env "SAME_REMOTE_LOG=${SVC_LOG:-remote.jsonl}" "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" \
     "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
 }
-# same_output: the case's build printed what the fresh build printed, less job times, each line's job counter
-# (`[i/n]`) and the trees' paths. A fresh Lake numbers a job in the order its monitor sees jobs finish
-# (`Monitor.scanJobs`, `Build/Run.lean`), which the machine's load decides; the process's kept jobs are finished when
-# they are registered, so it numbers them as a fresh Lake whose jobs all finish before the first scan. The final line
-# keeps the job count.
+# job_fields FILE: FILE less each job line's own counter and time. A job line starts with its mark and its counter
+# (`^\S+ \[i/n\]`, the form of the kit's `JOB`); its `[i/n]` follows the mark, and its ` (t)` is the line's last field,
+# printed only where the job had build time (`Build/Run.lean:205-206`). Counter-like or time-like text in a warning or
+# a caption stays. A fresh Lake numbers a job in the order its monitor's scans see jobs finish (`Monitor.scanJobs`),
+# which the machine's load decides; the process's kept jobs are finished when they are registered.
+job_fields() {
+  sed -E -e '/^[^ ]+ \[[0-9]+\/[0-9]+\]/{s/^([^ ]+) \[[0-9]+\/[0-9]+\]/\1/;s/ \([0-9.]+m?s\)$//;}' "$1"
+}
+# same_output: the case's build printed what the fresh build printed, less each job line's counter and time and the
+# trees' paths; the final line keeps the job count
 same_output() {
-  test_exp "$(sed -E -e "s|$CASE_DIR/||g" -e 's/ \([0-9.]+m?s\)//' -e 's/ \[[0-9]+\/[0-9]+\]//' "$RB_OUT")" = \
-    "$(sed -E -e "s|$(dirname "$FRESH_TREE")/||g" -e 's/ \([0-9.]+m?s\)//' -e 's/ \[[0-9]+\/[0-9]+\]//' "$FRESH_OUT")"
+  test_exp "$(job_fields "$RB_OUT" | sed -e "s|$CASE_DIR/||g")" = \
+    "$(job_fields "$FRESH_OUT" | sed -e "s|$(dirname "$FRESH_TREE")/||g")"
 }
 
 # --- The client's line ---
@@ -531,8 +536,8 @@ case_plainHit() {
   wall_reused 5
 }
 
-# The second no-change build prints what a fresh no-change build prints, less the times and each line's job counter,
-# with its replayed warning and its job count.
+# The second no-change build prints what a fresh no-change build prints, less the times and each line's job counter
+# (`job_fields`), with its replayed warning and its job count.
 case_console() {
   enter plain
   warm --
@@ -540,6 +545,32 @@ case_console() {
   same_output
   match_text 'declaration uses `sorry`' "$RB_OUT"
   lw on 5 0
+}
+
+# same_output on fixture outputs: two outputs that differ only in their job lines' counters and times are the same;
+# counter-like or time-like text added to a replayed warning or a caption is a difference. A caption's ` (5ms)` stands
+# mid-caption or on a job line with its own time, since a job line ending in ` (5ms)` with no time reads as its time.
+case_sameOutputFields() {
+  CASE_DIR=$WORK/$CASE
+  FRESH_TREE=$CASE_DIR/fresh-1/tree
+  RB_OUT=$CASE_DIR/resident.out FRESH_OUT=$CASE_DIR/fresh.out
+  mkdir -p "$FRESH_TREE"
+  local warn='warning: Warn.lean:3:8: declaration uses `sorry`' last='Build completed successfully (13 jobs).'
+  printf '%s\n' '⚠ [8/13] Replayed Warn' "$warn" '✔ [9/13] Built W.B (1.2s)' "$last" > "$FRESH_OUT"
+  printf '%s\n' '⚠ [11/13] Replayed Warn' "$warn" '✔ [12/13] Built W.B (91ms)' "$last" > "$RB_OUT"
+  same_output || fail "$CASE: outputs that differ only in their job lines' counters and times differ"
+  local -a changed=(
+    "⚠ [11/13] Replayed Warn|$warn [1/2]|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn|$warn (5ms)|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn [1/2]|$warn|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed (5ms) Warn|$warn|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn|$warn|✔ [12/13] Built W.B (5ms) (91ms)"
+  )
+  local c
+  for c in "${changed[@]}"; do
+    { tr '|' '\n' <<<"$c"; echo "$last"; } > "$RB_OUT"
+    if same_output; then fail "$CASE: an output whose warning or caption gained a counter or a time is the same"; fi
+  done
 }
 
 # The process killed, a source edited, a new process: its first build logs `watch: first` and checks every module.
