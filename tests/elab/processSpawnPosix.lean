@@ -1,8 +1,9 @@
 /-!
 `IO.Process.spawn` goes through `posix_spawn` on Unix (previously `fork` + `exec`). These checks pin down the
 semantics the two implementations must agree on: inherited and private environments with `set`/`unset`
-entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH`, a script
-without a `#!` line, and the failure of a command that cannot be executed.
+entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH` (or of the C
+library's default path where the child has none), a script without a `#!` line, and the failure of a command that
+cannot be executed.
 -/
 
 def run (args : IO.Process.SpawnArgs) : IO String := do
@@ -94,12 +95,14 @@ def writeExecutable (path : System.FilePath) (content : String) : IO Unit := do
   IO.setAccessRights path { user := { read := true, write := true, execution := true } }
 
 /-- A command without a `/` is looked up in the `PATH` that the spawn's `env` sets, as `execvp` in the child
-does, not in the parent's (Unix only). -/
+does, not in the parent's. The command's name is new to this run, so no directory of the parent's `PATH` holds it
+(Unix only). -/
 def childPathTest : IO String := do
   if System.Platform.isWindows then return "ran"
   IO.FS.withTempDir fun dir => do
-    writeExecutable (dir / "lean-spawn-child-path") "#!/bin/sh\necho ran\n"
-    run { cmd := "lean-spawn-child-path", env := #[("PATH", some dir.toString)] }
+    let name := s!"lean-spawn-child-path-{← IO.Process.getPID}-{← IO.rand 0 1000000000}"
+    writeExecutable (dir / name) "#!/bin/sh\necho ran\n"
+    run { cmd := name, env := #[("PATH", some dir.toString)] }
 
 /-- info: "ran" -/
 #guard_msgs in #eval childPathTest
@@ -114,3 +117,17 @@ def noShebangTest : IO String := do
 
 /-- info: "ran" -/
 #guard_msgs in #eval noShebangTest
+
+/-- Where the child's environment has no `PATH`, a command without a `/` is looked up in the C library's default
+path, as `execvp` in the child does, not in the parent's `PATH`. The spawn runs in a second `lean` whose own
+`PATH` is a new directory alone, and its command is `true`, which the default path holds (Unix only). -/
+def defaultPathTest : IO String := do
+  if System.Platform.isWindows then return "0"
+  IO.FS.withTempDir fun dir => do
+    let main := dir / "main.lean"
+    IO.FS.writeFile main
+      "def main : IO Unit := do\n  let out ← IO.Process.output { cmd := \"true\", env := #[(\"PATH\", none)] }\n  IO.print out.exitCode\n"
+    run { cmd := (← IO.appPath).toString, args := #["--run", main.toString], env := #[("PATH", some dir.toString)] }
+
+/-- info: "0" -/
+#guard_msgs in #eval defaultPathTest
