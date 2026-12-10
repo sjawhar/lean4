@@ -54,7 +54,7 @@ use_base_lake() {
   if [ -z "$BASE_LAKE" ] && [ -n "${RESTORE_BASE_LAKE_ARCHIVE:-}" ]; then
     mkdir -p "$W/base-toolchain"
     cp -as "$(lean --print-prefix)/." "$W/base-toolchain/"
-    zstd -dc "$RESTORE_BASE_LAKE_ARCHIVE" | tar -x --unlink-first -C "$W/base-toolchain"
+    zstd -dc "$RESTORE_BASE_LAKE_ARCHIVE" | tar -x -C "$W/base-toolchain"
     BASE_LAKE="$W/base-toolchain/bin/lake"
   fi
   if [ -n "$BASE_LAKE" ]; then
