@@ -20,6 +20,18 @@ import Lake.Config.PushQueue
 import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
+import Lake.Util.Sha256
+import Lake.Version
+public import Lean.Data.Json
+public import Std.Data.HashMap
+public import Std.Data.HashSet
+import Init.Data.String.Search
+import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
+import Init.Data.String.Pattern.String
+import Init.Data.Array.QSort
+import Init.Data.ToString.Macro
+import Init.While
 
 /-! # Build Runner
 
@@ -549,6 +561,462 @@ build leaves it unset.
 public builtin_initialize buildStoreObserver : IO.Ref (Option (IO.Ref BuildStore → BaseIO Unit)) ←
   IO.mkRef none
 
+/-! ## The link record
+
+Every hard link that Lake makes goes through `hardLinkRecorded` (`Util/IO.lean`), which keeps the new name in this
+process's list. At the end of each build, and of each `lake cache` command that links, `flushLinkRecord` appends the
+list to the tree's record under `flock` on `<key>.lock` in the cache's `links/` (`<key>`: the first 32 hexadecimal
+digits of the SHA-256 of the real path of the workspace's root), which is never replaced: the names to `<key>.jsonl`,
+one stamp line for each directory in which the build recorded a name to `<key>.dirs.jsonl`. Each file starts with the
+header `{"v":1,"root":…,"lake":…,"size":…}` (`size`: the file's size after that write). A name's line is
+`{"p":…,"d":…,"i":…,"pd":…,"pi":…,"c":…,"f":…}`, a stamp line `{"dir":…,"d":…,"i":…,"c":…,"f":…,"k":…}`, where `k` is
+the flush at which the directory's chain starts: the carry (`linkCarryCheck`, before the first function that a build
+runs) keeps the `k` of a directory that nobody changed since its latest stamp. Past twice a header's `size` and 1 MiB,
+a flush rewrites both files, the stamps first. The resident Lake process's keep reads the records.
+-/
+
+namespace LinkRecord
+
+/-- The records' directory of the Lake cache at `cacheDir`. -/
+public def recordDir (cacheDir : FilePath) : FilePath :=
+  cacheDir / "links"
+
+/-- The key of the tree whose root is `root` (the first 32 hexadecimal digits of the SHA-256 of its real path), with
+that real path. -/
+public def treeKey (root : FilePath) : IO (String × FilePath) := do
+  let real ← IO.FS.realPath root
+  return (((sha256Bytes real.toString.toUTF8).hex.take 32).toString, real)
+
+public def natOf (j : Json) (k : String) : Option Nat :=
+  (j.getObjValAs? Nat k).toOption
+
+public def strOf (j : Json) (k : String) : Option String :=
+  (j.getObjValAs? String k).toOption
+
+def headerLine (root : FilePath) (size : Nat) : String :=
+  (Json.mkObj [("v", toJson (1 : Nat)), ("root", toJson root.toString), ("lake", toJson versionString),
+    ("size", toJson size)]).compress
+
+/-- The header of a file whose lines after it take `body` bytes, with the file's size after the write. -/
+def withHeader (root : FilePath) (body : Nat) : String := Id.run do
+  let mut size := body
+  for _ in [0:8] do
+    let next := (headerLine root size).utf8ByteSize + 1 + body
+    if next == size then break
+    size := next
+  return headerLine root size
+
+def nameLine (n : LinkName) (f : Nat) : String :=
+  (Json.mkObj [("p", toJson n.path.toString), ("d", toJson n.dev.toNat), ("i", toJson n.ino.toNat),
+    ("pd", toJson n.pdev.toNat), ("pi", toJson n.pino.toNat), ("c", toJson n.ctime), ("f", toJson f)]).compress
+
+def stampLine (dir : String) (d i c f k : Nat) : String :=
+  (Json.mkObj [("dir", toJson dir), ("d", toJson d), ("i", toJson i), ("c", toJson c), ("f", toJson f),
+    ("k", toJson k)]).compress
+
+/-- The lines of `text` that are not empty. -/
+public def textLines (text : String) : Array String :=
+  (text.splitOn "\n").foldl (fun (ls : Array String) l => if l.isEmpty then ls else ls.push l) #[]
+
+def joinLines (ls : Array String) : String :=
+  ls.foldl (fun (s : String) l => s ++ l ++ "\n") ""
+
+/-- The header of a file's lines, where it is the link record's (`v` 1). -/
+public def headerOf (ls : Array String) : Option Json :=
+  ls[0]?.bind (Json.parse · |>.toOption) |>.filter (natOf · "v" == some 1)
+
+/-- The directory of a recorded name. -/
+public def dirOf (p : String) : String :=
+  ((FilePath.mk p).parent.getD "/").toString
+
+/-! The record's lines as `Json.compress` writes them (`nameLine`, `stampLine`: keys in order, numbers with no sign,
+fraction or leading `0`, strings with no escape) are read here without `Json.parse`, and give the values that it
+gives; any other line goes to `Json.parse`. -/
+
+/-- The index after the bytes `lit` where `bs` holds them from `i`. -/
+def litAt (bs : ByteArray) (i : Nat) (lit : ByteArray) : Option Nat := Id.run do
+  if i + lit.size > bs.size then return none
+  for k in [0:lit.size] do
+    if bs.get! (i + k) != lit.get! k then return none
+  return some (i + lit.size)
+
+/-- The natural number that the decimal digits of `bs` from `i` write, and the index after them; none where there is
+no digit or a leading `0`. -/
+def natAt (bs : ByteArray) (i : Nat) : Option (Nat × Nat) := Id.run do
+  let mut j := i
+  let mut n := 0
+  while j < bs.size do
+    let b := bs.get! j
+    unless 48 ≤ b && b ≤ 57 do break
+    n := n * 10 + (b - 48).toNat
+    j := j + 1
+  if j == i || (j > i + 1 && bs.get! i == 48) then return none
+  return some (n, j)
+
+/-- The string whose content starts at `i` in `bs`, with no escape or control character, and the index after its
+closing quote. -/
+def strAt (bs : ByteArray) (i : Nat) : Option (String × Nat) := Id.run do
+  let mut j := i
+  while j < bs.size do
+    let b := bs.get! j
+    if b == 34 then break
+    if b == 92 || b < 32 then return none
+    j := j + 1
+  if j ≥ bs.size then return none
+  return (String.fromUTF8? (bs.extract i j)).map (·, j + 1)
+
+def nameLits : Array ByteArray :=
+  #["{\"c\":", ",\"d\":", ",\"f\":", ",\"i\":", ",\"p\":\"", ",\"pd\":", ",\"pi\":", "}"].map String.toUTF8
+
+def stampLits : Array ByteArray :=
+  #["{\"c\":", ",\"d\":", ",\"dir\":\"", ",\"f\":", ",\"i\":", ",\"k\":", "}"].map String.toUTF8
+
+/-- A name line's `p`, `d`, `i`, `pd`, `pi`, `c` and `f`, where the bytes of `bs` from `lo` to `hi` are such a line
+as `nameLine` writes it. -/
+def nameFields? (bs : ByteArray) (lo hi : Nat) : Option (String × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let i ← litAt bs lo nameLits[0]!
+  let (c, i) ← natAt bs i
+  let i ← litAt bs i nameLits[1]!
+  let (d, i) ← natAt bs i
+  let i ← litAt bs i nameLits[2]!
+  let (f, i) ← natAt bs i
+  let i ← litAt bs i nameLits[3]!
+  let (ino, i) ← natAt bs i
+  let i ← litAt bs i nameLits[4]!
+  let (p, i) ← strAt bs i
+  let i ← litAt bs i nameLits[5]!
+  let (pd, i) ← natAt bs i
+  let i ← litAt bs i nameLits[6]!
+  let (pi, i) ← natAt bs i
+  let i ← litAt bs i nameLits[7]!
+  if i != hi then none
+  return (p, d, ino, pd, pi, c, f)
+
+/-- A stamp line's `dir`, `d`, `i`, `c`, `f` and `k`, where the bytes of `bs` from `lo` to `hi` are such a line as
+`stampLine` writes it. -/
+def stampFields? (bs : ByteArray) (lo hi : Nat) : Option (String × Nat × Nat × Nat × Nat × Nat) := do
+  let i ← litAt bs lo stampLits[0]!
+  let (c, i) ← natAt bs i
+  let i ← litAt bs i stampLits[1]!
+  let (d, i) ← natAt bs i
+  let i ← litAt bs i stampLits[2]!
+  let (dir, i) ← strAt bs i
+  let i ← litAt bs i stampLits[3]!
+  let (f, i) ← natAt bs i
+  let i ← litAt bs i stampLits[4]!
+  let (ino, i) ← natAt bs i
+  let i ← litAt bs i stampLits[5]!
+  let (k, i) ← natAt bs i
+  let i ← litAt bs i stampLits[6]!
+  if i != hi then none
+  return (dir, d, ino, c, f, k)
+
+/-- The bounds of the lines of `bs` that are not empty, as `textLines` splits the text. -/
+public def lineBounds (bs : ByteArray) : Array (Nat × Nat) := Id.run do
+  let mut out : Array (Nat × Nat) := #[]
+  let mut lo := 0
+  for i in [0:bs.size] do
+    if bs.get! i == 10 then
+      if i > lo then out := out.push (lo, i)
+      lo := i + 1
+  if bs.size > lo then out := out.push (lo, bs.size)
+  return out
+
+/-- A name line's `p`, where it has one as a string, with its `d`, `i`, `pd`, `pi`, `c` and `f`, where it has each as a
+natural number: from the bytes of `bs` from `lo` to `hi`, read as `nameFields?` reads them, else by `Json.parse`. -/
+public def nameOf? (bs : ByteArray) (lo hi : Nat) :
+    Option (String × Option (Nat × Nat × Nat × Nat × Nat × Nat)) := Id.run do
+  if let some (p, d, i, pd, pi, c, f) := nameFields? bs lo hi then return some (p, some (d, i, pd, pi, c, f))
+  let some l := String.fromUTF8? (bs.extract lo hi) | return none
+  let some j := (Json.parse l).toOption | return none
+  let some p := strOf j "p" | return none
+  let (some d, some i, some pd, some pi, some c, some f) :=
+    (natOf j "d", natOf j "i", natOf j "pd", natOf j "pi", natOf j "c", natOf j "f") | return some (p, none)
+  return some (p, some (d, i, pd, pi, c, f))
+
+/-- A stamp line's fields, read as `stampFields?` reads them, else by `Json.parse`. -/
+public def stampOf? (l : String) : Option (String × Nat × Nat × Nat × Nat × Nat) := Id.run do
+  let bs := l.toUTF8
+  if let some x := stampFields? bs 0 bs.size then return some x
+  let some j := (Json.parse l).toOption | return none
+  let some dir := strOf j "dir" | return none
+  let (some d, some i, some c, some f, some k) :=
+    (natOf j "d", natOf j "i", natOf j "c", natOf j "f", natOf j "k") | return none
+  return some (dir, d, i, c, f, k)
+
+/-- Each name line of the record `text` (a tree's `<key>.jsonl`): its `p`, `d`, `i`, `pd`, `pi`, `c` and `f`. A record
+whose header is not the link record's (`v` 1) names nothing, and a line that does not parse (a last line that a flush
+is still writing) is left out. -/
+public def parseNames (text : String) : Array (String × Nat × Nat × Nat × Nat × Nat × Nat) := Id.run do
+  let bs := text.toUTF8
+  let bounds := lineBounds bs
+  let some (lo, hi) := bounds[0]? | return #[]
+  let some first := String.fromUTF8? (bs.extract lo hi) | return #[]
+  if (headerOf #[first]).isNone then return #[]
+  let mut out := #[]
+  for (lo, hi) in bounds.extract 1 bounds.size do
+    if let some (p, some (d, i, pd, pi, c, f)) := nameOf? bs lo hi then
+      out := out.push (p, d, i, pd, pi, c, f)
+  return out
+
+/-- Each stamp line of the record `text` (a tree's `<key>.dirs.jsonl`): its `dir`, `d`, `i`, `c`, `f` and `k`, as
+`parseNames` reads the names. -/
+public def parseStamps (text : String) : Array (String × Nat × Nat × Nat × Nat × Nat) := Id.run do
+  let ls := textLines text
+  if (headerOf ls).isNone then return #[]
+  let mut out := #[]
+  for l in ls.extract 1 ls.size do
+    if let some s := stampOf? l then out := out.push s
+  return out
+
+/-- A stamp line as read. -/
+public structure Stamp where
+  d : Nat
+  i : Nat
+  c : Nat
+  f : Nat
+  k : Nat
+  deriving Inhabited
+
+/-- The stamp lines of the lines of a `.dirs.jsonl` after its header: each directory's latest line (the largest `f`),
+and each line by its directory and `f`. -/
+public def readStamps (ls : Array String) :
+    Std.HashMap String Stamp × Std.HashMap (String × Nat) Stamp := Id.run do
+  let mut latest : Std.HashMap String Stamp := {}
+  let mut byFlush : Std.HashMap (String × Nat) Stamp := {}
+  for l in ls.extract 1 ls.size do
+    let some (dir, d, i, c, f, k) := stampOf? l | continue
+    let s : Stamp := {d, i, c, f, k}
+    byFlush := byFlush.insert (dir, f) s
+    if (latest[dir]?).all (·.f ≤ f) then latest := latest.insert dir s
+  return (latest, byFlush)
+
+/-- The largest flush number of the lines `ls`. -/
+def maxFlush (ls : Array String) : Nat :=
+  ls.foldl (fun (m : Nat) l => max m (((Json.parse l).toOption.bind (natOf · "f")).getD 0)) 0
+
+/-- The carry's check: each directory of the tree's own `.dirs.jsonl` whose latest stamp line the check found as the
+directory is (device, inode, status-change time), with that line's `f` and `k`, and the directories whose latest line
+the check found changed. -/
+public structure Carry where
+  held : Std.HashMap String (Nat × Nat) := {}
+  changed : Std.HashSet String := {}
+  /-- The stamped directories that the check `lstat`ed. -/
+  checked : Nat := 0
+  /-- The check's time, in nanoseconds. -/
+  ns : Nat := 0
+  deriving Inhabited
+
+/-- What a build's flush did. -/
+public structure Flush where
+  /-- The check's time (the watch log's `carryNs`) and the directories it `lstat`ed. -/
+  carryNs : Nat := 0
+  checked : Nat := 0
+  /-- The names the flush wrote. -/
+  names : Nat := 0
+  error? : Option String := none
+  deriving Inhabited
+
+/-- The carry of the build that runs: its tree (its Lake cache directory and root), which `beginLinkBuild` sets, the
+check once it ran, and what the last flush did. -/
+public structure CarryState where
+  tree? : Option (FilePath × FilePath) := none
+  carry? : Option Carry := none
+  lastFlush : Flush := {}
+  deriving Inhabited
+
+end LinkRecord
+
+open LinkRecord in
+-- Whether this build's check of the link record ran: read before the lock of `linkCarryState`
+builtin_initialize linkCarryDone : IO.Ref Bool ← IO.mkRef false
+
+open LinkRecord in
+-- The carry of the build that runs (`LinkRecord.CarryState`)
+builtin_initialize linkCarryState : Std.Mutex CarryState ← Std.Mutex.new {}
+
+namespace LinkRecord
+
+/-- Sets the tree of the build that starts, whose check has not run. -/
+public def beginLinkBuild (cacheDir root : FilePath) : BaseIO Unit := do
+  linkCarryState.atomically (modify fun s => {s with tree? := some (cacheDir, root), carry? := none})
+  linkCarryDone.set false
+
+def carryCheck (cacheDir root : FilePath) : BaseIO Carry := do
+  let t0 ← IO.monoNanosNow
+  let done (c : Carry) : BaseIO Carry := do return {c with ns := (← IO.monoNanosNow) - t0}
+  let .ok (key, _) ← (treeKey root).toBaseIO | done {}
+  let .ok text ← (IO.FS.readFile (recordDir cacheDir / s!"{key}.dirs.jsonl")).toBaseIO | done {}
+  let ls := textLines text
+  if (headerOf ls).isNone then
+    return (← done {})
+  let (latest, _) := readStamps ls
+  let mut held : Std.HashMap String (Nat × Nat) := {}
+  let mut changed : Std.HashSet String := {}
+  let mut checked := 0
+  for (dir, s) in latest do
+    checked := checked + 1
+    match ← (FilePath.mk dir).symlinkMetadata.toBaseIO with
+    | .ok md =>
+      if md.device.toNat == s.d && md.inode.toNat == s.i && timeNs md.statusChanged == s.c then
+        held := held.insert dir (s.f, s.k)
+      else changed := changed.insert dir
+    | .error _ => changed := changed.insert dir
+  done {held, changed, checked}
+
+end LinkRecord
+
+open LinkRecord in
+/--
+The link record's check before the first function that a build runs ("the carry"): reads the tree's own stamp lines
+once and `lstat`s each stamped directory. Later calls in the same build return at once.
+-/
+public def linkCarryCheck : BaseIO Unit := do
+  if ← linkCarryDone.get then return
+  linkCarryState.atomically do
+    let s ← get
+    if s.carry?.isSome then return
+    let mut c : Carry := {}
+    if let some (cacheDir, root) := s.tree? then
+      c ← carryCheck cacheDir root
+    set {s with carry? := some c}
+  linkCarryDone.set true
+
+namespace LinkRecord
+
+/-- Writes `lines` to the file `file` of the tree at `root`: appended where the file has the record's header, else in
+a new file with the header (`tmp` names the replacement of a file that has another one). -/
+def appendLines (root file tmp : FilePath) (text : String) (lines : Array String) : IO Unit := do
+  if lines.isEmpty then return
+  let body := joinLines lines
+  if (headerOf (textLines text)).isSome then
+    let h ← IO.FS.Handle.mk file .append
+    h.putStr body
+    h.flush
+  else if text.isEmpty then
+    let h ← IO.FS.Handle.mk file .append
+    h.putStr (withHeader root body.utf8ByteSize ++ "\n" ++ body)
+    h.flush
+  else
+    -- A file that this Lake does not read (another `v`, or no header) is replaced
+    IO.FS.writeFile tmp (withHeader root body.utf8ByteSize ++ "\n" ++ body)
+    IO.FS.rename tmp file
+
+/-- Whether a flush rewrites a file: larger than twice its header's `size`, and than 1 MiB. -/
+def tooBig (text : String) : Bool :=
+  let size := text.utf8ByteSize
+  match headerOf (textLines text) with
+  | some h => size > 2 * (natOf h "size").getD 0 && size > 1048576
+  | none => false
+
+def flushCore (cacheDir root : FilePath) (names : Array LinkName) (carry : Carry) : IO Unit := do
+  let (key, real) ← treeKey root
+  let dir := recordDir cacheDir
+  IO.FS.createDirAll dir
+  let lock ← IO.FS.Handle.mk (dir / s!"{key}.lock") .append
+  lock.lock
+  try
+    let namesFile := dir / s!"{key}.jsonl"
+    let dirsFile := dir / s!"{key}.dirs.jsonl"
+    let namesText ← if ← namesFile.pathExists then IO.FS.readFile namesFile else pure ""
+    let dirsText ← if ← dirsFile.pathExists then IO.FS.readFile dirsFile else pure ""
+    let oldNames := textLines namesText
+    let oldDirs := if (headerOf (textLines dirsText)).isSome then textLines dirsText else #[]
+    let (latest, _) := readStamps oldDirs
+    let f := max (maxFlush oldNames) (maxFlush oldDirs) + 1
+    let nameLines := names.map (nameLine · f)
+    let mut seen : Std.HashSet FilePath := {}
+    let mut stampLines : Array String := #[]
+    for n in names do
+      if seen.contains n.dir then continue
+      seen := seen.insert n.dir
+      let .ok d ← n.dir.symlinkMetadata.toBaseIO | continue
+      let ds := n.dir.toString
+      let mut k := f
+      if let some l := latest[ds]? then
+        if let some (cf, ck) := carry.held[ds]? then
+          -- The check found this line, and under the lock it is still the directory's latest
+          if l.f == cf then k := ck
+      stampLines := stampLines.push (stampLine ds d.device.toNat d.inode.toNat (timeNs d.statusChanged) f k)
+    let nonce ← IO.monoNanosNow
+    if tooBig namesText || tooBig dirsText then
+      -- The rewrite: the latest stamp line of each directory and the stamp lines of the kept names' flushes; the last
+      -- line of each path whose `f` is at least the `k` of its directory's latest stamp line
+      let allDirs := (oldDirs.extract 1 oldDirs.size) ++ stampLines
+      let (latest', _) := readStamps (#[""] ++ allDirs)
+      let allNames := (if (headerOf oldNames).isSome then oldNames.extract 1 oldNames.size else #[]) ++ nameLines
+      let mut last : Std.HashMap String (Nat × Nat) := {}
+      let mut idx := 0
+      for l in allNames do
+        if let some j := (Json.parse l).toOption then
+          if let (some p, some lf) := (strOf j "p", natOf j "f") then last := last.insert p (idx, lf)
+        idx := idx + 1
+      let mut keep : Std.HashSet Nat := {}
+      let mut named : Std.HashSet (String × Nat) := {}
+      for (p, (i, lf)) in last do
+        if (latest'[dirOf p]?).any (·.k ≤ lf) then
+          keep := keep.insert i
+          named := named.insert (dirOf p, lf)
+      let mut keptNames : Array String := #[]
+      idx := 0
+      for l in allNames do
+        if keep.contains idx then keptNames := keptNames.push l
+        idx := idx + 1
+      let mut keptDirs : Array String := #[]
+      for l in allDirs do
+        let some j := (Json.parse l).toOption | continue
+        let (some ds, some lf) := (strOf j "dir", natOf j "f") | continue
+        if (latest'[ds]?).any (·.f == lf) || named.contains (ds, lf) then keptDirs := keptDirs.push l
+      for (file, ls) in [(dirsFile, keptDirs), (namesFile, keptNames)] do
+        let body := joinLines ls
+        let tmp := dir / s!"{file.fileName.getD key}.{nonce}.tmp"
+        IO.FS.writeFile tmp (withHeader real body.utf8ByteSize ++ "\n" ++ body)
+        IO.FS.rename tmp file
+    else
+      appendLines real dirsFile (dir / s!"{key}.dirs.{nonce}.tmp") dirsText stampLines
+      appendLines real namesFile (dir / s!"{key}.names.{nonce}.tmp") namesText nameLines
+  finally
+    lock.unlock
+
+end LinkRecord
+
+open LinkRecord in
+/--
+Appends the names that this process's hard links made since the last flush to the record of the tree at `root` on the
+Lake cache at `cacheDir`, with the stamp of each directory in which it made one, and ends this build's carry. An empty
+list writes nothing. A flush that fails leaves the names out (its error is in the result): a link that no record names
+only marks keys.
+-/
+public def flushLinkRecord (cacheDir root : FilePath) : BaseIO LinkRecord.Flush := do
+  let names ← takeLinkNames
+  let carry ← linkCarryState.atomically (modifyGet fun s => (s.carry?.getD {}, {s with carry? := none, tree? := none}))
+  linkCarryDone.set false
+  let mut out : Flush := {carryNs := carry.ns, checked := carry.checked, names := names.size}
+  unless names.isEmpty do
+    if let .error e ← (flushCore cacheDir root names carry).toBaseIO then
+      out := {out with error? := some s!"could not write the link record of {root} in {recordDir cacheDir}: {e}"}
+  let flushed := out
+  linkCarryState.atomically (modify fun s => {s with lastFlush := flushed})
+  return out
+
+/-- What the last flush of the link record in this process did, which it leaves empty. -/
+public def takeLinkFlush : BaseIO LinkRecord.Flush :=
+  linkCarryState.atomically (modifyGet fun s => (s.lastFlush, {s with lastFlush := {}}))
+
+/-- Gives the link record's state the value of a new process: no name, no tree, no check and no flush. -/
+public def resetLinkRecord : BaseIO Unit := do
+  discard takeLinkNames
+  linkCarryState.atomically (set ({} : LinkRecord.CarryState))
+  linkCarryDone.set false
+
+/--
+Set by the resident process for its builds, unset outside it: `Workspace.startBuild` gives it each build's store and
+context before the build's job starts, so that a build of the resident process starts from its kept store. Where it is
+unset, the build starts from an empty store and the link record's check runs before the build's first function.
+-/
+public builtin_initialize buildStartHook : IO.Ref (Option (IO.Ref BuildStore → BuildContext → BaseIO Unit)) ←
+  IO.mkRef none
+
 def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
 : BaseIO (Job α) := do
@@ -556,9 +1024,15 @@ def Workspace.startBuild
   startStampWrites
   let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
   let observer? ← buildStoreObserver.get
+  LinkRecord.beginLinkBuild bctx.workspace.lakeCache.dir bctx.workspace.root.dir
+  let start? ← buildStartHook.get
+  -- The resident process runs the check at the first key that its store does not serve
+  if start?.isNone then linkCarryCheck
   let compute : SpawnM (Job α) := do
     if let some observe := observer? then
       SpawnM.ofFn fun _ _ _ store _ _ => observe store
+    if let some begin := start? then
+      SpawnM.ofFn fun _ _ _ store ctx _ => begin store ctx
     Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
@@ -656,6 +1130,10 @@ def finalizeBuild
   runQueuedPush bctx.workspace mctx.logger
   if let some outputsFile := cfg.outputsFile? then
     bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
+  -- After the build's last write (the stamps, the module times, the `.hash` files), its links go into the record
+  let flushed ← flushLinkRecord bctx.workspace.lakeCache.dir bctx.workspace.root.dir
+  if let some e := flushed.error? then
+    mctx.logger.logEntry (.trace e)
   match result.out with
   | .ok a =>
     return a

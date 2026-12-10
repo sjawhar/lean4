@@ -96,6 +96,10 @@ public structure Settings where
   startTimeoutSecs : Nat
   /-- `LAKE_RESIDENT_START_DELAY_MS`: milliseconds a new process waits before its first record. -/
   startDelayMs : Nat
+  /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off (S12). -/
+  watch : Bool
+  /-- `LAKE_RESIDENT_WATCH_MAX_NAMED`: the paths named since the last build above which the watch falls back. -/
+  watchMaxNamed : Nat
 
 public def defaultIdleSecs : Nat := 1800
 public def defaultPodMax : Nat := 1
@@ -104,6 +108,7 @@ public def defaultStartDelayMs : Nat := 0
 public def defaultGuardPercent : Nat := 75
 public def defaultMemoryMargin : Nat := 1073741824
 public def defaultMeminfo : FilePath := "/proc/meminfo"
+public def defaultWatchMaxNamed : Nat := 100000
 
 public def Settings.read : BaseIO Settings := do
   let dir ← match ← envPath? "LAKE_RESIDENT_DIR" with
@@ -118,6 +123,8 @@ public def Settings.read : BaseIO Settings := do
     log? := ← envPath? "LAKE_RESIDENT_LOG"
     startTimeoutSecs := (← envNat? "LAKE_RESIDENT_START_TIMEOUT").getD defaultStartTimeoutSecs
     startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD defaultStartDelayMs
+    watch := (← IO.getEnv "LAKE_RESIDENT_WATCH") != some "0"
+    watchMaxNamed := (← envNat? "LAKE_RESIDENT_WATCH_MAX_NAMED").getD defaultWatchMaxNamed
   }
 
 /-- The cgroup v1 file of the memory limit, which Legion's memory guard reads. -/
@@ -165,7 +172,11 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_START_TIMEOUT", toString defaultStartTimeoutSecs),
     ("LAKE_RESIDENT_START_DELAY_MS", toString defaultStartDelayMs),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
-    ("LAKE_RESIDENT_SANDBOX", "")
+    ("LAKE_RESIDENT_SANDBOX", ""),
+    ("LAKE_RESIDENT_WATCH", "1"),
+    ("LAKE_RESIDENT_WATCH_LOG", ""),
+    ("LAKE_RESIDENT_WATCH_MAX_NAMED", toString defaultWatchMaxNamed),
+    ("LAKE_RESIDENT_WATCH_DRAIN_HOLD", "")
   ]
   let pod ← podRoot
   let podDir := ((← realPathOf? pod).getD pod).toString
@@ -619,6 +630,28 @@ public def appendLogLine (log : FilePath) (line : Json) : BaseIO Unit :=
 public def Settings.logFile (s : Settings) (dir? : Option FilePath := none) : FilePath :=
   s.log?.getD ((dir?.getD s.dir) / "clients.log")
 
+/-- The watch's fields of a build's line ("The watch and the kept results", rule 7): its `watch` value (`off`,
+`unavailable`, `on`, or the reason of the build's fallback) and its counts of modules and keys. The `exit` frame carries
+them to the client. -/
+public structure WatchLine where
+  watch : String := "off"
+  reusedModules : Nat := 0
+  checkedModules : Nat := 0
+  targetModules : Nat := 0
+  refetchedKeys : Nat := 0
+  deriving Inhabited
+
+public def WatchLine.toJsonFields (w : WatchLine) : List (String × Json) :=
+  [("watch", Json.str w.watch), ("reusedModules", Lean.toJson w.reusedModules),
+    ("checkedModules", Lean.toJson w.checkedModules), ("targetModules", Lean.toJson w.targetModules),
+    ("refetchedKeys", Lean.toJson w.refetchedKeys)]
+
+/-- The watch's fields of a JSON object (an `exit` frame), each missing one as its default. -/
+public def WatchLine.ofJson (j : Json) : WatchLine :=
+  let n (k : String) := (j.getObjValAs? Nat k).toOption.getD 0
+  {watch := (j.getObjValAs? String "watch").toOption.getD "off", reusedModules := n "reusedModules",
+   checkedModules := n "checkedModules", targetModules := n "targetModules", refetchedKeys := n "refetchedKeys"}
+
 /-- One line of the client log. -/
 public structure LogLine where
   atMs : Nat
@@ -638,11 +671,13 @@ public structure LogLine where
   missedHandover : Bool := false
   /-- The process's `VmHWM` at the build's `exit` frame, in KiB, where the process ends after the build. -/
   peakKiB? : Option Nat := none
+  /-- The watch's fields: `watch: off` and no count where the build ran here. -/
+  watch : WatchLine := {}
   exit : Nat
   ms : Nat
 
 public def LogLine.toJson (l : LogLine) : Json :=
-  Json.mkObj [
+  Json.mkObj <| [
     ("at", Lean.toJson l.atMs), ("clientPid", Lean.toJson l.clientPid), ("workspace", Json.str l.workspace),
     ("args", Json.arr (l.args.toArray.map Json.str)), ("handled", Json.str l.handled),
     ("builderPid", Lean.toJson l.builderPid),
@@ -651,8 +686,7 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("configImports", Lean.toJson l.configImports),
     ("handover", Lean.toJson (l.handoverImports?.map fun _ => "configImport")),
     ("handoverImports", Lean.toJson l.handoverImports?), ("missedHandover", Lean.toJson l.missedHandover),
-    ("peakKiB", Lean.toJson l.peakKiB?),
-    ("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)
-  ]
+    ("peakKiB", Lean.toJson l.peakKiB?)] ++ l.watch.toJsonFields ++
+    [("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)]
 
 end Lake.Resident

@@ -10,6 +10,7 @@ public import Lake.Config.Workspace
 public import Lake.Load.Config
 public import Lake.Util.Log
 import Lake.CLI.Resident.Protocol
+import Lake.CLI.Resident.Keep
 import Lake.CLI.Resident.Memory
 import Lake.Load.Lean.Elab
 import Lake.Load.Workspace
@@ -48,8 +49,9 @@ import Init.System.Platform
 `lake resident serve --id <id>` holds the loaded workspace of one key (`Lake.CLI.Resident.Key`)
 and runs the builds that its clients send, one at a time, as `lake build` runs them, with each
 build's environment, directory and output the client's. After a build's `exit` frame, still in the
-build's turn, it frees what the build held, so that between builds it holds no job of a build. A
-status query (`lake resident status`) counts what it holds, without a build's turn.
+build's turn, it keeps of the build's store what the watch allows (`Lake.CLI.Resident.Keep`; none with
+`LAKE_RESIDENT_WATCH=0`) and frees the rest. A status query (`lake resident status`) counts what it
+holds, without a build's turn.
 -/
 
 open System Lean Std.Internal.UV
@@ -81,7 +83,7 @@ structure GitState where
   deriving BEq
 
 /-- The loaded workspace, with the inputs of its load. -/
-structure Kept where
+structure LoadedWs where
   ws : Workspace
   opts : BuildOptions
   envView : String
@@ -121,6 +123,8 @@ structure HeldState where
   stores : Array (IO.Ref BuildStore) := #[]
   /-- Job results held outside those stores; the process's own builds hold none. -/
   retained : Array OpaqueJob := #[]
+  /-- The kept store of the last build, between builds, where the watch is on (`Reuse.endBuild`). -/
+  kept? : Option (IO.Ref BuildStore) := none
 
 structure Server where
   podRoot : FilePath
@@ -145,12 +149,14 @@ structure Server where
   turn : Std.BaseMutex
   /-- What the process holds of its builds. -/
   held : Std.Mutex HeldState
-  kept : IO.Ref (Option Kept)
+  kept : IO.Ref (Option LoadedWs)
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
   /-- Set where this build's load imported Lake's configuration environment again, which
   `importsAgain` should have handed over (`beforeImportEnv`). -/
   missedHandover : IO.Ref Bool
+  /-- The watch and the kept results. -/
+  reuse : Reuse
   driver : Driver
   /-- The process's own standard error, which no client's build writes to. -/
   stderr : IO.FS.Stream
@@ -236,10 +242,11 @@ def Server.readMemory (st : Server) : BaseIO Bool := do
   st.memory.set reading
   return reading.over
 
-/-- The timer: reads the pod's memory every 500 ms, also during a build, and checks whether the
-process must exit. -/
+/-- The timer: reads the pod's memory every 500 ms, also during a build, drains the watch (rule 3), and checks
+whether the process must exit. -/
 partial def Server.timerLoop (st : Server) : IO Unit := do
   IO.sleep 500
+  st.reuse.drain
   st.exitIfDue (checkFiles := true) (memoryOver := ← st.readMemory)
   st.timerLoop
 
@@ -352,6 +359,8 @@ def resetProcessState (stderr : IO.FS.Stream) : BaseIO Unit := do
   CacheToken.reset
   lendingWorkers.set false
   buildStoreObserver.set none
+  resetKeepHooks
+  resetLinkRecord
 
 /-- The `Lake.Env` fields that the load reads (`Lake.Resident.lakeEnvFields`, class `load`). -/
 def envLoadView (e : Lake.Env) : String :=
@@ -409,7 +418,7 @@ load's inputs are those of its load, with the warnings that its load would log. 
 structure LoadCheck where
   opts? : Option BuildOptions := none
   /-- The kept workspace, where the checks so far found the load's inputs unchanged. -/
-  candidate? : Option Kept := none
+  candidate? : Option LoadedWs := none
   /-- The kept workspace with this build's `Lake.Env`, and its load's warnings, where every check passed. -/
   kept? : Option (Workspace × Array String) := none
 
@@ -519,8 +528,9 @@ structure Handled where
 
 /--
 Reads and decodes the `build` frame, makes the process's environment and directory the client's,
-resets the process's state, sets up the build's output streams, and has each store of the build
-counted (`buildStoreObserver`). The client sends nothing more: the end of its connection cancels the
+resets the process's state, sets up the build's output streams, has each store of the build
+counted (`buildStoreObserver`), and has the build start through the reuse (`Reuse.handling`), whose
+kept store the build's own store then holds. The client sends nothing more: the end of its connection cancels the
 build, as `--fail-fast` does, and lets `SIGTERM` end the process at once (`exitIfOrphaned`).
 -/
 def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
@@ -542,8 +552,10 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let out := buf.stream 1 req.stdoutTty
   let err := buf.stream 2 req.stderrTty
   resetProcessState err
+  st.held.atomically (modify fun h => {h with kept? := none})
   buildStoreObserver.set <| some fun store =>
     st.held.atomically (modify fun h => {h with stores := h.stores.push store})
+  st.reuse.handling
   return some {req, cancelTk, alive, buf, out, err}
 
 /-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel`: `rel` where it
@@ -633,7 +645,9 @@ def Server.endLoad (st : Server) : BaseIO Unit := do
   if (← importEnvMissCount) > 0 then beforeImportEnv.set (st.missedHandover.set true)
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
-it. Returns the exit code of `lake` and whether the build loaded the workspace. -/
+it. Returns the exit code of `lake` and whether the build loaded the workspace. A load drops the kept
+results, which hold the old workspace's objects, and gives the watch the new workspace's directories
+(`Reuse.onLoad`) before the build's first module check. -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
   let loaded ← IO.mkRef false
   let hooks : BuildHooks := {
@@ -643,8 +657,10 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
         for warning in warnings do logWarning warning
         return ws
       st.kept.set none
+      st.reuse.beforeLoad
       let ws ← tryFinally (loadWorkspace config) st.endLoad
       loaded.set true
+      st.reuse.onLoad ws
       if let some opts := check.opts? then st.keep ws opts
       return ws
   }
@@ -699,7 +715,8 @@ def releasePoolMemory : BaseIO Unit := do
 
 /--
 Frees what a build held, after its `exit` frame and in its turn, so that a build that comes meanwhile
-waits for it: empties the stores of its jobs on a task of their own, which it awaits, gives each
+waits for it: on a task of their own, which it awaits, keeps what the watch allows of the build's store
+(`Reuse.endBuild`, which counts as held) and empties the stores of its jobs; gives each
 value that `processState` classes `reset` the value of a new process, with the process's own standard
 error in place of the client's, and gives the freed pages back to the system (`releasePoolMemory`,
 on this thread too, which ran the build's driver). A store that a job of the build filled again stays
@@ -709,10 +726,12 @@ clients have their answers. Then moves the process back to `idle`.
 def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
   let freeing ← BaseIO.asTask (prio := .dedicated) do
+    -- The keep (`Reuse.endBuild`) reads the build's store before it is emptied
+    let kept? ← st.reuse.endBuild
     for store in held.stores do store.set {}
-    held.stores.filterM fun store => do return storeSize (← store.get) > 0
-  let left ← IO.wait freeing
-  st.held.atomically (set ({stores := left} : HeldState))
+    return (kept?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
+  let (kept?, left) ← IO.wait freeing
+  st.held.atomically (set ({stores := left, kept?} : HeldState))
   resetProcessState st.stderr
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
   if left.isEmpty then releasePoolMemory
@@ -720,13 +739,13 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   st.markIdle
 
 /--
-What `lake resident status` reports of `held`: how many jobs of its stores and of its retained
-results have finished, and how many entries its stores have. It waits for no job.
+What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
+its retained results have finished, and how many entries those stores have. It waits for no job.
 -/
 def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
   let mut jobResults := 0
   let mut storeEntries := 0
-  for store in held.stores do
+  for store in held.stores ++ held.kept?.toArray do
     let tasks := DPHashMap.foldl (fun ts _ job => ts.push job.task.toOpaque) (#[] : Array OpaqueJobTask)
       (← store.get)
     storeEntries := storeEntries + tasks.size
@@ -736,14 +755,17 @@ def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
     if ← IO.hasFinished job.task then jobResults := jobResults + 1
   return (jobResults, storeEntries)
 
-/-- Answers a status query: reads its `status` frame and sends the counts of what the process holds
-(`HeldState.counts`), with no build's turn and no change to the process. -/
+/-- Answers a status query: reads its `status` frame, with the paths to place (`place`), and sends the
+counts of what the process holds (`HeldState.counts`) and the watch's fields (`Reuse.statusFields`),
+with no build's turn and no change to the process but the watch's drain. -/
 def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
-  let some (type, _) ← conn.readFrame? (some 10000) (maxLen := 1024) | return
+  let some (type, payload) ← conn.readFrame? (some 10000) | return
   unless type == Frame.status do return
+  let place := ((parsePayload? payload).bind fun j => (j.getObjValAs? (Array String) "place").toOption).getD #[]
   let (jobResults, storeEntries) ← (← st.held.atomically get).counts
-  conn.send <| jsonFrame Frame.status <| Json.mkObj [
-    ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)]
+  let watch ← st.reuse.statusFields place
+  conn.send <| jsonFrame Frame.status <| Json.mkObj <| [
+    ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)] ++ watch
 
 /-- This process's peak resident size (`VmHWM` of `/proc/self/status`), in KiB. -/
 def selfPeakKiB? : BaseIO (Option Nat) := do
@@ -769,6 +791,7 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
       h.err.putStrLn s!"error: the resident Lake process could not run the build: {e}"
       pure (1, false)
   h.buf.flush (close := true)
+  let watch ← st.reuse.summary
   st.markFreeing
   if ← h.alive.get then
     let configImports ← importEnvMissCount
@@ -776,7 +799,7 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
     conn.send <| jsonFrame Frame.exit <| Json.mkObj <| [
       ("exit", toJson status.toNat), ("reloaded", toJson reloaded),
       ("configImports", toJson configImports), ("missedHandover", toJson (← st.missedHandover.get))] ++
-      (peak?.map fun peak => ("peakKiB", toJson peak)).toList
+      (peak?.map fun peak => ("peakKiB", toJson peak)).toList ++ watch.toJsonFields
 
 /-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`), or up to a
 `mismatch` frame where a change ends the process first, or where the build's load could import Lake's
@@ -914,7 +937,8 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
-    watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, driver, stderr := ← IO.getStderr
+    watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
+    stderr := ← IO.getStderr
     memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)

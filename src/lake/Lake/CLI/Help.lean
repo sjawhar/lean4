@@ -269,7 +269,15 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_START_TIMEOUT seconds a client waits for a new process's record (default: 10)
   LAKE_RESIDENT_START_DELAY_MS milliseconds a new process waits before its first record (default: 0)
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
-  LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line"
+  LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
+  LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
+  LAKE_RESIDENT_WATCH_LOG     file that gets one JSON object for each build: the watch's value,
+                              the named paths and each module's outcome (default: unset; refused
+                              inside a watched directory)
+  LAKE_RESIDENT_WATCH_MAX_NAMED paths named since the last build above which the next build checks
+                              every module (default: 100000)
+  LAKE_RESIDENT_WATCH_DRAIN_HOLD test setting: while the file it names exists, the watch's queue is
+                              not read"
 
 def helpQuery :=
 "Build targets and output results
@@ -1154,15 +1162,23 @@ USAGE:
 
 COMMANDS:
   config                print each LAKE_RESIDENT_* setting, its value and its source
-  status                ask the resident process of the workspace in the current
+  status [--place <file>]
+                        ask the resident process of the workspace in the current
                         directory and of this Lake what it holds of its builds
 
 `lake resident status` prints `jobResults=<n> storeEntries=<n>`: how many jobs of the
 builds that the process holds have finished, and how many entries their build stores
-have. The process frees what a build held just after the build ends, so between two
-builds both are 0 once it has done so. Without a process of this workspace and Lake it
-prints nothing and exits with 1. It starts, stops and waits for no process, loads no
-workspace, and writes no line to the client log.
+have. With the watch off (`LAKE_RESIDENT_WATCH=0`) the process frees what a build held
+just after the build ends, so between two builds both are 0 once it has done so; with it
+on, they count the kept results, and a second line `watch=<value> named=<n>` gives the
+watch's state and the count of paths it named since the last build, each of at most 100
+of them on a line `named <path>` after it. `lake resident status --place <file>` prints
+instead, for each path of the file (one to a line), one line: the path, a tab and where
+the watch places an event on it: `module <module>`, `key <key>...`, `none <class>
+<reason>` or `unplaced <why>`, the fields separated by tabs. Without a process of this
+workspace and Lake it prints nothing
+and exits with 1. It starts, stops and waits for no process, loads no workspace, and
+writes no line to the client log.
 "
 
 def helpEnv :=

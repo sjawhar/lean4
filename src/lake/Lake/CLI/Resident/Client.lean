@@ -72,12 +72,12 @@ structure Run where
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
     (newProcess reloaded : Bool := false) (configImports : Nat := 0) (missedHandover := false)
-    (peakKiB? : Option Nat := none) : BaseIO Unit := do
+    (peakKiB? : Option Nat := none) (watch : WatchLine := {}) : BaseIO Unit := do
   let ms := (← IO.monoMsNow) - r.started
   appendLogLine (r.settings.logFile r.dir?) <| LogLine.toJson {
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
     reason?, newProcess, reloaded, configImports, handoverImports? := r.handoverImports?, missedHandover
-    peakKiB?, exit, ms
+    peakKiB?, watch, exit, ms
   }
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
@@ -557,6 +557,7 @@ def reply (conn : Conn) (run : Run) (pid : Nat) (pfx : FilePath) (newProcess : B
       let missedHandover := (json.getObjValAs? Bool "missedHandover").toOption.getD false
       let peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
       run.write "resident" pid none status newProcess reloaded configImports missedHandover peakKiB?
+        (WatchLine.ofJson json)
       return .exit status
     else if type == Frame.mismatch then
       let json := (parsePayload? payload).getD Json.null
@@ -621,27 +622,46 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
         discard <| waitGone pid startTime 60000
   run.buildHere "unreachable" buildHere
 
-/-- Asks the process of `rec` for its counts (`status` frames); `none` where it does not answer. -/
-def queryStatus (secretRoot : FilePath) (rec : Record) (workspace : String) : IO (Option (Nat × Nat)) := do
+/-- What `lake resident status` gets of a process: how many of its jobs have finished and how many entries its stores
+have; where its watch is not off, the watch's value, the count of paths named since the last build and at most 100 of
+them; and, for a `--place` query, one line for each path asked about. -/
+public structure StatusReply where
+  jobResults : Nat
+  storeEntries : Nat
+  watch? : Option String := none
+  named : Nat := 0
+  namedPaths : Array String := #[]
+  place : Array String := #[]
+
+/-- Asks the process of `rec` for its counts (`status` frames), with the paths `place` to place; `none` where it does
+not answer. -/
+def queryStatus (secretRoot : FilePath) (rec : Record) (workspace : String) (place : Array String) :
+    IO (Option StatusReply) := do
   let .welcome conn _ ← sayHello secretRoot rec [
       ("requestKind", Json.str "status"), ("workspace", Json.str workspace)]
     | return none
-  conn.send (jsonFrame Frame.status (Json.mkObj []))
-  let some (type, payload) ← conn.readFrame? (some 10000) | return none
+  let query := if place.isEmpty then Json.mkObj [] else Json.mkObj [("place", toJson place)]
+  conn.send (jsonFrame Frame.status query)
+  let some (type, payload) ← conn.readFrame? (some 30000) | return none
   unless type == Frame.status do return none
   let some json := parsePayload? payload | return none
   let .ok jobResults := json.getObjValAs? Nat "jobResults" | return none
   let .ok storeEntries := json.getObjValAs? Nat "storeEntries" | return none
-  return some (jobResults, storeEntries)
+  return some {
+    jobResults, storeEntries, watch? := (json.getObjValAs? String "watch").toOption
+    named := (json.getObjValAs? Nat "named").toOption.getD 0
+    namedPaths := (json.getObjValAs? (Array String) "namedPaths").toOption.getD #[]
+    place := (json.getObjValAs? (Array String) "place").toOption.getD #[]
+  }
 
 /--
 `lake resident status`: what the resident process of the workspace in the current directory and of
 this Lake build holds of its builds: how many of their jobs have finished, and how many entries their
-stores have. `none` where no such process answers. It reads the pod registry and the process's
-record without `pod.lock`, never starts, stops, retires or reserves a process, loads no workspace and
-writes no line to the client log.
+stores have, with its watch's state; with `place`, where the watch places each of those paths. `none` where no such
+process answers. It reads the pod registry and the process's record without `pod.lock`, never starts, stops, retires
+or reserves a process, loads no workspace and writes no line to the client log.
 -/
-public def status : BaseIO (Option (Nat × Nat)) := do
+public def status (place : Array String := #[]) : BaseIO (Option StatusReply) := do
   let settings ← Settings.read
   unless settings.on && !settings.sandbox do return none
   let some root ← realPathOf? (← podRoot) | return none
@@ -656,8 +676,8 @@ public def status : BaseIO (Option (Nat × Nat)) := do
     let some server := e.server? | continue
     let some rec ← readyRecord? e | continue
     unless rec.lakeBuild == lakeBuild && server == ProcId.mk rec.pid rec.startTime do continue
-    if let .ok (some counts) ← (queryStatus secrets rec workspace.toString).toBaseIO then
-      return some counts
+    if let .ok (some reply) ← (queryStatus secrets rec workspace.toString place).toBaseIO then
+      return some reply
   return none
 
 end Lake.Resident

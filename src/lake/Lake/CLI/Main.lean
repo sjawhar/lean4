@@ -40,6 +40,7 @@ import Lake.CLI.Resident.Client
 import Lake.CLI.Resident.State
 import Lake.CLI.Samply
 import Init.Data.String.Modify
+import Lake.Build.Run
 
 -- # CLI
 
@@ -947,7 +948,12 @@ protected def push : CliM PUnit := do
   let some cache := lakeEnv.lakeCache?
     | error "no system cache detected; set `LAKE_CACHE_DIR` to the cache that holds the queue"
   let lakeCfg ← loadLakeConfig lakeEnv
+  -- The link record of the push's links: with no workspace loaded, the tree is `--dir`'s, and the carry's check comes
+  -- before the push's first link
+  LinkRecord.beginLinkBuild cache.dir opts.rootDir
+  linkCarryCheck
   let left ← pushRemoteCache lakeEnv lakeCfg cache opts.wait opts.follow?
+  if let some e := (← flushLinkRecord cache.dir opts.rootDir).error? then logVerbose e
   if left > 0 then
     logError s!"{left} queue entries could not be uploaded; they remain in {cache.pushQueueFile}"
     exit 1
@@ -971,16 +977,30 @@ protected def help : CliM PUnit := do
 
 end cache
 
+/--
+Runs the `lake cache` command `x`, then flushes the names that its hard links made to the link record of the tree at
+`--dir` (`flushLinkRecord`), on the Lake cache of the command's environment, else the tree's own; with no carry,
+where the command made no check before its first link (`lake cache push` makes one).
+-/
+def withLinkFlush (x : CliM PUnit) : CliM PUnit := do
+  x
+  try
+    let opts ← getThe LakeOptions
+    let lakeEnv ← opts.computeEnv
+    let cache := lakeEnv.lakeCache?.getD ⟨opts.rootDir / defaultLakeDir / "cache"⟩
+    if let some e := (← flushLinkRecord cache.dir opts.rootDir).error? then logVerbose e
+  catch _ => pure ()
+
 def cacheCli : (cmd : String) → CliM PUnit
-| "add"         => cache.add
-| "get"         => cache.get
-| "put"         => cache.put
-| "stage"       => cache.stage
-| "unstage"     => cache.unstage
-| "put-staged"  => cache.putStaged
+| "add"         => withLinkFlush cache.add
+| "get"         => withLinkFlush cache.get
+| "put"         => withLinkFlush cache.put
+| "stage"       => withLinkFlush cache.stage
+| "unstage"     => withLinkFlush cache.unstage
+| "put-staged"  => withLinkFlush cache.putStaged
 | "clean"       => cache.clean
 | "services"    => cache.services
-| "push"        => cache.push
+| "push"        => withLinkFlush cache.push
 | "help"        => cache.help
 | cmd           => throw <| CliError.unknownCommand cmd
 
@@ -1673,15 +1693,33 @@ def runLake (args : List String) (oneShot : Bool)
     (resident? : Option Resident.BuildHooks := none) : BaseIO ExitCode :=
   try inline <| (lake).run args oneShot resident? finally shutdownRemote
 
-/-- Runs `lake resident` (`config`, `status`, or `serve --id <id>`). -/
+/-- Prints the reply of `lake resident status`: the counts, then, where the process's watch is not off, its value
+with the count of paths named since the last build and at most 100 of them. -/
+def printStatus (reply : Resident.StatusReply) : BaseIO Unit := do
+  discard <| (IO.println s!"jobResults={reply.jobResults} storeEntries={reply.storeEntries}").toBaseIO
+  if let some watch := reply.watch? then
+    unless watch == "off" do
+      discard <| (IO.println s!"watch={watch} named={reply.named}").toBaseIO
+      for path in reply.namedPaths do discard <| (IO.println s!"named {path}").toBaseIO
+
+/-- Runs `lake resident` (`config`, `status [--place <file>]`, or `serve --id <id>`). -/
 def runResident : List String → BaseIO ExitCode
 | ["config"] => do
   for line in ← Resident.configLines do
     discard <| (IO.println line).toBaseIO
   return 0
 | ["status"] => do
-  let some (jobResults, storeEntries) ← Resident.status | return 1
-  discard <| (IO.println s!"jobResults={jobResults} storeEntries={storeEntries}").toBaseIO
+  let some reply ← Resident.status | return 1
+  printStatus reply
+  return 0
+| ["status", "--place", file] => do
+  let .ok text ← (IO.FS.readFile file).toBaseIO
+    | discard <| (IO.eprintln s!"error: cannot read {file}").toBaseIO
+      return 1
+  let paths := (text.splitOn "\n").filter (!·.isEmpty) |>.toArray
+  let some reply ← Resident.status paths | return 1
+  -- One line for each path asked about, and nothing else
+  for line in reply.place do discard <| (IO.println line).toBaseIO
   return 0
 | ["serve", "--id", id] => do
   paceTaskPool

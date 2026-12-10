@@ -128,6 +128,18 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.buildExit, .reset),
   (`Lake.lendingWorkers, .reset),
   (`Lake.buildStoreObserver, .reset),
+  (`Lake.buildStartHook, .reset),
+  (`Lake.storeHook, .reset),
+  (`Lake.registerHook, .reset),
+  (`Lake.sourceStatHook, .reset),
+  (`Lake.outputStatHook, .reset),
+  (`Lake.remoteLineHook, .reset),
+  (`Lake.remoteStatHook, .reset),
+  (`Lake.serviceHook, .reset),
+  (`Lake.nativeHook, .reset),
+  (`Lake.linkNames, .reset),
+  (`Lake.linkCarryDone, .reset),
+  (`Lake.linkCarryState, .reset),
   (`Lake.ReadBroker.state, .kept "the reads in flight, which end before their build does"),
   (`Lake.ReadBroker.waiters, .kept "the count of reads in flight, zero between builds"),
   (`Lake.RemoteExec.connRef, .kept "`shutdownRemote` closes the bridge at the end of each build"),
@@ -256,6 +268,128 @@ public def lakeEnvFields : Array (Name × FieldClass) := #[
   (`initSharedLibPath, .load),
   (`initPath, .load),
   (`toolchain, .load)
+]
+
+/-- What a difference of a field of `Lake.BuildConfig` from the last build does to the kept results. -/
+public inductive ConfigClass where
+  /-- The monitor applies it when it reports a job, a reused one too: no fallback. -/
+  | report (why : String)
+  /-- It changes a result: a difference from the last build is the fallback `options`. -/
+  | result (why : String)
+
+/-- Each field of `Lake.BuildConfig` (`Build/Context.lean:26-51`), with what a difference from the last build does. -/
+public def buildConfigFields : Array (Name × ConfigClass) := #[
+  (`failLv, .report "`--wfail` and `--iofail`: the monitor fails the build on a replayed job's entry too"),
+  (`outLv, .report "the level of the entries that the monitor prints, of a replayed job's log too"),
+  (`ansiMode, .report "how the monitor prints"),
+  (`out, .report "where the monitor prints"),
+  (`oldMode, .result "`--old`: the checks of the traces by modification times"),
+  (`trustHash, .result "`--rehash`: the checks read no `.hash` file and hash each file again"),
+  (`noBuild, .result "`--no-build`: a key that needs a build fails instead"),
+  (`failFast, .report "`--fail-fast`: the build stops scheduling jobs after a failure; a kept result is the same"),
+  (`verbosity, .result "`-v` and `-q`: a registered job's caption can hold it (Build/Library.lean:108-113)"),
+  (`showSuccess, .report "whether the monitor prints the build's success"),
+  (`outputsFile?, .result "`-o`: only an `irArts` run adds a module's entry to the file (Build/Module.lean)"),
+  (`outputsIdx, .result "the package whose outputs `-o` records"),
+  (`leanOptOverrides, .result "`lake lint`'s options of each module's compile"),
+  (`macosxDeploymentTarget?, .result "the deployment target of a native link on macOS"),
+  (`forgetContext, .report "whether the build's context stays allocated after the build"),
+  (`cancelTk?, .report "the build's cancellation token, which stops jobs and changes no kept result")
+]
+
+/-- How a per-build table of the resident process stands to the kept results ("The four lists", `perBuildTables`). -/
+public inductive TableClass where
+  /-- A record: one key's job writes it, and another key's job or the build's end reads it, so the reuse of a kept key
+  writes it again through `writer`. -/
+  | record (writer : Name)
+  /-- Only its writer reads it. -/
+  | writerOnly (why : String)
+  /-- No module or library job touches it. -/
+  | untouched (why : String)
+  /-- The process sets it at each build's start, before any reuse; with `fallback`, a kept result reads it, so that a
+  difference from the keeping build's is the fallback `options`. -/
+  | start (fallback : Bool) (why : String)
+  /-- Its readers, by facet, are never kept. -/
+  | neverKept (readers : Array Name) (why : String)
+
+def hook : TableClass := .start false "a hook that the resident process sets at each build's start; it holds no result"
+def claims : TableClass := .writerOnly "the remote cache's claims of the jobs that run, which they release"
+def usageCache : TableClass := .writerOnly "a cache of the usage cutoff that the jobs that run fill and read"
+def remoteState : TableClass :=
+  .start false "the build service's state of this build, made again at its start; each key that runs reads it again"
+
+/--
+Each per-build table: each row of `processState` classed `reset`, and each field of `BuildContext`
+(`Build/Context.lean`), classed against the kept results.
+-/
+public def perBuildTables : Array (Name × TableClass) := #[
+  (`Lake.compilerMemo, .start true "the C compiler's identity, which a kept native key's trace holds"),
+  (`Lake.macrosMemo, .start true "the C compiler's predefined macros, which a kept native key's trace holds"),
+  (`Lake.claimParty, claims),
+  (`Lake.deferrals, claims),
+  (`Lake.claimSightings, claims),
+  (`Lake.noHardLinkDirs, .writerOnly "the caches whose file system did not hard-link; their inserts read it"),
+  (`Lake.inputLockWarned, .writerOnly "whether an input lock's warning was printed in this build"),
+  (`Lake.processStderr, .start false "the client's standard error, set at each build's start"),
+  (`Lake.modulePromotions, .writerOnly "the service promotions of this build, which a key that runs makes again"),
+  (`Lake.untracedServiceRecords, .writerOnly "the untraced service records of this build; no key whose result is \
+    such a record is kept"),
+  (`Lake.promotedModules, .neverKept #[`module.ltar] "the modules that this build promoted; `ltar` reads it, and no \
+    promoted result is kept"),
+  (`Lake.serviceInputHashes, .writerOnly "the service's input hashes of this build's promoted or remote modules"),
+  (`Lake.rejectedArchives, .writerOnly "the archives that this build could not unpack, which its jobs do not restore"),
+  (`Lake.witnessesReaped, .writerOnly "whether this build removed the quarantine's old witnesses"),
+  (`Lake.remoteReadProbeTask, remoteState),
+  (`Lake.remoteInvocationId, .start false "a new invocation id of each build; the reuse writes the kept records again \
+    with this build's id"),
+  (`Lake.remoteDecisionRef, .start false "the remote decision, which each key that runs reads again"),
+  (`Lake.remoteMismatchWarned, remoteState),
+  (`Lake.remoteProbeAbandonedRef, remoteState),
+  (`Lake.remoteDecisionReported, remoteState),
+  (`Lake.nativeArtifacts, .record `Lake.registerNativeArtifact),
+  (`Lake.nativePromotions, .writerOnly "the promotions of this build's native artifacts"),
+  (`Lake.lostBlobRuns, .writerOnly "the runs again of native actions whose output the service lost"),
+  (`Lake.stampFiles, .start false "the stamp files, read again at each build's start"),
+  (`Lake.stampPending, .writerOnly "the stamp changes of this build, which its end writes"),
+  (`Lake.parsedUsages, usageCache),
+  (`Lake.buildSlots, .untouched "the build slots of the jobs that run, which no result holds"),
+  (`Lake.lentSlotWaits, .untouched "the waits for lent build slots, which no result holds"),
+  (`Lake.CacheToken.cached, .start false "the cache token, read again at the build's first request"),
+  (`Lake.buildExit, .start false "how an exit of this build ends it, set at each build's start"),
+  (`Lake.lendingWorkers, .start false "whether this build lends its task pool's workers"),
+  (`Lake.buildStoreObserver, hook),
+  (`Lake.buildStartHook, hook),
+  (`Lake.storeHook, hook),
+  (`Lake.registerHook, hook),
+  (`Lake.sourceStatHook, hook),
+  (`Lake.outputStatHook, hook),
+  (`Lake.remoteLineHook, hook),
+  (`Lake.remoteStatHook, hook),
+  (`Lake.serviceHook, hook),
+  (`Lake.nativeHook, hook),
+  (`Lake.linkNames, .writerOnly "the names that this build's hard links made, which its end writes to the link record"),
+  (`Lake.linkCarryDone, .start false "whether this build's check of the link record ran"),
+  (`Lake.linkCarryState, .start false "the check of the link record of this build's tree, made before its first \
+    function"),
+  (`Lake.BuildContext.leanTrace, .start false "Lean's githash, which the key fixes for the process"),
+  (`Lake.BuildContext.leanIncludeDirs, .start true "a bootstrap package's include trace, which each kept `c.o` \
+    trace mixes in"),
+  (`Lake.BuildContext.registeredJobs, .record `Lake.JobQueue.push),
+  (`Lake.BuildContext.remoteReadStatus, .writerOnly "the read failures of the remote cache of the jobs that run, \
+    which the build's end writes"),
+  (`Lake.BuildContext.remoteStats, .record `Lake.writeRemoteStats),
+  (`Lake.BuildContext.outputsRef?, .start true "`-o`'s table: a build with `-o` is the fallback `options`"),
+  (`Lake.BuildContext.stamps, .start false "the stamp files as the build found them; each key that runs reads them"),
+  (`Lake.BuildContext.moduleTimes?, .record `Lake.ModuleTimes.markSeen),
+  (`Lake.BuildContext.sidecarCache, usageCache),
+  (`Lake.BuildContext.fileDigests, usageCache),
+  (`Lake.BuildContext.digestLog, usageCache),
+  (`Lake.BuildContext.kernelProviders, usageCache),
+  (`Lake.BuildContext.usageViews, usageCache),
+  (`Lake.BuildContext.usageFacts, usageCache),
+  (`Lake.BuildContext.keptChecker?, .start false "the kept-module checker, which each key that runs asks"),
+  (`Lake.BuildContext.keptExclude, .start false "the modules that the kept-module checker leaves out"),
+  (`Lake.BuildContext.usageCutoffInFlight, .untouched "the count of the usage cutoff's reads in flight")
 ]
 
 end Lake.Resident

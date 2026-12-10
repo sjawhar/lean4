@@ -19,9 +19,11 @@ the process answers `welcome` (its `pid` and `state`) or `mismatch` (the `part` 
 
 With `requestKind` `build` (also where it is missing), the client sends `build` (`args`, `cwd`, `env`,
 `stdoutTty`, `stderrTty`, `clientPid`); the process sends `out` frames (the stream, 1 or 2, then the
-raw bytes) and one `exit` frame (`exit`, `reloaded`). With `requestKind` `status`, the client sends
-`status` (`{}`) and the process answers `status` (`jobResults`, `storeEntries`). The payloads but
-`out`'s are JSON.
+raw bytes) and one `exit` frame (`exit`, `reloaded`, `configImports`, `missedHandover`, `peakKiB`, and
+the watch's `watch`, `reusedModules`, `checkedModules`, `targetModules` and `refetchedKeys`). With
+`requestKind` `status`, the client sends `status` (`{}`, or `place`: paths to place) and the process
+answers `status` (`jobResults`, `storeEntries`, `watch`, `named`, `namedPaths`, and with `place` one
+line for each path). The payloads but `out`'s are JSON.
 -/
 
 open Lean Std.Internal.UV

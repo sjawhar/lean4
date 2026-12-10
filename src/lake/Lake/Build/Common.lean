@@ -586,9 +586,10 @@ their recorded hashes. Their bytes are kept there for diagnosis; Lake never read
 
 partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (Option FilePath) := do
   let dest := dir / s!"{name}.{n}"
-  match (← (IO.FS.hardLink file dest).toBaseIO) with
-  | .ok _ =>
+  match (← (hardLinkRecorded file dest).toBaseIO) with
+  | .ok made =>
     removeFileIfExists file
+    made.record
     return some dest
   | .error (.alreadyExists ..) => quarantineAs dir file name (n + 1)
   | .error (.noFileOrDirectory ..) => return none
@@ -651,13 +652,14 @@ def cannotHardLink (e : IO.Error) : Bool :=
 /--
 The artifact directories of caches into which a hard link failed in this process because the file
 system cannot hard-link (`cannotHardLink`), each with that error. `Cache.insertEntry` tries no more
-hard links into them, and writes no temporary copies there.
+hard links into them, and writes no temporary copies there. Jobs on several threads prepend to it,
+which copies no earlier entry.
 -/
-builtin_initialize noHardLinkDirs : IO.Ref (Array (FilePath × IO.Error)) ← IO.mkRef #[]
+builtin_initialize noHardLinkDirs : IO.Ref (List (FilePath × IO.Error)) ← IO.mkRef []
 
 /-- Forgets the directories where hard links failed, which a new process tries again. -/
 public def resetHardLinkDirs : BaseIO Unit :=
-  noHardLinkDirs.set #[]
+  noHardLinkDirs.set []
 
 /--
 Makes the entry of `cache` for the artifact `descr` hold the build output `file`, whose contents
@@ -707,14 +709,18 @@ def Cache.insertEntry
     | .error _ => return true
   else
     cacheIO <| createParentDirs entry
-  if let some (_, e) := (← noHardLinkDirs.get).find? (·.1 == cache.artifactDir) then
+  if let some (_, e) := (← noHardLinkDirs.get).foldl
+      (fun found x => if x.1 == cache.artifactDir then some x else found) none then
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link an earlier \
       entry: {e}"
     return false
   let linked : Except IO.Error Unit ← cacheIO do
     unless text do
-      match (← (IO.FS.hardLink file entry).toBaseIO) with
-      | .ok _ | .error (.alreadyExists ..) => return .ok ()
+      match (← (hardLinkRecorded file entry).toBaseIO) with
+      | .ok made =>
+        made.record
+        return .ok ()
+      | .error (.alreadyExists ..) => return .ok ()
       | .error e =>
         -- The file system cannot hard-link, so the temporary copy cannot be linked either
         if cannotHardLink e then return .error e
@@ -723,7 +729,7 @@ def Cache.insertEntry
   | .ok _ => return true
   | .error e =>
     if cannotHardLink e then
-      noHardLinkDirs.modify (·.push (cache.artifactDir, e))
+      noHardLinkDirs.modify ((cache.artifactDir, e) :: ·)
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link the entry: {e}"
     return false
 
@@ -1087,12 +1093,14 @@ public def restoreArtifact
         if hashBytes? entry text == some art.hash then
           let tmp := file.addExtension "relink"
           removeFileIfExists tmp
-          if let .ok _ ← (IO.FS.hardLink art.path tmp).toBaseIO then
+          if let .ok made ← (hardLinkRecorded art.path tmp).toBaseIO then
             match (← (IO.FS.rename tmp file).toBaseIO) with
             | .ok _ =>
               if exe then
                 let r := {read := true, write := false, execution := exe}
                 setAccessRightsIfChanged file ⟨r, r, r⟩
+              -- The link record names the output, as the rename and the mode change left it
+              made.record file
             | .error e =>
               -- `file` has the artifact's hash, so it can stay. Linux overlayfs fails this rename
               -- with ESTALE when `file` is a copied-up lower-layer file that is already a link to
@@ -1117,18 +1125,21 @@ public def restoreArtifact
     clearFileHash file
   logVerbose s!"found artifact in cache: {art.path}"
   createParentDirs file
-  if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
+  match ← (hardLinkRecorded art.path file).toBaseIO with
+  | .error e =>
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
     copyFile art.path file
     -- make the local file unwritable where possible to discourage users from
     -- writing to such paths as this can corrupt the cache if the file was hard linked instead
     let r := {read := true, write := false, execution := exe}
     setAccessRightsIfChanged file ⟨r, r, r⟩
-  else if exe then
-    -- Ensure restored executables are executable
-    -- They may not have been if acquired through `lake cache get`
-    let r := {read := true, write := false, execution := exe}
-    setAccessRightsIfChanged file ⟨r, r, r⟩
+  | .ok made =>
+    if exe then
+      -- Ensure restored executables are executable
+      -- They may not have been if acquired through `lake cache get`
+      let r := {read := true, write := false, execution := exe}
+      setAccessRightsIfChanged file ⟨r, r, r⟩
+    made.record
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
   return art.useLocalFile file
@@ -1462,8 +1473,11 @@ def placeFileAs (src name tmp : FilePath) : JobM FilePath := do
   -- Removing an output keeps its `.hash` file, which would describe older contents
   clearFileHash name
   createParentDirs name
-  match (← (IO.FS.hardLink src name).toBaseIO) with
-  | .ok _ | .error (.alreadyExists ..) => return name
+  match (← (hardLinkRecorded src name).toBaseIO) with
+  | .ok made =>
+    made.record
+    return name
+  | .error (.alreadyExists ..) => return name
   | .error e =>
     logVerbose s!"could not hard link {src} to {name}, copying instead; error: {e}"
     if let .error e ← (copyFile src tmp *> IO.FS.rename tmp name).toBaseIO then
