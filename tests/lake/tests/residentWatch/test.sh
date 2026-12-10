@@ -132,13 +132,16 @@ enter() {
   CASE_DIR=$WORK/$CASE${CASE_SUB:+-$CASE_SUB}
   TREE=$CASE_DIR/tree
   mkdir -p "$TREE"
+  # The copies keep the fixtures' modes, and CI checks out tracked files read-only: make each copy writable before an
+  # overlay or the request target writes into it
   cp -a "$RESIDENT_TEST_DIR/$1/." "$TREE/"
+  chmod -R u+w "$TREE"
   if [ -n "${2:-}" ]; then
     if [ -f "$RESIDENT_TEST_DIR/$2/lakefile.lean" ]; then rm -f "$TREE/lakefile.toml"; fi
     cp -a "$RESIDENT_TEST_DIR/$2/." "$TREE/"
+    chmod -R u+w "$TREE"
   fi
   if [ -f "$TREE/lakefile.lean" ]; then cat "$RESIDENT_TEST_DIR/request-target.inc" >> "$TREE/lakefile.lean"; fi
-  chmod -R u+w "$TREE"
   export LAKE_RESIDENT_WATCH_LOG=$CASE_DIR/watch.jsonl
   export LAKE_CACHE_DIR=$CASE_DIR/cache
   cd "$TREE"
@@ -283,10 +286,14 @@ against_fresh() {
   test_cmd env "SAME_REMOTE_LOG=${SVC_LOG:-remote.jsonl}" "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" \
     "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
 }
-# same_output: the case's build printed what the fresh build printed, less job times and the trees' paths
+# same_output: the case's build printed what the fresh build printed, less job times, each line's job counter
+# (`[i/n]`) and the trees' paths. A fresh Lake numbers a job in the order its monitor sees jobs finish
+# (`Monitor.scanJobs`, `Build/Run.lean`), which the machine's load decides; the process's kept jobs are finished when
+# they are registered, so it numbers them as a fresh Lake whose jobs all finish before the first scan. The final line
+# keeps the job count.
 same_output() {
-  test_exp "$(sed -E -e "s|$CASE_DIR/||g" -e 's/ \([0-9.]+m?s\)//' "$RB_OUT")" = \
-    "$(sed -E -e "s|$(dirname "$FRESH_TREE")/||g" -e 's/ \([0-9.]+m?s\)//' "$FRESH_OUT")"
+  test_exp "$(sed -E -e "s|$CASE_DIR/||g" -e 's/ \([0-9.]+m?s\)//' -e 's/ \[[0-9]+\/[0-9]+\]//' "$RB_OUT")" = \
+    "$(sed -E -e "s|$(dirname "$FRESH_TREE")/||g" -e 's/ \([0-9.]+m?s\)//' -e 's/ \[[0-9]+\/[0-9]+\]//' "$FRESH_OUT")"
 }
 
 # --- The client's line ---
@@ -438,6 +445,7 @@ shared_trees() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   mkdir -p "$CASE_DIR/second"
   cp -a "$RESIDENT_TEST_DIR/${1:-plain}/." "$CASE_DIR/second/"
+  chmod -R u+w "$CASE_DIR/second"
   if [ -n "${2:-}" ]; then
     if [ -f "$RESIDENT_TEST_DIR/$2/lakefile.lean" ]; then rm -f "$CASE_DIR/second/lakefile.toml"; fi
     cp -a "$RESIDENT_TEST_DIR/$2/." "$CASE_DIR/second/"
@@ -523,8 +531,8 @@ case_plainHit() {
   wall_reused 5
 }
 
-# The second no-change build prints what a fresh no-change build prints, less the times, with its replayed warning and
-# its job count.
+# The second no-change build prints what a fresh no-change build prints, less the times and each line's job counter,
+# with its replayed warning and its job count.
 case_console() {
   enter plain
   warm --
@@ -2250,6 +2258,7 @@ EOF
   expect_local "$pid" off
   mkdir -p "$CASE_DIR/third"
   cp -a "$RESIDENT_TEST_DIR/plain/." "$CASE_DIR/third/"
+  chmod -R u+w "$CASE_DIR/third"
   rm -f "$CASE_DIR/third/lakefile.toml"
   cp -a "$RESIDENT_TEST_DIR/carry/." "$CASE_DIR/third/"
   chmod -R u+w "$CASE_DIR/third"
