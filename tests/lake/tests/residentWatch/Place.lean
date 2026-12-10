@@ -171,8 +171,7 @@ def main (args : List String) : IO UInt32 := do
       for e in evs, line in lines do
         let dir := (ws.find? (·.1 == e.wd)).map (rel ·.2) |>.getD "?"
         let w := want dir e
-        let decision := line
-        check fails (w.ok decision) s!"{label}: {dir}/{e.name} (mask {e.mask}): want {w.describe}, got {decision}"
+        check fails (w.ok line) s!"{label}: {dir}/{e.name} (mask {e.mask}): want {w.describe}, got {line}"
   -- An event of a descriptor not in the map, and an event with no name where rule 4 needs one
   let bytes := eventBytes 999 IN_MODIFY "A.lean" ++ eventBytes 2 IN_CREATE ""
   let ws := #[(1, tree.toString), (2, (tree / "W").toString)]

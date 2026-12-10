@@ -49,7 +49,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
-  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative)
+  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild)
 if [ -z "${RESIDENT_WATCH_CASE:-}" ]; then
   ./clean.sh
   failed=()
@@ -431,9 +431,9 @@ olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}";
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
 append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
 
-# shared_trees [PACKAGE]: two trees on the case's Lake cache (the artifact cache on): a fresh Lake builds the case's
-# tree, which fills the cache, and then a second tree (CASE_DIR/second, a copy of the same sources), which restores
-# the same outputs from the cache with Lake, recording its links (rule 9)
+# shared_trees [PACKAGE [OVERLAY]]: two trees on the case's Lake cache (the artifact cache on): a fresh Lake builds the
+# case's tree, which fills the cache, and then a second tree (CASE_DIR/second, a copy of the same sources), which
+# restores the same outputs from the cache with Lake, recording its links (rule 9)
 shared_trees() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   mkdir -p "$CASE_DIR/second"
@@ -862,7 +862,53 @@ case_editDuringBuild() {
   wmod T.M reused
   against_fresh -- T
   wmod T.M dirty named
+  # The watch's event names the source; a head that drops a build's events leaves it to rule 6's stat (`by: stat`)
+  wnamed "$TREE/T/M.lean" watch
 }
+
+# during_hold COMMAND...: a build of `hold`, which waits once `T.M` is built; COMMAND runs while it waits, as another
+# process's write during the build, after the build reached `T.M`
+during_hold() {
+  rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- hold
+  local held=$RB_PID
+  wait_file "$CASE_DIR/held.started" 120 || { touch "$CASE_DIR/go"; collect "$held"; cat "$RB_OUT"; fail "$CASE: hold did not start"; }
+  "$@"
+  touch "$CASE_DIR/go"
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+}
+
+# Another process changes a kept file of T.M that no stat reads, during the build, after the build reached T.M: first
+# it removes T.M's `.olean`, then it rewrites T.M's `.trace` in place (the same file, another text). The held build
+# served T.M from the kept results, and for a unit that a build served the keep reads none of its outputs, traces or
+# `.hash` files, so only the watch's event names T.M for the next build, which restores the `.olean` and builds again
+# after the rewritten trace as a fresh Lake does.
+case_outputRemovedDuringBuild() {
+  enter targets
+  warm --
+  during_hold rm "$(olean T.M)"
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+  # That build wrote T.M's outputs, so its own writes name T.M at the next build, which keeps it again
+  wb0 -- T
+  wmod T.M dirty named
+  local trace
+  trace=$(olean T.M)
+  trace=${trace%.olean}.trace
+  test_exp -f "$trace"
+  during_hold rewrite_in_place "$trace"
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+}
+rewrite_in_place() { chmod u+w "$1"; printf '{}\n' > "$1"; }
 
 # A module that a build compiled is checked at the next build and reused at the one after.
 case_ownWrites() {
@@ -1937,11 +1983,15 @@ case_linkRecordOlder() {
 # inflate FILE: appends copies of FILE's lines after its header until it is larger than 1 MiB, so that the next flush
 # rewrites it
 inflate() {
-  local body
+  local body size n i LC_ALL=C
   have_record "$1" || return 0
   body=$(tail -n +2 "$1")
   [ -n "$body" ] || { wfail "the record $1 names nothing"; return 0; }
-  while [ "$(fsize "$1")" -le $((1024 * 1024 + 4096)) ]; do printf '%s\n' "$body" >> "$1"; done
+  size=$(fsize "$1")
+  # The fewest copies of the body (and its newline) that take the file past 1 MiB + 4 KiB, appended in one write
+  n=0
+  if [ "$size" -le $((1024 * 1024 + 4096)) ]; then n=$(( (1024 * 1024 + 4096 - size) / (${#body} + 1) + 1 )); fi
+  for ((i = 0; i < n; i++)); do printf '%s\n' "$body"; done >> "$1"
 }
 
 # Flushes of two trees' Lakes at once, and a flush that finds its record larger than twice its header's `size`: each
@@ -2026,7 +2076,9 @@ case_linkRecordWaiter() {
   test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/../remoteCachePush/push_check.py" flip "$(olean W.A)"
   local rewrite=$CASE_DIR/rewrite.so
   test_cmd cc -shared -fPIC -o "$rewrite" "$RESIDENT_TEST_DIR/RewriteHold.c" -ldl
-  before=$(if [ -f "$rec" ]; then jq -s --arg p "$entry" '[.[] | select(.p? == $p) | .f] | max // 0' "$rec"; else echo 0; fi)
+  # latest_f: the newest flush that the record gives for the cache entry's own name, 0 where it gives none
+  latest_f() { jq -s --arg p "$entry" '[.[] | select(.p? == $p) | .f] | max // 0' "$rec"; }
+  before=$(if [ -f "$rec" ]; then latest_f; else echo 0; fi)
   rm -f "$CASE_DIR/entry-ready" "$CASE_DIR/entry-release" "$CASE_DIR/push-linked" "$CASE_DIR/rewrite-ready"
   mkfifo "$CASE_DIR/rewrite-gate"
   (PROBE_ENTRY_READY=$CASE_DIR/entry-ready PROBE_ENTRY_RELEASE=$CASE_DIR/entry-release LD_PRELOAD="$INTERPOSE:$rewrite" \
@@ -2054,7 +2106,7 @@ case_linkRecordWaiter() {
   wait_file "$CASE_DIR/push-linked" 120 || { cat "$CASE_DIR/push.out"; fail "$CASE: the push did not link its captured entry back"; }
   if [ "$recorded" = 1 ]; then
     wexp "push's latest flush while rewrite is held" \
-      "$(jq -s --arg p "$entry" '[.[] | select(.p? == $p) | .f] | max // 0' "$rec")" "$before"
+      "$(latest_f)" "$before"
     kill -0 "$push" 2>/dev/null || wfail "the push ended while the record rewrite still held its lock"
     printf x > "$CASE_DIR/rewrite-gate"
   fi
@@ -2066,7 +2118,7 @@ case_linkRecordWaiter() {
   if have_record "$rec"; then
     test_cmd jq -c . "$rec" > /dev/null
     local after
-    after=$(jq -s --arg p "$entry" '[.[] | select(.p? == $p) | .f] | max // 0' "$rec")
+    after=$(latest_f)
     [ "$after" -gt "$before" ] || wfail "the push's return link has no later flush in the rewritten record"
     [ "$(jq -r '.p // empty' "$rec" | grep -cxF "$(olean W.B)" || true)" -ge 1 ] ||
       wfail "the rewritten record lost the build's restored output"
@@ -2117,13 +2169,16 @@ carry_check() {
     esac
   done
 }
-# wcounted PATH true|false: the watch log's last candidate line of PATH (a first-tree file that rule 9's keep read) has
-# a counted name (true) or none (false)
+# candidate_line PATH: the watch log's last candidate line of PATH (a first-tree file that rule 9's keep read), or
+# nothing
+candidate_line() {
+  jq -c --arg p "$1" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null | tail -n 1
+}
+# wcounted PATH true|false: PATH's last candidate line has a counted name (true) or none (false)
 wcounted() {
   resident_on || return 0
   local line
-  line=$(jq -c --arg p "$1" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null |
-    tail -n 1) || line=''
+  line=$(candidate_line "$1") || line=''
   [ -n "$line" ] || { wfail "no candidate line of $1"; return 0; }
   wexp "a counted name of $1" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"$line")" "$2"
 }
@@ -2138,8 +2193,7 @@ case_linkCarryRebuild() {
   carry_check W.A=reused W.B=reused
   if resident_on; then
     local line
-    line=$(jq -c --arg p "$(olean W.A)" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null |
-      tail -n 1) || line=''
+    line=$(candidate_line "$(olean W.A)") || line=''
     [ -n "$line" ] || wfail "no candidate line of $(olean W.A)"
     wexp "a counted name of W.A's .olean" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"${line:-{\}}")" true
     wexp "its latest stamp line's k at most the name's f" \
@@ -2320,10 +2374,12 @@ case_linkCarryIdle() {
   key=$(rkey "$TREE")
   rec=$LAKE_CACHE_DIR/links/$key.jsonl
   dirs=$LAKE_CACHE_DIR/links/$key.dirs.jsonl
-  before=$(stat -c '%s %Y' "$rec" "$dirs" 2>/dev/null || echo none)
+  have_record "$rec" || return 0
+  have_record "$dirs" || return 0
+  before=$(stat -c '%s %Y' "$rec" "$dirs")
   against_fresh --
   against_fresh --
-  test_exp "$(stat -c '%s %Y' "$rec" "$dirs" 2>/dev/null || echo none)" = "$before"
+  test_exp "$(stat -c '%s %Y' "$rec" "$dirs")" = "$before"
   if resident_on; then wobj; wexp "carryNs" "$(wq '.carryNs')" 0; fi
 }
 
