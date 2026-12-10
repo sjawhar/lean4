@@ -1184,18 +1184,15 @@ public:
         return false;
     }
     /* Adds `n` unless the set holds an equal name; returns whether it did. */
-    bool insert(b_obj_arg n) { bool same; return insert(n, same); }
-    /* As `insert(n)`, and sets `same` to whether the name the set holds is the object `n` itself. */
-    bool insert(b_obj_arg n, bool & same) {
+    bool insert(b_obj_arg n) {
         uint64_t h = lean_name_hash(n);
         size_t i = h & m_mask;
         while (object * o = m_slots[i].m_name) {
-            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) { same = o == n; return false; }
+            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) return false;
             i = (i + 1) & m_mask;
         }
         lean_inc(n);
         m_slots[i] = {n, h};
-        same = true;
         if (2 * ++m_size > m_mask) grow();
         return true;
     }
@@ -1208,6 +1205,34 @@ public:
         return r;
     }
 };
+
+/* A per-thread, direct-mapped cache of objects, each held by a reference so that no other object can take a cached
+address: a hit is the same object, found by one pointer compare. Its users store only a name the same thread's set
+already holds, which no set ever drops, or an extension whose `g_digested` answer is final, so a hit skips only work
+whose outcome is known, and a first sighting still takes the path to the process-wide set. Storing takes a reference
+to the new occupant and releases the evicted one; the destructor, run at thread exit, releases all. */
+class ptr_cache {
+    static constexpr unsigned bits = 10;
+    object * m_slots[size_t(1) << bits] = {};
+    static size_t index(b_obj_arg o) { return ptr_index(o, 64 - bits); }
+public:
+    ptr_cache() = default;
+    ptr_cache(ptr_cache const &) = delete;
+    ~ptr_cache() { for (object * o : m_slots) if (o) lean_dec(o); }
+    bool contains(b_obj_arg o) const { return m_slots[index(o)] == o; }
+    void store(b_obj_arg o) {
+        object *& s = m_slots[index(o)];
+        object * old = s;
+        lean_inc(o);
+        s = o;
+        if (old) lean_dec(old);
+    }
+};
+
+struct resolved_reads {
+    resolved_set names;
+    ptr_cache    cache;
+};
 }
 
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
@@ -1218,7 +1243,7 @@ static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.
 static resolved_set * g_resolved = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_resolved);
+MK_THREAD_LOCAL_GET_DEF(resolved_reads, get_seen_resolved);
 
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
     g_resolved_on.store(true);
@@ -1227,9 +1252,13 @@ extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
-    if (!get_seen_resolved().insert(n)) return x;
-    lock_guard<mutex> lock(g_resolved_mutex);
-    if (g_resolved->insert(n)) lean_mark_mt(n);
+    resolved_reads & seen = get_seen_resolved();
+    if (seen.cache.contains(n)) return x;
+    if (seen.names.insert(n)) {
+        lock_guard<mutex> lock(g_resolved_mutex);
+        if (g_resolved->insert(n)) lean_mark_mt(n);
+    }
+    seen.cache.store(n);
     return x;
 }
 
@@ -1261,15 +1290,14 @@ static resolved_set * g_entry_extensions = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index; set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
 struct found_reads {
-    static constexpr unsigned cache_bits = 10;
     resolved_set names;
-    // Per thread, and only of objects `names` holds a reference to: no other object can have a cached address.
-    object * cache[size_t(1) << cache_bits] = {};
-    object *& cache_slot(b_obj_arg n) {
-        return cache[ptr_index(n, 64 - cache_bits)];
-    }
+    ptr_cache    cache;
 };
 MK_THREAD_LOCAL_GET_DEF(found_reads, get_seen_found);
+struct digested_answers {
+    ptr_cache yes, no;
+};
+MK_THREAD_LOCAL_GET_DEF(digested_answers, get_digested_answers);
 struct state_bits {
     std::vector<uint64_t> words;
     bool insert(size_t idx) {
@@ -1312,6 +1340,15 @@ void note_all(resolved_set & all, b_obj_arg n) {
 void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
     if (!seen.insert(n)) return;
     note_all(all, n);
+}
+// `g_digested->contains(ext)`; call only once `g_digested_ready` reads true, after which the answers are final.
+bool is_digested(b_obj_arg ext) {
+    digested_answers & a = get_digested_answers();
+    if (a.yes.contains(ext)) return true;
+    if (a.no.contains(ext)) return false;
+    bool r = g_digested->contains(ext);
+    (r ? a.yes : a.no).store(ext);
+    return r;
 }
 void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
     read_pair p{name(ext, true), name(key, true)};
@@ -1372,11 +1409,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
     found_reads & seen = get_seen_found();
-    object *& cached = seen.cache_slot(n);
-    if (cached == n) return x;
-    bool same;
-    bool added = seen.names.insert(n, same);
-    if (same) cached = n;
+    if (seen.cache.contains(n)) return x;
+    bool added = seen.names.insert(n);
+    seen.cache.store(n);
     if (!added) return x;
     lean_usage_note_resolved(n, box(0));
     note_all(*g_found, n);
@@ -1392,7 +1427,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     // Publish the immutable inventory to threads that predate the recording window.
-    if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && g_digested->contains(ext))
+    if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return lean_usage_note_found(n, x);
     note_pair(get_seen_decls(), *g_decls, ext, n);
     return x;
