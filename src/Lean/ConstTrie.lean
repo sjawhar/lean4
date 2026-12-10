@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Declaration
 public import Lean.Data.PersistentHashMap
+public import Lean.Util.UsedByChecks
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 import Init.Data.Array.QSort
@@ -239,6 +240,40 @@ public opaque LookupCache.new : BaseIO LookupCache
 @[extern "lean_imported_consts_cache_num_live"]
 public opaque LookupCache.numLive : BaseIO Nat
 
+opaque SealedDataImpl (α : Type) : NonemptyType.{0}
+
+/--
+An `α` that only this module, and the precise readers that `SealedData.get` names (in `Lean.Environment` and
+`Lean.Util.ModuleUsage`, through `import all`), can read back: imported data whose every other read goes through a
+function that records it for the usage data. The type is opaque, so that
+neither a projection nor `cases` takes a stored value apart. A private field type would not do: `cases` takes a value
+of any inductive type apart in any file, private or not.
+-/
+public def SealedData (α : Type) : Type := (SealedDataImpl α).type
+
+public instance : Nonempty (SealedData α) := (SealedDataImpl α).property
+
+@[inline] unsafe def SealedData.mkUnsafe (a : α) : SealedData α := unsafeCast a
+
+/-- Seals `a`. -/
+@[implemented_by SealedData.mkUnsafe]
+public opaque SealedData.mk (a : α) : SealedData α
+
+public instance [Inhabited α] : Inhabited (SealedData α) := ⟨.mk default⟩
+
+@[inline] unsafe def SealedData.getUnsafe [Inhabited α] (s : SealedData α) : α := unsafeCast s
+
+/--
+The value that `s` seals.
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the module-data and extension-entry readers of `Lean.Environment`
+(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the usage writer's `ModuleUsage.specLookups`, after the
+writer's snapshot of the recorded reads.
+-/
+@[implemented_by SealedData.getUnsafe]
+opaque SealedData.get [Inhabited α] (s : SealedData α) : α
+
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in
 /--
@@ -278,16 +313,23 @@ instance : Inhabited (ImportedNode α) := ⟨.merged .anonymous none #[] .empty�
 Merged view of the per-module constant prefix trees of all imported modules. For each name, the
 view also stores the index of the first module declaring it. Its nodes and every function reading
 that index are private, so that code outside the environment learns the module of an imported name
-only through `Kernel.Environment.getModuleIdxFor?`. A view is represented by its root node at
-runtime, as the structure has a single field; `src/library/const_cache.cpp` relies on that.
+only through `Kernel.Environment.getModuleIdxFor?`; the root is sealed (`SealedData`), so that `cases` on a view
+does not reveal its nodes either. A view is represented by its root node at runtime, as the structure has a single
+field and `SealedData` is a cast; `src/library/const_cache.cpp` relies on that.
 -/
 public structure ImportedConsts (α : Type) where
   private mk ::
-  private root : ImportedNode α
+  private root : SealedData (ImportedNode α)
+
+/-- The root node of `t`. -/
+@[inline] def ImportedConsts.node (t : ImportedConsts α) : ImportedNode α := t.root.get
+
+/-- The view whose root is `n`. -/
+@[inline] def ImportedConsts.ofNode (n : ImportedNode α) : ImportedConsts α := ⟨.mk n⟩
 
 namespace ImportedConsts
 
-public def empty : ImportedConsts α := ⟨default⟩
+public def empty : ImportedConsts α := .ofNode default
 
 public instance : Inhabited (ImportedConsts α) := ⟨empty⟩
 
@@ -312,12 +354,12 @@ by key hash.
 -/
 public def mkMerged (key : Name) (entry? : Option (α × Nat))
     (children : Array (ImportedConsts α)) : ImportedConsts α :=
-  let children := children.map (·.root)
-  ⟨.merged key entry? children (buildChildIndex children ImportedConsts.key)⟩
+  let children := children.map (·.node)
+  .ofNode (.merged key entry? children (buildChildIndex children ImportedConsts.key))
 
 /-- Wraps `t` in a `cached` root with a fresh lookup cache, freed together with the result. -/
 public def withCache (t : ImportedConsts α) : BaseIO (ImportedConsts α) := do
-  return ⟨.cached (some (← LookupCache.new)) t.root⟩
+  return .ofNode (.cached (some (← LookupCache.new)) t.node)
 
 /--
 Empties the cache field of a `cached` root in place, so that the view can be compacted; lookups
@@ -398,7 +440,7 @@ partial def findEntryAux : ImportedNode α → Array Name → Nat → Option (α
 /-- Finds the value for `n` together with the index of the first module declaring it. -/
 def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
   let path := prefixesOf n
-  findEntryAux t.root path path.size
+  noteFound n (findEntryAux t.node path path.size)
 
 /--
 `findEntry?` for the constants view, memoized in a lock-free cache: the one owned by a `cached`
@@ -409,6 +451,19 @@ on the view and key, and a miss walks the view natively, as `findEntry?` does.
 @[extern "lean_imported_consts_find_entry_cached"]
 opaque findEntryCached? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
     Option (ConstantInfo × Nat)
+
+/--
+`findEntryCached?` without its record of a by-name read (`noteFound`).
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: `Environment.getKernelDeclarersIfOther?`, which records the name
+as resolved (`noteResolved`), and `Environment.findImportedUnrecorded?`, for the usage writer's reference walk.
+-/
+@[extern "lean_imported_consts_find_entry_cached_raw"]
+def findEntryCachedRaw? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
+    Option (ConstantInfo × Nat) :=
+  let path := prefixesOf n
+  findEntryAux t.node path path.size
 
 /-- `find?` for the constants view, memoized like `findEntryCached?`. -/
 @[inline]
@@ -457,10 +512,10 @@ def modIdxCore (entry : Option (ConstantInfo × Nat)) (extras : ImportedConsts U
   let path := prefixesOf n
   match entry with
   | some (_, i) =>
-    match findModIdxBelowAux i extras.root path path.size with
+    match findModIdxBelowAux i extras.node path path.size with
     | some j => some j
     | none   => some i
-  | none => findModIdxAux extras.root path path.size
+  | none => findModIdxAux extras.node path path.size
 
 /--
 `modIdxCore` for `n`, with the entry of the constants view `consts`, memoized in the entry for `n`
@@ -479,12 +534,24 @@ hold them; clearing merely reopens their slots.
 @[extern "lean_imported_consts_cache_reset"]
 public opaque resetCache : IO Unit
 
-public def find? (t : ImportedConsts α) (n : Name) : Option α :=
-  let path := prefixesOf n
-  findValAux t.root path path.size
+/--
+`find?` without its record of a by-name read (`noteFound`).
 
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: `find?`, and `finalizeImport`, which resolves the entries of
+duplicate imported names before recording starts.
+-/
+def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
+  let path := prefixesOf n
+  findValAux t.node path path.size
+
+public def find? (t : ImportedConsts α) (n : Name) : Option α :=
+  noteFound n (t.findRaw? n)
+
+@[extern "lean_imported_consts_contains"]
 public def contains (t : ImportedConsts α) (n : Name) : Bool :=
-  t.find? n |>.isSome
+  let path := prefixesOf n
+  noteResolved n (findModIdxAux t.node path path.size).isSome
 
 /-- A constant name declared by more than one module; see `collectDuplicates`. -/
 structure Duplicate (α : Type) where
@@ -594,7 +661,7 @@ declarations must have been ruled out beforehand, e.g. using `collectDuplicates`
 -/
 public def mergeModuleTreesLazy (trees : Array (Nat × ConstTrie α))
     (resolve : Array (α × Nat) → Option (α × Nat) := (·[0]?)) : ImportedConsts α :=
-  ⟨mergeLazy resolve .anonymous trees⟩
+  .ofNode (mergeLazy resolve .anonymous trees)
 
 partial def modifyAtAux (t : ImportedNode α) (n : Name) (f : ImportedNode α → ImportedNode α) :
     ImportedNode α :=
@@ -622,7 +689,7 @@ Replaces the subview for `n` using `f`. `n` must be a prefix shared by several m
 -/
 public def modifyAt (t : ImportedConsts α) (n : Name)
     (f : ImportedConsts α → ImportedConsts α) : ImportedConsts α :=
-  ⟨modifyAtAux t.root n fun node => (f ⟨node⟩).root⟩
+  .ofNode (modifyAtAux t.node n fun node => (f (.ofNode node)).node)
 
 partial def forceExpandedAux : ImportedNode α → ImportedNode α
   | .lazy k entry expanded =>
@@ -639,7 +706,7 @@ as for `--incr-header-save`, forces the thunks anyway; doing so eagerly instead 
 merges in the middle of compaction and compacting the thunk wrappers themselves.
 -/
 public def forceExpanded (t : ImportedConsts α) : ImportedConsts α :=
-  ⟨forceExpandedAux t.root⟩
+  .ofNode (forceExpandedAux t.node)
 
 partial def foldlMAux [Monad m] (t : ImportedNode α) (f : σ → Name → α → m σ) (init : σ) :
     m σ := do
@@ -658,7 +725,7 @@ partial def foldlMAux [Monad m] (t : ImportedNode α) (f : σ → Name → α �
   | .cached _ t => foldlMAux t f init
 
 public def foldlM [Monad m] (t : ImportedConsts α) (f : σ → Name → α → m σ) (init : σ) : m σ :=
-  foldlMAux t.root f init
+  foldlMAux t.node f (noteFoundAll init)
 
 public def foldl (t : ImportedConsts α) (f : σ → Name → α → σ) (init : σ) : σ :=
   t.foldlM (m := Id) f init
@@ -679,10 +746,21 @@ partial def foldlEntriesMAux [Monad m] (t : ImportedNode α) (f : σ → Name �
     (forceShared expanded).1.foldlM (fun s c => foldlEntriesMAux c f s) s
   | .cached _ t => foldlEntriesMAux t f init
 
+/--
+`foldlEntriesM` without its record of an all-at-once read (`noteFoundAll`).
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: `Environment.mkConst2ModIdx`, whose result `const2ModIdx` records
+as a read of every name's module (`noteAllResolved`).
+-/
+def foldlEntriesMRaw [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ)
+    (init : σ) : m σ :=
+  foldlEntriesMAux t.node f init
+
 /-- Like `foldlM`, but also passing the index of the first module declaring each name. -/
 def foldlEntriesM [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ) (init : σ) :
     m σ :=
-  foldlEntriesMAux t.root f init
+  foldlEntriesMAux t.node f (noteFoundAll init)
 
 public def forM [Monad m] (t : ImportedConsts α) (f : Name → α → m PUnit) : m PUnit :=
   t.foldlM (fun _ n v => f n v) ⟨⟩
@@ -750,7 +828,7 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   | none       => m.map₂.find? n
 
 public def contains (m : ConstMap) (n : Name) : Bool :=
-  m.map₂.contains n || (m.map₁.findConstCached? n).isSome
+  m.map₂.contains n || m.map₁.contains n
 
 public def insert (m : ConstMap) (n : Name) (v : ConstantInfo) : ConstMap :=
   { m with map₂ := m.map₂.insert n v }

@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Attributes
+import all Lean.Environment  -- for the raw state reader of the scope-stack operations below
 
 public section
 
@@ -163,11 +164,15 @@ structure ScopedEnvExtension (α : Type) (β : Type) (σ : Type) where
 
 builtin_initialize scopedEnvExtensionsRef : IO.Ref (Array (ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) ← IO.mkRef #[]
 
-unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ) := do
+-- Keep usage metadata out of `Descr`: stage0's native initializers also create these descriptors,
+-- and adding an object field would move the existing `trackGen` and `logWrites` scalar fields.
+unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ)
+    (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (ScopedEnvExtension α β σ) := do
   if descr.logWrites && descr.entryDecl?.isNone then
     throw <| IO.userError s!"scoped environment extension `{descr.name}` with `logWrites` \
       must set `entryDecl?`"
-  let ext ← registerPersistentEnvExtension {
+  -- exportEntriesFn traverses only newEntries; exportEntry? receives no imported sigma.
+  let ext ← registerPersistentEnvExtension (usagePolicy := usagePolicy) (exportStateImports := false) {
     name            := descr.name
     mkInitial       := mkInitial descr
     addImportedFn   := addImportedFn descr
@@ -187,7 +192,8 @@ unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (Scope
   return ext
 
 @[implemented_by registerScopedEnvExtensionUnsafe]
-opaque registerScopedEnvExtension (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ)
+opaque registerScopedEnvExtension (descr : Descr α β σ)
+  (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (ScopedEnvExtension α β σ)
 
 /--
 Applies a scope-stack operation `f`. `changed` must be set exactly when `f` changes the state in
@@ -217,7 +223,7 @@ def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Envi
 
 def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Environment) :
     Environment := Id.run do
-  let top :: state₂ :: stack := (ext.ext.getState (asyncMode := .local) env).stateStack | return env
+  let top :: state₂ :: stack := (ext.ext.getStateRaw (asyncMode := .local) env).stateStack | return env
   ext.modifyScopes env (changed := top.scopeChanged) (changedDecls := top.scopeChangedDecls)
     fun s => { s with stateStack := state₂ :: stack }
 
@@ -284,9 +290,25 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
   | top :: _ => top.state
   | _        => unreachable!
 
+/--
+`getState` without its record of a read of the extension's imported state.
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: `getReducibilityStatusCore`'s scoped half (`ReducibilityAttrs.lean`),
+`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstances`.
+-/
+private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
+    (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)
+    (genRecorded := false) : σ :=
+  match ext.ext.getStateRaw (asyncMode := asyncMode) (genRecorded := genRecorded) env |>.stateStack with
+  | top :: _ => top.state
+  | _ => unreachable!
+
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)
     (namespaceName : Name) : Environment := Id.run do
-  let s := ext.ext.getState (asyncMode := .local) env
+  let env := if usageReadsEnabled () && ext.ext.usagePolicy.moduleEntries then
+    noteUsageScope ext.ext.name namespaceName env else env
+  let s := ext.ext.getStateRaw (asyncMode := .local) env
   let top :: stack := s.stateStack | return env
   if top.activeScopes.contains namespaceName then
     return env
@@ -345,8 +367,9 @@ structure SimpleScopedEnvExtension.Descr (α : Type) (σ : Type) where
   /-- See `ScopedEnvExtension.Descr.entryDecl?`. -/
   entryDecl? : Option (α → Name) := none
 
-def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α σ) : IO (SimpleScopedEnvExtension α σ) := do
-  registerScopedEnvExtension {
+def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α σ)
+    (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (SimpleScopedEnvExtension α σ) := do
+  registerScopedEnvExtension (usagePolicy := usagePolicy) {
     name           := descr.name
     mkInitial      := return descr.initial
     addEntry       := descr.addEntry

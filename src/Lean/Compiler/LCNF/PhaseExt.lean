@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.LCNF.PublicDeclsExt
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
 
 public section
 
@@ -84,7 +86,7 @@ instance : Inhabited (DeclExt pu) :=
 
 def mkDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (DeclExt phase.toPurity) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -128,7 +130,7 @@ private abbrev findSigAtSorted? (sigs : Array (Signature pu)) (declName : Name) 
 
 def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (SigExt phase.toPurity) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},

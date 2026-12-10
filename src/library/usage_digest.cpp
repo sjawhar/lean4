@@ -7,11 +7,13 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <chrono>
 #include <ctime>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
 #include <vector>
+#include <unordered_set>
 #include <sys/stat.h>
 #if defined(LEAN_WINDOWS)
 #include <io.h>
@@ -22,6 +24,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <sys/vfs.h>
 #endif
 #include "runtime/io.h"
+#include "runtime/exception.h"
 #include "runtime/object_ref.h"
 #include "runtime/thread.h"
 #include "util/name.h"
@@ -46,6 +49,10 @@ extern "C" uint8 lean_usage_mdata_borrowed(obj_arg m);
 namespace {
 constexpr size_t digest_size = 16;
 struct digest { unsigned char b[digest_size]; };
+
+inline size_t ptr_index(object const * k, unsigned shift) {
+    return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> shift);
+}
 
 #ifndef LEAN_EMSCRIPTEN
 class hasher {
@@ -104,7 +111,7 @@ public:
     }
 };
 
-/* Open-addressing map from object pointers to digests. Keys are objects reachable from the borrowed root,
+/* Open-addressing map from object pointers to digests. Keys are objects reachable from the call's borrowed arguments,
 so they stay alive, and distinct, for the whole call. */
 class ptr_digest_map {
     struct slot { object * k; digest v; };
@@ -112,7 +119,7 @@ class ptr_digest_map {
     size_t            m_size = 0;
     unsigned          m_shift;
     size_t index(object * k) const {
-        return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> m_shift);
+        return ptr_index(k, m_shift);
     }
     void place(object * k, digest const & v) {
         size_t mask = m_slots.size() - 1;
@@ -288,6 +295,160 @@ public:
         return child(root);
     }
 };
+
+/* Hash the representation that ordinary module compaction preserves, never an inferred Lean
+type. In particular, Expr.Data is ordinary constructor scalar storage here. */
+class object_digester {
+    /* An object under way, whose children `next - 1` down to 0 are still to enter. */
+    struct frame {
+        object * o;
+        size_t   next;
+        bool     memo;  // whether `o`'s digest goes into `m_done`
+    };
+    /* Also holds the digests of the boxed scalars of at least `small_scalars`: a scalar's key is odd, so it never
+    equals an object's address. */
+    ptr_digest_map m_done;
+    std::vector<frame> m_stack;
+    /* The digests of the entered children of the objects of `m_stack`, each object's last child lowest. */
+    std::vector<digest> m_vals;
+    static constexpr size_t small_scalars = 256;
+    /* `m_small[v]`, the digest of the boxed scalar `v`, is set once bit `v` of `m_small_known` is. */
+    digest   m_small[small_scalars];
+    uint64_t m_small_known[small_scalars / 64] = {};
+
+    static object * deferred_value(object * o) {
+        switch (lean_ptr_tag(o)) {
+        case LeanThunk: return lean_thunk_get(o);
+        case LeanTask: return lean_task_get(o);
+        case LeanPromise: return reinterpret_cast<object *>(lean_to_promise(o)->m_result);
+        default: return nullptr;
+        }
+    }
+    digest scalar_digest(object * o) {
+        size_t v = lean_unbox(o);
+        if (v < small_scalars) {
+            uint64_t bit = uint64_t(1) << (v % 64);
+            if (!(m_small_known[v / 64] & bit)) {
+                m_small[v] = hasher(50).u64(v).finish();
+                m_small_known[v / 64] |= bit;
+            }
+            return m_small[v];
+        }
+        if (digest const * d = m_done.find(o)) return *d;
+        digest r = hasher(50).u64(v).finish();
+        m_done.insert(o, r);
+        return r;
+    }
+    /* Child `i` of `o`, an object that `enter` gave children. */
+    static object * child(object * o, size_t i) {
+        unsigned tag = lean_ptr_tag(o);
+        if (tag <= LeanMaxCtorTag) return lean_ctor_get(o, static_cast<unsigned>(i));
+        if (tag == LeanArray) return lean_array_cptr(o)[i];
+        return deferred_value(o);
+    }
+    /* Starts the digest of `o`, which is not a scalar: pushes it on `m_vals` if known, else pushes a frame for `o`,
+    forcing a deferred value. False, with both stacks cleared, if `o` is a reference. */
+    bool enter(object * o) {
+        if (o == nullptr) {  // in no Lean value; hashes as the zero digest
+            m_vals.push_back(digest{});
+            return true;
+        }
+        // A count of exactly one (-1 when multi-threaded) means that only the parent we came from reaches `o`.
+        int rc = lean_internal_get_rc(o);
+        bool memo = rc != 1 && rc != -1;
+        if (memo) {
+            if (digest const * d = m_done.find(o)) {
+                m_vals.push_back(*d);
+                return true;
+            }
+        }
+        unsigned tag = lean_ptr_tag(o);
+        if (tag == LeanRef) {
+            m_stack.clear();
+            m_vals.clear();
+            return false;
+        }
+        size_t n = 0;
+        if (tag <= LeanMaxCtorTag) n = lean_ctor_num_objs(o);
+        else if (tag == LeanArray) n = lean_array_size(o);
+        else if (tag == LeanThunk || tag == LeanTask || tag == LeanPromise) n = deferred_value(o) != nullptr;
+        m_stack.push_back(frame{o, n, memo});
+        return true;
+    }
+    /* The digest of `o`, whose entered children's digests end `m_vals`; pops those. */
+    digest node_digest(object * o) {
+        size_t top = m_vals.size();
+        // Field order reads `m_vals` downwards: children were entered last first.
+        auto child_digest = [&](object * c) { return lean_is_scalar(c) ? scalar_digest(c) : m_vals[--top]; };
+        unsigned tag = lean_ptr_tag(o);
+        hasher h(51);
+        h.u64(tag);
+        if (tag <= LeanMaxCtorTag) {
+            unsigned n = lean_ctor_num_objs(o);
+            h.u64(n);
+            for (unsigned i = 0; i < n; ++i) h.dig(child_digest(lean_ctor_get(o, i)));
+            size_t prefix = sizeof(lean_ctor_object) + n * sizeof(void *);
+            size_t scalars = lean_object_data_byte_size(o) - prefix;
+            h.str(reinterpret_cast<char const *>(lean_ctor_scalar_cptr(o)), scalars);
+        } else {
+            switch (tag) {
+            case LeanArray:
+                h.u64(lean_array_size(o));
+                for (size_t i = 0; i < lean_array_size(o); ++i) h.dig(child_digest(lean_array_cptr(o)[i]));
+                break;
+            case LeanScalarArray:
+                h.u64(lean_sarray_elem_size(o)).str(
+                    reinterpret_cast<char const *>(lean_sarray_cptr(o)),
+                    lean_sarray_size(o) * lean_sarray_elem_size(o));
+                break;
+            case LeanString:
+                h.u64(lean_string_len(o)).str(lean_string_cstr(o), lean_string_size(o) - 1);
+                break;
+            case LeanMPZ:
+                h.nat_val(TO_REF(nat, o));
+                break;
+            case LeanThunk: case LeanTask: case LeanPromise: {
+                object * v = deferred_value(o);
+                h.u8(v != nullptr);
+                if (v) h.dig(child_digest(v));
+                break;
+            }
+            default:
+                throw exception("usage digest cannot store a closure or external object");
+            }
+        }
+        m_vals.resize(top);
+        return h.finish();
+    }
+public:
+    // User-provided, so that `object_digester()` does not zero `m_small`.
+    object_digester() {}
+    /* False if `root` reaches a reference. The memo outlives a run, failed or not, so one digester can take several
+    roots of one call. Depth first, each object's children last first, with explicit stacks: terms can nest deeper
+    than the C stack allows. */
+    bool run(object * root, digest & result) {
+        if (lean_is_scalar(root)) {
+            result = scalar_digest(root);
+            return true;
+        }
+        if (!enter(root)) return false;
+        while (!m_stack.empty()) {
+            frame & f = m_stack.back();
+            if (f.next != 0) {
+                object * c = child(f.o, --f.next);
+                if (!lean_is_scalar(c) && !enter(c)) return false;
+                continue;
+            }
+            digest d = node_digest(f.o);
+            if (f.memo) m_done.insert(f.o, d);
+            m_stack.pop_back();
+            m_vals.push_back(d);
+        }
+        result = m_vals.back();
+        m_vals.pop_back();
+        return true;
+    }
+};
 #endif
 
 /* A `Lean.ModuleUsage.Digest`: a structure of two `UInt64`s, the digest's bytes read big-endian. */
@@ -314,6 +475,36 @@ extern "C" LEAN_EXPORT obj_res lean_usage_digest_bytes(b_obj_arg bytes) {
     digest d;
     memcpy(d.b, md, digest_size);
     return mk_digest_obj(d);
+#endif
+}
+
+extern "C" LEAN_EXPORT obj_res lean_usage_obj_digest(b_obj_arg o) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("usage digests require OpenSSL");
+#else
+    digest d;
+    if (!object_digester().run(o, d)) return box(0);
+    object * result = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(result, 0, mk_digest_obj(d));
+    return result;
+#endif
+}
+
+/* `lean_usage_obj_digest` of each element of `values`, by one digester, so an object several elements share is hashed
+once. */
+extern "C" LEAN_EXPORT obj_res lean_usage_obj_digests(b_obj_arg values) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("usage digests require OpenSSL");
+#else
+    size_t n = lean_array_size(values);
+    object_digester od;
+    // Every run before any allocation: a run throws on a closure or external object.
+    std::vector<std::pair<bool, digest>> ds(n);
+    for (size_t i = 0; i < n; i++) ds[i].first = od.run(lean_array_cptr(values)[i], ds[i].second);
+    object * r = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; i++)
+        lean_array_set_core(r, i, ds[i].first ? mk_option_some(mk_digest_obj(ds[i].second)) : mk_option_none());
+    return r;
 #endif
 }
 
@@ -785,7 +976,7 @@ class ptr_set {
     uint64_t          m_gen = 1;
     unsigned          m_shift;
     size_t index(object * k) const {
-        return static_cast<size_t>((reinterpret_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ull) >> m_shift);
+        return ptr_index(k, m_shift);
     }
     bool live(slot const & s) const { return s.m_gen == m_gen; }
     void place(object * k) {
@@ -817,14 +1008,16 @@ public:
 
 /* `Lean.ModuleUsage.ConstWalker`, and `Lean.exprConsts` without a metavariable context. Every expression and name it
 records is reachable from the terms the caller holds for the whole walk (for `usedFromInfoTrees`, which takes them
-borrowed (`@&`), the info trees: their terms and the assignments of their metavariable contexts; for `exprConsts`, its
-borrowed argument), so pointers stay valid and distinct without references. */
+borrowed (`@&`), the info trees: their terms and the assignments of their metavariable contexts; for `reachedByRefs`,
+the imported constants of its `env`; for `exprConsts`, its borrowed argument), so pointers stay valid and distinct
+without references. */
 class const_walker {
     ptr_set                m_closed;    // visited subterms without metavariables
     ptr_set                m_opened;    // visited subterms with metavariables, under `m_mctx`
     ptr_set                m_seen;      // the name objects in `m_names`
     std::vector<object *>  m_names;
     std::vector<object *>  m_todo;
+    size_t                 m_visited = 0;   // subterms visited by all walks
     object *               m_mctx = nullptr;  // held, so that its address is not reused while it is compared
 
     void use(name const & n) {
@@ -858,14 +1051,20 @@ public:
     ~const_walker() { if (m_mctx) lean_dec(m_mctx); }
 
     /* Visits `root`'s subterms not visited yet: `const` and `proj` nodes add their names, and metavariables their
-    assignments under `m_mctx`, if set. */
-    void walk(b_obj_arg root) {
+    assignments under `m_mctx`, if set. Returns `false`, having stopped, if `m_visited` reaches `limit` while subterms
+    are left to look at. */
+    bool walk(b_obj_arg root, size_t limit = SIZE_MAX) {
         m_todo.push_back(root);
         while (!m_todo.empty()) {
+            if (m_visited >= limit) {
+                m_todo.clear();
+                return false;
+            }
             object * o = m_todo.back();
             m_todo.pop_back();
             expr const & e = TO_REF(expr, o);
             if (!(has_mvar(e) ? m_opened : m_closed).insert(o)) continue;
+            m_visited++;
             switch (e.kind()) {
             case expr_kind::Lambda: case expr_kind::Pi:
                 m_todo.push_back(binding_body(e).raw()); m_todo.push_back(binding_domain(e).raw()); break;
@@ -880,6 +1079,7 @@ public:
             default: break;
             }
         }
+        return true;
     }
 
     /* `walk` under `mctx`: the subterms with metavariables visited under another context are visited again. */
@@ -893,12 +1093,13 @@ public:
         walk(root);
     }
 
-    object * names() const {
-        size_t n = m_names.size();
+    /* The names met, from position `start` of the order they were met in on. */
+    object * names(size_t start = 0) const {
+        size_t n = start < m_names.size() ? m_names.size() - start : 0;
         object * r = lean_alloc_array(n, n);
         for (size_t i = 0; i < n; i++) {
-            lean_inc(m_names[i]);
-            lean_array_set_core(r, i, m_names[i]);
+            lean_inc(m_names[start + i]);
+            lean_array_set_core(r, i, m_names[start + i]);
         }
         return r;
     }
@@ -925,8 +1126,14 @@ extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_walk(b_obj_arg w, b_obj_a
     return box(0);
 }
 
-extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_names(b_obj_arg w) {
-    return to_const_walker(w).names();
+// `walk` without a metavariable context, for a walker that `walk` with one never ran on: kernel terms. A `limit` that
+// is not a scalar is no limit.
+extern "C" LEAN_EXPORT uint8 lean_usage_const_walker_walk_within(b_obj_arg w, b_obj_arg e, b_obj_arg limit) {
+    return to_const_walker(w).walk(e, lean_is_scalar(limit) ? lean_unbox(limit) : SIZE_MAX);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_names_from(b_obj_arg w, b_obj_arg start) {
+    return to_const_walker(w).names(lean_usize_of_nat(start));
 }
 
 /* `Lean.exprConsts`: without a metavariable context, metavariables are not followed, as in `Expr.foldConsts`. */
@@ -967,6 +1174,15 @@ public:
         for (size_t i = 0; i <= m_mask; i++) if (m_slots[i].m_name) lean_dec(m_slots[i].m_name);
         delete[] m_slots;
     }
+    template<typename F> void for_each(F const & f) const {
+        for (size_t i = 0; i <= m_mask; ++i) if (m_slots[i].m_name) f(m_slots[i].m_name);
+    }
+    bool contains(b_obj_arg n) const {
+        uint64_t h = lean_name_hash(n);
+        for (size_t i = h & m_mask; m_slots[i].m_name; i = (i + 1) & m_mask)
+            if (m_slots[i].m_hash == h && lean_name_eq(m_slots[i].m_name, n)) return true;
+        return false;
+    }
     /* Adds `n` unless the set holds an equal name; returns whether it did. */
     bool insert(b_obj_arg n) {
         uint64_t h = lean_name_hash(n);
@@ -989,17 +1205,52 @@ public:
         return r;
     }
 };
+
+/* A per-thread, direct-mapped cache of objects, each held by a reference so that no other object can take a cached
+address: a hit is the same object, found by one pointer compare. Its users store only a name the same thread's set
+already holds, which no set ever drops, or an extension whose `g_digested` answer is final, so a hit skips only work
+whose outcome is known, and a first sighting still takes the path to the process-wide set. */
+class ptr_cache {
+    static constexpr unsigned bits = 10;
+    object * m_slots[size_t(1) << bits] = {};
+    static size_t index(b_obj_arg o) { return ptr_index(o, 64 - bits); }
+public:
+    ptr_cache() = default;
+    ptr_cache(ptr_cache const &) = delete;
+    ~ptr_cache() { for (object * o : m_slots) if (o) lean_dec(o); }
+    bool contains(b_obj_arg o) const { return m_slots[index(o)] == o; }
+    void store(b_obj_arg o) {
+        object *& s = m_slots[index(o)];
+        object * old = s;
+        lean_inc(o);
+        s = o;
+        if (old) lean_dec(old);
+    }
+};
+
+struct cached_names {
+    resolved_set names;
+    ptr_cache    cache;
+    /* As `names.insert(n)`, but a hit in `cache` skips the probe. */
+    bool insert(b_obj_arg n) {
+        if (cache.contains(n)) return false;
+        bool added = names.insert(n);
+        cache.store(n);
+        return added;
+    }
+};
 }
 
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
-the names it has seen, so a repeated lookup costs one probe of a set only that thread touches; a name's first sighting
-in a thread goes to the process-wide set, which keeps it marked multi-threaded. */
+the names it has seen behind a `ptr_cache` of the name objects it saw, so a repeated lookup costs one pointer compare,
+or one probe of a set only that thread touches; a name's first sighting in a thread goes to the process-wide set, which
+keeps it marked multi-threaded. */
 static atomic<bool> g_resolved_on(false);
 static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.
 static resolved_set * g_resolved = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_resolved);
+MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_resolved);
 
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
     g_resolved_on.store(true);
@@ -1026,5 +1277,218 @@ extern "C" LEAN_EXPORT obj_res lean_usage_resolved_names() {
 
 extern "C" LEAN_EXPORT uint8 lean_usage_all_resolved() {
     return g_all_resolved.load();
+}
+
+namespace {
+static atomic<bool> g_reads_on(false);
+static atomic<bool> g_found_all(false);
+static mutex g_reads_mutex;
+static resolved_set * g_found = new resolved_set();
+static resolved_set * g_states = new resolved_set();
+static resolved_set * g_instances = new resolved_set();
+static resolved_set * g_headers = new resolved_set();
+static resolved_set * g_digested = new resolved_set();
+static atomic<bool> g_digested_ready(false);
+static resolved_set * g_entry_extensions = new resolved_set();
+// `noteUsageState` kinds each persistent extension records, by extension index; set at registration.
+static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
+MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
+struct digested_answers {
+    ptr_cache yes, no;
+};
+MK_THREAD_LOCAL_GET_DEF(digested_answers, get_digested_answers);
+struct state_bits {
+    std::vector<uint64_t> words;
+    bool insert(size_t idx) {
+        size_t word = idx / 64;
+        if (word >= words.size()) words.resize(word + 1, 0);
+        uint64_t bit = uint64_t(1) << (idx % 64);
+        if (words[word] & bit) return false;
+        words[word] |= bit;
+        return true;
+    }
+};
+MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
+MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
+struct header_reads {
+    resolved_set names;
+    // Owning the immutable array prevents both in-place changes and reused-address hits.
+    object_ref modules;
+};
+MK_THREAD_LOCAL_GET_DEF(header_reads, get_seen_headers);
+
+struct read_pair {
+    name ext, key;
+    bool operator==(read_pair const & p) const { return ext == p.ext && key == p.key; }
+};
+struct read_pair_hash {
+    size_t operator()(read_pair const & p) const { return p.ext.hash() * 31 + p.key.hash(); }
+};
+using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
+static read_pairs * g_decls = new read_pairs();
+static read_pairs * g_modules = new read_pairs();
+static read_pairs * g_scopes = new read_pairs();
+MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
+MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
+MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
+
+void note_all(resolved_set & all, b_obj_arg n) {
+    lock_guard<mutex> lock(g_reads_mutex);
+    if (all.insert(n)) lean_mark_mt(n);
+}
+void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
+    if (!seen.insert(n)) return;
+    note_all(all, n);
+}
+// `g_digested->contains(ext)`; call only once `g_digested_ready` reads true, after which the answers are final.
+bool is_digested(b_obj_arg ext) {
+    digested_answers & a = get_digested_answers();
+    if (a.yes.contains(ext)) return true;
+    if (a.no.contains(ext)) return false;
+    bool r = g_digested->contains(ext);
+    (r ? a.yes : a.no).store(ext);
+    return r;
+}
+void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
+    read_pair p{name(ext, true), name(key, true)};
+    if (!seen.insert(p).second) return;
+    lock_guard<mutex> lock(g_reads_mutex);
+    lean_mark_mt(ext);
+    lean_mark_mt(key);
+    all.insert(std::move(p));
+}
+object * pairs_array(read_pairs const & ps) {
+    object * a = lean_alloc_array(ps.size(), ps.size());
+    size_t i = 0;
+    for (auto const & p : ps) {
+        object * r = lean_alloc_ctor(0, 2, 0);
+        lean_inc(p.ext.raw()); lean_ctor_set(r, 0, p.ext.raw());
+        lean_inc(p.key.raw()); lean_ctor_set(r, 1, p.key.raw());
+        lean_array_set_core(a, i++, r);
+    }
+    return a;
+}
+}
+
+extern "C" LEAN_EXPORT uint8 lean_usage_reads_enabled(obj_arg) {
+    return atomic_load_explicit(&g_reads_on, memory_order_relaxed);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_enable_reads() {
+    g_reads_on.store(true);
+    return box(0);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_register_digested(b_obj_arg ns) {
+    for (size_t i = 0; i < lean_array_size(ns); ++i) {
+        object * n = lean_array_cptr(ns)[i];
+        if (g_digested->insert(n)) lean_mark_mt(n);
+    }
+    g_digested_ready.store(true);
+    return box(0);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_obj_arg n, uint8 policy) {
+    lock_guard<mutex> lock(g_reads_mutex);
+    size_t i = lean_unbox(idx);
+    if (i >= g_state_policies->size()) g_state_policies->resize(i + 1, 0);
+    (*g_state_policies)[i] = policy;
+    // bit 1 is `Lean.usageStateWrapper`, which also selects the extension for the all-extension-entries accessor
+    if ((policy & 1) && g_entry_extensions->insert(n)) lean_mark_mt(n);
+    return box(0);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    lock_guard<mutex> lock(g_reads_mutex);
+    g_entry_extensions->for_each([](object * n) {
+        if (g_states->insert(n)) lean_mark_mt(n);
+    });
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
+    // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
+    // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
+    if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
+    if (!get_seen_found().insert(n)) return x;
+    lean_usage_note_resolved(n, box(0));
+    note_all(*g_found, n);
+    return x;
+}
+extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
+    lean_usage_note_found(n, box(0));
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) g_found_all.store(true);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    // Publish the immutable inventory to threads that predate the recording window.
+    if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
+        return lean_usage_note_found(n, x);
+    note_pair(get_seen_decls(), *g_decls, ext, n);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_pair(get_seen_modules(), *g_modules, ext, mod);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    auto & seen = get_seen_headers();
+    if (seen.modules.raw() == modules) return x;
+    for (size_t i = 0; i < lean_array_size(modules); ++i)
+        note_single(seen.names, *g_headers, lean_array_cptr(modules)[i]);
+    // Cache only a traversal whose names have all reached the process-wide recorder.
+    seen.modules = object_ref(modules, true);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_pair(get_seen_scopes(), *g_scopes, ext, ns);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ext, uint8 kind, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    size_t i = lean_unbox(idx);
+    // One thread-local bit per extension and kind (1, 2 or 4): the first sighting decides it.
+    if (!get_seen_states().insert(i * 8 + kind)) return x;
+    lock_guard<mutex> lock(g_reads_mutex);
+    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind) && g_states->insert(ext))
+        lean_mark_mt(ext);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_single(get_seen_instances(), *g_instances, cls);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_found->to_array();
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
+extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_states->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_instances() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_instances->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return pairs_array(*g_decls);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_modules() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return pairs_array(*g_modules);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_scopes() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return pairs_array(*g_scopes);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_headers->to_array();
 }
 }

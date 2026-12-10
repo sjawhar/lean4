@@ -1,0 +1,1460 @@
+#!/usr/bin/env bash
+# Imported-data reads (LINUX-2693, plan 3.2), selected by usageCutoffReads rather than all_cases.
+# Keep fixtures outside the module system: modsysHash would otherwise bypass the usage cutoff.
+
+rd_package() {
+  printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
+  mkdir_t
+  printf 'import T.B\n' > T.lean
+}
+
+# run_case calls checks in cut/NAME or cut/NAME_cache, before its clean rebuild.
+rd_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
+rd_message() {
+  grep -qE "^info: T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
+}
+# B compiled, whether or not its messages change: for a reader whose result reaches B's own output, not a message.
+rd_built() {
+  local n=${PWD##*/} log
+  log=$(rd_log 1)
+  grep -q '^build: ok$' "../$n.obs" && grep -qE 'Built T\.B( |$)' "$log" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log"
+}
+rd_compiled() {
+  local observer=${1:-B}
+  rd_built &&
+    # A successful compile must actually observe different data, not just rerun the same message.
+    ! diff -q <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 0)") \
+      <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 1)")
+}
+rd_kept() {
+  local n=${PWD##*/} status=Replayed
+  if [[ $n = *_cache ]]; then status='(Replayed|Reused|Restored|Unpacked)'; fi
+  grep -q '^build: ok$' "../$n.obs" &&
+    grep -qE "$status T\\.B( |$)" "$(rd_log 1)" &&
+    ! grep -qE '(Building|Built) T\.B( |$)' "$(rd_log 1)"
+}
+
+# A computed Name must not turn into an elaborator-resolved (two-backtick) reference to f.
+rd_doc_a() {
+  printf 'import Lean\n%s\ndef f : Nat := 1\n/-- untouched -/\ndef g : Nat := 2\n' "$1" > T/A.lean
+}
+rd_doc_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := Name.str .anonymous (String.singleton 'f')
+  logInfo m!"doc: {repr ((← findDocString? (← getEnv) n).getD "<none>")}"
+EOF
+}
+rd_doc_s0() { rd_package; rd_doc_a '/-- old -/'; rd_doc_b; }
+rd_doc_s1() { rd_doc_a '/-- new -/'; }
+rd_doc_c_check() { rd_compiled && rd_message 'doc: "new"'; }
+
+rd_doc_first_s0() { rd_package; rd_doc_a ''; rd_doc_b; }
+rd_doc_first_s1() { rd_doc_s1; }
+rd_doc_first_c_check() {
+  rd_compiled && rd_message 'doc: "<none>"' 0 && rd_message 'doc: "new"'
+}
+
+rd_doc_inherit_a() {
+  printf 'import Lean\n/-- %s -/\ndef f : Nat := 1\n@[inherit_doc f] def g : Nat := 2\n' "$1" > T/A.lean
+}
+rd_doc_inherit_s0() {
+  rd_package; rd_doc_inherit_a old
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"doc: {repr ((← findDocString? (← getEnv) `g).getD "<none>")}"
+EOF
+}
+rd_doc_inherit_s1() { rd_doc_inherit_a new; }
+rd_doc_inherit_c_check() { rd_compiled && rd_message 'doc: "new"'; }
+
+rd_doc_verso_a() {
+  printf 'import Lean\nset_option doc.verso true\n/-- %s -/\ndef f : Nat := 1\n' "$1" > T/A.lean
+}
+rd_doc_verso_s0() { rd_package; rd_doc_verso_a old; rd_doc_b; }
+rd_doc_verso_s1() { rd_doc_verso_a new; }
+rd_doc_verso_c_check() { rd_compiled && rd_message 'doc: .*new.*'; }
+
+rd_range_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some ranges ← findDeclarationRanges? `f | throwError "missing f range"
+  logInfo m!"line: {ranges.range.pos.line}"
+EOF
+}
+rd_range_s0() {
+  rd_package
+  printf 'import Lean\ndef f : Nat := 1\ndef g : Nat := 2\n' > T/A.lean
+  rd_range_b
+}
+rd_range_s1() { printf 'import Lean\n-- move f\ndef f : Nat := 1\ndef g : Nat := 2\n' > T/A.lean; }
+rd_range_c_check() { rd_compiled && rd_message 'line: 2' 0 && rd_message 'line: 3'; }
+
+rd_tag_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize myTag : TagAttribute ← registerTagAttribute `my_tag "read-matrix tag"
+EOF
+}
+rd_tag_a() {
+  printf 'import T.Attr\n%sdef f : Nat := 1\n%sdef g : Nat := 2\n' "$1" "$2" > T/A.lean
+}
+rd_tag_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"tag: {myTag.hasTag (← getEnv) `f}"
+EOF
+}
+rd_tag_s0() { rd_package; rd_tag_attr; rd_tag_a '@[my_tag] ' ''; rd_tag_b; }
+rd_tag_s1() { rd_tag_a '' ''; }
+rd_tag_c_check() { rd_compiled && rd_message 'tag: true' 0 && rd_message 'tag: false'; }
+
+rd_param_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+syntax (name := my_param) "my_param" num : attr
+initialize myParam : ParametricAttribute Nat ← registerParametricAttribute {
+  name := `my_param
+  descr := "read-matrix parameter"
+  getParam := fun _ stx =>
+    match stx with
+    | `(attr| my_param $n:num) => pure n.getNat
+    | _ => throwError "unexpected my_param attribute"
+}
+EOF
+}
+rd_param_a() {
+  printf 'import T.Attr\n@[my_param %s] def f : Nat := 1\n@[my_param %s] def g : Nat := 2\n' "$1" "$2" > T/A.lean
+}
+rd_param_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"param: {(myParam.getParam? (← getEnv) `f).getD 0}"
+EOF
+}
+rd_param_s0() { rd_package; rd_param_attr; rd_param_a 1 1; rd_param_b; }
+rd_param_s1() { rd_param_a 2 1; }
+rd_param_c_check() { rd_compiled && rd_message 'param: 2'; }
+
+rd_dupkey_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+/-! A user extension whose declaration keys can repeat. -/
+open Lean
+initialize myDup : SimplePersistentEnvExtension (Name × Nat) Unit ←
+  registerSimplePersistentEnvExtension
+    (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      addEntryFn := fun _ _ => ()
+      addImportedFn := fun _ => ()
+    }
+syntax (name := my_dup) "my_dup" num : attr
+initialize registerBuiltinAttribute {
+  name := `my_dup
+  descr := "read-matrix duplicate declaration key"
+  add := fun decl stx _ => do
+    match stx with
+    | `(attr| my_dup $value:num) =>
+      modifyEnv fun env => myDup.addEntry env (decl, value.getNat)
+    | _ => throwError "unexpected my_dup attribute"
+}
+def dupValue? (env : Environment) (n : Name) (last : Bool) : Option Nat := do
+  let i ← env.getModuleIdxFor? n
+  let entries := myDup.findModuleEntries env i n Prod.fst
+  let entry ← if last then entries.back? else entries[0]?
+  return entry.2
+EOF
+}
+rd_dupkey_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+/-! Export every entry, including repeated declaration keys, in insertion order. -/
+def foo : Nat := 0
+attribute [my_dup $1] foo
+$2
+EOF
+}
+rd_dupkey_b() {
+  cat > T/B.lean <<EOF
+import T.A
+/-! Read one of a declaration's duplicate entries. -/
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"duplicate value: {(dupValue? (← getEnv) \`foo $1).getD 0}"
+EOF
+}
+rd_dupkey_c_check() { rd_compiled && rd_message 'duplicate value: 1' 0 && rd_message 'duplicate value: 2'; }
+rd_dupkey_last_s0() {
+  rd_package; rd_dupkey_attr; rd_dupkey_a 2 'attribute [my_dup 1] foo'; rd_dupkey_b true
+}
+rd_dupkey_last_s1() { rd_dupkey_a 2 ''; }
+rd_dupkey_last_c_check() { rd_dupkey_c_check; }
+rd_dupkey_first_s0() { rd_package; rd_dupkey_attr; rd_dupkey_a 1 ''; rd_dupkey_b false; }
+rd_dupkey_first_s1() { rd_dupkey_a 2 'attribute [my_dup 1] foo'; }
+rd_dupkey_first_c_check() { rd_dupkey_c_check; }
+
+rd_dupscope_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+/-! A user extension whose namespace keys can repeat. -/
+open Lean
+initialize myDupScope : SimplePersistentEnvExtension (Name × Nat) (Array (Name × Nat)) ←
+  registerSimplePersistentEnvExtension
+    (usagePolicy := { namespaceKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      addEntryFn := fun entries entry => entries.push entry
+      addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+    }
+syntax (name := my_dup_scope) "my_dup_scope" num : attr
+initialize registerBuiltinAttribute {
+  name := `my_dup_scope
+  descr := "read-matrix duplicate namespace key"
+  add := fun decl stx _ => do
+    match stx with
+    | `(attr| my_dup_scope $value:num) =>
+      modifyEnv fun env => myDupScope.addEntry env (decl.getPrefix, value.getNat)
+    | _ => throwError "unexpected my_dup_scope attribute"
+}
+def dupScopeValues (env : Environment) (ns : Name) : Array Nat :=
+  noteUsageScope myDupScope.name ns <|
+    ((myDupScope.getStateRaw env).filter (·.1 == ns)).map Prod.snd
+EOF
+}
+rd_dupscope_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+/-! Change a non-last entry of a repeated namespace key. -/
+namespace N
+def a : Nat := 0
+def b : Nat := 0
+attribute [my_dup_scope $1] a
+attribute [my_dup_scope 2] b
+end N
+EOF
+}
+rd_dupscope_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Read all entries for one namespace. -/
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"namespace values: {repr (dupScopeValues (← getEnv) `N)}"
+EOF
+}
+rd_dupscope_s0() { rd_package; rd_dupscope_attr; rd_dupscope_a 1; rd_dupscope_b; }
+rd_dupscope_s1() { rd_dupscope_a 3; }
+rd_dupscope_c_check() {
+  rd_compiled && rd_message 'namespace values: #\[1, 2\]' 0 && rd_message 'namespace values: #\[3, 2\]'
+}
+
+rd_enum_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize myEnum : EnumAttributes Nat ← registerEnumAttributes [
+  (`my_enum_one, "read-matrix first value", 1),
+  (`my_enum_two, "read-matrix second value", 2)]
+EOF
+}
+rd_enum_a() {
+  printf 'import T.Attr\n@[%s] def f : Nat := 1\n@[%s] def g : Nat := 2\n' "$1" "$2" > T/A.lean
+}
+rd_enum_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"enum: {(myEnum.getValue (← getEnv) `f).getD 0}"
+EOF
+}
+rd_enum_s0() { rd_package; rd_enum_attr; rd_enum_a my_enum_one my_enum_one; rd_enum_b; }
+rd_enum_s1() { rd_enum_a my_enum_two my_enum_one; }
+rd_enum_c_check() { rd_compiled && rd_message 'enum: 2'; }
+
+rd_state_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize myExt : SimplePersistentEnvExtension Nat (Array Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => s.push n
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+EOF
+}
+rd_state_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+run_cmd Lean.modifyEnv fun env => myExt.addEntry env $1
+EOF
+}
+rd_state_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"state: {repr (myExt.getState (← getEnv))}"
+EOF
+}
+rd_state_s0() { rd_package; rd_state_attr; rd_state_a 1; rd_state_b; }
+rd_state_s1() { rd_state_a 2; }
+rd_state_c_check() { rd_compiled && rd_message 'state: #\[2\]'; }
+
+# The callback's imported input affects B's exported entries without any getter in B.
+rd_callback_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize sharedState : PersistentEnvExtension Nat Nat Nat ← registerPersistentEnvExtension {
+  name := `sharedState
+  mkInitial := pure 0
+  addImportedFn := fun ess => pure <| ess.foldl (fun n xs => xs.foldl (· + ·) n) 0
+  addEntryFn := (· + ·)
+  exportEntriesFn := fun n => #[n]
+}
+EOF
+}
+rd_callback_a() {
+  printf 'import T.Attr\nrun_cmd Lean.modifyEnv fun env => sharedState.addEntry env %s\n' "$1" > T/A.lean
+}
+rd_callback_chain() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"callback state: {sharedState.getState (← getEnv)}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_callback_c_check() {
+  local module log
+  log=$(rd_log 1)
+  rd_compiled C && rd_message 'callback state: 3' 0 C && rd_message 'callback state: 5' 1 C || return 1
+  for module in A C; do
+    grep -qE "Built T[.]$module( |$)" "$log" &&
+      ! grep -qE "(Replayed|Reused|Restored|Unpacked) T[.]$module( |$)" "$log" || return 1
+  done
+}
+rd_write_state_s0() {
+  rd_callback_chain
+  printf 'import T.A\nrun_cmd Lean.modifyEnv fun env => sharedState.addEntry env 1\n' > T/B.lean
+}
+rd_write_state_s1() { rd_callback_a 2; }
+rd_write_state_c_check() { rd_callback_c_check; }
+
+rd_modify_state_s0() {
+  rd_callback_chain
+  printf 'import T.A\nrun_cmd Lean.modifyEnv fun env => sharedState.modifyState env (· + 1)\n' > T/B.lean
+}
+rd_modify_state_s1() { rd_callback_a 2; }
+rd_modify_state_c_check() { rd_callback_c_check; }
+
+rd_modify_env_state_s0() {
+  rd_callback_chain
+  cat > T/B.lean <<'EOF'
+import T.A
+run_cmd Lean.modifyEnv fun env =>
+  sharedState.toEnvExtension.modifyState env fun s => { s with state := s.state + 1 }
+EOF
+}
+rd_modify_env_state_s1() { rd_callback_a 2; }
+rd_modify_env_state_c_check() { rd_callback_c_check; }
+
+rd_exported_entries_s0() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let entries := sharedState.exportedEntries (← getEnv)
+  logInfo m!"exported state: {repr entries.private}"
+EOF
+}
+rd_exported_entries_s1() { rd_callback_a 2; }
+rd_exported_entries_c_check() {
+  rd_compiled && rd_message 'exported state: #\[1\]' 0 && rd_message 'exported state: #\[2\]'
+}
+
+# B has no commands: its exporter owns the summary computed from A's imported state.
+rd_auto_export_s0() {
+  rd_package; rd_callback_attr; rd_callback_a 1
+  printf 'import T.A\n' > T/B.lean
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some a := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  logInfo m!"automatic exports: A={repr (sharedState.getModuleEntries env a)}, B={repr (sharedState.getModuleEntries env b)}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_auto_export_s1() { rd_callback_a 2; }
+rd_auto_export_c_check() {
+  rd_compiled C &&
+    rd_message 'automatic exports: A=#\[1\], B=#\[1\]' 0 C &&
+    rd_message 'automatic exports: A=#\[2\], B=#\[2\]' 1 C &&
+    grep -qE 'Built T\.C( |$)' "$(rd_log 1)" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.C( |$)' "$(rd_log 1)"
+}
+
+rd_scoped_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize myScoped : SimpleScopedEnvExtension Nat (Array Nat) ←
+  registerSimpleScopedEnvExtension {
+    addEntry := fun s n => s.push n
+    initial := #[]
+  }
+EOF
+}
+rd_scoped_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+namespace Foo
+run_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env \`Foo $1
+end Foo
+EOF
+}
+rd_scoped_s0() {
+  rd_package; rd_scoped_attr; rd_scoped_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+open Foo
+#eval show CoreM Unit from do
+  logInfo m!"scoped: {repr (myScoped.getState (← getEnv))}"
+EOF
+}
+rd_scoped_s1() { rd_scoped_a 2; }
+rd_scoped_c_check() { rd_compiled && rd_message 'scoped: #\[2\]'; }
+
+rd_open_scoped_a() {
+  printf 'import Lean\nnamespace Foo\nscoped notation "scopeValue" => (%s : Nat)\nend Foo\n' "$1" > T/A.lean
+}
+rd_open_scoped_s0() {
+  rd_package; rd_open_scoped_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+open Foo
+#eval show CoreM Unit from do
+  logInfo m!"notation: {(scopeValue : Nat)}"
+EOF
+}
+rd_open_scoped_s1() { rd_open_scoped_a 2; }
+rd_open_scoped_c_check() { rd_compiled && rd_message 'notation: 2'; }
+
+# B asks whether a name computed at run time is a namespace, which A then declares (`rd_ns`). In `rd_ns_other`, A
+# declares a namespace B never asks about, while B registers its own namespaces `Foo` and `Bar`, opens `Foo` and asks
+# whether `Foo` is a namespace.
+rd_ns_a() { printf 'import Lean\n%s\n' "$1" > T/A.lean; }
+rd_ns_s0() {
+  rd_package; rd_ns_a 'def f : Nat := 1'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"ns: {(← getEnv).isNamespace (Name.str .anonymous "Other")}"
+EOF
+}
+rd_ns_s1() { printf 'structure Other where y : Nat\n' >> T/A.lean; }
+rd_ns_c_check() { rd_compiled && rd_message 'ns: true'; }
+
+rd_ns_other_s0() {
+  rd_package; rd_ns_a 'def Foo.x : Nat := 1'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+def Foo.y : Nat := Foo.x + 1
+def Bar.z : Nat := 3
+open Foo in
+def w : Nat := y + x
+#eval show CoreM Unit from do
+  logInfo m!"ns: {(← getEnv).isNamespace (Name.str .anonymous "Foo")}"
+EOF
+}
+rd_ns_other_s1() { rd_ns_s1; }
+rd_ns_other_c_check() { rd_kept && rd_message 'ns: true'; }
+
+# In state 0 simp uses only a core lemma; the later attribute changes its suggested proof.
+rd_simp_a() {
+  printf 'import Lean\n%stheorem shortcut (n : Nat) : 0 + n = n := Nat.zero_add n\n' "$1" > T/A.lean
+}
+rd_simp_s0() {
+  rd_package; rd_simp_a ''
+  cat > T/B.lean <<'EOF'
+import T.A
+-- Flatten the real suggestion: the harness observes only the first line of each info message.
+example (n : Nat) : 0 + n = n := by
+  run_tac do
+    let (_, messages) ← Lean.Elab.Tactic.withCapturedMessages do
+      Lean.Elab.Tactic.evalTactic (← `(tactic| simp?))
+    for msg in messages do
+      Lean.logInfo m!"simp result: {(← msg.data.toString).replace "\n" " "}"
+EOF
+}
+rd_simp_s1() { rd_simp_a '@[simp high] '; }
+rd_simp_c_check() {
+  rd_compiled && rd_message 'simp result: .*Nat.zero_add.*' 0 && rd_message 'simp result: .*shortcut.*'
+}
+
+rd_importmodules_s0() {
+  rd_package; rd_doc_a '/-- old -/'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  unsafe enableInitializersExecution
+  let env ← importModules #[{ module := `T.A }] {} (loadExts := true)
+  logInfo m!"second env doc: {repr ((← findDocString? env `f).getD "<none>")}"
+EOF
+}
+rd_importmodules_s1() { rd_doc_s1; }
+rd_importmodules_c_check() { rd_compiled && rd_message 'second env doc: "new"'; }
+
+rd_modentries_s0() {
+  rd_package; rd_state_attr; rd_state_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"entries: {repr (myExt.getModuleEntries env i)}"
+EOF
+}
+rd_modentries_s1() { rd_state_a 2; }
+rd_modentries_c_check() { rd_compiled && rd_message 'entries: #\[2\]'; }
+
+rd_impentries_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+-- `findDocString?` appends the extensions to the tactic's own docstring, and returns nothing without one.
+/-- base -/
+syntax (name := myTac) "my_read_tactic" : tactic
+EOF
+}
+rd_impentries_a() {
+  printf 'import T.Attr\n/-- %s -/\ntactic_extension myTac\n' "$1" > T/A.lean
+}
+rd_impentries_s0() {
+  rd_package; rd_impentries_attr; rd_impentries_a old
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"tactic doc: {repr ((← findDocString? (← getEnv) `myTac).getD "<none>")}"
+EOF
+}
+rd_impentries_s1() { rd_impentries_a new; }
+rd_impentries_c_check() { rd_compiled && rd_message 'tactic doc: .*new.*'; }
+
+rd_moddoc_a() { printf 'import Lean\n/-! %s -/\ndef f : Nat := 1\n' "$1" > T/A.lean; }
+rd_moddoc_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let docs := (getModuleDoc? (← getEnv) `T.A).getD #[]
+  logInfo m!"module doc: {repr (docs.map (·.doc))}"
+EOF
+}
+rd_moddoc_s0() { rd_package; rd_moddoc_a old; rd_moddoc_b; }
+rd_moddoc_s1() { rd_moddoc_a new; }
+rd_moddoc_c_check() { rd_compiled && rd_message 'module doc: .*new.*'; }
+
+rd_struct_a() {
+  printf 'import Lean\nstructure S where\n  x : Nat\n%s' "$1" > T/A.lean
+}
+rd_struct_s0() {
+  rd_package; rd_struct_a ''
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some info := getStructureInfo? (← getEnv) `S | throwError "missing S"
+  logInfo m!"fields: {info.fieldNames.size}: {info.fieldNames}"
+EOF
+}
+rd_struct_s1() { rd_struct_a $'  y : Bool\n'; }
+rd_struct_c_check() { rd_compiled && rd_message 'fields: 2: .*'; }
+
+rd_find_a() { printf 'import Lean\ndef f : Nat := nat_lit %s\ndef g : Nat := %s\n' "$1" "$2" > T/A.lean; }
+rd_find_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some info := (← getEnv).find? `f | throwError "missing f"
+  let some n := info.value?.bind Expr.rawNatLit? | throwError "f is not a Nat literal"
+  logInfo m!"value: {n}"
+EOF
+}
+rd_find_s0() { rd_package; rd_find_a 1 10; rd_find_b; }
+rd_find_s1() { rd_find_a 2 10; }
+rd_find_c_check() { rd_compiled && rd_message 'value: 2'; }
+
+rd_inst_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+example : (default : Nat) = 0 := rfl
+#eval (default : Nat)
+#eval show Lean.CoreM Unit from do
+  Lean.logInfo m!"default: {(default : Nat)}"
+EOF
+}
+rd_inst_s0() { rd_package; printf 'import Lean\n' > T/A.lean; rd_inst_b; }
+rd_inst_s1() {
+  printf 'import Lean\ninstance (priority := high) myInh : Inhabited Nat := ⟨42⟩\n' > T/A.lean
+}
+rd_inst_c_check() {
+  local n=${PWD##*/} log
+  log=$(rd_log 1)
+  grep -q '^build: failed$' "../$n.obs" &&
+    grep -q '^build: failed$' "../../fresh/$n.obs" &&
+    grep -qE 'Building T\.B( |$)' "$log" &&
+    ! grep -qE '(Built|Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+    grep -q 'Type mismatch' "$log" && grep -q 'Type mismatch' "../../fresh/$n.log" &&
+    rd_message 'default: 0' 0 && rd_message 'default: 42'
+}
+
+rd_inst_other_s0() {
+  rd_inst_s0
+  printf 'import Lean\nclass MyCls (α : Type) where x : α\n' > T/A.lean
+}
+rd_inst_other_s1() { printf 'instance : MyCls Nat := ⟨1⟩\n' >> T/A.lean; }
+rd_inst_other_c_check() { rd_kept && rd_message 'default: 0'; }
+
+rd_class_other_s0() { rd_inst_s0; }
+rd_class_other_s1() { printf 'class MyCls2 (α : Type) where y : α\n' >> T/A.lean; }
+rd_class_other_c_check() { rd_kept && rd_message 'default: 0'; }
+
+rd_match_a() {
+  printf 'import Lean\n/-- %s -/\ndef f : Nat := 1\n%s' "$1" "$2" > T/A.lean
+}
+rd_match_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let entries := Meta.Match.Extension.extension.getModuleEntries env i
+  logInfo m!"matchers: {entries.size}: {entries.map (·.name)}"
+EOF
+}
+rd_match_s0() { rd_package; rd_match_a old ''; rd_match_b; }
+rd_match_s1() { rd_match_a old $'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
+rd_match_c_check() { rd_compiled && rd_message 'matchers: [1-9][0-9]*: .*g.*'; }
+
+rd_match_other_s0() { rd_package; rd_match_s1; rd_match_b; }
+rd_match_other_s1() { rd_match_a new $'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
+rd_match_other_c_check() { rd_kept && rd_message 'matchers: [1-9][0-9]*: .*g.*'; }
+
+# `isClass` of a name computed at run time: A turns the structure into a class (`rd_class`), or adds another class
+# (`rd_class_key_other`).
+rd_class_a() { printf 'import Lean\n%s MyCls (α : Type) where x : α\n' "$1" > T/A.lean; }
+rd_class_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"class: {isClass (← getEnv) (Name.str .anonymous "MyCls")}"
+EOF
+}
+rd_class_s0() { rd_package; rd_class_a structure; rd_class_b; }
+rd_class_s1() { rd_class_a class; }
+rd_class_c_check() { rd_compiled && rd_message 'class: false' 0 && rd_message 'class: true'; }
+rd_class_key_other_s0() { rd_package; rd_class_a class; rd_class_b; }
+rd_class_key_other_s1() { rd_class_other_s1; }
+rd_class_key_other_c_check() { rd_kept && rd_message 'class: true'; }
+
+# `getOutParamPositions?`: A makes the class's second parameter an `outParam` (`rd_outparam`), or adds another class
+# with one (`rd_outparam_other`).
+rd_outparam_a() {
+  printf 'import Lean\nclass MyOut (α : Type) (β : %s) where f : α → β\n%s' "$1" "$2" > T/A.lean
+}
+rd_outparam_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"outParams: {repr (getOutParamPositions? (← getEnv) (Name.str .anonymous "MyOut"))}"
+EOF
+}
+rd_outparam_s0() { rd_package; rd_outparam_a Type ''; rd_outparam_b; }
+rd_outparam_s1() { rd_outparam_a 'outParam Type' ''; }
+rd_outparam_c_check() { rd_compiled && rd_message 'outParams: some #\[\]' 0 && rd_message 'outParams: some #\[1\]'; }
+rd_outparam_other_s0() { rd_package; rd_outparam_a 'outParam Type' ''; rd_outparam_b; }
+rd_outparam_other_s1() {
+  rd_outparam_a 'outParam Type' $'class MyOut2 (α : Type) (β : outParam Type) where g : α → β\n'
+}
+rd_outparam_other_c_check() { rd_kept && rd_message 'outParams: some #\[1\]'; }
+
+# The instance-name readers, each on its own: B logs `$1` about `myInst`. A changes `myInst` (`rd_isinst`,
+# `rd_instprio`, `rd_instkind`), or adds another instance (their `_other` cases). `$1` of `rd_instname_a` declares it.
+rd_instname_a() {
+  printf 'import Lean\nset_option warn.classDefReducibility false\nclass MyC (α : Type) where x : α\n%s myInst : MyC Nat := ⟨1⟩\n' \
+    "$1" > T/A.lean
+}
+rd_instname_b() {
+  cat > T/B.lean <<EOF
+import T.A
+open Lean Meta
+#eval show CoreM Unit from do
+  let n := Name.str .anonymous "myInst"
+  logInfo m!"instance: {$1}"
+EOF
+}
+rd_instname_other() { printf 'instance (priority := low) myOther : MyC Bool := ⟨true⟩\n' >> T/A.lean; }
+rd_isinst_s0() { rd_package; rd_instname_a def; rd_instname_b 'isInstanceCore (← getEnv) n'; }
+rd_isinst_s1() { rd_instname_a instance; }
+rd_isinst_c_check() { rd_compiled && rd_message 'instance: false' 0 && rd_message 'instance: true'; }
+rd_isinst_other_s0() { rd_package; rd_instname_a instance; rd_instname_b 'isInstanceCore (← getEnv) n'; }
+rd_isinst_other_s1() { rd_instname_other; }
+rd_isinst_other_c_check() { rd_kept && rd_message 'instance: true'; }
+rd_instprio_s0() { rd_package; rd_instname_a instance; rd_instname_b '(← getInstancePriority? n).getD 0'; }
+rd_instprio_s1() { rd_instname_a 'instance (priority := low)'; }
+rd_instprio_c_check() { rd_compiled && rd_message 'instance: 1000' 0 && rd_message 'instance: 100'; }
+rd_instprio_other_s0() { rd_instprio_s0; }
+rd_instprio_other_s1() { rd_instname_other; }
+rd_instprio_other_c_check() { rd_kept && rd_message 'instance: 1000'; }
+rd_instkind_s0() { rd_package; rd_instname_a instance; rd_instname_b '(← getInstanceAttrKind? n).isSome'; }
+rd_instkind_s1() { rd_instname_a def; }
+rd_instkind_c_check() { rd_compiled && rd_message 'instance: true' 0 && rd_message 'instance: false'; }
+rd_instkind_other_s0() { rd_instkind_s0; }
+rd_instkind_other_s1() { rd_instname_other; }
+rd_instkind_other_c_check() { rd_kept && rd_message 'instance: true'; }
+
+# `Meta.Match.Extension.getMatcherInfo?` of a matcher named at run time: A gives `g`'s match a second discriminant
+# (`rd_matchinfo`), or adds another function with a match (`rd_matchinfo_other`).
+rd_matchinfo_a() { printf 'import Lean\n%s%s' "$1" "$2" > T/A.lean; }
+rd_matchinfo_g1() { printf 'def g (n : Nat) : Nat := match n with | 0 => 1 | _ => 2\n'; }
+rd_matchinfo_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := Name.str (Name.str .anonymous "g") "match_1"
+  logInfo m!"matcher: {repr ((Meta.Match.Extension.getMatcherInfo? (← getEnv) n).map (·.numDiscrs))}"
+EOF
+}
+rd_matchinfo_s0() { rd_package; rd_matchinfo_a "$(rd_matchinfo_g1)"$'\n' ''; rd_matchinfo_b; }
+rd_matchinfo_s1() {
+  rd_matchinfo_a $'def g (n m : Nat) : Nat := match n, m with | 0, _ => 1 | _, _ => 2\n' ''
+}
+rd_matchinfo_c_check() { rd_compiled && rd_message 'matcher: some 1' 0 && rd_message 'matcher: some 2'; }
+rd_matchinfo_other_s0() { rd_matchinfo_s0; }
+rd_matchinfo_other_s1() {
+  rd_matchinfo_a "$(rd_matchinfo_g1)"$'\n' $'def h (n : Nat) : Nat := match n with | 0 => 3 | _ => 4\n'
+}
+rd_matchinfo_other_c_check() { rd_kept && rd_message 'matcher: some 1'; }
+
+# `registerNamespace` alone: B declares `Foo.y`, which registers `Foo` unless an import declares it publicly, as A then
+# does. Its result is B's own namespace entries, not a message, so the check is that B compiled.
+rd_ns_register_s0() {
+  rd_package; rd_ns_a 'def f : Nat := 1'
+  printf 'import T.A\ndef Foo.y : Nat := 1\n' > T/B.lean
+}
+rd_ns_register_s1() { printf 'def Foo.x : Nat := 1\n' >> T/A.lean; }
+rd_ns_register_c_check() { rd_built; }
+rd_ns_register_other_s0() { rd_ns_register_s0; }
+rd_ns_register_other_s1() { printf 'def Bar.x : Nat := 1\n' >> T/A.lean; }
+rd_ns_register_other_c_check() { rd_kept; }
+
+# `activateScoped` alone: B opens `Foo` and reads nothing else. A changes the scoped entry of `Foo` (`rd_scoped_key`),
+# which a later read in B would see, or adds one in another namespace (`rd_scoped_other`).
+rd_scoped_key_a() { rd_scoped_a "$1"; printf '%s\n' "$2" >> T/A.lean; }
+rd_scoped_key_s0() {
+  rd_package; rd_scoped_attr; rd_scoped_key_a 1 ''
+  printf 'import T.A\nopen Foo\n#eval show Lean.CoreM Unit from Lean.logInfo "opened"\n' > T/B.lean
+}
+rd_scoped_key_s1() { rd_scoped_key_a 2 ''; }
+rd_scoped_key_c_check() { rd_built; }
+rd_scoped_other_s0() { rd_scoped_key_s0; }
+rd_scoped_other_s1() {
+  rd_scoped_key_a 1 $'namespace Bar\nrun_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env `Bar 7\nend Bar'
+}
+rd_scoped_other_c_check() { rd_kept && rd_message opened; }
+
+rd_find_computed_s0() {
+  rd_package; rd_find_a 1 10
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let name := Name.str .anonymous (String.singleton 'f')
+  let some info := (← getEnv).find? name | throwError "missing f"
+  let some n := info.value?.bind Expr.rawNatLit? | throwError "f is not a Nat literal"
+  logInfo m!"value: {n}"
+EOF
+}
+rd_find_computed_s1() { rd_find_s1; }
+rd_find_computed_c_check() { rd_compiled && rd_message 'value: 2'; }
+
+rd_find_async_s0() {
+  rd_package; rd_find_a 1 10
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some info := (← getEnv).findAsync? `f | throwError "missing f"
+  logInfo m!"Bool type: {info.toConstantInfo.type.isConstOf `Bool}"
+EOF
+}
+rd_find_async_s1() { printf 'import Lean\ndef f : Bool := true\ndef g : Nat := 10\n' > T/A.lean; }
+rd_find_async_c_check() { rd_compiled && rd_message 'Bool type: true'; }
+
+rd_absent_a() { printf 'import Lean\ndef f : Nat := 1\n' > T/A.lean; }
+rd_add_g() { printf 'def g : Nat := 2\n' >> T/A.lean; }
+rd_contains_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"present: {(← getEnv).contains `g}"
+EOF
+}
+rd_contains_s1() { rd_add_g; }
+rd_contains_c_check() { rd_compiled && rd_message 'present: false' 0 && rd_message 'present: true'; }
+
+rd_find_miss_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"found: {((← getEnv).find? `g).isSome}"
+EOF
+}
+rd_find_miss_s1() { rd_add_g; }
+rd_find_miss_c_check() { rd_compiled && rd_message 'found: false' 0 && rd_message 'found: true'; }
+
+rd_fold_a() {
+  printf 'import Lean\nnamespace FoldData\ndef a : Nat := nat_lit 10\ndef b : Nat := nat_lit %s\nend FoldData\n' "$1" > T/A.lean
+}
+rd_fold_s0() {
+  rd_package; rd_fold_a 20
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let total := (← getEnv).constants.fold (fun sum name info =>
+    if name.getPrefix == `FoldData && info.type.isConstOf `Nat then
+      sum + (info.value?.bind Expr.rawNatLit?).getD 0
+    else sum) 0
+  logInfo m!"sum: {total}"
+EOF
+}
+rd_fold_s1() { rd_fold_a 30; }
+rd_fold_c_check() { rd_compiled && rd_message 'sum: 30' 0 && rd_message 'sum: 40'; }
+
+rd_moddata_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let names := env.header.moduleData[i]!.constNames
+  logInfo m!"names: {names.size}: {names}"
+EOF
+}
+rd_moddata_s0() { rd_package; rd_absent_a; rd_moddata_b; }
+rd_moddata_s1() { rd_add_g; }
+rd_moddata_c_check() { rd_compiled && rd_message 'names: 2: .*g.*'; }
+
+rd_moddata_entries_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize myMap : MapDeclarationExtension Nat ← mkMapDeclarationExtension
+EOF
+}
+rd_moddata_entries_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+def f : Nat := 1
+run_cmd Lean.modifyEnv fun env => myMap.insert env \`f $1
+EOF
+}
+rd_moddata_entries_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+unsafe def showModuleEntries : CoreM Unit := do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some (_, entries) := env.header.moduleData[i]!.entries.find? (·.1 == myMap.name)
+    | throwError "missing myMap entries"
+  let entries : Array (Name × Nat) := entries.map (unsafeCast ·)
+  logInfo m!"raw entries: {entries.foldl (fun sum e => sum + e.2) 0}"
+#eval showModuleEntries
+EOF
+}
+rd_moddata_entries_s1() { rd_moddata_entries_a 2; }
+rd_moddata_entries_c_check() { rd_compiled && rd_message 'raw entries: 2'; }
+
+# The thunk captures B's environment. Only output serialization/digesting may force it in B.
+rd_deferred_thunk_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat >> T/Attr.lean <<'EOF'
+initialize delayed : SimplePersistentEnvExtension (Thunk Nat) (Array (Thunk Nat)) ←
+  registerSimplePersistentEnvExtension {
+    name := `delayed
+    addEntryFn := fun s value => s.push value
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+EOF
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let captured ← getEnv
+  let value := Thunk.mk fun _ =>
+    let n := Name.str .anonymous (String.singleton 'f')
+    (myMap.find? captured n).getD 0
+  modifyEnv fun env => delayed.addEntry env value
+EOF
+  cat > T/C.lean <<'EOF'
+import T.B
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  let #[value] := delayed.getModuleEntries env b | throwError "expected B's single thunk"
+  logInfo m!"serialized thunk: {value.get}"
+EOF
+  printf 'import T.C\n' > T.lean
+}
+rd_deferred_thunk_s1() { rd_moddata_entries_a 2; }
+rd_deferred_thunk_c_check() {
+  rd_compiled C && rd_message 'serialized thunk: 1' 0 C && rd_message 'serialized thunk: 2' 1 C &&
+    grep -qE 'Built T\.C( |$)' "$(rd_log 1)" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.C( |$)' "$(rd_log 1)"
+}
+
+# MapDeclarationExtension drops imports from sigma, not from the public persistent wrapper.
+rd_wrapper_state_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let ⟨imported, _⟩ := myMap.toEnvExtension.getState (asyncMode := .local) (← getEnv)
+  let value : Nat := imported.foldl (fun sum entries =>
+    entries.foldl (fun sum entry => sum + entry.2) sum) 0
+  logInfo m!"wrapper state: {value}"
+EOF
+}
+rd_wrapper_state_s1() { rd_moddata_entries_a 2; }
+rd_wrapper_state_c_check() {
+  rd_compiled && rd_message 'wrapper state: 1' 0 && rd_message 'wrapper state: 2'
+}
+
+rd_wrapper_modify_state_s0() {
+  rd_package; rd_moddata_entries_attr; rd_moddata_entries_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+def result : Nat := 0
+run_cmd do
+  modifyEnv fun env =>
+    myMap.toEnvExtension.modifyState (asyncDecl := `result) env fun ⟨imported, state⟩ =>
+      let value : Nat := imported.foldl (fun sum entries =>
+        entries.foldl (fun sum entry => sum + entry.2) sum) 0
+      ⟨imported, state.insert `result value⟩
+  let state := myMap.toPersistentEnvExtension.getState (asyncMode := .local) (← getEnv)
+  logInfo m!"wrapper callback: {(state.find? `result).getD 0}"
+EOF
+}
+rd_wrapper_modify_state_s1() { rd_moddata_entries_a 2; }
+rd_wrapper_modify_state_c_check() {
+  rd_compiled && rd_message 'wrapper callback: 1' 0 && rd_message 'wrapper callback: 2'
+}
+
+rd_moddata_other_s0() { rd_package; rd_doc_a '/-- old -/'; rd_moddata_b; }
+rd_moddata_other_s1() { rd_doc_s1; }
+rd_moddata_other_c_check() { rd_kept && rd_message 'names: 2: .*'; }
+
+rd_trace_s0() { rd_doc_s0; }
+rd_trace_s1() { rd_doc_s1; }
+rd_trace_c_check() {
+  rd_compiled && rd_message 'doc: "new"' &&
+    grep -qE 'usage cutoff: decision T\.B: compile: .*docStringExt.*f' "$(rd_log 1)"
+}
+
+rd_doc_other_s0() {
+  rd_package; rd_doc_a '/-- old -/'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"doc: {repr ((← findDocString? (← getEnv) `g).getD "<none>")}"
+EOF
+}
+rd_doc_other_s1() { rd_doc_s1; }
+rd_doc_other_c_check() { rd_kept && rd_message 'doc: "untouched"'; }
+
+rd_range_other_s0() { rd_range_s0; }
+rd_range_other_s1() { printf 'import Lean\ndef f : Nat := 1\n-- move only g\ndef g : Nat := 2\n' > T/A.lean; }
+rd_range_other_c_check() { rd_kept && rd_message 'line: 2'; }
+
+rd_tag_other_s0() { rd_tag_s0; }
+rd_tag_other_s1() { rd_tag_a '@[my_tag] ' '@[my_tag] '; }
+rd_tag_other_c_check() { rd_kept && rd_message 'tag: true'; }
+
+rd_param_other_s0() { rd_param_s0; }
+rd_param_other_s1() { rd_param_a 1 2; }
+rd_param_other_c_check() { rd_kept && rd_message 'param: 1'; }
+
+rd_enum_other_s0() { rd_enum_s0; }
+rd_enum_other_s1() { rd_enum_a my_enum_one my_enum_two; }
+rd_enum_other_c_check() { rd_kept && rd_message 'enum: 1'; }
+
+rd_find_other_s0() { rd_find_s0; }
+rd_find_other_s1() { rd_find_a 1 20; }
+rd_find_other_c_check() { rd_kept && rd_message 'value: 1'; }
+
+rd_moddoc_other_a2() { printf 'import Lean\n/-! %s -/\ndef a2 : Nat := 2\n' "$1" > T/A2.lean; }
+rd_moddoc_other_s0() {
+  rd_package
+  printf 'import Lean\n/-! untouched -/\ndef a1 : Nat := 1\n' > T/A1.lean
+  rd_moddoc_other_a2 old
+  printf 'import T.A1\nimport T.A2\n' > T/A.lean
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let docs := (getModuleDoc? (← getEnv) `T.A1).getD #[]
+  logInfo m!"module doc: {repr (docs.map (·.doc))}"
+EOF
+}
+rd_moddoc_other_s1() { rd_moddoc_other_a2 new; }
+rd_moddoc_other_c_check() { rd_kept && rd_message 'module doc: .*untouched.*'; }
+
+rd_state_other_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize ext1 : SimplePersistentEnvExtension Nat (Array Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => s.push n
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+initialize ext2 : SimplePersistentEnvExtension Nat (Array Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => s.push n
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+EOF
+}
+rd_state_other_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+run_cmd Lean.modifyEnv fun env => ext1.addEntry env 1
+run_cmd Lean.modifyEnv fun env => ext2.addEntry env $1
+EOF
+}
+rd_state_other_s0() {
+  rd_package; rd_state_other_attr; rd_state_other_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"state: {repr (ext1.getState (← getEnv))}"
+EOF
+}
+rd_state_other_s1() { rd_state_other_a 2; }
+rd_state_other_c_check() { rd_kept && rd_message 'state: #\[1\]'; }
+
+# Real elaboration and code generation must keep their per-declaration/per-class precision.
+rd_none_a() {
+  local doc=old proof=rfl tag='' extra='' alternative=''
+  case $1 in
+    doc) doc=new ;;
+    proof) proof='by exact Eq.symm (Eq.refl 0)' ;;
+    tag) tag='@[my_tag] ' ;;
+    use) extra='instance : MyCls Nat := ⟨1⟩'; alternative='| 1 => 3 ' ;;
+  esac
+  cat > T/A.lean <<EOF
+import T.Attr
+structure S where
+  n : Nat
+instance : Inhabited S := ⟨⟨7⟩⟩
+/-- $doc -/
+EOF
+  if [ "$1" = range ]; then printf '%s\n' '-- move f' >> T/A.lean; fi
+  cat >> T/A.lean <<EOF
+def f : Nat := 1
+@[simp] theorem peel (n : Nat) : (S.mk n).n = n := rfl
+theorem t : 0 = 0 := $proof
+class MyCls (α : Type) where x : α
+${tag}def g (n : Nat) : Nat := match n with | 0 => 1 ${alternative}| _ => 2
+$extra
+EOF
+}
+rd_none_b() {
+  cat > T/B.lean <<'EOF'
+import T.A
+def useF : Nat := f
+example (n : Nat) : n + 0 = n := by simp
+#eval show Lean.CoreM Unit from do
+  Lean.logInfo m!"realistic: {f}, {(default : S).n}"
+EOF
+}
+rd_none_s0() { rd_package; rd_tag_attr; rd_none_a base; rd_none_b; }
+rd_none_doc_s0() { rd_none_s0; }
+rd_none_doc_s1() { rd_none_a doc; }
+rd_none_doc_c_check() {
+  local n=${PWD##*/} m
+  rd_kept && rd_message 'realistic: 1, 7' &&
+    if [[ $n = *_cache ]]; then
+      for m in T.Attr T.A T.B T; do
+        grep -qE "Replayed ${m//./\\.}( |$)" "$(rd_log 2)" || return 1
+      done
+      ! grep -qE '(Building|Built) T(\.[A-Za-z0-9_]+)?( |$)' "$(rd_log 2)"
+    fi
+}
+rd_none_range_s0() { rd_none_s0; }
+rd_none_range_s1() { rd_none_a range; }
+rd_none_range_c_check() { rd_kept && rd_message 'realistic: 1, 7'; }
+rd_none_proof_s0() { rd_none_s0; }
+rd_none_proof_s1() { rd_none_a proof; }
+rd_none_proof_c_check() { rd_kept && rd_message 'realistic: 1, 7'; }
+rd_none_tag_s0() { rd_none_s0; }
+rd_none_tag_s1() { rd_none_a tag; }
+rd_none_tag_c_check() { rd_kept && rd_message 'realistic: 1, 7'; }
+rd_none_use_s0() {
+  rd_none_s0
+  cat >> T/B.lean <<'EOF'
+def h : Nat := f + 1
+example : f = 1 := rfl
+EOF
+}
+rd_none_use_s1() { rd_none_a use; }
+rd_none_use_c_check() { rd_kept && rd_message 'realistic: 1, 7'; }
+
+# Exact theorem observations do not replace semantic own or penalize an unread theorem.
+rd_thm_a() {
+  printf 'import Lean\ntheorem p : ∀ x : Nat, x = x := fun %s => rfl\n' "$1" > T/A.lean
+}
+rd_thm_annotations_s0() {
+  rd_package; rd_thm_a a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := `p
+  let some (.thmInfo info) := (← getEnv).find? n | throwError "missing theorem"
+  let .lam binder _ _ _ := info.value.consumeMData | throwError "missing proof lambda"
+  logInfo m!"proof binder: {binder}"
+EOF
+}
+rd_thm_annotations_s1() { rd_thm_a b; }
+rd_thm_annotations_c_check() { rd_compiled && rd_message 'proof binder: b'; }
+
+rd_thm_fold_s0() {
+  rd_package; rd_thm_a a
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let n := `p
+  let binder := (← getEnv).constants.fold (init := Name.anonymous) fun result k ci =>
+    if k != n then result else
+      match (ci.value? (allowOpaque := true)).map Expr.consumeMData with
+      | some (.lam binder _ _ _) => binder
+      | _ => result
+  logInfo m!"proof binder: {binder}"
+EOF
+}
+rd_thm_fold_s1() { rd_thm_a b; }
+rd_thm_fold_c_check() { rd_compiled && rd_message 'proof binder: b'; }
+
+rd_thm_unread_s0() {
+  rd_package; rd_thm_a a
+  printf 'import T.A\ndef stable : Nat := 1\n' > T/B.lean
+}
+rd_thm_unread_s1() { rd_thm_a b; }
+rd_thm_unread_c_check() { rd_kept; }
+
+# These ordinary elaboration paths discard an error before rendering its hint.
+rd_field_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Discarded field-error hints must not depend on every imported declaration. -/
+example : True := by
+  first
+  | have h := fun x => x.usageCutoffField
+    exact h
+  | trivial
+EOF
+}
+rd_field_backtrack_s1() { rd_add_g; }
+rd_field_backtrack_c_check() { rd_kept; }
+
+rd_dotted_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Discarded dotted-identifier hints must not force their suggestion lookup. -/
+example : True := by
+  first
+  | have h := .usageCutoffDotted
+    exact h
+  | trivial
+EOF
+}
+rd_dotted_backtrack_s1() { rd_add_g; }
+rd_dotted_backtrack_c_check() { rd_kept; }
+
+# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups.
+rd_dotted_snapshot_s0() {
+  rd_dotted_backtrack_s0
+  printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml
+}
+rd_dotted_snapshot_s1() { rd_add_g; }
+rd_dotted_snapshot_c_check() { test -s B.snap && rd_kept; }
+
+rd_pattern_backtrack_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! Prechecking a double-backtick quotation can discard a constructor-expected error. -/
+macro "keepQuotedMatch" e:term : term =>
+  ``(match $e:term with | usageCutoffCtor x => x)
+EOF
+}
+rd_pattern_backtrack_s1() { rd_add_g; }
+rd_pattern_backtrack_c_check() { rd_kept; }
+
+# Rendering a no-match hint is a real read too: adding the first candidate invalidates B's guard.
+rd_field_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed field-error hint depends on candidates that imports may add. -/
+/--
+error: Invalid field notation: Type of
+  x
+is not known; cannot resolve field `usageCutoffField`
+-/
+#guard_msgs in
+example := fun x => x.usageCutoffField
+EOF
+}
+rd_field_hint_s1() { printf 'def NewHint.usageCutoffField (_ : Nat) : Nat := 0\n' >> T/A.lean; }
+rd_hint_changed() {
+  local n=${PWD##*/} log fresh
+  log=$(rd_log 1)
+  fresh="../../fresh/$n.log"
+  grep -q '^build: failed$' "../$n.obs" &&
+    grep -q '^build: failed$' "../../fresh/$n.obs" &&
+    grep -qE 'Building T\.B( |$)' "$log" &&
+    ! grep -qE '(Built|Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+    ! grep -qF "$1" "$(rd_log 0)" &&
+    grep -qF "$1" "$log" && grep -qF "$1" "$fresh" &&
+    diff -u <(grep -A3 '^Hint: ' "$fresh") \
+      <(grep -A3 '^Hint: ' "$log")
+}
+rd_field_hint_c_check() { rd_hint_changed 'Hint: Consider replacing the field projection `.usageCutoffField`'; }
+
+rd_dotted_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed dotted-identifier hint depends on the first imported candidate. -/
+/--
+error: Invalid dotted identifier notation: The expected type of `.usageCutoffDotted` could not be determined
+-/
+#guard_msgs in
+#check .usageCutoffDotted
+EOF
+}
+rd_dotted_hint_s1() { printf 'def NewHint.usageCutoffDotted : Nat := 0\n' >> T/A.lean; }
+rd_dotted_hint_c_check() { rd_hint_changed 'Hint: Using `NewHint.usageCutoffDotted'; }
+
+rd_pattern_hint_s0() {
+  rd_package; rd_absent_a
+  cat > T/B.lean <<'EOF'
+import T.A
+/-! A consumed constructor hint depends on the first imported candidate. -/
+/--
+error: Invalid pattern: Expected a constructor or constant marked with `[match_pattern]`
+-/
+#guard_msgs in
+example (n : Nat) : Nat := match n with
+  | usageCutoffCtor x => x
+EOF
+}
+rd_pattern_hint_s1() { printf 'inductive NewHint where\n  | usageCutoffCtor : Nat → NewHint\n' >> T/A.lean; }
+rd_pattern_hint_c_check() { rd_hint_changed 'Hint: Using `NewHint.usageCutoffCtor` would be valid:'; }
+
+rd_suggestions_a() {
+  printf 'import Lean\ndef corrected : Nat := 1\nattribute [suggest_for %s] corrected\n' "$1" > T/A.lean
+}
+rd_suggestions_s0() {
+  rd_package; rd_suggestions_a old_typo
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"suggestion: {(← getSuggestions `old_typo).contains `corrected}"
+EOF
+}
+rd_suggestions_s1() { rd_suggestions_a new_typo; }
+rd_suggestions_c_check() { rd_compiled && rd_message 'suggestion: true' 0 && rd_message 'suggestion: false'; }
+rd_stored_suggestions_s0() {
+  rd_package; rd_suggestions_a old_typo
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  logInfo m!"stored: {(← getStoredSuggestions `corrected).contains `old_typo}"
+EOF
+}
+rd_stored_suggestions_s1() { rd_suggestions_a new_typo; }
+rd_stored_suggestions_c_check() { rd_compiled && rd_message 'stored: true' 0 && rd_message 'stored: false'; }
+
+rd_deprecated_a() {
+  printf 'import Lean\ndeprecated_module "%s deprecation" (since := "2026-03-19")\ndef f : Nat := 1\n' "$1" > T/A.lean
+}
+rd_deprecated_s0() {
+  rd_package; rd_deprecated_a old
+  printf 'import T.A\ndef stable : Nat := 1\n' > T/B.lean
+}
+rd_deprecated_s1() { rd_deprecated_a new; }
+rd_deprecated_c_check() {
+  local n=${PWD##*/} log
+  log=$(rd_log 1)
+  grep -q '^build: ok$' "../$n.obs" &&
+    grep -qE 'Built T\.B( |$)' "$log" &&
+    ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
+    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: old deprecation$' "$(rd_log 0)" &&
+    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: new deprecation$' "$log" &&
+    diff -u <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "../../fresh/$n.log") \
+      <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "$log")
+}
+
+rd_init_modules_s0() {
+  rd_package
+  printf 'import Lean\ndef f : Nat := 1\n' > T/A.lean
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"initializer: {(getRegularInitAttrModIdxs env).contains idx.toNat}"
+EOF
+}
+rd_init_modules_s1() { printf 'initialize warmup : IO.Ref Nat ← IO.mkRef 0\n' >> T/A.lean; }
+rd_init_modules_c_check() { rd_compiled && rd_message 'initializer: false' 0 && rd_message 'initializer: true'; }
+
+rd_ref_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize refEntries : MapDeclarationExtension (Nat × Option (IO.Ref Nat)) ←
+  mkMapDeclarationExtension `refEntries
+EOF
+}
+rd_ref_a() {
+  cat > T/A.lean <<EOF
+import T.Attr
+open Lean
+def f : Nat := 1
+def g : Nat := 2
+def h : Nat := 3
+run_cmd do
+  let first ← IO.mkRef 0
+  let second ← $1
+  modifyEnv fun env => refEntries.insert env \`f (7, some first)
+  modifyEnv fun env => refEntries.insert env \`g (7, some second)
+  modifyEnv fun env => refEntries.insert env \`h (7, none)
+EOF
+}
+rd_ref_alias_s0() {
+  rd_package; rd_ref_attr; rd_ref_a 'pure first'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some (_, some first) := refEntries.find? env `f | throwError "missing first reference"
+  let some (_, some second) := refEntries.find? env `g | throwError "missing second reference"
+  first.set 1
+  logInfo m!"alias: {← second.get}"
+EOF
+}
+rd_ref_alias_s1() { rd_ref_a 'IO.mkRef 0'; }
+rd_ref_alias_c_check() {
+  rd_compiled && rd_message 'alias: 1' 0 && rd_message 'alias: 0' &&
+    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":true'
+}
+rd_ref_unread_s0() {
+  rd_package; rd_ref_attr; rd_ref_a 'pure first'
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let some (value, none) := refEntries.find? (← getEnv) `h | throwError "wrong reference-free entry"
+  logInfo m!"ref-free: {value}"
+EOF
+}
+rd_ref_unread_s1() { rd_ref_alias_s1; }
+rd_ref_unread_c_check() {
+  rd_kept && rd_message 'ref-free: 7' &&
+    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":false'
+}
+
+rd_header_a() {
+  printf 'import T.X\n%sdef f : Nat := 1\n' "$1" > T/A.lean
+}
+rd_header_s0() {
+  rd_package
+  printf 'import Lean\ndef x : Nat := 0\n' > T/X.lean
+  rd_header_a ''
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"imports: {env.header.moduleData[idx.toNat]!.imports.size}"
+EOF
+}
+rd_header_s1() { rd_header_a $'import Lean\n'; }
+rd_header_c_check() { rd_compiled && rd_message 'imports: 3' 0 && rd_message 'imports: 4'; }
+rd_header_decls_s0() {
+  rd_header_s0
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let count := (← getEnv).constants.toList.foldl (init := (0 : Nat)) fun n (name, _) =>
+    if name == `f then n + 1 else n
+  logInfo m!"declarations: {count}"
+EOF
+}
+rd_header_decls_s1() { rd_header_s1; }
+rd_header_decls_c_check() { rd_kept && rd_message 'declarations: 1'; }

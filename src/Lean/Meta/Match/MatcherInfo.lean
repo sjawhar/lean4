@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Meta.Basic
+import all Lean.Environment  -- for the raw state reader of `getMatcherInfo?`
 
 public section
 
@@ -123,7 +124,8 @@ def State.addEntry (s : State) (e : Entry) : State := { s with map  := s.map.ins
 def State.switch (s : State) : State :=  { s with map := s.map.switch }
 
 builtin_initialize extension : SimplePersistentEnvExtension Entry State ←
-  registerSimplePersistentEnvExtension {
+  -- The exporter below reads only its separate local-entry list.
+  registerSimplePersistentEnvExtension (exportStateImports := false) {
     addEntryFn    := State.addEntry
     addImportedFn := fun es => (mkStateFromImportedEntries State.addEntry {} es).switch
     asyncMode     := .async .mainEnv
@@ -143,7 +145,8 @@ def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo :
   -- avoid blocking on async decls whose names look nothing like matchers
   let .str _ s := declName.eraseMacroScopes | none
   guard <| s.startsWith "match_"
-  (extension.getState (asyncDecl := declName) env).map.find? declName
+  noteFound declName <|
+    (PersistentEnvExtension.getStateRaw (asyncDecl := declName) extension env).2.map.find? declName
 
 end Extension
 

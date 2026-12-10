@@ -12,6 +12,7 @@ public import Lean.Compiler.Specialize
 public import Lean.Compiler.LCNF.Types
 import Init.Omega
 import Lean.Runtime
+import all Lean.Environment  -- for the raw extension readers of `findExtEntry?`
 
 public section
 
@@ -1248,16 +1249,22 @@ Lookup function for compiler extensions with sorted persisted state that works i
 `preferImported` defaults to false because in `leanir`, we do not want to mix information from
 `meta` compilation in `lean` with our own state. But in `lean`, setting `preferImported` can help
 with avoiding unnecessary task blocks.
+
+A read through this records only `declName`, whatever `findAtSorted?` and `findInState?` read. Only the usage writer,
+the recording functions of this file, and these precise readers, which `import all` this file, may call it:
+`getDeclCore?`, `getSigCore?` (`PhaseExt.lean`), `UnreachableBranches.getFunctionSummary?`, `getSpecEntryCore?` and
+`IR.findEnvDecl`, each with a fixed search by `declName`. A new caller must add itself here.
 -/
-@[inline] def findExtEntry? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ) (declName : Name)
+@[inline] private def findExtEntry? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ) (declName : Name)
     (findAtSorted? : Array α → Name → Option α')
     (findInState? : σ → Name → Option α') : Option α' :=
-  (env.getModuleIdxFor? declName).bind (fun modIdx =>
-    -- non-meta defs with leanir
-    findAtSorted? (ext.getModuleIREntries env modIdx) declName <|>
-    -- meta defs with leanir and all defs without leanir
-    findAtSorted? (ext.getModuleEntries env modIdx) declName) <|>
-  -- In `leanir`, the current module has a module index, so we need to check the local state always
-  findInState? (ext.getState env) declName
+  noteFound declName <|
+    (env.getModuleIdxFor? declName).bind (fun modIdx =>
+      -- non-meta defs with leanir
+      findAtSorted? (ext.getModuleIREntriesRaw env modIdx) declName <|>
+      -- meta defs with leanir and all defs without leanir
+      findAtSorted? (ext.getModuleEntriesRaw env modIdx) declName) <|>
+    -- leanir gives the current module an index, so always check its local state too.
+    findInState? (ext.getStateRaw env) declName
 
 end Lean.Compiler.LCNF

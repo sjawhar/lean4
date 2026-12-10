@@ -14,6 +14,7 @@ import Lean.Meta.CollectFVars
 import Init.While
 import Lean.OriginalConstKind
 import Lean.ProjFns
+import all Lean.ScopedEnvExtension  -- for the raw state reader of the instance-name readers below
 public section
 
 namespace Lean.Meta
@@ -365,17 +366,20 @@ def getErasedInstances : CoreM (PHashSet Name) :=
   return Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.erased
 
 def isInstanceCore (env : Environment) (declName : Name) : Bool :=
-  Meta.instanceExtension.getState (genRecorded := true) env |>.instanceNames.contains declName
+  noteFound declName <|
+    Meta.instanceExtension.getStateRaw (genRecorded := true) env |>.instanceNames.contains declName
 
 def isInstance (declName : Name) : CoreM Bool :=
   return isInstanceCore (← getEnv) declName
 
 def getInstancePriority? (declName : Name) : CoreM (Option Nat) := do
-  let some entry := Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
+  let some entry := noteFound declName <|
+    Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.priority
 
 def getInstanceAttrKind? (declName : Name) : CoreM (Option AttributeKind) := do
-  let some entry := Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
+  let some entry := noteFound declName <|
+    Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.attrKind
 
 /-! # Default instance support -/
@@ -399,7 +403,8 @@ def addDefaultInstanceEntry (d : DefaultInstances) (e : DefaultInstanceEntry) : 
   | none       => { d with defaultInstances := d.defaultInstances.insert e.className [(e.instanceName, e.priority)] }
 
 builtin_initialize defaultInstanceExtension : SimplePersistentEnvExtension DefaultInstanceEntry DefaultInstances ←
-  registerSimplePersistentEnvExtension {
+  -- This custom exporter consumes only its separate local-entry list.
+  registerSimplePersistentEnvExtension (exportStateImports := false) {
     addEntryFn    := addDefaultInstanceEntry
     addImportedFn := fun es => (mkStateFromImportedEntries addDefaultInstanceEntry {} es)
     exportEntriesFnEx? := some fun env _ entries =>

@@ -10,7 +10,8 @@ public import Lean.AddDecl
 public import Lean.Elab.InfoTree.Main
 import Init.Data.Range.Polymorphic.Stream
 import Lean.Compiler.NameMangling
-import Lean.Compiler.ModPkgExt
+import all Lean.Compiler.ModPkgExt  -- for `getModulePackageByIdxRaw?`
+import all Lean.Environment  -- for the raw readers of the init-attribute runner and the snapshot probe below
 
 public section
 
@@ -163,7 +164,7 @@ private unsafe def runInitAttrForMod
   -- any native Lean code reachable by the interpreter (i.e. from shared
   -- libraries with their corresponding module in the Environment) must
   -- first be initialized
-  let pkg? := env.getModulePackageByIdx? modIdx
+  let pkg? := env.getModulePackageByIdxRaw? modIdx
   if env.header.isModule then
     let initializedRuntime ← pure initRuntime <&&> runModInit (phases := .runtime) mod.module pkg?
     let initializedComptime ← runModInit (phases := .comptime) mod.module pkg?
@@ -178,13 +179,13 @@ private unsafe def runInitAttrForMod
   if (← interpretedModInits.get).contains mod.module then
     return
   interpretedModInits.modify (·.insert mod.module)
-  let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
+  let modEntries := regularInitAttr.ext.getModuleEntriesRaw env modIdx
   -- `getModuleIREntries` is identical to `getModuleEntries` if we loaded only one of
   -- .olean (from `meta initialize`)/.ir (`initialize` via transitive `meta import`)
   -- so deduplicate (these lists should be very short).
   -- If we have both, we should not need to worry about their relative ordering as `meta` and
   -- non-`meta` initialize should not have interdependencies.
-  let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!modEntries.contains ·)
+  let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntriesRaw env modIdx).filter (!modEntries.contains ·)
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then
       continue
@@ -218,9 +219,23 @@ unsafe def runInitAttrsForModules
       runInitAttrForMod env opts env.header.modules[modIdx] modIdx
 
 /--
+`getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
+`--incr-save` snapshot, which reconstructs import initialization.
+
+A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the snapshot writer of `runFrontend` (`Elab/Frontend.lean`).
+-/
+private def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
+  let mut idxs := Array.emptyWithCapacity env.header.modules.size
+  for modIdx in 0...env.header.modules.size do
+    if !(regularInitAttr.ext.getModuleEntriesRaw env modIdx).isEmpty
+        || !(regularInitAttr.ext.getModuleIREntriesRaw env modIdx).isEmpty then
+      idxs := idxs.push modIdx
+  idxs
+
+/--
 Returns the indices of modules in `env.header.modules` whose `regularInitAttr` has non-empty
-entries. Computed at `--incr-(header-)save` time and consumed by `runInitAttrsForModules` on
-`--incr-load`.
+entries. These reads are recorded; the snapshot writer uses `getRegularInitAttrModIdxsRaw`.
 -/
 def getRegularInitAttrModIdxs (env : Environment) : Array Nat := Id.run do
   let mut idxs := Array.emptyWithCapacity env.header.modules.size

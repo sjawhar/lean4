@@ -7,6 +7,8 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.InferType
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
 
 public section
 
@@ -288,7 +290,7 @@ private abbrev findAtSorted? (entries : Array (Name × Value)) (fid : Name) : Op
 Storing `FunctionSummaries` for all functions in a `.olean`.
 -/
 builtin_initialize functionSummariesExt : SimplePersistentEnvExtension (Name × Value) FunctionSummaries ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addImportedFn := fun _ => {}
     addEntryFn := fun s ⟨e, n⟩ => s.insert e n
     exportEntriesFnEx? := some fun _ s _ =>

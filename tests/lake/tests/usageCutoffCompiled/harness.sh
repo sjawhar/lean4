@@ -3,6 +3,7 @@
 # `SLICES`-th case from the Nth) in its own `work` directory, so that ctest runs the slices as separate tests;
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 
 rm -rf work
 mkdir -p work/cut work/fresh
@@ -1836,10 +1837,17 @@ td_files() {
   printf 'import T.P\nimport T.Q\nimport T.R\ndef main : IO Unit := IO.println (p + q + r)\n' > Main.lean
   local m
   for m in P Q R; do
-    printf '%s\n' 'import Lean' "import T.$m" 'open Lean ModuleUsage in' \
+    printf '%s\n' 'import Lean' "import T.$m" \
+      '-- The private declaration `n` of module `m`: the table-record readers are private to the usage writer.' \
+      'open Lean Elab Term in' \
+      'elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)' \
+      'open Lean ModuleUsage in' \
       '#eval show CoreM Unit from do' \
       '  let env ← getEnv' \
-      '  let s := state env' \
+      '  let s := (private% Lean.Util.ModuleUsage Lean.ModuleUsage.state) env' \
+      '  let computedTableDigest := private% Lean.Util.ModuleUsage Lean.ModuleUsage.computedTableDigest' \
+      '  let importedTableDigest := private% Lean.Util.ModuleUsage Lean.ModuleUsage.importedTableDigest' \
+      '  let tableRecord? := private% Lean.Util.ModuleUsage Lean.ModuleUsage.tableRecord?' \
       '  let digestOf := s.closureDigestOf env {}' \
       '  for (m, i) in env.header.moduleNames.zipIdx do' \
       '    if m != `T.A then continue' \
