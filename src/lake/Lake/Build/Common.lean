@@ -90,6 +90,11 @@ public structure BuildMetadata where
   of `outputs?` too, and an archive does not keep it.
   -/
   fromArchive : Bool := false
+  /--
+  This tree's outputs were restored from a checked mapping of the shared Lake cache. Unlike the
+  archive mark, this mark stays only in the tree's trace, never in a local cache mapping.
+  -/
+  fromRemoteCache : Bool := false
 
 /-- The current version of the trace file format. -/
 def BuildMetadata.schemaVersion : String := "2025-09-10"
@@ -105,6 +110,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
+    |>.insertSome "fromRemoteCache" (if self.fromRemoteCache then some true else none)
 
 public instance : ToJson BuildMetadata := ⟨BuildMetadata.toJson⟩
 
@@ -130,7 +136,8 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A record that does not parse is no record: the trace still describes its outputs
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive}
+  let fromRemoteCache ← obj.getD "fromRemoteCache" false
+  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, fromRemoteCache}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -161,9 +168,10 @@ public def BuildMetadata.parse (contents : String) : Except String BuildMetadata
 /-- Construct build metadata from a cached input-to-output mapping and the build log stored with it. -/
 public def BuildMetadata.ofFetch
   (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (fromRemoteCache := false)
 : BuildMetadata :=
-  {depHash := inputHash, outputs? := outputs, synthetic := true, inputs := #[], log, localHash?, remote?, fromArchive}
+  {depHash := inputHash, outputs? := outputs, synthetic := true, inputs := #[], log, localHash?, remote?,
+    fromArchive, fromRemoteCache}
 
 partial def serializeInputs (inputs : Array BuildTrace) : Array (String × Json) :=
   inputs.foldl (init := {}) fun r trace =>
@@ -213,6 +221,11 @@ public def SavedTrace.fromArchive : SavedTrace → Bool
 | .ok data => data.fromArchive
 | _ => false
 
+/-- Whether this tree's trace records a checked shared-cache restore (`BuildMetadata.fromRemoteCache`). -/
+public def SavedTrace.fromRemoteCache : SavedTrace → Bool
+| .ok data => data.fromRemoteCache
+| _ => false
+
 /--
 Try to read data from a trace file.
 Logs if the read failed or the contents where invalid.
@@ -254,9 +267,9 @@ that log.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (fromRemoteCache := false)
 : JobM Unit := do
-  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
+  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive fromRemoteCache
   data.writeFile path
   data.replayCached
 
@@ -835,6 +848,7 @@ public structure CacheHit (α : Type) where
   remote? : Option RemoteExec.Record := none
   fromArchive : Bool := false
   fromRemoteCache : Bool := false
+  fromRemoteRestore : Bool := false
 
 open ResolveOutputs in
 /--
@@ -934,7 +948,8 @@ remote cache is not read (see `getArtifactsUsingCache?`).
 : JobM (Option (CacheHit α)) := do
   if let some a ← getArtifactsUsingTrace? inputHash savedTrace pkg then
     let fromArchive := savedTrace.fromArchive
-    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive}
+    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive,
+      fromRemoteRestore := savedTrace.fromRemoteCache}
   getArtifactsUsingCache? inputHash pkg target srcHash? remoteRead
 
 /-- **For internal use only.** -/

@@ -28,7 +28,7 @@ LEAN
     > "$1/T/B.lean"
 }
 
-for cutoff in 0 1; do
+for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
   echo "# usage cutoff $cutoff"
