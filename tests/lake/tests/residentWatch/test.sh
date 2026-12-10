@@ -45,7 +45,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
   targetWritesAfterReach targetPartialReach walkRemovedUnit walkFailedUnit walkFirstRun walkDroppedFill walkCacheProbe
-  symlinkSource symlinkDir symlinkRetarget symlinkNewModule hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
+  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob hardLinkSource hardLinkLater hardLinkOutput
+  hardLinkTrace
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
@@ -1779,6 +1780,27 @@ case_symlinkNewModule() {
   put "$CASE_DIR/outside/Sub/N.lean" 'def n : Nat := 1\n'
   against_fresh --
   wmod W.Sub.N built
+}
+
+# A file link and a directory link in the package, outside `W/`, the one directory that library `W`'s glob (`W.*`)
+# walks: no walked directory is a link, lies under one or holds one, so `W`'s `modules` key is not `linked`, and the next
+# build reuses every module (rule 5). `W` precompiles its modules and `Warn` imports `W.A`, so `Warn`'s build reaches
+# `W:modules` through `W:shared` (`Module.fetchImportLibs`, `LeanLib.recBuildShared`): a `linked` key would check it.
+case_symlinkOutsideGlob() {
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  put Warn.lean 'import W.A\n\ntheorem warned : True := sorry\n'
+  mkdir -p "$CASE_DIR/outside/docs"
+  put "$CASE_DIR/outside/notes.md" 'notes\n'
+  put "$CASE_DIR/outside/docs/guide.md" 'guide\n'
+  ln -s ../outside/notes.md README.md
+  ln -s ../outside/docs docs
+  warm --
+  against_fresh --
+  wunit 'W:modules' clean
+  wmod W.A reused
+  wmod Warn reused
+  lw on 5 0
 }
 
 # A source with a second hard link outside the covered directories, edited through that link: its kept link count is
