@@ -3502,10 +3502,16 @@ where
       getArtifacts? inputHash savedTrace mod.pkg mod.name.toString (some presetup.srcHash) remoteRead
       | return .incomplete savedTrace none
     let archive := hit.arts matches .ltar ..
-    let sharedRestore := hit.fromRemoteCache || hit.fromRemoteRestore
-    if !sharedRestore && (← needRecord (if archive then none else hit.remote?)
-        (archive || hit.fromArchive || (← usageCutoffEnabled))) then
-      return .incomplete savedTrace none
+    let hit? ← do
+      unless hit.fromRemoteCache || hit.fromRemoteRestore do
+        if (← needRecord (if archive then none else hit.remote?)
+            (archive || hit.fromArchive || (← usageCutoffEnabled))) then
+          unless remoteRead do return none
+          unless (← getLakeEnv).remoteCache?.isSome do return none
+          return ← getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash)
+            (localRead := false)
+      return some hit
+    let some hit := hit? | return .incomplete savedTrace none
     match hit.arts with
     | .ltar ltar records =>
       updateAction .unpack
@@ -3603,7 +3609,7 @@ where
         writeFetchTrace mod.traceFile inputHash
           (toJson arts.descrs.withoutRecords) hit.log
           (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
-          (fromArchive := hit.fromArchive) (fromRemoteCache := sharedRestore)
+          (fromArchive := hit.fromArchive) (fromRemoteCache := hit.fromRemoteCache)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
       let arts ←
         if restoreAll then

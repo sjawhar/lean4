@@ -6,6 +6,7 @@
 # service. Source it after `usage-cutoff.sh`, `usage-keep.sh` and `../remoteCache/lib.sh`.
 
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+unset LAKE_REMOTE_EXEC_TIMEOUT LAKE_REMOTE_EXEC_LAZY
 RESTORE_CHECK="$HERE/../remoteExec/restore_check.py"
 MAPPINGS="$STORE_DIR/a0/$(remote_scope cutoff)/in"
 
@@ -59,6 +60,9 @@ use_base_lake() {
   if [ -n "$BASE_LAKE" ]; then
     test_exp -x "$BASE_LAKE"
     echo "base Lake: $BASE_LAKE"
+  elif [ "${RESTORE_REQUIRE_BASE:-0}" = 1 ]; then
+    echo 'FAILURE: the base Lake is required for this run' >&2
+    return 1
   else
     echo 'REFERENCE NOT RUN: the comparisons with the base Lake require RESTORE_BASE_LAKE or RESTORE_BASE_LAKE_ARCHIVE'
   fi

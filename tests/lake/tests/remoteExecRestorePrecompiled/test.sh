@@ -48,6 +48,9 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   echo "# usage cutoff $cutoff"
   make_precompiled "$W/push-$s"
   push_build "push-$s" "$W/push-$s" P
+  for mod in P U; do
+    test_exp -f "$(mapping_of "$W/push-$s" "$mod")"
+  done
   make_precompiled "$W/restore-$s"
   restore_build "restore-$s" "restore-$s" "$W/restore-$s" T.B:elabArts
   line_result "restore-$s" P bucket

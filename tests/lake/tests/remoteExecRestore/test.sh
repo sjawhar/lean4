@@ -38,6 +38,7 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   # restored files by path.
   make_chain "$W/push-$s"
   push_build "push-$s" "$W/push-$s" T.A
+  test_exp -f "$(mapping_of "$W/push-$s" T.A)"
   make_chain "$W/restore-$s"
   restore_build "restore-$s" "restore-$s" "$W/restore-$s" T.B
   line_result "restore-$s" T.A bucket
@@ -76,6 +77,27 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     cp "$W/mapping-$s.json" "$mapping"
   done
 
+  # With the cutoff on, another worktree sharing the local cache must not let an unmarked local mapping hide the
+  # checked shared-cache entry. Its own next build replays the marked trace, without even reading the shared cache.
+  if [ "$cutoff" = 1 ]; then
+    tree="$W/shared-local-$s"
+    make_chain "$tree"
+    printf '\ndef secondWorktree : Nat := 0\n' >> "$tree/T/B.lean"
+    restore_build "shared-local-$s" "restore-$s" "$tree" T.B
+    line_result "shared-local-$s" T.A bucket
+    test_cmd_eq T.B run_targets "shared-local-$s"
+    restore_check untouched "$W/shared-local-$s.requests" "$tree" T.A
+    restore_check mark "$tree/$OUT/A.trace"
+    mappings_before=$(count_path /in/ "$SERVER_LOG")
+    artifacts_before=$(count_path /a/ "$SERVER_LOG")
+    restore_build "shared-again-$s" "restore-$s" "$tree" T.B
+    hello_only "shared-again-$s"
+    line_result "shared-again-$s" T.A local-cache
+    restore_check mark "$tree/$OUT/A.trace"
+    test_exp "$(count_path /in/ "$SERVER_LOG")" = "$mappings_before"
+    test_exp "$(count_path /a/ "$SERVER_LOG")" = "$artifacts_before"
+  fi
+
   # (4) Without LAKE_REMOTE_CACHE, the requests and results are those of the base Lake.
   make_chain "$W/unset-$s"
   LAKE_CACHE_DIR="$W/unset-$s.cache" FAKE_CAS="$W/unset-$s.cas" remote_build "unset-$s" "$W/unset-$s" T.B
@@ -110,6 +132,7 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   # service, with the value 2, and B fails.
   make_env_dependent "$W/env-push-$s"
   FAKE_DOWN_FILE="$W/no-outage" push_build "env-push-$s" "$W/env-push-$s" T.A
+  test_exp -f "$(mapping_of "$W/env-push-$s" T.A)"
   make_env_dependent "$W/env-$s"
   restore_build "env-$s" "env-$s" "$W/env-$s" T.B
   test_cmd_eq T.B run_targets "env-$s"
