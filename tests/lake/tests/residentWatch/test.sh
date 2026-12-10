@@ -17,7 +17,9 @@
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
 # Assertions about the disabled watch run only with the process on. Off Linux, or when a first build gives
 # `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` also skips when
-# /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off.
+# /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off. `aliasedRoots` leaves out
+# its check of the kernel's watch count, with a `SKIP:` line, where the fdinfo of its process's inotify descriptor gives
+# no `inotify wd:` lines (gVisor).
 #
 # The shapes these cases read, which the watch writes:
 # - The watch log, one JSON object to a line. At each build's start, `{"kind": "classes", "units": [{"key", "classes":
@@ -48,8 +50,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
   targetWritesAfterReach targetPartialReach walkRemovedUnit walkFailedUnit walkFirstRun walkDroppedFill walkCacheProbe
-  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes hardLinkSource
-  hardLinkLater hardLinkOutput hardLinkTrace
+  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
+  hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
@@ -485,16 +487,18 @@ rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
 olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}"; }
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
 append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
-# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`): lib/lean/libLake_shared of a
-# Lake that lies beside its Lean (`LakeInstall.ofLean`, as in CI), else lib/lean/libLake of its build directory (a Lake
-# that `lake build` built in tests/lake, as in an l22 Job)
+# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`): lib/lean/libLake beside it where
+# it exists (a Lake that `lake build` built in tests/lake, as in an l22 Job, or a kit arm, whose archive carries its
+# built library there over a release's toolchain), else lib/lean/libLake_shared of a Lake that lies beside its Lean
+# (`LakeInstall.ofLean`, as in CI, whose stage1 has no libLake shared library)
 lake_shared_lib() {
-  local bin
+  local bin prefix
   bin=$(dirname "$(realpath "$(command -v "$LAKE")")")
-  if [ -x "$bin/lean" ]; then
-    printf '%s\n' "$(dirname "$bin")/lib/lean/libLake_shared.$SHARED_LIB_EXT"
+  prefix=$(dirname "$bin")
+  if [ -f "$prefix/lib/lean/libLake.$SHARED_LIB_EXT" ] || [ ! -x "$bin/lean" ]; then
+    printf '%s\n' "$prefix/lib/lean/libLake.$SHARED_LIB_EXT"
   else
-    printf '%s\n' "$(dirname "$bin")/lib/lean/libLake.$SHARED_LIB_EXT"
+    printf '%s\n' "$prefix/lib/lean/libLake_shared.$SHARED_LIB_EXT"
   fi
 }
 
@@ -1024,13 +1028,22 @@ case_ownWrites() {
   lw on 5 0 0
 }
 
-# A build with `-o`: `watch: options`, every module checked, and the file lists every module, as a fresh Lake's.
+# A build with `-o`: `watch: options`, every module checked, and the file lists every module, as a fresh Lake's. The file
+# is a map that Lake writes in its hash map's order (`CacheMap.writeFile`), which the jobs' completion order decides, so
+# its version line is compared, then its entry lines sorted, duplicates kept.
 case_outputsFile() {
   enter plain
   warm --
   against_fresh -- -o outputs.json
   lw options 0
-  test_cmd cmp outputs.json "$FRESH_TREE/outputs.json"
+  if [ "$(head -n 1 outputs.json)" != "$(head -n 1 "$FRESH_TREE/outputs.json")" ] ||
+    ! diff <(tail -n +2 outputs.json | sort) <(tail -n +2 "$FRESH_TREE/outputs.json" | sort); then
+    echo "--- outputs.json"
+    cat outputs.json || true
+    echo "--- $FRESH_TREE/outputs.json"
+    cat "$FRESH_TREE/outputs.json" || true
+    fail "$CASE: outputs.json is not the map of the fresh Lake's outputs.json"
+  fi
 }
 
 # A `BuildConfig` field that changes a result (`--rehash`): `watch: options`, every module checked.
@@ -1954,12 +1967,13 @@ case_noDtypeWalk() {
 
 # Rule 2's typed listing (`Lake.Resident.readDirTyped`, its row of the table of fixtures): a directory with a regular
 # file, a subdirectory, a file link, a directory link and a FIFO, listed by the binding (Listing.lean) and by `lstat`
-# (find's `%y`): each name once, no `.` or `..`, and each type the `lstat` type or `DT_UNKNOWN` (0). The binding's C
+# (the shell's file tests over a glob of the directory; the issue pod's `find`, uutils', leaves the FIFO out of its
+# `-printf` listing): each name once, no `.` or `..`, and each type the `lstat` type or `DT_UNKNOWN` (0). The binding's C
 # text has no IR that the interpreter runs, so Listing.lean runs in `lean` with Lake's shared library loaded
 # (`--load-dynlib`), where the interpreter finds its compiled code; a program linked with -lLake_shared would take
 # BUILD_DIR's library, which in an l22 Job is the toolchain's, not that of the Lake under test.
 case_listingTypes() {
-  local dir out lib errno rc=0 t name
+  local dir out lib errno rc=0 t name p
   local -A want=() seen=()
   CASE_DIR=$WORK/$CASE
   dir=$CASE_DIR/listing out=$CASE_DIR/listing.out
@@ -1975,10 +1989,21 @@ case_listingTypes() {
     > "$out" 2>&1 || rc=$?
   cat "$out"
   [ "$rc" = 0 ] || fail "$CASE: Listing.lean exited $rc"
-  while read -r t name; do
-    case $t in f) t=8 ;; d) t=4 ;; l) t=10 ;; p) t=1 ;; s) t=12 ;; c) t=2 ;; b) t=6 ;; esac
-    want[$name]=$t
-  done < <(find "$dir" -mindepth 1 -maxdepth 1 -printf '%y %f\n')
+  # `-L` first: the other tests follow a link
+  shopt -s dotglob nullglob
+  for p in "$dir"/*; do
+    if [ -L "$p" ]; then t=10
+    elif [ -d "$p" ]; then t=4
+    elif [ -p "$p" ]; then t=1
+    elif [ -S "$p" ]; then t=12
+    elif [ -c "$p" ]; then t=2
+    elif [ -b "$p" ]; then t=6
+    elif [ -f "$p" ]; then t=8
+    else fail "$CASE: no file test gives the type of $p"
+    fi
+    want[${p##*/}]=$t
+  done
+  shopt -u dotglob nullglob
   errno=$(sed -n 's/^errno //p' "$out")
   [ "$errno" = 0 ] || fail "$CASE: the listing's errno is '$errno'"
   while read -r _ t name; do
@@ -1989,6 +2014,54 @@ case_listingTypes() {
     [ "$t" = "${want[$name]}" ] || [ "$t" = 0 ] || fail "$CASE: $name: the listing's type $t, lstat's ${want[$name]}"
   done < <(grep '^entry ' "$out")
   for name in "${!want[@]}"; do [ -n "${seen[$name]:-}" ] || fail "$CASE: the listing lacks $name"; done
+}
+
+# Rule 2's merge where two covered roots reach one directory by two paths (plan row 392): the source root
+# `lnk/lib/lean` of a library `Alias`, with `lnk` a link to `.lake/build` (`inotify_add_watch` follows a link in an
+# earlier component), and the build directory, which comes after the source roots in `coveredRoots`. The shared
+# descriptors are mapped as the build directory's: the setup build's watches are the serial walk's
+# (fixtures/aliasedRoots-watches.txt, recorded by this case), the kernel's watches of the process's inotify descriptor
+# are its `watchCount`, and W.A's `.olean` removed there names W.A, which the next build restores as a fresh Lake does.
+case_aliasedRoots() {
+  local got fd link n fds=() links=()
+  enter plain
+  printf '\n[[lean_lib]]\nname = "Alias"\nsrcDir = "lnk/lib/lean"\n' >> lakefile.toml
+  ln -s .lake/build lnk
+  warm --
+  if resident_on; then
+    wobj
+    got=$(jq -r --arg d "$CASE_DIR/" --arg r "$(realpath "$CASE_DIR")/" '
+      def rel: if startswith($r) then .[($r | length):] elif startswith($d) then .[($d | length):] else . end;
+      .watches[]? | "\(.path | rel) \(.source)"' <<<"$WOBJ")
+    if ! diff "$RESIDENT_TEST_DIR/fixtures/aliasedRoots-watches.txt" <(printf '%s\n' "$got"); then
+      echo "--- the setup build's watches"
+      printf '%s\n' "$got"
+      wfail "the setup build's watches differ from fixtures/aliasedRoots-watches.txt"
+    fi
+    # The inotify descriptor's link: `anon_inode:inotify` on Linux, `anon_inode:[inotifyfd:<n>]` under gVisor
+    for fd in /proc/"$BUILDER"/fd/*; do
+      link=$(readlink "$fd") || continue
+      case $link in anon_inode:inotify|'anon_inode:[inotifyfd:'*) fds+=("${fd##*/}") links+=("$link") ;; esac
+    done
+    wexp "the process's inotify descriptors" "${#fds[@]}" 1
+    if [ ${#fds[@]} = 1 ]; then
+      n=$(grep -c '^inotify wd:' "/proc/$BUILDER/fdinfo/${fds[0]}" || true)
+      if [ "${links[0]}" = anon_inode:inotify ] || [ "${n:-0}" != 0 ]; then
+        echo "aliasedRoots: the kernel's watches ${n:-0}, watchCount $(wq .watchCount)"
+        wexp "the kernel's watches of the process's inotify descriptor" "${n:-0}" "$(wq .watchCount)"
+      else
+        echo "SKIP: aliasedRoots: the fdinfo of the process's inotify descriptor (${links[0]}) gives no" \
+          "\`inotify wd:\` lines (gVisor)"
+      fi
+    fi
+  fi
+  rm "$(olean W.A)"
+  against_fresh --
+  test_exp -s "$(olean W.A)"
+  lw on - -
+  wmod W.A dirty named
+  wnamed "$(olean W.A)" watch
+  wreused W.C Warn
 }
 
 # A source with a second hard link outside the covered directories, edited through that link: its kept link count is

@@ -1,0 +1,8 @@
+tree true
+tree/.lake/build false
+tree/.lake/build/ir false
+tree/.lake/build/ir/W false
+tree/.lake/build/lib false
+tree/.lake/build/lib/lean false
+tree/.lake/build/lib/lean/W false
+tree/W true
