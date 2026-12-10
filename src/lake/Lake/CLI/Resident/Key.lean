@@ -134,9 +134,10 @@ public def BuildOptions.sameLoad (a b : BuildOptions) : Bool :=
   !b.reconfigure && !b.updateDeps
 
 /-- The variables that the key always leaves out: a tool call's id (`PI_TOOL_CALL_ID`), the shell's own, and the watch
-log's path and a test's hold of the watch, which change no build's result. -/
+log's path and two test settings of the watch, which change no build's result. -/
 public def builtinIgnored : Array String :=
-  #["PI_TOOL_CALL_ID", "_", "OLDPWD", "PWD", "SHLVL", "LAKE_RESIDENT_WATCH_LOG", "LAKE_RESIDENT_WATCH_DRAIN_HOLD"]
+  #["PI_TOOL_CALL_ID", "_", "OLDPWD", "PWD", "SHLVL", "LAKE_RESIDENT_WATCH_LOG", "LAKE_RESIDENT_WATCH_DRAIN_HOLD",
+    "LAKE_RESIDENT_WATCH_NO_DTYPE"]
 
 /-- The names of a `LAKE_RESIDENT_ENV_IGNORE` value `list`: comma-separated, trimmed, the empty ones left out. -/
 public def envIgnoreNames (list : String) : Array String :=

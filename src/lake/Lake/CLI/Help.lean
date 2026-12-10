@@ -277,7 +277,9 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_WATCH_MAX_NAMED paths named since the last build above which the next build checks
                               every module (default: 100000)
   LAKE_RESIDENT_WATCH_DRAIN_HOLD test setting: while the file it names exists, the watch's queue is
-                              not read"
+                              not read
+  LAKE_RESIDENT_WATCH_NO_DTYPE test setting: 1 makes the watch's directory listing report no entry
+                              types (DT_UNKNOWN), so that its walk calls lstat on each entry"
 
 def helpQuery :=
 "Build targets and output results

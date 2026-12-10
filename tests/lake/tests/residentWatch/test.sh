@@ -28,8 +28,11 @@
 #   "branch": "taken"|"not taken"}], "keep": {"candidates", "records", "counted", "notCounted", "linked"}, "carryNs"}`:
 #   a module that is not `reused` gives its first reason (`named`, `target`, `linked`, `service`, `above`), and `units`
 #   gives each other unit that is not clean (a module's link key, a library's, a package's or an executable's key, by
-#   `Lake.BuildKey.toString`) with its reason. For each candidate of rule 9's keep, `{"kind": "candidate", "path",
-#   "key", "names": [{"path", "f", "own": {"f", "d", "i", "c"}, "latest": {"f", "k"}, "counted", "failed"}]}`.
+#   `Lake.BuildKey.toString`) with its reason. Where the build set the watch up (the process's first build, or a build
+#   after a new load), the object also gives `"walkLstats"` (the walk's `lstat` calls), `"watches": [{"path",
+#   "source"}]` (each watched directory, sorted by path), `"watchCount"` and `"links"` (the symbolic links that the walk
+#   recorded, sorted). For each candidate of rule 9's keep, `{"kind": "candidate", "path", "key", "names": [{"path",
+#   "f", "own": {"f", "d", "i", "c"}, "latest": {"f", "k"}, "counted", "failed"}]}`.
 # - `lake resident status`: its first line `jobResults=<n> storeEntries=<n>`; where the process's watch is not off, a
 #   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths.
 # - `lake resident status --place <file>`: for each path of the file, one line `<path>\t<kind>\t<value>[\t<reason>]`:
@@ -45,8 +48,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
   targetWritesAfterReach targetPartialReach walkRemovedUnit walkFailedUnit walkFirstRun walkDroppedFill walkCacheProbe
-  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob hardLinkSource hardLinkLater hardLinkOutput
-  hardLinkTrace
+  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes hardLinkSource
+  hardLinkLater hardLinkOutput hardLinkTrace
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
@@ -79,7 +82,8 @@ WORK=$RESIDENT_TEST_DIR/work
 export LAKE_RESIDENT_POD_MAX=2 LAKE_RESIDENT_IDLE=600
 export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
-  LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD
+  LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
+  LAKE_RESIDENT_WATCH_NO_DTYPE
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -408,6 +412,33 @@ wbranch() {
   wexp "client $RB_PID: buildCache of *$1" \
     "$(jq -r --arg s "$1" '[.buildCache[]? | select(.key | endswith($s))] | .[0].branch // "none"' <<<"$WOBJ" 2>/dev/null)" "$2"
 }
+# walk_count: WALK_LSTATS, the last build's `walkLstats` (`none` where its object gives none), and WALK_ENTRIES, the
+# count of the entries (`ls -A`) of the directories of its `watches`, read now: the entries that its walk listed, where
+# nothing changed them since; `none` and 0 with the process off
+walk_count() {
+  local d n
+  WALK_LSTATS=none WALK_ENTRIES=0
+  resident_on || return 0
+  wobj
+  WALK_LSTATS=$(wq '.walkLstats // "none"')
+  while IFS= read -r d; do
+    n=$(ls -A -- "$d" | wc -l) || true
+    WALK_ENTRIES=$((WALK_ENTRIES + n))
+  done < <(wq '.watches[]?.path')
+}
+# walk_digest: the case's watch log, one line for each build object, its paths less the case's directory: its `watch`,
+# its named paths with their `by` (sorted), each module's outcome and reason, and where the build set the watch up its
+# `watches` with their source flags, `watchCount` and `links`; nothing with the process off
+walk_digest() {
+  resident_on || return 0
+  settle >&2
+  jq -c --arg d "$CASE_DIR/" --arg r "$(realpath "$CASE_DIR")/" '
+    def rel: if startswith($r) then .[($r | length):] elif startswith($d) then .[($d | length):] else . end;
+    select(.kind == "build") | {watch, named: ([.named[]? | "\(.path | rel) \(.by)"] | sort),
+      modules: [.modules[]? | "\(.module) \(.outcome) \(.reason)"],
+      watches: [.watches[]? | "\(.path | rel) \(.source)"], watchCount, links: [.links[]? | rel]}' \
+    "$LAKE_RESIDENT_WATCH_LOG"
+}
 
 # --- Status ---
 
@@ -443,6 +474,18 @@ rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
 olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}"; }
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
 append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
+# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`): lib/lean/libLake_shared of a
+# Lake that lies beside its Lean (`LakeInstall.ofLean`, as in CI), else lib/lean/libLake of its build directory (a Lake
+# that `lake build` built in tests/lake, as in an l22 Job)
+lake_shared_lib() {
+  local bin
+  bin=$(dirname "$(realpath "$(command -v "$LAKE")")")
+  if [ -x "$bin/lean" ]; then
+    printf '%s\n' "$(dirname "$bin")/lib/lean/libLake_shared.$SHARED_LIB_EXT"
+  else
+    printf '%s\n' "$(dirname "$bin")/lib/lean/libLake.$SHARED_LIB_EXT"
+  fi
+}
 
 # shared_trees [PACKAGE [OVERLAY]]: two trees on the case's Lake cache (the artifact cache on): a fresh Lake builds the
 # case's tree, which fills the cache, and then a second tree (CASE_DIR/second, a copy of the same sources), which
@@ -1735,6 +1778,10 @@ case_symlinkSource() {
   enter plain
   symlink_tree
   warm --
+  steps_symlinkSource
+}
+# symlinkSource's steps after its warm build, which noDtypeWalk runs too
+steps_symlinkSource() {
   against_fresh --
   wmod W.C dirty
   put "$CASE_DIR/outside/C.lean" 'def c : Nat := 4\n'
@@ -1747,6 +1794,10 @@ case_symlinkDir() {
   enter plain
   symlink_tree
   warm --
+  steps_symlinkDir
+}
+# symlinkDir's steps after its warm build, which noDtypeWalk runs too
+steps_symlinkDir() {
   against_fresh --
   wmod W.Sub.D dirty
   wunit 'W:modules' linked
@@ -1801,6 +1852,99 @@ case_symlinkOutsideGlob() {
   wmod W.A reused
   wmod Warn reused
   lw on 5 0
+}
+
+# noDtypeWalk's newDirectory: a new directory W/New with a module in it, made after the keep below W (a subdirectory of
+# the source root), and an importer of that module: the watch of W names W's `modules` key, and the drain adds W/New's
+# watch and takes the module that it lists as created; the module set walks it and the importer builds, as a fresh
+# Lake's do.
+steps_newDirectory() {
+  mkdir W/New
+  put W/New/D.lean 'def d : Nat := 1\n'
+  put Warn.lean 'import W.New.D\n\ntheorem warned : True := sorry\n'
+  against_fresh --
+  lw on 4 2
+  wmod W.New.D built
+  wmod Warn dirty named
+  wunit 'W:modules' named
+  wreused W W.A W.B W.C
+}
+
+# Rule 2's walk where the listing gives no entry's type: with LAKE_RESIDENT_WATCH_NO_DTYPE=1 the listing gives
+# `DT_UNKNOWN` for every entry, so that the walk takes each entry's type from its `lstat`. The steps of symlinkSource,
+# symlinkDir and newDirectory, each in a tree and a process of its own without the setting and with it, give the same
+# watch log (each build's named paths and module outcomes, and the watches and recorded links of the build that set the
+# watch up, less the trees' directories) and the same results (each build against a fresh Lake's). The build that set
+# the watch up gives `walkLstats` equal to the entries of its watched directories with the setting, and 0 without it,
+# where the listing gives each entry's type (the filesystems of an l22 Job and of CI); those come last.
+case_noDtypeWalk() {
+  local s setting what first=1
+  local -A digest=() lstats=() entries=()
+  for s in symlinkSource symlinkDir newDirectory; do
+    for setting in off on; do
+      if [ "$first" = 0 ]; then restart_process; fi
+      first=0
+      if [ "$setting" = on ]; then export LAKE_RESIDENT_WATCH_NO_DTYPE=1; else unset LAKE_RESIDENT_WATCH_NO_DTYPE; fi
+      CASE_SUB=$s-$setting enter plain
+      if [ "$s" != newDirectory ]; then symlink_tree; fi
+      warm --
+      walk_count
+      lstats[$s-$setting]=$WALK_LSTATS entries[$s-$setting]=$WALK_ENTRIES
+      "steps_$s"
+      digest[$s-$setting]=$(walk_digest)
+    done
+    unset LAKE_RESIDENT_WATCH_NO_DTYPE
+    if [ "${digest[$s-on]}" != "${digest[$s-off]}" ]; then
+      echo "--- $s: the watch log without LAKE_RESIDENT_WATCH_NO_DTYPE (<), with it (>)"
+      diff <(printf '%s\n' "${digest[$s-off]}") <(printf '%s\n' "${digest[$s-on]}") || true
+      wfail "$s: the watch log differs with LAKE_RESIDENT_WATCH_NO_DTYPE=1"
+    fi
+    wexp "$s: walkLstats with LAKE_RESIDENT_WATCH_NO_DTYPE=1, against the entries of its watched directories" \
+      "${lstats[$s-on]}" "${entries[$s-on]}"
+  done
+  for s in symlinkSource symlinkDir newDirectory; do
+    what="$s: walkLstats without LAKE_RESIDENT_WATCH_NO_DTYPE (its watched directories hold ${entries[$s-off]} entries)"
+    wexp "$what" "${lstats[$s-off]}" 0
+  done
+}
+
+# Rule 2's typed listing (`Lake.Resident.readDirTyped`, its row of the table of fixtures): a directory with a regular
+# file, a subdirectory, a file link, a directory link and a FIFO, listed by the binding (Listing.lean) and by `lstat`
+# (find's `%y`): each name once, no `.` or `..`, and each type the `lstat` type or `DT_UNKNOWN` (0). The binding's C
+# text has no IR that the interpreter runs, so Listing.lean runs in `lean` with Lake's shared library loaded
+# (`--load-dynlib`), where the interpreter finds its compiled code; a program linked with -lLake_shared would take
+# BUILD_DIR's library, which in an l22 Job is the toolchain's, not that of the Lake under test.
+case_listingTypes() {
+  local dir out lib errno rc=0 t name
+  local -A want=() seen=()
+  CASE_DIR=$WORK/$CASE
+  dir=$CASE_DIR/listing out=$CASE_DIR/listing.out
+  mkdir -p "$dir/sub"
+  put "$dir/file" 'file\n'
+  ln -s file "$dir/file-link"
+  ln -s sub "$dir/dir-link"
+  mkfifo "$dir/fifo"
+  lib=$(lake_shared_lib)
+  [ -f "$lib" ] || fail "$CASE: Lake's shared library $lib does not exist"
+  echo "\$ (cd $CASE_DIR && $LAKE env lean --load-dynlib=$lib --run Listing.lean $dir)"
+  (cd "$CASE_DIR" && exec "$LAKE" env lean --load-dynlib="$lib" --run "$RESIDENT_TEST_DIR/Listing.lean" "$dir") \
+    > "$out" 2>&1 || rc=$?
+  cat "$out"
+  [ "$rc" = 0 ] || fail "$CASE: Listing.lean exited $rc"
+  while read -r t name; do
+    case $t in f) t=8 ;; d) t=4 ;; l) t=10 ;; p) t=1 ;; s) t=12 ;; c) t=2 ;; b) t=6 ;; esac
+    want[$name]=$t
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -printf '%y %f\n')
+  errno=$(sed -n 's/^errno //p' "$out")
+  [ "$errno" = 0 ] || fail "$CASE: the listing's errno is '$errno'"
+  while read -r _ t name; do
+    case $name in ''|.|..) fail "$CASE: the listing gives the name '$name'" ;; esac
+    [ -z "${seen[$name]:-}" ] || fail "$CASE: the listing gives $name twice"
+    seen[$name]=1
+    [ -n "${want[$name]:-}" ] || fail "$CASE: the listing gives $name, which lstat does not find"
+    [ "$t" = "${want[$name]}" ] || [ "$t" = 0 ] || fail "$CASE: $name: the listing's type $t, lstat's ${want[$name]}"
+  done < <(grep '^entry ' "$out")
+  for name in "${!want[@]}"; do [ -n "${seen[$name]:-}" ] || fail "$CASE: the listing lacks $name"; done
 }
 
 # A source with a second hard link outside the covered directories, edited through that link: its kept link count is

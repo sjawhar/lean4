@@ -2408,11 +2408,22 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
   return ({ws := b.ws, store, unitIdx, units, edges, recs, cfg := b.cfg, includes := b.includes, native, cc?,
            cacheBranch := branch, ignored := b.ignored, serviceKeys}, st)
 
-/-- The watch log's `build` object of build `b`, with the keep's figures `st`. -/
-def buildObject (b : Build) (s : Summary) (st : KeepStats) (carryNs : Nat) : Json :=
+/-- The watch log's fields of a setup's walk (rule 7): its `lstat` calls, each watched directory with its source flag
+(sorted by path) and their count, and the recorded links (sorted). -/
+def setupFields (sw : SetupWalk) : List (String × Json) :=
+  let watches := sw.wds.foldl (init := (#[] : Array (String × Bool))) fun out _ (d, source) =>
+    out.push (d.toString, source)
+  let watches := watches.qsort (·.1 < ·.1)
+  [("walkLstats", toJson sw.lstats),
+    ("watches", Json.arr (watches.map fun (p, source) => Json.mkObj [("path", toJson p), ("source", toJson source)])),
+    ("watchCount", toJson watches.size), ("links", toJson (sw.links.toList.toArray.qsort (· < ·)))]
+
+/-- The watch log's `build` object of build `b`, with the keep's figures `st` and, where a setup of the watch ran for
+the build, its walk. -/
+def buildObject (b : Build) (s : Summary) (st : KeepStats) (carryNs : Nat) (setup? : Option SetupWalk) : Json :=
   let named := b.named.order.map fun p =>
     Json.mkObj [("path", toJson p), ("by", Json.str (if (b.named.paths.find? p).getD false then "stat" else "watch"))]
-  Json.mkObj [
+  let fields : List (String × Json) := [
     ("kind", "build"), ("watch", toJson s.line.watch), ("named", Json.arr named),
     ("namedCount", toJson b.named.count), ("tableMismatch", toJson st.tableMismatch),
     ("mismatches", Json.arr st.mismatches),
@@ -2425,6 +2436,7 @@ def buildObject (b : Build) (s : Summary) (st : KeepStats) (carryNs : Nat) : Jso
       ("counted", toJson st.reading.counted), ("notCounted", toJson st.reading.notCounted),
       ("linked", toJson st.linkedUnits)]),
     ("carryNs", toJson carryNs)]
+  Json.mkObj (fields ++ (setup?.map setupFields).getD [])
 
 /--
 The keep, after the build's `exit` frame, on the freeing task: a drain at the build's end, then of the build's store
@@ -2452,7 +2464,10 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
   let carryNs := (← takeLinkFlush).carryNs
   let (kept, st) ← b.keep r.cpus
   w.endBuild
-  appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carryNs))
+  -- Taken at each build's object, so that a later build's object gives only a setup that ran for it
+  let setup? ← w.takeSetup
+  if b.watchLog?.isSome then
+    appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carryNs setup?))
   r.kept.set (some kept)
   return some (← IO.mkRef kept.store)
 

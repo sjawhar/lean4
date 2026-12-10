@@ -456,6 +456,13 @@ public structure Named where
   fallback? : Option String := none
   deriving Inhabited
 
+/-- What a setup's walk gave, for the watch log's object of the build that it set up: its `lstat` calls, its watches
+(`wds`) and the symbolic links that it recorded. -/
+public structure SetupWalk where
+  lstats : Nat
+  wds : PersistentHashMap UInt32 (FilePath × Bool)
+  links : PersistentHashSet String
+
 /-- The watch of the kept workspace. -/
 public structure WatchState where
   fd : UInt32
@@ -475,6 +482,12 @@ public structure WatchState where
   maxNamed : Nat
   /-- The last setup's time, in milliseconds (`watchSetupMs`); none before the first setup. -/
   setupMs? : Option Nat := none
+  /-- The listing reports `DT_UNKNOWN` for every entry (`noDtype`, read at each setup). -/
+  noDtype : Bool := false
+  /-- The walk's `lstat` calls since the last setup. -/
+  walkLstats : Nat := 0
+  /-- The last setup's walk, until the watch log's object of a build takes it (`Watch.takeSetup`). -/
+  setup? : Option SetupWalk := none
   deriving Inhabited
 
 /-- The watch: its descriptor and state, under a lock, since the timer, a build's start, its hook and its end each
@@ -533,9 +546,11 @@ partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
     let .ok entries ← dir.readDir.toBaseIO | return (s, #[], true)
     let mut listed : Array (FilePath × Bool) := #[]
     let mut ok := true
+    let mut lstats := 0
     -- In name order: where an addition fails (`ENOSPC`), the order decides which directories have a watch
     for e in entries.qsort (·.fileName < ·.fileName) do
       let p := lexNorm e.path
+      lstats := lstats + 1
       let .ok md ← p.symlinkMetadata.toBaseIO | continue
       match md.type with
       | .symlink =>
@@ -549,16 +564,23 @@ partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
         if collect then listed := listed ++ more
         ok := ok && ok'
       | _ => if collect then listed := listed.push (p, false)
-    return (s, listed, ok)
+    return ({s with walkLstats := s.walkLstats + lstats}, listed, ok)
+
+/-- Whether the walk's listing is to report `DT_UNKNOWN` for every entry, as on a filesystem whose listing gives no
+types: the test setting `LAKE_RESIDENT_WATCH_NO_DTYPE` is `1`. -/
+def noDtype : BaseIO Bool :=
+  return (← IO.getEnv "LAKE_RESIDENT_WATCH_NO_DTYPE") == some "1"
 
 /-- Removes every watch and adds those of the covered roots of `ws` (rule 2), after the first load and after every new
 load; the named paths and the fallback start again. -/
 public def Watch.setup (w : Watch) (ws : Workspace) : BaseIO Unit := do
   let t0 ← IO.monoMsNow
+  let dtUnknown ← noDtype
   w.state.atomically do
     let s ← get
     for (wd, _) in s.wds.toList do inotifyRmWatch s.fd wd
-    let mut s : WatchState := {fd := s.fd, ws? := some ws, idx := PlaceIndex.of ws, maxNamed := s.maxNamed}
+    let mut s : WatchState :=
+      {fd := s.fd, ws? := some ws, idx := PlaceIndex.of ws, maxNamed := s.maxNamed, noDtype := dtUnknown}
     let mut roots := coveredRoots ws
     let mut gap := false
     for i in [0:roots.size] do
@@ -569,7 +591,8 @@ public def Watch.setup (w : Watch) (ws : Workspace) : BaseIO Unit := do
         unless ok do gap := true
       roots := roots.set! i {r with wd? := s.dirWds.find? r.path.toString}
     let named : Named := if gap then ({} : Named).fall "gap" else {}
-    set {s with roots, named, setupMs? := some ((← IO.monoMsNow) - t0)}
+    set {s with roots, named, setupMs? := some ((← IO.monoMsNow) - t0),
+                setup? := some {lstats := s.walkLstats, wds := s.wds, links := s.links}}
 
 /-- Whether the drain is held (`LAKE_RESIDENT_WATCH_DRAIN_HOLD` names a file that exists). -/
 def drainHeld : BaseIO Bool := do
@@ -746,6 +769,11 @@ public def Watch.links (w : Watch) : BaseIO (Array String) :=
 /-- The last setup's time, in milliseconds (`watchSetupMs`); none before the first setup. -/
 public def Watch.setupMs? (w : Watch) : BaseIO (Option Nat) :=
   w.state.atomically do return (← get).setupMs?
+
+/-- Takes the last setup's walk, where a setup ran since the last take: the watch log's object of the build that it
+set up gives it. -/
+public def Watch.takeSetup (w : Watch) : BaseIO (Option SetupWalk) :=
+  w.state.atomically (modifyGet fun s => (s.setup?, {s with setup? := none}))
 
 /-- The workspace of the watch, with its placement's paths, once a load set it up. -/
 public def Watch.workspace? (w : Watch) : BaseIO (Option (Workspace × PlaceIndex)) :=
