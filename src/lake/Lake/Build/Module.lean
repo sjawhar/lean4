@@ -3692,7 +3692,6 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- the build uses the service, those, and with the usage cutoff on all others, whose setting is an input of the
   -- trace, so the build's setting is the outputs'.
   let needRecord (remote? : Option RemoteExec.Record) (fromArchive : Bool) : JobM Bool := do
-    if (← mod.recordRejected remote?) then return true
     if remote?.isSome then return false
     if fromArchive || usage then buildUsesService s else pure false
   let findCached := do
@@ -3716,7 +3715,9 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   if cacheFirst then
     if let some arts ← restore then return some arts
   let toService ← do
-    if !outputsHere || !traced then pure false else needRecord remote? savedTrace.fromArchive
+    if !outputsHere || !traced then pure false
+    else if (← mod.recordRejected remote?) then pure true
+    else needRecord remote? savedTrace.fromArchive
   unless toService do
     if outputsHere && traced then
       if let some record := remote? then
@@ -3971,7 +3972,7 @@ where
   hit has no record): then it restores nothing, so that the caller builds the module. The trace of a restored entry,
   and the entry of an unpacked archive, keep the mark of the entry or of the unpacked trace (`Module.unpackLtar`). -/
   fetchFromCache? presetup savedTrace restoreAll (line? : Option ModuleLine) (inputHash? : Option Hash := none)
-      (remoteRead := true) (allowHeld := false)
+      (remoteRead := true) (allowHeld := true)
       (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
@@ -4146,7 +4147,7 @@ where
     -- compile's log, the log of another input: only the decision that keeps it replays that log
     let logPos ← getLogPos
     -- The candidate is not the module's outputs yet, so the restore notes nothing for its line
-    discard <| fetchFromCache? presetup savedTrace restore none (inputHash? := some compiledFor)
+    discard <| fetchFromCache? presetup savedTrace restore none (inputHash? := some compiledFor) (allowHeld := false)
     for entry in (← takeLogFrom logPos).entries do
       if entry.level == .trace then logEntry entry
     -- The candidate is the named compile of this module only if its `.usekey` says so: a local
@@ -4187,7 +4188,7 @@ where
       else if (← mod.pkg.isArtifactCacheReadable) then pure (some true)
       else pure none
     let some restore := restore? | return none
-    match ← fetchFromCache? presetup savedTrace restore (some line) (remoteRead := false) (allowHeld := true)
+    match ← fetchFromCache? presetup savedTrace restore (some line) (remoteRead := false)
         (needRecord := needRecord) with
     | .complete arts => return some arts
     | .incomplete savedTrace (some ltar) =>
@@ -4264,7 +4265,7 @@ where
         if let some arts ← mod.unchangedOutputs? savedTrace depTrace.hash then
           ModuleLine.noteReplay line? savedTrace.remote?
           return .done arts
-      match (← fetchFromCache? presetup savedTrace restore line?) with
+      match (← fetchFromCache? presetup savedTrace restore line? (allowHeld := false)) with
       | .complete arts =>
         if restore then mod.stampOutputs savedTrace depTrace.hash
         return .done arts
@@ -4287,7 +4288,7 @@ where
             | build savedTrace ltar?
           held.set (some lock)
           try
-            match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false)) with
+            match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false) (allowHeld := false)) with
             | .complete arts =>
               modifyThe Log fun log => log.dropFrom logPos ++ log.takeFrom replayEnd
               if restore then mod.stampOutputs savedTrace depTrace.hash
@@ -4349,7 +4350,8 @@ where
                     return verdict
                   reread := do
                     unless (← held.get).isSome do return none
-                    match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false)) with
+                    match (← fetchFromCache? presetup savedTrace restore line? (remoteRead := false)
+                        (allowHeld := false)) with
                     | .complete arts =>
                       restored.set true
                       return some arts
@@ -4419,7 +4421,7 @@ where
         mod.withSavedKeptFrom (← mod.computeArtifacts presetup.isModule presetup.postponeCompile)
       else
         if (← mod.pkg.isArtifactCacheReadable) then
-          match (← fetchFromCache? presetup savedTrace true line?) with
+          match (← fetchFromCache? presetup savedTrace true line? (allowHeld := false)) with
           | .complete arts =>
               return arts
           | .incomplete savedTrace ltar? =>
