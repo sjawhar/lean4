@@ -49,7 +49,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
-  linkCarryIdle ignoredResultVar ignoredReportVar)
+  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative)
 if [ -z "${RESIDENT_WATCH_CASE:-}" ]; then
   ./clean.sh
   failed=()
@@ -279,7 +279,9 @@ against_fresh() {
   FRESH_EXIT=$RB_EXIT FRESH_OUT=$RB_OUT
   RB_PID=$pid RB_EXIT=$code RB_OUT=$out WB_FROM=$from
   [ "$FRESH_EXIT" = "$RB_EXIT" ] || fail "$CASE: the build exited $RB_EXIT, a fresh Lake's build of the same tree $FRESH_EXIT"
-  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
+  # same.py reads the service log's name from its own environment, never the build's (a new variable is a new key).
+  test_cmd env "SAME_REMOTE_LOG=${SVC_LOG:-remote.jsonl}" "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" \
+    "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
 }
 # same_output: the case's build printed what the fresh build printed, less job times and the trees' paths
 same_output() {
@@ -487,7 +489,8 @@ release_lock() {
 # whose module warns; a TOML package with no key that is a function of the lakefile)
 # ============================================================================================================
 
-# The bindings of the watch work in this build of Lake: on Linux the watch is not `unavailable`.
+# The bindings of the watch work in this build of Lake: on Linux the watch is not `unavailable`, and it reaches `on`.
+# The second build is a `gap`, since the first build made the root's `.lake/build` (as in buildDirLater).
 case_available() {
   enter plain
   wb0 --
@@ -495,6 +498,8 @@ case_available() {
     [ "$(rfield "$RB_PID" watch)" != unavailable ] || wfail "client $RB_PID: the watch is unavailable on Linux"
   fi
   lw first 0
+  wb0 --
+  lw gap 0
   wb0 --
   lw on - -
 }
@@ -1113,8 +1118,10 @@ case_serviceLink() {
 
 # A build with the service down (LAKE_REMOTE_EXEC_FALLBACK=local, the fake's FAKE_DOWN_FILE), then one with it up: the
 # first build's results have no service record, so their modules are seeds (`service`), sent to the service as a fresh
-# Lake sends them.
+# Lake sends them. Lake's own check sends outputs with no record only with the usage cutoff on or from an archive
+# (`needServiceRecord`), so the cutoff is on for the whole case.
 case_serviceDownUp() {
+  export LAKE_USAGE_CUTOFF=1
   enter plain
   service_on
   SVC_FALLBACK=local
@@ -1128,6 +1135,36 @@ case_serviceDownUp() {
   wmod W.A dirty service
 }
 
+# Service mode with the usage cutoff off, in a package whose library W is precompiled, so that W.A has a C object that
+# the service builds, as in serviceLink: a settling build with the service down compiles W.A's object locally, the
+# process's first build, the service still down, replays it and keeps the native key, then a build with the service up.
+# The native path sends a file with no service record whenever the build uses the service, with no cutoff or archive
+# condition (`Build/RemoteExec.lean:1632-1641`), so W.A is a seed (`service`), and its object goes to the service as a
+# fresh Lake sends it, its consumers taking the service's hash.
+case_serviceDownUpNative() {
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  lake_beside_lean "$CASE_DIR/toolchain"
+  service_on
+  SVC_FALLBACK=local
+  FAKE_DOWN_FILE=$CASE_DIR/down
+  touch "$FAKE_DOWN_FILE"
+  warm -- W
+  # The precondition: W.A's object was built with the service down, so its trace holds no service record
+  local t traces=0
+  for t in .lake/build/ir/W/A.c.o.export.trace .lake/build/ir/W/A.c.o.noexport.trace; do
+    [ -f "$t" ] || continue
+    traces=$((traces + 1))
+    test_exp "$(jq -r 'has("remote")' "$t")" = false
+  done
+  test_exp "$traces" -ge 1
+  rm "$FAKE_DOWN_FILE"
+  : > remote.jsonl
+  against_fresh --service -- W
+  lw on - -
+  wmod W.A dirty service
+}
+
 # A variable of LAKE_RESIDENT_ENV_IGNORE that only reports read (LAKE_REMOTE_EXEC_LOG) changes: the build reuses, and
 # the new log file gets each reused module's line again.
 case_ignoredReportVar() {
@@ -1136,7 +1173,6 @@ case_ignoredReportVar() {
   service_on
   warm --
   SVC_LOG=remote-2.jsonl
-  export SAME_REMOTE_LOG=$SVC_LOG
   against_fresh --service --
   lw on 5 0
 }
@@ -1369,6 +1405,9 @@ case_importerLink() {
   put gen.txt 'Y\n1\n'
   against_fresh -- app
   wmod X dirty target
+  # That build built X, so its own output writes name X at the next build (as in ownWrites), which only checks it.
+  against_fresh -- app
+  wmod X dirty named
   put gen.txt 'YP\n1\n'
   against_fresh -- app
   wmod X dirty target
@@ -1553,9 +1592,12 @@ case_walkFailedUnit() {
   wmod WA dirty target
 }
 
+# The fresh Lake builds L before the process starts, so the process's build of L replays and writes nothing: a module
+# that a build of the process compiled is named at the next build (ownWrites), and every unit above it, V among them,
+# would then lose its kept keys, which no later build here reaches again.
 case_walkFirstRun() {
   enter walkB
-  local_build -- +V:transImports
+  local_build -- +V:transImports L
   wb0 -- +V:transImports
   wb0 -- L
   wb0 -- +M2:transImports
@@ -1776,9 +1818,10 @@ case_linkRecordShared() {
   if resident_on; then wobj; wexp "keep.linked" "$(wq '.keep.linked')" 0; fi
 }
 
-# `cp -al` of the first tree's `.lake` into a second tree, a Lake build there (which links nothing), then the first
-# tree's keep, then a change in place of an `.olean` through the copy: no record names the copy's links, so the key is
-# `linked` and checked at each build.
+# `cp -al` of the first tree's `.lake` into a second tree, a Lake build there (which links nothing), then a keep of the
+# first tree's results made after the copy (S12 counts the links at the build that kept a key; a copy made after that
+# build is S13's writer, which no event shows), then a change in place of an `.olean` through the copy: no record names
+# the copy's links, so the key is `linked` and checked at each build.
 case_cpAlCopy() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter plain
@@ -1788,6 +1831,7 @@ case_cpAlCopy() {
   chmod -R u+w "$CASE_DIR/second"
   cp -al .lake "$CASE_DIR/second/.lake"
   in_second local_build --
+  restart_process
   wb0 --
   append_byte "$(olean W.A "$CASE_DIR/second")"
   against_fresh --
@@ -1818,7 +1862,8 @@ case_linkRecordStale() {
 # A recorded path removed and made again as a hard link to the same file: in its old directory; then followed by a
 # Lake restore of the same file into a third tree that records a later link; then by a Lake build in the second tree
 # that builds another module in the same directory and flushes; and after its directory was removed and made again
-# (`rm -rf .lake`, then `cp -al`): none counts, and W.A is `linked`.
+# (`rm -rf .lake`, then `cp -al`): none counts, and W.A is `linked`. Each act comes after the build that kept W.A, so
+# the process starts again before each check: its keep reads the links at the build that keeps W.A (S12, S13).
 case_linkRecordRevived() {
   enter plain
   shared_trees
@@ -1826,25 +1871,34 @@ case_linkRecordRevived() {
   wb0 --
   rm "$(olean W.A "$second")"
   ln "$(olean W.A)" "$(olean W.A "$second")"
+  restart_process
+  wb0 --
   against_fresh --
   wmod W.A dirty linked
   mkdir -p "$CASE_DIR/third"
   cp -a "$RESIDENT_TEST_DIR/plain/." "$CASE_DIR/third/"
   chmod -R u+w "$CASE_DIR/third"
   (cd "$CASE_DIR/third" && local_build --)
+  restart_process
+  wb0 --
   against_fresh --
   wmod W.A dirty linked
   put "$second/W/C.lean" 'def c : Nat := 6\n'
   in_second local_build --
+  restart_process
+  wb0 --
   against_fresh --
   wmod W.A dirty linked
   rm -rf "$second/.lake"
   cp -al .lake "$second/.lake"
+  restart_process
+  wb0 --
   against_fresh --
   wmod W.A dirty linked
 }
 
-# A record whose last line is cut part way, and then a record of another `v`: neither counts.
+# A record whose last line is cut part way, and then a record of another `v`: neither counts. The second change comes
+# after the build that kept the keys, so the process starts again and keeps them before the check.
 case_linkRecordTorn() {
   enter plain
   shared_trees
@@ -1858,6 +1912,8 @@ case_linkRecordTorn() {
   against_fresh --
   wmod "$module" dirty linked
   sed -i '1s/"v":1/"v":2/' "$rec"
+  restart_process
+  wb0 --
   against_fresh --
   lw on 0 -
 }
@@ -2048,15 +2104,28 @@ carry_trees() {
   wb0 --
 }
 # carry_check [MODULE=OUTCOME ...]: the first tree's process stopped and started again, two builds, and the second's
-# outcome of each MODULE (`reused`, or `linked`: checked or built with the reason `linked`)
+# outcome of each MODULE (`reused`, or a reason: checked or built with that first reason)
 carry_check() {
   local p
   restart_process
   wb0 --
   against_fresh --
   for p in "$@"; do
-    if [ "${p#*=}" = linked ]; then wmod "${p%%=*}" dirty linked; else wmod "${p%%=*}" "${p#*=}"; fi
+    case ${p#*=} in
+      named | target | linked | service | above) wmod "${p%%=*}" dirty "${p#*=}" ;;
+      *) wmod "${p%%=*}" "${p#*=}" ;;
+    esac
   done
+}
+# wcounted PATH true|false: the watch log's last candidate line of PATH (a first-tree file that rule 9's keep read) has
+# a counted name (true) or none (false)
+wcounted() {
+  resident_on || return 0
+  local line
+  line=$(jq -c --arg p "$1" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null |
+    tail -n 1) || line=''
+  [ -n "$line" ] || { wfail "no candidate line of $1"; return 0; }
+  wexp "a counted name of $1" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"$line")" "$2"
 }
 
 # The second tree edits W.C, whose output directory holds W.A's and W.B's outputs too, and Lake builds it there: the
@@ -2153,8 +2222,10 @@ case_linkCarryBroken() {
 
 # A build of the second tree runs `scribble` (a write into W's output directory that stamps nothing); then the rebuild
 # of the edited W.C there, with W.B's `.olean` removed so that the rebuild restores it and records it: W.A's earlier
-# names do not count, W.B's restored name does; then the second tree rebuilds W.C once more: its check finds the
-# directory as the first rebuild's line gives it, so W.B's name still counts and W.A's still does not.
+# names do not count, W.B's restored `.olean` name does; then the second tree rebuilds W.C once more: its check finds
+# the directory as the first rebuild's line gives it, so W.B's `.olean` name still counts and W.A's still does not.
+# W.B's other outputs in those directories keep only their earlier names, which do not count, so W.B is `linked` too:
+# the names are read on the candidate lines.
 case_linkCarryUnstamped() {
   carry_trees
   local second=$CASE_DIR/second
@@ -2162,10 +2233,14 @@ case_linkCarryUnstamped() {
   put "$second/W/C.lean" 'def c : Nat := 9\n'
   rm "$(olean W.B "$second")"
   in_second local_build --
-  carry_check W.A=linked W.B=reused
+  carry_check W.A=linked W.B=linked
+  wcounted "$(olean W.B)" true
+  wcounted "$(olean W.A)" false
   put "$second/W/C.lean" 'def c : Nat := 10\n'
   in_second local_build --
-  carry_check W.A=linked W.B=reused
+  carry_check W.A=linked W.B=linked
+  wcounted "$(olean W.B)" true
+  wcounted "$(olean W.A)" false
 }
 
 # The second tree's lakefile changed so that its load writes a file into W's output directory (`run_io`) before the
@@ -2213,7 +2288,8 @@ with open(dirs, "a") as out:
 }
 
 # A record whose files a flush rewrites (both larger than twice their headers' `size` and 1 MiB): the first tree's keep
-# counts the same names, and marks the same keys, before and after the rewrite.
+# counts the same names, and marks the same keys, before and after the rewrite. The flush is that of a rebuild of an
+# edited W.C in the second tree, a change that Lake stamps, so the carry keeps the directory's earlier names.
 case_linkCarryCompact() {
   carry_trees
   local second=$CASE_DIR/second before after
@@ -2224,7 +2300,7 @@ case_linkCarryCompact() {
   before=$(wq '[.modules[]? | "\(.module)=\(.outcome)"] | sort | join(" ")')
   inflate "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl"
   inflate "$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl"
-  rm "$(olean W.B "$second")"
+  put "$second/W/C.lean" 'def c : Nat := 7\n'
   in_second local_build --
   [ "$(fsize "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl")" -lt $((1024 * 1024)) ] ||
     wfail "the second tree's flush did not rewrite its record"

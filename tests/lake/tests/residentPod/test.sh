@@ -408,7 +408,11 @@ case_podDirDefault() {
   mkdir -p "$RBUILDS/xdg" "$RBUILDS/tmp"
   xdg=$(cd "$RBUILDS/xdg" && pwd -P)
   tmpd=$(cd "$RBUILDS/tmp" && pwd -P)
-  before=$(ls -A "$LAKE_RESIDENT_DIR")
+  # The processes of earlier cases stop first, so that no exit changes the listings between them; the listings also
+  # leave out the temporary name through which a process rewrites its record before a rename. A new process would add
+  # its own record and lock.
+  stop_residents
+  before=$(ls -A "$LAKE_RESIDENT_DIR" | grep -v '\.tmp$' || true)
   # The override unset, with another private directory, XDG_RUNTIME_DIR and TMPDIR: the uid's default pod directory
   cfg=$(env -u LAKE_RESIDENT_POD_DIR XDG_RUNTIME_DIR="$xdg" TMPDIR="$tmpd" "$LAKE" resident config) ||
     fail "lake resident config exited with $?"
@@ -429,7 +433,7 @@ case_podDirDefault() {
   grep -qxF "LAKE_RESIDENT_POD_DIR=$(readlink -f "$LAKE_RESIDENT_POD_DIR") (environment)" <<<"$cfg" ||
     fail "lake resident config, LAKE_RESIDENT_POD_DIR=$LAKE_RESIDENT_POD_DIR: $cfg"
   # Reading the settings starts no process
-  test_exp "$(ls -A "$LAKE_RESIDENT_DIR")" = "$before"
+  test_exp "$(ls -A "$LAKE_RESIDENT_DIR" | grep -v '\.tmp$' || true)" = "$before"
   if ls "$xdg"/lake-resident/*.json >/dev/null 2>&1; then fail "lake resident config wrote a record in $xdg/lake-resident"; fi
 }
 
