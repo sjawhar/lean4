@@ -1379,11 +1379,13 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
 
 /--
 Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
-that it takes by digest with its local path: a native artifact of this process, or an import's output), and returns the
-answer with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one
-of those digests, the service lost that blob (contract C5.1): `build` makes the request again (`remakeLost`), after the
-native action that made such a blob runs once more past the action cache, or with such an input by path; that request
-is sent once more, and its answer is the result.
+that it takes by digest with its local path: a native artifact of this process, an import's output, or a plugin or
+dynlib that no native job of this process made, by its trace's record (`nativeServiceOutput`)), and returns the answer
+with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
+those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
+the native action that made such a blob runs once more past the action cache, or with such an import's output by path;
+that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this process
+made fails the request (`rerunLostBlob`).
 -/
 public partial def runRetryingLost (s : RemoteSession)
     (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :

@@ -2157,8 +2157,9 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
   let arts ← mod.notePromoted depTrace hadLtar arts
   return .ok {record, promoted? := some arts}
 
-/-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), which takes the
-inputs with the digests `byPath` by path, and each input that it takes by digest with its local path. -/
+/-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
+that it takes by digest with its local path. An import's file whose digest is one of `byPath` goes by path; a plugin or
+dynlib of the head that the request takes by digest stays so. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (byPath : Array RemoteExec.Digest) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do

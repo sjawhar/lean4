@@ -36,8 +36,6 @@ QUERY='+Nat0.Tac:o.export +Nat0.Use:o.export +Nat0:o.export +Nat0.Tac:dynlib +Na
 # The header of Nat0/Use.lean as the editor sends it to `lake setup-file` on standard input
 USE_HEADER='{"isModule":false,"imports":[{"module":"Nat0.Tac","isMeta":false,"isExported":true,"importAll":false}]}'
 
-# The `.olean` files of the test's Lake (beside it), which `own_toolchain` puts in a toolchain
-OWN_LAKE_LIB=$(dirname "$(command -v "$LAKE")")/../lib/lean
 toolchain "$NW/tc"
 export LAKE="$NW/tc/bin/lake"
 
@@ -112,18 +110,6 @@ runs = [e["params"] for e in map(json.loads, filter(str.strip, open(log)))
         if e.get("method") == "run" and e["params"].get("target") == t]
 rels = {o for p in runs for o in p["outputs"]} | {i["rel"] for p in runs for i in p["inputs"]}
 print(" ".join(sorted(r for r in rels if r.rpartition("/")[2] == name)))' "$FAKE_LOG" "$@"
-}
-# own_toolchain DIR: `toolchain DIR`, with the `.olean` files of the test's Lake in DIR/lib/lean in place of the
-# sysroot's, as a release has those of its `bin/lake`: a `lakefile.lean`, which imports Lake, needs them. The sysroot's
-# other files stay, Lake's shared library among them
-own_toolchain() {
-  local sysroot f
-  sysroot=$(lean --print-prefix)
-  toolchain "$1"
-  rm "$1/lib"; mkdir -p "$1/lib/lean"
-  for f in "$sysroot"/lib/*; do [ "${f##*/}" = lean ] || ln -s "$f" "$1/lib/"; done
-  for f in "$OWN_LAKE_LIB"/*; do ln -s "$f" "$1/lib/lean/"; done
-  for f in "$sysroot"/lib/lean/*; do [ -e "$1/lib/lean/${f##*/}" ] || ln -s "$f" "$1/lib/lean/"; done
 }
 
 # N1's tree: `native/` built through a service that has none of its actions; Lake's output is in $NW/N1.out
