@@ -80,6 +80,12 @@ public structure BuildMetadata where
   -/
   localHash? : Option Hash := none
   /--
+  For a module, the hash of its source file, for `Module.sourceKeep?`, that a restore of this exact input recorded:
+  from the cache, through the usage index, or from the module's own archive. It names no path, since the trace file is
+  the module's own. A compile records the source in `inputs` instead.
+  -/
+  source? : Option Hash := none
+  /--
   The build service's record of the outputs (`remote`), for outputs that a service action made. It
   is kept out of `outputs?` too, and an archive does not keep it.
   -/
@@ -104,6 +110,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insert "log" self.log
     |>.insert "synthetic" self.synthetic
     |>.insertSome "localHash" self.localHash?
+    |>.insertSome "source" self.source?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
 
@@ -129,9 +136,10 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   let synthetic ← obj.getD "synthetic" false
   let localHash? ← obj.get? "localHash"
   -- A record that does not parse is no record: the trace still describes its outputs
+  let source? : Option Hash := (obj.get? "source").toOption.join
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive}
+  return {depHash, inputs, outputs?, log, synthetic, localHash?, source?, remote?, fromArchive}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -249,15 +257,15 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
     data.log.replay
 
 /--
-Write a trace file containing metadata on an artifact fetched from a cache,
-including the log of its build stored in the cache (and the cache entry's service record and archive mark), and replay
-that log.
+Write a trace from a cache entry, preserving its log, service record, and archive mark, then replay the log.
+`source?` records the module's source hash for `Module.sourceKeep?`, on a restore of the exact input.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
   (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (source? : Option Hash := none)
 : JobM Unit := do
-  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
+  let data := {BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive with source?}
   data.writeFile path
   data.replayCached
 
@@ -1734,6 +1742,10 @@ Additional arguments to the linker can be provided via `args`.
 
 If `plugin := true`, the resulting `Dynlib` will be marked as a Lean plugin.
 This means it is expected to have a `initialize_<libName>` symbol.
+
+With `recordsSourceReads := true`, the caller vouches that the library's own objects and arguments
+bring in no code but this toolchain's compile of Lean modules; the library is marked as recording
+the source bytes its code reads (`Dynlib.recordsSourceReads`) if every library it takes does too.
 -/
 public def buildLeanSharedLibSync
   (libName : String) (libFile : FilePath)
@@ -1741,13 +1753,17 @@ public def buildLeanSharedLibSync
   (args : Array String := #[]) (plugin := false)
   (linkDeps := Platform.isWindows)
   (macosxDeploymentTarget? : Option String := none)
+  (recordsSourceReads := false)
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
-  return {name := libName, path := art.path, deps := linkLibs, plugin}
+  return {
+    name := libName, path := art.path, deps := linkLibs, plugin
+    recordsSourceReads := recordsSourceReads && linkLibs.all (·.recordsSourceReads)
+  }
 
 /--
 Build a shared library linking Lean by using the Lean toolchain's linker.

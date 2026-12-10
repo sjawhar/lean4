@@ -282,3 +282,13 @@ public def leanIncludeDir? (self : Module) : Option FilePath :=
 
 @[inline] public def nativeFacets (self : Module) (shouldExport : Bool) : Array (ModuleFacet FilePath) :=
   self.lib.nativeFacets shouldExport
+
+/--
+Whether the objects a link takes of this module are the built-in facet's (`LeanLibConfig.nativeFacets`'s default,
+`Module.oExportFacet` or `Module.oFacet`), which `lean` produces from the module's own code. A library configured
+with another facet can bring in an object Lake knows nothing about, so a library of its modules attests nothing
+(`Dynlib.recordsSourceReads`).
+-/
+@[inline] public def hasBuiltinNativeObjects (self : Module) (shouldExport : Bool) : Bool :=
+  let builtin : ModuleFacet FilePath := if shouldExport then Module.oExportFacet else Module.oFacet
+  (self.nativeFacets shouldExport).all (·.name == builtin.name)

@@ -94,10 +94,10 @@ public def leanSharedDynlibs (sysroot : FilePath) : Array Dynlib :=
 where
   @[inline] winLib name deps :=
     -- On Windows, libraries are in `bin` and link to one another
-    {name, path := sysroot / "bin" / s!"lib{name}.dll", deps}
+    {name, path := sysroot / "bin" / s!"lib{name}.dll", deps, recordsSourceReads := true}
   @[inline] unixLib name _ :=
      -- On Unix, libraries are in `lean/lib` and are independent
-    {name, path := sysroot / "lib" / "lean" / s!"lib{name}.{sharedLibExt}"}
+    {name, path := sysroot / "lib" / "lean" / s!"lib{name}.{sharedLibExt}", recordsSourceReads := true}
   @[inline] libs f :=
     let init := f "Init_shared" #[]
     let lean1 := f "leanshared_1" #[init]

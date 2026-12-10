@@ -269,6 +269,139 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
+@[extern "lean_source_watch_start_frontend"]
+private def startFrontendSourceWatch (_source _path : @& String) : IO Unit :=
+  throw <| IO.userError "the frontend source watch requires the current runtime"
+
+@[extern "lean_source_watch_stop_frontend"]
+private def stopFrontendSourceWatch (_comments : @& Array (Nat × Nat)) : IO (ByteArray × UInt32) :=
+  throw <| IO.userError "the frontend source watch requires the current runtime"
+
+@[extern "lean_source_watch_get_byte_unnoted"]
+private def sourceRecordByte (source : @& String) (pos : @& String.Pos.Raw)
+    (h : pos < source.rawEndPos) : UInt8 :=
+  source.getUTF8Byte pos h
+
+private structure SourceTrace where
+  pos : Nat := 0
+  comments : List ModuleUsage.SourceComment := []
+  headerSeen : Bool := false
+  tail? : Option Nat := none
+
+private def SourceTrace.addTrivia (trace : SourceTrace) (source : String) (start stop : Nat) :
+    SourceTrace :=
+  let byte (i : Nat) : UInt8 :=
+    if h : (⟨i⟩ : String.Pos.Raw) < source.rawEndPos then sourceRecordByte source ⟨i⟩ h else 0
+  match ModuleUsage.SourceCommentOpener.classify? byte start stop with
+  | none => trace
+  | some opener => { trace with comments := {start, stop, opener} :: trace.comments }
+
+private unsafe def collectSourceSyntax (source : String) (trace : SourceTrace) :
+    Syntax → Option SourceTrace
+  | .node _ kind args => do
+    if kind == choiceKind then
+      let first ← args[0]?
+      let localTrace := { trace with comments := [] }
+      let agreed ← collectSourceSyntax source localTrace first
+      for i in [1:args.size] do
+        let other ← collectSourceSyntax source localTrace args[i]!
+        guard (other.pos == agreed.pos && other.comments == agreed.comments)
+      return { agreed with comments := agreed.comments ++ trace.comments }
+    else
+      args.foldlM (collectSourceSyntax source) trace
+  | .atom info _ | .ident info .. => do
+    let .original leading pos trailing endPos := info | return trace
+    guard (ptrEq leading.str source && ptrEq trailing.str source)
+    let start := leading.startPos.byteIdx
+    let tok := pos.byteIdx
+    let tokEnd := endPos.byteIdx
+    let stop := trailing.stopPos.byteIdx
+    guard (trace.pos == start && start ≤ tok && leading.stopPos == pos &&
+      (start == tok || start == 0) && tok ≤ tokEnd && trailing.startPos == endPos &&
+      tokEnd ≤ stop && stop ≤ source.utf8ByteSize)
+    let trace := trace.addTrivia source start tok
+    let trace := trace.addTrivia source tokEnd stop
+    return { trace with pos := stop }
+  | .missing => none
+
+private unsafe def collectParsedSource (source : String) (stx : Syntax) (ps : Parser.ModuleParserState)
+    (hasErrors : Bool) (trace : Option SourceTrace) : Option SourceTrace := do
+  let trace ← trace
+  guard (!hasErrors && !ps.recovering && trace.tail?.isNone)
+  let next ← collectSourceSyntax source trace stx
+  if !trace.headerSeen then
+    guard (stx.isOfKind ``Parser.Module.header)
+    -- When the header has no tokens, its leading trivia belongs to the first
+    -- command (or to the EOF token in a file consisting only of trivia).
+    guard (next.pos == ps.pos.byteIdx || (ps.hasLeading && next.pos == 0))
+    return { next with headerSeen := true }
+  guard (next.pos == ps.pos.byteIdx)
+  if stx.isOfKind ``Parser.Command.eoi then
+    guard (next.pos == source.utf8ByteSize)
+    return { next with tail? := some next.pos }
+  if stx.isOfKind ``Parser.Command.exit then
+    return { next with tail? := some next.pos }
+  guard (!Parser.isTerminalCommand stx)
+  return next
+
+private def sourceReadRuns (bitmap : ByteArray) (ranges : Array (Nat × Nat)) :
+    Array (Nat × Nat) := Id.run do
+  let mut out := #[]
+  for (start, stop) in ranges do
+    let mut run? := none
+    for i in [start:stop] do
+      if bitmap[i / 8]! &&& ((1 : UInt8) <<< UInt8.ofNat (i % 8)) != 0 then
+        if run?.isNone then run? := some i
+      else if let some begin := run? then
+        out := pushRun out begin i
+        run? := none
+    if let some begin := run? then
+      out := pushRun out begin stop
+  return out
+where
+  pushRun (out : Array (Nat × Nat)) (start stop : Nat) := Id.run do
+    if let some (a, b) := out.back? then
+      if b == start then return out.set! (out.size - 1) (a, stop)
+    return out.push (start, stop)
+
+private def finishSourceRecord (stop : Array (Nat × Nat) → IO (ByteArray × UInt32))
+    (source : String) (incrLoaded : Bool) (trace : Option SourceTrace) : IO ModuleUsage.SourceRecord := do
+  let bytes := source.utf8ByteSize
+  let evidence := trace.bind fun t => t.tail?.map fun tail => (t.comments.reverse.toArray, tail)
+  let (comments, tail) := evidence.getD (#[], bytes)
+  let ranges := comments.map fun c => (c.start, c.stop)
+  let (bitmap, flags) ← stop ranges
+  let mut whole := #[]
+  if flags &&& 1 != 0 then whole := whole.push "compacted"
+  if flags &&& 2 != 0 then whole := whole.push "own file"
+  if flags &&& 4 != 0 then whole := whole.push "process"
+  if flags &&& 8 != 0 then whole := whole.push "native library"
+  if incrLoaded then
+    whole := whole.push "incremental"
+  else if evidence.isNone then
+    whole := whole.push "incomplete syntax coverage"
+  let reads :=
+    if bitmap.size == (bytes + 7) / 8 then sourceReadRuns bitmap (ranges.push (tail, bytes))
+    else #[]
+  if bitmap.size != (bytes + 7) / 8 then whole := whole.push "incomplete read bitmap"
+  let record : ModuleUsage.SourceRecord := { bytes, comments, reads, tail, whole }
+  -- Compute the digest after stopping the watch so these reads do not become evidence.
+  return if whole.isEmpty then { record with mask? := (record.mask source).toOption } else record
+
+private def withFrontendSourceWatch (ctx : Parser.InputContext) (enabled : Bool)
+    (act : (Array (Nat × Nat) → IO (ByteArray × UInt32)) → IO α) : IO α := do
+  if !enabled then return ← act stopFrontendSourceWatch
+  let active ← IO.mkRef true
+  startFrontendSourceWatch ctx.inputString ctx.fileName
+  try
+    act fun comments => do
+      let result ← stopFrontendSourceWatch comments
+      active.set false
+      return result
+  finally
+    if (← active.get) then
+      discard <| stopFrontendSourceWatch #[]
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -291,6 +424,15 @@ def runFrontend
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   if oleanFileName?.isSome && usageFileName?.isSome then enableUsageRecording
   let inputCtx := Parser.mkInputContext input fileName
+  let watchSource := usageFileName?.isSome
+  withFrontendSourceWatch inputCtx watchSource fun stopWatch => do
+  let trace? ←
+    if watchSource && incrLoadFileName?.isNone && inputCtx.endPos == inputCtx.inputString.rawEndPos then
+      some <$> IO.mkRef (some ({} : SourceTrace))
+    else
+      pure none
+  let onParsed? := trace?.map fun trace stx ps hasErrors =>
+    trace.modify (unsafe collectParsedSource inputCtx.inputString stx ps hasErrors)
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
   -- except when full-snapshotting so that enough information for resumption is available
   let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts incrSaveFileName?.isNone
@@ -299,14 +441,25 @@ def runFrontend
   let ctx := { inputCtx with }
   let setup stx := do
     if let some setup := setup? then
-      liftM <| setup.dynlibs.forM Lean.loadDynlib
+      let recorded := setup.sourceWatchLibraries?.getD #[]
+      liftM <| setup.dynlibs.forM fun path =>
+        if watchSource && recorded.contains path then unsafe Lean.loadRecordedDynlib path
+        else Lean.loadDynlib path
+      let loadPlugins? : Option (IO Unit) := do
+        guard (watchSource && setup.plugins.any (fun p => recorded.contains p.path))
+        return do
+          plugins.forM fun p => Lean.loadPlugin p.path p.initFn?
+          setup.plugins.forM fun (p : Plugin) =>
+            if recorded.contains p.path then unsafe Lean.loadRecordedPlugin p.path p.initFn?
+            else Lean.loadPlugin p.path p.initFn?
       return .ok {
         trustLevel
         package? := setup.package?
         mainModuleName := setup.name
         isModule := strictOr setup.isModule stx.isModule
         imports := setup.imports?.getD stx.imports
-        plugins := plugins ++ setup.plugins
+        plugins := if loadPlugins?.isSome then #[] else plugins ++ setup.plugins
+        loadPlugins?
         importArts := setup.importArts
         -- override cmdline options with setup options
         opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
@@ -338,8 +491,7 @@ def runFrontend
       -- imports) calls `importModules`, which in turn requires the flag to be set. Restore it.
       unsafe enableInitializersExecution
     return snap
-  let processor := Language.Lean.process
-  let snap ← processor setup old? ctx
+  let snap ← Language.Lean.process setup old? onParsed? ctx
   let snaps := Language.toSnapshotTree snap
   let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
 
@@ -440,8 +592,11 @@ def runFrontend
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, closure, provides, indirect) := usage? then
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
-    ModuleUsage.writeUsage env nodes own closure provides indirect used (← lookedUpSpecKeys)
-      (incrLoaded := incrLoadFileName?.isSome) usageFileName
+    let lookups ← lookedUpSpecKeys
+    let trace ← trace?.elim (pure none) (·.get)
+    let source ← finishSourceRecord stopWatch inputCtx.inputString incrLoadFileName?.isSome trace
+    ModuleUsage.writeUsage env nodes own closure provides indirect used lookups
+      (incrLoaded := incrLoadFileName?.isSome) usageFileName (source := some source)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

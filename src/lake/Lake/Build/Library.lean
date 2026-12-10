@@ -180,9 +180,17 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
     let jobs ← self.pkg.externLibs.foldlM
       (·.push <$> ·.dynlib.fetch) jobs
     return jobs
+  -- Lake linked only this toolchain's compile of the library's modules when every object is the built-in facet's,
+  -- the library adds no object of its own, no linker argument and no `leanc` argument beyond the build type's: a
+  -- configured facet or argument (e.g. `-include`) brings in code the modules' sources do not name.
+  -- `buildNativeSharedLib` adds the libraries it takes (`Dynlib.recordsSourceReads`)
+  let ownCodeOnly :=
+    self.moreLinkObjs.isEmpty && self.weakLinkArgs.isEmpty && self.linkArgs.isEmpty
+      && self.leancArgs == self.buildType.leancArgs && self.weakLeancArgs.isEmpty
+      && mods.all (·.hasBuiltinNativeObjects true)
   buildNativeSharedLib .linkSharedLibrary s!"{self.pkg.prettyName}/{self.name}:shared"
     (remoteBuildPath self.pkg self.sharedLibFile) self.libName self.sharedLibFile objJobs libJobs self.weakLinkArgs
-    self.linkArgs self.isPlugin
+    self.linkArgs self.isPlugin (recordsSourceReads := ownCodeOnly)
 
 /-- The `LibraryFacetConfig` for the builtin `sharedFacet`. -/
 public def LeanLib.sharedFacetConfig : LibraryFacetConfig sharedFacet :=

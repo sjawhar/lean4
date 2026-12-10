@@ -207,6 +207,11 @@ structure ModuleSetup where
   dynlibs : Array System.FilePath := #[]
   /-- Plugins to initialize with the module. -/
   plugins : Array Plugin := #[]
+  /--
+  Paths of the module's dynamic libraries and plugins that Lake built entirely from Lean code
+  with this toolchain.
+  -/
+  sourceWatchLibraries? : Option (Array System.FilePath) := none
   /-- Additional options for the module. -/
   options : LeanOptions := {}
   deriving Repr, Inhabited, ToJson, FromJson

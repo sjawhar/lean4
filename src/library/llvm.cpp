@@ -15,6 +15,7 @@ Lean's IR.
 
 #include "runtime/array_ref.h"
 #include "runtime/debug.h"
+#include "runtime/source_watch.h"
 #include "runtime/string_ref.h"
 
 #ifdef LEAN_LLVM
@@ -945,9 +946,11 @@ extern "C" LEAN_EXPORT size_t lean_llvm_const_string(
                   "the LLVM backend function."));
 #else
 
+    unsigned len = sref.length();
+    lean_source_watch_note_range(sref.raw(), 0, len);
     LLVMValueRef out =
-        LLVMConstStringInContext(lean_to_Context(ctx), sref.data(),
-                                 sref.length(), /*DontNullTerminate=*/false);
+        LLVMConstStringInContext(lean_to_Context(ctx), lean_string_cstr_raw(sref.raw()),
+                                 len, /*DontNullTerminate=*/false);
     return Value_to_lean(out);
 #endif  // LEAN_LLVM
 }
@@ -1018,6 +1021,7 @@ lean_llvm_create_memory_buffer_with_contents_of_file(size_t ctx, lean_object *pa
     }
     lean_always_assert((is_error != 1) && "failed to create membuf from file");
     lean_always_assert(err_str == NULL);
+    lean::source_watch_note_path(path_cstr);
     return MemoryBuffer_to_lean(membuf);
 #endif  // LEAN_LLVM
 }
@@ -1278,7 +1282,11 @@ extern "C" LEAN_EXPORT size_t lean_llvm_create_string_attribute(size_t ctx, lean
         false && ("Please build a version of Lean4 with -DLLVM=ON to invoke "
                   "the LLVM backend function."));
 #else
-    LLVMAttributeRef attr = LLVMCreateStringAttribute(lean_to_Context(ctx), lean_string_cstr(key), lean_string_len(key), lean_string_cstr(value), lean_string_len(value));
+    unsigned key_len = lean_string_len(key), value_len = lean_string_len(value);
+    lean_source_watch_note_range(key, 0, key_len);
+    lean_source_watch_note_range(value, 0, value_len);
+    LLVMAttributeRef attr = LLVMCreateStringAttribute(lean_to_Context(ctx),
+        lean_string_cstr_raw(key), key_len, lean_string_cstr_raw(value), value_len);
     return Attribute_to_lean(attr);
 #endif  // LEAN_LLVM
 }

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 
@@ -122,7 +123,14 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
         assert trace['localHash'] and trace['depHash'], (target, trace)
         if key_path.exists() or mode in ('index', 'promotion'):
             key = read_json(key_path)
-            assert set(key) == KEY_FIELDS, (target, key)
+            expected_fields = KEY_FIELDS.copy()
+            if 'smask' in key:
+                expected_fields.add('smask')
+                usage = read_json(parts / f'{target}.u')
+                assert isinstance(usage.get('source'), dict) and not usage['source']['whole'], (target, usage)
+                assert re.fullmatch('[0-9a-f]{32}', key['smask']), (target, key)
+                assert key['smask'] == usage['source'].get('mask'), (target, key, usage)
+            assert set(key) == expected_fields, (target, key)
             assert key['local'] == trace['localHash'], (target, key, trace)
             assert key['input'] == trace['depHash'], (target, key, trace)
         assert not LEGACY.intersection(trace['outputs']), (target, trace)

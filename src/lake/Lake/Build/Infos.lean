@@ -10,6 +10,7 @@ public import Lake.Build.Info
 public import Lake.Config.LeanExe
 public import Lake.Config.ExternLib
 public import Lake.Config.InputFile
+public import Lean.Util.ModuleUsage.Basic
 meta import all Lake.Build.Data
 
 /-!

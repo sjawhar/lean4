@@ -40,6 +40,7 @@ Author: Jared Roesch
 #include "runtime/option_ref.h"
 #include "runtime/pair_ref.h"
 #include "runtime/buffer.h"
+#include "runtime/source_watch.h"
 
 namespace lean {
 
@@ -291,6 +292,8 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
     if (!bSuccess) {
         throw std::system_error(GetLastError(), std::system_category());
     }
+
+    source_watch_note_reason(source_watch_reason::process);
 
     // Close handle to primary thread, we don't need it.
     CloseHandle(piProcInfo.hThread);
@@ -547,6 +550,7 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
         if (stderr_pipe) { close(stderr_pipe->m_read_fd); close(stderr_pipe->m_write_fd); }
         throw rc;
     }
+    source_watch_note_reason(source_watch_reason::process);
     result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
     return true;
 }
@@ -593,9 +597,9 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         }
         for (auto & entry : env) {
             if (entry.snd()) {
-                setenv(entry.fst().data(), entry.snd().get()->data(), true);
+                setenv(lean_string_cstr_raw(entry.fst().raw()), lean_string_cstr_raw(entry.snd().get()->raw()), true);
             } else {
-                unsetenv(entry.fst().data());
+                unsetenv(lean_string_cstr_raw(entry.fst().raw()));
             }
         }
 
@@ -624,8 +628,9 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         }
 
         if (cwd) {
-            if (chdir(cwd.get()->data()) < 0) {
-                std::cerr << "could not change directory to " << cwd.get()->data() << std::endl;
+            char const * dir = lean_string_cstr_raw(cwd.get()->raw());
+            if (chdir(dir) < 0) {
+                std::cerr << "could not change directory to " << dir << std::endl;
                 // Use `_exit` rather than `exit` to avoid flushing stdio buffers that were
                 // inherited from the parent via `fork`. Those buffers share the underlying
                 // file descriptors with the parent, so flushing them here would duplicate
@@ -645,6 +650,18 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         }
     } else if (pid == -1) {
         throw errno;
+    }
+
+    source_watch_note_reason(source_watch_reason::process);
+
+    // The fork child must not acquire the watch mutex. Record its string
+    // arguments in the parent, after fork succeeds.
+    if (lean_source_watch_target()) {
+        if (cwd) lean_source_watch_note_whole(cwd.get()->raw());
+        for (auto & entry : env) {
+            lean_source_watch_note_whole(entry.fst().raw());
+            if (entry.snd()) lean_source_watch_note_whole(entry.snd().get()->raw());
+        }
     }
 
     for (char* parg : pargs) {

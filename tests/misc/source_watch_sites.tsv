@@ -1,0 +1,58 @@
+# Path under src, class, reason, full match of the trimmed source line.
+# `address` makes a pointer available. The code that dereferences it records the read.
+# `whole` includes operations that use every source byte without setting a reason flag.
+include/lean/lean.h	address	String storage declaration	char\s+m_data\[\];
+include/lean/lean.h	address	Raw pointer accessor, not a read	static inline char const \* lean_string_cstr_raw\(b_lean_obj_arg o\) \{
+include/lean/lean.h	address	Pointer accessor, not a read	return lean_to_string\(o\)->m_data;
+include/lean/lean.h	whole	Conservative accessor for an escaping pointer	static inline char const \* lean_string_cstr\(b_lean_obj_arg o\) \{
+include/lean/lean.h	whole	The escaping pointer's range was recorded before returning it	return lean_string_cstr_raw\(o\);
+include/lean/lean.h	address	Append destination, not a read	unsigned char \* d = \(unsigned char \*\)o->m_data \+ sz - 1;
+include/lean/lean.h	address	Extern declaration, not a call	LEAN_EXPORT lean_obj_res lean_string_data\(lean_obj_arg s\);
+include/lean/lean.h	range	Fast get and next paths record the bytes they access	char const \* str = lean_string_cstr_raw\(s\);
+include/lean/lean.h	range	Fast unboxed byte accessor	return \(uint8_t\)lean_string_cstr_raw\(s\)\[i\];
+include/lean/lean.h	not-input	Other object types have a field with the same name	(?:lean_object \*|uint8_t|void \*)\s+m_data(?:\[\])?;
+include/lean/lean.h	not-input	Operations on external objects, not string storage	o(?:_new)?->m_data\s*=\s*data;
+runtime/compact.cpp	not-input	Copies scalar array storage, not string bytes	memcpy\(new_o->m_data, lean_to_sarray\(o\)->m_data, elem_sz\*sz\);
+runtime/compact.cpp	whole	The compactor records the bytes and sets the compacted reason	memcpy\(new_o->m_data, lean_to_string\(o\)->m_data, sz\);
+runtime/sharecommon.cpp	not-input	Copies scalar array storage, not string bytes	memcpy\(new_a->m_data, lean_to_sarray\(a\)->m_data, elem_sz\*sz\);
+runtime/sharecommon.cpp	whole	The sharing pass copies string bytes into new storage	memcpy\(new_a->m_data, lean_to_string\(a\)->m_data, sz\);
+runtime/sharecommon.cpp	whole	Generic comparison includes all bytes of strings with matching size and tag	return memcmp\(reinterpret_cast<char\*>\(o1\) \+ header_sz, reinterpret_cast<char\*>\(o2\) \+ header_sz, sz1 - header_sz\) == 0;
+runtime/sharecommon.cpp	whole	Generic hashing includes all string bytes	return hash_str\(sz - header_sz, reinterpret_cast<unsigned char const \*>\(o\) \+ header_sz, init\);
+runtime/object.cpp	address	Writable string pointer accessor, not a read	static inline char \* w_string_cstr\(object \* o\) \{ lean_assert\(lean_is_string\(o\)\); return lean_to_string\(o\)->m_data; \}
+runtime/object.cpp	not-input	Demangling created this string, not the frontend	char const \* result_str = lean_string_cstr\(result\);
+runtime/object.cpp	whole	Panic prints the entire message	lean_panic_impl\(lean_string_cstr\(msg\), lean_string_size\(msg\) - 1\);.*
+runtime/object.cpp	whole	Resizing, appending or copying a string reads its bytes	memcpy\((?:w_string_cstr\((?:new_o|r)\)(?: \+ sz1 - 1)?|lean_sarray_cptr\(r\)), (?:lean_)?string_cstr\((?:o|s|s2)\), (?:sz|sz2 - 1)\);
+runtime/object.cpp	whole	Conversion copies the entire string, including embedded NULs	return std::string\(lean_string_cstr\(o\), lean_string_size\(o\) - 1\);
+runtime/object.cpp	range	Bounded copy, hash or comparison records the range before using the pointer	return lean_string_cstr_raw\(s\) \+ begin;
+runtime/object.cpp	range	Decode, extract and prev record the bytes they use; only the trivia and record decoders may skip recording	char const \* str = lean_string_cstr_raw\(s\);
+runtime/object.cpp	range	Next records the lead byte except in the dedicated trivia and record reader	unsigned c = static_cast<unsigned char>\(lean_string_cstr_raw\(s\)\[i\]\);
+runtime/object.cpp	unnoted	Raw byte read reserved for parser trivia and source-record collection	return static_cast<uint8_t>\(lean_string_cstr_raw\(s\)\[lean_unbox\(i\)\]\);
+runtime/object.cpp	whole	Hash consumes the entire byte sequence	char const \* str = lean_string_cstr\(s\);
+runtime/object.cpp	whole	Debug prints the message	io_eprintln\(mk_string\(std::string\("shared RC "\) \+ lean_string_cstr\(s\)\)\);
+runtime/object.h	whole	Conservative accessor for an escaping pointer	inline char const \* string_cstr\(b_obj_arg o\) \{ return lean_string_cstr\(o\); \}
+runtime/object.h	whole	List conversion delegates to lean_string_data	inline obj_res string_data\(obj_arg s\) \{ return lean_string_data\(s\); \}
+runtime/string_ref.h	whole	The escaping data pointer may be read by the consumer	char const \* data\(\) const \{ return string_cstr\(raw\(\)\); \}
+runtime/io.cpp	not-input	The IO error formatter constructed this string	std::cerr << "uncaught exception: " << string_cstr\(str\) << std::endl;
+runtime/io.cpp	whole	The OS uses the path, variable name, or timezone identifier as a C string	const char\s*\*\s*\w+\s*=\s*(?:lean_)?string_cstr\((?:filename|timezone_str|env_var|dirname|ps\[i\]|p|from|to|orig|link)\);
+runtime/io.cpp	whole	Handle.putStr writes the provided string	usize m = std::fwrite\(lean_string_cstr\(s\), 1, n, fp\);
+runtime/io.cpp	whole	The profiler formats the entire message	(?:out << string_cstr\(msg\).*|allocprof prof\(out, string_cstr\(msg\)\);)
+runtime/process.cpp	whole	The OS uses the path	if \((?:SetCurrentDirectory|!chdir)\(string_cstr\(path\)\)\) \{
+runtime/process.cpp	whole	The parent records these environment and directory strings instead of locking in the fork child	(?:setenv\(lean_string_cstr_raw\(entry\.fst\(\)\.raw\(\)\), lean_string_cstr_raw\(entry\.snd\(\)\.get\(\)->raw\(\)\), true\);|unsetenv\(lean_string_cstr_raw\(entry\.fst\(\)\.raw\(\)\)\);|char const \* dir = lean_string_cstr_raw\(cwd\.get\(\)->raw\(\)\);)
+runtime/debug.cpp	whole	Debug can read the entire tag	enable_debug\(lean_string_cstr\(tag\)\);
+runtime/cadical.cpp	whole	The solver consumes the option name	return (?:CaDiCaL::Solver::is_(?:valid_option|preprocessing_option|valid_long_option|valid_configuration)|to_int32|to_solver)\(.*lean_string_cstr\(opt\).*;
+runtime/cadical.cpp	whole	The solver consumes the limit name	return to_solver\(s\)->(?:limit\(lean_string_cstr\(limit\), to_lit\(val\)\)|is_valid_limit\(lean_string_cstr\(limit\)\));
+runtime/uv/dns.cpp	whole	Host and service are validated and passed to libuv	char const \* (?:name|service)_cstr = lean_string_cstr\((?:name|service)\);
+runtime/uv/net_addr.cpp	whole	The address parser reads the input spelling	const char\* str = string_cstr\(str_obj\);
+runtime/uv/system.cpp	whole	Libuv consumes the title, path or environment name and value	const char\* (?:title_str|path_str|name_str|value_str) = lean_string_cstr\((?:title|path|name|value)\);
+runtime/source_watch.cpp	not-input	Watch setup reads the file name before publishing the new watch	char const \* name = lean_string_cstr_raw\(path\);
+library/const_cache.cpp	not-input	These m_data fields store pointers in a name traversal, not bytes of a String	(?:lean_object \*\*\s+m_data = m_inline;|m_data = m_heap\.data\(\);|for \(lean_object \* p = n;.*|lean_object \* operator\[\].*m_data\[i\]; \})
+library/dynlib.cpp	whole	The loader reads a library path or a symbol name	(?:const char \* filename = string_cstr\(path\);|(?:auto sym = reinterpret_cast<void \*>|void \* sym = dlsym).*string_cstr\(.*)
+library/ir_interpreter.cpp	whole	Symbol lookup reads the full symbol name	if \(void \* init = lookup_symbol_in_cur_exe\(string_cstr\(sym\)\)\) \{
+library/module.cpp	whole	The module reader or writer uses the supplied path	(?:char const \* olean_fn = lean_string_cstr\(ofname\);|std::string olean_fn\(lean_string_cstr\(ofname\)\);)
+library/usage_digest.cpp	whole	The filesystem consumes the supplied path	char const \* fname = string_cstr\(path\);
+library/llvm.cpp	whole	LLVM consumes the module, declaration or instruction name	(?:LLVMModuleRef mod = LLVMModuleCreateWithNameInContext\(lean_string_cstr\(str\),|(?:lean_to_\w+\(\w+\), |arrArgVals, arr\.size\(\), )*lean_string_cstr\(name\)(?:, lean_to_Type\(type\))?\);)
+library/llvm.cpp	whole	LLVM uses the name to look up a function or global	LLVMGetNamed(?:Function|Global)\(lean_to_Module\(mod\), lean_string_cstr\(name\)\);
+library/llvm.cpp	whole	LLVM consumes an input or output path	(?:LLVMWriteBitcodeToFile\(lean_to_Module\(mod\), lean_string_cstr\(filepath\)\);|const char \*(?:file|path)_cstr = lean_string_cstr\((?:file|path)\);|char \*filepath_c_str = const_cast<char \*>\(lean_string_cstr\(filepath\)\);)
+library/llvm.cpp	whole	LLVM parses or prints the target triple and options	(?:lean_to_Target\(target\), lean_string_cstr\(tripleStr\),|lean_string_cstr\(cpuStr\), lean_string_cstr\(featuresStr\), optLevel,|LLVMGetTargetFromTriple\(lean_string_cstr\(triple\), &t, &errmsg\);|fprintf\(stderr, "Unable to find target.*lean_string_cstr\(triple\)\);)
+library/llvm.cpp	range	LLVM copies exactly the byte count passed for the constant	LLVMConstStringInContext\(lean_to_Context\(ctx\), lean_string_cstr_raw\(sref\.raw\(\)\),
+library/llvm.cpp	range	LLVM copies exactly the byte counts passed for the key and value	lean_string_cstr_raw\(key\), key_len, lean_string_cstr_raw\(value\), value_len\);

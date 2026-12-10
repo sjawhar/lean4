@@ -12,6 +12,7 @@ Author: Leonardo de Moura
 #include "runtime/hash.h"
 #include "runtime/compact.h"
 #include "runtime/exception.h"
+#include "runtime/source_watch.h"
 #include "util/alloc.h"
 
 #ifdef LEAN_WINDOWS
@@ -287,6 +288,7 @@ object_offset object_compactor::insert_string(object * o) {
     new_o->m_size     = sz;
     new_o->m_capacity = sz;
     new_o->m_length   = len;
+    source_watch_note_compacted(o);
     memcpy(new_o->m_data, lean_to_string(o)->m_data, sz);
     return save_max_sharing(o, (lean_object*)new_o, obj_sz);
 }
