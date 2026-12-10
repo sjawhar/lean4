@@ -233,20 +233,20 @@ public structure LinkName where
 /-- The names that this process's hard links made since the last flush of its tree's record. -/
 builtin_initialize linkNames : Std.Mutex (List LinkName) ← Std.Mutex.new []
 
-/-- A hard link that `hardLinkRecorded` made, from `orig` at `link`. -/
+/-- A hard link that {lit}`hardLinkRecorded` made, from {lit}`orig` at {lit}`link`. -/
 public structure LinkMade where
   orig : FilePath
   link : FilePath
 
-/-- The one way that Lake makes a hard link: `IO.FS.hardLink orig link`, which throws as that does. Where the link is
-made, the caller puts the new name into the record with `LinkMade.record` once the operation that the link is part of
-(a rename into place, a mode change) ends; an existing name or an error records nothing. -/
+/-- The one way that Lake makes a hard link: {lean}`IO.FS.hardLink orig link`, which throws as that does. Where the
+link is made, the caller puts the new name into the record with `LinkMade.record` once the operation that the link is
+part of (a rename into place, a mode change) ends; an existing name or an error records nothing. -/
 public def hardLinkRecorded (orig link : FilePath) : IO LinkMade := do
   IO.FS.hardLink orig link
   return {orig, link}
 
-/-- The absolute form of `p` that the record holds and its reader compares: below the current directory where `p` is
-relative, with no `.` component. -/
+/-- The absolute form of {lean}`p` that the record holds and its reader compares: below the current directory where
+{lean}`p` is relative, with no {lit}`.` component. -/
 public def absolutePath (p : FilePath) : IO FilePath := do
   let p ← if p.isAbsolute then pure p else do return (← IO.currentDir) / p
   return FilePath.mk ("/" ++ "/".intercalate (p.components.filter fun c => c != "." && c != ""))
@@ -261,10 +261,10 @@ def linkNameOf (path : FilePath) (md : IO.FS.Metadata) : IO LinkName := do
   return {path, dir, dev := md.device, ino := md.inode, pdev := d.device, pino := d.inode,
           ctime := timeNs md.statusChanged}
 
-/-- Puts the name that the link `m` made into this process's list, as it stands at `name` (the link's own, or where
-the operation that the link is part of moved it). Where the file has exactly two links, the name it started from goes
-in too, since no other name of the file exists. A failed read leaves the name out: a link that no record names only
-marks keys. -/
+/-- Puts the name that the link {lean}`m` made into this process's list, as it stands at {lean}`name` (the link's own,
+or where the operation that the link is part of moved it). Where the file has exactly two links, the name it started
+from goes in too, since no other name of the file exists. A failed read leaves the name out: a link that no record
+names only marks keys. -/
 public def LinkMade.record (m : LinkMade) (name : FilePath := m.link) : BaseIO Unit := do
   discard <| (show IO Unit from do
     let name ← absolutePath name

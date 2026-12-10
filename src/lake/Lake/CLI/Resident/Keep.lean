@@ -845,7 +845,7 @@ def bitDropped : UInt8 := 8
 /-- A kept key's row fetches a key of another unit that the kept store does not hold (reason `above`). -/
 def bitAbove : UInt8 := 16
 
-private unsafe def sameTaskImpl (a b : OpaqueJob) : Bool :=
+unsafe def sameTaskImpl (a b : OpaqueJob) : Bool :=
   ptrAddrUnsafe a.task == ptrAddrUnsafe b.task
 
 /-- Whether two jobs have one task (the same object). -/
