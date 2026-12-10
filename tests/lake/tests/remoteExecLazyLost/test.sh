@@ -196,6 +196,9 @@ rehash_case() (
   obj="$c.o.export"
   service_at "$name-seed" "$tree" build +T.A:c.o.export
   test_cmd cp "$obj" "$W/$name-original.o"
+  # A lazy seed leaves the C file on the service when the object comes from the action cache.
+  service_at "$name-c" "$tree" build +T.A:c
+  test_exp -f "$c"
   # Replace the read-only output. Keep its timestamp so only the changed bytes can invalidate the object.
   test_cmd cp "$c" "$c.edited"
   test_cmd chmod u+w "$c.edited"
