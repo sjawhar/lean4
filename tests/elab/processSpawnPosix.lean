@@ -1,8 +1,8 @@
 /-!
 `IO.Process.spawn` goes through `posix_spawn` on Unix (previously `fork` + `exec`). These checks pin down the
 semantics the two implementations must agree on: inherited and private environments with `set`/`unset`
-entries applied in order, `cwd`, the three stdio modes, `setsid`, and the failure of a command that cannot
-be executed.
+entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH`, a script
+without a `#!` line, and the failure of a command that cannot be executed.
 -/
 
 def run (args : IO.Process.SpawnArgs) : IO String := do
@@ -88,3 +88,29 @@ def setsidTest : IO String := do
 
 /-- info: "ok" -/
 #guard_msgs in #eval setsidTest
+
+def writeExecutable (path : System.FilePath) (content : String) : IO Unit := do
+  IO.FS.writeFile path content
+  IO.setAccessRights path { user := { read := true, write := true, execution := true } }
+
+/-- A command without a `/` is looked up in the `PATH` that the spawn's `env` sets, as `execvp` in the child
+does, not in the parent's (Unix only). -/
+def childPathTest : IO String := do
+  if System.Platform.isWindows then return "ran"
+  IO.FS.withTempDir fun dir => do
+    writeExecutable (dir / "lean-spawn-child-path") "#!/bin/sh\necho ran\n"
+    run { cmd := "lean-spawn-child-path", env := #[("PATH", some dir.toString)] }
+
+/-- info: "ran" -/
+#guard_msgs in #eval childPathTest
+
+/-- An executable file without a `#!` line runs through `/bin/sh`, as with `execvp` (Unix only). -/
+def noShebangTest : IO String := do
+  if System.Platform.isWindows then return "ran"
+  IO.FS.withTempDir fun dir => do
+    let path := dir / "lean-spawn-no-shebang"
+    writeExecutable path "echo ran\n"
+    run { cmd := path.toString }
+
+/-- info: "ran" -/
+#guard_msgs in #eval noShebangTest
