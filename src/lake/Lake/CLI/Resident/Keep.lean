@@ -1463,6 +1463,12 @@ def namedSources (k : Kept) : BaseIO (Array (Nat × FilePath × Bool)) := do
     | none => return some (i, p, false)
   return found.flatten
 
+/-- The directories that the globs of `lib` walk (`Glob.forEachModuleIn`), as `lexNorm` gives them. -/
+def globDirs (lib : LeanLib) : Array String :=
+  lib.config.globs.filterMap fun
+    | .one _ => none
+    | .submodules n | .andSubmodules n => some (lexNorm (Lean.modToFilePath lib.srcDir n "")).toString
+
 /--
 The start of a build (`buildStartHook`, before the build's job starts): its drain, the watch's roots, its fallback, or
 the store that it starts with, and its hooks.
@@ -1540,8 +1546,8 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let links ← w.links
   let bit (i : Nat) (s : UInt8) := k.units[i]!.seeds &&& s != 0
   let service (i : Nat) := bit i bitService || (uses && k.units[i]!.serviceMark)
-  -- Each module that reads through a symbolic link that the walk recorded, and each library `modules` key whose glob
-  -- walks a linked directory (`linked`)
+  -- Each module that reads through a symbolic link that the walk recorded, and each library `modules` key where a
+  -- directory that one of its globs walks is such a link, lies under one or holds one (`linked`)
   let linkPre := links.map (· ++ "/")
   let throughLink (p : String) : Bool := links.contains p || linkPre.any (p.startsWith ·)
   let mut linkSeed := srcLinked
@@ -1553,8 +1559,8 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
         if throughLink (lexNorm mod.leanFile).toString then linkSeed := linkSeed.set! i true
       else if let (.lib lib, f) := resolve k.ws u.key then
         if f == LeanLib.modulesFacet then
-          let src := (lexNorm lib.srcDir).toString ++ "/"
-          if links.any (·.startsWith src) then linkSeed := linkSeed.set! i true
+          if (globDirs lib).any fun d => throughLink d || links.any (·.startsWith (d ++ "/")) then
+            linkSeed := linkSeed.set! i true
   let linkSeedNow := linkSeed
   let isNamedNow := isNamed
   let seeds := Array.ofFn (n := n) fun i =>
