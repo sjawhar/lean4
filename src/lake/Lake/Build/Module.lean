@@ -3296,11 +3296,11 @@ partial def serviceImportsUnchanged (importArts : NameMap ImportArtifacts) (s : 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
 platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
-by digest; otherwise they go by path. `Module.serviceFor` promotes imports with no service record.
+by digest; otherwise they go by path. An import with no service record goes as `Module.serviceFor` gives it.
 The source goes inline, with its local path as `path` and, when it has one, its executable bit as
 `executable: true`, only while `source?` is inline and the client reads that `path` (`remoteInlineSourcePath`);
 otherwise `source?` turns by-path, so that the compile writes no usage key. An inline request also saves its by-path
-form in the source state, using the same promoted inputs, and, outside `--no-build`, its usage evidence, for which it
+form in the source state, using the same inputs, and, outside `--no-build`, its usage evidence, for which it
 first fetches the import outputs that `usekeyBefore` reads.
 Returns the request and the inputs that it takes by digest, each with its local path. It fails
 when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
