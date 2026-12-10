@@ -25,6 +25,7 @@ Author: Jared Roesch
 #include <sys/wait.h>
 #include <spawn.h>
 #include <dlfcn.h>
+#include <paths.h>
 #include <signal.h>
 #include <limits.h> // NOLINT
 #endif
@@ -497,32 +498,89 @@ static obj_res mk_child(optional<pipe> const & stdin_pipe, optional<pipe> const 
     return lean_io_result_mk_ok(r.steal());
 }
 
-/* Whether the child's `PATH` may differ from the parent's. */
-static bool changes_path(array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env, bool inherit_env) {
-    if (!inherit_env) return true;
-    for (auto & entry : env)
-        if (strcmp(entry.fst().data(), "PATH") == 0) return true;
-    return false;
+/* The directories `execvp` searches where the environment has no `PATH`: the C library's default. */
+static std::string default_search_path() {
+#ifdef __APPLE__
+    return _PATH_DEFPATH;
+#else
+    std::string path(confstr(_CS_PATH, nullptr, 0), '\0');
+    if (!path.empty()) {
+        confstr(_CS_PATH, &path[0], path.size());
+        path.pop_back();  // the terminating NUL
+    }
+    return path;
+#endif
+}
+
+/* `posix_spawn` of `file`, and where it is in no executable format, of `/bin/sh file args...`, as `execvp` does. */
+static int spawn_file(pid_t * pid, char const * file, posix_spawn_file_actions_t const * fa,
+                      posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
+    int rc = posix_spawn(pid, file, fa, attr, argv.data(), envp);
+    if (rc != ENOEXEC) return rc;
+    buffer<char *> sh_argv;
+    sh_argv.push_back(const_cast<char *>(_PATH_BSHELL));
+    sh_argv.push_back(const_cast<char *>(file));
+    for (size_t i = 1; i < argv.size(); i++) sh_argv.push_back(argv[i]);
+    return posix_spawn(pid, _PATH_BSHELL, fa, attr, sh_argv.data(), envp);
+}
+
+/* `execvp`'s search of the directories of `path` for `file`, with `spawn_file` for its `execve`: an empty entry is
+   the current directory, and an entry where the start fails with `ENOENT`, `EACCES` and the like is skipped. */
+static int spawn_search(pid_t * pid, char const * file, char const * path, posix_spawn_file_actions_t const * fa,
+                        posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
+    if (!*file) return ENOENT;
+    bool eacces = false;
+    std::string candidate;
+    while (true) {
+        char const * end = strchr(path, ':');
+        if (!end) end = path + strlen(path);
+        candidate.assign(path, end);
+        if (!candidate.empty()) candidate += '/';
+        candidate += file;
+        int rc = spawn_file(pid, candidate.c_str(), fa, attr, argv, envp);
+        switch (rc) {
+        case EACCES: eacces = true; break;
+        case ENOENT: case ESTALE: case ENOTDIR: case ENODEV: case ETIMEDOUT: break;
+        default: return rc;
+        }
+        if (!*end) return eacces ? EACCES : ENOENT;
+        path = end + 1;
+    }
+}
+
+/* Starts `argv[0]` as `execvp` in a child with the environment `envp` would. */
+static int spawn_command(pid_t * pid, posix_spawn_file_actions_t const * fa, posix_spawnattr_t const * attr,
+                         buffer<char *> & argv, buffer<char *> & envp) {
+    char const * file = argv[0];
+    if (strchr(file, '/')) return spawn_file(pid, file, fa, attr, argv, envp.data());
+    char const * path = nullptr;
+    for (char * e : envp)
+        if (e && strncmp(e, "PATH=", 5) == 0) { path = e + 5; break; }
+    char const * parent_path = getenv("PATH");
+    // `posix_spawnp` searches the parent's `PATH`, and has no `/bin/sh` fallback
+    if (path && parent_path ? strcmp(path, parent_path) == 0 : path == parent_path) {
+        int rc = posix_spawnp(pid, file, fa, attr, argv.data(), envp.data());
+        if (rc != ENOEXEC) return rc;
+    }
+    std::string search = path ? std::string(path) : default_search_path();
+    return spawn_search(pid, file, search.c_str(), fa, attr, argv, envp.data());
 }
 
 /*
-Spawn with `posix_spawnp` (glibc: `clone(CLONE_VM|CLONE_VFORK)`) instead of `fork`.
+Spawn with `posix_spawn` (glibc: `clone(CLONE_VM|CLONE_VFORK)`) instead of `fork`.
 
 `fork` duplicates the page tables of the parent while holding its mm lock for writing, and every other thread
 of the parent that page-faults meanwhile waits for (or spins on) that lock. For a large, heavily threaded
 parent such as `lake`, which spawns one `lean` per module, that dominates the parent's own CPU time and stalls
 its other threads; `posix_spawn` copies nothing.
 
-Returns `false` (nothing spawned) when the caller must fork instead:
-- a `cwd` was requested but `posix_spawn_file_actions_addchdir_np` is not provided by the C library;
-- the command has no `/` and the child's `PATH` may differ from the parent's, which `posix_spawnp` searches;
-- the start failed with `ENOEXEC`, where `execvp` runs the file through `/bin/sh` and `posix_spawnp` does not.
+Returns `false` (nothing spawned) when this path is unavailable, i.e. a `cwd` was requested but
+`posix_spawn_file_actions_addchdir_np` is not provided by the C library; the caller then forks.
 */
 static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_mode, stdio stderr_mode,
   option_ref<string_ref> const & cwd, array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env,
   bool inherit_env, bool do_setsid, obj_res & result) {
     if (cwd && !get_posix_spawn_addchdir()) return false;
-    if (!strchr(pargs[0], '/') && changes_path(env, inherit_env)) return false;
 
     auto stdin_pipe  = setup_stdio(stdin_mode);
     auto stdout_pipe = setup_stdio(stdout_mode);
@@ -547,7 +605,7 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
     if (do_setsid) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
 
     pid_t pid = 0;
-    int rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
+    int rc = spawn_command(&pid, &fa, &attr, pargs, penv);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     free_strv(penv);
@@ -556,7 +614,6 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
         if (stdin_pipe)  { close(stdin_pipe->m_read_fd);  close(stdin_pipe->m_write_fd); }
         if (stdout_pipe) { close(stdout_pipe->m_read_fd); close(stdout_pipe->m_write_fd); }
         if (stderr_pipe) { close(stderr_pipe->m_read_fd); close(stderr_pipe->m_write_fd); }
-        if (rc == ENOEXEC) return false;
         throw rc;
     }
     result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
