@@ -487,18 +487,25 @@ rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
 olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}"; }
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
 append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
-# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`): lib/lean/libLake beside it where
-# it exists (a Lake that `lake build` built in tests/lake, as in an l22 Job, or a kit arm, whose archive carries its
-# built library there over a release's toolchain), else lib/lean/libLake_shared of a Lake that lies beside its Lean
-# (`LakeInstall.ofLean`, as in CI, whose stage1 has no libLake shared library)
+# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`), the first that exists beside it:
+# lib/lean/libLake (an l22 Job's link to the library that `lake build` built in tests/lake), lib/lean/liblake_Lake (a
+# kit arm's, named as `lake build` names the Lake library's shared facet), lib/liblake_Lake (a `lake build` in
+# tests/lake with no such link); else lib/lean/libLake_shared of a Lake that lies beside its Lean (`LakeInstall.ofLean`,
+# as CI's stage1); else lib/lean/libLake
 lake_shared_lib() {
-  local bin prefix
+  local bin prefix f
   bin=$(dirname "$(realpath "$(command -v "$LAKE")")")
   prefix=$(dirname "$bin")
-  if [ -f "$prefix/lib/lean/libLake.$SHARED_LIB_EXT" ] || [ ! -x "$bin/lean" ]; then
-    printf '%s\n' "$prefix/lib/lean/libLake.$SHARED_LIB_EXT"
-  else
+  for f in lib/lean/libLake lib/lean/liblake_Lake lib/liblake_Lake; do
+    if [ -f "$prefix/$f.$SHARED_LIB_EXT" ]; then
+      printf '%s\n' "$prefix/$f.$SHARED_LIB_EXT"
+      return 0
+    fi
+  done
+  if [ -x "$bin/lean" ]; then
     printf '%s\n' "$prefix/lib/lean/libLake_shared.$SHARED_LIB_EXT"
+  else
+    printf '%s\n' "$prefix/lib/lean/libLake.$SHARED_LIB_EXT"
   fi
 }
 
