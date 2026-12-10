@@ -2157,33 +2157,53 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
   let arts ← mod.notePromoted depTrace hadLtar arts
   return .ok {record, promoted? := some arts}
 
-/-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
-that it takes by digest with its local path. -/
-partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) :
+/-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), which takes the
+inputs with the digests `byPath` by path, and each input that it takes by digest with its local path. -/
+partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
+    (byPath : Array RemoteExec.Digest) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s
+  | .ok head => mod.remoteRunRequest presetup head s byPath
   | .error e => return .error e
 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
-platform property, and the plugins and dynlibs of `head`. Each workspace import goes in by path with the outputs that
-its service record describes (`Module.serviceFor`, which promotes an import that has none first), so that no local
-output is an input. Returns the request and the inputs that it takes by digest, each with its local path. It fails
-when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
-module's or a package's name can make.
+platform property, and the plugins and dynlibs of `head`. Each workspace import goes in with the outputs that its
+service record describes (`Module.serviceFor`, which promotes an import that has none first), so that no local output
+is an input: each of its files by the digest and executable bit of its output in that record, as `head` takes a
+plugin, and by path when the record holds no such output or the digest is one of `byPath` (an input that the service
+lost, `remakeLost`). The names in the input root, and so the action, are the same either way. Returns the request and
+the inputs that it takes by digest, each with its local path. It fails when one of its names in the input root is
+absolute or has a `..` component (`checkInputRootNames`), which a module's or a package's name can make.
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
-    (s : RemoteSession) : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+    (s : RemoteSession) (byPath : Array RemoteExec.Digest) :
+    JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← mkModuleSetup mod presetup
   let mut serviceArts := setup.importArts
+  -- The output on the service of each import file, by the file's name in the input root (`rewriteImportArts`)
+  let mut serviceOutputs : Std.HashMap String RemoteExec.RecordOutput := {}
   for (n, a) in setup.importArts do
     let some imp ← findModule? n | continue
     match ← imp.serviceFor s with
-    | .ok {promoted? := some arts, ..} => serviceArts := serviceArts.insert n (arts.importArtifacts a)
-    | .ok _ => pure ()
+    | .ok service =>
+      if let some arts := service.promoted? then
+        serviceArts := serviceArts.insert n (arts.importArtifacts a)
+      for ext in importArtExts.flatten do
+        if let some o := service.record.outputs.get? ext then
+          serviceOutputs := serviceOutputs.insert (remoteLibPath imp ext) o
     | .error e => return .error e
   let (importArts, importFiles) ← rewriteImportArts serviceArts
+  let mut importPaths : Array (FilePath × String) := #[]
+  let mut importDigests : Array (FilePath × String × RemoteExec.RecordOutput) := #[]
+  for (path, rel) in importFiles do
+    match serviceOutputs[rel]? with
+    | some o =>
+      if byPath.contains o.digest then
+        importPaths := importPaths.push (path, rel)
+      else
+        importDigests := importDigests.push (path, rel, o)
+    | none => importPaths := importPaths.push (path, rel)
   let newSetup : ModuleSetup := {setup with
     importArts
     dynlibs := head.dynlibs.map FilePath.mk
@@ -2216,13 +2236,14 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if hasLLVM then
     outs := outs.push bcRel
   outs := outs.qsort (fun a b => compare a b == .lt)
-  let inputs := #[(presetup.srcFile, srcRel)] ++ importFiles ++ head.inputFiles
+  let inputs := #[(presetup.srcFile, srcRel)] ++ importPaths ++ head.inputFiles
+  let digestInputs := importDigests ++ head.digestInputs
   -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
-  let names := inputs.map (·.2) ++ head.digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
+  let names := inputs.map (·.2) ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
   if let .error e := checkInputRootNames mod.name.toString names then
     return .error e
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
-    head.digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
+    digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   let params := Json.mkObj [
     ("argv", (toJson argv : Json)),
     ("env", Json.mkObj [("LEAN_PATH", head.leanPath)]),
@@ -2235,7 +2256,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     ("timeoutSecs", (toJson s.cfg.timeoutSecs : Json)),
     ("mnemonic", "LeanModule"),
     ("target", mod.name.toString)]
-  return .ok (params, head.digestInputs.map fun (file, _, o) => (o.digest, file))
+  return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end
 
@@ -2255,7 +2276,7 @@ The build action of `fetchRemote`: `run` the module's action, replay Lean's outp
 exit, as a local compile does, then materialize the outputs and hash them, and compute the module's trace
 again from its inputs after their promotion (`Module.retrace`). The request's imports and
 plugins that have no service record are promoted first, and an input that the service lost is made
-again (`runRetryingLost`). A request that answers `UNAVAILABLE`, or a promotion whose request does,
+again or sent by path (`runRetryingLost`). A request that answers `UNAVAILABLE`, or a promotion whose request does,
 leaves through `remoteUnavailable`. The service's result counts once, when it is the
 module's: before Lean's output fails the module (a compile that failed on the service was executed
 there), once the outputs are here, or before `materialize` fails for another reason; not when the

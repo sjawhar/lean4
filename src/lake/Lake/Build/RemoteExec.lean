@@ -864,7 +864,7 @@ was sent. An `UNAVAILABLE` answer means the service did not answer (contract C5.
 `noteUnreachable`. Under `wait` the decision is left alone, here and in `admitHello`: an answer that a
 request got before a probe (`awaitService`) found the service again must not undo that verdict; the
 job sends the request again or probes, by `retryWhileUnavailable`'s epoch rule. An `UNAVAILABLE`
-answer whose `missing` names one of `lost`, inputs that the caller can make again
+answer whose `missing` names one of `lost`, inputs that the caller can make again or send by path
 (`runRetryingLost`), came from a service that answered, and is not noted either. -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error Json) := do
@@ -1378,16 +1378,17 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
 /--
-Sends the `run` request that `build` makes (its params, and each input that it takes by digest with the local path of
-the native artifact of this process that made it), and returns the answer with `remoteEpoch`, read before the request
-was sent. When the answer is `UNAVAILABLE` with `missing` naming one of those digests, the service lost that blob
-(contract C5.1): the native action that made it runs once more past the action cache, and `build` makes the request
-again (`remakeLost`), which is sent once more; that answer is the result.
+Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
+that it takes by digest with its local path: a native artifact of this process, or an import's output), and returns the
+answer with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one
+of those digests, the service lost that blob (contract C5.1): `build` makes the request again (`remakeLost`), after the
+native action that made such a blob runs once more past the action cache, or with such an input by path; that request
+is sent once more, and its answer is the result.
 -/
 public partial def runRetryingLost (s : RemoteSession)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
-  let (params, byDigest) ← match ← build with
+  let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
   let epoch ← remoteEpoch
@@ -1400,14 +1401,27 @@ public partial def runRetryingLost (s : RemoteSession)
   let epoch ← remoteEpoch
   return .ok (epoch, ← runAction s epoch params)
 
-/-- Runs once more each native action that made a `lost` input of a request (`rerunLostBlob`), then makes the request
-again with `build`. -/
+/--
+Makes a request again with `build` once the service lost its inputs `lost` (`runRetryingLost`): first runs once more
+each native action of this process that made one of them (`rerunLostBlob`), then has `build` send each other one by
+path, which it does for an import's output (`Module.remoteRunRequest`). A lost input that no native job of this process
+made and that the request still takes by digest fails as `rerunLostBlob` fails for it.
+-/
 partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × FilePath))
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+  let mut byPath : Array (RemoteExec.Digest × FilePath) := #[]
   for (digest, file) in lost do
-    if let .error pe ← rerunLostBlob s digest file then return .error pe
-  build
+    if (← nativeArtifact? file).isSome then
+      if let .error pe ← rerunLostBlob s digest file then return .error pe
+    else
+      byPath := byPath.push (digest, file)
+  let r ← build (byPath.map (·.1))
+  let .ok (_, byDigest) := r | return r
+  for (digest, file) in byPath do
+    if byDigest.any (·.1 == digest) then
+      if let .error pe ← rerunLostBlob s digest file then return .error pe
+  return r
 
 /-- Runs the native action of this process that made the blob `digest` that the service lost, whose artifact is at
 `file`, once more past the service's action cache (`NativeAction.promote`), once per blob in this process. -/
@@ -1427,10 +1441,10 @@ is taken after `build`, which promotes the request's inputs, and released while 
 (`remakeLost`), which can promote it; then it is taken again and `found?` looks again.
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α)) :
     JobM (Except PromotionError α) := do
-  let (params, byDigest) ← match ← build with
+  let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
   let held ← IO.mkRef (none : Option InputLock)
@@ -1484,7 +1498,7 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let msg (what : String) := s!"promoting {act.target}: {what}"
   let found? : Option (JobM (Option RemoteExec.RecordOutput)) :=
     if skipCacheLookup then none else some do a.restorePromoted? (← act.retrace s a.depTrace)
-  promotionRun s msg a.pkg a.depTrace.hash (act.serviceRequest s skipCacheLookup) found? fun result => do
+  promotionRun s msg a.pkg a.depTrace.hash (fun _ => act.serviceRequest s skipCacheLookup) found? fun result => do
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
   let materializeEpoch ← remoteEpoch
@@ -1527,7 +1541,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
     (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
-  let (runEpoch, r) ← match ← runRetryingLost s (act.serviceRequest s) with
+  let (runEpoch, r) ← match ← runRetryingLost s (fun _ => act.serviceRequest s) with
     | .ok r => pure r
     | .error e => e.leave s outcome why pos
   let result ← match r with

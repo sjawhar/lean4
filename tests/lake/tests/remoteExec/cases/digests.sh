@@ -1,10 +1,12 @@
 # The `digests` group of test.sh, which sources it: the inputs of service actions (A7, and the promotion of A4),
-# rows D1-D13. A Lean action takes a plugin by the digest and executable bit of the service's output, so two machines
+# rows D1-D16. A Lean action takes a plugin by the digest and executable bit of the service's output, so two machines
 # send the same actions (D1-D4); an input that this machine compiled is first compiled again on the service (its
-# promotion), so no local output is an input of a service action (D5-D13). D1-D6 build the package `native/` (see
-# cases/native.sh), D7-D13 the package Rx. Each row builds in directories of its own under $WORK/digests, and each
-# build has a fake log and a LAKE_REMOTE_EXEC_LOG of its own. D4 builds on D2's service: `build_D2` builds D2's tree
-# once, so that each of them also runs alone.
+# promotion), so no local output is an input of a service action (D5-D13); a Lean action takes each file of an import
+# by the digest and executable bit that the import's service record holds for it, and by path once the service lost
+# that blob or when the record lacks it (D14-D16). D1-D6 build the package `native/` (see cases/native.sh), D7-D16 the
+# package Rx. Each row builds in directories of its own under $WORK/digests, and each build has a fake log and a
+# LAKE_REMOTE_EXEC_LOG of its own. D4 builds on D2's service: `build_D2` builds D2's tree once, so that each of them
+# also runs alone.
 
 DW=$GW
 export LAKE_REMOTE_EXEC=grpc://fake:1
@@ -131,6 +133,41 @@ other = [o["rel"] for o in outs if not same(o)]
 print("%s: %d outputs of %s, other bytes in %s" % (tree, len(outs), t, " ".join(other) or "none"))
 sys.exit(0 if outs and not other else 1)' "$FAKE_LOG" "$@"
 }
+# imports_by_digest TARGET PRODUCER_LOG PRODUCER...: TARGET's last request names each output of each PRODUCER's action
+# (its last run in the fake's log PRODUCER_LOG) that it takes as an input as the fake stored it, `{rel, digest,
+# executable}` with no path, and it takes one at least
+imports_by_digest() {
+  "$PYTHON" -c "$FAKE_PY"'
+log, t, plog = sys.argv[1:4]
+r = [p for p in runs(log) if p.get("target") == t]
+if not r: sys.exit("%s has no run in %s" % (t, log))
+ins = {i["rel"]: i for i in r[-1]["inputs"]}
+want = {o["rel"]: {k: o[k] for k in ("rel", "digest", "executable")}
+        for prod in sys.argv[4:] for o in (result(plog, prod) or {}).get("outputs") or [] if o["rel"] in ins}
+bad = sorted(rel for rel in want if ins[rel] != want[rel])
+prods = " ".join(sys.argv[4:])
+print("%s takes %d outputs of %s; not by their digest: %s" % (t, len(want), prods, " ".join(bad) or "none"))
+sys.exit(0 if want and not bad else 1)' "$FAKE_LOG" "$@"
+}
+# sent TARGET FILE: how each `run` request of TARGET in the fake's log, in order, takes the input whose name in the
+# input root ends in `/FILE` (e.g. `Rx/A.olean`, below the package's key): `digest`, `path`, or `-` for not at all
+sent() {
+  "$PYTHON" -c "$FAKE_PY"'
+t, f = sys.argv[2:4]
+def how(p):
+    i = [i for i in p["inputs"] if i.get("rel", "").endswith("/" + f)]
+    return "-" if not i else "path" if i[0].get("path") else "digest"
+print(" ".join(how(p) for p in runs(sys.argv[1]) if p.get("target") == t))' "$FAKE_LOG" "$@"
+}
+# out_digest LOG TARGET FILE: the digest of the output whose name in the input root ends in `/FILE` that the fake
+# stored for TARGET's action (its last run in LOG)
+out_digest() {
+  "$PYTHON" -c "$FAKE_PY"'
+log, t, f = sys.argv[1:4]
+d = [o["digest"] for o in (result(log, t) or {}).get("outputs") or [] if o["rel"].endswith("/" + f)]
+print(d[0] if len(d) == 1 else "%s has no one stored output %s in %s" % (t, f, log))
+sys.exit(0 if len(d) == 1 else 1)' "$@"
+}
 
 # D1 (k7): `native/` built through the service from two directories at different paths, each with a `cc` of its
 # own first on PATH (Lake's C compiler), which adds `-g` in one and `-g0` in the other, so that local compiles
@@ -249,9 +286,9 @@ row_D6() (
 )
 
 # D7: Rx.A compiled here while the service did not answer, then Rx.B built through the service: Lake first promotes
-# Rx.A (its run on the service), so Rx.B's request takes Rx.A's outputs with the service's bytes, and Rx.A's trace
-# has the service's record; Rx.A has one line in each build, `local`, then `local-cache` with no record (it
-# replayed its local trace before the promotion)
+# Rx.A (its run on the service), so Rx.B's request takes Rx.A's outputs with the service's bytes, by the digests of
+# that run, and Rx.A's trace has the service's record; Rx.A has one line in each build, `local`, then `local-cache` with
+# no record (it replayed its local trace before the promotion)
 row_D7() (
   enter D7; logs D7-local
   FAKE_UNREACHABLE=1 test_run build Rx.A
@@ -259,6 +296,7 @@ row_D7() (
   test_run build Rx.B
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
   test_cmd inputs_from Rx.B Rx.A
+  test_cmd imports_by_digest Rx.B "$FAKE_LOG" Rx.A
   test_cmd record_of .lake/build/lib/lean/Rx/A.trace Rx.A
   check_lines "$DW/D7.jsonl" --modules Rx.A,Rx.B \
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed'
@@ -435,4 +473,64 @@ row_D13() (
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 )
 
-run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13
+# D14: a tree built through the service (artifact cache on), then Rx.B changed: Rx.B's request takes each file of
+# Rx.A, and Rx's each file of Rx.A, Rx.B, Rx.C and Rx.M (a module-system module, which has more import files than the
+# `.olean`) that its setup names, by the digest and executable bit of the service's output, with no path. A fresh tree
+# on the first's Lake cache and service restores Rx.A from the cache with the entry's record, sends no request for it,
+# and Rx.B's request (another change) takes Rx.A's files by the same digests
+row_D14() (
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter D14-first; logs D14-first
+  test_run build Rx
+  logs D14
+  printf '\ndef b2 := b + 1\n' >> Rx/B.lean
+  test_run build Rx
+  test_cmd_eq "LeanModule:Rx.B LeanModule:Rx.C LeanModule:Rx" run_seq
+  test_cmd imports_by_digest Rx.B "$DW/D14-first.fake.log" Rx.A
+  test_cmd imports_by_digest Rx "$DW/D14-first.fake.log" Rx.A Rx.M
+  test_cmd imports_by_digest Rx "$FAKE_LOG" Rx.B Rx.C
+  enter D14-fresh; export FAKE_CAS="$DW/D14-first.cas" LAKE_CACHE_DIR="$DW/D14-first.cache"; logs D14-fresh
+  printf '\ndef b3 := b + 2\n' >> Rx/B.lean
+  test_run build Rx.B
+  test_cmd_eq "LeanModule:Rx.B" run_seq
+  test_cmd imports_by_digest Rx.B "$DW/D14-first.fake.log" Rx.A
+  check_lines "$DW/D14-fresh.jsonl" --modules Rx.A,Rx.B \
+    --expect 'Rx.A:result=local-cache,action=digest,outputs=digests' --expect 'Rx.B:result=executed'
+)
+
+# D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
+# UNAVAILABLE naming it: Lake sends Rx.B's request once more with that file by path, runs no action of Rx.A again, and
+# the run succeeds
+row_D15() (
+  local olean
+  enter D15; logs D15-first
+  test_run build Rx.B
+  olean=$(out_digest "$FAKE_LOG" Rx.A Rx/A.olean)
+  logs D15
+  printf '\ndef b2 := b + 1\n' >> Rx/B.lean
+  FAKE_DROP_ONCE="$olean" test_run build Rx.B
+  test_cmd_eq "LeanModule:Rx.B LeanModule:Rx.B" run_seq
+  test_cmd_eq "digest path" sent Rx.B Rx/A.olean
+  check_lines "$DW/D15.jsonl" --modules Rx.A,Rx.B --expect 'Rx.B:result=executed,exitCode=0'
+)
+
+# D16: an import's file whose output its service record lacks goes by path, in the same action: with the `olean`
+# output taken out of the record in Rx.A's trace, Rx.B, built again from the same source, takes Rx.A's `.olean` by
+# path, and its action has the key that it had with the digest, so the fake answers from its action cache
+row_D16() (
+  enter D16; logs D16-first
+  test_run build Rx.B
+  test_cmd_eq digest sent Rx.B Rx/A.olean
+  "$PYTHON" -c 'import json, sys
+p = sys.argv[1]; t = json.load(open(p)); del t["remote"]["outputs"]["olean"]; json.dump(t, open(p, "w"))' \
+    .lake/build/lib/lean/Rx/A.trace
+  rm -f .lake/build/lib/lean/Rx/B.* .lake/build/ir/Rx/B.*
+  logs D16
+  test_run build Rx.B
+  test_cmd_eq "LeanModule:Rx.B" run_seq
+  test_cmd_eq path sent Rx.B Rx/A.olean
+  test_cmd_eq "$(key_of "$DW/D16-first.fake.log" Rx.B)" key_of "$DW/D16.fake.log" Rx.B
+  check_lines "$DW/D16.jsonl" --modules Rx.A,Rx.B --expect 'Rx.B:result=cached'
+)
+
+run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16
