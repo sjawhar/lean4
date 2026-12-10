@@ -200,6 +200,46 @@ files_match "$W/facet-seed" "$W/setup-module" "${module_imports[@]}"
 held_only "$W/setup-module" M olean olean.server olean.private ir.sig ir
 held_only "$W/setup-module" P
 
+# With the usage cutoff on, a source sent by path leaves a result with no trace to name its
+# record, so lazy mode writes all of its outputs: a later command can import it.
+(
+  label=untraced-by-path
+  tree="$W/$label"
+  export LAKE_USAGE_CUTOFF=1 FAKE_INLINE_SOURCE_PATH=0 LAKE_CACHE_DIR="$tree-cache"
+  make_records "$tree"
+  printf '\n[[lean_lib]]\nname = "N"\n' >> "$tree/lakefile.toml"
+  printf 'module\npublic import M\n/-! A module-system importer of `M`. -/\npublic def n : Nat := m + 1\n' > "$tree/N.lean"
+  remote_build "$label" "$tree" M:elabArts N:elabArts
+  for mod in M N; do test_exp ! -e "$tree/.lake/build/lib/lean/$mod.trace"; done
+  cat > "$tree/Read.lean" <<'LEAN'
+module
+import all M
+import all N
+/-! An editor file whose imports have service results with no trace. -/
+example : m = 2 := rfl
+example : n = 3 := rfl
+LEAN
+  service_at "$label-env" "$tree" env lean Read.lean
+  test_cmd_eq '' requests "$label-env" run materialize
+  "$PYTHON" - "$W/$label.jsonl" "$tree" M N <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+log, tree, *modules = sys.argv[1:]
+lines = {row['target']: row for row in map(json.loads, Path(log).read_text().splitlines()) if row['kind'] == 'lean'}
+for mod in modules:
+    outputs = lines[mod]['outputs'] or {}
+    assert {'olean.server', 'olean.private'} <= outputs.keys(), (mod, lines[mod])
+    for ext, want in outputs.items():
+        # Lake packs the cutoff records into the `.usepack`.
+        if ext in ('usage', 'resolved'):
+            continue
+        base = Path(tree) / '.lake/build' / ('ir' if ext in ('c', 'bc') else 'lib/lean')
+        data = (base / f"{mod.replace('.', '/')}.{ext}").read_bytes()
+        assert f'{hashlib.sha256(data).hexdigest()}/{len(data)}' == want, (mod, ext)
+PY
+)
+
 # The postponed IR compiler is local. It reads P's own olean and creates the IR and C outputs.
 clone_held postponed facet-held
 LAKE_REMOTE_EXEC_LAZY=0 service_at postponed-eager "$W/facet-seed" build +P:irArts

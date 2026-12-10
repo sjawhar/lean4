@@ -623,6 +623,8 @@ In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `
 
 With `LAKE_REMOTE_EXEC_LAZY=1`, Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads. The setting does not change trace hashes or action keys. Valid values have no effect outside service mode. Lake rejects invalid values even when no service is configured.
 
+With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, or whose inputs Lake could not trace again, has no saved trace, so Lake writes all of its outputs, as with `LAKE_REMOTE_EXEC_LAZY=0`.
+
 These commands fetch held files they need:
 
 * `lake build` and `lake query` fetch explicitly named module output files (`:olean`, `:olean.server`, `:olean.private`, `:ilean`, `:ir`, `:ir.sig`, `:c`, `:bc`, and `:ltar`). The archive facet fetches the files it packs. A target that returns only build metadata does not fetch those files.

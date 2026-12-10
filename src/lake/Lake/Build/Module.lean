@@ -3647,6 +3647,15 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     mod.checkSourceUnchanged presetup
     outcome.set (run.asError "materialize")
     let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes (verifyBlobs := s.cfg.lazy)
+    let arts ← if !(s.cfg.lazy && arts.untraced) then pure arts else do
+      -- No saved trace will name the record, so a later command could not fetch the held outputs.
+      unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
+          (some arts)) do
+        remoteUnavailable s outcome why pos (← remoteEpoch)
+          s!"the build service did not answer while fetching the untraced outputs of {mod.name}"
+      let fetched ← withBuildSlot do
+        mod.computeArtifacts presetup.isModule presetup.postponeCompile (some arts.olean.hash) (some record)
+      pure {fetched with untraced := true}
     return {arts, record, outcome := run, depTrace}
   finally
     if (← why.get).isNone then recordRemoteModule result.cached
