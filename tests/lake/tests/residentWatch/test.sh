@@ -47,7 +47,8 @@
 #   `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the workspace's root.
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths overflowCap overflowKernel gap rootGone rootRemade
-  buildDirLater cacheDirLater reload ancestorRetarget editDuringBuild ownWrites outputsFile rehash verbosityChange
+  buildDirLater cacheDirLater reload ancestorRetarget editDuringBuild ownWrites ownWritesCache ownWritesCacheNoRestore
+  hashKeptNoLink outputsFile rehash verbosityChange
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
@@ -1074,6 +1075,71 @@ case_ownWrites() {
   wmod W.A dirty named
   against_fresh --
   lw on 5 0 0
+}
+
+# ownWrites with the artifact cache on (the other cases run with it off), its restore on here and unset in
+# ownWritesCacheNoRestore: an edit of W.A, which W.B and W import, then a build that compiles them, then two no-change
+# builds. The second reuses each module that the edit's build compiled, and each build's result is a fresh Lake's,
+# whose Lake cache is a copy of its own (`against_fresh`), so that no link of a shared cache enters.
+case_ownWritesCache() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  steps_ownWritesCache
+}
+case_ownWritesCacheNoRestore() {
+  export LAKE_ARTIFACT_CACHE=true
+  unset LAKE_RESTORE_ARTIFACTS
+  steps_ownWritesCache
+}
+steps_ownWritesCache() {
+  enter plain
+  warm --
+  settle
+  put W/A.lean 'def a : Nat := 2\n'
+  against_fresh --
+  wmod W.A built named
+  wmod W.B built
+  wmod W built
+  against_fresh --
+  against_fresh --
+  wreused W.A W.B W
+}
+
+# An output that has its artifact's hash but that the cache cannot link: W.A's `.olean` replaced by a writable copy of
+# the same bytes, with each rename from a `.relink` path failing (cacheRelinkFails' FailRelink.c, preloaded before the
+# process starts), so that each check keeps the copy and makes it read-only. That mode change names W.A again, so the
+# process checks it at two builds; its `.hash` file keeps its identity (device, inode, size, modification and
+# status-change times) between the two checks, and the next build reuses W.A.
+case_hashKeptNoLink() {
+  local olean entry first second
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  if ! cc -shared -fPIC -o "$CASE_DIR/fail-relink.so" "$RESIDENT_TEST_DIR/../cacheRelinkFails/FailRelink.c"; then
+    echo "SKIP: residentWatch hashKeptNoLink: cc did not build the preload that refuses the link"
+    return 0
+  fi
+  export LD_PRELOAD=$CASE_DIR/fail-relink.so
+  warm --
+  settle
+  olean=$(olean W.A)
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$olean.hash").olean
+  test_exp -f "$entry"
+  cp "$olean" "$CASE_DIR/copy"
+  chmod 644 "$CASE_DIR/copy"
+  rm -f "$olean"
+  mv "$CASE_DIR/copy" "$olean"
+  against_fresh --
+  if [ "$(stat -c %i "$olean")" = "$(stat -c %i "$entry")" ]; then
+    echo "SKIP: residentWatch hashKeptNoLink: the preload did not refuse the link of $olean to its cache entry"
+    return 0
+  fi
+  wmod W.A dirty
+  first=$(stat -c '%d %i %s %y %z' "$olean.hash")
+  against_fresh --
+  wmod W.A dirty
+  second=$(stat -c '%d %i %s %y %z' "$olean.hash")
+  test_exp "$second" = "$first"
+  against_fresh --
+  wmod W.A reused
 }
 
 # A build with `-o`: `watch: options`, every module checked, and the file lists every module, as a fresh Lake's. The file
