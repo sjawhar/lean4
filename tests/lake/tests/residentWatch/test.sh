@@ -324,6 +324,17 @@ lw() {
   if [ -n "${4:-}" ] && [ "$4" != - ]; then wexp "client $p: targetModules" "$(rfield "$p" targetModules)" "$4"; fi
 }
 
+# show_build PID [OBJ]: client PID's `watch`, `newProcess`, `reloaded` and builder, each of its lines in the client log
+# (with `at`, the line's time in ms), and where given the `watch`, named paths and modules of its watch log object OBJ
+show_build() {
+  echo "client $1: watch $(rfield "$1" watch), newProcess $(rfield "$1" newProcess), reloaded $(rfield "$1" reloaded)," \
+    "builder $(rfield "$1" builderPid); its client lines:"
+  jq -c --argjson p "$1" 'select(.clientPid == $p)' "$RLOG" 2>/dev/null || true
+  if [ -n "${2:-}" ]; then
+    echo "client $1: its watch log object: $(jq -c '{watch, named, namedCount, modules}' <<<"$2" 2>/dev/null)"
+  fi
+}
+
 # --- The watch log ---
 
 # wobj: WOBJ, the watch log's `build` object of the last build (`{}` where there is none), read once the process reads
@@ -926,7 +937,7 @@ case_ancestorRetarget() {
 case_editDuringBuild() {
   enter targets
   warm --
-  local before
+  local before held_obj
   before=$(sha256sum "$(olean T.M)" | cut -d' ' -f1)
   rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
   WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
@@ -943,10 +954,16 @@ case_editDuringBuild() {
   test_exp "$(sha256sum "$(olean T.M)" | cut -d' ' -f1)" = "$before"
   wtable
   wmod T.M reused
+  held_obj=$WOBJ
   against_fresh -- T
   wmod T.M dirty named
   # The watch's event names the source; a head that drops a build's events leaves it to rule 6's stat (`by: stat`)
   wnamed "$TREE/T/M.lean" watch
+  # On a failure, what started each build: a fallback's reason as `watch`, a new process or a reload
+  if [ ${#WFAILS[@]} -gt 0 ]; then
+    show_build "$held" "$held_obj"
+    show_build "$RB_PID" "$WOBJ"
+  fi
 }
 
 # during_hold COMMAND...: a build of `hold`, which waits once `T.M` is built; COMMAND runs while it waits, as another
@@ -1381,17 +1398,44 @@ case_linkAfterElab() {
 }
 
 # The C compiler's files change in place (a `cc` wrapper on PATH whose bytes change): a fallback, `watch: options`;
-# the native keys build as a fresh Lake builds them.
+# the native keys build as a fresh Lake builds them. With `LEAN_CC=cc` Lake adds no flags of its own compiler, so the
+# wrapper runs the compiler that Lake runs by default with the flags that Lake then adds (`LeanInstall.get`): the
+# sysroot's `clang` with `Lean.Compiler.FFI`'s internal C flags to a compile (`-c`) and its internal linker flags to a
+# link; else `$CC`, else `cc`.
 case_ccChange() {
   enter natives
-  local real
-  real=$(command -v cc) || fail "$CASE: no cc"
+  local sysroot real flags cflags='' ldflags='' body
+  sysroot=$("$LAKE" env printenv LEAN_SYSROOT)
+  if [ -x "$sysroot/bin/clang" ]; then
+    real=$sysroot/bin/clang
+    cat > "$CASE_DIR/ccflags.lean" <<'EOF'
+import Lean.Compiler.FFI
+open Lean.Compiler.FFI
+
+/-- The flags as words of `sh`, each quoted. -/
+def words (flags : Array String) : String :=
+  " ".intercalate (flags.toList.map fun f => "'" ++ f.replace "'" "'\\''" ++ "'")
+
+def main (args : List String) : IO Unit := do
+  let sysroot : System.FilePath := args.headD ""
+  IO.println (words (getInternalCFlags sysroot))
+  IO.println (words (getInternalLinkerFlags sysroot))
+EOF
+    flags=$("$LAKE" env lean --run "$CASE_DIR/ccflags.lean" "$sysroot") || fail "$CASE: no internal flags of $real"
+    cflags=$(sed -n 1p <<<"$flags")
+    ldflags=$(sed -n 2p <<<"$flags")
+  else
+    real=$(command -v "${CC:-cc}") || fail "$CASE: no C compiler ${CC:-cc}"
+  fi
+  echo "ccChange: the wrapper runs $real, with $cflags to a compile and $ldflags to a link"
+  body=$(printf 'for a in "$@"; do [ "$a" != -c ] || exec %s "$@" %s; done\nexec %s "$@" %s' \
+    "'$real'" "$cflags" "'$real'" "$ldflags")
   mkdir -p "$CASE_DIR/ccbin"
-  printf '#!/bin/sh\n# 1\nexec %s "$@"\n' "$real" > "$CASE_DIR/ccbin/cc"
+  printf '#!/bin/sh\n# 1\n%s\n' "$body" > "$CASE_DIR/ccbin/cc"
   chmod +x "$CASE_DIR/ccbin/cc"
   export PATH="$CASE_DIR/ccbin:$PATH" LEAN_CC=cc
   warm --
-  printf '#!/bin/sh\n# 2\nexec %s "$@"\n' "$real" > "$CASE_DIR/ccbin/cc"
+  printf '#!/bin/sh\n# 2\n%s\n' "$body" > "$CASE_DIR/ccbin/cc"
   against_fresh --
   lw options 0
 }
