@@ -29,10 +29,11 @@ import Init.While
 /-! # The resident process's watch of its workspace (S12)
 
 The watch is Linux's inotify, through bindings whose C text the compiler writes into this module's own C file (Lake
-links no C file of its own): `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `read` and `close`. Each text
-declares its libc function with a block-scope `extern` prototype inside a GNU statement expression, between the
-preprocessor lines `%:if defined(__linux__)` and `%:else` (`%:` is the C digraph of `#`, which an extern text reads as
-an argument reference); elsewhere it gives `-1`, and the watch is `unavailable`.
+links no C file of its own): `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `read` and `close`, and the
+walk's listing `readDirTyped` (`getdents64`), which gives each entry's type, so that the walk calls `lstat` only on an
+entry whose type it does not give. Each text declares its libc function with a block-scope `extern` prototype inside a
+GNU statement expression, between the preprocessor lines `%:if defined(__linux__)` and `%:else` (`%:` is the C digraph
+of `#`, which an extern text reads as an argument reference); elsewhere it gives `-1`, and the watch is `unavailable`.
 
 After each load the process adds one watch for each directory under the covered roots (`coveredRoots`): each library's
 source roots (less subdirectories whose names start with `.`), each package's build and output directories, and the
@@ -74,6 +75,13 @@ def watchMask : UInt32 :=
 /-- `errno` values of Linux that the watch tells apart. -/
 def ENOENT : UInt32 := 2
 def EAGAIN : UInt32 := 11
+def ENOSYS : UInt32 := 38
+
+/-- The `d_type` values (`<dirent.h>`) that the walk tells apart; it takes every other type as a regular file's. -/
+def DT_UNKNOWN : UInt8 := 0
+def DT_DIR : UInt8 := 4
+def DT_REG : UInt8 := 8
+def DT_LNK : UInt8 := 10
 
 /-- `inotify_init1(flags)`: the descriptor, or the negated `errno` (two's complement); `-1` off Linux. A `BaseIO`
 extern takes no world and gives its value itself. -/
@@ -139,6 +147,63 @@ opaque inotifyRead (fd : UInt32) (cap : USize) : BaseIO (UInt32 × ByteArray)
   lean_box(0);
 })"]
 opaque inotifyClose (fd : UInt32) : BaseIO Unit
+
+/-- The entries of `dir` with the `d_type` of each (`DT_UNKNOWN` 0, `DT_FIFO` 1, `DT_CHR` 2, `DT_DIR` 4, `DT_BLK` 6,
+`DT_REG` 8, `DT_LNK` 10, `DT_SOCK` 12), less `.` and `..`, and `errno` (0 where the listing succeeded; no entries where
+it failed). It reads `getdents64` records (`u64 d_ino; s64 d_off; u16 d_reclen; u8 d_type; char d_name[]` on every
+architecture) from a descriptor that `open` gives with `opendir`'s flags (`O_RDONLY | O_NONBLOCK | O_DIRECTORY |
+O_CLOEXEC`). `ENOSYS` (38) off Linux and on an architecture other than x86-64, AArch64 and RISC-V. -/
+@[extern c inline "({
+%:if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
+%:if defined(__x86_64__)
+  long nr_ = 217; int odir_ = 0x10000;
+%:elif defined(__aarch64__)
+  long nr_ = 61; int odir_ = 0x4000;
+%:else
+  long nr_ = 61; int odir_ = 0x10000;
+%:endif
+  extern int open(const char *, int, ...); extern int close(int); extern long syscall(long, ...);
+  extern void *malloc(unsigned long); extern void free(void *); extern int *__errno_location(void);
+  lean_object * a_ = lean_mk_empty_array();
+  uint32_t e_ = 0;
+  int fd_ = open(lean_string_cstr(#1), odir_ | 0x800 | 0x80000);
+  if (fd_ < 0) {
+    e_ = (uint32_t)*__errno_location();
+  } else {
+    unsigned long cap_ = 32768;
+    char * b_ = malloc(cap_);
+    if (!b_) e_ = 12;
+    while (b_) {
+      long n_ = syscall(nr_, (long)fd_, (long)b_, (long)cap_);
+      if (n_ <= 0) {
+        if (n_ < 0) e_ = (uint32_t)*__errno_location();
+        break;
+      }
+      for (long i_ = 0; i_ < n_; ) {
+        const char * d_ = b_ + i_;
+        const char * nm_ = d_ + 19;
+        i_ += *(const unsigned short *)(d_ + 16);
+        if (nm_[0] == '.' && (nm_[1] == 0 || (nm_[1] == '.' && nm_[2] == 0))) continue;
+        lean_object * p_ = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(p_, 0, lean_mk_string(nm_));
+        lean_ctor_set(p_, 1, lean_box(*(const unsigned char *)(d_ + 18)));
+        a_ = lean_array_push(a_, p_);
+      }
+    }
+    free(b_);
+    close(fd_);
+  }
+  if (e_ != 0) { lean_dec_ref(a_); a_ = lean_mk_empty_array(); }
+%:else
+  lean_object * a_ = lean_mk_empty_array();
+  uint32_t e_ = 38;
+%:endif
+  lean_object * r_ = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(r_, 0, lean_box_uint32(e_));
+  lean_ctor_set(r_, 1, a_);
+  r_;
+})"]
+public opaque readDirTyped (dir : @& String) : BaseIO (UInt32 × Array (String × UInt8))
 
 /-- A call's result: its value, or the `errno` of its failure. -/
 def callResult (r : UInt32) : Except UInt32 UInt32 :=
@@ -529,10 +594,22 @@ public structure Drained where
   fallback : Bool := false
   deriving Inhabited
 
+/-- The entries of `dir` with their types (`readDirTyped`), each `DT_UNKNOWN` with `noDtype`; where the binding gives
+`ENOSYS`, `readDir`'s entries, each `DT_UNKNOWN`. None where the listing failed. -/
+def listTyped (dir : FilePath) (noDtype : Bool) : BaseIO (Option (Array (String × UInt8))) := do
+  let (e, entries) ← readDirTyped dir.toString
+  if e == ENOSYS then
+    let .ok entries ← dir.readDir.toBaseIO | return none
+    return some (entries.map fun d => (d.fileName, DT_UNKNOWN))
+  if e != 0 then return none
+  return some (if noDtype then entries.map fun (name, _) => (name, DT_UNKNOWN) else entries)
+
 /-- Adds the watches of `dir` and of each directory under it (none whose name starts with `.` under a source root),
 recording each symbolic link it meets and each directory whose addition failed in a way that loses events (`failed`);
 with `collect`, gives the files and directories it listed, which a caller that adds a new directory takes as created;
 `false` where an addition failed in a way that loses events (`gap`). A directory that is gone (`ENOENT`) adds nothing.
+Each entry's type is the listing's (`listTyped`); only an entry whose type it does not give is read with `lstat`
+(`walkLstats`).
 -/
 partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
     BaseIO (WatchState × Array (FilePath × Bool) × Bool) := do
@@ -543,27 +620,33 @@ partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
   | .ok wd =>
     let mut s := {s with wds := s.wds.insert wd (dir, source), dirWds := s.dirWds.insert dir.toString wd,
                          failed := s.failed.erase dir.toString}
-    let .ok entries ← dir.readDir.toBaseIO | return (s, #[], true)
+    let some entries ← listTyped dir s.noDtype | return (s, #[], true)
     let mut listed : Array (FilePath × Bool) := #[]
     let mut ok := true
     let mut lstats := 0
     -- In name order: where an addition fails (`ENOSPC`), the order decides which directories have a watch
-    for e in entries.qsort (·.fileName < ·.fileName) do
-      let p := lexNorm e.path
-      lstats := lstats + 1
-      let .ok md ← p.symlinkMetadata.toBaseIO | continue
-      match md.type with
-      | .symlink =>
+    for (name, t) in entries.qsort (·.1 < ·.1) do
+      let mut t := t
+      if t == DT_UNKNOWN then
+        lstats := lstats + 1
+        let .ok md ← (dir / name).symlinkMetadata.toBaseIO | continue
+        t := match md.type with
+          | .symlink => DT_LNK
+          | .dir => DT_DIR
+          | _ => DT_REG
+      if t == DT_LNK then
+        let p := lexNorm (dir / name)
         s := {s with links := s.links.insert p.toString}
         if collect then listed := listed.push (p, false)
-      | .dir =>
+      else if t == DT_DIR then
+        let p := lexNorm (dir / name)
         if collect then listed := listed.push (p, true)
-        if source && e.fileName.startsWith "." then continue
+        if source && name.startsWith "." then continue
         let (s', more, ok') ← addTree s p source collect
         s := s'
         if collect then listed := listed ++ more
         ok := ok && ok'
-      | _ => if collect then listed := listed.push (p, false)
+      else if collect then listed := listed.push (lexNorm (dir / name), false)
     return ({s with walkLstats := s.walkLstats + lstats}, listed, ok)
 
 /-- Whether the walk's listing is to report `DT_UNKNOWN` for every entry, as on a filesystem whose listing gives no
