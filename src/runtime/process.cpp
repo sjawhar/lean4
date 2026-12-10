@@ -497,6 +497,14 @@ static obj_res mk_child(optional<pipe> const & stdin_pipe, optional<pipe> const 
     return lean_io_result_mk_ok(r.steal());
 }
 
+/* Whether the child's `PATH` may differ from the parent's. */
+static bool changes_path(array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env, bool inherit_env) {
+    if (!inherit_env) return true;
+    for (auto & entry : env)
+        if (strcmp(entry.fst().data(), "PATH") == 0) return true;
+    return false;
+}
+
 /*
 Spawn with `posix_spawnp` (glibc: `clone(CLONE_VM|CLONE_VFORK)`) instead of `fork`.
 
@@ -505,13 +513,16 @@ of the parent that page-faults meanwhile waits for (or spins on) that lock. For 
 parent such as `lake`, which spawns one `lean` per module, that dominates the parent's own CPU time and stalls
 its other threads; `posix_spawn` copies nothing.
 
-Returns `false` (nothing spawned) when this path is unavailable, i.e. a `cwd` was requested but
-`posix_spawn_file_actions_addchdir_np` is not provided by the C library; the caller then forks.
+Returns `false` (nothing spawned) when the caller must fork instead:
+- a `cwd` was requested but `posix_spawn_file_actions_addchdir_np` is not provided by the C library;
+- the command has no `/` and the child's `PATH` may differ from the parent's, which `posix_spawnp` searches;
+- the start failed with `ENOEXEC`, where `execvp` runs the file through `/bin/sh` and `posix_spawnp` does not.
 */
 static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_mode, stdio stderr_mode,
   option_ref<string_ref> const & cwd, array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env,
   bool inherit_env, bool do_setsid, obj_res & result) {
     if (cwd && !get_posix_spawn_addchdir()) return false;
+    if (!strchr(pargs[0], '/') && changes_path(env, inherit_env)) return false;
 
     auto stdin_pipe  = setup_stdio(stdin_mode);
     auto stdout_pipe = setup_stdio(stdout_mode);
@@ -545,6 +556,7 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
         if (stdin_pipe)  { close(stdin_pipe->m_read_fd);  close(stdin_pipe->m_write_fd); }
         if (stdout_pipe) { close(stdout_pipe->m_read_fd); close(stdout_pipe->m_write_fd); }
         if (stderr_pipe) { close(stderr_pipe->m_read_fd); close(stderr_pipe->m_write_fd); }
+        if (rc == ENOEXEC) return false;
         throw rc;
     }
     result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
