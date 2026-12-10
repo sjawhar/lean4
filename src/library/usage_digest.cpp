@@ -1209,8 +1209,7 @@ public:
 /* A per-thread, direct-mapped cache of objects, each held by a reference so that no other object can take a cached
 address: a hit is the same object, found by one pointer compare. Its users store only a name the same thread's set
 already holds, which no set ever drops, or an extension whose `g_digested` answer is final, so a hit skips only work
-whose outcome is known, and a first sighting still takes the path to the process-wide set. Storing takes a reference
-to the new occupant and releases the evicted one; the destructor, run at thread exit, releases all. */
+whose outcome is known, and a first sighting still takes the path to the process-wide set. */
 class ptr_cache {
     static constexpr unsigned bits = 10;
     object * m_slots[size_t(1) << bits] = {};
@@ -1229,21 +1228,29 @@ public:
     }
 };
 
-struct resolved_reads {
+struct cached_names {
     resolved_set names;
     ptr_cache    cache;
+    /* As `names.insert(n)`, but a hit in `cache` skips the probe. */
+    bool insert(b_obj_arg n) {
+        if (cache.contains(n)) return false;
+        bool added = names.insert(n);
+        cache.store(n);
+        return added;
+    }
 };
 }
 
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
-the names it has seen, so a repeated lookup costs one probe of a set only that thread touches; a name's first sighting
-in a thread goes to the process-wide set, which keeps it marked multi-threaded. */
+the names it has seen behind a `ptr_cache` of the name objects it saw, so a repeated lookup costs one pointer compare,
+or one probe of a set only that thread touches; a name's first sighting in a thread goes to the process-wide set, which
+keeps it marked multi-threaded. */
 static atomic<bool> g_resolved_on(false);
 static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.
 static resolved_set * g_resolved = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(resolved_reads, get_seen_resolved);
+MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_resolved);
 
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
     g_resolved_on.store(true);
@@ -1252,13 +1259,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
-    resolved_reads & seen = get_seen_resolved();
-    if (seen.cache.contains(n)) return x;
-    if (seen.names.insert(n)) {
-        lock_guard<mutex> lock(g_resolved_mutex);
-        if (g_resolved->insert(n)) lean_mark_mt(n);
-    }
-    seen.cache.store(n);
+    if (!get_seen_resolved().insert(n)) return x;
+    lock_guard<mutex> lock(g_resolved_mutex);
+    if (g_resolved->insert(n)) lean_mark_mt(n);
     return x;
 }
 
@@ -1289,11 +1292,7 @@ static atomic<bool> g_digested_ready(false);
 static resolved_set * g_entry_extensions = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index; set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
-struct found_reads {
-    resolved_set names;
-    ptr_cache    cache;
-};
-MK_THREAD_LOCAL_GET_DEF(found_reads, get_seen_found);
+MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
 struct digested_answers {
     ptr_cache yes, no;
 };
@@ -1408,11 +1407,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
-    found_reads & seen = get_seen_found();
-    if (seen.cache.contains(n)) return x;
-    bool added = seen.names.insert(n);
-    seen.cache.store(n);
-    if (!added) return x;
+    if (!get_seen_found().insert(n)) return x;
     lean_usage_note_resolved(n, box(0));
     note_all(*g_found, n);
     return x;
