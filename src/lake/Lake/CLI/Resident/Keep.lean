@@ -16,6 +16,7 @@ public import Lake.Build.RemoteStats
 import Lake.Build.Module
 import Lake.Build.CcIdentity
 import Lake.Build.ModuleTimes
+import Lake.Build.StampStore
 import Lake.Build.Infos
 import Lake.Build.Facets
 import Lake.Config.ExternLib
@@ -46,9 +47,11 @@ file that a job checks.
   package, an executable or an extern library) that the build ran fills in the rows of `keepRows` against the store as
   the build left it, and stores the units its rows fetch (packed as indices), its seed reasons, its source's identity,
   its `linked` mark (with rule 9's read of the link records) and its service mark, and the records of its keys.
-- **The start of a build** (`Reuse.begin`): the drain, the watch's roots, a fallback (`first`, `reload`, `overflow`,
-  `unplaced`, `gap`, `options`) that drops the kept results; else the `lstat` of each kept module's source, the seeds,
-  the dirty units by the stored edges, and the store as the kept store less the keys of the dirty units.
+- **The start of a build** (`Reuse.begin`): the drain, the watch's roots, the identity of each package's stamp files as
+  the build read them, a fallback (`first`, `reload`, `overflow`, `unplaced`, `gap`, `options`) that drops the kept
+  results; else the `lstat` of each kept module's source, each kept module of a package whose stamp file something
+  other than this process wrote, the `modules` key of each library of the glob fallback, the seeds, the dirty units by
+  the stored edges, and the store as the kept store less the keys of the dirty units.
 - **At the first store hit of a clean key** (`storeHook`): a drain, which takes out of the store the keys that the build
   has not reached of each unit that it names and of each unit above it, then the registration walk: from that key,
   through the filled-in rows, each kept key that it reaches for the first time in the build gets its kept registered
@@ -820,6 +823,23 @@ def SrcId.ofMetadata (m : IO.FS.Metadata) : SrcId :=
 def SrcId.same (a b : SrcId) : Bool :=
   a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime
 
+/-- The stamp files' baseline (rule 6): for each stamp file of the workspace's packages (`source.stamps`,
+`outputs.stamps`), as `lexNorm` gives it, the identity that the kept results agree with, as an `lstat` found it: no
+file, a regular file, or `unknown` (a failed `lstat` or read, or a file of another kind, which a read follows), which
+agrees with nothing. -/
+public structure StampBaseline where
+  ids : Std.HashMap FilePath StampStat := {}
+  /-- The files that a write of this build could not advance (`Reuse.stampWritten`), which no later write of it does. -/
+  held : Std.HashSet FilePath := {}
+  /-- The observation of this build's stamp files before their reads (`Reuse.observeStamps`), which its start adopts. -/
+  observed : Array (FilePath × StampStat) := #[]
+
+/-- What a baseline keeps of the `lstat` `s`: a file of another kind than a regular file is `unknown`, since a read
+through it reads another file than the one whose identity the `lstat` gives. -/
+def trustedStamp : StampStat → StampStat
+  | .found md => if md.type == .file then .found md else .unknown
+  | s => s
+
 /-- The records of a key: its registered jobs as the monitor held them, and what its jobs wrote for the build's end. -/
 public structure KeyRecs where
   jobs : List OpaqueJob := []
@@ -1319,6 +1339,8 @@ public structure Reuse where
   /-- The fallback reason of the next build that a load gave (`first`, `reload`). -/
   pending : IO.Ref (Option String)
   loads : IO.Ref Nat
+  /-- The stamp files' baseline, which only a new load clears (`beforeLoad`). -/
+  stamps : Std.Mutex StampBaseline
   cpus : Nat
 
 /-- The reuse of a process whose settings are `settings`: its watch where it is on and available. -/
@@ -1329,7 +1351,7 @@ public def Reuse.new (settings : Settings) : BaseIO Reuse := do
       | none => pure (none, "unavailable")
     else pure (none, "off")
   return {watch?, state, kept := ← IO.mkRef none, build := ← IO.mkRef none, pending := ← IO.mkRef none,
-          loads := ← IO.mkRef 0, cpus := ← cpuCount}
+          loads := ← IO.mkRef 0, stamps := ← Std.Mutex.new {}, cpus := ← cpuCount}
 
 /-- Whether the process keeps results between builds. -/
 public def Reuse.active (r : Reuse) : Bool := r.watch?.isSome
@@ -1349,10 +1371,12 @@ public def Reuse.onLoad (r : Reuse) (ws : Workspace) : BaseIO Unit := do
   w.setup ws
 
 /-- A load that starts: the kept results, which hold the old workspace's objects, are dropped, so that a load that
-fails leaves none, and the next build is a fallback (`reload`, unless `onLoad` gives `first`). -/
+fails leaves none, and the next build is a fallback (`reload`, unless `onLoad` gives `first`); the stamp files' baseline
+starts again from the next build's observation. -/
 public def Reuse.beforeLoad (r : Reuse) : BaseIO Unit := do
   unless r.active do return
   r.kept.set none
+  r.stamps.atomically (set ({} : StampBaseline))
   if (← r.pending.get).isNone then r.pending.set (some "reload")
 
 /-- The context of the watch's placement now: over the kept results, else the workspace alone. -/
@@ -1414,10 +1438,13 @@ def setRecordHooks (r? : Option BuildRecs) : BaseIO Unit := do
   outputStatHook.set <| r?.map fun r key hashes linked => r.outputs.atomically (addTo key (hashes, linked))
   serviceHook.set <| r?.map fun r key => r.service.atomically (modify (key :: ·))
 
-/-- Unsets the hooks of the start of a build, of its store and of its records, as in a new process. -/
+/-- Unsets the hooks of the start of a build, of its store, of its stamp files and of its records, as in a new
+process. -/
 public def resetKeepHooks : BaseIO Unit := do
   buildStartHook.set none
   storeHook.set none
+  stampOpenHook.set none
+  stampWriteHook.set none
   setRecordHooks none
 
 /-- The hook at the build store of build `b` (`storeHook`). A hit of a kept key that the build has not reached drains
@@ -1463,11 +1490,27 @@ def namedSources (k : Kept) : BaseIO (Array (Nat × FilePath × Bool)) := do
     | none => return some (i, p, false)
   return found.flatten
 
-/-- The directories that the globs of `lib` walk (`Glob.forEachModuleIn`), as `lexNorm` gives them. -/
-def globDirs (lib : LeanLib) : Array String :=
-  lib.config.globs.filterMap fun
-    | .one _ => none
-    | .submodules n | .andSubmodules n => some (lexNorm (Lean.modToFilePath lib.srcDir n "")).toString
+/-- The observation of a build's stamp files before `openStamps` schedules their reads (`stampOpenHook`): one `lstat`
+of each package's `source.stamps` and `outputs.stamps`, which the build's start adopts (`Reuse.begin`). -/
+def Reuse.observeStamps (r : Reuse) (ws : Workspace) : BaseIO Unit := do
+  let mut observed : Array (FilePath × StampStat) := #[]
+  for pkg in ws.packages do
+    for f in #[pkg.sourceStampFile, pkg.outputsStampFile] do
+      observed := observed.push (f, trustedStamp (← StampStat.of f))
+  r.stamps.atomically (modify fun s => {s with observed})
+
+/-- This process's write of a stamp file (`stampWriteHook`): the identity after it becomes the baseline only where the
+write is this process's alone (`own`), the identity before it is the baseline, and no earlier write of this build failed
+to advance it; else no later write of this build advances it, so that the next build's start names the package. -/
+def Reuse.stampWritten (r : Reuse) (file : FilePath) (own : Option (StampStat × IO.FS.Metadata)) : BaseIO Unit :=
+  r.stamps.atomically <| modify fun s =>
+    let f := lexNorm file
+    match own with
+    | some (before, after) =>
+      if !s.held.contains f && (s.ids[f]?).any (·.same (trustedStamp before)) then
+        {s with ids := s.ids.insert f (trustedStamp (.found after))}
+      else {s with held := s.held.insert f}
+    | none => {s with held := s.held.insert f}
 
 /--
 The start of a build (`buildStartHook`, before the build's job starts): its drain, the watch's roots, its fallback, or
@@ -1503,6 +1546,26 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     if fallback?.isNone && k.native then
       cc? ← ccIdentity ws.lakeEnv.lean.cc
       if cc?.isNone || cc? != k.cc? then fallback? := some "options"
+  -- The stamp files (rule 6): the observation before this build's reads, against the baseline, which it replaces;
+  -- where the build's read of a file failed, the file's baseline is `unknown`
+  let observed ← r.stamps.atomically (return (← get).observed)
+  let mut stamps : Array (FilePath × StampStat × StampStat) := #[]
+  for (f, s) in observed do
+    let mut base := s
+    if let some t := ctx.stamps.files[f]? then
+      if (← IO.wait t).readError then base := .unknown
+    stamps := stamps.push (lexNorm f, s, base)
+  let stampsChanged ← r.stamps.atomically do
+    let old ← get
+    set ({ids := stamps.foldl (init := {}) fun m (f, _, base) => m.insert f base} : StampBaseline)
+    return stamps.filterMap fun (f, s, _) => if (old.ids[f]?).any (·.same s) then none else some f
+  -- The glob fallback, logged at each build: a library whose glob walks a directory below which rule 2 does not watch
+  -- the hidden entries (a source root, or a directory under a hidden one) has its `modules` key named at each start
+  let globFallbacks := ws.packages.foldl (init := (#[] : Array (LeanLib × String))) fun out pkg =>
+    pkg.leanLibs.foldl (init := out) fun out lib =>
+      (globWalks lib).foldl (init := out) fun out (d, fallback) => if fallback then out.push (lib, d) else out
+  let globLines := globFallbacks.map fun (lib, d) =>
+    Json.mkObj [("kind", "globFallback"), ("library", toJson lib.name.toString), ("dir", toJson d)]
   let moduleOwners ← IO.mkRef (none : Option (Std.HashMap String Nat))
   let new (fallback? : Option String) (start keptStore : BuildStore) (prev? : Option Kept) (named : Named) :
       BaseIO Build := do
@@ -1516,7 +1579,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let some k := prev? | do
     let b ← new fallback? {} {} none named
     r.build.set (some b)
-    appendWatchLog watchLog? #[Json.mkObj [("kind", "classes"), ("units", Json.arr #[])]]
+    appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr #[])]))
     setRecordHooks (some b.recs)
     storeHook.set (some (r.hookFor b))
     linkCarryCheck
@@ -1527,6 +1590,17 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let srcRead ← namedSources k
   for (_, p, _) in srcRead do
     named ← w.nameByStat named p.toString
+  -- Each stamp file that something other than this process wrote since the kept results: every kept module of its
+  -- package, whose check reads it
+  for f in stampsChanged do
+    let keys := k.units.filterMap fun u => do
+      guard (u.isModule && u.keys > 0)
+      let mod ← moduleOf? k.ws u.key
+      guard (lexNorm mod.pkg.sourceStampFile == f || lexNorm mod.pkg.outputsStampFile == f)
+      return u.key
+    named ← w.nameByStat named f.toString keys
+  for (lib, d) in globFallbacks do
+    named ← w.nameByStat named d #[.facet lib.key LeanLib.modulesFacet]
   let n := k.units.size
   let up := k.up
   let namedKeys := named.keys.toList.toArray
@@ -1559,7 +1633,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
         if throughLink (lexNorm mod.leanFile).toString then linkSeed := linkSeed.set! i true
       else if let (.lib lib, f) := resolve k.ws u.key then
         if f == LeanLib.modulesFacet then
-          if (globDirs lib).any fun d => throughLink d || links.any (·.startsWith (d ++ "/")) then
+          if (globWalks lib).any fun (d, _) => throughLink d || links.any (·.startsWith (d ++ "/")) then
             linkSeed := linkSeed.set! i true
   let linkSeedNow := linkSeed
   let isNamedNow := isNamed
@@ -1587,16 +1661,20 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   for key in namedNew do
     lines := lines.push (Json.mkObj [("key", toJson key.toString), ("classes", toJson #["named"])])
   storeRef.set storeNow
-  appendWatchLog watchLog? #[Json.mkObj [("kind", "classes"), ("units", Json.arr lines)]]
+  appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr lines)]))
   let b ← new none storeNow store (some k) named
   let b := {b with up, dirty, classes, namedNew}
   r.build.set (some b)
   setRecordHooks (some b.recs)
   storeHook.set (some (r.hookFor b))
 
-/-- Has the next build's start come through `Reuse.begin` (`Server.handling`). -/
+/-- Has the next build's start come through `Reuse.begin` (`Server.handling`), and its stamp files through
+`Reuse.observeStamps` and `Reuse.stampWritten`. -/
 public def Reuse.handling (r : Reuse) : BaseIO Unit := do
-  if r.active then buildStartHook.set (some r.begin)
+  if r.active then
+    buildStartHook.set (some r.begin)
+    stampOpenHook.set (some r.observeStamps)
+    stampWriteHook.set (some r.stampWritten)
 
 /-! ## A build's line (rule 7) -/
 

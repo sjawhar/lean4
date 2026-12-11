@@ -1063,11 +1063,19 @@ unset, the build starts from an empty store and the link record's check runs bef
 public builtin_initialize buildStartHook : IO.Ref (Option (IO.Ref BuildStore → BuildContext → BaseIO Unit)) ←
   IO.mkRef none
 
+/--
+Set by the resident process for its builds, unset outside it: `Workspace.startBuild` gives it each build's workspace
+before `openStamps` schedules the reads of its stamp files, so that the process observes each stamp file no later than
+the build reads it.
+-/
+public builtin_initialize stampOpenHook : IO.Ref (Option (Workspace → BaseIO Unit)) ← IO.mkRef none
+
 def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
 : BaseIO (Job α) := do
   -- Each caller ends the build with `writeStamps`
   startStampWrites
+  if let some observe ← stampOpenHook.get then observe bctx.workspace
   let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
   let observer? ← buildStoreObserver.get
   LinkRecord.beginLinkBuild bctx.workspace.lakeCache.dir bctx.workspace.root.dir

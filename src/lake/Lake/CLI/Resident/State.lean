@@ -89,6 +89,8 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.stampWriter, .kept "each build starts and ends its writer (`startStampWrites`, `writeStamps`); \
     its generation only grows"),
   (`Lake.stampWriting, bareLock),
+  (`Lake.stampOpenHook, .reset),
+  (`Lake.stampWriteHook, .reset),
   (`Lake.parsedUsages, .reset),
   (`Lake.dropFileLock, bareLock),
   (testRunnerInit, attrReg),
@@ -351,6 +353,8 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.lostBlobRuns, .writerOnly "the runs again of native actions whose output the service lost"),
   (`Lake.stampFiles, .start false "the stamp files, read again at each build's start"),
   (`Lake.stampPending, .writerOnly "the stamp changes of this build, which its end writes"),
+  (`Lake.stampOpenHook, hook),
+  (`Lake.stampWriteHook, hook),
   (`Lake.parsedUsages, usageCache),
   (`Lake.buildSlots, .untouched "the build slots of the jobs that run, which no result holds"),
   (`Lake.lentSlotWaits, .untouched "the waits for lent build slots, which no result holds"),
