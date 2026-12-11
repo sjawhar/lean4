@@ -86,6 +86,7 @@ row_S2() (
   pcheck --failure run:Rx.B probes=1 down runs=Rx.B:1
   lines --modules Rx.A,Rx.B,Rx.Sl --expect 'Rx.A:result=executed' \
     --expect 'Rx.B|Rx.Sl:result=local,action=null,outputs=null,exitCode=0'
+  test_cmd grep -xF "lake: retries: 0" "$D/out"
 )
 
 # S3: a request sent before the timer found the service again, which answers UNAVAILABLE after that: the service
@@ -112,6 +113,7 @@ row_S3() (
   pcheck --failure run:Rx.U resent=Rx.Sl
   lines --modules Rx.Sl,Rx.W,Rx.U --expect 'Rx.Sl|Rx.W:result=executed' --expect 'Rx.U:result=local'
   match_text "lake: remote: ok;" "$D/out"
+  test_cmd grep -xF "lake: retries: 1" "$D/out"
 )
 
 # S4: a probe that finds the service down leaves the modules local, and the next probe follows the schedule:

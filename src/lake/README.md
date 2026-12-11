@@ -767,15 +767,25 @@ These write no line:
 * the targets that stay on this machine (see [Native Code on the Service](#native-code-on-the-service))
 * the promotion of an input (the promoted target keeps its one line)
 
-At the end of the build, Lake prints a line of this form, unless `-q` (`--quiet`) is set:
+At the end of the build, unless `-q` (`--quiet`) is set, Lake prints the retry count before the completion or failure report:
 
 ```
-lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; other actions: <c> cached, <e> executed, <l> local; <r> retried
+lake: retries: <r>
+```
+
+After that report, Lake prints the summary:
+
+```
+lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; other actions: <c> cached, <e> executed, <l> local
 ```
 
 The first counts are for Lean modules. `<m>` is always 0: it stays only to keep the line's format. The other actions are the C objects and shared libraries of native actions. `cached` and `executed` count, once, each target whose action the service answered, from its cache or by running it for this build: a compile that failed there, an `OOM`, `TIMEOUT` or `DISK_LIMIT` answer (as `executed`), and a run whose outputs Lake could not write are included. They do not count another error answer of the service, a run whose output Lake rejected (`undeclared-output`), the run of a promotion, or a run whose outputs the service did not deliver because it stopped answering, when the fallback's build (`local`) or a later run of the same action (`wait`, and `fail` when the action starts again) replaces it: that build or run counts instead. Under `fail`, such a run counts when its undelivered outputs fail the target. `local` counts each target that the fallback built successfully on this machine. Lake does not count `local-cache` lines. `<state>` is `ok` (the service is in use), `unreachable`, `off: <reason>` (the service is refused or runs another Lean) or `idle` (no `hello` was sent).
 
-`<r> retried` counts, for Lean modules and other actions together, each time a job sent the requests of its action again because the service did not answer an earlier attempt: under `local` after a probe found the service again, under `wait` once the service answered again, and under `fail` after the new `hello` found the service (see [When the Service Does Not Answer](#when-the-service-does-not-answer)). One action sent three times counts 2. A `hello` that only asks whether the service answers is not counted, and neither is an attempt after which the job fails or builds on this machine without sending again. A build in which the service answered every request prints `0 retried`. This last field is new: the line used to end after the other actions' `<l> local`, so a program that reads the line must accept the added `; <r> retried`.
+`lake: retries: <r>` counts job restarts of build-service actions after an unavailable-service attempt, for Lean modules and other actions together. One job starting its action three times counts 2. Under `local` the job restarts after a probe found the service again; under `wait` once the service answered again; and under `fail` after the new `hello` found the service (see [When the Service Does Not Answer](#when-the-service-does-not-answer)).
+
+This is not a count of individual requests sent again. Promotions and lost-input recovery (`runRetryingLost`, `rerunLostBlob`) within one attempt do not count as job restarts. A `hello` that only asks whether the service answers does not count either. An attempt after which the job fails or builds on this machine without restarting its service action adds nothing. A build with no job restart prints `lake: retries: 0`.
+
+The retry line precedes the completion or failure report, so it adds no line between that report and the `lake: remote:` line. A program that needs the count reads the `lake: retries:` line from Lake's own output; wrappers can discard it. With `-q`, Lake prints neither line, and a missing retry line leaves the count unknown, not 0.
 
 ### Local Cache in Build-Service Mode
 

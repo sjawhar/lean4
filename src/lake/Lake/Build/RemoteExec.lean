@@ -1023,9 +1023,9 @@ Runs `build`, the build action of a service action, until its result is the job'
 `remoteUnavailable`, which notes why in the attempt that `build` gets, the job drops what the action logged and sends
 the request again: under `wait` once the service answers again (`awaitServiceAgain`); under `fail` once, after a new
 `hello` found the service answering (`remoteUnavailable` asked it; `remoteFailAttempts`); under `local` when a probe
-found the service again after the request was sent (the epoch moved). Each time it sends the request again, it counts
-one retry for the end-of-build line (`recordRemoteRetry`). Else it returns `none`, and the fallback `local` builds on
-this machine. Every other failure is the job's.
+found the service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local`
+builds on this machine. Every other failure is the job's. Each time the job restarts its action, it counts one retry
+on the `lake: retries:` line (`recordRemoteRetry`).
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
     (build : ServiceAttempt → JobM α) : JobM (Option α) := do
