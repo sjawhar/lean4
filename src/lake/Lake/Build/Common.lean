@@ -896,8 +896,9 @@ an entry it cannot accept without removing another process's local mapping.
       return some a
   unless remoteRead do return none
   -- A local mapping file that exists but cannot be used (it does not parse, or its artifacts are
-  -- gone) is replaced by the remote one, so that it does not hide the remote cache again
-  let hadLocal ← (cache.outputsFile pkg.cacheScope inputHash).pathExists
+  -- gone) is replaced by the remote one, so that it does not hide the remote cache again. A caller
+  -- that skipped the local mapping (`localRead := false`) refused a usable one, which stays.
+  let hadLocal ← if localRead then (cache.outputsFile pkg.cacheScope inputHash).pathExists else pure false
   let out? ← readRemoteOutputs? inputHash pkg target srcHash? (replace := hadLocal)
   -- The read gave this job's worker up and may have taken seconds, in which another job's
   -- failure can have ended the build (`--fail-fast`)

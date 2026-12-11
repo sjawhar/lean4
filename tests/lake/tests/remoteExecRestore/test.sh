@@ -106,6 +106,8 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     make_chain "$W/unset-base-$s"
     LAKE="$BASE_LAKE" LAKE_CACHE_DIR="$W/unset-base-$s.cache" FAKE_CAS="$W/unset-base-$s.cas" \
       remote_build "unset-base-$s" "$W/unset-base-$s" T.B
+    # The base Lake has #24's usage cutoff in service mode, which an older Lake's summary lacks
+    match_text "lake: usage cutoff: $([ "$cutoff" = 1 ] && echo on || echo off)" "$W/unset-base-$s.out"
     test_cmd diff <(fake_methods "unset-base-$s" | sort) <(fake_methods "unset-$s" | sort)
     test_cmd diff <(sort "$W/unset-base-$s.requests.actions") <(sort "$W/unset-$s.requests.actions")
     test_cmd diff <(remote_results "unset-base-$s") <(remote_results "unset-$s")

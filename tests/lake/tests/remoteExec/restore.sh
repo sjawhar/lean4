@@ -52,9 +52,15 @@ line_result() {
 use_base_lake() {
   BASE_LAKE=${RESTORE_BASE_LAKE:-}
   if [ -z "$BASE_LAKE" ] && [ -n "${RESTORE_BASE_LAKE_ARCHIVE:-}" ]; then
-    mkdir -p "$W/base-toolchain"
+    mkdir -p "$W/base-toolchain" "$W/base-stage"
     cp -as "$(lean --print-prefix)/." "$W/base-toolchain/"
-    zstd -dc "$RESTORE_BASE_LAKE_ARCHIVE" | tar -x -C "$W/base-toolchain"
+    zstd -dc "$RESTORE_BASE_LAKE_ARCHIVE" | tar -x -C "$W/base-stage"
+    # Each file of the archive replaces the link to the toolchain's file, never writing through it
+    cp -a --remove-destination "$W/base-stage/." "$W/base-toolchain/"
+    for f in bin/lake lib/libLake_shared.so lib/lean/libLake_shared.so; do
+      test_exp ! -L "$W/base-toolchain/$f"
+      test_cmd cmp "$W/base-stage/$f" "$W/base-toolchain/$f"
+    done
     BASE_LAKE="$W/base-toolchain/bin/lake"
   fi
   if [ -n "$BASE_LAKE" ]; then
