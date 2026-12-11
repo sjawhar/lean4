@@ -1,15 +1,16 @@
 # The `session` group of test.sh, which sources it: the fallback `fail` when the build's session with the service
-# fails, rows F1-F6. Under `fail`, a request that the service did not answer, or a decision `.unreachable` that a job
+# fails, rows F1-F7. Under `fail`, a request that the service did not answer, or a decision `.unreachable` that a job
 # finds, fails the job only once a new `hello`, answered after the job started, finds the service not answering too
 # (`recheckService`, on a bridge of its own, 1 s after the failure); when that `hello` finds the service, the job sends
-# its request once more. So a killed bridge (F1), a simulated upload-timeout reply (F6), or a request that a session
+# its request once more. So a killed bridge (F1 and the single-in-flight F7), a simulated upload-timeout reply (F6), or a request that a session
 # could not get answered (F2) does not fail the rest of the build; a request that is never answered is sent
 # twice in all (F3); a service that is gone for good fails the module with its request's error after the 1 s wait
 # and new `hello` find the service down, with no second action request or local compile (F4); and a new `hello` that
 # finds another Lean fails as a mismatch (F5). Each row builds in a directory of
 # its own under $WORK/session, with its own service and Lake cache (`enter`), fake log and LAKE_REMOTE_EXEC_LOG
 # (`logs`), and Lake's output in $WORK/session/<row>.out. The fake log names the fake process that got each line
-# (`pid`), so that a row tells the bridges apart.
+# (`pid`), so that a row tells the bridges apart. Each row also checks the end-of-build line's `<r> retried`: how many
+# times Lake sent an action's requests again, which the row's faults fix exactly.
 
 SW=$GW
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
@@ -115,6 +116,8 @@ row_F1() (
   finish_lake
   test_exp "$RC" = 0
   match_text "lake: remote: ok; 0 cached (0 from manifest), 6 executed, 0 local;" "$SW/F1.out"
+  # The two killed runs are each sent once more: two retries
+  match_text "local; other actions: 0 cached, 0 executed, 0 local; 2 retried" "$SW/F1.out"
   no_match_text "did not answer" "$SW/F1.out"
   test_cmd "$PYTHON" -c "$SESSION_PY"'
 es = lines(); k = int(sys.argv[1]); rs = runs(es)
@@ -159,6 +162,8 @@ row_F6() (
   finish_lake
   test_exp "$RC" = 0
   match_text "lake: remote: ok; 0 cached (0 from manifest), 6 executed, 0 local;" "$SW/F6.out"
+  # Rx.A's run is sent once more: one retry
+  match_text "local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$SW/F6.out"
   no_match_text "did not answer" "$SW/F6.out"
   test_cmd "$PYTHON" -c "$SESSION_PY"'
 es = lines(); rs = runs(es)
@@ -199,6 +204,8 @@ row_F2() (
   match_text "the build service's run of Rx.B failed: Rx.B: the service did not answer" "$SW/F2.out"
   no_match_text "error: build service at grpc://fake:1 did not answer" "$SW/F2.out"
   match_text "lake: remote: ok; 0 cached (0 from manifest), 3 executed, 0 local;" "$SW/F2.out"
+  # Rx.B is sent once more; Rx.M's request after its new `hello` is its first: one retry
+  match_text "local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$SW/F2.out"
   test_exp -e .lake/build/lib/lean/Rq/N.olean
   test_cmd "$PYTHON" -c "$SESSION_PY"'
 es = lines()
@@ -222,6 +229,8 @@ row_F3() (
   test_exp "$RC" = 75
   match_text "the build service's run of Rx.B failed: Rx.B: the service did not answer" "$SW/F3.out"
   match_text "lake: remote: unreachable; 0 cached (0 from manifest), 2 executed, 0 local;" "$SW/F3.out"
+  # Rx.B is sent once more, and not after its second request fails: one retry
+  match_text "local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$SW/F3.out"
   test_exp ! -e .lake/build/lib/lean/Rx/B.olean
   test_cmd "$PYTHON" -c "$SESSION_PY"'
 es = lines(); rs = runs(es)
@@ -251,6 +260,8 @@ row_F4() (
   test_exp "$RC" = 75
   match_text "the build service's run of Rx.B failed: fake: the service is down" "$SW/F4.out"
   match_text "lake: remote: unreachable; 0 cached (0 from manifest), 1 executed, 0 local;" "$SW/F4.out"
+  # The new `hello` found the service down, so nothing is sent again: no retry
+  match_text "local; other actions: 0 cached, 0 executed, 0 local; 0 retried" "$SW/F4.out"
   test_exp ! -e .lake/build/lib/lean/Rx/B.olean
   test_cmd "$PYTHON" -c "$SESSION_PY"'
 es = lines()
@@ -273,9 +284,44 @@ row_F5() (
   match_text "runs Lean 0000000000000000000000000000000000000000, but this Lake uses Lean" "$SW/F5.out"
   match_text "lake: remote: off: build service at grpc://fake:1 runs Lean 0000000000000000000000000000000000000000" \
     "$SW/F5.out"
+  match_text "; 0 cached (0 from manifest), 0 executed, 0 local; other actions: 0 cached, 0 executed, 0 local; 0 retried" \
+    "$SW/F5.out"
   test_cmd_eq 0 count_method run
   test_cmd_eq 2 count_method hello
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx.A --expect 'Rx.A:result=error,code=toolchain-mismatch'
 )
 
-run_rows F1 F2 F3 F4 F5 F6
+# F7: one action is in flight when its bridge is killed. Rq.N cannot start until Rx.A's request
+# has been sent again, so the whole build has exactly one retry and later work uses the new connection.
+row_F7() (
+  local killed
+  enter F7; logs F7
+  slow_pkg '/-! An independent module released after the single bridge-kill retry. -/\n\ndef n := 1\n'
+  rm -f "$SW/F7.bar.ready" "$SW/F7.bar.go" "$SW/F7.go"
+  SESSION_GO="$SW/F7.go" FAKE_INPUT_BARRIER="$SW/F7.bar" start_lake "$SW/F7.out" Rx.A Rq.N
+  trap 'touch "$SW/F7.bar.go" "$SW/F7.go"; kill "$LAKE_PID" 2> /dev/null || true' EXIT
+  await test -e "$SW/F7.bar.ready"
+  test_cmd_eq 1 count_method run
+  killed=$(first_run_pid)
+  kill -9 "$killed"
+  touch "$SW/F7.bar.go"
+  sent_again() { [ "$(runs_of Rx.A)" -ge 2 ] || grep -qF "the build service's run of" "$SW/F7.out"; }
+  await sent_again
+  touch "$SW/F7.go"
+  finish_lake
+  test_exp "$RC" = 0
+  match_text "lake: remote: ok; 0 cached (0 from manifest), 2 executed, 0 local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$SW/F7.out"
+  no_match_text "did not answer" "$SW/F7.out"
+  test_cmd "$PYTHON" -c "$SESSION_PY"'
+es = lines(); k = int(sys.argv[1]); rs = runs(es)
+need([r["params"]["target"] for r in rs] == ["Rx.A", "Rx.A", "Rq.N"],
+     "Rx.A was sent again before the independent Rq.N")
+need(rs[0]["pid"] == k and rs[1]["pid"] != k and rs[1]["pid"] == rs[2]["pid"],
+     "the single killed request and later work use one replacement connection")
+need(len([e for e in es if e.get("method") == "hello"]) == 4,
+     "only the initial decision, initial connection, recovery probe and replacement connection said hello")
+done()' "$killed"
+  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx.A,Rq.N --expect '*:result=executed'
+)
+
+run_rows F1 F2 F3 F4 F5 F6 F7

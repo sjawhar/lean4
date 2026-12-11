@@ -187,6 +187,8 @@ group_base() {
 # Every module is an action on the service, and its outputs are those of a local compile.
 (cd "$WORK/remote" && LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_out "lake: remote: ok; 0 cached (0 from manifest), 5 executed, 0 local;" build Rx)
+# The whole end-of-build line: the service answered every request, so nothing was sent again
+match_text "lake: remote: ok; 0 cached (0 from manifest), 5 executed, 0 local; other actions: 0 cached, 0 executed, 0 local; 0 retried" "$WORK/remote/produced.out"
 match_text "c says hi" "$WORK/remote/produced.out"
 test_cmd_eq 5 count_method run
 test_cmd same_outputs "$WORK/remote"
@@ -265,6 +267,8 @@ runs=$(count_method run)
 (cd "$WORK/later" && FAKE_UNREACHABLE_LATER="$WORK/later.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "build service at grpc://fake:1 did not answer: fake: unreachable" build Rx)
 match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" "$WORK/later/produced.out"
+# The new `hello`s found the service gone, so nothing was sent again: probes count no retry
+match_text "local; other actions: 0 cached, 0 executed, 0 local; 0 retried" "$WORK/later/produced.out"
 hellos=$(grep -c hello "$WORK/later.state")
 test_exp "$hellos" -ge 3 -a "$hellos" -le 4
 test_cmd_eq "$runs" count_method run
@@ -302,6 +306,7 @@ rm -rf "$WORK/timeout/.lake"
 (cd "$WORK/timeout" && FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "the build service's run of Rx.B failed" build Rx)
 match_text "lake: remote: unreachable; 2 cached (0 from manifest), 0 executed, 0 local;" "$WORK/timeout/produced.out"
+match_text "local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$WORK/timeout/produced.out"
 
 # With `fail`, a service that does not answer fails the build with exit code 75, and the line says so.
 (cd "$WORK/unreach" && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
@@ -368,6 +373,8 @@ skip=$(log_lines)
   LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-mat-fail.jsonl" \
   test_status_out 75 "materializing Rx.C from the build service failed" build Rx)
 match_text "lake: remote: unreachable; 4 cached (0 from manifest), 0 executed, 0 local;" "$WORK/fb-mat-fail/produced.out"
+# Rx.C's action started again once: one retry
+match_text "local; other actions: 0 cached, 0 executed, 0 local; 1 retried" "$WORK/fb-mat-fail/produced.out"
 test_cmd_eq "Rx.A Rx.B Rx.C Rx.C Rx.M" "$PYTHON" -c 'import json,sys
 es = map(json.loads, filter(str.strip, open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):]))
 print(" ".join(sorted(e["params"]["target"] for e in es if e.get("method") == "run")))' "$FAKE_LOG" "$skip"
@@ -474,6 +481,9 @@ cat "$WORK/fb-wait-mid.out"
 test_exp "$rc" = 0
 match_text "waiting for the build service at grpc://fake:1 since" "$WORK/fb-wait-mid.out"
 match_text "lake: remote: ok; 5 cached (0 from manifest), 0 executed, 0 local;" "$WORK/fb-wait-mid.out"
+# Rx.B is sent again (and any other request that met the outage): at least one retry
+match_pat "^lake: remote: ok; 5 cached \(0 from manifest\), 0 executed, 0 local; other actions: 0 cached, 0 executed, 0 local; [1-9][0-9]* retried$" \
+  "$WORK/fb-wait-mid.out"
 test_cmd "$PYTHON" "$TEST_DIR/fallback_check.py" retry "$FAKE_LOG" "$skip" Rx.B
 test_cmd same_outputs "$WORK/fb-wait-mid"
 

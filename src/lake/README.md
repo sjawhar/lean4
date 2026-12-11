@@ -770,10 +770,12 @@ These write no line:
 At the end of the build, Lake prints a line of this form, unless `-q` (`--quiet`) is set:
 
 ```
-lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; other actions: <c> cached, <e> executed, <l> local
+lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; other actions: <c> cached, <e> executed, <l> local; <r> retried
 ```
 
 The first counts are for Lean modules. `<m>` is always 0: it stays only to keep the line's format. The other actions are the C objects and shared libraries of native actions. `cached` and `executed` count, once, each target whose action the service answered, from its cache or by running it for this build: a compile that failed there, an `OOM`, `TIMEOUT` or `DISK_LIMIT` answer (as `executed`), and a run whose outputs Lake could not write are included. They do not count another error answer of the service, a run whose output Lake rejected (`undeclared-output`), the run of a promotion, or a run whose outputs the service did not deliver because it stopped answering, when the fallback's build (`local`) or a later run of the same action (`wait`, and `fail` when the action starts again) replaces it: that build or run counts instead. Under `fail`, such a run counts when its undelivered outputs fail the target. `local` counts each target that the fallback built successfully on this machine. Lake does not count `local-cache` lines. `<state>` is `ok` (the service is in use), `unreachable`, `off: <reason>` (the service is refused or runs another Lean) or `idle` (no `hello` was sent).
+
+`<r> retried` counts, for Lean modules and other actions together, each time a job sent the requests of its action again because the service did not answer an earlier attempt: under `local` after a probe found the service again, under `wait` once the service answered again, and under `fail` after the new `hello` found the service (see [When the Service Does Not Answer](#when-the-service-does-not-answer)). One action sent three times counts 2. A `hello` that only asks whether the service answers is not counted, and neither is an attempt after which the job fails or builds on this machine without sending again. A build in which the service answered every request prints `0 retried`. This last field is new: the line used to end after the other actions' `<l> local`, so a program that reads the line must accept the added `; <r> retried`.
 
 ### Local Cache in Build-Service Mode
 

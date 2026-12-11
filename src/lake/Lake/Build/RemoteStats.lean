@@ -44,6 +44,9 @@ shared-library results ("other actions"). A result is `cached` (served by the se
 (compiled on this machine by the fallback `local`, because the service did not answer or its
 toolchain mismatched). Each target counts once: one whose outputs the service made but could not
 deliver, and that the fallback then compiled, counts as `local`.
+`retried` counts, for Lean modules and other actions together, each time a job sent the requests of
+its service action again after the service did not answer an attempt of it (`retryWhileUnavailable`).
+A `hello` that only asks whether the service answers is not counted.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
 toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it
 stays only to keep the line's format.
@@ -57,6 +60,7 @@ public structure RemoteStats where
   otherExecuted : Nat := 0
   otherLocal : Nat := 0
   unavailableFailures : Nat := 0
+  retried : Nat := 0
   deriving Inhabited
 
 namespace RemoteStats
@@ -81,6 +85,10 @@ public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
 public def addOtherLocal (self : RemoteStats) : RemoteStats :=
   {self with otherLocal := self.otherLocal + 1}
 
+/-- Records one service action that a job started again after the service did not answer it. -/
+public def addRetried (self : RemoteStats) : RemoteStats :=
+  {self with retried := self.retried + 1}
+
 /-- Records one unavailable-service (`fail`) or toolchain-mismatch (`wait` or `fail`) failure. -/
 public def addUnavailableFailure (self : RemoteStats) : RemoteStats :=
   {self with unavailableFailures := self.unavailableFailures + 1}
@@ -89,7 +97,7 @@ public def addUnavailableFailure (self : RemoteStats) : RemoteStats :=
 public def line (self : RemoteStats) : String :=
   s!"lake: remote: {self.state}; {self.cached} cached (0 from manifest), \
     {self.executed} executed, {self.localBuilt} local; other actions: {self.otherCached} cached, \
-    {self.otherExecuted} executed, {self.otherLocal} local"
+    {self.otherExecuted} executed, {self.otherLocal} local; {self.retried} retried"
 
 end RemoteStats
 end Lake

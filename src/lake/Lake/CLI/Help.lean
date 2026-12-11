@@ -234,11 +234,13 @@ The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed, local-cache,
 toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
-<e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
-`executed` count, with the exceptions that README lists, the targets whose action the service
-answered, from its cache or by running it for this build, compiles that failed there included;
-`<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
-is ok, unreachable, off: <reason>, or idle.
+<e> executed, <l> local; other actions: …; <r> retried` (other actions: C objects and shared
+libraries). `cached` and `executed` count, with the exceptions that README lists, the targets
+whose action the service answered, from its cache or by running it for this build, compiles that
+failed there included; `<m>` is always 0; `local` counts the targets that the fallback built here
+successfully; `retried` counts each time a job sent its action's requests again after the service
+did not answer (one action sent three times counts 2; the line's last field, new in this Lake);
+`<state>` is ok, unreachable, off: <reason>, or idle.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
