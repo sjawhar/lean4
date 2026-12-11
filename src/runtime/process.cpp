@@ -547,6 +547,11 @@ static int spawn_search(pid_t * pid, char const * file, char const * path, [[may
     std::string candidate;
 #ifdef __APPLE__
     // Libc gen/FreeBSD/exec.c, execvPe
+    // Its `stat` runs where the child looks for a candidate: under `cwd`, opened here once. Where `cwd` does not open,
+    // `fstatat` of a relative candidate fails and the search goes on as for a failed `stat`; the child's `chdir` to
+    // such a `cwd` fails too, unless it is searchable but not readable.
+    struct dir_fd { int fd; ~dir_fd() { if (fd >= 0) close(fd); } };
+    dir_fd dir{cwd ? open(cwd, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : AT_FDCWD};
     size_t ln = strlen(file);
     for (char const * p = path; p;) {
         char const * end = strchr(p, ':');
@@ -563,10 +568,8 @@ static int spawn_search(pid_t * pid, char const * file, char const * path, [[may
         case ELOOP: case ENAMETOOLONG: case ENOENT: case ENOTDIR: break;
         case E2BIG: case ENOMEM: case ETXTBSY: return rc;
         default: {
-            // `stat` where the child looks for `candidate`
-            std::string where = cwd && candidate[0] != '/' ? std::string(cwd) + '/' + candidate : candidate;
             struct stat st;
-            if (stat(where.c_str(), &st) != 0) break;
+            if (fstatat(dir.fd, candidate.c_str(), &st, 0) != 0) break;
             if (rc != EACCES) return rc;
             eacces = true;
         }
