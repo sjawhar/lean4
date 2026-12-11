@@ -7,6 +7,8 @@
 #
 # RESIDENT_WATCH_CASES='<case> ...' runs only the named cases (default: every case). Each case runs alone, in a run of
 # this script of its own (RESIDENT_WATCH_CASE=<case>), and the test fails after the last one where any failed.
+# `stampsWritten` runs each of its subcases the same way, in a run of its own (RESIDENT_WATCH_STEP=<step>, which
+# set from outside runs only that step), and fails after the last step where any failed.
 #
 # What a case asserts about the build's results (its exit, its job lines less their times and its outputs, against the
 # fresh Lake's) fails the case at once. What it asserts about the watch (the line's watch fields, the watch log, the
@@ -46,9 +48,10 @@
 # - Rule 9's link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` and `<key>.dirs.jsonl` with `<key>.lock`,
 #   `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the workspace's root.
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
-  outputRemoved cacheEntryRemoved newModule deletedModule otherPaths overflowCap overflowKernel gap rootGone rootRemade
+  outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
+  hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
   buildDirLater cacheDirLater reload ancestorRetarget editDuringBuild ownWrites ownWritesCache ownWritesCacheNoRestore
-  hashKeptNoLink outputsFile rehash verbosityChange
+  stampsWritten hashKeptNoLink outputsFile rehash verbosityChange
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
@@ -126,6 +129,8 @@ track_bg() {
 watch_cleanup() {
   local rc=$? p
   set +e
+  if [ "$rc" != 0 ] && resident_on; then show_failed_build; fi
+  if [ -n "${STAMPS_HOLD:-}" ]; then touch "$STAMPS_HOLD.go"; fi
   for p in "${!BGS[@]}"; do resident_signal KILL "$p" "${BGS[$p]}"; done
   if [ -n "${CASE_DIR:-}" ]; then touch "$CASE_DIR/go" "$CASE_DIR/release"; fi
   (exit "$rc")
@@ -283,15 +288,23 @@ warm() {
   lw first 0
 }
 
-# against_fresh [--service] [--jobs-only] [NAME=VALUE ...] -- ARGS: copies the case's trees, its Lake cache and its
-# `outside` directory (as they stand, with their hard links) to a new directory, builds the tree in the case's process
-# (`wb`), then the copy of the tree with a fresh Lake (LAKE_RESIDENT=0, `reason: off`), and holds the two equal: the
-# same exit, and (same.py) the same job lines less their times and the same outputs. RB_* stay the case's build's;
-# FRESH_TREE, FRESH_OUT and FRESH_EXIT are the fresh build's.
+# against_fresh [--service] [--jobs-only] [--prepare CMD] [--first 'CMD ARG ...'] [NAME=VALUE ...] -- ARGS: copies the case's
+# trees, its Lake cache and its `outside` directory (as they stand, with their hard links) to a new directory, builds
+# the tree in the case's process (`wb`), then the copy of the tree with a fresh Lake (LAKE_RESIDENT=0, `reason: off`),
+# and holds the two equal: the same exit, and (same.py) the same job lines less their times and the same outputs.
+# --prepare runs CMD after copying, with FRESH_TREE set; --first runs CMD (its words split at spaces) on the case's
+# build before the fresh build, so that the watch assertions it records stand where a comparison then ends the case.
+# RB_* stay the case's build's; FRESH_TREE, FRESH_OUT and FRESH_EXIT are the fresh build's.
 against_fresh() {
-  local -a flags=() copies=() envs=()
-  local fresh d pid code out from here=$PWD
-  while [ "${1:-}" = --service ] || [ "${1:-}" = --jobs-only ]; do flags+=("$1"); shift; done
+  local -a flags=() copies=() envs=() first=()
+  local fresh d pid code out from prepare='' here=$PWD
+  while [ "${1:-}" = --service ] || [ "${1:-}" = --jobs-only ] || [ "${1:-}" = --first ] || [ "${1:-}" = --prepare ]; do
+    case "$1" in
+      --first) read -r -a first <<<"$2"; shift 2 ;;
+      --prepare) prepare=$2; shift 2 ;;
+      *) flags+=("$1"); shift ;;
+    esac
+  done
   settle
   FRESH_N=$((FRESH_N + 1))
   fresh=$CASE_DIR/fresh-$FRESH_N
@@ -300,9 +313,11 @@ against_fresh() {
     if [ -e "$CASE_DIR/$d" ]; then copies+=("$CASE_DIR/$d"); fi
   done
   cp -a "${copies[@]}" "$fresh/"
+  FRESH_TREE=$fresh/${TREE#"$CASE_DIR"/}
+  if [ -n "$prepare" ]; then "$prepare"; fi
   wb "$@"
   pid=$RB_PID code=$RB_EXIT out=$RB_OUT from=$WB_FROM
-  FRESH_TREE=$fresh/${TREE#"$CASE_DIR"/}
+  if [ ${#first[@]} -gt 0 ]; then "${first[@]}"; fi
   cd "$FRESH_TREE"
   if [ "$SERVICE" = 1 ]; then mapfile -t envs < <(svc_env "$FRESH_TREE"); fi
   build_spec "$@"
@@ -318,6 +333,30 @@ against_fresh() {
   # same.py reads the service log's name from its own environment, never the build's (a new variable is a new key).
   test_cmd env "SAME_REMOTE_LOG=${SVC_LOG:-remote.jsonl}" "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" \
     "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
+}
+# against_here [--first 'CMD ARG ...'] [NAME=VALUE ...] -- ARGS: for a build that writes nothing (`--no-build`): builds
+# the tree in the case's process (`wb`), runs CMD as against_fresh does, then builds the same tree with a fresh Lake
+# (LAKE_RESIDENT=0, `reason: off`), and holds the two equal: the same exit, and (same.py --jobs-only) the same job lines.
+# The fresh Lake reads the tree's stamp files as the process's check reads them; in a copy (new inodes and status-change
+# times) no record matches its file's identity. RB_* stay the case's build's.
+against_here() {
+  local -a first=()
+  local pid code out from
+  if [ "${1:-}" = --first ]; then read -r -a first <<<"$2"; shift 2; fi
+  settle
+  wb "$@"
+  pid=$RB_PID code=$RB_EXIT out=$RB_OUT from=$WB_FROM
+  if [ ${#first[@]} -gt 0 ]; then "${first[@]}"; fi
+  settle
+  build_spec "$@"
+  build LAKE_RESIDENT=0 "LAKE_RESIDENT_WATCH_LOG=$CASE_DIR/fresh-here.jsonl" "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  echo "--- the fresh build of $TREE (exit $RB_EXIT)"
+  cat "$RB_OUT"
+  expect_local "$RB_PID" off
+  FRESH_EXIT=$RB_EXIT FRESH_OUT=$RB_OUT
+  RB_PID=$pid RB_EXIT=$code RB_OUT=$out WB_FROM=$from
+  [ "$FRESH_EXIT" = "$RB_EXIT" ] || fail "$CASE: the build exited $RB_EXIT, a fresh Lake's build of the same tree $FRESH_EXIT"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$TREE" "$RB_OUT" "$FRESH_OUT" --jobs-only
 }
 # job_fields FILE: FILE less each job line's own counter and time. A job line starts with its mark and its counter
 # (`^\S+ \[i/n\]`, the form of the kit's `JOB`); its `[i/n]` follows the mark, and its ` (t)` is the line's last field,
@@ -844,6 +883,177 @@ case_otherPaths() {
   wall_reused 5
 }
 
+# named_output MODULE FILE: the last build checks MODULE as `named`, and names FILE (one of its files) by the watch's
+# event
+named_output() { wmod "$1" dirty named; wnamed "$2" watch; }
+# named_new MODULES MODULE FILE: the last build names the library key MODULES (`<lib>:modules`), builds the new module
+# MODULE, and names its source FILE by the watch's event
+named_new() { wunit "$1" named; wmod "$2" built; wnamed "$3" watch; }
+
+# An executable root outside all libraries, and a collision where the library's W.A must win over an executable's
+# W.A with another source directory. Each mutation names Main and its link keys before the fresh comparison.
+case_exeRootOutput() {
+  enter plain
+  printf '\n[[lean_exe]]\nname = "app"\nroot = "Main"\n\n[[lean_exe]]\nname = "collision"\nroot = "W.A"\nsrcDir = "exe"\n' >> lakefile.toml
+  put Main.lean 'import W.A\n\ndef main : IO Unit := IO.println a\n'
+  mkdir -p exe/W
+  put exe/W/A.lean 'this is not the library source\n'
+  warm -- app
+  place_expect "$TREE/W/A.lean" "module W.A"
+  place_expect "$(olean W.A)" "module W.A"
+  rm "$(olean Main)"
+  against_fresh --first named_exe_output -- app
+  test_exp -s "$(olean Main)"
+  wb0 -- app
+  cp "$(olean Main)" "$CASE_DIR/Main.olean"
+  printf x >> "$CASE_DIR/Main.olean"
+  mv "$CASE_DIR/Main.olean" "$(olean Main)"
+  against_fresh --first named_exe_output -- app
+}
+named_exe_output() {
+  named_output Main "$(olean Main)"
+  local f
+  for f in linkInfoExport linkInfoNoExport dynlib; do wunit "Main:$f" named; done
+}
+# place_expect PATH 'KIND VALUE': the status placement's owner or class, not its prose reason
+place_expect() {
+  printf '%s\n' "$1" > "$CASE_DIR/one-place.txt"
+  rstatus -- --place "$CASE_DIR/one-place.txt"
+  if ! resident_on; then status_off; return 0; fi
+  wexp "status --place's exit" "$ST_EXIT" 0
+  wexp "--place $1" "$(awk -F '\t' '{print $2 " " $3}' <<<"$ST_OUT")" "$2"
+  if [[ $2 == "none "* ]]; then
+    wexp "--place $1 has a reason" "$(awk -F '\t' '{print (length($4) > 0)}' <<<"$ST_OUT")" 1
+  fi
+}
+
+# Both recursive constructors cover W, through overlapping libraries. Hidden directories already present, created
+# later and moved in populated must be watched; root hidden directories and the .one-only branch must not be.
+case_hiddenGlobModule() {
+  enter plain
+  put lakefile.toml 'name = "watch"\ndefaultTargets = ["W", "Warn", "Overlap", "Only"]\n\n[[lean_lib]]\nname = "W"\nglobs = ["W.*"]\n\n[[lean_lib]]\nname = "Warn"\n\n[[lean_lib]]\nname = "Overlap"\nroots = []\nglobs = ["W.+"]\n\n[[lean_lib]]\nname = "Only"\n'
+  mkdir -p W/.wip Only/.wip .git .editor "$CASE_DIR/outside/.incoming/.nested"
+  put W/.wip/Old.lean 'def oldHidden : Nat := 1\n'
+  put Only.lean 'def only : Nat := 1\n'
+  put Only/.wip/Unused.lean 'this is not a module of Only\n'
+  put "$CASE_DIR/outside/.incoming/.nested/M.lean" 'def movedHidden : Nat := 1\n'
+  warm --
+  source_watch "$TREE/W/.wip" 1
+  source_watch "$TREE/Only/.wip" 0
+  source_watch "$TREE/.git" 0
+  source_watch "$TREE/.editor" 0
+  put W/.Hid.lean 'def hid : Nat := 1\n'
+  against_fresh --first "hidden_new W.«.Hid» $TREE/W/.Hid.lean" --
+  put W/.wip/Old.lean 'def oldHidden : Nat := 2\n'
+  against_fresh --first "hidden_edit W.«.wip».Old $TREE/W/.wip/Old.lean" --
+  mkdir -p W/.created/.nested
+  put W/.created/.nested/M.lean 'def createdHidden : Nat := 1\n'
+  against_fresh --first "hidden_new W.«.created».«.nested».M $TREE/W/.created/.nested/M.lean" --
+  mv "$CASE_DIR/outside/.incoming" W/.moved
+  against_fresh --first "hidden_new W.«.moved».«.nested».M $TREE/W/.moved/.nested/M.lean" --
+  against_fresh --
+  against_fresh --
+  wall_reused 10
+}
+source_watch() {
+  resident_on || return 0
+  wobj
+  wexp "source watches for $1" \
+    "$(jq -r --arg p "$1" '[.watches[]? | select(.source and .path == $p)] | length' <<<"$WOBJ")" "$2"
+}
+hidden_new() { named_new W:modules "$1" "$2"; wunit Overlap:modules named; }
+hidden_edit() {
+  named_output "$1" "$2"
+  wunit W:modules named
+  wunit Overlap:modules named
+}
+
+# A recursive glob whose base is anonymous or reached through a hidden component cannot rely on the ordinary
+# source-root watches. Each start logs its scoped rescan and names its modules key; Fixed remains reusable.
+case_anonymousGlob() { steps_scoped_glob anonymous; }
+case_hiddenBaseGlob() { steps_scoped_glob hidden; }
+steps_scoped_glob() {
+  local root prefix glob file
+  enter plain
+  rm -rf W W.lean Warn.lean lakefile.toml
+  if [ "$1" = anonymous ]; then
+    root=anon/.wip prefix='«.wip»' glob='.submodules .anonymous'
+    mkdir -p anon/.wip
+  else
+    root=anon/.base prefix='«.base»' glob='.andSubmodules (Lean.Name.mkSimple ".base")'
+    mkdir -p anon/.base
+    put anon/.base.lean 'prelude\n\n/-! Hidden recursive glob base. -/\n'
+  fi
+  printf 'import Lake\nopen Lake DSL\n\npackage watch\n\nrequire fixed from "fixed"\n\n@[default_target]\nlean_lib Scoped where\n  srcDir := "anon"\n  roots := #[]\n  globs := #[%s]\n' "$glob" > lakefile.lean
+  mkdir fixed
+  put fixed/lakefile.toml 'name = "fixed"\n\n[[lean_lib]]\nname = "Fixed"\n'
+  put fixed/Fixed.lean 'prelude\n\n/-! A library outside the scoped rescan. -/\n'
+  # An anonymous glob also claims Init, so these modules have no implicit import
+  put "$root/Old.lean" 'prelude\n\n/-! A kept hidden module of the scoped-glob fixture. -/\n'
+  warm -- Scoped fixed/Fixed
+  put "$root/New.lean" 'prelude\n\n/-! A new hidden module of the scoped-glob fixture. -/\n'
+  file=$TREE/$root
+  if [ "$1" = anonymous ]; then GLOB_DIR=$TREE/anon; else GLOB_DIR=$file; fi
+  against_fresh --first "scoped_glob_named $prefix.New built" -- Scoped fixed/Fixed
+  put "$file/Old.lean" 'prelude\n\n/-! An edited hidden module of the scoped-glob fixture. -/\n'
+  against_fresh --first "scoped_glob_named $prefix.Old dirty" -- Scoped fixed/Fixed
+  wnamed "$file/Old.lean" stat
+  rm "$file/New.lean"
+  against_fresh --first scoped_glob_named -- Scoped fixed/Fixed
+}
+scoped_glob_named() {
+  wunit Scoped:modules named
+  wnamed "$GLOB_DIR" stat
+  if [ $# -gt 0 ]; then wmod "$1" "$2"; fi
+  wreused Fixed
+  resident_on || return 0
+  wexp "scoped glob rescan log" \
+    "$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -rs --arg d "$GLOB_DIR" \
+      'any(.[]; .kind == "globFallback" and .library == "Scoped" and .dir == $d)')" true
+  if [ "${CHECK_GLOB_FIXTURE:-0}" = 1 ]; then
+    test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Place.lean" --glob-log "$LAKE_RESIDENT_WATCH_LOG" \
+      "$WB_FROM" Scoped "$GLOB_DIR" || wfail "Place.lean rejected the scoped-glob naming fixture"
+  fi
+}
+
+# Only an unowned build path falls through to source placement. Existing module outputs retain their owner, and an
+# unrelated build side file remains `other`.
+case_srcUnderBuild() {
+  enter plain
+  printf '\n[[lean_lib]]\nname = "G"\nsrcDir = ".lake/build/gen"\nglobs = ["G.*"]\n' >> lakefile.toml
+  mkdir -p .lake/build/gen/G
+  put .lake/build/gen/G.lean 'def g : Nat := 1\n'
+  put .lake/build/gen/G/One.lean 'def gOne : Nat := 1\n'
+  warm -- G
+  put .lake/build/unrelated.rsp 'an unowned build side file\n'
+  place_expect "$TREE/.lake/build/unrelated.rsp" "none other"
+  place_expect "$(olean G.One)" "module G.One"
+  put .lake/build/gen/G/New.lean 'def gNew : Nat := 1\n'
+  against_fresh --first "named_new G:modules G.New $TREE/.lake/build/gen/G/New.lean" -- G
+}
+
+# Rule 4's exact side-file paths must not exempt an ordinary source or directory with a similar basename. Moving the
+# directory away gives no child-create event: the directory event itself must name the module set and affected unit.
+case_sideNameModule() {
+  enter plain
+  put W/usage-digests.lean 'def usageDigests : Nat := 1\n'
+  mkdir -p W/D.stamps "$CASE_DIR/outside"
+  put W/D.stamps/M.lean 'def stampsM : Nat := 1\n'
+  warm --
+  put W/usage-digests.lean 'def usageDigests : Nat := 2\n'
+  mv W/D.stamps "$CASE_DIR/outside/D.stamps"
+  against_fresh --first named_side_module --
+}
+named_side_module() {
+  named_output 'W.«usage-digests»' "$TREE/W/usage-digests.lean"
+  wunit W:modules named
+  wnamed "$TREE/W/D.stamps" watch
+  resident_on || return 0
+  wexp "directory event names the removed module's unit" \
+    "$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -rs \
+      'any(.[] | select(.kind == "classes") | .units[]?; (.key | endswith("+W.«D.stamps».M")) and (.classes | index("named") != null))')" true
+}
+
 # More named paths than LAKE_RESIDENT_WATCH_MAX_NAMED: `watch: overflow`, every module checked.
 case_overflowCap() {
   export LAKE_RESIDENT_WATCH_MAX_NAMED=2
@@ -1104,6 +1314,330 @@ steps_ownWritesCache() {
   wreused W.A W.B W
 }
 
+# A package's stamp files (`.lake/build/source.stamps` and `outputs.stamps`), which a module's check reads, trusting a
+# record that matches the current identity of what it describes. A write of either file by another process names every
+# kept module of the package at the next build's start (`by: stat`, the file as its path), so that each check reads the
+# file again, as a fresh Lake does; the process's own writes name nothing. Each step runs in a tree and a process of
+# its own, from a warm build of sources at least 2 s old when the warm builds read them, so that Lake recorded them
+# (`maySourceStamp`):
+# (a) W.A's record in source.stamps gets another hash, its identity kept (sourceStamp's `plant`): a `--no-build` build
+#     takes the record and fails, as a fresh Lake's does;
+# (b) W.A's record in outputs.stamps (the artifact cache on) gets another inode for its first output;
+# (c) only this process's stamps update, with every compiled output already up to date, then a no-change build that
+#     reuses every module;
+# (d) a build held where its writer would open the lock of source.stamps (StampsHold.c, preloaded before the process
+#     starts), while another process plants W.A's record; the write then merges that record into the file, and the
+#     next build names the package's modules and builds W.A after the record, as a fresh Lake does. Its copy's W.A
+#     record gets the copy's identity before the fresh build, so that both builds take the planted record.
+# Further steps cover disappearance/reappearance, settled reuse after one external write, observation before the
+# asynchronous read, reload, an unchanged symlink to a changed external target, non-regular paths and selected
+# metadata/lock/rename failures. A no-op writer must not adopt an externally changed identity either.
+# `--no-build` is a field of the build's configuration, so (a) and (b) keep the results of a `--no-build` build first:
+# after a build without it, every module would be checked (`watch: options`).
+case_stampsWritten() {
+  local s rc failed=()
+  if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
+    CASE=$CASE.$RESIDENT_WATCH_STEP
+    "steps_stampsWritten_$RESIDENT_WATCH_STEP"
+    return
+  fi
+  for s in a b c d absence readOrder reload symlink directory metadata lock rename noop; do
+    rc=0
+    (cd "$RESIDENT_TEST_DIR" && RESIDENT_WATCH_STEP=$s ./test.sh) || rc=$?
+    echo "residentWatch $CASE step $s: exit $rc"
+    if [ "$rc" != 0 ]; then failed+=("$s"); fi
+  done
+  if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: steps ${failed[*]} failed"; fi
+}
+# stamp FILE OP KEY: `get` (to standard output; fails where KEY has no record), `put` (from standard input) or `del` the
+# record of module KEY in the stamp file FILE, written as another process writes it: a temporary file renamed over
+# FILE, without its lock (`../stamps.lean`, `writeStampFile`)
+stamp() { lean --run "$RESIDENT_TEST_DIR/../stamps.lean" "$2" "$1" "$3"; }
+# plant FILE KEY N VALUE [TEXT]: field N of the first line of KEY's record in the stamp file FILE becomes VALUE; where KEY
+# has no record, that of TEXT (printf's format; else the case fails)
+plant() {
+  if ! stamp "$1" get "$2" > "$CASE_DIR/record.old"; then
+    [ -n "${5:-}" ] || fail "$CASE: $2 has no record in $1"
+    # shellcheck disable=SC2059
+    printf "$5" > "$CASE_DIR/record.old"
+  fi
+  awk -v n="$3" -v v="$4" 'NR == 1 { $n = v } { print }' "$CASE_DIR/record.old" | stamp "$1" put "$2" ||
+    fail "$CASE: could not write $2's record in $1"
+}
+# named_stamps FILE: the last build, with the watch `on`, names FILE `by: stat` and checks every module of the plain
+# fixture's package as `named`
+named_stamps() {
+  local f=$1 m
+  wexp "client $RB_PID: watch" "$(rfield "$RB_PID" watch)" on
+  wnamed "$f" stat
+  for m in W W.A W.B W.C Warn; do wmod "$m" dirty named; done
+}
+# copy_planted_source: the fresh tree's W.A record keeps its planted hash and header, but records the copy's identity.
+# Otherwise no source stamp would match a copy (new inodes and status-change times), and its check would ignore the
+# plant. This is `sourceStampIdentity` (Build/Infos.lean), for the plain fixture's W.A.
+copy_planted_source() {
+  stamp "$FRESH_TREE/.lake/build/source.stamps" get W.A > "$CASE_DIR/record.copy"
+  "$PYTHON" -c 'import os, sys
+m = os.stat(sys.argv[1])
+ms, mn = divmod(m.st_mtime_ns, 10**9)
+cs, cn = divmod(m.st_ctime_ns, 10**9)
+with open(sys.argv[2]) as f:
+    first, header = f.read().split("\n", 1)
+print(first.split(" ", 1)[0], m.st_dev, m.st_ino, m.st_size, ms, mn, cs, cn)
+sys.stdout.write(header)' "$FRESH_TREE/W/A.lean" "$CASE_DIR/record.copy" |
+    stamp "$FRESH_TREE/.lake/build/source.stamps" put W.A
+}
+# file_identity FILE: FILE's device, inode, size, and modification and status-change times
+file_identity() { stat -c '%d %i %s %y %z' -- "$1"; }
+steps_stampsWritten_a() {
+  enter plain
+  sleep 3
+  warm --
+  settle
+  wb0 -- --no-build
+  plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  test_exp "$FRESH_EXIT" = 3
+}
+steps_stampsWritten_b() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  settle
+  wb0 -- --no-build
+  plant .lake/build/outputs.stamps W.A 3 1 'none 0 0 0 0 0\n'
+  against_here --first "named_stamps $TREE/.lake/build/outputs.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_c() {
+  local before
+  enter plain
+  sleep 3
+  local_build --
+  rm .lake/build/source.stamps
+  # The process writes only stamps; its next build has no output-event reason to check any module
+  before=$(plain_output_identities)
+  wb0 --
+  lw first 0
+  test_exp -s .lake/build/source.stamps
+  test_exp "$(plain_output_identities)" = "$before"
+  against_fresh --
+  lw on 5 0 0
+  wall_reused 5
+}
+plain_output_identities() {
+  local m ext
+  for m in W W.A W.B W.C Warn; do
+    for ext in olean olean.hash trace; do file_identity "${TREE}/.lake/build/lib/lean/${m//.//}.$ext"; done
+  done
+}
+steps_stampsWritten_d() {
+  local held fault=${1:-} prepare=()
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  settle
+  put W/C.lean 'def c : Nat := 4\n'
+  arm_stamps_hold
+  if [ -n "$fault" ]; then arm_stamps_probe "$fault"; fi
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build --
+  held=$RB_PID
+  if resident_on; then
+    await_stamps_hold "$held"
+    if [ "$fault" != lock ]; then plant .lake/build/source.stamps W.A 1 0123456789abcdef; fi
+    touch "$STAMPS_HOLD.go"
+  fi
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+  wmod W.C built named
+  if [ -n "$fault" ]; then stamps_probe_hit "$fault"; fi
+  rm -f "$STAMPS_PROBE"
+  if [ "$fault" != lock ]; then
+    if ! resident_on; then plant .lake/build/source.stamps W.A 1 0123456789abcdef; fi
+    stamp .lake/build/source.stamps get W.A > "$CASE_DIR/record.now"
+    test_exp "$(head -n 1 "$CASE_DIR/record.now" | cut -d ' ' -f 1)" = 0123456789abcdef
+    prepare=(--prepare copy_planted_source)
+  fi
+  against_fresh "${prepare[@]}" --first "named_stamps $TREE/.lake/build/source.stamps" --
+}
+steps_stampsWritten_lock() { steps_stampsWritten_d lock; }
+steps_stampsWritten_rename() { steps_stampsWritten_d rename; }
+stamps_preload() {
+  test_cmd cc -shared -fPIC -o "$CASE_DIR/stamps-hold.so" "$RESIDENT_TEST_DIR/StampsHold.c" -ldl
+  test_cmd cc -shared -fPIC -o "$CASE_DIR/stamps-probe.so" "$RESIDENT_TEST_DIR/StampsProbe.c" -ldl
+  # These are variables of the process's key, so they stay constant through the step
+  export LD_PRELOAD="$CASE_DIR/stamps-hold.so:$CASE_DIR/stamps-probe.so" \
+    STAMPS_HOLD=$CASE_DIR/stamps-hold STAMPS_PROBE=$CASE_DIR/stamps-probe
+}
+arm_stamps_hold() {
+  rm -f "$STAMPS_HOLD.reached" "$STAMPS_HOLD.go"
+  if resident_on; then printf '%s %s/source.stamps\n' "$BUILDER" "$(realpath .lake/build)" > "$STAMPS_HOLD"; fi
+}
+await_stamps_hold() {
+  wait_file "$STAMPS_HOLD.reached" 120 || {
+    touch "$STAMPS_HOLD.go"
+    collect "$1"
+    cat "$RB_OUT"
+    fail "$CASE: the build's write of source.stamps did not reach the hold"
+  }
+  test_exp "$(cat "$STAMPS_HOLD.reached")" = "$BUILDER"
+}
+arm_stamps_probe() {
+  rm -f "$STAMPS_PROBE.hit" "$STAMPS_PROBE.stat" "$STAMPS_PROBE.events"
+  if resident_on; then
+    printf '%s %s/source.stamps %s\n' "$BUILDER" "$(realpath .lake/build)" "$1" > "$STAMPS_PROBE"
+  fi
+}
+stamps_probe_hit() {
+  resident_on || return 0
+  wexp "selected stamps $1 operation was reached" "$(cat "$STAMPS_PROBE.hit" 2>/dev/null || true)" "$1"
+}
+
+# Each source's identity stays unchanged while these stamp-file operations take place
+steps_stampsWritten_absence() {
+  local f
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  for f in source outputs; do
+    cp ".lake/build/$f.stamps" "$CASE_DIR/$f.saved"
+    rm ".lake/build/$f.stamps"
+    against_here --first "named_stamps $TREE/.lake/build/$f.stamps" -- --no-build
+    against_here -- --no-build
+    wall_reused 5
+    cp "$CASE_DIR/$f.saved" ".lake/build/$f.stamps"
+    against_here --first "named_stamps $TREE/.lake/build/$f.stamps" -- --no-build
+    against_here -- --no-build
+    wall_reused 5
+  done
+}
+steps_stampsWritten_readOrder() {
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  arm_stamps_probe order
+  against_here -- --no-build
+  if resident_on; then
+    stamps_probe_hit order
+    wexp "stamps observation precedes its asynchronous read" "$(head -n 1 "$STAMPS_PROBE.events")" stat
+    wexp "asynchronous stamps read was reached" "$(grep -cx read "$STAMPS_PROBE.events" || true)" 1
+  fi
+  wall_reused 5
+}
+steps_stampsWritten_reload() {
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  # A fresh -R in this same tree would itself rewrite the load's files and force another reload
+  wb0 -- --no-build -R
+  lw reload 0
+  # The build after a `-R` build loads again too (`BuildOptions.sameLoad`): it checks every module
+  against_here -- --no-build
+  lw reload 0 5
+  against_here -- --no-build
+  lw on 5 0 0
+  wall_reused 5
+  plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+}
+steps_stampsWritten_symlink() {
+  local before
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  mkdir -p "$CASE_DIR/outside"
+  mv .lake/build/source.stamps "$CASE_DIR/outside/source.stamps"
+  ln -s ../../../outside/source.stamps .lake/build/source.stamps
+  wb0 -- --no-build
+  test_exp -L .lake/build/source.stamps
+  before=$(file_identity .lake/build/source.stamps)
+  plant "$CASE_DIR/outside/source.stamps" W.A 1 0123456789abcdef
+  test_exp "$(file_identity .lake/build/source.stamps)" = "$before"
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  test_exp "$FRESH_EXIT" = 3
+  test_exp -L .lake/build/source.stamps
+}
+steps_stampsWritten_directory() {
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  mv .lake/build/source.stamps "$CASE_DIR/source.saved"
+  mkdir .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  rmdir .lake/build/source.stamps
+  cp "$CASE_DIR/source.saved" .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_metadata() {
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  rm .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+  # EACCES must not compare equal to the confirmed absence that the previous start observed
+  arm_stamps_probe metadata
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  stamps_probe_hit metadata
+  rm -f "$STAMPS_PROBE"
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_noop() {
+  local held before
+  enter plain
+  rm lakefile.toml
+  printf 'import Lake\nimport Lake.Build.StampStore\nopen Lake DSL\n\npackage watch\n\n@[default_target]\nlean_lib W where\n  globs := #[.andSubmodules `W]\n\n@[default_target]\nlean_lib Warn\n\ntarget queueStamp pkg : Unit := do\n  let value ← IO.FS.readFile (pkg.dir / ".." / "stamp.value")\n  setStamp (pkg.buildDir / "source.stamps") "W.C" value\n  return Job.pure ()\n' > lakefile.lean
+  stamps_preload
+  sleep 3
+  warm --
+  settle
+  stamp .lake/build/source.stamps get W.C > "$CASE_DIR/stamp.value"
+  arm_stamps_hold
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- W Warn queueStamp
+  held=$RB_PID
+  if resident_on; then
+    await_stamps_hold "$held"
+    plant .lake/build/source.stamps W.A 1 0123456789abcdef
+    before=$(file_identity .lake/build/source.stamps)
+    touch "$STAMPS_HOLD.go"
+  fi
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+  if resident_on; then
+    test_exp "$(file_identity .lake/build/source.stamps)" = "$before"
+  else
+    plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  fi
+  against_fresh --prepare copy_planted_source --first "named_stamps $TREE/.lake/build/source.stamps" --
+}
+
 # An output that has its artifact's hash but that the cache cannot link: W.A's `.olean` replaced by a writable copy of
 # the same bytes, with each rename from a `.relink` path failing (cacheRelinkFails' FailRelink.c, preloaded before the
 # process starts), so that each check keeps the copy and makes it read-only. That mode change names W.A again, so the
@@ -1259,13 +1793,32 @@ module_paths() {
 }
 
 # `lake resident status --place`: each file that Lake's path functions give for the natives package's modules,
-# libraries and executable, with its owner, and one path of each class that names nothing.
+# libraries and executable, with its owner, and one path of each class that names nothing; for the classes that rule 4
+# gives by where Lake writes a file, each path that Lake writes, with its class: the workspace's build lock
+# (`Build/Run.lean:1195`), its records and their temporary files (`Build/Context.lean:217`, `Build/Run.lean:487`,
+# `Build/ModuleTimes.lean:52, 378`), and the package's stamp files with their locks and temporary files
+# (`Config/Module.lean:159-171`, `Build/StampStore.lean:197, 349`).
 case_statusPlace() {
+  status_place_default
+  restart_process
+  CASE_SUB=configured enter natives
+  sed_i 's|^package natives$|package natives where\n  buildDir := "custom-build"\n  leanLibDir := "../custom-lean"\n  irDir := "../custom-ir"\n  nativeLibDir := "../custom-native"\n  binDir := "../custom-bin"|' lakefile.lean
+  warm -- L
+  place_expect "$TREE/custom-lean/L.olean" "module L"
+  place_expect "$TREE/custom-ir/L.c" "module L"
+  place_expect "$TREE/custom-build/source.stamps" "none stamps"
+  place_expect "$TREE/custom-build/outputs.stamps" "none stamps"
+  place_expect "$TREE/custom-build/source.stamps.${BUILDER:-$$}.tmp" "none stamps"
+  place_expect "$TREE/.lake/usage-digests" "none record"
+  place_expect "$TREE/.lake/module-times.tsv" "none record"
+  place_expect "$TREE/.lake/build/source.stamps" "none hidden"
+}
+status_place_default() {
   enter natives
   warm --
   local list=$CASE_DIR/place.txt m f got lib facet base suffix
   local -a MOD_PATHS=() NONE_PATHS=()
-  local -A owners=()
+  local -A owners=() classes=()
   : > "$list"
   for m in L L.M L.R N N.A P P.A; do
     module_paths "$m"
@@ -1284,10 +1837,16 @@ case_statusPlace() {
   done
   for suffix in '' .trace .hash; do owners["$TREE/.lake/build/bin/app$suffix"]="app:exe"; done
   printf '%s\n' "${!owners[@]}" >> "$list"
-  NONE_PATHS=(notes.txt lakefile.lean lake-manifest.json lean-toolchain .lake/package-overrides.json
-    .lake/config/0/lakefile.olean L/.M.lean.swp natc.c .lake/build/module-times.tsv .lake/build.lock
-    .lake/build/source.stamps .lake/build/outputs.stamps .lake/build/outputs.stamps.lock
-    .lake/build/source.stamps.tmp .lake/build/usage-digests .lake/build/include/lean/lean.h)
+  classes=([notes.txt]=other [lakefile.lean]=load [lake-manifest.json]=load [lean-toolchain]=load
+    [.lake/package-overrides.json]=load [.lake/config/0/lakefile.olean]=load [L/.M.lean.swp]=hidden [natc.c]=other
+    [.lake/build/include/lean/lean.h]=bootstrap [.lake/build/extra.rsp]=other [.lake/build/extra.filelist]=other
+    [.lake/build/lib/lean/L/M.olean.relink]=other [.lake/build/lib/lean/L/M.trace.nobuild]=other
+    [Unbuilt.lean]=other [.git/unused]=hidden
+    [.lake/build.lock]=lock [.lake/usage-digests]=record [".lake/usage-digests.tmp.${BUILDER:-$$}"]=record
+    [.lake/module-times.tsv]=record [".lake/module-times.tsv.${BUILDER:-$$}.tmp"]=record [.lake/build/source.stamps]=stamps
+    [.lake/build/outputs.stamps]=stamps [.lake/build/source.stamps.lock]=stamps [.lake/build/outputs.stamps.lock]=stamps
+    [".lake/build/source.stamps.${BUILDER:-$$}.tmp"]=stamps [".lake/build/outputs.stamps.${BUILDER:-$$}.tmp"]=stamps)
+  NONE_PATHS=("${!classes[@]}")
   for f in "${NONE_PATHS[@]}"; do printf '%s\n' "$TREE/$f" >> "$list"; done
   # `--place` is the watch's reply, asserted only with the process on; with it off, no process answers a status
   if ! resident_on; then rstatus; status_off; return 0; fi
@@ -1310,22 +1869,111 @@ case_statusPlace() {
     got=$(awk -F '\t' -v p="$TREE/$f" '$1 == p { print (length($3) > 0 && length($4) > 0) }' <<<"$ST_OUT")
     wexp "--place $f has a class and reason" "$got" 1
   done
+  for f in "${!classes[@]}"; do
+    got=$(awk -F '\t' -v p="$TREE/$f" '$1 == p { print $3 }' <<<"$ST_OUT")
+    wexp "--place $f's class" "$got" "${classes[$f]}"
+  done
+  for f in usage-index locks links quarantine revisions push; do
+    place_expect "$LAKE_CACHE_DIR/$f/unused" "none other"
+  done
 }
 
 # Rule 4 against the captured inotify events (fixtures/events-*.bin) and the fallbacks of an event of a descriptor
-# not in the map, an event with no name, and an EACCES and an ENOSPC of inotify_add_watch (Place.lean).
+# not in the map, an event with no name, and an EACCES and an ENOSPC of inotify_add_watch (Place.lean, on the plain
+# TOML package), then the inventory of rule 4's classes (`place_inventory`); the kinds `anonymous` and `hidden` are
+# `steps_scoped_glob`'s, with Place.lean's check of their watch log.
 # The kernel fixtures were captured on Linux by the LINUX-2856 kit's `writers/events.sh <dir> <label>`, which runs
 # `writers/probe.py --record` while it writes, renames, creates and deletes files: `events-gvisor.*` under gVisor,
 # `events-runc.*` and `inotify-limits-runc.txt` under runc, where the filler files that made the queue overflow are
 # cut and the IN_Q_OVERFLOW event kept. The `record-*.jsonl` fixtures are written by hand.
 case_placeFixtures() {
+  local kind=${RESIDENT_WATCH_PLACE_KIND:-} rc failed=() CHECK_GLOB_FIXTURE=1
+  if [ -z "$kind" ]; then
+    for kind in inventory anonymous hidden; do
+      rc=0
+      (cd "$RESIDENT_TEST_DIR" && RESIDENT_WATCH_PLACE_KIND=$kind ./test.sh) || rc=$?
+      echo "residentWatch $CASE fixture $kind: exit $rc"
+      if [ "$rc" != 0 ]; then failed+=("$kind"); fi
+    done
+    if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: fixtures ${failed[*]} failed"; fi
+    return
+  fi
+  CASE=$CASE.$kind
+  if [ "$kind" != inventory ]; then steps_scoped_glob "$kind"; return; fi
   enter plain
   local_build --
   wb0 --
   lw first 0
-  resident_on || return 0
-  test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Place.lean" "$RESIDENT_TEST_DIR/fixtures" "$TREE" ||
-    wfail "Place.lean failed against the fixtures"
+  if resident_on; then
+    test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Place.lean" "$RESIDENT_TEST_DIR/fixtures" "$TREE" ||
+      wfail "Place.lean failed against the fixtures"
+  fi
+  place_inventory
+}
+# place_inventory: a path of each class of rule 4's audit (plan v215), with the paths that a placement by the file's
+# name alone, by library modules alone, by the build directory alone or with every hidden path left out gives `other`
+# or another class, each placed by `lake resident status --place` against its tree's process and held to its owner
+# (`module <m>`, `key ...`) or class identifier (`none <class>`, with a reason), never the reason's text. `--place`
+# places a path with no event mask, so the directory W/D.stamps answers as a path that holds no module
+# (`sideNameModule` has its directory event). The artifact cache is on, so that W.A's kept result holds a cache entry.
+place_inventory() {
+  local list f entry pid
+  local -a cache_rows=()
+  local -A want=()
+  restart_process
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  CASE_SUB=rows enter plain
+  rm lakefile.toml
+  printf 'import Lake\nopen System Lake DSL\n\npackage watch\n\n@[default_target]\nlean_lib W where\n  globs := #[.andSubmodules `W]\n\n@[default_target]\nlean_lib Warn\n\nlean_lib Only\nlean_lib «usage-digests»\n\nlean_lib G where\n  srcDir := ".lake/build/gen"\n  globs := #[.andSubmodules `G]\n\nlean_exe app where\n  root := `Main\n\ntarget sideFile pkg : FilePath :=\n  return Job.pure (pkg.buildDir / "custom.bin")\n' > lakefile.lean
+  mkdir -p W/.wip W/D.stamps .lake/build/gen/G
+  put W/.wip/X.lean 'def hiddenX : Nat := 1\n'
+  put W/D.stamps/M.lean 'def directoryM : Nat := 1\n'
+  put Main.lean 'import W.A\n\n/-! Executable root outside the inventory libraries. -/\ndef main : IO Unit := IO.println a\n'
+  put Only.lean '/-! A library with no recursive glob. -/\ndef only : Nat := 1\n'
+  put usage-digests.lean '/-! A source with a record-like basename. -/\ndef recordName : Nat := 1\n'
+  warm --
+  settle
+  pid=${BUILDER:-$$}
+  want=([lakefile.lean]='none load' [lakefile.toml]='none load' [lake-manifest.json]='none load'
+    [lean-toolchain]='none load' [.lake/package-overrides.json]='none load' [.lake/config/0/lakefile.olean]='none load'
+    [.lake/build.lock]='none lock' [W/build.lock]='none other'
+    [.lake/build/source.stamps]='none stamps' [.lake/build/outputs.stamps]='none stamps'
+    [.lake/build/source.stamps.lock]='none stamps' [.lake/build/outputs.stamps.lock]='none stamps'
+    [".lake/build/source.stamps.$pid.tmp"]='none stamps' [".lake/build/outputs.stamps.$pid.tmp"]='none stamps'
+    [.lake/build/unrelated.stamps]='none other' [W/D.stamps]='none other' [W/D.stamps/M.lean]='module W.«D.stamps».M'
+    [.lake/usage-digests]='none record' [".lake/usage-digests.tmp.$pid"]='none record'
+    [.lake/module-times.tsv]='none record' [".lake/module-times.tsv.$pid.tmp"]='none record'
+    [usage-digests.lean]='module «usage-digests»'
+    [.lake/build/include/lean/lean.h]='none bootstrap'
+    [.lake/build/lib/lean/W/A.olean.relink]='none other' [.lake/build/lib/lean/W/A.trace.nobuild]='none other'
+    [.lake/build/args.rsp]='none other' [.lake/build/args.filelist]='none other' [.lake/build/custom.bin]='none other'
+    [.lake/build/lib/lean/W/A.olean]='module W.A' [.lake/build/lib/lean/Main.olean]='module Main'
+    [.lake/build/gen/G/New.lean]='module G.New'
+    [notes.txt]='none other' [Unbuilt.lean]='none other'
+    [.git/config]='none hidden' [Only/.wip/Unused.lean]='none hidden'
+    [W/.Hid.lean]='module W.«.Hid»' [W/.wip/X.lean]='module W.«.wip».X')
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$(olean W.A).hash").olean
+  test_exp -f "$entry"
+  for f in usage-index locks links quarantine revisions push; do cache_rows+=("$LAKE_CACHE_DIR/$f/unused"); done
+  list=$CASE_DIR/place.txt
+  printf '%s\n' "$entry" "${cache_rows[@]}" > "$list"
+  for f in "${!want[@]}"; do printf '%s\n' "$TREE/$f" >> "$list"; done
+  rstatus -- --place "$list"
+  if ! resident_on; then status_off; return 0; fi
+  wexp "status --place's exit" "$ST_EXIT" 0
+  for f in "${!want[@]}"; do place_row "$TREE/$f" "${want[$f]}"; done
+  for f in "${cache_rows[@]}"; do place_row "$f" 'none other'; done
+  # A cache entry names the unit whose kept result holds it
+  f=$(awk -F '\t' -v p="$entry" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")
+  [[ $f == 'key '*'+W.A' ]] || wfail "--place ${entry#"$CASE_DIR"/}: want key ...+W.A, got $f"
+}
+# place_row PATH 'KIND VALUE': ST_OUT places PATH as KIND VALUE, with a reason where KIND is `none`
+place_row() {
+  wexp "--place ${1#"$CASE_DIR"/}" "$(awk -F '\t' -v p="$1" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")" "$2"
+  if [[ $2 == 'none '* ]]; then
+    wexp "--place ${1#"$CASE_DIR"/} has a reason" \
+      "$(awk -F '\t' -v p="$1" '$1 == p { print (length($4) > 0) }' <<<"$ST_OUT")" 1
+  fi
 }
 
 # Rule 9's record parser against fixture records: each line form, a torn line and another `v` (Record.lean).

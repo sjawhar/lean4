@@ -7,6 +7,8 @@ runc): the placement function places each event against the plain package in the
 and this script checks each decision against rule 4. It also feeds it an event of a descriptor
 that is not in the map and an event with no name where one is needed (`unplaced`), and an `EACCES`
 and an `ENOSPC` result of `inotify_add_watch` (`gap`).
+Rule 4's class inventory is `test.sh`'s `place_inventory`, through `lake resident status --place`. Scoped-glob fixtures
+use `--glob-log <log> <offset> <library> <dir>` to check the build-start rescan and naming before the fresh comparison.
 
 `lean --run Place.lean <fixtures> <tree>`, in `lake env`, calls `Lake.Resident.placeEvents`, whose
 arguments are the workspace root, the watch descriptor-to-directory map, the bytes of the events,
@@ -66,7 +68,7 @@ def eventBytes (wd : Int) (mask : UInt32) (name : String) : ByteArray :=
 it), that it names nothing, a fallback, or no constraint. -/
 inductive Want where
   | names (units : List String)
-  | nothing
+  | nothing (cls : String)
   | fallback (reason : String)
   | any
 
@@ -76,13 +78,13 @@ def Want.ok (want : Want) (decision : String) : Bool :=
   | .names units =>
     words.head? == some "names" && units.all fun u =>
       if u.startsWith "*" then words.any (·.endsWith (String.mk (u.toList.drop 1))) else words.contains u
-  | .nothing => words.head? == some "nothing"
+  | .nothing cls => words == ["nothing", cls]
   | .fallback reason => words == ["fallback", reason]
   | .any => true
 
 def Want.describe : Want → String
   | .names units => s!"names {" ".intercalate units}"
-  | .nothing => "nothing <class>"
+  | .nothing cls => s!"nothing {cls}"
   | .fallback reason => s!"fallback {reason}"
   | .any => "any"
 
@@ -97,11 +99,11 @@ def want (rel : String) (e : Event) : Want :=
   | "W", "New.lean" => .names ["*W:modules"]
   | "W", "Old.lean" => if has e.mask IN_DELETE then .names ["*W:modules", "module:W.Old"] else .any
   | "W", "Sub" | "W", "Fresh" => if has e.mask IN_ISDIR then .names ["*W:modules"] else .any
-  | "W", ".C.tmp" => .nothing
+  | "W", ".C.tmp" => .nothing "hidden"
   | "W/Sub", "D.lean" => .names ["*W:modules", "module:W.Sub.D"]
   | "W/Fresh", "E.lean" => .names ["*W:modules"]
   | ".lake/build/lib/lean/W", "A.olean" => if change then .names ["module:W.A"] else .any
-  | "", "notes.txt" => .nothing
+  | "", "notes.txt" => .nothing "other"
   | _, _ => .any
 
 def check (fails : IO.Ref (Array String)) (ok : Bool) (message : String) : IO Unit := do
@@ -135,10 +137,37 @@ def place (placer : Option Placer) (tree : FilePath) (bytes : ByteArray)
   let some f := placer | return none
   return some (← f tree.toString ws bytes errors)
 
+/-- The scoped-rescan log, the modules-key class and the by-stat directory naming of one build. -/
+def checkGlobLog (file start library dir : String) : IO UInt32 := do
+  let some start := start.toNat? | throw <| IO.userError "placeFixtures: invalid log offset"
+  let bytes ← IO.FS.readBinFile file
+  let some text := String.fromUTF8? (bytes.extract start bytes.size) |
+    throw <| IO.userError "placeFixtures: invalid watch log"
+  let rows := text.splitOn "\n" |>.filterMap fun line => (Json.parse line).toOption
+  let fails ← IO.mkRef #[]
+  let hasString (j : Json) (key value : String) := (j.getObjValAs? String key).toOption == some value
+  check fails (rows.any fun j => hasString j "kind" "globFallback" &&
+    hasString j "library" library && hasString j "dir" dir)
+    s!"globFallback: no rescan for {library} at {dir}"
+  check fails (rows.any fun j => hasString j "kind" "classes" &&
+    ((j.getObjValAs? (Array Json) "units").toOption.getD #[]).any fun u =>
+      ((u.getObjValAs? String "key").toOption.getD "").endsWith s!"{library}:modules" &&
+      ((u.getObjValAs? (Array String) "classes").toOption.getD #[]).contains "named")
+    s!"globFallback: {library}:modules was not named"
+  check fails (rows.any fun j => hasString j "kind" "build" &&
+    ((j.getObjValAs? (Array Json) "named").toOption.getD #[]).any fun p =>
+      hasString p "path" dir && hasString p "by" "stat")
+    s!"globFallback: {dir} was not named by stat"
+  let n := (← fails.get).size
+  IO.println s!"placeFixtures globFallback {library}: {n} failures"
+  return if n == 0 then 0 else 1
+
 end Place
 
 open Place in
 def main (args : List String) : IO UInt32 := do
+  if let ["--glob-log", file, start, library, dir] := args then
+    return ← checkGlobLog file start library dir
   let [fixtures, tree] := args | throw <| IO.userError "usage: lean --run Place.lean <fixtures> <tree>"
   let fixtures : FilePath := fixtures
   let tree : FilePath ← IO.FS.realPath tree
@@ -146,6 +175,9 @@ def main (args : List String) : IO UInt32 := do
   let env ← importModules #[{ module := `Lake }, { module := `Lake.CLI.Main }] {}
   let placer ← if env.contains `Lake.Resident.placeEvents then some <$> evalPlacer env else pure none
   check fails placer.isSome "Lake.Resident.placeEvents is missing"
+  -- The oracle must reject an owned path classified as `other`, and a wrong class of a path that names nothing
+  check fails (!(Want.names ["module:W.A"]).ok "nothing other") "owner oracle accepted nothing other"
+  check fails (!(Want.nothing "hidden").ok "nothing other") "class oracle accepted the wrong class"
   for label in ["gvisor", "runc"] do
     let bin := fixtures / s!"events-{label}.bin"
     let jsonl := fixtures / s!"events-{label}.jsonl"
