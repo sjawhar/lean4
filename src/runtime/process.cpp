@@ -28,6 +28,10 @@ Author: Jared Roesch
 #include <paths.h>
 #include <signal.h>
 #include <limits.h> // NOLINT
+#ifdef __APPLE__
+#include <sys/param.h>
+#include <sys/stat.h>
+#endif
 #endif
 
 #ifdef __linux
@@ -512,40 +516,82 @@ static std::string default_search_path() {
 #endif
 }
 
-/* `posix_spawn` of `file`, and where it is in no executable format, of `/bin/sh file args...`, as `execvp` does. */
-static int spawn_file(pid_t * pid, char const * file, posix_spawn_file_actions_t const * fa,
-                      posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
-    int rc = posix_spawn(pid, file, fa, attr, argv.data(), envp);
-    if (rc != ENOEXEC) return rc;
+/* `posix_spawn` of `/bin/sh file args...`, as `execvp` runs a file in no executable format. */
+static int spawn_shell(pid_t * pid, char const * file, posix_spawn_file_actions_t const * fa,
+                       posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
     buffer<char *> sh_argv;
-    sh_argv.push_back(const_cast<char *>(_PATH_BSHELL));
+#ifdef __APPLE__
+    sh_argv.push_back(argv[0]);  // Libc gen/FreeBSD/exec.c, execvPe: the shell's `argv[0]` is the command's
+#else
+    sh_argv.push_back(const_cast<char *>(_PATH_BSHELL));  // glibc posix/execvpe.c, maybe_script_execute
+#endif
     sh_argv.push_back(const_cast<char *>(file));
     for (size_t i = 1; i < argv.size(); i++) sh_argv.push_back(argv[i]);
     return posix_spawn(pid, _PATH_BSHELL, fa, attr, sh_argv.data(), envp);
 }
 
-/* `execvp`'s search of the directories of `path` for `file`, with `spawn_file` for its `execve`: an empty entry is
-   the current directory, and an entry where the start fails with `ENOENT`, `EACCES` and the like is skipped. */
+/* `posix_spawn` of `file`, through `spawn_shell` where it is in no executable format. */
+static int spawn_file(pid_t * pid, char const * file, posix_spawn_file_actions_t const * fa,
+                      posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
+    int rc = posix_spawn(pid, file, fa, attr, argv.data(), envp);
+    return rc == ENOEXEC ? spawn_shell(pid, file, fa, attr, argv, envp) : rc;
+}
+
+/* `execvp`'s search of the directories of `path` for `file`, with `posix_spawn` for its `execve`. */
 static int spawn_search(pid_t * pid, char const * file, char const * path, posix_spawn_file_actions_t const * fa,
                         posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
     if (!*file) return ENOENT;
     bool eacces = false;
     std::string candidate;
-    while (true) {
-        char const * end = strchr(path, ':');
-        if (!end) end = path + strlen(path);
-        candidate.assign(path, end);
+#ifdef __APPLE__
+    // Libc gen/FreeBSD/exec.c, execvPe
+    size_t ln = strlen(file);
+    for (char const * p = path; p;) {
+        char const * end = strchr(p, ':');
+        if (!end) end = p + strlen(p);
+        if (p == end) candidate = "."; else candidate.assign(p, end);
+        p = *end ? end + 1 : nullptr;
+        if (candidate.size() + ln + 2 > MAXPATHLEN) continue;
+        candidate += '/';
+        candidate += file;
+        int rc = posix_spawn(pid, candidate.c_str(), fa, attr, argv.data(), envp);
+        switch (rc) {
+        case 0: return 0;
+        case ENOEXEC: return spawn_shell(pid, candidate.c_str(), fa, attr, argv, envp);
+        case ELOOP: case ENAMETOOLONG: case ENOENT: case ENOTDIR: break;
+        case E2BIG: case ENOMEM: case ETXTBSY: return rc;
+        default: {
+            struct stat st;
+            if (stat(candidate.c_str(), &st) != 0) break;
+            if (rc != EACCES) return rc;
+            eacces = true;
+        }
+        }
+    }
+#else
+    // glibc posix/execvpe.c, __execvpe_common
+    if (strnlen(file, NAME_MAX + 1) > NAME_MAX) return ENAMETOOLONG;
+    size_t path_len = strnlen(path, PATH_MAX - 1) + 1;
+    char const * end;
+    for (char const * p = path; ; p = end) {
+        end = strchr(p, ':');
+        if (!end) end = p + strlen(p);
+        if (static_cast<size_t>(end - p) >= path_len) {
+            if (!*end) break;
+            continue;  // glibc then tries `file` in the current directory, as for an empty entry
+        }
+        candidate.assign(p, end);
         if (!candidate.empty()) candidate += '/';
         candidate += file;
-        int rc = spawn_file(pid, candidate.c_str(), fa, attr, argv, envp);
-        switch (rc) {
+        switch (int rc = spawn_file(pid, candidate.c_str(), fa, attr, argv, envp)) {
         case EACCES: eacces = true; break;
         case ENOENT: case ESTALE: case ENOTDIR: case ENODEV: case ETIMEDOUT: break;
         default: return rc;
         }
-        if (!*end) return eacces ? EACCES : ENOENT;
-        path = end + 1;
+        if (!*end++) break;
     }
+#endif
+    return eacces ? EACCES : ENOENT;
 }
 
 /* Starts `argv[0]` as `execvp` in a child with the environment `envp` would. */
