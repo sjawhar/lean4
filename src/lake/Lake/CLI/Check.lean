@@ -19,6 +19,7 @@ import Init.Data.ToString.Macro
 import Init.System.IO
 import Init.System.Platform
 import Lake.Util.Proc
+import Lake.CLI.Resident.Dir
 import Std.Internal.UV.System
 
 /-!
@@ -166,13 +167,10 @@ Only the paths in `writablePaths` are writable, and the network is a namespace r
 a run either has one or has none at all.
 -/
 def buildSandboxArgs (spawnArgs : SandboxArgs) (env : Array (String × String))
-    (projectDir : System.FilePath) : Array String :=
-  let args := #[
-    "--ro-bind", "/", "/",
-    "--tmpfs", "/home",
-    "--tmpfs", "/root",
-    "--tmpfs", "/run/user",
-    "--tmpfs", "/tmp",
+    (projectDir secretRoot : System.FilePath) : Array String :=
+  let args := Lake.Resident.sandboxTmpfsRoots.foldl (init := #["--ro-bind", "/", "/"])
+    (fun acc path => acc ++ #["--tmpfs", path])
+  let args := args ++ #[
     "--dir", "/tmp/home",
     "--dev", "/dev",
     "--proc", "/proc",
@@ -184,11 +182,15 @@ def buildSandboxArgs (spawnArgs : SandboxArgs) (env : Array (String × String))
     (fun acc path => acc ++ #["--ro-bind", path.toString, path.toString])
   let args := spawnArgs.writablePaths.foldl (init := args)
     (fun acc path => acc ++ #["--bind", path.toString, path.toString])
+  -- Last mount: covers the resident processes' secrets even where a bound path lies under `/tmp`.
+  let args := args ++ #["--tmpfs", secretRoot.toString]
   let args := env.foldl (init := args) (fun acc (name, value) => acc ++ #["--setenv", name, value])
   -- Set last, so it wins over an inherited one: the invoking user's `HOME` is no longer there to
   -- point at, and `git` and Lake's caches want somewhere writable. This one goes with the run.
   let args := args ++ #[
     "--setenv", "HOME", "/tmp/home",
+    "--setenv", "LAKE_RESIDENT", "0",
+    "--setenv", "LAKE_RESIDENT_SANDBOX", "1",
     "--unshare-all",
     "--die-with-parent",
     "--new-session"
@@ -216,7 +218,7 @@ def sandboxSpawnArgs (spawnArgs : SandboxArgs) : M IO.Process.SpawnArgs := do
       cmd := (← read).whichEnvBin.toString
       args :=
         #["-i", whichSandbox]
-          ++ buildSandboxArgs spawnArgs (← sandboxEnv spawnArgs) (← getProjectDir)
+          ++ buildSandboxArgs spawnArgs (← sandboxEnv spawnArgs) (← getProjectDir) (← Lake.Resident.secretRoot)
       cwd := ← getProjectDir
     }
 
@@ -260,6 +262,33 @@ def runSandBoxed (spawnArgs : SandboxArgs) : M Unit := do
   let ret ← runSandBoxedExitCode spawnArgs
   if ret != 0 then
     throw <| .userError s!"Child exited with {ret}"
+
+/-- Runs a `lake build` in the sandbox and appends its `reason: sandbox` line to the client log
+outside it. With `--inadvisably-no-sandbox` no sandbox runs and the child writes its own line. -/
+def runSandBoxedBuild (spawnArgs : SandboxArgs) : M Unit := do
+  match (← read).whichSandbox with
+  | .noSandbox => runSandBoxed spawnArgs
+  | .path _ =>
+    let atMs ← Lake.Resident.wallMs
+    let started ← IO.monoMsNow
+    let proc ← spawnProc (← sandboxSpawnArgs spawnArgs)
+    let builderPid := proc.pid.toNat
+    let ret ← proc.wait
+    let ms := (← IO.monoMsNow) - started
+    let settings ← Lake.Resident.Settings.read
+    unless settings.sandbox do
+      let dir? ← Lake.Resident.resolveDir settings.dir
+      let projectDir ← getProjectDir
+      let ws := match ← (IO.FS.realPath projectDir).toBaseIO with
+        | .ok p => p.toString
+        | .error _ => projectDir.toString
+      Lake.Resident.appendLogLine (settings.logFile dir?) <| Lake.Resident.LogLine.toJson {
+        atMs, clientPid := ← Lake.Resident.selfPid, workspace := ws
+        args := spawnArgs.args.toList, handled := "local", builderPid
+        reason? := some "sandbox", exit := ret.toNat, ms
+      }
+    if ret != 0 then
+      throw <| .userError s!"Child exited with {ret}"
 
 /--
 Materializes the project's dependencies into `.lake` and reports the environment the workspace
@@ -365,7 +394,7 @@ def safeLakeBuild (targets : Array Lean.Name) : M Unit := do
     IO.FS.createDir dotLakeDir
 
   let whichLake := (← read).whichLake
-  runSandBoxed {
+  runSandBoxedBuild {
     cmd := whichLake.toString,
     args := #["build"] ++ targetArgs,
     envPass := #["PATH", "LEAN_ABORT_ON_PANIC"]

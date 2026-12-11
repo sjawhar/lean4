@@ -187,6 +187,14 @@ public def awaitRemoteReadProbe : BaseIO Unit := do
     discard <| waitUntil t ((← IO.monoMsNow) + remoteReadProbeTryMs)
 
 /--
+Waits for the probe read in flight (`awaitRemoteReadProbe`), then forgets its task, so that the
+resident Lake process holds no task of an ended build.
+-/
+public def resetRemoteReadProbe : BaseIO Unit := do
+  awaitRemoteReadProbe
+  remoteReadProbeTask.set none
+
+/--
 While this build has stopped reading the shared remote cache, sends a probe read of `url` (the
 mapping of a read that the stop skipped) if no probe is in flight and `remoteReadProbeSecs` have
 passed since the stop or since the last probe started. The probe goes on in the background: the

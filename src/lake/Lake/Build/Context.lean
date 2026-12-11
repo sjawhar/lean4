@@ -77,6 +77,11 @@ public structure BuildConfig extends LogConfig where
   command that exits right after its build sets this (`lake build`). A process that runs more builds must not.
   -/
   forgetContext : Bool := false
+  /--
+  The build's cancellation token, set by its caller to stop the build as `--fail-fast` does (the resident
+  Lake process sets it when the client's connection closes). Without one, a `failFast` build makes its own.
+  -/
+  cancelTk? : Option IO.CancelToken := none
 
 /--
 Whether the build should show progress information.
@@ -285,13 +290,6 @@ public structure BuildContext extends BuildConfig, Context where
   If `none`, tracking outputs is disabled for this build.
   -/
   outputsRef? : Option CacheRef := none
-  /--
-  Cancellation token for the build. Once the token is set, job continuations
-  (e.g., `Job.mapM` / `Job.bindM`) error instead of scheduling new work;
-  already-running tasks complete normally. If `none`, cancellation is disabled.
-   Only the build monitor should set this token: reporting assumes that a counted failure exists when the token is set.
-  -/
-  cancelTk? : Option IO.CancelToken := none
   /-- The stamp files of the workspace's packages as the build found them (`openStamps`). -/
   stamps : StampView := {}
   /--

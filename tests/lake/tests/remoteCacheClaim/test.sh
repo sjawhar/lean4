@@ -42,6 +42,11 @@ CLOSED_GATE="$WORK_DIR/closed.gate"
 
 claim_check() { "$PYTHON" "$TEST_DIR/claim_check.py" "$@"; }
 push_check() { "$PYTHON" "$TEST_DIR/../remoteCachePush/push_check.py" "$@"; }
+# The Lake process that runs a build is the resident Lake process that runs it, else its `lake`
+# (`../resident-pid.sh`); `client_log_mark` is the client log's size (`log_mark` of
+# `../resident-lib.sh`), past which a `lake` that starts later writes its line
+RPID="$TEST_DIR/../resident-pid.sh"
+client_log_mark() { (source "$TEST_DIR/../resident-lib.sh" && log_mark); }
 
 # A claim's object is `<endpoint>/claim/...`; the package's own remote scope ends in `claim` too.
 # Checks that a build recorded no claim failure in its read status (a build that recorded no
@@ -78,6 +83,23 @@ exec "$(type -P curl)" "\$@"
 EOF
 chmod +x "$WORK_DIR/refuse-claim-curl.sh"
 
+# A `curl` that never sends an upload of an object (an artifact or a mapping: a `PUT` whose last
+# argument is not a claim's URL): it waits in the `open` of `hold-put.fifo`, which no process opens
+# to write, until it is killed. It runs the real `curl` for every other request.
+mkfifo "$WORK_DIR/hold-put.fifo"
+cat > "$WORK_DIR/hold-put-curl.sh" << EOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" -X PUT "*)
+    case "\${@: -1}" in
+      */a0/claim/*) ;;
+      *) : < "$WORK_DIR/hold-put.fifo"; exit 1 ;;
+    esac ;;
+esac
+exec "$(type -P curl)" "\$@"
+EOF
+chmod +x "$WORK_DIR/hold-put-curl.sh"
+
 # One machine's build, in a session of its own (so that a case can kill all of it):
 # `build.sh <tree> <cache> <log> <target>...`. The other settings come from the environment.
 # It records its process ID in `<log>.pid`, and stops the build after `$HANG_SECS` seconds, so that
@@ -101,11 +123,12 @@ exec 12> "$lock.extra"
 EOF
 export LAKE HANG_SECS
 
-# Kills what earlier cases left running: each machine's build session, and the detached pushes
-# that its builds started (each in a process group of its own, with the `curl` runs of its
-# requests), and waits until they are gone, so that they send no more requests to the remote
-# cache. A process ID is killed only while it still names this test's work directory, so that a
-# reused ID is left alone.
+# Kills what earlier cases left running: each machine's build session, with the process group of
+# the resident Lake process that runs its build (`lake_group`), and the detached pushes that its
+# builds started (each in a process group of its own, with the `curl` runs of its requests), and
+# waits until they are gone, so that they send no more requests to the remote cache. A process ID
+# is killed only while it still names this test's work directory, so that a reused ID is left
+# alone.
 kill_machines() {
   local f pid group own groups=()
   own="$(ps -o pgid= -p $$ | tr -d ' ')"
@@ -113,8 +136,9 @@ kill_machines() {
     if [ -f "$f" ]; then
       pid="$(cat "$f")"
       if grep -qaF "$WORK_DIR" "/proc/$pid/cmdline" 2> /dev/null; then
-        kill -KILL -- -"$pid" 2> /dev/null || true
-        groups+=("$pid")
+        group="$(lake_group "$pid" "${f%.pid}")"
+        kill -KILL -- -"$pid" ${group:+-"$group"} 2> /dev/null || true
+        groups+=("$pid" ${group:+"$group"})
       fi
     fi
   done
@@ -149,7 +173,7 @@ claim_fresh() {
   kill_machines
   rm -rf "$TREE_A" "$TREE_B" "$CACHE_A" "$CACHE_B" "$OBJECTS" "$CLAIMS" 2> /dev/null || sleep 1
   test_cmd rm -rf "$TREE_A" "$TREE_B" "$CACHE_A" "$CACHE_B" "$OBJECTS" "$CLAIMS" \
-    "$LOG_A" "$LOG_B" "$LOG_A.pid" "$LOG_B.pid"
+    "$LOG_A" "$LOG_B" "$LOG_A.pid" "$LOG_B.pid" "$LOG_A.mark" "$LOG_B.mark"
   test_cmd cp -r "$TEST_DIR/claim" "$TREE_A"
   test_cmd cp -r "$TEST_DIR/claim" "$TREE_B"
   test_cmd chmod -R u+w "$TREE_A" "$TREE_B"
@@ -166,8 +190,28 @@ on_m() {
   env "${slots[@]}" LAKE_REMOTE_CACHE="${CLAIM_SERVICE:-bearer}" LAKE_CACHE_TOKEN_CMD="$TOKEN_CMD" \
     LAKE_REMOTE_CACHE_QUEUE=true "$@"
 }
-# Starts a machine's build in the background: `start_build <tree> <cache> <log> <target>...`
-start_build() { on_m setsid bash "$WORK_DIR/build.sh" "$@" & }
+# Starts a machine's build in the background: `start_build <tree> <cache> <log> <target>...`. It
+# records the client log's size in `<log>.mark`.
+start_build() { client_log_mark > "$3.mark"; on_m setsid bash "$WORK_DIR/build.sh" "$@" & }
+# The process group of the resident Lake process that runs the build of the machine's session
+# `<pid>` that `start_build` started, while its `lake` runs (`../resident-pid.sh`); nothing where
+# that `lake` builds in its own process, in the session's group: `lake_group <pid> <log>`
+lake_group() {
+  local lake builder group
+  lake="$(pgrep -P "$1" || true)"
+  [ -n "$lake" ] || return 0
+  builder="$("$RPID" "$lake" "$(cat "$2.mark" 2> /dev/null || echo 0)" || true)"
+  group="$(ps -o pgid= -p "$builder" 2> /dev/null | tr -d ' ' || true)"
+  if [ -n "$group" ] && [ "$group" != "$1" ]; then echo "$group"; fi
+}
+# Kills a machine's build that `start_build` started, as a kill of its session kills its `lake`:
+# the session, and the process group of the resident Lake process that runs the build
+kill_build() {
+  local pid group
+  pid="$(cat "$1.pid")"
+  group="$(lake_group "$pid" "$1")"
+  test_cmd kill -KILL -- -"$pid" ${group:+-"$group"}
+}
 # Runs a machine's build to its end and checks its exit code: `run_build <rc> <tree> <cache> <log> <target>...`
 run_build() {
   local rc=$1 got=0
@@ -355,7 +399,7 @@ case_claim_takeover() {
   match_text "\"holder\":\"$holder\"" "$CLAIMS/$SLOW"
   test_exp "$(count "^PUT /bearer/a0/claim/.*/$SLOW -> 200 auth=bearer gen=[1-9]" "$SERVER_LOG")" -ge 3
   # Killed: B takes the claim over
-  test_cmd kill -KILL -- -"$(cat "$LOG_A.pid")"
+  kill_build "$LOG_A"
   wait $PID_A || true
   wait_build $PID_B "$LOG_B"
   match_text 'Built Claim.Slow' "$LOG_B"
@@ -375,7 +419,7 @@ case_claim_dead_holder() {
   PID_A=$!
   test_cmd claim_check wait-entries "$CLAIMS" 1 --timeout $HANG_SECS
   test_cmd claim_check state "$CLAIMS/$(ls "$CLAIMS")" building
-  test_cmd kill -KILL -- -"$(cat "$LOG_A.pid")"
+  kill_build "$LOG_A"
   wait $PID_A || true
   run_build 0 "$TREE_B" "$CACHE_B" "$LOG_B" Claim.Slow
   match_text 'Built Claim.Slow' "$LOG_B"
@@ -601,12 +645,17 @@ case_claim_queued_killed() {
   # seen it unchanged for 5 s (its holder's process is gone), instead of waiting out the takeover
   # time (600 s): by the remote cache's clock and by its own, the claim was not stale yet.
   claim_fresh
-  CLAIM_SERVICE=slowobj start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim claimexe
+  # A's compile of `Claim.Slow` waits at the closed gate, so A's build still runs when the case
+  # kills it, however long its push takes to make a claim `queued`. A's `curl` holds each upload
+  # of an object (`hold-put-curl.sh`), so none of A's artifacts or mappings reaches the remote
+  # cache before the kill.
+  CLAIM_SERVICE=slowobj CURL="$WORK_DIR/hold-put-curl.sh" LAKE_TEST_CLAIM_GATE="$CLOSED_GATE" \
+    start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim claimexe Claim.Slow
   PID_A=$!
   # Wait until a claim of A's is `queued`, which only a compiled input gets
   test_cmd claim_check wait-state "$CLAIMS" queued --timeout $HANG_SECS
   QUEUED="$(claim_check first-state "$CLAIMS" queued)"
-  test_cmd kill -KILL -- -"$(cat "$LOG_A.pid")"
+  kill_build "$LOG_A"
   wait $PID_A || true
   kill_machines
   test_exp ! -e "$OBJECTS/in/$QUEUED.json"
@@ -709,7 +758,7 @@ case_claim_follow_reap() {
   test_exp -e "$CACHE_A/push-follow/build.2.0.fresh.tmp"
   # The running build's own file is there
   test_cmd_eq 2 claim_check count-files "$CACHE_A/push-follow"
-  test_cmd kill -KILL -- -"$(cat "$LOG_A.pid")"
+  kill_build "$LOG_A"
   wait $PID_A || true
 }
 
@@ -764,7 +813,8 @@ share_module() {
   done
 }
 # The holder of the claims of a machine's build that `start_build` started (see `claimHolder`):
-# the host and the process ID of its `lake`, the child of the `timeout` that `build.sh` became
+# the host and the process ID of the Lake process that runs it (`../resident-pid.sh`), the resident
+# Lake process that runs it or else its `lake`, the child of the `timeout` that `build.sh` became
 build_holder() {
   local pid= deadline=$((SECONDS + HANG_SECS))
   claim_check wait-file "$1.pid" --timeout $HANG_SECS > /dev/null
@@ -774,7 +824,7 @@ build_holder() {
     sleep 0.1
   done
   [ -n "$pid" ] || { echo "FAILURE: no lake process under $(cat "$1.pid")" >&2; return 1; }
-  echo "$(hostname):$pid"
+  echo "$(hostname):$("$RPID" "$pid" "$(cat "$1.mark")")"
 }
 
 # Two builds of the shared input pair: A compiles `Claim.Slow` until B has read A's claim of it (a

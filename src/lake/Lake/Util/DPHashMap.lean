@@ -69,6 +69,20 @@ public instance : Inhabited (Node κ β) := ⟨.empty⟩
     else insert h k v shift (split h' shift n)
   | .branch cs => .branch (cs.modify (childIdx h shift) (insert h k v (shift + 4)))
 
+/-- The node less the entry of `k`, which has the hash `h`. A branch keeps its place where its children
+become empty; an exclusive node is updated in place. -/
+@[specialize] public partial def erase [BEq κ] (h : UInt64) (k : κ) (shift : UInt64) : Node κ β → Node κ β
+  | .empty => .empty
+  | n@(.leaf h' k' _) => if h' == h && k' == k then .empty else n
+  | n@(.collision h' es) =>
+    if h' == h then
+      match es.filter fun e => !(e.1 == k) with
+      | [] => .empty
+      | [⟨k', v'⟩] => .leaf h k' v'
+      | es' => .collision h es'
+    else n
+  | .branch cs => .branch (cs.modify (childIdx h shift) (erase h k (shift + 4)))
+
 @[specialize] public partial def foldl (f : σ → (k : κ) → β k → σ) (s : σ) : Node κ β → σ
   | .empty => s
   | .leaf _ k v => f s k v
@@ -90,6 +104,10 @@ public instance : Inhabited (DPHashMap κ β) := ⟨empty⟩
 
 @[inline] public def insert (self : DPHashMap κ β) (k : κ) (v : β k) : DPHashMap κ β :=
   ⟨self.root.insert (hash k) k v 0⟩
+
+/-- The map less the entry of `k`. -/
+@[inline] public def erase (self : DPHashMap κ β) (k : κ) : DPHashMap κ β :=
+  ⟨self.root.erase (hash k) k 0⟩
 
 /-- Folds `f` over the entries of the map, in an unspecified order. -/
 @[inline] public def foldl (f : σ → (k : κ) → β k → σ) (init : σ) (self : DPHashMap κ β) : σ :=

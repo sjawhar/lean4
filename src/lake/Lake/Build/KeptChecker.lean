@@ -11,7 +11,7 @@ public import Std.Sync.Channel
 public import Std.Data.HashMap.Basic
 public import Init.System.Promise
 import Init.Data.String.TakeDrop
-import Lake.Util.Proc
+public import Lake.Util.Proc
 
 /-!
 # Kept-module checker client
@@ -60,7 +60,7 @@ public inductive KeptVerdict
 
 /-- The checker process. Its standard input is written only by its writer task. -/
 public abbrev KeptChecker.Proc :=
-  IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit}
+  ChildWithStderr .piped .piped
 
 /-- A running checker: its process, the queue of its writer task, and its number (see `spawns`). -/
 public structure KeptChecker.Running where
@@ -134,10 +134,10 @@ def parseReply (line : String) : Except String (Nat × KeptVerdict) := do
     return (id, .rejected ((json.getObjValAs? String "reason").toOption.getD "no reason given"))
 
 partial def readReplies (self : KeptChecker) (proc : Proc) (gen : Nat) : IO Unit := do
-  let line ← proc.stdout.getLine
+  let line ← proc.child.stdout.getLine
   if line.isEmpty then
     self.died gen "the checker exited"
-    discard <| proc.wait
+    discard <| proc.child.wait
     return
   match parseReply line.trimAscii.copy with
   | .ok (id, verdict) =>
@@ -153,12 +153,12 @@ partial def readReplies (self : KeptChecker) (proc : Proc) (gen : Nat) : IO Unit
     else
       self.died gen s!"the checker replied to request {id}, which it was not asked or had already \
         answered"
-      proc.kill
-      discard <| proc.wait
+      proc.child.kill
+      discard <| proc.child.wait
   | .error e =>
     self.died gen s!"the checker wrote a malformed reply ({e}): {line.trimAscii}"
-    proc.kill
-    discard <| proc.wait
+    proc.child.kill
+    discard <| proc.child.wait
 
 /--
 Writes the requests queued for checker number `gen` to its standard input, until its queue is
@@ -187,24 +187,24 @@ partial def watch (self : KeptChecker) : IO Unit := do
   | some none => watch self
   | some (some r) =>
     self.died r.gen s!"the checker sent no reply for {self.timeoutMs / 1000} s and was killed"
-    try r.proc.kill catch _ => pure ()
+    try r.proc.child.kill catch _ => pure ()
     watch self
 
 /-- Starts checker number `gen` with its reader and writer tasks. -/
 def start (self : KeptChecker) (gen : Nat) : IO Running := do
   -- The writer task writes to this child's `stdin`: the child `Child.takeStdin` returns has lost
   -- `setsid`, so its `kill` would reach the checker only
-  let proc ← spawnProc (inheritBuildLock := false) {
+  let proc : Proc ← spawnProcWithStderr (inheritBuildLock := false) {
     cmd := self.cmd
     env := #[("LEAN_SYSROOT", some self.sysroot.toString)]
-    stdin := .piped, stdout := .piped, stderr := .inherit
+    stdin := .piped, stdout := .piped
     -- a process group of its own, so that a kill also reaches the checker's own children, which
     -- would otherwise hold its pipes open
     setsid := true
   }
   let outbox : Std.CloseableChannel (Nat × String) ← Std.CloseableChannel.new
   discard <| IO.asTask (prio := .dedicated) (self.readReplies proc gen)
-  discard <| IO.asTask (prio := .dedicated) (self.writeRequests proc.stdin outbox gen)
+  discard <| IO.asTask (prio := .dedicated) (self.writeRequests proc.child.stdin outbox gen)
   return {proc, outbox, gen}
 
 /--
@@ -264,6 +264,6 @@ public def close (self : KeptChecker) : IO Unit := do
     return s.running?
   if let some r := running? then
     discard <| r.outbox.close.toBaseIO
-    try r.proc.kill catch _ => pure ()
+    try r.proc.child.kill catch _ => pure ()
 
 end KeptChecker

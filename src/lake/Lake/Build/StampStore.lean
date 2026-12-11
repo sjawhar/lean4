@@ -62,6 +62,8 @@ order, and the records whole and back to back in the index's order, up to the fi
 public structure StampData where
   bytes : ByteArray := .empty
   count : Nat := 0
+  /-- The read of the file failed otherwise than by its absence, so that it gave no records. -/
+  readError : Bool := false
 
 def StampData.ofBytes (bs : ByteArray) : StampData := Id.run do
   unless bs.size ≥ 24 && getU64 bs 0 == stampMagic && (getU64 bs 16).toNat == bs.size do return {}
@@ -248,11 +250,54 @@ the changes.
 -/
 builtin_initialize stampWriting : Std.Mutex Unit ← Std.Mutex.new ()
 
-/-- The stamp file `file` as it is now (no records if it is missing or does not have the form). -/
+/--
+Forgets the stamp files as this process last read them, and the changes not written (a build writes
+its changes when it ends), so that the next build reads each file as a new process would.
+-/
+public def resetStampCache : BaseIO Unit := do
+  stampFiles.atomically (set ({} : Std.HashMap FilePath (Task StampData)))
+  stampPending.set {}
+
+/-- A stamp file as one `lstat` found it. -/
+public inductive StampStat where
+  /-- No file. -/
+  | absent
+  /-- Its metadata, of a regular file or of another kind of file. -/
+  | found (md : IO.FS.Metadata)
+  /-- The `lstat` failed otherwise. -/
+  | unknown
+
+/-- One `lstat` of `file`. -/
+public def StampStat.of (file : FilePath) : BaseIO StampStat := do
+  match ← file.symlinkMetadata.toBaseIO with
+  | .ok md => return .found md
+  | .error (.noFileOrDirectory ..) => return .absent
+  | .error _ => return .unknown
+
+/-- Whether two `lstat`s found the same: both no file, or both the same device, inode, size, and modification and
+status change times. -/
+public def StampStat.same : StampStat → StampStat → Bool
+  | .absent, .absent => true
+  | .found a, .found b =>
+    a.device == b.device && a.inode == b.inode && a.byteSize == b.byteSize && a.modified == b.modified &&
+      a.statusChanged == b.statusChanged
+  | _, _ => false
+
+/--
+Set by the resident process for its builds, unset outside it: called after each write of a stamp file by this process,
+with the file as an `lstat` found it under the lock just before the read that the write merged its changes into, and
+the metadata of the file the write renamed into place, where the write held the lock, a second `lstat` after the read
+found the same, the read succeeded and the file is still the write's temporary file; else with none.
+-/
+public builtin_initialize stampWriteHook :
+    IO.Ref (Option (FilePath → Option (StampStat × IO.FS.Metadata) → BaseIO Unit)) ← IO.mkRef none
+
+/-- The stamp file `file` as it is now (no records if it is missing, cannot be read or does not have the form). -/
 def readStamps (file : FilePath) : BaseIO StampData := do
   match ← (IO.FS.readBinFile file).toBaseIO with
   | .ok bs => return StampData.ofBytes bs
-  | .error _ => return {}
+  | .error (.noFileOrDirectory ..) => return {}
+  | .error _ => return {readError := true}
 
 /--
 The task that reads the stamp file `file` for this process (started the first time, on a thread of
@@ -351,7 +396,12 @@ def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChang
         pure (some lock)
       catch _ => pure none
     try
+      let hook? ← stampWriteHook.get
+      let mut before := StampStat.unknown
+      let mut afterRead := StampStat.unknown
+      if hook?.isSome then before ← StampStat.of file
       let old ← readStamps file
+      if hook?.isSome then afterRead ← StampStat.of file
       IO.FS.writeFile tmp ""
       let fileData ← tmp.metadata
       let mut new := #[]
@@ -372,6 +422,14 @@ def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChang
       IO.FS.writeBinFile tmp bytes
       IO.FS.rename tmp file
       stampFiles.atomically <| modify (·.insert file (.pure {bytes, count := pieces.size}))
+      if let some hook := hook? then
+        -- A write is this process's alone only under the lock, of the file that `before` found, onto its own inode
+        let own := match lock?, ← StampStat.of file with
+          | some _, .found md =>
+            let ownInode := md.device == fileData.device && md.inode == fileData.inode
+            if before.same afterRead && !old.readError && ownInode then some (before, md) else none
+          | _, _ => none
+        hook file own
     finally
       if let some lock := lock? then lock.unlock
   if let .error _ ← write.toBaseIO then

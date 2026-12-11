@@ -71,6 +71,23 @@ replays_m() {
 opened() { grep -E "open(at)?\(.*[\"/]$2\", O_RDONLY" "$1" || true; }
 # before_exec TRACE SRC -- the lines of TRACE before the first `execve` whose arguments name SRC
 before_exec() { awk -v s="$2" '/execve\(/ && index($0, s) { exit } { print }' "$1"; }
+# traced_lake TRACE STRACE_OPTION... -- LAKE_ARG...: `strace -f STRACE_OPTION... -o TRACE lake LAKE_ARG...`, with the
+# status of `lake`. The trace holds the Lake process that runs the build: with the resident Lake process on, the build
+# starts a resident process of its own (`TRACED_BUILD` gives it a key that no running process has), which `strace -f`
+# follows from its start; once `lake` has exited, strace (`-I 1`, so that `SIGTERM` ends it) detaches from that process.
+traced_lake() {
+  local trace=$1 spid opts=()
+  shift
+  while [ "$1" != -- ]; do opts+=("$1"); shift; done
+  shift
+  rm -f traced.rc
+  TRACED_BUILD=1 strace -f -I 1 "${opts[@]}" -o "$trace" sh -c '"$@"; echo $? > traced.rc' sh "$LAKE" "$@" &
+  spid=$!
+  until [ -e traced.rc ] || ! kill -0 "$spid" 2> /dev/null; do sleep 0.1; done
+  kill -TERM "$spid" 2> /dev/null || true
+  wait "$spid" || true
+  return "$(cat traced.rc 2> /dev/null || echo 1)"
+}
 
 # 1. A record of the log is taken only for the bytes it was made from. A second process's check of `P.M` hashes
 # `P/D.olean` and records it. Then `P/D.olean` gets other bytes of the same size in place, with its modification time
@@ -140,7 +157,7 @@ case2() {
   replays_m t 1
   ede t 2
   echo '$' strace lake build -v P.R
-  strace -f -e trace=open,openat -o open.trace "$LAKE" -d t build -v P.R > produced.out 2>&1
+  traced_lake open.trace -e trace=open,openat -- -d t build -v P.R > produced.out 2>&1
   cat produced.out
   match_text "Replayed P.M" produced.out
   match_text "Replayed P.R" produced.out
@@ -175,7 +192,7 @@ case3() {
   test_cmd mv -f bad.tmp "$p"
   if command -v strace > /dev/null; then
     echo '$' strace lake build -v P.R
-    LAKE_KEPT_CHECKER="$STUB" strace -f -s 4096 -e trace=open,openat,execve -o open.trace "$LAKE" -d t build -v P.R \
+    LAKE_KEPT_CHECKER="$STUB" traced_lake open.trace -s 4096 -e trace=open,openat,execve -- -d t build -v P.R \
       > produced.out 2>&1
     cat produced.out
     before_exec open.trace "P/R.lean" > before.trace

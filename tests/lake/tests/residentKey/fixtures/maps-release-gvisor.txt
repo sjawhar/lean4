@@ -1,0 +1,110 @@
+2f435800000-2f475800000 rw-p 00000000 00:00 0 
+564eddf24000-564eddf25000 r--p 00000000 00:31 253519                     /legion/scratch/tmp/impl-2856/pod/rel/bin/lake
+564eddf25000-564eddf27000 r-xp 00000000 00:31 253519                     /legion/scratch/tmp/impl-2856/pod/rel/bin/lake
+564eddf27000-564eddf28000 r--p 00001000 00:31 253519                     /legion/scratch/tmp/impl-2856/pod/rel/bin/lake
+564eddf28000-564eddf29000 rw-p 00001000 00:31 253519                     /legion/scratch/tmp/impl-2856/pod/rel/bin/lake
+564eddf29000-564eddf5f000 rw-p 00000000 00:00 0                          [heap]
+7f598821f000-7f5988a1f000 rw-p 00000000 00:00 0                          [stack]
+7fa954000000-7fa954023000 rw-p 00000000 00:00 0 
+7fa954023000-7fa958000000 ---p 00000000 00:00 0 
+7fa95bfff000-7fa95c000000 ---p 00000000 00:00 0 
+7fa95c000000-7fa99c000000 rw-p 00000000 00:00 0 
+7fa99c000000-7fa99c023000 rw-p 00000000 00:00 0 
+7fa99c023000-7fa9a0000000 ---p 00000000 00:00 0 
+7fa9a27ec000-7fa9a27ed000 ---p 00000000 00:00 0 
+7fa9a27ed000-7fa9e27ed000 rw-p 00000000 00:00 0 
+7fa9e27ed000-7fa9e2a43000 rw-p 00000000 00:00 0 
+7fa9e2a43000-7fa9e2a47000 r--p 00000000 00:31 219135                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgcc_s.so.1
+7fa9e2a47000-7fa9e2a6a000 r-xp 00004000 00:31 219135                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgcc_s.so.1
+7fa9e2a6a000-7fa9e2a6e000 r--p 00027000 00:31 219135                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgcc_s.so.1
+7fa9e2a6e000-7fa9e2a6f000 r--p 0002a000 00:31 219135                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgcc_s.so.1
+7fa9e2a6f000-7fa9e2a72000 rw-p 0002b000 00:31 219135                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgcc_s.so.1
+7fa9e2a72000-7fa9e2a9a000 r--p 00000000 00:33 89                         /usr/lib/x86_64-linux-gnu/libc.so.6
+7fa9e2a9a000-7fa9e2c37000 r-xp 00028000 00:33 89                         /usr/lib/x86_64-linux-gnu/libc.so.6
+7fa9e2c37000-7fa9e2c85000 r--p 001c5000 00:33 89                         /usr/lib/x86_64-linux-gnu/libc.so.6
+7fa9e2c85000-7fa9e2c89000 r--p 00212000 00:33 89                         /usr/lib/x86_64-linux-gnu/libc.so.6
+7fa9e2c89000-7fa9e2c8b000 rw-p 00216000 00:33 89                         /usr/lib/x86_64-linux-gnu/libc.so.6
+7fa9e2c8b000-7fa9e2c98000 rw-p 00000000 00:00 0 
+7fa9e2c98000-7fa9e2d7a000 r--p 00000000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e2d7a000-7fa9e30a9000 r-xp 000e2000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e30a9000-7fa9e31cd000 r--p 00411000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e31cd000-7fa9e3244000 r--p 00534000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e3244000-7fa9e3247000 rw-p 005ab000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e3247000-7fa9e324a000 rw-p 00000000 00:00 0 
+7fa9e324a000-7fa9e3274000 rw-p 005af000 00:31 219134                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libcrypto.so.3
+7fa9e3274000-7fa9e3296000 r--p 00000000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e3296000-7fa9e3333000 r-xp 00022000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e3333000-7fa9e3365000 r--p 000bf000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e3365000-7fa9e336e000 r--p 000f0000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e336e000-7fa9e3373000 rw-p 000f9000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e3373000-7fa9e337b000 rw-p 000ff000 00:31 219140                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libssl.so.3
+7fa9e337b000-7fa9e338d000 r--p 00000000 00:33 99                         /usr/lib/x86_64-linux-gnu/libm.so.6
+7fa9e338d000-7fa9e340e000 r-xp 00012000 00:33 99                         /usr/lib/x86_64-linux-gnu/libm.so.6
+7fa9e340e000-7fa9e345b000 r--p 00093000 00:33 99                         /usr/lib/x86_64-linux-gnu/libm.so.6
+7fa9e345b000-7fa9e345c000 r--p 000df000 00:33 99                         /usr/lib/x86_64-linux-gnu/libm.so.6
+7fa9e345c000-7fa9e345d000 rw-p 000e0000 00:33 99                         /usr/lib/x86_64-linux-gnu/libm.so.6
+7fa9e345d000-7fa9e345e000 r--p 00000000 00:33 182092                     /usr/lib/x86_64-linux-gnu/librt.so.1
+7fa9e345e000-7fa9e345f000 r-xp 00001000 00:33 182092                     /usr/lib/x86_64-linux-gnu/librt.so.1
+7fa9e345f000-7fa9e3460000 r--p 00002000 00:33 182092                     /usr/lib/x86_64-linux-gnu/librt.so.1
+7fa9e3460000-7fa9e3461000 r--p 00002000 00:33 182092                     /usr/lib/x86_64-linux-gnu/librt.so.1
+7fa9e3461000-7fa9e3462000 rw-p 00003000 00:33 182092                     /usr/lib/x86_64-linux-gnu/librt.so.1
+7fa9e3462000-7fa9e3464000 rw-p 00000000 00:00 0 
+7fa9e3464000-7fa9e3465000 r--p 00000000 00:33 1262                       /usr/lib/x86_64-linux-gnu/libdl.so.2
+7fa9e3465000-7fa9e3466000 r-xp 00001000 00:33 1262                       /usr/lib/x86_64-linux-gnu/libdl.so.2
+7fa9e3466000-7fa9e3467000 r--p 00002000 00:33 1262                       /usr/lib/x86_64-linux-gnu/libdl.so.2
+7fa9e3467000-7fa9e3468000 r--p 00002000 00:33 1262                       /usr/lib/x86_64-linux-gnu/libdl.so.2
+7fa9e3468000-7fa9e3469000 rw-p 00003000 00:33 1262                       /usr/lib/x86_64-linux-gnu/libdl.so.2
+7fa9e3469000-7fa9e346a000 r--p 00000000 00:33 1261                       /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7fa9e346a000-7fa9e346b000 r-xp 00001000 00:33 1261                       /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7fa9e346b000-7fa9e346c000 r--p 00002000 00:33 1261                       /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7fa9e346c000-7fa9e346d000 r--p 00002000 00:33 1261                       /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7fa9e346d000-7fa9e346e000 rw-p 00003000 00:33 1261                       /usr/lib/x86_64-linux-gnu/libpthread.so.0
+7fa9e3473000-7fa9e347b000 r--p 00000000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e347b000-7fa9e3497000 r-xp 00008000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e3497000-7fa9e34a0000 r--p 00024000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e34a0000-7fa9e34a1000 r--p 0002c000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e34a1000-7fa9e34a2000 rw-p 0002d000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e34a2000-7fa9e34a5000 rw-p 0002f000 00:31 219139                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libuv.so.1
+7fa9e34a5000-7fa9e34b6000 r--p 00000000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e34b6000-7fa9e352e000 r-xp 00011000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e352e000-7fa9e3545000 r--p 00089000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e3545000-7fa9e3547000 r--p 0009f000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e3547000-7fa9e3548000 rw-p 000a1000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e3548000-7fa9e354e000 rw-p 000a3000 00:31 219137                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libgmp.so.10
+7fa9e354e000-7fa9e6bbc000 r--p 00000000 00:31 219141                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared.so
+7fa9e6bbc000-7fa9ed834000 r-xp 0366d000 00:31 219141                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared.so
+7fa9ed834000-7fa9edb40000 r--p 0a2e4000 00:31 219141                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared.so
+7fa9edb40000-7fa9edb50000 rw-p 0a5ef000 00:31 219141                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared.so
+7fa9edb50000-7fa9ede0d000 rw-p 00000000 00:00 0 
+7fa9ede0d000-7fa9ede0e000 r--p 00000000 00:31 253512                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_1.so
+7fa9ede0e000-7fa9ede0f000 r-xp 00000000 00:31 253512                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_1.so
+7fa9ede0f000-7fa9ede10000 r--p 00000000 00:31 253512                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_1.so
+7fa9ede10000-7fa9ede11000 rw-p 00000000 00:31 253512                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_1.so
+7fa9ede11000-7fa9ede12000 r--p 00000000 00:31 219136                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_2.so
+7fa9ede12000-7fa9ede13000 r-xp 00000000 00:31 219136                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_2.so
+7fa9ede13000-7fa9ede14000 r--p 00000000 00:31 219136                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_2.so
+7fa9ede14000-7fa9ede15000 rw-p 00000000 00:31 219136                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libleanshared_2.so
+7fa9ede15000-7fa9ede16000 r--p 00000000 00:31 253513                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libInit_shared.so
+7fa9ede16000-7fa9ede17000 r-xp 00000000 00:31 253513                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libInit_shared.so
+7fa9ede17000-7fa9ede18000 r--p 00000000 00:31 253513                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libInit_shared.so
+7fa9ede18000-7fa9ede19000 rw-p 00000000 00:31 253513                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libInit_shared.so
+7fa9ede19000-7fa9edebb000 r--p 00000000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9edebb000-7fa9edfec000 r-xp 000a2000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9edfec000-7fa9ee07a000 r--p 001d3000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9ee07a000-7fa9ee089000 r--p 00260000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9ee089000-7fa9ee08c000 rw-p 0026f000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9ee08c000-7fa9ee090000 rw-p 00000000 00:00 0 
+7fa9ee090000-7fa9ee0e5000 rw-p 00272000 00:31 253511                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libstdc++.so.6
+7fa9ee0e5000-7fa9ee52e000 r--p 00000000 00:31 219138                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libLake_shared.so
+7fa9ee52e000-7fa9eefd1000 r-xp 00448000 00:31 219138                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libLake_shared.so
+7fa9eefd1000-7fa9ef000000 r--p 00eea000 00:31 219138                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libLake_shared.so
+7fa9ef000000-7fa9ef005000 rw-p 00f18000 00:31 219138                     /legion/scratch/tmp/impl-2856/pod/rel/lib/libLake_shared.so
+7fa9ef005000-7fa9ef013000 rw-p 00000000 00:00 0 
+7fa9ef013000-7fa9ef014000 r--p 00000000 00:00 0                          [vvar]
+7fa9ef014000-7fa9ef016000 r-xp 00000000 00:00 0 
+7fa9ef016000-7fa9ef017000 r--p 00000000 00:33 87                         /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7fa9ef017000-7fa9ef045000 r-xp 00001000 00:33 87                         /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7fa9ef045000-7fa9ef052000 r--p 0002f000 00:33 87                         /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7fa9ef052000-7fa9ef053000 rw-p 0003c000 00:33 87                         /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7fa9ef053000-7fa9ef054000 rw-p 00000000 00:00 0 
+ffffffffff600000-ffffffffff601000 r-xp 00000000 00:00 0                  [vsyscall]

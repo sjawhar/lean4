@@ -95,6 +95,16 @@ test_cmd rm -rf cache1/outputs
 mkdir t3 && cp lakefile.lean input.txt t3/
 LAKE_CACHE_DIR="$PWD/cache1" test_not_out 'does not match its content hash' -d t3 build out
 test_exp ! -d cache1/quarantine
+# The output's bytes are the entry's, so it is now a hard link to the entry. A text output with other
+# bytes (CRLF line endings; the entry holds the LF bytes, which hash alike as text) keeps its bytes
+# and its own file.
+test_exp "t3/$OUT" -ef "cache1/artifacts/$TEXT_ENTRY"
+mkdir t3crlf && cp lakefile.lean t3crlf/
+awk '{ printf "%s\r\n", $0 }' input.txt > t3crlf/input.txt
+LAKE_CACHE_DIR="$PWD/cache1" test_run -d t3crlf build out
+test_cmd cmp t3crlf/input.txt "t3crlf/$OUT"
+test_exp ! "t3crlf/$OUT" -ef "cache1/artifacts/$TEXT_ENTRY"
+test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # An entry with other bytes (here its first 100 bytes) is moved into quarantine, with a warning,
 # before its replacement is written; the warning stays when that write fails. Here the output
 # `linked`, which has the bytes of `out`, is built: its build writes no bytes (see the lakefile).
@@ -111,13 +121,23 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # A file at a temporary name that another Lake process could also use is not this process's: Lake
 # neither removes it nor fails. Here the file has the name that the run's first temporary file
 # would have if such names held only the process ID and a counter, `<entry>.<pid>.0.tmp`, as two
-# Lake processes with the same ID (e.g., in two containers that share the cache) would.
+# Lake processes with the same ID (e.g., in two containers that share the cache) would. The process
+# is the resident Lake process that runs the build, which a `--no-build` of the same key starts
+# first, else `lake` (`../resident-pid.sh`). The cache is emptied after that `--no-build`, so that the
+# build below writes the entry into an empty cache, as without the resident process.
 mkdir -p cache4/artifacts
+mark=$(source ../../resident-lib.sh && log_mark)
+(LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
+warm=$!
+wait $warm || true
+builder=$(../../resident-pid.sh "$warm" "$mark")
+rm -rf cache4 && mkdir -p cache4/artifacts
 (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
 pid=$!
-PLANTED="cache4/artifacts/$TEXT_ENTRY.$pid.0.tmp"
+[ "$builder" != "$warm" ] || builder=$pid
+PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
 echo planted > "$PLANTED"
-echo "\$ (sleep 2; lake build out) & # pid $pid, with $PLANTED"
+echo "\$ (sleep 2; lake build out) & # pid $pid, Lake $builder, with $PLANTED"
 rc=0
 wait $pid || rc=$?
 cat planted.out

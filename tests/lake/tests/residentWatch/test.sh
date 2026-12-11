@@ -1,0 +1,3560 @@
+#!/usr/bin/env bash
+# The watch and the kept results of the resident process (S12 to S15): each watch row of the plan's state table and
+# each row of "Test rows" for S12 to S15. Each case builds a copy of a fixture package of this directory in the case's
+# resident process, against a fresh Lake's build (LAKE_RESIDENT=0) of a copy of the same tree made just before the
+# build where the row says so, and reads the client's log line (`watch`, `reusedModules`, `checkedModules`,
+# `targetModules`, `refetchedKeys`) and the watch log (LAKE_RESIDENT_WATCH_LOG).
+#
+# RESIDENT_WATCH_CASES='<case> ...' runs only the named cases (default: every case). Each case runs alone, in a run of
+# this script of its own (RESIDENT_WATCH_CASE=<case>), and the test fails after the last one where any failed.
+# `stampsWritten` runs each of its subcases the same way, in a run of its own (RESIDENT_WATCH_STEP=<step>, which
+# set from outside runs only that step), and fails after the last step where any failed.
+#
+# What a case asserts about the build's results (its exit, its job lines less their times and its outputs, against the
+# fresh Lake's) fails the case at once. What it asserts about the watch (the line's watch fields, the watch log, the
+# status reply's `watch` and `named`, `lake resident status --place`) is recorded (`WATCH-FAIL:` lines) and fails the
+# case at its end, so that a run shows each of a case's watch assertions and that the rest of the case ran. At the first
+# such failure on a build, the case prints that build's state and that of the previous build of its process
+# (`show_failed_build`), and for a build that started a new process after an earlier resident build of the case, what
+# shows why that build's process ended (`show_ended`). The run prints once, at its start, the runner's inotify limits
+# and the inotify instances that the user holds (`inotify:`).
+#
+# With LAKE_RESIDENT=0 (the run with the process off) every build runs with the process off: each line gives
+# `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
+# Assertions about the disabled watch run only with the process on. Off Linux, or when a first build gives
+# `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` also skips when
+# /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off. `aliasedRoots` leaves out
+# its check of the kernel's watch count, with a `SKIP:` line, where the fdinfo of its process's inotify descriptor gives
+# no `inotify wd:` lines (gVisor).
+#
+# The shapes these cases read, which the watch writes:
+# - The watch log, one JSON object to a line. At each build's start, `{"kind": "classes", "units": [{"key", "classes":
+#   [...]}]}` (each unit that is not clean, with every class that holds: `named`, `target`, `linked`, `service`,
+#   `above`, `dropped`). After the build's keep, before the process's record reads idle, `{"kind": "build", "watch",
+#   "named": [{"path", "by": "watch"|"stat"}] (at most 1,000), "namedCount", "tableMismatch", "modules": [{"module",
+#   "outcome": "reused"|"checked"|"built", "keysRun", "reason"}], "units": [{"key", "reason"}], "buildCache": [{"key",
+#   "branch": "taken"|"not taken"}], "keep": {"candidates", "records", "counted", "notCounted", "linked"}, "carryNs"}`:
+#   a module that is not `reused` gives its first reason (`named`, `target`, `linked`, `service`, `above`), and `units`
+#   gives each other unit that is not clean (a module's link key, a library's, a package's or an executable's key, by
+#   `Lake.BuildKey.toString`) with its reason. Where the build set the watch up (the process's first build, or a build
+#   after a new load), the object also gives `"walkLstats"` (the walk's `lstat` calls), `"watches": [{"path",
+#   "source"}]` (each watched directory, sorted by path), `"watchCount"` and `"links"` (the symbolic links that the walk
+#   recorded, sorted). For each candidate of rule 9's keep, `{"kind": "candidate", "path", "key", "names": [{"path",
+#   "f", "own": {"f", "d", "i", "c"}, "latest": {"f", "k"}, "counted", "failed"}]}`.
+# - `lake resident status`: its first line `jobResults=<n> storeEntries=<n>`; where the process's watch is not off, a
+#   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths.
+# - `lake resident status --place <file>`: for each path of the file, one line `<path>\t<kind>\t<value>[\t<reason>]`:
+#   `module\t<module>`, `key\t<key> ...` (the keys it names), `none\t<class>\t<reason>` (a class of rule 4 that names
+#   nothing), or `unplaced\t<why>`.
+# - Rule 9's link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` and `<key>.dirs.jsonl` with `<key>.lock`,
+#   `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the workspace's root.
+ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
+  outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
+  hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
+  buildDirLater cacheDirLater reload ancestorRetarget editDuringBuild ownWrites ownWritesCache ownWritesCacheNoRestore
+  stampsWritten hashKeptNoLink outputsFile rehash verbosityChange
+  wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
+  nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
+  generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
+  needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
+  targetWritesAfterReach targetPartialReach walkRemovedUnit walkFailedUnit walkFirstRun walkDroppedFill walkCacheProbe
+  symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
+  hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
+  hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
+  linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
+  linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
+  linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild sameOutputFields)
+# inotify_line: one `inotify:` line, the runner's inotify limits (`absent` where a file does not exist) and the inotify
+# instances that the user's processes hold (descriptors whose link is `anon_inode:inotify`, or gVisor's
+# `anon_inode:[inotifyfd:<n>]`)
+inotify_line() {
+  local f v line=inotify: p fd n=0
+  for f in max_user_instances max_user_watches max_queued_events; do
+    v=$(cat "/proc/sys/fs/inotify/$f" 2>/dev/null) || v=absent
+    line+=" $f=$v"
+  done
+  # One `readlink` for each descriptor: given them all at once, the issue pod's readlink (uutils') printed none
+  for p in /proc/[0-9]*; do
+    [ -O "$p" ] || continue
+    for fd in "$p"/fd/*; do
+      case $(readlink "$fd" 2>/dev/null) in anon_inode:inotify | 'anon_inode:[inotifyfd:'*) n=$((n + 1)) ;; esac
+    done
+  done
+  echo "$line user_instances=$n"
+}
+if [ -z "${RESIDENT_WATCH_CASE:-}" ]; then
+  ./clean.sh
+  inotify_line
+  failed=()
+  for c in ${RESIDENT_WATCH_CASES:-${ALL_CASES[*]}}; do
+    rc=0
+    RESIDENT_WATCH_CASE=$c ./test.sh || rc=$?
+    echo "residentWatch case $c: exit $rc"
+    if [ "$rc" != 0 ]; then failed+=("$c"); fi
+  done
+  if [ ${#failed[@]} -gt 0 ]; then echo "FAIL: residentWatch cases ${failed[*]}"; exit 1; fi
+  exit 0
+fi
+CASE=$RESIDENT_WATCH_CASE
+source ../common.sh
+source ../resident-lib.sh
+
+# The watch is Linux's inotify; elsewhere it is `unavailable` (and the process is read through Linux's /proc)
+if [ "$UNAME" != Linux ]; then
+  echo "SKIP: residentWatch $CASE: the watch is unavailable off Linux"
+  exit 0
+fi
+
+resident_setup
+PYTHON=${PYTHON:-python3}
+WORK=$RESIDENT_TEST_DIR/work
+export LAKE_RESIDENT_POD_MAX=2 LAKE_RESIDENT_IDLE=600
+export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
+  LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
+  LAKE_RESIDENT_WATCH_NO_DTYPE
+SERVICE=0
+FRESH_N=0
+WB_FIRST=1
+BUILDER=
+WFAILS=()
+WOBJ='{}'
+# The watch log object of each build that `wobj` read, by client pid; the builds whose state a failure printed
+declare -A WOBJS=() SHOWN=()
+# What `keep_builder` kept of each resident build, by client pid: its process's record, the state of its workspace's
+# configuration files, and the client of the case's resident build before it; LAST_BUILD is the last such client
+declare -A RECS=() CONFIGS=() BEFORE=()
+LAST_BUILD=
+declare -A BGS=()
+track_bg() {
+  local started
+  started=$(proc_start_time "$1") || return 0
+  BGS[$1]=$started
+}
+watch_cleanup() {
+  local rc=$? p
+  set +e
+  if [ "$rc" != 0 ] && resident_on; then show_failed_build; fi
+  if [ -n "${STAMPS_HOLD:-}" ]; then touch "$STAMPS_HOLD.go"; fi
+  for p in "${!BGS[@]}"; do resident_signal KILL "$p" "${BGS[$p]}"; done
+  if [ -n "${CASE_DIR:-}" ]; then touch "$CASE_DIR/go" "$CASE_DIR/release"; fi
+  (exit "$rc")
+  resident_cleanup
+}
+trap watch_cleanup EXIT
+
+# --- Deferred assertions about the watch ---
+
+# wfail MESSAGE: records a failed watch assertion; the case fails at its end (`watch_end`)
+wfail() {
+  resident_on || return 0
+  WFAILS+=("$*")
+  echo "WATCH-FAIL: $CASE: $*"
+  show_failed_build
+}
+# wexp WHAT GOT WANT: records a failure where GOT is not WANT
+wexp() {
+  resident_on || return 0
+  if [ "$2" != "$3" ]; then wfail "$1: want $3, got $2"; fi
+}
+watch_end() {
+  if [ ${#WFAILS[@]} -gt 0 ]; then
+    fail "$CASE: ${#WFAILS[@]} watch assertions failed, the first: ${WFAILS[0]}"
+  fi
+  echo "residentWatch $CASE: passed"
+}
+
+# --- The case's tree ---
+
+# copy_fixture DEST PACKAGE [OVERLAY]: DEST becomes a copy of the fixture package PACKAGE, with the files of the fixture
+# directory OVERLAY over it (an overlay with a lakefile.lean replaces the package's lakefile.toml)
+copy_fixture() {
+  mkdir -p "$1"
+  # The copies keep the fixtures' modes, and CI checks out tracked files read-only: make each copy writable before an
+  # overlay or a case writes into it
+  cp -a "$RESIDENT_TEST_DIR/$2/." "$1/"
+  chmod -R u+w "$1"
+  if [ -n "${3:-}" ]; then
+    if [ -f "$RESIDENT_TEST_DIR/$3/lakefile.lean" ]; then rm -f "$1/lakefile.toml"; fi
+    cp -a "$RESIDENT_TEST_DIR/$3/." "$1/"
+    chmod -R u+w "$1"
+  fi
+}
+# enter PACKAGE [OVERLAY]: the case's directory work/<case> (CASE_DIR; work/<case>-<CASE_SUB> where CASE_SUB is set, for
+# a case's further package) and its tree CASE_DIR/tree (TREE), a copy of the fixture package PACKAGE with OVERLAY over
+# it (`copy_fixture`); the case's watch log (CASE_DIR/watch.jsonl, which no watch covers) and Lake cache
+# (CASE_DIR/cache); the current directory becomes the tree
+enter() {
+  CASE_DIR=$WORK/$CASE${CASE_SUB:+-$CASE_SUB}
+  TREE=$CASE_DIR/tree
+  copy_fixture "$TREE" "$1" "${2:-}"
+  if [ -f "$TREE/lakefile.lean" ]; then cat "$RESIDENT_TEST_DIR/request-target.inc" >> "$TREE/lakefile.lean"; fi
+  export LAKE_RESIDENT_WATCH_LOG=$CASE_DIR/watch.jsonl
+  export LAKE_CACHE_DIR=$CASE_DIR/cache
+  cd "$TREE"
+  echo "# residentWatch: $CASE ($1${2:+ with $2})"
+}
+
+# put FILE TEXT: writes TEXT (printf's format) to FILE in place, as an editor that writes through the file does
+put() {
+  # shellcheck disable=SC2059
+  printf "$2" > "$1"
+}
+
+fsize() { if [ -f "$1" ]; then stat -c %s -- "$1"; else echo 0; fi; }
+
+# settle: waits (at most 30 s) until the case's process reads idle, which it does only once its last build's keep
+# ended; nothing where no process runs
+settle() {
+  local rec
+  resident_on || return 0
+  [ -n "$BUILDER" ] && proc_alive "$BUILDER" || return 0
+  rec=$(resident_record "$BUILDER") || return 0
+  wait_rec_state "$rec" idle 30 || echo "settle: the process $BUILDER does not read idle within 30 s"
+}
+
+# svc_env DIR: the environment of a build of the tree DIR in service mode, as residentReuse's, with the fake's store
+# and log beside the tree (no watch covers them); one NAME=VALUE to a line
+svc_env() {
+  local dir=$1
+  printf '%s\n' "LAKE_REMOTE_EXEC=grpc://fake:1" \
+    "LAKE_REMOTE_EXEC_CLIENT=$RESIDENT_TEST_DIR/../remoteExec/fake_lean_remote.py" \
+    "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001" \
+    "LAKE_REMOTE_EXEC_SYSROOT=$SYSROOT" "LAKE_REMOTE_EXEC_FALLBACK=${SVC_FALLBACK:-fail}" \
+    "LAKE_REMOTE_EXEC_LOG=$dir/${SVC_LOG:-remote.jsonl}" "FAKE_CAS=$dir/../cas" "FAKE_LOG=$dir/../fake.jsonl" \
+    ${FAKE_DOWN_FILE:+"FAKE_DOWN_FILE=$FAKE_DOWN_FILE"}
+}
+
+# build_spec: convert requests for non-buildable internal facets into the lakefile's watchProbe target. Other
+# arguments and environment settings pass through. This fetches the requested key; the CLI refuses to build it
+# directly (`perhaps you meant lake query?`), while a lakefile target may fetch any facet.
+build_spec() {
+  BUILD_ENVS=() BUILD_ARGS=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do BUILD_ENVS+=("$1"); shift; done
+  [ "${1:-}" != -- ] || shift
+  local arg facet requests=''
+  for arg in "$@"; do
+    facet=${arg##*:}
+    case "$arg" in
+      *:*)
+        case "$facet" in
+          input|lean|header|imports|transImports|precompileImports|importInfo|presetup|setup|depTrace|depHash|deps|transDeps|defaultModules|modules|importArts|importAllArts|exportInfo|metaExportInfo|linkInfoExport|linkInfoNoExport)
+            requests+="$arg "
+            continue ;;
+        esac ;;
+    esac
+    BUILD_ARGS+=("$arg")
+  done
+  if [ -n "$requests" ]; then
+    printf '%s' "$requests" > ../request.txt
+    BUILD_ARGS+=(watchProbe)
+  fi
+}
+
+# wb [NAME=VALUE ...] -- ARGS: `lake build ARGS` in the current directory (with the service's environment where
+# SERVICE=1); prints its output and asserts its line (`handled: resident`; with the process off `reason: off`) and its
+# logged exit. WB_FROM is the watch log's size before it; BUILDER is its builder. Where the case's first build's line
+# gives `watch: unavailable`, the case prints a `SKIP:` line and passes.
+wb() {
+  local -a envs=()
+  if [ "$SERVICE" = 1 ]; then mapfile -t envs < <(svc_env "$PWD"); fi
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  build_spec "$@"
+  build "${envs[@]}" "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  cat "$RB_OUT"
+  expect_resident "$RB_PID"
+  [ "$(rfield "$RB_PID" exit)" = "$RB_EXIT" ] || fail "$CASE: client $RB_PID logged another exit than $RB_EXIT"
+  if resident_on; then
+    BUILDER=$(builder_of "$RB_PID")
+    if [ "$WB_FIRST" = 1 ] && [ "$CASE" != available ] && [ "$(rfield "$RB_PID" watch)" = unavailable ]; then
+      echo "SKIP: residentWatch $CASE: the watch is unavailable"
+      exit 0
+    fi
+  fi
+  WB_FIRST=0
+  wtable
+}
+wb0() { wb "$@"; want_exit 0; }
+
+# local_build [NAME=VALUE ...] -- ARGS: a fresh Lake's build here (LAKE_RESIDENT=0, `reason: off`), which must succeed
+local_build() {
+  local -a envs=()
+  if [ "$SERVICE" = 1 ]; then mapfile -t envs < <(svc_env "$PWD"); fi
+  build_spec "$@"
+  build LAKE_RESIDENT=0 "${envs[@]}" "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_local "$RB_PID" off
+}
+
+# warm [NAME=VALUE ...] -- ARGS: a fresh Lake builds the tree, then the case's process does: its first build
+# (`watch: first`) checks every module as a fresh Lake checks it, and writes no output, so that its keep keeps every
+# result
+warm() {
+  local_build "$@"
+  wb0 "$@"
+  lw first 0
+}
+
+# against_fresh [--service] [--jobs-only] [--prepare CMD] [--first 'CMD ARG ...'] [NAME=VALUE ...] -- ARGS: copies the case's
+# trees, its Lake cache and its `outside` directory (as they stand, with their hard links) to a new directory, builds
+# the tree in the case's process (`wb`), then the copy of the tree with a fresh Lake (LAKE_RESIDENT=0, `reason: off`),
+# and holds the two equal: the same exit, and (same.py) the same job lines less their times and the same outputs.
+# --prepare runs CMD after copying, with FRESH_TREE set; --first runs CMD (its words split at spaces) on the case's
+# build before the fresh build, so that the watch assertions it records stand where a comparison then ends the case.
+# RB_* stay the case's build's; FRESH_TREE, FRESH_OUT and FRESH_EXIT are the fresh build's.
+against_fresh() {
+  local -a flags=() copies=() envs=() first=()
+  local fresh d pid code out from prepare='' here=$PWD
+  while [ "${1:-}" = --service ] || [ "${1:-}" = --jobs-only ] || [ "${1:-}" = --first ] || [ "${1:-}" = --prepare ]; do
+    case "$1" in
+      --first) read -r -a first <<<"$2"; shift 2 ;;
+      --prepare) prepare=$2; shift 2 ;;
+      *) flags+=("$1"); shift ;;
+    esac
+  done
+  settle
+  FRESH_N=$((FRESH_N + 1))
+  fresh=$CASE_DIR/fresh-$FRESH_N
+  mkdir -p "$fresh"
+  for d in tree second third cache outside cas; do
+    if [ -e "$CASE_DIR/$d" ]; then copies+=("$CASE_DIR/$d"); fi
+  done
+  cp -a "${copies[@]}" "$fresh/"
+  FRESH_TREE=$fresh/${TREE#"$CASE_DIR"/}
+  if [ -n "$prepare" ]; then "$prepare"; fi
+  wb "$@"
+  pid=$RB_PID code=$RB_EXIT out=$RB_OUT from=$WB_FROM
+  if [ ${#first[@]} -gt 0 ]; then "${first[@]}"; fi
+  cd "$FRESH_TREE"
+  if [ "$SERVICE" = 1 ]; then mapfile -t envs < <(svc_env "$FRESH_TREE"); fi
+  build_spec "$@"
+  build LAKE_RESIDENT=0 "LAKE_CACHE_DIR=$fresh/cache" "LAKE_RESIDENT_WATCH_LOG=$fresh/watch.jsonl" "${envs[@]}" \
+    "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  cd "$here"
+  echo "--- the fresh build of $FRESH_TREE (exit $RB_EXIT)"
+  cat "$RB_OUT"
+  expect_local "$RB_PID" off
+  FRESH_EXIT=$RB_EXIT FRESH_OUT=$RB_OUT
+  RB_PID=$pid RB_EXIT=$code RB_OUT=$out WB_FROM=$from
+  [ "$FRESH_EXIT" = "$RB_EXIT" ] || fail "$CASE: the build exited $RB_EXIT, a fresh Lake's build of the same tree $FRESH_EXIT"
+  # same.py reads the service log's name from its own environment, never the build's (a new variable is a new key).
+  test_cmd env "SAME_REMOTE_LOG=${SVC_LOG:-remote.jsonl}" "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$FRESH_TREE" \
+    "$RB_OUT" "$FRESH_OUT" "${flags[@]}"
+}
+# against_here [--first 'CMD ARG ...'] [NAME=VALUE ...] -- ARGS: for a build that writes nothing (`--no-build`): builds
+# the tree in the case's process (`wb`), runs CMD as against_fresh does, then builds the same tree with a fresh Lake
+# (LAKE_RESIDENT=0, `reason: off`), and holds the two equal: the same exit, and (same.py --jobs-only) the same job lines.
+# The fresh Lake reads the tree's stamp files as the process's check reads them; in a copy (new inodes and status-change
+# times) no record matches its file's identity. RB_* stay the case's build's.
+against_here() {
+  local -a first=()
+  local pid code out from
+  if [ "${1:-}" = --first ]; then read -r -a first <<<"$2"; shift 2; fi
+  settle
+  wb "$@"
+  pid=$RB_PID code=$RB_EXIT out=$RB_OUT from=$WB_FROM
+  if [ ${#first[@]} -gt 0 ]; then "${first[@]}"; fi
+  settle
+  build_spec "$@"
+  build LAKE_RESIDENT=0 "LAKE_RESIDENT_WATCH_LOG=$CASE_DIR/fresh-here.jsonl" "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  echo "--- the fresh build of $TREE (exit $RB_EXIT)"
+  cat "$RB_OUT"
+  expect_local "$RB_PID" off
+  FRESH_EXIT=$RB_EXIT FRESH_OUT=$RB_OUT
+  RB_PID=$pid RB_EXIT=$code RB_OUT=$out WB_FROM=$from
+  [ "$FRESH_EXIT" = "$RB_EXIT" ] || fail "$CASE: the build exited $RB_EXIT, a fresh Lake's build of the same tree $FRESH_EXIT"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$TREE" "$RB_OUT" "$FRESH_OUT" --jobs-only
+}
+# job_fields FILE: FILE less each job line's own counter and time. A job line starts with its mark and its counter
+# (`^\S+ \[i/n\]`, the form of the kit's `JOB`); its `[i/n]` follows the mark, and its ` (t)` is the line's last field,
+# printed only where the job had build time (`Build/Run.lean:205-206`). Counter-like or time-like text in a warning or
+# a caption stays. A fresh Lake numbers a job in the order its monitor's scans see jobs finish (`Monitor.scanJobs`),
+# which the machine's load decides; the process's kept jobs are finished when they are registered.
+job_fields() {
+  sed -E -e '/^[^ ]+ \[[0-9]+\/[0-9]+\]/{s/^([^ ]+) \[[0-9]+\/[0-9]+\]/\1/;s/ \([0-9.]+m?s\)$//;}' "$1"
+}
+# same_output: the case's build printed what the fresh build printed, less each job line's counter and time and the
+# trees' paths; the final line keeps the job count
+same_output() {
+  test_exp "$(job_fields "$RB_OUT" | sed -e "s|$CASE_DIR/||g")" = \
+    "$(job_fields "$FRESH_OUT" | sed -e "s|$(dirname "$FRESH_TREE")/||g")"
+}
+
+# --- The client's line ---
+
+# lw WATCH [REUSED [CHECKED [TARGET]]]: the last build's line gives `watch` WATCH, `refetchedKeys` 0 and, where given
+# and not `-`, the counts; with the process off, a local line's `watch: off` and 0 for the four counts
+lw() {
+  local p=$RB_PID f
+  if ! resident_on; then
+    wexp "client $p: watch" "$(rfield "$p" watch)" off
+    for f in reusedModules checkedModules targetModules refetchedKeys; do wexp "client $p: $f" "$(rfield "$p" "$f")" 0; done
+    return 0
+  fi
+  wexp "client $p: watch" "$(rfield "$p" watch)" "$1"
+  wexp "client $p: refetchedKeys" "$(rfield "$p" refetchedKeys)" 0
+  if [ -n "${2:-}" ] && [ "$2" != - ]; then wexp "client $p: reusedModules" "$(rfield "$p" reusedModules)" "$2"; fi
+  if [ -n "${3:-}" ] && [ "$3" != - ]; then wexp "client $p: checkedModules" "$(rfield "$p" checkedModules)" "$3"; fi
+  if [ -n "${4:-}" ] && [ "$4" != - ]; then wexp "client $p: targetModules" "$(rfield "$p" targetModules)" "$4"; fi
+}
+
+# show_build PID [OBJ]: client PID's `watch`, `newProcess`, `reloaded` and builder, each of its lines in the client log
+# (with `at`, the line's time in ms), and where given the `watch`, named paths and modules of its watch log object OBJ
+show_build() {
+  echo "client $1: watch $(rfield "$1" watch), newProcess $(rfield "$1" newProcess), reloaded $(rfield "$1" reloaded)," \
+    "builder $(rfield "$1" builderPid); its client lines:"
+  jq -c --argjson p "$1" 'select(.clientPid == $p)' "$RLOG" 2>/dev/null || true
+  if [ -n "${2:-}" ]; then
+    echo "client $1: its watch log object: $(jq -c '{watch, named, namedCount, modules}' <<<"$2" 2>/dev/null)"
+  fi
+}
+# prev_build PID: the client pid of the build before client PID's that the client log gives the same builder, if any
+prev_build() {
+  [ -f "$RLOG" ] || return 0
+  jq -rs --argjson p "$1" '[.[] | select(.phase != "start")] as $l
+    | ($l | map(.clientPid == $p) | rindex(true)) as $i
+    | if $i == null or $l[$i].builderPid == null then empty
+      else $l[$i].builderPid as $b | [$l[:$i][] | select(.builderPid == $b)] | last | .clientPid // empty end' \
+    "$RLOG" 2>/dev/null || true
+}
+# config_state DIR: the files of the workspace DIR whose change ends its process (`Server.watchedFiles`), each one that
+# exists as a line `<name> <device> <inode> <size> <modification time> <change time>`
+config_state() {
+  (cd "$1" && stat -L -c '%n %d %i %s %y %z' lakefile.lean lakefile.toml lake-manifest.json lean-toolchain) \
+    2>/dev/null || true
+}
+# keep_builder: where a resident process ran the last build (client RB_PID), keeps what `show_ended` reads if a later
+# build of the case starts a new process: the process's record and the state of its workspace's configuration files,
+# as they are just after the build
+keep_builder() {
+  local b rec
+  # A local build's line names the client itself as its builder
+  if [ "$(rfield "$RB_PID" handled)" != resident ]; then return 0; fi
+  b=$(builder_of "$RB_PID")
+  BEFORE[$RB_PID]=$LAST_BUILD
+  LAST_BUILD=$RB_PID
+  rec=$(resident_record "$b") || return 0
+  RECS[$RB_PID]=$(cat "$rec" 2>/dev/null) || return 0
+  CONFIGS[$RB_PID]=$(config_state "$(jq -r '.workspace' <<<"${RECS[$RB_PID]}" 2>/dev/null)")
+}
+# show_ended PID: client PID's build started a new process. Where the case has a resident build before it, prints what
+# shows why that build's process ended: that build's state (`show_build`), whether its process runs, its exit status
+# file (a process that ends itself leaves none), each file of its Lake build and of its workspace's configuration that
+# is not as `keep_builder` kept it (S2 ends a process at such a change), and its key and memory reading beside the new
+# process's
+show_ended() {
+  local p=$1 old=${BEFORE[$1]-$LAST_BUILD} b rec new id state
+  if [ -z "$old" ] || [ "$old" = "$p" ]; then return 0; fi
+  b=$(builder_of "$old") rec=${RECS[$old]:-}
+  echo "--- client $p's build started a new process; the case's resident build before it: client $old's, in process $b"
+  show_build "$old" "${WOBJS[$old]:-}"
+  if [ -z "$rec" ]; then
+    echo "process $b: no record of it was there to keep after client $old's build"
+    return 0
+  fi
+  id=$(jq -r '.id' <<<"$rec")
+  if proc_alive "$b" "$(jq -r '.startTime' <<<"$rec")"; then state=runs; else state='has ended'; fi
+  echo "process $b $state; its exit status file $LAKE_RESIDENT_DIR/$id.exit:" \
+    "$(cat "$LAKE_RESIDENT_DIR/$id.exit" 2>/dev/null || echo none)"
+  new=${RECS[$p]:-}
+  if [ -z "$new" ]; then new=$(cat "$(resident_record "$(builder_of "$p")")" 2>/dev/null); fi
+  "$PYTHON" -c 'import json, os, sys
+b, old, nb, new = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4] or "{}")
+names = ("dev", "ino", "size", "mtime", "ctime")
+show = lambda v: " ".join("%s %s" % nv for nv in zip(names, v))
+files, lines = old.get("lakeBuild") or [], []
+for f in files:
+    was = [f.get(n) for n in names]
+    try:
+        s = os.stat(f["path"])
+    except OSError as e:
+        lines.append("  %s: %s; its record: %s" % (f["path"], e.strerror, show(was)))
+        continue
+    now = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+    if now != was:
+        differs = ", ".join(n for n, x, y in zip(names, was, now) if x != y)
+        lines.append("  %s: %s differs; its record: %s; now: %s, links %d"
+                     % (f["path"], differs, show(was), show(now), s.st_nlink))
+print("process %s: of the %d files of its Lake build, %d are not as its record gives them%s"
+      % (b, len(files), len(lines), " (S2 ends a process whose Lake build changes):" if lines else ""))
+for line in lines:
+    print(line)
+key = lambda r: "keyHash %s, memory %s" % (r.get("keyHash"), json.dumps(r.get("memory")))
+print("process %s: %s" % (b, key(old)))
+same = "the same key" if new.get("keyHash") == old.get("keyHash") else "another key"
+print("process %s, the new one: %s" % (nb, "%s (%s)" % (key(new), same) if new else "no record"))' \
+    "$b" "$rec" "$(builder_of "$p")" "$new"
+  state=$(config_state "$(jq -r '.workspace' <<<"$rec")")
+  if [ "$state" = "${CONFIGS[$old]:-}" ]; then
+    echo "process $b: its workspace's configuration files are as they were after client $old's build:"
+  else
+    echo "process $b: its workspace's configuration files after client $old's build:"
+    printf '%s\n' "${CONFIGS[$old]:-}"
+    echo "and now:"
+  fi
+  printf '%s\n' "$state"
+}
+# show_failed_build: once for each build that a watch assertion fails on (client RB_PID), the state of the previous
+# build of its process, where the client log has one, and its own (`show_build`): what started each build, a fallback's
+# reason as `watch`, a new process or a reload; and for a build that started a new process, `show_ended`
+show_failed_build() {
+  local p=${RB_PID:-} prev
+  if [ -z "$p" ] || [ -n "${SHOWN[$p]:-}" ]; then return 0; fi
+  SHOWN[$p]=1
+  prev=$(prev_build "$p")
+  echo "--- the build of client $p, which a watch assertion fails on; the previous build of its process: ${prev:-none}"
+  if [ -n "$prev" ]; then show_build "$prev" "${WOBJS[$prev]:-}"; fi
+  show_build "$p" "${WOBJS[$p]:-}"
+  # A report only: no failure in it ends the case
+  if [ "$(rfield "$p" newProcess)" = true ]; then show_ended "$p" || true; fi
+}
+
+# --- The watch log ---
+
+# wobj: WOBJ, the watch log's `build` object of the last build (`{}` where there is none), read once the process reads
+# idle; nothing with the process off
+wobj() {
+  resident_on || return 0
+  if [ "${WOBJ_FOR:-}" != "$RB_PID" ]; then
+    # Kept for a failure's report only: no failure in it ends the case
+    keep_builder || true
+    settle
+    WOBJ=
+    if [ -f "$LAKE_RESIDENT_WATCH_LOG" ]; then
+      WOBJ=$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" |
+        jq -c -s 'map(select(.kind == "build")) | .[0] // empty' 2>/dev/null) || WOBJ=
+    fi
+    if [ -z "$WOBJ" ]; then
+      wfail "client $RB_PID: the watch log $LAKE_RESIDENT_WATCH_LOG has no build object for this build"
+      WOBJ='{}'
+    fi
+    WOBJ_FOR=$RB_PID
+    WOBJS[$RB_PID]=$WOBJ
+  fi
+}
+# wq FILTER: jq FILTER (raw output) of the last build's watch log object
+wq() { jq -r "$1" <<<"$WOBJ" 2>/dev/null || echo "(jq failed)"; }
+# wmod MODULE OUTCOME [REASON]: the last build's watch log gives MODULE the outcome OUTCOME (`reused`, `checked` or
+# `built`; `dirty` for either of the last two) and, where given, the first reason REASON
+wmod() {
+  resident_on || return 0
+  wobj
+  local got reason
+  got=$(jq -r --arg m "$1" '[.modules[]? | select(.module == $m)] | .[0].outcome // "none"' <<<"$WOBJ" 2>/dev/null) ||
+    got=none
+  reason=$(jq -r --arg m "$1" '[.modules[]? | select(.module == $m)] | .[0].reason // "none"' <<<"$WOBJ" 2>/dev/null) ||
+    reason=none
+  if [ "$2" = dirty ]; then
+    if [ "$got" != checked ] && [ "$got" != built ]; then wfail "client $RB_PID: module $1: want checked or built, got $got"; fi
+  else
+    wexp "client $RB_PID: module $1's outcome" "$got" "$2"
+  fi
+  if [ "$2" = reused ]; then
+    wexp "client $RB_PID: module $1's keysRun" \
+      "$(jq -r --arg m "$1" '[.modules[]? | select(.module == $m)] | .[0].keysRun' <<<"$WOBJ")" 0
+  fi
+  if [ -n "${3:-}" ]; then wexp "client $RB_PID: module $1's reason" "$reason" "$3"; fi
+}
+# wreused MODULE ...: the last build's watch log gives each MODULE `reused`
+wreused() { local m; for m in "$@"; do wmod "$m" reused; done; }
+# wall_reused COUNT: the last build's watch log gives COUNT modules, each `reused`, `tableMismatch` 0
+wall_reused() {
+  resident_on || return 0
+  wobj
+  wexp "client $RB_PID: modules in the watch log" "$(wq '[.modules[]?] | length')" "$1"
+  wexp "client $RB_PID: modules not reused" "$(wq '[.modules[]? | select(.outcome != "reused")] | length')" 0
+  wexp "client $RB_PID: modules with a nonzero or missing keysRun" \
+    "$(wq '[.modules[]? | select(.keysRun != 0)] | length')" 0
+  wexp "client $RB_PID: tableMismatch" "$(wq '.tableMismatch')" 0
+}
+# wunit SUFFIX REASON: the last build's watch log gives a unit whose key ends with SUFFIX the reason REASON (`clean`:
+# no such unit)
+wunit() {
+  resident_on || return 0
+  wobj
+  local got
+  got=$(jq -r --arg s "$1" '[.units[]? | select(.key | endswith($s))] | .[0].reason // "clean"' <<<"$WOBJ" 2>/dev/null) ||
+    got=none
+  wexp "client $RB_PID: unit *$1's reason" "$got" "$2"
+}
+# wnamed PATH [BY]: the last build's watch log names PATH (by BY: `watch` or `stat`)
+wnamed() {
+  resident_on || return 0
+  wobj
+  local got
+  got=$(jq -r --arg p "$1" '[.named[]? | select(.path == $p)] | .[0].by // "none"' <<<"$WOBJ" 2>/dev/null) || got=none
+  if [ -n "${2:-}" ]; then wexp "client $RB_PID: named $1, by" "$got" "$2"
+  elif [ "$got" = none ]; then wfail "client $RB_PID: the watch log does not name $1"; fi
+}
+# wtable: the last build's watch log gives `tableMismatch` 0, as every case's builds must
+wtable() {
+  resident_on || return 0
+  wobj
+  wexp "client $RB_PID: tableMismatch" "$(wq '.tableMismatch')" 0
+  wexp "client $RB_PID: watch value in the watch log" "$(wq '.watch')" "$(rfield "$RB_PID" watch)"
+}
+# wbranch SUFFIX BRANCH: the last build's watch log gives the `extraDep` key ending with SUFFIX the branch BRANCH
+wbranch() {
+  resident_on || return 0
+  wobj
+  wexp "client $RB_PID: buildCache of *$1" \
+    "$(jq -r --arg s "$1" '[.buildCache[]? | select(.key | endswith($s))] | .[0].branch // "none"' <<<"$WOBJ" 2>/dev/null)" "$2"
+}
+# walk_count: WALK_LSTATS, the last build's `walkLstats` (`none` where its object gives none), and WALK_ENTRIES, the
+# count of the entries (`ls -A`) of the directories of its `watches`, read now: the entries that its walk listed, where
+# nothing changed them since; `none` and 0 with the process off
+walk_count() {
+  local d n
+  WALK_LSTATS=none WALK_ENTRIES=0
+  resident_on || return 0
+  wobj
+  WALK_LSTATS=$(wq '.walkLstats // "none"')
+  while IFS= read -r d; do
+    n=$(ls -A -- "$d" | wc -l) || true
+    WALK_ENTRIES=$((WALK_ENTRIES + n))
+  done < <(wq '.watches[]?.path')
+}
+# walk_digest: the case's watch log, one line for each build object, its paths less the case's directory: its `watch`,
+# its named paths with their `by` (sorted), each module's outcome and reason, and where the build set the watch up its
+# `watches` with their source flags, `watchCount` and `links`; nothing with the process off
+walk_digest() {
+  resident_on || return 0
+  settle >&2
+  jq -c --arg d "$CASE_DIR/" --arg r "$(realpath "$CASE_DIR")/" '
+    def rel: if startswith($r) then .[($r | length):] elif startswith($d) then .[($d | length):] else . end;
+    select(.kind == "build") | {watch, named: ([.named[]? | "\(.path | rel) \(.by)"] | sort),
+      modules: [.modules[]? | "\(.module) \(.outcome) \(.reason)"],
+      watches: [.watches[]? | "\(.path | rel) \(.source)"], watchCount, links: [.links[]? | rel]}' \
+    "$LAKE_RESIDENT_WATCH_LOG"
+}
+
+# --- Status ---
+
+# rstatus [NAME=VALUE ...] [-- ARG ...]: `lake resident status [ARG ...]` here, ended after 30 s; sets ST_OUT and
+# ST_EXIT
+rstatus() {
+  local -a envs=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+  [ "${1:-}" = -- ] && shift
+  set +e
+  ST_OUT=$(env "${envs[@]}" timeout 30 "$LAKE" resident status "$@" 2>&1)
+  ST_EXIT=$?
+  set -e
+  echo "lake resident status $*: exit $ST_EXIT, output:"
+  printf '%s\n' "$ST_OUT"
+}
+# status_counts: the first line of ST_OUT as `<jobResults> <storeEntries>`, or nothing
+status_counts() {
+  if [[ $(head -n 1 <<<"$ST_OUT") =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  fi
+}
+# status_off: with the process off, no process answers: exit 1, no output
+status_off() {
+  [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] || fail "$CASE: with the process off, status must exit 1 and print nothing"
+}
+
+# --- Files ---
+
+# rkey DIR: the key of the link record of the workspace whose root is DIR (rule 9)
+rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
+# olean MODULE [TREE]: the path of MODULE's `.olean` in TREE (default the case's tree)
+olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}"; }
+# append_byte FILE: changes FILE in place (its inode stays) by one more byte
+append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
+# lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`), the first that exists beside it:
+# lib/lean/libLake (an l22 Job's link to the library that `lake build` built in tests/lake), lib/lean/liblake_Lake (a
+# kit arm's, named as `lake build` names the Lake library's shared facet), lib/liblake_Lake (a `lake build` in
+# tests/lake with no such link); else lib/lean/libLake_shared of a Lake that lies beside its Lean (`LakeInstall.ofLean`,
+# as CI's stage1); else lib/lean/libLake
+lake_shared_lib() {
+  local bin prefix f
+  bin=$(dirname "$(realpath "$(command -v "$LAKE")")")
+  prefix=$(dirname "$bin")
+  for f in lib/lean/libLake lib/lean/liblake_Lake lib/liblake_Lake; do
+    if [ -f "$prefix/$f.$SHARED_LIB_EXT" ]; then
+      printf '%s\n' "$prefix/$f.$SHARED_LIB_EXT"
+      return 0
+    fi
+  done
+  if [ -x "$bin/lean" ]; then
+    printf '%s\n' "$prefix/lib/lean/libLake_shared.$SHARED_LIB_EXT"
+  else
+    printf '%s\n' "$prefix/lib/lean/libLake.$SHARED_LIB_EXT"
+  fi
+}
+
+# shared_trees [PACKAGE [OVERLAY]]: two trees on the case's Lake cache (the artifact cache on): a fresh Lake builds the
+# case's tree, which fills the cache, and then a second tree (CASE_DIR/second, a copy of the same sources), which
+# restores the same outputs from the cache with Lake, recording its links (rule 9)
+shared_trees() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  copy_fixture "$CASE_DIR/second" "${1:-plain}" "${2:-}"
+  # A chmod updates ctime even where the mode already matches
+  if [ -z "${2:-}" ]; then chmod -R u+w "$CASE_DIR/second"; fi
+  local_build --
+  (cd "$CASE_DIR/second" && local_build --)
+  test_exp -s "$(olean W.A "$CASE_DIR/second")"
+  test_exp "$(olean W.A)" -ef "$(olean W.A "$CASE_DIR/second")"
+  SECOND_KEY=$(rkey "$CASE_DIR/second")
+  have_record "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl" || true
+}
+# have_record FILE: FILE (a file of a tree's link record, which any Lake of rule 9 writes, with the process off too)
+# exists; else a recorded failure, and the caller skips what it would do to it
+have_record() {
+  if [ -f "$1" ]; then return 0; fi
+  wfail "no link record $1"
+  mkdir -p "$(dirname "$1")"
+  return 1
+}
+# in_second CMD ...: runs CMD in the second tree
+in_second() { (cd "$CASE_DIR/second" && "$@"); }
+# restart_process: stops the case's process; the next build starts a new one
+restart_process() {
+  stop_residents
+  WB_FIRST=0
+}
+# hold_lock FILE: holds `flock` on FILE in the background until CASE_DIR/release exists; returns once it holds it
+hold_lock() {
+  rm -f "$CASE_DIR/release" "$CASE_DIR/held"
+  "$PYTHON" -c 'import fcntl, os, sys, select
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+r, w = os.pipe()
+while not os.path.exists(sys.argv[3]):
+    select.select([r], [], [], 0.05)' "$1" "$CASE_DIR/held" "$CASE_DIR/release" &
+  LOCK_PID=$!
+  track_bg "$LOCK_PID"
+  wait_file "$CASE_DIR/held" 30 || fail "$CASE: could not hold the lock $1"
+}
+release_lock() {
+  touch "$CASE_DIR/release"
+  wait "$LOCK_PID" 2>/dev/null || true
+}
+
+# ============================================================================================================
+# S12: the watch, the reuse, and its fallbacks (plain: libraries W, with W, W.A, W.B importing W.A, W.C, and Warn,
+# whose module warns; a TOML package with no key that is a function of the lakefile)
+# ============================================================================================================
+
+# The bindings of the watch work in this build of Lake: on Linux the watch is not `unavailable`, and it reaches `on`.
+# The second build is a `gap`, since the first build made the root's `.lake/build` (as in buildDirLater).
+case_available() {
+  enter plain
+  wb0 --
+  if resident_on; then
+    [ "$(rfield "$RB_PID" watch)" != unavailable ] || wfail "client $RB_PID: the watch is unavailable on Linux"
+  fi
+  lw first 0
+  wb0 --
+  lw gap 0
+  wb0 --
+  lw on - -
+}
+
+# S1/S12: the watch-on counterpart of residentReuse's noChange: the second build of the process reuses every module,
+# with a fresh no-change build's job lines and outputs.
+case_noChange() {
+  enter plain
+  warm --
+  against_fresh --
+  lw on 5 0 0
+}
+
+# A no-change build of a package with no key that is not kept: every module reused, `targetModules: 0`,
+# `tableMismatch: 0`.
+case_plainHit() {
+  enter plain
+  warm --
+  against_fresh --
+  lw on 5 0 0
+  wall_reused 5
+}
+
+# The second no-change build prints what a fresh no-change build prints, less the times and each line's job counter
+# (`job_fields`), with its replayed warning and its job count.
+case_console() {
+  enter plain
+  warm --
+  against_fresh --
+  same_output
+  match_text 'declaration uses `sorry`' "$RB_OUT"
+  lw on 5 0
+}
+
+# same_output on fixture outputs: two outputs that differ only in their job lines' counters and times are the same;
+# counter-like or time-like text added to a replayed warning or a caption is a difference. A caption's ` (5ms)` stands
+# mid-caption or on a job line with its own time, since a job line ending in ` (5ms)` with no time reads as its time.
+case_sameOutputFields() {
+  CASE_DIR=$WORK/$CASE
+  FRESH_TREE=$CASE_DIR/fresh-1/tree
+  RB_OUT=$CASE_DIR/resident.out FRESH_OUT=$CASE_DIR/fresh.out
+  mkdir -p "$FRESH_TREE"
+  local warn='warning: Warn.lean:3:8: declaration uses `sorry`' last='Build completed successfully (13 jobs).'
+  printf '%s\n' '⚠ [8/13] Replayed Warn' "$warn" '✔ [9/13] Built W.B (1.2s)' "$last" > "$FRESH_OUT"
+  printf '%s\n' '⚠ [11/13] Replayed Warn' "$warn" '✔ [12/13] Built W.B (91ms)' "$last" > "$RB_OUT"
+  same_output || fail "$CASE: outputs that differ only in their job lines' counters and times differ"
+  local -a changed=(
+    "⚠ [11/13] Replayed Warn|$warn [1/2]|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn|$warn (5ms)|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn [1/2]|$warn|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed (5ms) Warn|$warn|✔ [12/13] Built W.B (91ms)"
+    "⚠ [11/13] Replayed Warn|$warn|✔ [12/13] Built W.B (5ms) (91ms)"
+  )
+  local c
+  for c in "${changed[@]}"; do
+    { tr '|' '\n' <<<"$c"; echo "$last"; } > "$RB_OUT"
+    if same_output; then fail "$CASE: an output whose warning or caption gained a counter or a time is the same"; fi
+  done
+}
+
+# The process killed, a source edited, a new process: its first build logs `watch: first` and checks every module.
+case_restart() {
+  enter plain
+  warm --
+  if resident_on; then
+    kill -KILL "$BUILDER"
+    wait_gone "$BUILDER" 5
+  fi
+  put W/A.lean 'def a : Nat := 2\n'
+  against_fresh --
+  lw first 0
+  if resident_on; then test_exp "$(rfield "$RB_PID" newProcess)" = true; fi
+}
+
+# S13: a write from a process in another session names the module; then a `touch` from another session.
+case_otherProcess() {
+  enter plain
+  warm --
+  setsid sh -c "printf 'def a : Nat := 2\n' > W/A.lean"
+  against_fresh --
+  lw on 2 3
+  wmod W.A dirty named
+  wmod W.B dirty above
+  wmod W dirty above
+  wreused W.C Warn
+  setsid touch W/C.lean
+  against_fresh --
+  lw on - -
+  wmod W.C dirty named
+  wreused Warn
+}
+
+# An editor's rename over a source names its module.
+case_renameOver() {
+  enter plain
+  warm --
+  printf 'def a : Nat := 2\n' > W/.A.lean.new
+  mv W/.A.lean.new W/A.lean
+  against_fresh --
+  lw on 2 3
+  wmod W.A dirty named
+  wreused W.C Warn
+}
+
+# An edit of a leaf: the leaf and its importer are checked, every other module reuses.
+case_editLeaf() {
+  enter plain
+  warm --
+  put W/C.lean 'def c : Nat := 4\n'
+  against_fresh --
+  lw on 3 2
+  wmod W.C dirty named
+  wmod W dirty above
+  wreused W.A W.B Warn
+}
+
+# An edit of an imported module: it and its importers are checked, every other module reuses.
+case_editImported() {
+  enter plain
+  warm --
+  put W/A.lean 'def a : Nat := 2\n'
+  against_fresh --
+  lw on 2 3
+  wmod W.A dirty named
+  wmod W.B dirty above
+  wmod W dirty above
+  wreused W.C Warn
+}
+
+# A build started at once after the write checks the module, which the drain at the build's start gives (a drain on
+# the timer alone would miss it).
+case_editThenBuild() {
+  enter plain
+  warm --
+  put W/C.lean 'def c : Nat := 4\n'
+  wb0 --
+  lw on 3 2
+  wmod W.C dirty named
+  wreused W.A W.B Warn
+  put W/C.lean 'def c : Nat := 5\n'
+  against_fresh --
+  wmod W.C dirty named
+}
+
+# An `.olean` removed by another process names its module, which the build restores as a fresh Lake does.
+case_outputRemoved() {
+  enter plain
+  warm --
+  rm "$(olean W.A)"
+  against_fresh --
+  test_exp -s "$(olean W.A)"
+  lw on - -
+  wmod W.A dirty named
+  wreused W.C Warn
+}
+
+# The artifact cache on: a module's cache entry, then every mapping of the cache's outputs directory, removed by
+# another process: the next build restores or builds as a fresh Lake does.
+case_cacheEntryRemoved() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  wb0 --
+  local entry
+  entry=$(find "$LAKE_CACHE_DIR" -type f -samefile "$(olean W.A)" | head -n 1)
+  [ -n "$entry" ] || fail "$CASE: W.A's .olean has no cache entry"
+  rm "$entry"
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
+  wreused W.C Warn
+  wb0 --
+  find "$LAKE_CACHE_DIR/outputs" -type f -name '*.json' -delete
+  against_fresh --
+  lw on 0 -
+}
+
+# A new `.lean` file under a source root names the library's module set: the next build runs `W:modules` again and
+# builds the new module; the other modules reuse.
+case_newModule() {
+  enter plain
+  warm --
+  put W/New.lean 'def new : Nat := 1\n'
+  against_fresh --
+  lw on 5 1
+  wmod W.New built
+  wunit 'W:modules' named
+  wreused W W.A W.B W.C Warn
+}
+
+# A module's source removed: the build fails as a fresh Lake's does; the modules that do not depend on it reuse.
+case_deletedModule() {
+  enter plain
+  warm --
+  rm W/C.lean
+  against_fresh --
+  test_exp "$RB_EXIT" != 0
+  lw on - -
+  wunit 'W:modules' named
+  wreused W.A W.B Warn
+}
+
+# Paths that no module's check reads name nothing: the next build reuses every module.
+case_otherPaths() {
+  enter plain
+  warm --
+  mkdir -p .jj .codegraph
+  put .jj/op 'x\n'
+  put .codegraph/index 'x\n'
+  put notes.txt 'a note\n'
+  put W/.A.lean.swp 'x\n'
+  put 'W/A.lean~' 'def a : Nat := 9\n'
+  against_fresh --
+  lw on 5 0 0
+  wall_reused 5
+}
+
+# named_output MODULE FILE: the last build checks MODULE as `named`, and names FILE (one of its files) by the watch's
+# event
+named_output() { wmod "$1" dirty named; wnamed "$2" watch; }
+# named_new MODULES MODULE FILE: the last build names the library key MODULES (`<lib>:modules`), builds the new module
+# MODULE, and names its source FILE by the watch's event
+named_new() { wunit "$1" named; wmod "$2" built; wnamed "$3" watch; }
+
+# An executable root outside all libraries, and a collision where the library's W.A must win over an executable's
+# W.A with another source directory. Each mutation names Main and its link keys before the fresh comparison.
+case_exeRootOutput() {
+  enter plain
+  printf '\n[[lean_exe]]\nname = "app"\nroot = "Main"\n\n[[lean_exe]]\nname = "collision"\nroot = "W.A"\nsrcDir = "exe"\n' >> lakefile.toml
+  put Main.lean 'import W.A\n\ndef main : IO Unit := IO.println a\n'
+  mkdir -p exe/W
+  put exe/W/A.lean 'this is not the library source\n'
+  warm -- app
+  place_expect "$TREE/W/A.lean" "module W.A"
+  place_expect "$(olean W.A)" "module W.A"
+  rm "$(olean Main)"
+  against_fresh --first named_exe_output -- app
+  test_exp -s "$(olean Main)"
+  wb0 -- app
+  cp "$(olean Main)" "$CASE_DIR/Main.olean"
+  printf x >> "$CASE_DIR/Main.olean"
+  mv "$CASE_DIR/Main.olean" "$(olean Main)"
+  against_fresh --first named_exe_output -- app
+}
+named_exe_output() {
+  named_output Main "$(olean Main)"
+  local f
+  for f in linkInfoExport linkInfoNoExport dynlib; do wunit "Main:$f" named; done
+}
+# place_expect PATH 'KIND VALUE': the status placement's owner or class, not its prose reason
+place_expect() {
+  printf '%s\n' "$1" > "$CASE_DIR/one-place.txt"
+  rstatus -- --place "$CASE_DIR/one-place.txt"
+  if ! resident_on; then status_off; return 0; fi
+  wexp "status --place's exit" "$ST_EXIT" 0
+  wexp "--place $1" "$(awk -F '\t' '{print $2 " " $3}' <<<"$ST_OUT")" "$2"
+  if [[ $2 == "none "* ]]; then
+    wexp "--place $1 has a reason" "$(awk -F '\t' '{print (length($4) > 0)}' <<<"$ST_OUT")" 1
+  fi
+}
+
+# Both recursive constructors cover W, through overlapping libraries. Hidden directories already present, created
+# later and moved in populated must be watched; root hidden directories and the .one-only branch must not be.
+case_hiddenGlobModule() {
+  enter plain
+  put lakefile.toml 'name = "watch"\ndefaultTargets = ["W", "Warn", "Overlap", "Only"]\n\n[[lean_lib]]\nname = "W"\nglobs = ["W.*"]\n\n[[lean_lib]]\nname = "Warn"\n\n[[lean_lib]]\nname = "Overlap"\nroots = []\nglobs = ["W.+"]\n\n[[lean_lib]]\nname = "Only"\n'
+  mkdir -p W/.wip Only/.wip .git .editor "$CASE_DIR/outside/.incoming/.nested"
+  put W/.wip/Old.lean 'def oldHidden : Nat := 1\n'
+  put Only.lean 'def only : Nat := 1\n'
+  put Only/.wip/Unused.lean 'this is not a module of Only\n'
+  put "$CASE_DIR/outside/.incoming/.nested/M.lean" 'def movedHidden : Nat := 1\n'
+  warm --
+  source_watch "$TREE/W/.wip" 1
+  source_watch "$TREE/Only/.wip" 0
+  source_watch "$TREE/.git" 0
+  source_watch "$TREE/.editor" 0
+  put W/.Hid.lean 'def hid : Nat := 1\n'
+  against_fresh --first "hidden_new W.«.Hid» $TREE/W/.Hid.lean" --
+  put W/.wip/Old.lean 'def oldHidden : Nat := 2\n'
+  against_fresh --first "hidden_edit W.«.wip».Old $TREE/W/.wip/Old.lean" --
+  mkdir -p W/.created/.nested
+  put W/.created/.nested/M.lean 'def createdHidden : Nat := 1\n'
+  against_fresh --first "hidden_new W.«.created».«.nested».M $TREE/W/.created/.nested/M.lean" --
+  mv "$CASE_DIR/outside/.incoming" W/.moved
+  against_fresh --first "hidden_new W.«.moved».«.nested».M $TREE/W/.moved/.nested/M.lean" --
+  against_fresh --
+  against_fresh --
+  wall_reused 10
+}
+source_watch() {
+  resident_on || return 0
+  wobj
+  wexp "source watches for $1" \
+    "$(jq -r --arg p "$1" '[.watches[]? | select(.source and .path == $p)] | length' <<<"$WOBJ")" "$2"
+}
+hidden_new() { named_new W:modules "$1" "$2"; wunit Overlap:modules named; }
+hidden_edit() {
+  named_output "$1" "$2"
+  wunit W:modules named
+  wunit Overlap:modules named
+}
+
+# A recursive glob whose base is anonymous or reached through a hidden component cannot rely on the ordinary
+# source-root watches. Each start logs its scoped rescan and names its modules key; Fixed remains reusable.
+case_anonymousGlob() { steps_scoped_glob anonymous; }
+case_hiddenBaseGlob() { steps_scoped_glob hidden; }
+steps_scoped_glob() {
+  local root prefix glob file
+  enter plain
+  rm -rf W W.lean Warn.lean lakefile.toml
+  if [ "$1" = anonymous ]; then
+    root=anon/.wip prefix='«.wip»' glob='.submodules .anonymous'
+    mkdir -p anon/.wip
+  else
+    root=anon/.base prefix='«.base»' glob='.andSubmodules (Lean.Name.mkSimple ".base")'
+    mkdir -p anon/.base
+    put anon/.base.lean 'prelude\n\n/-! Hidden recursive glob base. -/\n'
+  fi
+  printf 'import Lake\nopen Lake DSL\n\npackage watch\n\nrequire fixed from "fixed"\n\n@[default_target]\nlean_lib Scoped where\n  srcDir := "anon"\n  roots := #[]\n  globs := #[%s]\n' "$glob" > lakefile.lean
+  mkdir fixed
+  put fixed/lakefile.toml 'name = "fixed"\n\n[[lean_lib]]\nname = "Fixed"\n'
+  put fixed/Fixed.lean 'prelude\n\n/-! A library outside the scoped rescan. -/\n'
+  # An anonymous glob also claims Init, so these modules have no implicit import
+  put "$root/Old.lean" 'prelude\n\n/-! A kept hidden module of the scoped-glob fixture. -/\n'
+  warm -- Scoped fixed/Fixed
+  put "$root/New.lean" 'prelude\n\n/-! A new hidden module of the scoped-glob fixture. -/\n'
+  file=$TREE/$root
+  if [ "$1" = anonymous ]; then GLOB_DIR=$TREE/anon; else GLOB_DIR=$file; fi
+  against_fresh --first "scoped_glob_named $prefix.New built" -- Scoped fixed/Fixed
+  put "$file/Old.lean" 'prelude\n\n/-! An edited hidden module of the scoped-glob fixture. -/\n'
+  against_fresh --first "scoped_glob_named $prefix.Old dirty" -- Scoped fixed/Fixed
+  wnamed "$file/Old.lean" stat
+  rm "$file/New.lean"
+  against_fresh --first scoped_glob_named -- Scoped fixed/Fixed
+}
+scoped_glob_named() {
+  wunit Scoped:modules named
+  wnamed "$GLOB_DIR" stat
+  if [ $# -gt 0 ]; then wmod "$1" "$2"; fi
+  wreused Fixed
+  resident_on || return 0
+  wexp "scoped glob rescan log" \
+    "$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -rs --arg d "$GLOB_DIR" \
+      'any(.[]; .kind == "globFallback" and .library == "Scoped" and .dir == $d)')" true
+  if [ "${CHECK_GLOB_FIXTURE:-0}" = 1 ]; then
+    test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Place.lean" --glob-log "$LAKE_RESIDENT_WATCH_LOG" \
+      "$WB_FROM" Scoped "$GLOB_DIR" || wfail "Place.lean rejected the scoped-glob naming fixture"
+  fi
+}
+
+# Only an unowned build path falls through to source placement. Existing module outputs retain their owner, and an
+# unrelated build side file remains `other`.
+case_srcUnderBuild() {
+  enter plain
+  printf '\n[[lean_lib]]\nname = "G"\nsrcDir = ".lake/build/gen"\nglobs = ["G.*"]\n' >> lakefile.toml
+  mkdir -p .lake/build/gen/G
+  put .lake/build/gen/G.lean 'def g : Nat := 1\n'
+  put .lake/build/gen/G/One.lean 'def gOne : Nat := 1\n'
+  warm -- G
+  put .lake/build/unrelated.rsp 'an unowned build side file\n'
+  place_expect "$TREE/.lake/build/unrelated.rsp" "none other"
+  place_expect "$(olean G.One)" "module G.One"
+  put .lake/build/gen/G/New.lean 'def gNew : Nat := 1\n'
+  against_fresh --first "named_new G:modules G.New $TREE/.lake/build/gen/G/New.lean" -- G
+}
+
+# Rule 4's exact side-file paths must not exempt an ordinary source or directory with a similar basename. Moving the
+# directory away gives no child-create event: the directory event itself must name the module set and affected unit.
+case_sideNameModule() {
+  enter plain
+  put W/usage-digests.lean 'def usageDigests : Nat := 1\n'
+  mkdir -p W/D.stamps "$CASE_DIR/outside"
+  put W/D.stamps/M.lean 'def stampsM : Nat := 1\n'
+  warm --
+  put W/usage-digests.lean 'def usageDigests : Nat := 2\n'
+  mv W/D.stamps "$CASE_DIR/outside/D.stamps"
+  against_fresh --first named_side_module --
+}
+named_side_module() {
+  named_output 'W.«usage-digests»' "$TREE/W/usage-digests.lean"
+  wunit W:modules named
+  wnamed "$TREE/W/D.stamps" watch
+  resident_on || return 0
+  wexp "directory event names the removed module's unit" \
+    "$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -rs \
+      'any(.[] | select(.kind == "classes") | .units[]?; (.key | endswith("+W.«D.stamps».M")) and (.classes | index("named") != null))')" true
+}
+
+# More named paths than LAKE_RESIDENT_WATCH_MAX_NAMED: `watch: overflow`, every module checked.
+case_overflowCap() {
+  export LAKE_RESIDENT_WATCH_MAX_NAMED=2
+  enter plain
+  warm --
+  put W/A.lean 'def a : Nat := 2\n'
+  put W/C.lean 'def c : Nat := 4\n'
+  put Warn.lean 'theorem warned : True := sorry\n-- edited\n'
+  against_fresh --
+  lw overflow 0
+}
+
+# S14: an edit made while the kernel's queue overflows, whose event is lost: the drain held with
+# LAKE_RESIDENT_WATCH_DRAIN_HOLD past max_queued_events, then an edit; `watch: overflow`, every module checked.
+case_overflowKernel() {
+  local limit i
+  if resident_on && [ ! -e /proc/sys/fs/inotify/max_queued_events ]; then
+    echo "SKIP: residentWatch overflowKernel: /proc/sys/fs/inotify/max_queued_events does not exist (gVisor)"
+    return 0
+  fi
+  enter plain
+  export LAKE_RESIDENT_WATCH_DRAIN_HOLD=$CASE_DIR/hold
+  warm --
+  settle
+  touch "$CASE_DIR/hold"
+  limit=$(cat /proc/sys/fs/inotify/max_queued_events 2>/dev/null || echo 16384)
+  echo "max_queued_events: $limit"
+  # Each new file gives distinct events (IN_CREATE, IN_CLOSE_WRITE), which the kernel does not coalesce
+  for i in $(seq $((limit / 2 + 100))); do : > ".lake/build/overflow-$i"; done
+  rm -f .lake/build/overflow-*
+  put W/A.lean 'def a : Nat := 2\n'
+  rm "$CASE_DIR/hold"
+  against_fresh --
+  lw overflow 0
+}
+
+# A watched directory removed and made again while the drain is held: the build directory, a covered root, whose watch
+# ends; `watch: gap`, every module checked.
+case_gap() {
+  enter plain
+  export LAKE_RESIDENT_WATCH_DRAIN_HOLD=$CASE_DIR/hold
+  warm --
+  settle
+  touch "$CASE_DIR/hold"
+  cp -a .lake/build "$CASE_DIR/build.saved"
+  rm -rf .lake/build
+  cp -a "$CASE_DIR/build.saved" .lake/build
+  rm "$CASE_DIR/hold"
+  against_fresh --
+  lw gap 0
+}
+
+# A covered root removed: `watch: gap`, every module checked, as a fresh Lake builds them.
+case_rootGone() {
+  enter plain
+  warm --
+  rm -rf .lake/build
+  against_fresh --
+  lw gap 0
+}
+
+# A build directory removed and made again by another build: at the next build's start the root has no live watch,
+# so the build adds its watches and is a fallback (`gap`); two builds later an `.olean` removed in that root names its
+# module, which the next build restores as a fresh Lake does.
+case_rootRemade() {
+  enter plain
+  warm --
+  rm -rf .lake/build
+  local_build --
+  against_fresh --
+  lw gap 0
+  wb0 --
+  lw on - -
+  rm "$(olean W.A)"
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
+}
+
+# A root's `.lake/build` that did not exist when the watches were set and that the first build made.
+case_buildDirLater() {
+  enter plain
+  wb0 --
+  lw first 0
+  against_fresh --
+  lw gap 0
+  wb0 --
+  lw on - -
+  rm "$(olean W.A)"
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
+}
+
+# The cache's `outputs/<scope>/` that the first build made (the tree built before with the cache off).
+case_cacheDirLater() {
+  enter plain
+  local_build --
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  put W/C.lean 'def c : Nat := 4\n'
+  wb0 --
+  lw first 0
+  test_exp -d "$LAKE_CACHE_DIR/outputs"
+  against_fresh --
+  lw gap 0
+  wb0 --
+  lw on - -
+  rm "$(olean W.A)"
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
+}
+
+# An input of the load that S2 does not name (`-R`): `watch: reload`, every module checked.
+case_reload() {
+  enter plain
+  warm --
+  against_fresh -- -R
+  lw reload 0
+}
+
+# A library's source root `sources/current/tree`, with `current` a link to A, retargeted to B while A remains: the
+# root's real path differs, `watch: reload`; the watches move to B, so an edit in B is checked and one in A names
+# nothing.
+case_ancestorRetarget() {
+  enter plain
+  rm -rf W W.lean Warn.lean
+  printf 'name = "watch"\ndefaultTargets = ["R"]\nsrcDir = "sources/current/tree"\n\n[[lean_lib]]\nname = "R"\nglobs = ["R.*"]\n' \
+    > lakefile.toml
+  mkdir -p sources/A/tree/R
+  put sources/A/tree/R.lean 'import R.S\n\ndef r : Nat := s + 1\n'
+  put sources/A/tree/R/S.lean 'def s : Nat := 1\n'
+  cp -a sources/A sources/B
+  ln -s A sources/current
+  warm --
+  ln -sfn B sources/current
+  against_fresh --
+  lw reload 0
+  put sources/B/tree/R/S.lean 'def s : Nat := 2\n'
+  against_fresh --
+  wmod R.S dirty named
+  wb0 --
+  put sources/A/tree/R/S.lean 'def s : Nat := 3\n'
+  against_fresh --
+  lw on 2 0
+}
+
+# A write by another process during the build, after the build reached the module (the target `hold` waits, once
+# `T.M` is built, for `go`): this build uses the module as it was; the next build checks it.
+case_editDuringBuild() {
+  enter targets
+  warm --
+  local before
+  before=$(sha256sum "$(olean T.M)" | cut -d' ' -f1)
+  rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- hold
+  local held=$RB_PID
+  wait_file "$CASE_DIR/held.started" 120 || { touch "$CASE_DIR/go"; collect "$held"; cat "$RB_OUT"; fail "$CASE: hold did not start"; }
+  put T/M.lean 'def m : Nat := 5\n'
+  touch "$CASE_DIR/go"
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(sha256sum "$(olean T.M)" | cut -d' ' -f1)" = "$before"
+  wtable
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+  # The watch's event names the source; a head that drops a build's events leaves it to rule 6's stat (`by: stat`)
+  wnamed "$TREE/T/M.lean" watch
+}
+
+# during_hold COMMAND...: a build of `hold`, which waits once `T.M` is built; COMMAND runs while it waits, as another
+# process's write during the build, after the build reached `T.M`
+during_hold() {
+  rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- hold
+  local held=$RB_PID
+  wait_file "$CASE_DIR/held.started" 120 || { touch "$CASE_DIR/go"; collect "$held"; cat "$RB_OUT"; fail "$CASE: hold did not start"; }
+  "$@"
+  touch "$CASE_DIR/go"
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+}
+
+# Another process changes a kept file of T.M that no stat reads, during the build, after the build reached T.M: first
+# it removes T.M's `.olean`, then it rewrites T.M's `.trace` in place (the same file, another text). The held build
+# served T.M from the kept results, and for a unit that a build served the keep reads none of its outputs, traces or
+# `.hash` files, so only the watch's event names T.M for the next build, which restores the `.olean` and builds again
+# after the rewritten trace as a fresh Lake does.
+case_outputRemovedDuringBuild() {
+  enter targets
+  warm --
+  during_hold rm "$(olean T.M)"
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+  # That build wrote T.M's outputs, so its own writes name T.M at the next build, which keeps it again
+  wb0 -- T
+  wmod T.M dirty named
+  local trace
+  trace=$(olean T.M)
+  trace=${trace%.olean}.trace
+  test_exp -f "$trace"
+  during_hold rewrite_in_place "$trace"
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+}
+rewrite_in_place() { chmod u+w "$1"; printf '{}\n' > "$1"; }
+
+# A module that a build compiled is checked at the next build and reused at the one after.
+case_ownWrites() {
+  enter plain
+  warm --
+  put W/A.lean 'def a : Nat := 2\n'
+  wb0 --
+  wmod W.A dirty named
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
+  against_fresh --
+  lw on 5 0 0
+}
+
+# ownWrites with the artifact cache on (the other cases run with it off), its restore on here and unset in
+# ownWritesCacheNoRestore: an edit of W.A, which W.B and W import, then a build that compiles them, then two no-change
+# builds. The second reuses each module that the edit's build compiled, and each build's result is a fresh Lake's,
+# whose Lake cache is a copy of its own (`against_fresh`), so that no link of a shared cache enters.
+case_ownWritesCache() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  steps_ownWritesCache
+}
+case_ownWritesCacheNoRestore() {
+  export LAKE_ARTIFACT_CACHE=true
+  unset LAKE_RESTORE_ARTIFACTS
+  steps_ownWritesCache
+}
+steps_ownWritesCache() {
+  enter plain
+  warm --
+  settle
+  put W/A.lean 'def a : Nat := 2\n'
+  against_fresh --
+  wmod W.A built named
+  wmod W.B built
+  wmod W built
+  against_fresh --
+  against_fresh --
+  wreused W.A W.B W
+}
+
+# subruns VAR NOUN ITEM...: runs this script once for each ITEM, with VAR set to it, and prints each run's exit; the
+# case fails after the last run where any failed
+subruns() {
+  local var=$1 noun=$2 item rc failed=()
+  shift 2
+  for item in "$@"; do
+    rc=0
+    (cd "$RESIDENT_TEST_DIR" && export "$var=$item" && ./test.sh) || rc=$?
+    echo "residentWatch $CASE $noun $item: exit $rc"
+    if [ "$rc" != 0 ]; then failed+=("$item"); fi
+  done
+  if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: ${noun}s ${failed[*]} failed"; fi
+}
+
+# A package's stamp files (`.lake/build/source.stamps` and `outputs.stamps`), which a module's check reads, trusting a
+# record that matches the current identity of what it describes. A write of either file by another process names every
+# kept module of the package at the next build's start (`by: stat`, the file as its path), so that each check reads the
+# file again, as a fresh Lake does; the process's own writes name nothing. Each step runs in a tree and a process of
+# its own, from a warm build of sources at least 2 s old when the warm builds read them, so that Lake recorded them
+# (`maySourceStamp`):
+# (a) W.A's record in source.stamps gets another hash, its identity kept (sourceStamp's `plant`): a `--no-build` build
+#     takes the record and fails, as a fresh Lake's does;
+# (b) W.A's record in outputs.stamps (the artifact cache on) gets another inode for its first output;
+# (c) only this process's stamps update, with every compiled output already up to date, then a no-change build that
+#     reuses every module;
+# (d) a build held where its writer would open the lock of source.stamps (StampsHold.c, preloaded before the process
+#     starts), while another process plants W.A's record; the write then merges that record into the file, and the
+#     next build names the package's modules and builds W.A after the record, as a fresh Lake does. Its copy's W.A
+#     record gets the copy's identity before the fresh build, so that both builds take the planted record.
+# Further steps cover disappearance/reappearance, settled reuse after one external write, observation before the
+# asynchronous read, reload, an unchanged symlink to a changed external target, non-regular paths and selected
+# metadata/lock/rename failures. A no-op writer must not adopt an externally changed identity either.
+# `--no-build` is a field of the build's configuration, so (a) and (b) keep the results of a `--no-build` build first:
+# after a build without it, every module would be checked (`watch: options`).
+case_stampsWritten() {
+  if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
+    CASE=$CASE.$RESIDENT_WATCH_STEP
+    "steps_stampsWritten_$RESIDENT_WATCH_STEP"
+    return
+  fi
+  subruns RESIDENT_WATCH_STEP step a b c d absence readOrder reload symlink directory metadata lock rename noop
+}
+# stamp FILE OP KEY: `get` (to standard output; fails where KEY has no record), `put` (from standard input) or `del` the
+# record of module KEY in the stamp file FILE, written as another process writes it: a temporary file renamed over
+# FILE, without its lock (`../stamps.lean`, `writeStampFile`)
+stamp() { lean --run "$RESIDENT_TEST_DIR/../stamps.lean" "$2" "$1" "$3"; }
+# plant FILE KEY N VALUE [TEXT]: field N of the first line of KEY's record in the stamp file FILE becomes VALUE; where KEY
+# has no record, that of TEXT (printf's format; else the case fails)
+plant() {
+  if ! stamp "$1" get "$2" > "$CASE_DIR/record.old"; then
+    [ -n "${5:-}" ] || fail "$CASE: $2 has no record in $1"
+    # shellcheck disable=SC2059
+    printf "$5" > "$CASE_DIR/record.old"
+  fi
+  awk -v n="$3" -v v="$4" 'NR == 1 { $n = v } { print }' "$CASE_DIR/record.old" | stamp "$1" put "$2" ||
+    fail "$CASE: could not write $2's record in $1"
+}
+# named_stamps FILE: the last build, with the watch `on`, names FILE `by: stat` and checks every module of the plain
+# fixture's package as `named`
+named_stamps() {
+  local f=$1 m
+  wexp "client $RB_PID: watch" "$(rfield "$RB_PID" watch)" on
+  wnamed "$f" stat
+  for m in W W.A W.B W.C Warn; do wmod "$m" dirty named; done
+}
+# copy_planted_source: the fresh tree's W.A record keeps its planted hash and header, but records the copy's identity.
+# Otherwise no source stamp would match a copy (new inodes and status-change times), and its check would ignore the
+# plant. This is `sourceStampIdentity` (Build/Infos.lean), for the plain fixture's W.A.
+copy_planted_source() {
+  stamp "$FRESH_TREE/.lake/build/source.stamps" get W.A > "$CASE_DIR/record.copy"
+  "$PYTHON" -c 'import os, sys
+m = os.stat(sys.argv[1])
+ms, mn = divmod(m.st_mtime_ns, 10**9)
+cs, cn = divmod(m.st_ctime_ns, 10**9)
+with open(sys.argv[2]) as f:
+    first, header = f.read().split("\n", 1)
+print(first.split(" ", 1)[0], m.st_dev, m.st_ino, m.st_size, ms, mn, cs, cn)
+sys.stdout.write(header)' "$FRESH_TREE/W/A.lean" "$CASE_DIR/record.copy" |
+    stamp "$FRESH_TREE/.lake/build/source.stamps" put W.A
+}
+# file_identity FILE: FILE's device, inode, size, and modification and status-change times
+file_identity() { stat -c '%d %i %s %y %z' -- "$1"; }
+steps_stampsWritten_a() {
+  enter plain
+  sleep 3
+  warm --
+  settle
+  wb0 -- --no-build
+  plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  test_exp "$FRESH_EXIT" = 3
+}
+steps_stampsWritten_b() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  settle
+  wb0 -- --no-build
+  plant .lake/build/outputs.stamps W.A 3 1 'none 0 0 0 0 0\n'
+  against_here --first "named_stamps $TREE/.lake/build/outputs.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_c() {
+  local before
+  enter plain
+  sleep 3
+  local_build --
+  rm .lake/build/source.stamps
+  # The process writes only stamps; its next build has no output-event reason to check any module
+  before=$(plain_output_identities)
+  wb0 --
+  lw first 0
+  test_exp -s .lake/build/source.stamps
+  test_exp "$(plain_output_identities)" = "$before"
+  against_fresh --
+  lw on 5 0 0
+  wall_reused 5
+}
+plain_output_identities() {
+  local m ext
+  for m in W W.A W.B W.C Warn; do
+    for ext in olean olean.hash trace; do file_identity "${TREE}/.lake/build/lib/lean/${m//.//}.$ext"; done
+  done
+}
+steps_stampsWritten_d() {
+  local held fault=${1:-} prepare=()
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  settle
+  put W/C.lean 'def c : Nat := 4\n'
+  arm_stamps_hold
+  if [ -n "$fault" ]; then arm_stamps_probe "$fault"; fi
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build --
+  held=$RB_PID
+  if resident_on; then
+    await_stamps_hold "$held"
+    if [ "$fault" != lock ]; then plant .lake/build/source.stamps W.A 1 0123456789abcdef; fi
+    touch "$STAMPS_HOLD.go"
+  fi
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+  wmod W.C built named
+  if [ -n "$fault" ]; then stamps_probe_hit "$fault"; fi
+  rm -f "$STAMPS_PROBE"
+  if [ "$fault" != lock ]; then
+    if ! resident_on; then plant .lake/build/source.stamps W.A 1 0123456789abcdef; fi
+    stamp .lake/build/source.stamps get W.A > "$CASE_DIR/record.now"
+    test_exp "$(head -n 1 "$CASE_DIR/record.now" | cut -d ' ' -f 1)" = 0123456789abcdef
+    prepare=(--prepare copy_planted_source)
+  fi
+  against_fresh "${prepare[@]}" --first "named_stamps $TREE/.lake/build/source.stamps" --
+}
+steps_stampsWritten_lock() { steps_stampsWritten_d lock; }
+steps_stampsWritten_rename() { steps_stampsWritten_d rename; }
+stamps_preload() {
+  test_cmd cc -shared -fPIC -o "$CASE_DIR/stamps-hold.so" "$RESIDENT_TEST_DIR/StampsHold.c" -ldl
+  test_cmd cc -shared -fPIC -o "$CASE_DIR/stamps-probe.so" "$RESIDENT_TEST_DIR/StampsProbe.c" -ldl
+  # These are variables of the process's key, so they stay constant through the step
+  export LD_PRELOAD="$CASE_DIR/stamps-hold.so:$CASE_DIR/stamps-probe.so" \
+    STAMPS_HOLD=$CASE_DIR/stamps-hold STAMPS_PROBE=$CASE_DIR/stamps-probe
+}
+arm_stamps_hold() {
+  rm -f "$STAMPS_HOLD.reached" "$STAMPS_HOLD.go"
+  if resident_on; then printf '%s %s/source.stamps\n' "$BUILDER" "$(realpath .lake/build)" > "$STAMPS_HOLD"; fi
+}
+await_stamps_hold() {
+  wait_file "$STAMPS_HOLD.reached" 120 || {
+    touch "$STAMPS_HOLD.go"
+    collect "$1"
+    cat "$RB_OUT"
+    fail "$CASE: the build's write of source.stamps did not reach the hold"
+  }
+  test_exp "$(cat "$STAMPS_HOLD.reached")" = "$BUILDER"
+}
+arm_stamps_probe() {
+  rm -f "$STAMPS_PROBE.hit" "$STAMPS_PROBE.stat" "$STAMPS_PROBE.events"
+  if resident_on; then
+    printf '%s %s/source.stamps %s\n' "$BUILDER" "$(realpath .lake/build)" "$1" > "$STAMPS_PROBE"
+  fi
+}
+stamps_probe_hit() {
+  resident_on || return 0
+  wexp "selected stamps $1 operation was reached" "$(cat "$STAMPS_PROBE.hit" 2>/dev/null || true)" "$1"
+}
+
+# Each source's identity stays unchanged while these stamp-file operations take place
+steps_stampsWritten_absence() {
+  local f
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  for f in source outputs; do
+    cp ".lake/build/$f.stamps" "$CASE_DIR/$f.saved"
+    rm ".lake/build/$f.stamps"
+    against_here --first "named_stamps $TREE/.lake/build/$f.stamps" -- --no-build
+    against_here -- --no-build
+    wall_reused 5
+    cp "$CASE_DIR/$f.saved" ".lake/build/$f.stamps"
+    against_here --first "named_stamps $TREE/.lake/build/$f.stamps" -- --no-build
+    against_here -- --no-build
+    wall_reused 5
+  done
+}
+steps_stampsWritten_readOrder() {
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  arm_stamps_probe order
+  against_here -- --no-build
+  if resident_on; then
+    stamps_probe_hit order
+    wexp "stamps observation precedes its asynchronous read" "$(head -n 1 "$STAMPS_PROBE.events")" stat
+    wexp "asynchronous stamps read was reached" "$(grep -cx read "$STAMPS_PROBE.events" || true)" 1
+  fi
+  wall_reused 5
+}
+steps_stampsWritten_reload() {
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  # A fresh -R in this same tree would itself rewrite the load's files and force another reload
+  wb0 -- --no-build -R
+  lw reload 0
+  # The build after a `-R` build loads again too (`BuildOptions.sameLoad`): it checks every module
+  against_here -- --no-build
+  lw reload 0 5
+  against_here -- --no-build
+  lw on 5 0 0
+  wall_reused 5
+  plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+}
+steps_stampsWritten_symlink() {
+  local before
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  mkdir -p "$CASE_DIR/outside"
+  mv .lake/build/source.stamps "$CASE_DIR/outside/source.stamps"
+  ln -s ../../../outside/source.stamps .lake/build/source.stamps
+  wb0 -- --no-build
+  test_exp -L .lake/build/source.stamps
+  before=$(file_identity .lake/build/source.stamps)
+  plant "$CASE_DIR/outside/source.stamps" W.A 1 0123456789abcdef
+  test_exp "$(file_identity .lake/build/source.stamps)" = "$before"
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  test_exp "$FRESH_EXIT" = 3
+  test_exp -L .lake/build/source.stamps
+}
+steps_stampsWritten_directory() {
+  enter plain
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  mv .lake/build/source.stamps "$CASE_DIR/source.saved"
+  mkdir .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  rmdir .lake/build/source.stamps
+  cp "$CASE_DIR/source.saved" .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_metadata() {
+  enter plain
+  stamps_preload
+  sleep 3
+  warm --
+  wb0 -- --no-build
+  rm .lake/build/source.stamps
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+  # EACCES must not compare equal to the confirmed absence that the previous start observed
+  arm_stamps_probe metadata
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  stamps_probe_hit metadata
+  rm -f "$STAMPS_PROBE"
+  against_here --first "named_stamps $TREE/.lake/build/source.stamps" -- --no-build
+  against_here -- --no-build
+  wall_reused 5
+}
+steps_stampsWritten_noop() {
+  local held before
+  enter plain
+  rm lakefile.toml
+  printf 'import Lake\nimport Lake.Build.StampStore\nopen Lake DSL\n\npackage watch\n\n@[default_target]\nlean_lib W where\n  globs := #[.andSubmodules `W]\n\n@[default_target]\nlean_lib Warn\n\ntarget queueStamp pkg : Unit := do\n  let value ← IO.FS.readFile (pkg.dir / ".." / "stamp.value")\n  setStamp (pkg.buildDir / "source.stamps") "W.C" value\n  return Job.pure ()\n' > lakefile.lean
+  stamps_preload
+  sleep 3
+  warm --
+  settle
+  stamp .lake/build/source.stamps get W.C > "$CASE_DIR/stamp.value"
+  arm_stamps_hold
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- W Warn queueStamp
+  held=$RB_PID
+  if resident_on; then
+    await_stamps_hold "$held"
+    plant .lake/build/source.stamps W.A 1 0123456789abcdef
+    before=$(file_identity .lake/build/source.stamps)
+    touch "$STAMPS_HOLD.go"
+  fi
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  wtable
+  if resident_on; then
+    test_exp "$(file_identity .lake/build/source.stamps)" = "$before"
+  else
+    plant .lake/build/source.stamps W.A 1 0123456789abcdef
+  fi
+  against_fresh --prepare copy_planted_source --first "named_stamps $TREE/.lake/build/source.stamps" --
+}
+
+# An output that has its artifact's hash but that the cache cannot link: W.A's `.olean` replaced by a writable copy of
+# the same bytes, with each rename from a `.relink` path failing (cacheRelinkFails' FailRelink.c, preloaded before the
+# process starts), so that each check keeps the copy and makes it read-only. That mode change names W.A again, so the
+# process checks it at two builds; its `.hash` file keeps its identity (device, inode, size, modification and
+# status-change times) between the two checks, and the next build reuses W.A.
+case_hashKeptNoLink() {
+  local olean entry first second
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  if ! cc -shared -fPIC -o "$CASE_DIR/fail-relink.so" "$RESIDENT_TEST_DIR/../cacheRelinkFails/FailRelink.c"; then
+    echo "SKIP: residentWatch hashKeptNoLink: cc did not build the preload that refuses the link"
+    return 0
+  fi
+  export LD_PRELOAD=$CASE_DIR/fail-relink.so
+  warm --
+  settle
+  olean=$(olean W.A)
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$olean.hash").olean
+  test_exp -f "$entry"
+  cp "$olean" "$CASE_DIR/copy"
+  chmod 644 "$CASE_DIR/copy"
+  rm -f "$olean"
+  mv "$CASE_DIR/copy" "$olean"
+  against_fresh --
+  if [ "$(stat -c %i "$olean")" = "$(stat -c %i "$entry")" ]; then
+    echo "SKIP: residentWatch hashKeptNoLink: the preload did not refuse the link of $olean to its cache entry"
+    return 0
+  fi
+  wmod W.A dirty
+  first=$(file_identity "$olean.hash")
+  against_fresh --
+  wmod W.A dirty
+  second=$(file_identity "$olean.hash")
+  test_exp "$second" = "$first"
+  against_fresh --
+  wmod W.A reused
+}
+
+# A build with `-o`: `watch: options`, every module checked, and the file lists every module, as a fresh Lake's. The file
+# is a map that Lake writes in its hash map's order (`CacheMap.writeFile`), which the jobs' completion order decides, so
+# its version line is compared, then its entry lines sorted, duplicates kept.
+case_outputsFile() {
+  enter plain
+  warm --
+  against_fresh -- -o outputs.json
+  lw options 0
+  if [ "$(head -n 1 outputs.json)" != "$(head -n 1 "$FRESH_TREE/outputs.json")" ] ||
+    ! diff <(tail -n +2 outputs.json | sort) <(tail -n +2 "$FRESH_TREE/outputs.json" | sort); then
+    echo "--- outputs.json"
+    cat outputs.json || true
+    echo "--- $FRESH_TREE/outputs.json"
+    cat "$FRESH_TREE/outputs.json" || true
+    fail "$CASE: outputs.json is not the map of the fresh Lake's outputs.json"
+  fi
+}
+
+# A `BuildConfig` field that changes a result (`--rehash`): `watch: options`, every module checked.
+case_rehash() {
+  enter plain
+  warm --
+  against_fresh -- --rehash
+  lw options 0
+}
+
+# `-v` after a build without it: the verbosity differs, `watch: options`; the captions are a fresh Lake's `-v` build's.
+case_verbosityChange() {
+  enter plain
+  warm --
+  against_fresh -- -v
+  lw options 0
+}
+
+# `--wfail` after a no-change build whose module warned: the build replays the kept job's warning and fails, as a
+# fresh Lake's does.
+case_wfailReplay() {
+  enter plain
+  warm --
+  wb0 --
+  against_fresh -- --wfail
+  test_exp "$RB_EXIT" != 0
+  lw on 5 0
+  match_text 'declaration uses `sorry`' "$RB_OUT"
+}
+
+# A build of one target after a whole build, with `--wfail`, where a module outside that target warned: only the keys
+# this build reaches are registered; it passes as a fresh Lake's build of that target does.
+case_partialWfail() {
+  enter plain
+  warm --
+  against_fresh -- W --wfail
+  lw on 4 0
+}
+
+# S1/S12: between builds with the watch on, status gives the kept store's counts above 0, `watch=on` and the paths
+# named since the last build.
+case_statusKept() {
+  enter plain
+  warm --
+  wb0 --
+  settle
+  rstatus
+  if ! resident_on; then status_off; return 0; fi
+  [ "$ST_EXIT" = 0 ] || fail "$CASE: status exited $ST_EXIT"
+  local jobs='' entries=''
+  read -r jobs entries <<<"$(status_counts)" || true
+  if [ -z "${jobs:-}" ] || [ "$jobs" = 0 ] || [ "$entries" = 0 ]; then
+    wfail "status between builds: want jobResults and storeEntries above 0, got: $(head -n 1 <<<"$ST_OUT")"
+  fi
+  wexp "status's watch line" "$(sed -n 2p <<<"$ST_OUT")" "watch=on named=0"
+  put W/A.lean 'def a : Nat := 2\n'
+  local i
+  for i in $(seq 50); do
+    rstatus
+    [ "$(sed -n 2p <<<"$ST_OUT")" = "watch=on named=1" ] && break
+    sleep 0.1
+  done
+  wexp "status's watch line after an edit" "$(sed -n 2p <<<"$ST_OUT")" "watch=on named=1"
+  wexp "status's named path" "$(sed -n 3p <<<"$ST_OUT")" "named $TREE/W/A.lean"
+}
+
+# S12: LAKE_RESIDENT_WATCH=0: no watch and no kept result: `watch: off`, `reusedModules: 0`, and status
+# `jobResults=0 storeEntries=0` between builds.
+case_off() {
+  export LAKE_RESIDENT_WATCH=0
+  enter plain
+  local_build --
+  wb0 --
+  lw off 0
+  against_fresh --
+  lw off 0
+  settle
+  rstatus
+  if ! resident_on; then status_off; return 0; fi
+  [ "$ST_EXIT" = 0 ] && [ "$ST_OUT" = 'jobResults=0 storeEntries=0' ] ||
+    fail "$CASE: with the watch off, status between builds must print jobResults=0 storeEntries=0"
+}
+
+# Config/Module.lean:99–219, with the native fixture's default directories. The fixture's package and module
+# components are plain ASCII identifiers, so mkModuleInitializationStem is `natives_<components joined by _>`.
+module_paths() {
+  local m=$1 rel=${1//.//} ext path
+  MOD_PATHS=("$TREE/$rel.lean")
+  for ext in olean olean.server olean.private ilean ir.sig ir trace ir.trace usage resolved usekey usepack; do
+    path=$TREE/.lake/build/lib/lean/$rel.$ext
+    MOD_PATHS+=("$path" "$path.hash")
+  done
+  for ext in c c.o.export c.o.noexport bc bc.o ltar setup.json irsetup.json; do
+    path=$TREE/.lake/build/ir/$rel.$ext
+    MOD_PATHS+=("$path" "$path.hash")
+  done
+  path=$TREE/.lake/build/lib/lean/natives_${m//./_}.$SHARED_LIB_EXT
+  MOD_PATHS+=("$path" "$path.hash")
+}
+
+# `lake resident status --place`: each file that Lake's path functions give for the natives package's modules,
+# libraries and executable, with its owner, and one path of each class that names nothing; for the classes that rule 4
+# gives by where Lake writes a file, each path that Lake writes, with its class: the workspace's build lock
+# (`buildLockFile`), its records and their temporary files (`Build/Context.lean:217`, `Build/Run.lean:487`,
+# `Build/ModuleTimes.lean:52, 378`), and the package's stamp files with their locks and temporary files
+# (`Config/Module.lean:159-171`, `writeStampFile`, `writeStampChanges`).
+case_statusPlace() {
+  status_place_default
+  restart_process
+  CASE_SUB=configured enter natives
+  sed_i 's|^package natives$|package natives where\n  buildDir := "custom-build"\n  leanLibDir := "../custom-lean"\n  irDir := "../custom-ir"\n  nativeLibDir := "../custom-native"\n  binDir := "../custom-bin"|' lakefile.lean
+  warm -- L
+  place_expect "$TREE/custom-lean/L.olean" "module L"
+  place_expect "$TREE/custom-ir/L.c" "module L"
+  place_expect "$TREE/custom-build/source.stamps" "none stamps"
+  place_expect "$TREE/custom-build/outputs.stamps" "none stamps"
+  place_expect "$TREE/custom-build/source.stamps.${BUILDER:-$$}.tmp" "none stamps"
+  place_expect "$TREE/.lake/usage-digests" "none record"
+  place_expect "$TREE/.lake/module-times.tsv" "none record"
+  place_expect "$TREE/.lake/build/source.stamps" "none hidden"
+}
+status_place_default() {
+  enter natives
+  warm --
+  local list=$CASE_DIR/place.txt m f got lib facet base suffix
+  local -a MOD_PATHS=() NONE_PATHS=()
+  local -A owners=() classes=()
+  : > "$list"
+  for m in L L.M L.R N N.A P P.A; do
+    module_paths "$m"
+    printf '%s\n' "${MOD_PATHS[@]}" >> "$list"
+  done
+  # Config/LeanLib.lean:71–88 and Config/LeanExe.lean:72, including traces and hashes.
+  for lib in L N P; do
+    for facet in static static.export shared; do
+      case "$facet" in
+        static) base=$TREE/.lake/build/lib/libnatives_$lib.a ;;
+        static.export) base=$TREE/.lake/build/lib/libnatives_$lib.a.export ;;
+        shared) base=$TREE/.lake/build/lib/libnatives_$lib.$SHARED_LIB_EXT ;;
+      esac
+      for suffix in '' .trace .hash; do owners["$base$suffix"]="$lib:$facet"; done
+    done
+  done
+  for suffix in '' .trace .hash; do owners["$TREE/.lake/build/bin/app$suffix"]="app:exe"; done
+  printf '%s\n' "${!owners[@]}" >> "$list"
+  classes=([notes.txt]=other [lakefile.lean]=load [lake-manifest.json]=load [lean-toolchain]=load
+    [.lake/package-overrides.json]=load [.lake/config/0/lakefile.olean]=load [L/.M.lean.swp]=hidden [natc.c]=other
+    [.lake/build/include/lean/lean.h]=bootstrap [.lake/build/extra.rsp]=other [.lake/build/extra.filelist]=other
+    [.lake/build/lib/lean/L/M.olean.relink]=other [.lake/build/lib/lean/L/M.trace.nobuild]=other
+    [Unbuilt.lean]=other [.git/unused]=hidden
+    [.lake/build.lock]=lock [.lake/usage-digests]=record [".lake/usage-digests.tmp.${BUILDER:-$$}"]=record
+    [.lake/module-times.tsv]=record [".lake/module-times.tsv.${BUILDER:-$$}.tmp"]=record [.lake/build/source.stamps]=stamps
+    [.lake/build/outputs.stamps]=stamps [.lake/build/source.stamps.lock]=stamps [.lake/build/outputs.stamps.lock]=stamps
+    [".lake/build/source.stamps.${BUILDER:-$$}.tmp"]=stamps [".lake/build/outputs.stamps.${BUILDER:-$$}.tmp"]=stamps)
+  NONE_PATHS=("${!classes[@]}")
+  for f in "${NONE_PATHS[@]}"; do printf '%s\n' "$TREE/$f" >> "$list"; done
+  # `--place` is the watch's reply, asserted only with the process on; with it off, no process answers a status
+  if ! resident_on; then rstatus; status_off; return 0; fi
+  rstatus -- --place "$list"
+  wexp "status --place's exit" "$ST_EXIT" 0
+  for m in L L.M L.R N N.A P P.A; do
+    module_paths "$m"
+    for f in "${MOD_PATHS[@]}"; do
+      got=$(awk -F '\t' -v p="$f" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")
+      wexp "--place $f" "$got" "module $m"
+    done
+  done
+  for f in "${!owners[@]}"; do
+    got=$(awk -F '\t' -v p="$f" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")
+    [[ $got == "key "*${owners[$f]} ]] || wfail "--place $f: want key ...${owners[$f]}, got $got"
+  done
+  for f in "${NONE_PATHS[@]}"; do
+    got=$(awk -F '\t' -v p="$TREE/$f" '$1 == p { print $2 }' <<<"$ST_OUT")
+    wexp "--place $f" "$got" none
+    got=$(awk -F '\t' -v p="$TREE/$f" '$1 == p { print (length($3) > 0 && length($4) > 0) }' <<<"$ST_OUT")
+    wexp "--place $f has a class and reason" "$got" 1
+  done
+  for f in "${!classes[@]}"; do
+    got=$(awk -F '\t' -v p="$TREE/$f" '$1 == p { print $3 }' <<<"$ST_OUT")
+    wexp "--place $f's class" "$got" "${classes[$f]}"
+  done
+  for f in usage-index locks links quarantine revisions push; do
+    place_expect "$LAKE_CACHE_DIR/$f/unused" "none other"
+  done
+}
+
+# Rule 4 against the captured inotify events (fixtures/events-*.bin) and the fallbacks of an event of a descriptor
+# not in the map, an event with no name, and an EACCES and an ENOSPC of inotify_add_watch (Place.lean, on the plain
+# TOML package), then the inventory of rule 4's classes (`place_inventory`); the kinds `anonymous` and `hidden` are
+# `steps_scoped_glob`'s, with Place.lean's check of their watch log.
+# The kernel fixtures were captured on Linux by the LINUX-2856 kit's `writers/events.sh <dir> <label>`, which runs
+# `writers/probe.py --record` while it writes, renames, creates and deletes files: `events-gvisor.*` under gVisor,
+# `events-runc.*` and `inotify-limits-runc.txt` under runc, where the filler files that made the queue overflow are
+# cut and the IN_Q_OVERFLOW event kept. The `record-*.jsonl` fixtures are written by hand.
+case_placeFixtures() {
+  local kind=${RESIDENT_WATCH_PLACE_KIND:-} CHECK_GLOB_FIXTURE=1
+  if [ -z "$kind" ]; then
+    subruns RESIDENT_WATCH_PLACE_KIND fixture inventory anonymous hidden
+    return
+  fi
+  CASE=$CASE.$kind
+  if [ "$kind" != inventory ]; then steps_scoped_glob "$kind"; return; fi
+  enter plain
+  local_build --
+  wb0 --
+  lw first 0
+  if resident_on; then
+    test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Place.lean" "$RESIDENT_TEST_DIR/fixtures" "$TREE" ||
+      wfail "Place.lean failed against the fixtures"
+  fi
+  place_inventory
+}
+# place_inventory: a path of each class of rule 4's audit (plan v215), with the paths that a placement by the file's
+# name alone, by library modules alone, by the build directory alone or with every hidden path left out gives `other`
+# or another class, each placed by `lake resident status --place` against its tree's process and held to its owner
+# (`module <m>`, `key ...`) or class identifier (`none <class>`, with a reason), never the reason's text. `--place`
+# places a path with no event mask, so the directory W/D.stamps answers as a path that holds no module
+# (`sideNameModule` has its directory event). The artifact cache is on, so that W.A's kept result holds a cache entry.
+place_inventory() {
+  local list f entry pid
+  local -a cache_rows=()
+  local -A want=()
+  restart_process
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  CASE_SUB=rows enter plain
+  rm lakefile.toml
+  printf 'import Lake\nopen System Lake DSL\n\npackage watch\n\n@[default_target]\nlean_lib W where\n  globs := #[.andSubmodules `W]\n\n@[default_target]\nlean_lib Warn\n\nlean_lib Only\nlean_lib «usage-digests»\n\nlean_lib G where\n  srcDir := ".lake/build/gen"\n  globs := #[.andSubmodules `G]\n\nlean_exe app where\n  root := `Main\n\ntarget sideFile pkg : FilePath :=\n  return Job.pure (pkg.buildDir / "custom.bin")\n' > lakefile.lean
+  mkdir -p W/.wip W/D.stamps .lake/build/gen/G
+  put W/.wip/X.lean 'def hiddenX : Nat := 1\n'
+  put W/D.stamps/M.lean 'def directoryM : Nat := 1\n'
+  put Main.lean 'import W.A\n\n/-! Executable root outside the inventory libraries. -/\ndef main : IO Unit := IO.println a\n'
+  put Only.lean '/-! A library with no recursive glob. -/\ndef only : Nat := 1\n'
+  put usage-digests.lean '/-! A source with a record-like basename. -/\ndef recordName : Nat := 1\n'
+  warm --
+  settle
+  pid=${BUILDER:-$$}
+  want=([lakefile.lean]='none load' [lakefile.toml]='none load' [lake-manifest.json]='none load'
+    [lean-toolchain]='none load' [.lake/package-overrides.json]='none load' [.lake/config/0/lakefile.olean]='none load'
+    [.lake/build.lock]='none lock' [W/build.lock]='none other'
+    [.lake/build/source.stamps]='none stamps' [.lake/build/outputs.stamps]='none stamps'
+    [.lake/build/source.stamps.lock]='none stamps' [.lake/build/outputs.stamps.lock]='none stamps'
+    [".lake/build/source.stamps.$pid.tmp"]='none stamps' [".lake/build/outputs.stamps.$pid.tmp"]='none stamps'
+    [.lake/build/unrelated.stamps]='none other' [W/D.stamps]='none other' [W/D.stamps/M.lean]='module W.«D.stamps».M'
+    [.lake/usage-digests]='none record' [".lake/usage-digests.tmp.$pid"]='none record'
+    [.lake/module-times.tsv]='none record' [".lake/module-times.tsv.$pid.tmp"]='none record'
+    [usage-digests.lean]='module «usage-digests»'
+    [.lake/build/include/lean/lean.h]='none bootstrap'
+    [.lake/build/lib/lean/W/A.olean.relink]='none other' [.lake/build/lib/lean/W/A.trace.nobuild]='none other'
+    [.lake/build/args.rsp]='none other' [.lake/build/args.filelist]='none other' [.lake/build/custom.bin]='none other'
+    [.lake/build/lib/lean/W/A.olean]='module W.A' [.lake/build/lib/lean/Main.olean]='module Main'
+    [.lake/build/gen/G/New.lean]='module G.New'
+    [notes.txt]='none other' [Unbuilt.lean]='none other'
+    [.git/config]='none hidden' [Only/.wip/Unused.lean]='none hidden'
+    [W/.Hid.lean]='module W.«.Hid»' [W/.wip/X.lean]='module W.«.wip».X')
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$(olean W.A).hash").olean
+  test_exp -f "$entry"
+  for f in usage-index locks links quarantine revisions push; do cache_rows+=("$LAKE_CACHE_DIR/$f/unused"); done
+  list=$CASE_DIR/place.txt
+  printf '%s\n' "$entry" "${cache_rows[@]}" > "$list"
+  for f in "${!want[@]}"; do printf '%s\n' "$TREE/$f" >> "$list"; done
+  rstatus -- --place "$list"
+  if ! resident_on; then status_off; return 0; fi
+  wexp "status --place's exit" "$ST_EXIT" 0
+  for f in "${!want[@]}"; do place_row "$TREE/$f" "${want[$f]}"; done
+  for f in "${cache_rows[@]}"; do place_row "$f" 'none other'; done
+  # A cache entry names the unit whose kept result holds it
+  f=$(awk -F '\t' -v p="$entry" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")
+  [[ $f == 'key '*'+W.A' ]] || wfail "--place ${entry#"$CASE_DIR"/}: want key ...+W.A, got $f"
+}
+# place_row PATH 'KIND VALUE': ST_OUT places PATH as KIND VALUE, with a reason where KIND is `none`
+place_row() {
+  wexp "--place ${1#"$CASE_DIR"/}" "$(awk -F '\t' -v p="$1" '$1 == p { print $2 " " $3 }' <<<"$ST_OUT")" "$2"
+  if [[ $2 == 'none '* ]]; then
+    wexp "--place ${1#"$CASE_DIR"/} has a reason" \
+      "$(awk -F '\t' -v p="$1" '$1 == p { print (length($4) > 0) }' <<<"$ST_OUT")" 1
+  fi
+}
+
+# Rule 9's record parser against fixture records: each line form, a torn line and another `v` (Record.lean).
+case_recordParse() {
+  enter plain
+  wb0 --
+  lw first 0
+  resident_on || return 0
+  test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Record.lean" "$RESIDENT_TEST_DIR/fixtures" ||
+    wfail "Record.lean failed against the fixture records"
+}
+
+# ============================================================================================================
+# Service mode (tests/lake/tests/remoteExec/fake_lean_remote.py)
+# ============================================================================================================
+
+service_on() {
+  SERVICE=1
+  SYSROOT=$("$LAKE" env printenv LEAN_SYSROOT)
+}
+# lake_beside_lean DIR: DIR becomes a toolchain holding the test's Lake beside Lean, as remoteExec/test.sh's `toolchain`
+# makes it, and LAKE its Lake. Lean loads Lake's shared library as a plugin wherever it loads a plugin of the
+# workspace, and a service request names that library only under the sysroot, which the test's own Lake's is not.
+# Its `bin/lake` is a copy, never a hard link, and the helper fails where the test runner's own `lake`, read before it
+# changes anything, is not the same file after the copy, as `toolchain` does: a link moves that file's change time,
+# which ends each resident Lake process of a test that runs at the same time.
+lake_beside_lean() {
+  local sysroot f lake id='device %d, inode %i, links %h, changed %z' before after
+  lake=$(command -v "$LAKE")
+  before=$(stat -L -c "$id" -- "$lake")
+  sysroot=$(lean --print-prefix)
+  mkdir -p "$1/bin"
+  for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
+  for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
+  cp "$lake" "$1/bin/lake"
+  after=$(stat -L -c "$id" -- "$lake")
+  [ "$after" = "$before" ] ||
+    fail "$CASE: lake_beside_lean changed $lake, the test runner's own lake: before: $before; after: $after"
+  LAKE=$1/bin/lake
+}
+
+# The watch-on counterpart of residentReuse's serviceLog: a no-change build's LAKE_REMOTE_EXEC_LOG lines and its
+# `lake: remote:` line equal a fresh no-change build's, less their times and invocation ids.
+case_serviceLog() {
+  enter plain
+  service_on
+  warm --
+  : > remote.jsonl
+  against_fresh --service --
+  lw on 5 0
+  test_exp "$(grep '^lake: remote:' "$RB_OUT" | sed -E 's/[0-9.]+ ?m?s\b//g')" = \
+    "$(grep '^lake: remote:' "$FRESH_OUT" | sed -E 's/[0-9.]+ ?m?s\b//g')"
+}
+
+# An edit of one precompiled module whose link's other objects were reused: the reuse registers each reused native
+# artifact again, so the link asks the service, and the remote log, its stats and the trace equal a fresh Lake's.
+case_serviceLink() {
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  lake_beside_lean "$CASE_DIR/toolchain"
+  service_on
+  warm -- W
+  : > remote.jsonl
+  put W/A.lean 'def a : Nat := 2\n'
+  against_fresh --service -- W
+  lw on - -
+  wmod W.A dirty named
+  wreused W.C
+}
+
+# A build with the service down (LAKE_REMOTE_EXEC_FALLBACK=local, the fake's FAKE_DOWN_FILE), then one with it up: the
+# first build's results have no service record, so their modules are seeds (`service`), sent to the service as a fresh
+# Lake sends them. Lake's own check sends outputs with no record only with the usage cutoff on or from an archive
+# (`needServiceRecord`), so the cutoff is on for the whole case.
+case_serviceDownUp() {
+  export LAKE_USAGE_CUTOFF=1
+  enter plain
+  service_on
+  SVC_FALLBACK=local
+  FAKE_DOWN_FILE=$CASE_DIR/down
+  touch "$FAKE_DOWN_FILE"
+  warm --
+  rm "$FAKE_DOWN_FILE"
+  : > remote.jsonl
+  against_fresh --service --
+  lw on - -
+  wmod W.A dirty service
+}
+
+# Service mode with the usage cutoff off, in a package whose library W is precompiled, so that W.A has a C object that
+# the service builds, as in serviceLink: a settling build with the service down compiles W.A's object locally, the
+# process's first build, the service still down, replays it and keeps the native key, then a build with the service up.
+# The native path sends a file with no service record whenever the build uses the service, with no cutoff or archive
+# condition (`Build/RemoteExec.lean:1632-1641`), so W.A is a seed (`service`), and its object goes to the service as a
+# fresh Lake sends it, its consumers taking the service's hash.
+case_serviceDownUpNative() {
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  lake_beside_lean "$CASE_DIR/toolchain"
+  service_on
+  SVC_FALLBACK=local
+  FAKE_DOWN_FILE=$CASE_DIR/down
+  touch "$FAKE_DOWN_FILE"
+  warm -- W
+  # The precondition: W.A's object was built with the service down, so its trace holds no service record
+  local t traces=0
+  for t in .lake/build/ir/W/A.c.o.export.trace .lake/build/ir/W/A.c.o.noexport.trace; do
+    [ -f "$t" ] || continue
+    traces=$((traces + 1))
+    test_exp "$(jq -r 'has("remote")' "$t")" = false
+  done
+  test_exp "$traces" -ge 1
+  rm "$FAKE_DOWN_FILE"
+  : > remote.jsonl
+  against_fresh --service -- W
+  lw on - -
+  wmod W.A dirty service
+}
+
+# A variable of LAKE_RESIDENT_ENV_IGNORE that only reports read (LAKE_REMOTE_EXEC_LOG) changes: the build reuses, and
+# the new log file gets each reused module's line again.
+case_ignoredReportVar() {
+  export LAKE_RESIDENT_ENV_IGNORE=LAKE_REMOTE_EXEC_LOG
+  enter plain
+  service_on
+  warm --
+  SVC_LOG=remote-2.jsonl
+  against_fresh --service --
+  lw on 5 0
+}
+
+# A variable of LAKE_RESIDENT_ENV_IGNORE that a kept key's result reads (LAKE_USAGE_CUTOFF) changes: `watch: options`,
+# every module checked.
+case_ignoredResultVar() {
+  export LAKE_RESIDENT_ENV_IGNORE=LAKE_USAGE_CUTOFF
+  enter plain
+  warm LAKE_USAGE_CUTOFF=0 --
+  against_fresh LAKE_USAGE_CUTOFF=1 --
+  lw options 0
+}
+
+# ============================================================================================================
+# Native outputs (natives: L with L.R, the root of `app`; N, built as static and shared libraries; the precompiled P;
+# the extern library natc, whose function warns)
+# ============================================================================================================
+
+# A library's `.a` and `.so` and the executable removed by another process: each names the key that owns it, and the
+# next build links them again, as a fresh Lake does.
+case_nativeOutputRemoved() {
+  enter natives
+  warm --
+  local f
+  for f in .lake/build/lib/*N.a .lake/build/lib/*N.so .lake/build/bin/app; do
+    test_exp -e "$f"
+    rm "$f"
+  done
+  against_fresh --
+  test_exp -e .lake/build/bin/app
+  lw on - -
+  wunit 'N:static' named
+  wunit 'N:shared' named
+  wunit 'app:exe' named
+}
+
+# A package with `nativeLibDir = "../lib"` and `leanLibDir` outside its build directory (remoteExec's N16 and N19):
+# each output directory is covered, so the removal of the library's `.so` and a module's `.olean` there names its key.
+case_outputDirOutside() {
+  enter natives
+  sed -i 's|^package natives$|package natives where\n  nativeLibDir := "../lib"\n  leanLibDir := "../olean"|' lakefile.lean
+  export LAKE_WATCH_OUTPUT_DIRS=".lake/lib .lake/olean"
+  warm --
+  local so
+  so=$(ls .lake/lib/*N.so | head -n 1)
+  test_exp -n "$so"
+  rm "$so" .lake/olean/N/A.olean
+  against_fresh --
+  test_exp -e "$so"
+  test_exp -s .lake/olean/N/A.olean
+  lw on - -
+  wunit 'N:shared' named
+  wmod N.A dirty named
+}
+
+# A whole build, then `lake build L --wfail`: R's link keys reach the extern library and are `target`, R's own unit is
+# clean, and the build of L reaches only R's own keys, so the extern library (which warns) is not fetched.
+case_partialLink() {
+  enter natives
+  warm --
+  against_fresh -- L --wfail
+  lw on - -
+  wmod L.R reused
+  no_match_text 'natives: the extern library natc' "$RB_OUT"
+}
+
+# `lake build +L.M:olean`, then the extern library's source changes, then `lake build +L.M:dynlib`, the first build
+# to fetch that key: it runs as Lake runs it, the extern library builds again, and M's own keys are served.
+case_linkAfterElab() {
+  enter natives
+  warm -- +L.M:olean
+  put natc.c 'int natc_value(void) { return 2; }\n'
+  against_fresh -- +L.M:dynlib
+  lw on - -
+  wmod L.M reused
+}
+
+# The C compiler's files change in place (a `cc` wrapper on PATH whose bytes change): a fallback, `watch: options`;
+# the native keys build as a fresh Lake builds them. With `LEAN_CC=cc` Lake adds no flags of its own compiler, so the
+# wrapper runs the compiler that Lake runs by default with the flags that Lake then adds (`LeanInstall.get`): the
+# sysroot's `clang` with `Lean.Compiler.FFI`'s internal C flags to a compile (`-c`) and its internal linker flags to a
+# link; else `$CC`, else `cc`.
+case_ccChange() {
+  enter natives
+  local sysroot real flags cflags='' ldflags='' body
+  sysroot=$("$LAKE" env printenv LEAN_SYSROOT)
+  if [ -x "$sysroot/bin/clang" ]; then
+    real=$sysroot/bin/clang
+    cat > "$CASE_DIR/ccflags.lean" <<'EOF'
+import Lean.Compiler.FFI
+open Lean.Compiler.FFI
+
+/-- The flags as words of `sh`, each quoted. -/
+def words (flags : Array String) : String :=
+  " ".intercalate (flags.toList.map fun f => "'" ++ f.replace "'" "'\\''" ++ "'")
+
+def main (args : List String) : IO Unit := do
+  let sysroot : System.FilePath := args.headD ""
+  IO.println (words (getInternalCFlags sysroot))
+  IO.println (words (getInternalLinkerFlags sysroot))
+EOF
+    flags=$("$LAKE" env lean --run "$CASE_DIR/ccflags.lean" "$sysroot") || fail "$CASE: no internal flags of $real"
+    cflags=$(sed -n 1p <<<"$flags")
+    ldflags=$(sed -n 2p <<<"$flags")
+  else
+    real=$(command -v "${CC:-cc}") || fail "$CASE: no C compiler ${CC:-cc}"
+  fi
+  echo "ccChange: the wrapper runs $real, with $cflags to a compile and $ldflags to a link"
+  body=$(printf 'for a in "$@"; do [ "$a" != -c ] || exec %s "$@" %s; done\nexec %s "$@" %s' \
+    "'$real'" "$cflags" "'$real'" "$ldflags")
+  mkdir -p "$CASE_DIR/ccbin"
+  printf '#!/bin/sh\n# 1\n%s\n' "$body" > "$CASE_DIR/ccbin/cc"
+  chmod +x "$CASE_DIR/ccbin/cc"
+  export PATH="$CASE_DIR/ccbin:$PATH" LEAN_CC=cc
+  warm --
+  printf '#!/bin/sh\n# 2\n%s\n' "$body" > "$CASE_DIR/ccbin/cc"
+  against_fresh --
+  lw options 0
+}
+
+# A package with `bootstrap = true` and a precompiled module: another process changes `lean.h` under its
+# `buildDir/include/lean`: a fallback, `watch: options`.
+case_bootstrapHeader() {
+  enter natives
+  sed -i 's|^package natives$|package natives where\n  bootstrap := true|' lakefile.lean
+  local sysroot
+  sysroot=$("$LAKE" env printenv LEAN_SYSROOT)
+  mkdir -p .lake/build/include
+  cp -r "$sysroot/include/lean" .lake/build/include/
+  chmod -R u+w .lake/build/include
+  warm -- P
+  printf '\n/* residentWatch bootstrapHeader */\n' >> .lake/build/include/lean/lean.h
+  against_fresh -- P
+  lw options 0
+}
+
+# A build after a whole build, of each built-in facet's target: the captions, the job count, the warnings and the exit
+# status equal a fresh Lake's, and `tableMismatch` is 0. The fixtures hold a precompiled library (P), a package
+# `extern_lib` (natc), an executable with `supportInterpreter` (app), libraries with `needs` and with globs (Gen, Z),
+# two packages (walkD), a failed library `extraDep` (Z's nz made to fail) and a failed `transImports` (Gen.G
+# importing a missing module).
+case_replayEqual() {
+  local t facet
+  enter natives
+  sed -i 's|^  root := `L.R$|  root := `L.R\n  supportInterpreter := true|' lakefile.lean
+  warm --
+  # Each name is the CLI name of a built-in facet in Build/Facets.lean and Build/Infos.lean.
+  local -a targets=(+L.M L N P @natives app natc)
+  for facet in input lean header imports transImports precompileImports importInfo presetup setup depTrace depHash deps \
+    leanArts elabArts irArts importArts importAllArts exportInfo metaExportInfo ltar olean olean.server olean.private \
+    ilean ir.sig ir c bc c.o c.o.export c.o.noexport bc.o o o.export o.noexport linkInfoExport linkInfoNoExport dynlib; do
+    targets+=("+L.M:$facet")
+  done
+  for facet in default modules elabArts irArts leanArts static static.export shared extraDep; do
+    targets+=("L:$facet" "P:$facet")
+  done
+  for facet in deps transDeps defaultModules extraDep optCache cache optBarrel barrel optRelease release; do
+    targets+=("@natives:$facet")
+  done
+  for facet in default exe; do targets+=("app:$facet"); done
+  for facet in default static shared dynlib; do targets+=("natc:$facet"); done
+  for t in "${targets[@]}"; do
+    against_fresh -- "$t"
+    wtable
+  done
+  restart_process
+  CASE_SUB=needs enter_needs
+  warm -- X Z Gen
+  for t in X Z Gen Gen:modules +Gen.G +Gen.G:header +X:transImports @needs sourceFile sourceDir; do
+    against_fresh -- "$t"
+    wtable
+  done
+  sed -i 's|logWarning "needs: the target nz"|error "needs: the target nz fails"|' lakefile.lean
+  put gen.txt 'NoSuchModule\n1\n'
+  restart_process
+  wb -- X Z
+  for t in Z +X:transImports X; do
+    if [ "$t" = +X:transImports ]; then put Gen/G.lean 'import\n'; fi
+    against_fresh -- "$t"
+    test_exp "$RB_EXIT" != 0
+    wtable
+  done
+  restart_process
+  CASE_SUB=deps enter walkD
+  warm -- M P/Duplicate
+  for t in +M M P/PL P/Duplicate P/+M @walkD @P; do
+    against_fresh -- "$t"
+    wtable
+  done
+}
+
+# ============================================================================================================
+# Keys that are functions of the lakefile (needs: Gen needs `generate`, which writes Gen.G from gen.txt; X and X2
+# import Gen.G; Y, Q plain; YP precompiled; Z needs nz, which warns; S needs sn; H needs readH; CP needs cpMark)
+# ============================================================================================================
+
+enter_needs() {
+  enter needs
+  mkdir -p Gen
+}
+
+# An input file of a `needs` target changes: the target is never kept and runs with Lake's checks; the modules that
+# reach it are checked at every build (`target`), as a fresh Lake checks them; a module that does not reach it reuses.
+case_nonModuleDep() {
+  enter_needs
+  warm -- X Y
+  against_fresh -- X Y
+  wmod Gen.G dirty target
+  wmod X dirty target
+  wreused Y
+  put gen.txt '\n2\n'
+  against_fresh -- X Y
+  wmod Gen.G dirty target
+  wreused Y
+}
+
+# A build of library Y after a whole build of Y and Z, where Z's `needs` target warns, with `--wfail`: Z's target does
+# not run, and the build passes, as a fresh Lake's build of Y does.
+case_partialNeeds() {
+  enter_needs
+  warm -- Y Z
+  against_fresh -- Y --wfail
+  no_match_text 'needs: the target nz' "$RB_OUT"
+  wreused Y
+}
+
+# gen.txt and X are edited so that Gen.G gains `import Y`; `lake build X`: G is a seed (`target`), X is `named`.
+case_generatorImporter() {
+  enter_needs
+  warm -- X
+  put gen.txt 'Y\n1\n'
+  put X.lean 'import Gen.G\n\ndef main : IO Unit := IO.println s!"needs {gValue} edited"\n'
+  against_fresh -- X
+  wmod Gen.G dirty target
+  wmod X dirty named
+}
+
+# Q gains an import of Gen.G, whose library's `needs` input changed: G reaches its target, so it is checked at every
+# build, as a fresh Lake does.
+case_newImportNeeds() {
+  enter_needs
+  warm -- Q X
+  put gen.txt '\n3\n'
+  put Q.lean 'import Gen.G\n\ndef q : Nat := gValue\n'
+  against_fresh -- Q X
+  wmod Gen.G dirty target
+  wmod Q dirty named
+}
+
+# The executable `app` whose root X, unedited, imports Gen.G; gen.txt makes G import Y, which X's imports did not
+# reach; `lake build app`: X's transitive imports and the link equal a fresh Lake's; then the same with YP, a
+# precompiled library.
+case_importerLink() {
+  enter_needs
+  warm -- app
+  put gen.txt 'Y\n1\n'
+  against_fresh -- app
+  wmod X dirty target
+  # That build built X, so its own output writes name X at the next build (as in ownWrites), which only checks it.
+  against_fresh -- app
+  wmod X dirty named
+  put gen.txt 'YP\n1\n'
+  against_fresh -- app
+  wmod X dirty target
+}
+
+# generatorImporter with the new import reaching the precompiled library YP: X's presetup waits for the generator
+# before it fetches precompileImports, as Lake's order makes it.
+case_generatorImporterPrecompiled() {
+  enter_needs
+  warm -- X
+  put gen.txt 'YP\n1\n'
+  put X.lean 'import Gen.G\n\ndef main : IO Unit := IO.println s!"needs {gValue} edited"\n'
+  against_fresh -- X
+  wmod X dirty named
+}
+
+# G imports Z, whose `needs` target nz warns; gen.txt drops `import Z`; `lake build X --wfail` passes, as a fresh
+# Lake's does, since G's new run reaches Z no more.
+case_dropImportNeeds() {
+  enter_needs
+  put gen.txt 'Z\n1\n'
+  warm -- X
+  put gen.txt '\n1\n'
+  against_fresh -- X --wfail
+  test_exp "$RB_EXIT" = 0
+}
+
+# Gen.G's `input` is not kept (its last run failed on a malformed import header), and gen.txt changed: G is a seed and
+# runs as Lake runs it, the generator before the source.
+case_inputAfterGenerator() {
+  enter_needs
+  warm -- X
+  put Gen/G.lean 'import\n'
+  against_fresh -- +Gen.G:input
+  test_exp "$RB_EXIT" != 0
+  put gen.txt '\n4\n'
+  against_fresh -- X
+  wmod Gen.G dirty target
+}
+
+# `readH`, which H needs, reads the header of H, and H's source changed: the build ends as a fresh Lake's.
+case_needsReadsHeader() {
+  enter_needs
+  warm -- H
+  put H.lean 'def h : Nat := 2\n'
+  against_fresh -- H
+  wmod H dirty named
+}
+
+# A whole build of S (S.G1, S.G2) with its `needs` target sn; sn.txt changes; `lake build +S.G1`, then `lake build S`:
+# G1 and G2 are seeds at each build, and the last build checks G2 as a fresh Lake does.
+case_staleCarry() {
+  enter_needs
+  warm -- S
+  put sn.txt 'two\n'
+  against_fresh -- +S.G1
+  against_fresh -- S
+  wmod S.G2 dirty target
+}
+
+# Two importers of Gen.G (X, X2) rebuilt at once after gen.txt changed, while Y, clean, runs its registration walk:
+# the generator and G's olean run once, each kept job is registered once, and the job count equals a fresh Lake's.
+case_createOnce() {
+  enter_needs
+  warm -- X X2 Y
+  put gen.txt '\n5\n'
+  against_fresh -- X X2 Y
+  wreused Y
+  test_exp "$(grep -c 'Gen.G' "$RB_OUT")" = "$(grep -c 'Gen.G' "$FRESH_OUT")"
+}
+
+# residentReuse's countProbe on CP, whose library needs cpMark (which writes a marker): warmed, then requested again,
+# the marker is not written again, as a fresh countProbe does not write it; then cp.txt changes and a build of
+# `+CP:olean` runs the generator before it reads the source, as a fresh Lake does.
+case_countProbeNeeds() {
+  enter_needs
+  warm -- countProbe
+  local marks
+  marks=$(grep -c . "$CASE_DIR/cp.marker" 2>/dev/null || echo 0)
+  against_fresh -- countProbe
+  test_exp "$(grep -c . "$CASE_DIR/cp.marker" 2>/dev/null || echo 0)" = "$marks"
+  put cp.txt 'two\n'
+  against_fresh -- +CP:olean
+  match_text 'import Y' CP.lean
+  test_cmd cmp CP.lean "$FRESH_TREE/CP.lean"
+  wmod CP dirty target
+}
+
+# A module (walkB's M2) whose import belongs to a library (L2, here precompiling its modules) whose `moreLinkLibs` holds
+# a target of the lakefile (l2lib); M2's own library has no `needs`. M2's presetup fetches `L2:shared`, which fetches
+# the target: M2 is `target`, checked by Lake at each build; then the target's input changes and M2's dynlib list and
+# trace equal a fresh Lake's; M, which reaches no such key, reuses.
+case_sharedReach() {
+  enter walkB
+  sed -i 's|^lean_lib L2 where$|lean_lib L2 where\n  precompileModules := true|' lakefile.lean
+  warm -- +M +M2
+  against_fresh -- +M +M2
+  wmod M2 dirty target
+  wreused M
+  put l2c.c 'int l2c_value(void) { return 2; }\n'
+  against_fresh -- +M +M2
+  wmod M2 dirty target
+  wreused M
+}
+
+# A dependency with `preferReleaseBuild` whose build directory is removed between two builds (as noRelease's): where
+# the keeping build fetched the cache, the modules that reach that `extraDep` are `target`; after the removal the
+# build is a fallback, `watch: gap`; each build's job count and output equal a fresh Lake's.
+case_buildCacheDep() {
+  enter walkD
+  wb0 --
+  lw first 0
+  wbranch 'P:extraDep' taken
+  against_fresh --
+  lw gap 0
+  # A new process over existing outputs keeps quiet results. Fetching optCache in the same build in which
+  # extraDep runs conservatively marks its branch taken (rule 5), unlike the later probe in walkCacheProbe.
+  restart_process
+  wb0 -- +M @P:optCache
+  wbranch 'P:extraDep' taken
+  against_fresh -- +M
+  wmod M dirty target
+  rm -rf P/.lake/build
+  against_fresh --
+  lw gap 0
+}
+
+# ============================================================================================================
+# A custom target that writes a kept module's source or output around its fetches (targets)
+# ============================================================================================================
+
+# `lake build writeM`: the hook drains the watch before the walk of the first hit on T.M, finds its source named, and
+# builds the new source, as a fresh Lake does.
+case_targetWritesSource() {
+  enter targets
+  warm --
+  against_fresh -- writeM
+  wmod T.M dirty named
+}
+
+# `lake build writeAfterX`: X's hit walks to M first, so M keeps the result X's fetch gave, as a fresh Lake's job does.
+case_targetWritesAfterReach() {
+  enter targets
+  warm --
+  against_fresh -- writeAfterX
+  wmod T.M reused
+  against_fresh -- T
+  wmod T.M dirty named
+}
+
+# `lake build removeOlean`: the header's hit reaches M's `header` and `input`; the drain before the hit on M's `olean`
+# names M, so M's keys that this build has not reached run, and the `.olean` is restored or built, as a fresh Lake does.
+case_targetPartialReach() {
+  enter targets
+  warm --
+  against_fresh -- removeOlean
+  test_exp -s "$(olean T.M)"
+}
+
+# ============================================================================================================
+# How the keep walks the reach (walkA: WB precompiles its imports in a package with the extern library wext, WA
+# imports WB; walkB; walkC: B imports T, whose library needs tn, A imports B; walkD: M imports PL of the dependency P)
+# ============================================================================================================
+
+case_walkRemovedUnit() {
+  enter walkA
+  local_build -- +WB +WA:imports
+  wb0 -- +WB +WA:imports
+  wb0 -- +WA:header
+  against_fresh -- +WA:header
+  wmod WA dirty target
+}
+
+case_walkFailedUnit() {
+  enter walkA
+  local_build -- +WA:imports
+  wb0 -- +WA:imports
+  put WB.lean 'import\n'
+  wb -- +WB:header +WA:header
+  test_exp "$RB_EXIT" != 0
+  against_fresh -- +WA:header
+  wmod WA dirty target
+}
+
+# The fresh Lake builds L before the process starts, so the process's build of L replays and writes nothing: a module
+# that a build of the process compiled is named at the next build (ownWrites), and every unit above it, V among them,
+# would then lose its kept keys, which no later build here reaches again.
+case_walkFirstRun() {
+  enter walkB
+  local_build -- +V:transImports L
+  wb0 -- +V:transImports
+  wb0 -- L
+  wb0 -- +M2:transImports
+  against_fresh -- +V:transImports
+  wmod V dirty target
+}
+
+case_walkDroppedFill() {
+  enter walkC
+  local_build -- +B +A:imports
+  wb0 -- +B +A:imports
+  put B.lean 'def b : Nat := 2\n'
+  wb0 -- +A:header
+  against_fresh -- +A:header
+  wmod A reused
+}
+
+case_walkCacheProbe() {
+  enter walkD
+  mkdir -p P/.lake/build
+  local_build -- +M
+  wb0 -- +M
+  wbranch 'P:extraDep' 'not taken'
+  wb -- @P:optCache
+  wbranch 'P:extraDep' 'not taken'
+  against_fresh -- +M
+  wmod M reused
+  rm -rf P/.lake/build
+  against_fresh -- +M
+  lw gap 0
+}
+
+# ============================================================================================================
+# Modules whose result the kept data does not settle: symbolic links and hard links
+# ============================================================================================================
+
+# symlink_tree: W/C.lean a link to CASE_DIR/outside/C.lean, and W/Sub a link to the directory CASE_DIR/outside/Sub
+# (W.Sub.D), both relative, so that a copy of the case's directory keeps them
+symlink_tree() {
+  mkdir -p "$CASE_DIR/outside/Sub"
+  mv W/C.lean "$CASE_DIR/outside/C.lean"
+  ln -s ../../outside/C.lean W/C.lean
+  put "$CASE_DIR/outside/Sub/D.lean" 'def d : Nat := 1\n'
+  ln -s ../../outside/Sub W/Sub
+}
+
+# A module whose source is a symbolic link is a seed of every build; an edit of the linked file is checked.
+case_symlinkSource() {
+  enter plain
+  symlink_tree
+  warm --
+  steps_symlinkSource
+}
+# symlinkSource's steps after its warm build, which noDtypeWalk runs too
+steps_symlinkSource() {
+  against_fresh --
+  wmod W.C dirty
+  put "$CASE_DIR/outside/C.lean" 'def c : Nat := 4\n'
+  against_fresh --
+  wmod W.C dirty
+}
+
+# A module under a symbolically linked directory, and the module set whose glob walks it, are seeds of every build.
+case_symlinkDir() {
+  enter plain
+  symlink_tree
+  warm --
+  steps_symlinkDir
+}
+# symlinkDir's steps after its warm build, which noDtypeWalk runs too
+steps_symlinkDir() {
+  against_fresh --
+  wmod W.Sub.D dirty
+  wunit 'W:modules' linked
+  put "$CASE_DIR/outside/Sub/D.lean" 'def d : Nat := 2\n'
+  against_fresh --
+  wmod W.Sub.D dirty
+}
+
+# A change of a link's target, for a file and for a directory: an event on a link under a covered root, `unplaced`.
+case_symlinkRetarget() {
+  enter plain
+  symlink_tree
+  put "$CASE_DIR/outside/C2.lean" 'def c : Nat := 7\n'
+  mkdir -p "$CASE_DIR/outside/Sub2"
+  put "$CASE_DIR/outside/Sub2/D.lean" 'def d : Nat := 7\n'
+  warm --
+  ln -sfn ../../outside/C2.lean W/C.lean
+  against_fresh --
+  lw unplaced 0
+  rm W/Sub
+  ln -s ../../outside/Sub2 W/Sub
+  against_fresh --
+  lw unplaced 0
+}
+
+# A new `.lean` file inside the linked directory's target: the module set walks it, as a fresh Lake's does.
+case_symlinkNewModule() {
+  enter plain
+  symlink_tree
+  warm --
+  put "$CASE_DIR/outside/Sub/N.lean" 'def n : Nat := 1\n'
+  against_fresh --
+  wmod W.Sub.N built
+}
+
+# A file link and a directory link in the package, outside `W/`, the one directory that library `W`'s glob (`W.*`)
+# walks: no walked directory is a link, lies under one or holds one, so `W`'s `modules` key is not `linked`, and the next
+# build reuses every module (rule 5). `W` precompiles its modules and `Warn` imports `W.A`, so `Warn`'s build reaches
+# `W:modules` through `W:shared` (`Module.fetchImportLibs`, `LeanLib.recBuildShared`): a `linked` key would check it.
+case_symlinkOutsideGlob() {
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  put Warn.lean 'import W.A\n\ntheorem warned : True := sorry\n'
+  mkdir -p "$CASE_DIR/outside/docs"
+  put "$CASE_DIR/outside/notes.md" 'notes\n'
+  put "$CASE_DIR/outside/docs/guide.md" 'guide\n'
+  ln -s ../outside/notes.md README.md
+  ln -s ../outside/docs docs
+  warm --
+  against_fresh --
+  wunit 'W:modules' clean
+  wmod W.A reused
+  wmod Warn reused
+  lw on 5 0
+}
+
+# noDtypeWalk's newDirectory: a new directory W/New with a module in it, made after the keep below W (a subdirectory of
+# the source root), and an importer of that module: the watch of W names W's `modules` key, and the drain adds W/New's
+# watch and takes the module that it lists as created; the module set walks it and the importer builds, as a fresh
+# Lake's do.
+steps_newDirectory() {
+  mkdir W/New
+  put W/New/D.lean 'def d : Nat := 1\n'
+  put Warn.lean 'import W.New.D\n\ntheorem warned : True := sorry\n'
+  against_fresh --
+  lw on 4 2
+  wmod W.New.D built
+  wmod Warn dirty named
+  wunit 'W:modules' named
+  wreused W W.A W.B W.C
+}
+
+# Rule 2's walk where the listing gives no entry's type: with LAKE_RESIDENT_WATCH_NO_DTYPE=1 the listing gives
+# `DT_UNKNOWN` for every entry, so that the walk takes each entry's type from its `lstat`. The steps of symlinkSource,
+# symlinkDir and newDirectory, each in a tree and a process of its own without the setting and with it, give the same
+# watch log (each build's named paths and module outcomes, and the watches and recorded links of the build that set the
+# watch up, less the trees' directories) and the same results (each build against a fresh Lake's). The build that set
+# the watch up gives `walkLstats` equal to the entries of its watched directories with the setting, and 0 without it,
+# where the listing gives each entry's type (the filesystems of an l22 Job and of CI); those come last.
+case_noDtypeWalk() {
+  local s setting what first=1
+  local -A digest=() lstats=() entries=()
+  for s in symlinkSource symlinkDir newDirectory; do
+    for setting in off on; do
+      if [ "$first" = 0 ]; then restart_process; fi
+      first=0
+      if [ "$setting" = on ]; then export LAKE_RESIDENT_WATCH_NO_DTYPE=1; else unset LAKE_RESIDENT_WATCH_NO_DTYPE; fi
+      CASE_SUB=$s-$setting enter plain
+      if [ "$s" != newDirectory ]; then symlink_tree; fi
+      # With sources at least 2 s old (`maySourceStamp`), the fresh warm build writes source.stamps before the walk
+      sleep 3
+      warm --
+      walk_count
+      lstats[$s-$setting]=$WALK_LSTATS entries[$s-$setting]=$WALK_ENTRIES
+      "steps_$s"
+      digest[$s-$setting]=$(walk_digest)
+    done
+    unset LAKE_RESIDENT_WATCH_NO_DTYPE
+    if [ "${digest[$s-on]}" != "${digest[$s-off]}" ]; then
+      echo "--- $s: the watch log without LAKE_RESIDENT_WATCH_NO_DTYPE (<), with it (>)"
+      diff <(printf '%s\n' "${digest[$s-off]}") <(printf '%s\n' "${digest[$s-on]}") || true
+      wfail "$s: the watch log differs with LAKE_RESIDENT_WATCH_NO_DTYPE=1"
+    fi
+    wexp "$s: walkLstats with LAKE_RESIDENT_WATCH_NO_DTYPE=1, against the entries of its watched directories" \
+      "${lstats[$s-on]}" "${entries[$s-on]}"
+  done
+  for s in symlinkSource symlinkDir newDirectory; do
+    what="$s: walkLstats without LAKE_RESIDENT_WATCH_NO_DTYPE (its watched directories hold ${entries[$s-off]} entries)"
+    wexp "$what" "${lstats[$s-off]}" 0
+  done
+}
+
+# Rule 2's typed listing (`Lake.Resident.readDirTyped`, its row of the table of fixtures): a directory with a regular
+# file, a subdirectory, a file link, a directory link and a FIFO, listed by the binding (Listing.lean) and by `lstat`
+# (the shell's file tests over a glob of the directory; the issue pod's `find`, uutils', leaves the FIFO out of its
+# `-printf` listing): each name once, no `.` or `..`, and each type the `lstat` type or `DT_UNKNOWN` (0). The binding's C
+# text has no IR that the interpreter runs, so Listing.lean runs in `lean` with Lake's shared library loaded
+# (`--load-dynlib`), where the interpreter finds its compiled code; a program linked with -lLake_shared would take
+# BUILD_DIR's library, which in an l22 Job is the toolchain's, not that of the Lake under test.
+case_listingTypes() {
+  local dir out lib errno rc=0 t name p
+  local -A want=() seen=()
+  CASE_DIR=$WORK/$CASE
+  dir=$CASE_DIR/listing out=$CASE_DIR/listing.out
+  mkdir -p "$dir/sub"
+  put "$dir/file" 'file\n'
+  ln -s file "$dir/file-link"
+  ln -s sub "$dir/dir-link"
+  mkfifo "$dir/fifo"
+  lib=$(lake_shared_lib)
+  [ -f "$lib" ] || fail "$CASE: Lake's shared library $lib does not exist"
+  echo "\$ (cd $CASE_DIR && $LAKE env lean --load-dynlib=$lib --run Listing.lean $dir)"
+  (cd "$CASE_DIR" && exec "$LAKE" env lean --load-dynlib="$lib" --run "$RESIDENT_TEST_DIR/Listing.lean" "$dir") \
+    > "$out" 2>&1 || rc=$?
+  cat "$out"
+  [ "$rc" = 0 ] || fail "$CASE: Listing.lean exited $rc"
+  # `-L` first: the other tests follow a link
+  shopt -s dotglob nullglob
+  for p in "$dir"/*; do
+    if [ -L "$p" ]; then t=10
+    elif [ -d "$p" ]; then t=4
+    elif [ -p "$p" ]; then t=1
+    elif [ -S "$p" ]; then t=12
+    elif [ -c "$p" ]; then t=2
+    elif [ -b "$p" ]; then t=6
+    elif [ -f "$p" ]; then t=8
+    else fail "$CASE: no file test gives the type of $p"
+    fi
+    want[${p##*/}]=$t
+  done
+  shopt -u dotglob nullglob
+  errno=$(sed -n 's/^errno //p' "$out")
+  [ "$errno" = 0 ] || fail "$CASE: the listing's errno is '$errno'"
+  while read -r _ t name; do
+    case $name in ''|.|..) fail "$CASE: the listing gives the name '$name'" ;; esac
+    [ -z "${seen[$name]:-}" ] || fail "$CASE: the listing gives $name twice"
+    seen[$name]=1
+    [ -n "${want[$name]:-}" ] || fail "$CASE: the listing gives $name, which lstat does not find"
+    [ "$t" = "${want[$name]}" ] || [ "$t" = 0 ] || fail "$CASE: $name: the listing's type $t, lstat's ${want[$name]}"
+  done < <(grep '^entry ' "$out")
+  for name in "${!want[@]}"; do [ -n "${seen[$name]:-}" ] || fail "$CASE: the listing lacks $name"; done
+}
+
+# Rule 2's merge where two covered roots reach one directory by two paths (plan row 392): the source root
+# `lnk/lib/lean` of a library `Alias`, with `lnk` a link to `.lake/build` (`inotify_add_watch` follows a link in an
+# earlier component), and the build directory, which comes after the source roots in `coveredRoots`. The shared
+# descriptors are mapped as the build directory's: the setup build's watches are the serial walk's
+# (fixtures/aliasedRoots-watches.txt, recorded by this case), the kernel's watches of the process's inotify descriptor
+# are its `watchCount`, and W.A's `.olean` removed there names W.A, which the next build restores as a fresh Lake does.
+case_aliasedRoots() {
+  local got fd link n fds=() links=()
+  enter plain
+  printf '\n[[lean_lib]]\nname = "Alias"\nsrcDir = "lnk/lib/lean"\n' >> lakefile.toml
+  ln -s .lake/build lnk
+  warm --
+  if resident_on; then
+    wobj
+    got=$(jq -r --arg d "$CASE_DIR/" --arg r "$(realpath "$CASE_DIR")/" '
+      def rel: if startswith($r) then .[($r | length):] elif startswith($d) then .[($d | length):] else . end;
+      .watches[]? | "\(.path | rel) \(.source)"' <<<"$WOBJ")
+    if ! diff "$RESIDENT_TEST_DIR/fixtures/aliasedRoots-watches.txt" <(printf '%s\n' "$got"); then
+      echo "--- the setup build's watches"
+      printf '%s\n' "$got"
+      wfail "the setup build's watches differ from fixtures/aliasedRoots-watches.txt"
+    fi
+    # The inotify descriptor's link: `anon_inode:inotify` on Linux, `anon_inode:[inotifyfd:<n>]` under gVisor
+    for fd in /proc/"$BUILDER"/fd/*; do
+      link=$(readlink "$fd") || continue
+      case $link in anon_inode:inotify|'anon_inode:[inotifyfd:'*) fds+=("${fd##*/}") links+=("$link") ;; esac
+    done
+    wexp "the process's inotify descriptors" "${#fds[@]}" 1
+    if [ ${#fds[@]} = 1 ]; then
+      n=$(grep -c '^inotify wd:' "/proc/$BUILDER/fdinfo/${fds[0]}" || true)
+      if [ "${links[0]}" = anon_inode:inotify ] || [ "${n:-0}" != 0 ]; then
+        echo "aliasedRoots: the kernel's watches ${n:-0}, watchCount $(wq .watchCount)"
+        wexp "the kernel's watches of the process's inotify descriptor" "${n:-0}" "$(wq .watchCount)"
+      else
+        echo "SKIP: aliasedRoots: the fdinfo of the process's inotify descriptor (${links[0]}) gives no" \
+          "\`inotify wd:\` lines (gVisor)"
+      fi
+    fi
+  fi
+  rm "$(olean W.A)"
+  against_fresh --
+  test_exp -s "$(olean W.A)"
+  lw on - -
+  wmod W.A dirty named
+  wnamed "$(olean W.A)" watch
+  wreused W.C Warn
+}
+
+# A source with a second hard link outside the covered directories, edited through that link: its kept link count is
+# above 1, so it is a seed (`linked`), checked as a fresh Lake does.
+case_hardLinkSource() {
+  enter plain
+  mkdir -p "$CASE_DIR/outside"
+  ln W/A.lean "$CASE_DIR/outside/A.lean"
+  warm --
+  against_fresh --
+  wmod W.A dirty linked
+  put "$CASE_DIR/outside/A.lean" 'def a : Nat := 2\n'
+  against_fresh --
+  wmod W.A dirty linked
+}
+
+# After a no-change build, another process links a kept source from an unwatched directory and edits it through the
+# link: no event; the `lstat` of each kept source at the build's start names the module (`by: stat`); in a second
+# step the link is removed before the next build.
+case_hardLinkLater() {
+  enter plain
+  mkdir -p "$CASE_DIR/outside"
+  warm --
+  wb0 --
+  ln W/A.lean "$CASE_DIR/outside/A.lean"
+  put "$CASE_DIR/outside/A.lean" 'def a : Nat := 2\n'
+  against_fresh --
+  wmod W.A dirty
+  wnamed "$TREE/W/A.lean" stat
+  rm "$CASE_DIR/outside/A.lean"
+  wb0 --
+  wb0 --
+  ln W/A.lean "$CASE_DIR/outside/A.lean"
+  put "$CASE_DIR/outside/A.lean" 'def a : Nat := 3\n'
+  rm "$CASE_DIR/outside/A.lean"
+  against_fresh --
+  wmod W.A dirty
+  wnamed "$TREE/W/A.lean" stat
+}
+
+# hard_linked_output FILE: FILE gets another link in CASE_DIR/outside before the keeping build, then is changed in
+# place through it; the next build checks its key (`linked`) as a fresh Lake does
+hard_linked_output() {
+  mkdir -p "$CASE_DIR/outside"
+  ln "$1" "$CASE_DIR/outside/$(basename "$1")"
+  restart_process
+  wb0 --
+  append_byte "$CASE_DIR/outside/$(basename "$1")"
+  against_fresh --
+}
+
+# The artifact cache on: a module's `.olean` with a third link (its cache entry is the second).
+case_hardLinkOutput() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  hard_linked_output "$(olean W.A)"
+  wmod W.A dirty linked
+}
+
+# A module's `.trace` with a second link, changed in place.
+case_hardLinkTrace() {
+  enter plain
+  warm --
+  mkdir -p "$CASE_DIR/outside"
+  ln .lake/build/lib/lean/W/A.trace "$CASE_DIR/outside/A.trace"
+  restart_process
+  wb0 --
+  printf '\n' > "$CASE_DIR/outside/A.trace"
+  against_fresh --
+  wmod W.A dirty linked
+}
+
+# An executable's `.trace` with a second link, changed in place.
+case_hardLinkExeTrace() {
+  enter plain
+  printf '\n[[lean_exe]]\nname = "app"\nroot = "Main"\n' >> lakefile.toml
+  put Main.lean 'import W.A\n/-! Executable with no lakefile-function dependency. -/\ndef main : IO Unit := IO.println a\n'
+  local_build -- app
+  mkdir -p "$CASE_DIR/outside"
+  ln .lake/build/bin/app.trace "$CASE_DIR/outside/app.trace"
+  wb0 -- app
+  printf '\n' > "$CASE_DIR/outside/app.trace"
+  against_fresh -- app
+  wunit 'app:exe' linked
+}
+
+# An `.olean` with a second link in a package that does not write the artifact cache, where Lake makes one.
+case_hardLinkOutputNoCache() {
+  enter plain
+  warm --
+  hard_linked_output "$(olean W.A)"
+  wmod W.A dirty linked
+}
+
+# A library's `.a` and `.so`, each with a second link made before the keep: their keys are `linked`.
+case_hardLinkLib() {
+  enter plain
+  local_build -- W:static W:shared
+  mkdir -p "$CASE_DIR/outside"
+  local f
+  for f in .lake/build/lib/*W.a .lake/build/lib/*W.so; do ln "$f" "$CASE_DIR/outside/"; done
+  wb0 -- W:static W:shared
+  against_fresh -- W:static W:shared
+  wunit 'W:static' linked
+  wunit 'W:shared' linked
+}
+
+# ============================================================================================================
+# Rule 9: the link record of two trees on one Lake cache (the artifact cache on)
+# ============================================================================================================
+
+# The second tree restores the same outputs from the cache with Lake before the first tree's process starts: its
+# record names its links, so no key is `linked`, and every module reuses.
+case_linkRecordShared() {
+  enter plain
+  shared_trees
+  wb0 --
+  lw first 0
+  against_fresh --
+  lw on 5 0 0
+  if resident_on; then wobj; wexp "keep.linked" "$(wq '.keep.linked')" 0; fi
+}
+
+# `cp -al` of the first tree's `.lake` into a second tree, a Lake build there (which links nothing), then a keep of the
+# first tree's results made after the copy (S12 counts the links at the build that kept a key; a copy made after that
+# build is S13's writer, which no event shows), then a change in place of an `.olean` through the copy: no record names
+# the copy's links, so the key is `linked` and checked at each build.
+case_cpAlCopy() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  copy_fixture "$CASE_DIR/second" plain
+  cp -al .lake "$CASE_DIR/second/.lake"
+  in_second local_build --
+  restart_process
+  wb0 --
+  append_byte "$(olean W.A "$CASE_DIR/second")"
+  against_fresh --
+  wmod W.A dirty linked
+}
+
+# A recorded path removed (with another unrecorded link to its file), another replaced by a different file (with an
+# unrecorded link to the old one), and a shared file whose mode another process changed after the last recorded link:
+# none counts, and the keys are `linked`.
+case_linkRecordStale() {
+  enter plain
+  shared_trees
+  local second=$CASE_DIR/second
+  mkdir -p "$CASE_DIR/outside"
+  rm "$(olean W.A "$second")"
+  ln "$(olean W.A)" "$CASE_DIR/outside/A.olean"
+  cp "$(olean W.B "$second")" "$CASE_DIR/B.olean.copy"
+  ln "$(olean W.B)" "$CASE_DIR/outside/B.olean"
+  mv "$CASE_DIR/B.olean.copy" "$(olean W.B "$second")"
+  chmod a-w "$(olean W.C "$second")"
+  wb0 --
+  against_fresh --
+  wmod W.A dirty linked
+  wmod W.B dirty linked
+  wmod W.C dirty linked
+}
+
+# A recorded path removed and made again as a hard link to the same file: in its old directory; then followed by a
+# Lake restore of the same file into a third tree that records a later link; then by a Lake build in the second tree
+# that builds another module in the same directory and flushes; and after its directory was removed and made again
+# (`rm -rf .lake`, then `cp -al`): none counts, and W.A is `linked`. Each act comes after the build that kept W.A, so
+# the process starts again before each check: its keep reads the links at the build that keeps W.A (S12, S13).
+case_linkRecordRevived() {
+  enter plain
+  shared_trees
+  local second=$CASE_DIR/second
+  wb0 --
+  rm "$(olean W.A "$second")"
+  ln "$(olean W.A)" "$(olean W.A "$second")"
+  restart_process
+  wb0 --
+  against_fresh --
+  wmod W.A dirty linked
+  copy_fixture "$CASE_DIR/third" plain
+  (cd "$CASE_DIR/third" && local_build --)
+  restart_process
+  wb0 --
+  against_fresh --
+  wmod W.A dirty linked
+  put "$second/W/C.lean" 'def c : Nat := 6\n'
+  in_second local_build --
+  restart_process
+  wb0 --
+  against_fresh --
+  wmod W.A dirty linked
+  rm -rf "$second/.lake"
+  cp -al .lake "$second/.lake"
+  restart_process
+  wb0 --
+  against_fresh --
+  wmod W.A dirty linked
+}
+
+# A record whose last line is cut part way, and then a record of another `v`: neither counts. The second change comes
+# after the build that kept the keys, so the process starts again and keeps them before the check.
+case_linkRecordTorn() {
+  enter plain
+  shared_trees
+  local rec=$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl last module
+  if ! have_record "$rec"; then return 0; fi
+  last=$(tail -n 1 "$rec" | jq -r '.p')
+  module=$(sed -E -e 's#.*/\.lake/build/(lib/lean|ir)/##' -e 's|\.[a-z.]+$||' -e 's|/|.|g' <<<"$last")
+  echo "the record's last name: $last (module $module)"
+  truncate -s -5 "$rec"
+  wb0 --
+  against_fresh --
+  wmod "$module" dirty linked
+  sed -i '1s/"v":1/"v":2/' "$rec"
+  restart_process
+  wb0 --
+  against_fresh --
+  lw on 0 -
+}
+
+# A second tree that a Lake without rule 9 built (no record): the shared keys are `linked` at each build; then that
+# tree removes its build directory and restores it with this Lake, and its record names its links.
+case_linkRecordOlder() {
+  enter plain
+  shared_trees
+  rm -f "$LAKE_CACHE_DIR/links/$SECOND_KEY".*
+  wb0 --
+  against_fresh --
+  lw on 0 -
+  rm -rf "$CASE_DIR/second/.lake/build"
+  in_second local_build --
+  wb0 --
+  against_fresh --
+  lw on 5 0
+}
+
+# inflate FILE: appends copies of FILE's lines after its header until it is larger than 1 MiB, so that the next flush
+# rewrites it
+inflate() {
+  local body size n i LC_ALL=C
+  have_record "$1" || return 0
+  body=$(tail -n +2 "$1")
+  [ -n "$body" ] || { wfail "the record $1 names nothing"; return 0; }
+  size=$(fsize "$1")
+  # The fewest copies of the body (and its newline) that take the file past 1 MiB + 4 KiB, appended in one write
+  n=0
+  if [ "$size" -le $((1024 * 1024 + 4096)) ]; then n=$(( (1024 * 1024 + 4096 - size) / (${#body} + 1) + 1 )); fi
+  for ((i = 0; i < n; i++)); do printf '%s\n' "$body"; done >> "$1"
+}
+
+# Flushes of two trees' Lakes at once, and a flush that finds its record larger than twice its header's `size`: each
+# record parses whole, and the rewritten one names each path once.
+case_linkRecordRewrite() {
+  enter plain
+  shared_trees
+  local rec=$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl dirs=$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl
+  inflate "$rec"
+  inflate "$dirs"
+  local before one two
+  before=$(fsize "$rec")
+  rm "$(olean W.A)" "$(olean W.B "$CASE_DIR/second")"
+  # The two trees' fresh Lakes at once, each restoring an output and flushing its own record
+  (exec env LAKE_RESIDENT=0 "$LAKE" --dir "$CASE_DIR/second" build > "$CASE_DIR/second.out" 2>&1) &
+  two=$!
+  track_bg "$two"
+  start_build LAKE_RESIDENT=0 --
+  one=$RB_PID
+  collect "$one"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_local "$one" off
+  wait "$two" || { cat "$CASE_DIR/second.out"; fail "$CASE: the second tree's build failed"; }
+  expect_local "$two" off
+  local f
+  for f in "$LAKE_CACHE_DIR"/links/*.jsonl; do
+    if [ -e "$f" ]; then test_cmd jq -c . "$f" > /dev/null; fi
+  done
+  if [ -f "$rec" ]; then
+    [ "$(fsize "$rec")" -lt "$before" ] || wfail "the second tree's record was not rewritten ($(fsize "$rec") bytes)"
+    wexp "paths named twice in the rewritten record" \
+      "$(tail -n +2 "$rec" | jq -r '.p' | sort | uniq -d | wc -l)" 0
+  fi
+}
+
+# cache_service: the mock cache server of ../cacheTransfer (bearer tokens, one store), started as ../remoteCache/lib.sh
+# starts it, and the settings with which a tree's builds queue their outputs and `lake cache push` uploads them
+# (LAKE_CONFIG with the service `bearer`, the write-back queue on, claims off, as remoteCachePush's `on_a`); and
+# INTERPOSE, remoteCachePush's interposer (Interpose.c), which pauses a push where it takes a cache entry away
+cache_service() {
+  local dir=$CASE_DIR/service url
+  mkdir -p "$dir"
+  echo test-token-1 > "$dir/tokens"
+  "$PYTHON" "$RESIDENT_TEST_DIR/../cacheTransfer/server.py" --store "$dir/store" --port-file "$dir/port" \
+    --tokens "$dir/tokens" >> "$dir/server.log" 2>&1 &
+  track_bg "$!"
+  poll 30 test -s "$dir/port" || { cat "$dir/server.log"; fail "$CASE: the mock cache server did not start"; }
+  url=http://127.0.0.1:$(cat "$dir/port")
+  printf '[[cache.service]]\nname = "bearer"\ntype = "s3"\nartifactEndpoint = "%s/bearer/a0"\nrevisionEndpoint = "%s/bearer/r0"\n' \
+    "$url" "$url" > "$dir/services.toml"
+  export LAKE_CONFIG=$dir/services.toml RESERVOIR_API_URL=$url/ok/api/v1 LAKE_REMOTE_CACHE=bearer \
+    LAKE_CACHE_TOKEN_CMD='echo test-token-1' LAKE_REMOTE_CACHE_QUEUE=true LAKE_REMOTE_CACHE_CLAIMS=false ELAN_TOOLCHAIN=
+  INTERPOSE=$CASE_DIR/interpose.so
+  test_cmd cc -shared -fPIC -o "$INTERPOSE" "$RESIDENT_TEST_DIR/../remoteCachePush/Interpose.c" -ldl
+}
+
+# On one record, a second writer waits for the lock while the first writer rewrites it: the waiting writer's line is in
+# the record that the rewrite renamed into place. The second writer is a real `lake cache push` that links (the return
+# of a captured entry whose bytes are right, CLI/CachePush.lean:292, reached as remoteCachePush's
+# `case_push_repair_race` reaches it): the tree's W.A entry is made wrong through its link, the push is paused where it
+# takes the entry away, the entry is repaired, and the push takes the right bytes and links them back. RewriteHold.c
+# pauses the first writer before the rewritten record's rename, while it holds the lock. While held, the test releases
+# the push, waits until its return link has happened, and checks that its flush has not appeared in that record.
+case_linkRecordWaiter() {
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  cache_service
+  git init -q && git -c user.name=test -c user.email=test@example.com add -A &&
+    git -c user.name=test -c user.email=test@example.com commit -qm fixture
+  local_build --
+  local key rec lock entry push writer before recorded=1
+  key=$(rkey "$TREE")
+  rec=$LAKE_CACHE_DIR/links/$key.jsonl
+  lock=$LAKE_CACHE_DIR/links/$key.lock
+  inflate "$rec"
+  inflate "$LAKE_CACHE_DIR/links/$key.dirs.jsonl"
+  have_record "$rec" || recorded=0
+  entry=$(find "$LAKE_CACHE_DIR/artifacts" -type f -samefile "$(olean W.A)" | head -n 1)
+  [ -n "$entry" ] || fail "$CASE: W.A's .olean has no cache entry"
+  cp "$entry" "$CASE_DIR/good-entry"
+  test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/../remoteCachePush/push_check.py" flip "$(olean W.A)"
+  local rewrite=$CASE_DIR/rewrite.so
+  test_cmd cc -shared -fPIC -o "$rewrite" "$RESIDENT_TEST_DIR/RewriteHold.c" -ldl
+  # latest_f: the newest flush that the record gives for the cache entry's own name, 0 where it gives none
+  latest_f() { jq -s --arg p "$entry" '[.[] | select(.p? == $p) | .f] | max // 0' "$rec"; }
+  before=$(if [ -f "$rec" ]; then latest_f; else echo 0; fi)
+  rm -f "$CASE_DIR/entry-ready" "$CASE_DIR/entry-release" "$CASE_DIR/push-linked" "$CASE_DIR/rewrite-ready"
+  mkfifo "$CASE_DIR/rewrite-gate"
+  (PROBE_ENTRY_READY=$CASE_DIR/entry-ready PROBE_ENTRY_RELEASE=$CASE_DIR/entry-release LD_PRELOAD="$INTERPOSE:$rewrite" \
+    WATCH_PUSH_ENTRY=$entry WATCH_PUSH_LINKED=$CASE_DIR/push-linked \
+    "$LAKE" --dir "$TREE" cache push > "$CASE_DIR/push.out" 2>&1) &
+  push=$!
+  track_bg "$push"
+  wait_file "$CASE_DIR/entry-ready" 120 || { cat "$CASE_DIR/push.out"; fail "$CASE: the push did not pause"; }
+  rm -f "$entry"
+  cp "$CASE_DIR/good-entry" "$entry"
+  # Keep the first writer's compiler inputs valid while the push holds the replacement race.
+  cp "$CASE_DIR/good-entry" "$(olean W.A)"
+  rm "$(olean W.B)"
+  (exec env LAKE_RESIDENT=0 LD_PRELOAD="$rewrite" WATCH_REWRITE="$rec" WATCH_REWRITE_READY="$CASE_DIR/rewrite-ready" \
+    WATCH_REWRITE_GATE="$CASE_DIR/rewrite-gate" "$LAKE" --dir "$TREE" build > "$CASE_DIR/writer.out" 2>&1) &
+  writer=$!
+  track_bg "$writer"
+  if [ "$recorded" = 1 ]; then
+    wait_file "$CASE_DIR/rewrite-ready" 120 || { cat "$CASE_DIR/writer.out"; fail "$CASE: rewrite did not reach its rename"; }
+    lock_held "$lock" || fail "$CASE: the paused rewrite holds no record lock"
+    wexp "duplicate paths in the pending rewrite" \
+      "$(jq -r '.p // empty' "$(cat "$CASE_DIR/rewrite-ready")" | sort | uniq -d | wc -l)" 0
+  fi
+  touch "$CASE_DIR/entry-release"
+  wait_file "$CASE_DIR/push-linked" 120 || { cat "$CASE_DIR/push.out"; fail "$CASE: the push did not link its captured entry back"; }
+  if [ "$recorded" = 1 ]; then
+    wexp "push's latest flush while rewrite is held" \
+      "$(latest_f)" "$before"
+    kill -0 "$push" 2>/dev/null || wfail "the push ended while the record rewrite still held its lock"
+    printf x > "$CASE_DIR/rewrite-gate"
+  fi
+  wait "$writer" || { cat "$CASE_DIR/writer.out"; fail "$CASE: the tree's build failed"; }
+  expect_local "$writer" off
+  wait "$push" || { cat "$CASE_DIR/push.out"; fail "$CASE: lake cache push failed"; }
+  cat "$CASE_DIR/push.out"
+  test_cmd cmp "$entry" "$CASE_DIR/good-entry"
+  if have_record "$rec"; then
+    test_cmd jq -c . "$rec" > /dev/null
+    local after
+    after=$(latest_f)
+    [ "$after" -gt "$before" ] || wfail "the push's return link has no later flush in the rewritten record"
+    [ "$(jq -r '.p // empty' "$rec" | grep -cxF "$(olean W.B)" || true)" -ge 1 ] ||
+      wfail "the rewritten record lost the build's restored output"
+  fi
+}
+
+# A tree builds an output and caches it (two links: the record names the output's own name), and a second tree
+# restores it; and a file with a second name (`cp -al`) before Lake links it into the cache (three links: its own
+# name is not recorded): the second tree's keep does not mark the first case's key, and marks the second's.
+case_linkRecordSource() {
+  enter plain
+  mkdir -p "$CASE_DIR/outside"
+  # Each output has one name; W.C's `.olean` gets a second before Lake links the outputs into the cache
+  local_build --
+  ln "$(olean W.C)" "$CASE_DIR/outside/C.olean"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  local_build --
+  mkdir -p "$CASE_DIR/second"
+  cp -a W W.lean Warn.lean lakefile.toml "$CASE_DIR/second/"
+  cd "$CASE_DIR/second"
+  TREE=$CASE_DIR/second
+  local_build --
+  wb0 --
+  against_fresh --
+  wmod W.A reused
+  wmod W.C dirty linked
+}
+
+# carry_trees: shared_trees of the carry package (a Lean lakefile with the target `scribble`), then the first tree's
+# process with its builds
+carry_trees() {
+  enter plain carry
+  shared_trees plain carry
+  wb0 --
+  wb0 --
+}
+# carry_check [MODULE=OUTCOME ...]: the first tree's process stopped and started again, two builds, and the second's
+# outcome of each MODULE (`reused`, or a reason: checked or built with that first reason)
+carry_check() {
+  local p
+  restart_process
+  wb0 --
+  against_fresh --
+  for p in "$@"; do
+    case ${p#*=} in
+      named | target | linked | service | above) wmod "${p%%=*}" dirty "${p#*=}" ;;
+      *) wmod "${p%%=*}" "${p#*=}" ;;
+    esac
+  done
+}
+# candidate_line PATH: the watch log's last candidate line of PATH (a first-tree file that rule 9's keep read), or
+# nothing
+candidate_line() {
+  jq -c --arg p "$1" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null | tail -n 1
+}
+# wcounted PATH true|false: PATH's last candidate line has a counted name (true) or none (false)
+wcounted() {
+  resident_on || return 0
+  local line
+  line=$(candidate_line "$1") || line=''
+  [ -n "$line" ] || { wfail "no candidate line of $1"; return 0; }
+  wexp "a counted name of $1" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"$line")" "$2"
+}
+
+# The second tree edits W.C, whose output directory holds W.A's and W.B's outputs too, and Lake builds it there: the
+# rebuild's check finds the directory as its latest stamp line gives it, so its stamp line carries that line's `k`,
+# and the first tree's keep counts the unchanged modules' names: W.A and W.B reuse.
+case_linkCarryRebuild() {
+  carry_trees
+  put "$CASE_DIR/second/W/C.lean" 'def c : Nat := 9\n'
+  in_second local_build --
+  carry_check W.A=reused W.B=reused
+  if resident_on; then
+    local line
+    line=$(candidate_line "$(olean W.A)") || line=''
+    [ -n "$line" ] || wfail "no candidate line of $(olean W.A)"
+    wexp "a counted name of W.A's .olean" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"${line:-{\}}")" true
+    wexp "its latest stamp line's k at most the name's f" \
+      "$(jq -r '[.names[]? | select(.counted) | (.latest.k <= .f)] | all' <<<"${line:-{\}}")" true
+  fi
+}
+
+# As linkCarryRebuild, but the second tree rebuilds W.C with the artifact cache off (no name recorded, no stamp), then
+# builds with it on: the unchanged modules' names do not count, and they are `linked`.
+case_linkCarryCacheOff() {
+  carry_trees
+  put "$CASE_DIR/second/W/C.lean" 'def c : Nat := 9\n'
+  in_second local_build LAKE_ARTIFACT_CACHE=false --
+  in_second local_build --
+  carry_check W.A=linked W.B=linked
+}
+
+# The second tree rebuilds only W.C's C object (its `.c` changed by the test, `+W.C:c.o.export`, which writes under
+# `irDir` alone); another process removes W.A's recorded `.olean` name and makes it again as a hard link to the same
+# file, and a Lake restore in a third tree records a later link of that file: the remade name does not count.
+case_linkCarryNativeOnly() {
+  carry_trees
+  local second=$CASE_DIR/second real compiler pid
+  in_second local_build -- +W.C:c.o.export
+  test_exp -s "$second/.lake/build/ir/W/C.c"
+  chmod u+w "$second/.lake/build/ir/W/C.c"
+  printf '\n/* residentWatch linkCarryNativeOnly */\n' >> "$second/.lake/build/ir/W/C.c"
+  real=$(command -v cc)
+  compiler=$CASE_DIR/held-cc
+  cat > "$compiler" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    */W/C.c|W/C.c)
+      exec 9<> "$WATCH_CC_GATE"
+      : > "$WATCH_CC_READY"
+      IFS= read -r -t 120 -u 9 release || exit 99
+      break ;;
+  esac
+done
+exec "$WATCH_CC_REAL" "$@"
+EOF
+  chmod +x "$compiler"
+  mkfifo "$CASE_DIR/cc-gate"
+  (exec env LAKE_RESIDENT=0 LEAN_CC="$compiler" WATCH_CC_REAL="$real" WATCH_CC_READY="$CASE_DIR/cc-ready" \
+    WATCH_CC_GATE="$CASE_DIR/cc-gate" "$LAKE" --dir "$second" build +W.C:c.o.export > "$CASE_DIR/cc.out" 2>&1) &
+  pid=$!
+  track_bg "$pid"
+  wait_file "$CASE_DIR/cc-ready" 120 || { cat "$CASE_DIR/cc.out"; fail "$CASE: the C object build did not reach its compiler"; }
+  rm "$(olean W.A "$second")"
+  ln "$(olean W.A)" "$(olean W.A "$second")"
+  printf 'go\n' > "$CASE_DIR/cc-gate"
+  wait "$pid" || { cat "$CASE_DIR/cc.out"; fail "$CASE: the C object build failed"; }
+  expect_local "$pid" off
+  copy_fixture "$CASE_DIR/third" plain carry
+  (cd "$CASE_DIR/third" && local_build --)
+  carry_check W.A=linked
+}
+
+# After the second tree's flush, another process makes a file in a directory of its recorded names; then a Lake build
+# of the second tree that records a name there: the earlier names do not count. Then the same with a name removed and
+# made again as a hard link to the same file.
+case_linkCarryBroken() {
+  carry_trees
+  local second=$CASE_DIR/second
+  put "$second/.lake/build/lib/lean/W/extra" 'x\n'
+  rm "$(olean W.B "$second")"
+  in_second local_build --
+  carry_check W.A=linked
+  rm "$(olean W.C "$second")"
+  ln "$(olean W.C)" "$(olean W.C "$second")"
+  rm "$(olean W.B "$second")"
+  in_second local_build --
+  carry_check W.C=linked
+}
+
+# A build of the second tree runs `scribble` (a write into W's output directory that stamps nothing); then the rebuild
+# of the edited W.C there, with W.B's `.olean` removed so that the rebuild restores it and records it: W.A's earlier
+# names do not count, W.B's restored `.olean` name does; then the second tree rebuilds W.C once more: its check finds
+# the directory as the first rebuild's line gives it, so W.B's `.olean` name still counts and W.A's still does not.
+# W.B's other outputs in those directories keep only their earlier names, which do not count, so W.B is `linked` too:
+# the names are read on the candidate lines.
+case_linkCarryUnstamped() {
+  carry_trees
+  local second=$CASE_DIR/second
+  in_second local_build -- scribble
+  put "$second/W/C.lean" 'def c : Nat := 9\n'
+  rm "$(olean W.B "$second")"
+  in_second local_build --
+  carry_check W.A=linked W.B=linked
+  wcounted "$(olean W.B)" true
+  wcounted "$(olean W.A)" false
+  put "$second/W/C.lean" 'def c : Nat := 10\n'
+  in_second local_build --
+  carry_check W.A=linked W.B=linked
+  wcounted "$(olean W.B)" true
+  wcounted "$(olean W.A)" false
+}
+
+# The second tree's lakefile changed so that its load writes a file into W's output directory (`run_io`) before the
+# build's first function; that build rebuilds W.C: W.A's names do not count.
+case_linkCarryEarlyWrite() {
+  carry_trees
+  local second=$CASE_DIR/second
+  printf '\ndef earlyWrite : Unit :=\n  run_io IO.FS.writeFile ".lake/build/lib/lean/W/early.txt" "early\\n"\n' >> "$second/lakefile.lean"
+  put "$second/W/C.lean" 'def c : Nat := 9\n'
+  in_second local_build --
+  carry_check W.A=linked
+}
+
+# A build of the second tree whose check passes; before its flush, another writer (here this test, under the record's
+# lock, as a `lake cache` command's flush) stamps the same directory: the build's stamp line has its own `k`, and the
+# names from before do not count.
+case_linkCarryInterleave() {
+  carry_trees
+  local second=$CASE_DIR/second dirs lock dir
+  dirs=$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl
+  lock=$LAKE_CACHE_DIR/links/$SECOND_KEY.lock
+  dir=$(realpath "$second/.lake/build/lib/lean/W")
+  put "$second/W/C.lean" 'def c : Nat := 9\n'
+  local recorded=1
+  have_record "$dirs" || recorded=0
+  hold_lock "$lock"
+  (exec env LAKE_RESIDENT=0 "$LAKE" --dir "$second" build > "$CASE_DIR/interleave.out" 2>&1) &
+  local writer=$!
+  track_bg "$writer"
+  poll 120 grep -q 'Built W.C' "$CASE_DIR/interleave.out" || { release_lock; fail "$CASE: the second tree did not build W.C"; }
+  if [ "$recorded" = 1 ]; then
+    "$PYTHON" -c 'import json, os, sys
+dirs, d = sys.argv[1], sys.argv[2]
+rows = [json.loads(l) for l in open(dirs) if l.strip()][1:]
+f = 1 + max([r.get("f", 0) for r in rows] + [0])
+st = os.stat(d)
+with open(dirs, "a") as out:
+    out.write(json.dumps({"dir": d, "d": st.st_dev, "i": st.st_ino, "c": st.st_ctime_ns, "f": f, "k": f}) + "\n")' \
+      "$dirs" "$dir"
+  fi
+  release_lock
+  wait "$writer" || { cat "$CASE_DIR/interleave.out"; fail "$CASE: the second tree's build failed"; }
+  expect_local "$writer" off
+  carry_check W.A=linked
+}
+
+# A record whose files a flush rewrites (both larger than twice their headers' `size` and 1 MiB): the first tree's keep
+# counts the same names, and marks the same keys, before and after the rewrite. The flush is that of a rebuild of an
+# edited W.C in the second tree, a change that Lake stamps, so the carry keeps the directory's earlier names.
+case_linkCarryCompact() {
+  carry_trees
+  local second=$CASE_DIR/second before after
+  restart_process
+  wb0 --
+  wb0 --
+  wobj
+  before=$(wq '[.modules[]? | "\(.module)=\(.outcome)"] | sort | join(" ")')
+  inflate "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl"
+  inflate "$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl"
+  put "$second/W/C.lean" 'def c : Nat := 7\n'
+  in_second local_build --
+  [ "$(fsize "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl")" -lt $((1024 * 1024)) ] ||
+    wfail "the second tree's flush did not rewrite its record"
+  restart_process
+  wb0 --
+  against_fresh --
+  wobj
+  after=$(wq '[.modules[]? | "\(.module)=\(.outcome)"] | sort | join(" ")')
+  wexp "the second builds' outcomes after the rewrite" "$after" "$before"
+}
+
+# No-change builds of the first tree that its kept store serves run no function, so there is no check and no flush:
+# its record keeps its size and modification time, and `carryNs` is 0.
+case_linkCarryIdle() {
+  carry_trees
+  local key rec dirs before
+  key=$(rkey "$TREE")
+  rec=$LAKE_CACHE_DIR/links/$key.jsonl
+  dirs=$LAKE_CACHE_DIR/links/$key.dirs.jsonl
+  have_record "$rec" || return 0
+  have_record "$dirs" || return 0
+  before=$(stat -c '%s %Y' "$rec" "$dirs")
+  against_fresh --
+  against_fresh --
+  test_exp "$(stat -c '%s %Y' "$rec" "$dirs")" = "$before"
+  if resident_on; then wobj; wexp "carryNs" "$(wq '.carryNs')" 0; fi
+}
+
+if ! declare -F "case_$CASE" > /dev/null; then fail "residentWatch has no case $CASE"; fi
+"case_$CASE"
+watch_end
+resident_end

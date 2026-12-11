@@ -274,6 +274,11 @@ namespace Env
 public def computeToolchain : BaseIO String := do
   return (← IO.getEnv "ELAN_TOOLCHAIN").getD Lean.toolchain
 
+/-- The shell of `LAKE_PUSH_SHELL`, `/bin/bash` unless set (`Env.pushShell`). -/
+public def computePushShell : BaseIO FilePath := do
+  let shell? := (← IO.getEnv "LAKE_PUSH_SHELL").filter (!·.trimAscii.isEmpty)
+  return (shell?.map (FilePath.mk ·.trimAscii.copy)).getD "/bin/bash"
+
 @[inline] def computeEnvCache? : BaseIO (Option Cache) := OptionT.run do
   let cacheDir ← IO.getEnv "LAKE_CACHE_DIR"
   guard cacheDir.isEmpty
@@ -337,8 +342,7 @@ public def compute
     claimTakeoverSecs := ← computeClaimTakeoverSecs
     claimDeferSecs := ← computeClaimDeferSecs
     claimSlots := ← computeClaimSlots
-    pushShell := ((← IO.getEnv "LAKE_PUSH_SHELL").filter (!·.trimAscii.isEmpty)).map
-      (FilePath.mk ·.trimAscii.copy) |>.getD "/bin/bash"
+    pushShell := ← computePushShell
     githashOverride := (← IO.getEnv "LEAN_GITHASH").getD ""
     toolchain
     initLeanPath := ← getSearchPath "LEAN_PATH",
