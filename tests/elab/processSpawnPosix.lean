@@ -3,8 +3,8 @@
 semantics the two implementations must agree on: inherited and private environments with `set`/`unset`
 entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH` (or of the C
 library's default path where the child has none), including an entry too long to search, the error where no entry
-runs and an entry relative to the child's `cwd`, a script without a `#!` line, and the failure of a command that
-cannot be executed.
+runs and an entry relative to the child's `cwd` (also under a `cwd` too long to join with it), a script without a
+`#!` line, and the failure of a command that cannot be executed.
 -/
 
 def run (args : IO.Process.SpawnArgs) : IO String := do
@@ -143,6 +143,10 @@ def notDirEntryTest : IO String := do
 /-- info: "ok" -/
 #guard_msgs in #eval notDirEntryTest
 
+/-- `.`, spelled so that it differs from the parent's `PATH`: a child `PATH` equal to the parent's would take
+`posix_spawnp` instead of the search in the parent. -/
+def dotPath : IO String := return if (← IO.getEnv "PATH") == some "." then "./" else "."
+
 /-- A relative entry of the child's `PATH` is searched from the child's `cwd`: a file there that may not be run gives
 `EACCES`, also where the parent's directory has no such file (Unix only). -/
 def cwdAccessTest : IO String := do
@@ -150,11 +154,39 @@ def cwdAccessTest : IO String := do
   IO.FS.withTempDir fun dir => do
     let name := s!"lean-spawn-not-executable-{← IO.Process.getPID}-{← IO.rand 0 1000000000}"
     IO.FS.writeFile (dir / name) "#!/bin/sh\necho ran\n"
-    let err ← spawnError { cmd := name, cwd := some dir, env := #[("PATH", some ".")] }
+    let err ← spawnError { cmd := name, cwd := some dir, env := #[("PATH", some (← dotPath))] }
     return if err == "permission denied (error code: 13)" then "ok" else err
 
 /-- info: "ok" -/
 #guard_msgs in #eval cwdAccessTest
+
+/-- The same where `cwd` and the candidate `./name` each fit in a path but not joined: `cwd` is 100 bytes short of
+the limit (`MAXPATHLEN` on macOS, `PATH_MAX` on Linux), built from components of at most 200 bytes, and `name` has
+200 bytes. The file is written in a short directory that is then moved to `cwd`, and moved back before the temporary
+directory is removed by full paths (Unix only). -/
+def deepCwdAccessTest : IO String := do
+  if System.Platform.isWindows then return "ok"
+  IO.FS.withTempDir fun dir => do
+    let target := (if System.Platform.isOSX then 1024 else 4096) - 100
+    let mut parent := dir
+    while parent.toString.utf8ByteSize + 203 ≤ target do
+      parent := parent / "".pushn 'd' 200
+    IO.FS.createDirAll parent
+    let cwd := parent / "".pushn 'e' (target - parent.toString.utf8ByteSize - 1)
+    let pre := s!"lean-spawn-deep-{← IO.Process.getPID}-{← IO.rand 0 1000000000}-"
+    let name := pre.pushn 'n' (200 - pre.utf8ByteSize)
+    let stage := dir / "stage"
+    IO.FS.createDirAll stage
+    IO.FS.writeFile (stage / name) "#!/bin/sh\necho ran\n"
+    IO.FS.rename stage cwd
+    try
+      let err ← spawnError { cmd := name, cwd := some cwd, env := #[("PATH", some (← dotPath))] }
+      return if err == "permission denied (error code: 13)" then "ok" else err
+    finally
+      IO.FS.rename cwd stage
+
+/-- info: "ok" -/
+#guard_msgs in #eval deepCwdAccessTest
 
 /-- An executable file without a `#!` line runs through `/bin/sh`, as with `execvp` (Unix only). -/
 def noShebangTest : IO String := do
