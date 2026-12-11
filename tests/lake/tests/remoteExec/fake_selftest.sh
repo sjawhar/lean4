@@ -129,10 +129,14 @@ requests = [x for x in log if "method" in x]
 check("FAKE_LOG holds one line per request", [x["method"] for x in requests] ==
       ["hello", "digest", "run", "run", "materialize", "materialize", "materialize", "frobnicate"],
       json.dumps([x["method"] for x in requests]))
-answers = [x for x in log if x.get("answer") == "hello"]
+answers = [x for x in log if "method" not in x]
 check("and one line for the hello's answer, right after it, with its time",
-      len(answers) == 1 and log[1] is answers[0] and answers[0]["reachable"] is True
+      [x.get("answer") for x in answers][:1] == ["hello"] and log[1] is answers[0] and answers[0]["reachable"] is True
       and before_first <= answers[0]["t"] <= time.time(), json.dumps(answers))
+check("and one line for each materialize answer, naming its request, and no other answer line",
+      [x.get("answer") for x in answers[1:]] == ["materialize"] * 3
+      and [x.get("id") for x in answers[1:]] == [x["id"] for x in requests if x["method"] == "materialize"],
+      json.dumps(answers))
 check("every request line has the time it came, `t`",
       all(isinstance(x.get("t"), float) and before_first <= x["t"] <= time.time() for x in requests), json.dumps(requests))
 actions = [json.loads(l) for l in open(os.path.join(work, "fake.log.actions"))]
