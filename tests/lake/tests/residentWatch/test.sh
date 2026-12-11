@@ -2706,6 +2706,8 @@ case_noDtypeWalk() {
       if [ "$setting" = on ]; then export LAKE_RESIDENT_WATCH_NO_DTYPE=1; else unset LAKE_RESIDENT_WATCH_NO_DTYPE; fi
       CASE_SUB=$s-$setting enter plain
       if [ "$s" != newDirectory ]; then symlink_tree; fi
+      # With sources at least 2 s old (`maySourceStamp`), the fresh warm build writes source.stamps before the walk
+      sleep 3
       warm --
       walk_count
       lstats[$s-$setting]=$WALK_LSTATS entries[$s-$setting]=$WALK_ENTRIES

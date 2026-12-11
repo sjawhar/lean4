@@ -2,7 +2,9 @@
    LINUX-2856: STAMPS_PROBE names a control file containing `<pid> <stamp path> <mode>`.
    Only that process and path are affected. Modes: order records lstat/read ordering; metadata fails one lstat;
    lock refuses the writer's lock open; rename fails one rename. `<control>.hit` acknowledges the selected operation.
-   Order delays the first lstat before recording it, allowing an already-scheduled asynchronous read to run first. */
+   Order delays the first lstat before recording it, allowing an already-scheduled asynchronous read to run first.
+   An lstat is any libc call that libuv's uv_fs_lstat may make: Lean's shared library can bind libuv inside itself
+   (-Bsymbolic), where only those libc calls can be interposed. A failed one returns -1 with errno EACCES. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -12,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 typedef int (*open_fn)(const char *, int, ...);
@@ -65,19 +69,98 @@ static int mark(const char *suffix, const char *text, int exclusive) {
     return 1;
 }
 
-int uv_fs_lstat(void *loop, void *req, const char *path, void *cb) {
-    char mode[16];
-    int match = !cb && selected(path, "", mode);
+#define NEXT(name) ((__typeof__(&name))dlsym(RTLD_NEXT, #name))
+
+/* An lstat of `path`, relative to `dirfd`, as the control selects it: 1 where it must fail (`metadata`). */
+static int lstat_fails(int dirfd, const char *path) {
+    char at[PATH_MAX + 32], mode[16];
+    int saved = errno;
+    if (!path || !*path) return 0;
+    if (dirfd != AT_FDCWD && path[0] != '/') {
+        if (snprintf(at, sizeof at, "/proc/self/fd/%d/%s", dirfd, path) >= (int)sizeof at) return 0;
+        path = at;
+    }
+    int match = selected(path, "", mode);
     if (match && !strcmp(mode, "order")) {
         if (mark(".stat", "stat\n", 1)) usleep(500000);
         mark(".events", "stat\n", 0);
         mark(".hit", "order\n", 1);
     }
-    int result = ((int (*)(void *, void *, const char *, void *))dlsym(RTLD_NEXT, "uv_fs_lstat"))(loop, req, path, cb);
-    /* Initialize req normally so the runtime's uv_fs_req_cleanup remains valid. */
-    if (match && !strcmp(mode, "metadata") && mark(".hit", "metadata\n", 1)) return -EACCES;
-    return result;
+    if (match && !strcmp(mode, "metadata") && mark(".hit", "metadata\n", 1)) {
+        errno = EACCES;
+        return 1;
+    }
+    errno = saved;
+    return 0;
 }
+
+/* As glibc's and musl's do, this reads six arguments whatever the call takes, and forwards them all. */
+long syscall(long number, ...) {
+    long a[6];
+    va_list ap;
+    va_start(ap, number);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
+    va_end(ap);
+#ifdef SYS_statx
+    if (number == SYS_statx && ((int)a[2] & AT_SYMLINK_NOFOLLOW) && lstat_fails((int)a[0], (const char *)a[1]))
+        return -1;
+#endif
+#ifdef SYS_newfstatat
+    if (number == SYS_newfstatat && ((int)a[3] & AT_SYMLINK_NOFOLLOW) && lstat_fails((int)a[0], (const char *)a[1]))
+        return -1;
+#endif
+    return NEXT(syscall)(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+int lstat(const char *path, struct stat *buf) {
+    return lstat_fails(AT_FDCWD, path) ? -1 : NEXT(lstat)(path, buf);
+}
+
+int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
+    if ((flags & AT_SYMLINK_NOFOLLOW) && lstat_fails(dirfd, path)) return -1;
+    return NEXT(fstatat)(dirfd, path, buf, flags);
+}
+
+#ifdef STATX_TYPE
+int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *buf) {
+    if ((flags & AT_SYMLINK_NOFOLLOW) && lstat_fails(dirfd, path)) return -1;
+    return NEXT(statx)(dirfd, path, flags, mask, buf);
+}
+#endif
+
+#ifdef __GLIBC__
+int __lxstat(int ver, const char *path, struct stat *buf);
+int __lxstat64(int ver, const char *path, struct stat64 *buf);
+int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags);
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags);
+
+int lstat64(const char *path, struct stat64 *buf) {
+    return lstat_fails(AT_FDCWD, path) ? -1 : NEXT(lstat64)(path, buf);
+}
+
+int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
+    if ((flags & AT_SYMLINK_NOFOLLOW) && lstat_fails(dirfd, path)) return -1;
+    return NEXT(fstatat64)(dirfd, path, buf, flags);
+}
+
+int __lxstat(int ver, const char *path, struct stat *buf) {
+    return lstat_fails(AT_FDCWD, path) ? -1 : NEXT(__lxstat)(ver, path, buf);
+}
+
+int __lxstat64(int ver, const char *path, struct stat64 *buf) {
+    return lstat_fails(AT_FDCWD, path) ? -1 : NEXT(__lxstat64)(ver, path, buf);
+}
+
+int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags) {
+    if ((flags & AT_SYMLINK_NOFOLLOW) && lstat_fails(dirfd, path)) return -1;
+    return NEXT(__fxstatat)(ver, dirfd, path, buf, flags);
+}
+
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags) {
+    if ((flags & AT_SYMLINK_NOFOLLOW) && lstat_fails(dirfd, path)) return -1;
+    return NEXT(__fxstatat64)(ver, dirfd, path, buf, flags);
+}
+#endif
 
 static int before_open(const char *path) {
     char mode[16];
