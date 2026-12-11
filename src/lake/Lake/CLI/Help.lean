@@ -220,7 +220,8 @@ with code 1. When the service does not answer (its `hello` finds it unreachable,
 answers UNAVAILABLE after the daemon's own retries), LAKE_REMOTE_EXEC_FALLBACK decides:
   local   build here, publish nothing; later targets too, until a probe finds the service usable
   wait    build nothing here; ask again after 1, 2, 4 … 30 s, saying so on standard error
-  fail    fail the target with the code UNAVAILABLE
+  fail    build nothing here; ask again after 1 s and, if the service answers, send the request once
+          more; else fail the target with the code UNAVAILABLE
 Once the service runs another Lean, each later target that needs a build builds here as
 toolchain-mismatch under `local`, and fails under `wait` and `fail`. Under `wait` and `fail`, the
 build exits with code 75 when all its failures are UNAVAILABLE or mismatches. When the first `hello`

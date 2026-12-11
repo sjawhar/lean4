@@ -21,11 +21,12 @@ before it executes an action.
 Knobs, all through the environment:
   FAKE_CAS            directory of the content store and the action cache; persists across Lake runs
   FAKE_LOG            file taking one JSON line per request, with the time it came as `t` (seconds
-                      since the epoch), and after each `hello` its answer as a line
-                      `{"answer": "hello", "reachable": …, "t": …}`; `<FAKE_LOG>.actions` takes the
-                      action of each `run` that gets one: the fields of its key, each input as
-                      `[rel, digest, executable]`. It names no path of this machine, so a test can
-                      check that the action a client sends is the same on every machine
+                      since the epoch) and the id of the fake process that got it as `pid`, and after
+                      each `hello` its answer as a line `{"answer": "hello", "reachable": …, "t": …,
+                      "pid": …}`; `<FAKE_LOG>.actions` takes the action of each `run` that gets one:
+                      the fields of its key, each input as `[rel, digest, executable]`. It names no
+                      path of this machine, so a test can check that the action a client sends is the
+                      same on every machine
   FAKE_UNREACHABLE    `1`: `hello` answers `reachable: false`, as a build service that does not answer
   FAKE_UNREACHABLE_LATER  a file counting connections: `hello` answers `reachable: false` on every
                       connection after the first, as a service that stops answering mid-build
@@ -55,6 +56,10 @@ Knobs, all through the environment:
                       its `timeoutSecs` and answers TIMEOUT as above (`new`: with the digests of the
                       streams it wrote); any other action runs to its end
   FAKE_UNAVAILABLE_TARGET a target name: its `run` answers UNAVAILABLE, as a service that did not answer
+  FAKE_UPLOAD_TIMEOUT_REPLY_ONCE `TARGET:SECONDS`: the first `run` of TARGET (once in any fake on this CAS:
+                      `<FAKE_CAS>.timeout-reply-<TARGET>`) sleeps SECONDS, then returns a simulated UNAVAILABLE
+                      upload-timeout reply using the live bridge's message. This tests Lake's reaction at the
+                      bridge boundary: no upload occurs and no upload deadline expires. Later runs answer as usual.
   FAKE_ERROR_TARGET   `TARGET:CODE`: TARGET's `run` answers an error with code CODE, any text without `:`
   FAKE_REPLAY_TARGET  a target name: its `run` answers what FAKE_REPLAY_FILE holds, as it is: a
   FAKE_REPLAY_FILE    recorded response line (`recorded/*.json`), or the `result` or `error` of one
@@ -250,6 +255,11 @@ def run(p):
                 open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
     check_down()
     if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
+    reply_target, sep, reply_s = (os.environ.get("FAKE_UPLOAD_TIMEOUT_REPLY_ONCE") or "").rpartition(":")
+    if sep and reply_target == target and first_timeout_reply(target):
+        if _gone.wait(float(reply_s)): check_gone()
+        raise Err("UNAVAILABLE", "uploading the action's inputs: the wait's bound ran out: the service did not answer "
+                  f"within {go_duration(int(reply_s))}: context deadline exceeded")
     error_target, sep, code = (os.environ.get("FAKE_ERROR_TARGET") or "").rpartition(":")
     if sep and error_target == target: raise Err(code, f"{target}: the service answered {code}")
     if named("FAKE_REPLAY_TARGET", target): return replayed()
@@ -314,6 +324,20 @@ def check_digest_inputs(p):
             missing.append(i["digest"])
     if missing:
         raise Err("UNAVAILABLE", f"the build service lacks {len(missing)} input blob(s) given only by digest", missing)
+
+
+def first_timeout_reply(target):
+    """Whether this is FAKE_UPLOAD_TIMEOUT_REPLY_ONCE's first simulated reply for this target and CAS."""
+    try:
+        os.close(os.open(f"{os.path.normpath(CAS)}.timeout-reply-{target}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        return False
+
+
+def go_duration(s):
+    """`s` seconds as Go prints a duration under an hour (`2m0s`, `5s`), as the bridge's messages do."""
+    return f"{s // 60}m{s % 60}s" if s >= 60 else f"{s}s"
 
 
 def first_drop(blob):
@@ -420,8 +444,9 @@ def materialize(p):
 def hello(p):
     time.sleep(float(os.environ.get("FAKE_HELLO_DELAY_S") or 0))
     res = hello_answer(p)
-    # The answer too, with its time, so a test can tell when the service answered again
-    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time()})
+    # The answer too, with its time, so a test can tell when the service answered again, and which
+    # connection (fake process) answered
+    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(), "pid": os.getpid()})
     return res
 
 
@@ -516,7 +541,7 @@ def main():
     greeted, requests = False, 0
     for line in sys.stdin:
         if not line.strip(): continue
-        req = json.loads(line); append(LOG, dict(req, t=time.time())); requests += 1
+        req = json.loads(line); append(LOG, dict(req, t=time.time(), pid=os.getpid())); requests += 1
         if not greeted:
             write(respond(req, False))
             # C5.1: a connection whose first request is not `hello` gets INVALID and closes.

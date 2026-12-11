@@ -36,8 +36,10 @@ public inductive RemoteFallback
   | compileLocally
   /-- Never compile on this machine: wait for the service, probing it again after 1, 2, 4 … 30 s. -/
   | wait
-  /-- Fail each module that needs the service; the build exits with code 75 when all its failures
-  are such modules. -/
+  /-- Never compile on this machine: fail each module that needs the service once a new `hello` finds
+  it not answering, or once its request, sent again after a new `hello` found the service, is not
+  answered either (`Lake.recheckService`); the build exits with code 75 when all its failures are such
+  modules. -/
   | fail
   deriving Inhabited, DecidableEq, Repr
 

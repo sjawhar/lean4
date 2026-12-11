@@ -311,7 +311,8 @@ row_D8() (
 )
 
 # D9: D7 with the service answering UNAVAILABLE for Rx.A's run: under `local` the promotion fails and Rx.B compiles
-# here, with no request of its own; under `fail` Rx.B fails with UNAVAILABLE
+# here, with no request of its own; under `fail` Rx.B fails with UNAVAILABLE once its request, sent again after a new
+# `hello` found the service, has promoted Rx.A again and met UNAVAILABLE again: two runs of Rx.A
 row_D9() (
   enter D9-local; logs D9-local-first
   FAKE_UNREACHABLE=1 test_run build Rx.A
@@ -325,7 +326,7 @@ row_D9() (
   FAKE_UNREACHABLE=1 test_run build Rx.A
   logs D9-fail
   FAKE_UNAVAILABLE_TARGET=Rx.A LAKE_REMOTE_EXEC_FALLBACK=fail test_status 75 build Rx.B
-  test_cmd_eq "LeanModule:Rx.A" run_seq
+  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.A" run_seq
   check_lines "$DW/D9-fail.jsonl" --modules Rx.A,Rx.B \
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=error,code=UNAVAILABLE'
 )
