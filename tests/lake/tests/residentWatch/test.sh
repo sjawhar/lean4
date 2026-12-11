@@ -161,24 +161,28 @@ watch_end() {
 
 # --- The case's tree ---
 
+# copy_fixture DEST PACKAGE [OVERLAY]: DEST becomes a copy of the fixture package PACKAGE, with the files of the fixture
+# directory OVERLAY over it (an overlay with a lakefile.lean replaces the package's lakefile.toml)
+copy_fixture() {
+  mkdir -p "$1"
+  # The copies keep the fixtures' modes, and CI checks out tracked files read-only: make each copy writable before an
+  # overlay or a case writes into it
+  cp -a "$RESIDENT_TEST_DIR/$2/." "$1/"
+  chmod -R u+w "$1"
+  if [ -n "${3:-}" ]; then
+    if [ -f "$RESIDENT_TEST_DIR/$3/lakefile.lean" ]; then rm -f "$1/lakefile.toml"; fi
+    cp -a "$RESIDENT_TEST_DIR/$3/." "$1/"
+    chmod -R u+w "$1"
+  fi
+}
 # enter PACKAGE [OVERLAY]: the case's directory work/<case> (CASE_DIR; work/<case>-<CASE_SUB> where CASE_SUB is set, for
-# a case's further package) and its tree CASE_DIR/tree (TREE), a copy of the fixture package PACKAGE, with the files of
-# the fixture directory OVERLAY over it (an overlay with a lakefile.lean replaces the package's lakefile.toml); the
-# case's watch log (CASE_DIR/watch.jsonl, which no watch covers) and Lake cache (CASE_DIR/cache); the current directory
-# becomes the tree
+# a case's further package) and its tree CASE_DIR/tree (TREE), a copy of the fixture package PACKAGE with OVERLAY over
+# it (`copy_fixture`); the case's watch log (CASE_DIR/watch.jsonl, which no watch covers) and Lake cache
+# (CASE_DIR/cache); the current directory becomes the tree
 enter() {
   CASE_DIR=$WORK/$CASE${CASE_SUB:+-$CASE_SUB}
   TREE=$CASE_DIR/tree
-  mkdir -p "$TREE"
-  # The copies keep the fixtures' modes, and CI checks out tracked files read-only: make each copy writable before an
-  # overlay or the request target writes into it
-  cp -a "$RESIDENT_TEST_DIR/$1/." "$TREE/"
-  chmod -R u+w "$TREE"
-  if [ -n "${2:-}" ]; then
-    if [ -f "$RESIDENT_TEST_DIR/$2/lakefile.lean" ]; then rm -f "$TREE/lakefile.toml"; fi
-    cp -a "$RESIDENT_TEST_DIR/$2/." "$TREE/"
-    chmod -R u+w "$TREE"
-  fi
+  copy_fixture "$TREE" "$1" "${2:-}"
   if [ -f "$TREE/lakefile.lean" ]; then cat "$RESIDENT_TEST_DIR/request-target.inc" >> "$TREE/lakefile.lean"; fi
   export LAKE_RESIDENT_WATCH_LOG=$CASE_DIR/watch.jsonl
   export LAKE_CACHE_DIR=$CASE_DIR/cache
@@ -601,14 +605,9 @@ lake_shared_lib() {
 # restores the same outputs from the cache with Lake, recording its links (rule 9)
 shared_trees() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-  mkdir -p "$CASE_DIR/second"
-  cp -a "$RESIDENT_TEST_DIR/${1:-plain}/." "$CASE_DIR/second/"
-  chmod -R u+w "$CASE_DIR/second"
-  if [ -n "${2:-}" ]; then
-    if [ -f "$RESIDENT_TEST_DIR/$2/lakefile.lean" ]; then rm -f "$CASE_DIR/second/lakefile.toml"; fi
-    cp -a "$RESIDENT_TEST_DIR/$2/." "$CASE_DIR/second/"
-  fi
-  chmod -R u+w "$CASE_DIR/second"
+  copy_fixture "$CASE_DIR/second" "${1:-plain}" "${2:-}"
+  # A chmod updates ctime even where the mode already matches
+  if [ -z "${2:-}" ]; then chmod -R u+w "$CASE_DIR/second"; fi
   local_build --
   (cd "$CASE_DIR/second" && local_build --)
   test_exp -s "$(olean W.A "$CASE_DIR/second")"
@@ -1314,6 +1313,20 @@ steps_ownWritesCache() {
   wreused W.A W.B W
 }
 
+# subruns VAR NOUN ITEM...: runs this script once for each ITEM, with VAR set to it, and prints each run's exit; the
+# case fails after the last run where any failed
+subruns() {
+  local var=$1 noun=$2 item rc failed=()
+  shift 2
+  for item in "$@"; do
+    rc=0
+    (cd "$RESIDENT_TEST_DIR" && export "$var=$item" && ./test.sh) || rc=$?
+    echo "residentWatch $CASE $noun $item: exit $rc"
+    if [ "$rc" != 0 ]; then failed+=("$item"); fi
+  done
+  if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: ${noun}s ${failed[*]} failed"; fi
+}
+
 # A package's stamp files (`.lake/build/source.stamps` and `outputs.stamps`), which a module's check reads, trusting a
 # record that matches the current identity of what it describes. A write of either file by another process names every
 # kept module of the package at the next build's start (`by: stat`, the file as its path), so that each check reads the
@@ -1335,19 +1348,12 @@ steps_ownWritesCache() {
 # `--no-build` is a field of the build's configuration, so (a) and (b) keep the results of a `--no-build` build first:
 # after a build without it, every module would be checked (`watch: options`).
 case_stampsWritten() {
-  local s rc failed=()
   if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
     CASE=$CASE.$RESIDENT_WATCH_STEP
     "steps_stampsWritten_$RESIDENT_WATCH_STEP"
     return
   fi
-  for s in a b c d absence readOrder reload symlink directory metadata lock rename noop; do
-    rc=0
-    (cd "$RESIDENT_TEST_DIR" && RESIDENT_WATCH_STEP=$s ./test.sh) || rc=$?
-    echo "residentWatch $CASE step $s: exit $rc"
-    if [ "$rc" != 0 ]; then failed+=("$s"); fi
-  done
-  if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: steps ${failed[*]} failed"; fi
+  subruns RESIDENT_WATCH_STEP step a b c d absence readOrder reload symlink directory metadata lock rename noop
 }
 # stamp FILE OP KEY: `get` (to standard output; fails where KEY has no record), `put` (from standard input) or `del` the
 # record of module KEY in the stamp file FILE, written as another process writes it: a temporary file renamed over
@@ -1667,10 +1673,10 @@ case_hashKeptNoLink() {
     return 0
   fi
   wmod W.A dirty
-  first=$(stat -c '%d %i %s %y %z' "$olean.hash")
+  first=$(file_identity "$olean.hash")
   against_fresh --
   wmod W.A dirty
-  second=$(stat -c '%d %i %s %y %z' "$olean.hash")
+  second=$(file_identity "$olean.hash")
   test_exp "$second" = "$first"
   against_fresh --
   wmod W.A reused
@@ -1795,9 +1801,9 @@ module_paths() {
 # `lake resident status --place`: each file that Lake's path functions give for the natives package's modules,
 # libraries and executable, with its owner, and one path of each class that names nothing; for the classes that rule 4
 # gives by where Lake writes a file, each path that Lake writes, with its class: the workspace's build lock
-# (`Build/Run.lean:1195`), its records and their temporary files (`Build/Context.lean:217`, `Build/Run.lean:487`,
+# (`buildLockFile`), its records and their temporary files (`Build/Context.lean:217`, `Build/Run.lean:487`,
 # `Build/ModuleTimes.lean:52, 378`), and the package's stamp files with their locks and temporary files
-# (`Config/Module.lean:159-171`, `Build/StampStore.lean:197, 349`).
+# (`Config/Module.lean:159-171`, `writeStampFile`, `writeStampChanges`).
 case_statusPlace() {
   status_place_default
   restart_process
@@ -1887,15 +1893,9 @@ status_place_default() {
 # `events-runc.*` and `inotify-limits-runc.txt` under runc, where the filler files that made the queue overflow are
 # cut and the IN_Q_OVERFLOW event kept. The `record-*.jsonl` fixtures are written by hand.
 case_placeFixtures() {
-  local kind=${RESIDENT_WATCH_PLACE_KIND:-} rc failed=() CHECK_GLOB_FIXTURE=1
+  local kind=${RESIDENT_WATCH_PLACE_KIND:-} CHECK_GLOB_FIXTURE=1
   if [ -z "$kind" ]; then
-    for kind in inventory anonymous hidden; do
-      rc=0
-      (cd "$RESIDENT_TEST_DIR" && RESIDENT_WATCH_PLACE_KIND=$kind ./test.sh) || rc=$?
-      echo "residentWatch $CASE fixture $kind: exit $rc"
-      if [ "$rc" != 0 ]; then failed+=("$kind"); fi
-    done
-    if [ ${#failed[@]} -gt 0 ]; then fail "$CASE: fixtures ${failed[*]} failed"; fi
+    subruns RESIDENT_WATCH_PLACE_KIND fixture inventory anonymous hidden
     return
   fi
   CASE=$CASE.$kind
@@ -2956,9 +2956,7 @@ case_cpAlCopy() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter plain
   warm --
-  mkdir -p "$CASE_DIR/second"
-  cp -a "$RESIDENT_TEST_DIR/plain/." "$CASE_DIR/second/"
-  chmod -R u+w "$CASE_DIR/second"
+  copy_fixture "$CASE_DIR/second" plain
   cp -al .lake "$CASE_DIR/second/.lake"
   in_second local_build --
   restart_process
@@ -3005,9 +3003,7 @@ case_linkRecordRevived() {
   wb0 --
   against_fresh --
   wmod W.A dirty linked
-  mkdir -p "$CASE_DIR/third"
-  cp -a "$RESIDENT_TEST_DIR/plain/." "$CASE_DIR/third/"
-  chmod -R u+w "$CASE_DIR/third"
+  copy_fixture "$CASE_DIR/third" plain
   (cd "$CASE_DIR/third" && local_build --)
   restart_process
   wb0 --
@@ -3332,12 +3328,7 @@ EOF
   printf 'go\n' > "$CASE_DIR/cc-gate"
   wait "$pid" || { cat "$CASE_DIR/cc.out"; fail "$CASE: the C object build failed"; }
   expect_local "$pid" off
-  mkdir -p "$CASE_DIR/third"
-  cp -a "$RESIDENT_TEST_DIR/plain/." "$CASE_DIR/third/"
-  chmod -R u+w "$CASE_DIR/third"
-  rm -f "$CASE_DIR/third/lakefile.toml"
-  cp -a "$RESIDENT_TEST_DIR/carry/." "$CASE_DIR/third/"
-  chmod -R u+w "$CASE_DIR/third"
+  copy_fixture "$CASE_DIR/third" plain carry
   (cd "$CASE_DIR/third" && local_build --)
   carry_check W.A=linked
 }
