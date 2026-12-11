@@ -2,8 +2,9 @@
 `IO.Process.spawn` goes through `posix_spawn` on Unix (previously `fork` + `exec`). These checks pin down the
 semantics the two implementations must agree on: inherited and private environments with `set`/`unset`
 entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH` (or of the C
-library's default path where the child has none), including an entry too long to search, a script without a `#!`
-line, and the failure of a command that cannot be executed.
+library's default path where the child has none), including an entry too long to search, the error where no entry
+runs and an entry relative to the child's `cwd`, a script without a `#!` line, and the failure of a command that
+cannot be executed.
 -/
 
 def run (args : IO.Process.SpawnArgs) : IO String := do
@@ -118,6 +119,42 @@ def overlongEntryTest : IO String := do
 
 /-- info: "ran" -/
 #guard_msgs in #eval overlongEntryTest
+
+/-- The first line of the error of a spawn that cannot start, or `started`. -/
+def spawnError (args : IO.Process.SpawnArgs) : IO String := do
+  try
+    discard <| IO.Process.output args
+    return "started"
+  catch e =>
+    return ((toString e).splitOn "\n").head!
+
+/-- Where no entry of the child's `PATH` runs the command and none denies access, glibc's `execvp` reports the last
+entry's error, here `ENOTDIR` for an entry that is a regular file, and Apple's reports `ENOENT` (Unix only). -/
+def notDirEntryTest : IO String := do
+  if System.Platform.isWindows then return "ok"
+  IO.FS.withTempDir fun dir => do
+    IO.FS.writeFile (dir / "file") ""
+    let name := s!"lean-spawn-absent-{← IO.Process.getPID}-{← IO.rand 0 1000000000}"
+    let err ← spawnError { cmd := name, env := #[("PATH", some (dir / "file").toString)] }
+    let want := if System.Platform.isOSX then "no such file or directory (error code: 2)"
+      else "inappropriate type (error code: 20, not a directory)"
+    return if err == want then "ok" else err
+
+/-- info: "ok" -/
+#guard_msgs in #eval notDirEntryTest
+
+/-- A relative entry of the child's `PATH` is searched from the child's `cwd`: a file there that may not be run gives
+`EACCES`, also where the parent's directory has no such file (Unix only). -/
+def cwdAccessTest : IO String := do
+  if System.Platform.isWindows then return "ok"
+  IO.FS.withTempDir fun dir => do
+    let name := s!"lean-spawn-not-executable-{← IO.Process.getPID}-{← IO.rand 0 1000000000}"
+    IO.FS.writeFile (dir / name) "#!/bin/sh\necho ran\n"
+    let err ← spawnError { cmd := name, cwd := some dir, env := #[("PATH", some ".")] }
+    return if err == "permission denied (error code: 13)" then "ok" else err
+
+/-- info: "ok" -/
+#guard_msgs in #eval cwdAccessTest
 
 /-- An executable file without a `#!` line runs through `/bin/sh`, as with `execvp` (Unix only). -/
 def noShebangTest : IO String := do
