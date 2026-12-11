@@ -17,6 +17,7 @@ public import Lake.Build.RemoteCache
 public import Lake.Build.Claim
 import Lake.Util.BuildSlots
 import Lean.Util.ModuleUsage.Basic
+import Lake.Util.Sha256
 
 /-! # Common Build Tools
 This file defines general utilities that abstract common
@@ -764,6 +765,24 @@ public def Cache.saveArtifactIfMatches
   let path := if useLocalFile || !cached then file else cacheFile
   return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
 
+public def RemoteExec.RecordOutput.matchesBytes (out : RemoteExec.RecordOutput) (bytes : ByteArray) : Bool :=
+  bytes.size == out.digest.size && (sha256Bytes bytes).hex == out.digest.hash
+
+/-- Records a fetched blob's Lake hash, and saves its bytes if a cache is writable. -/
+public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.RecordOutput)
+    (file : FilePath) (descr : ArtifactDescr) (writeHash := true) : JobM Bool := do
+  let bytes ← IO.FS.readBinFile file
+  unless out.matchesBytes bytes && Hash.ofByteArray bytes == descr.hash do return false
+  let some mode ← ModuleUsage.fileMode file | return false
+  unless (mode &&& 0o111 != 0) == out.executable do return false
+  if let some cache := cache? then
+    let r := {read := true, write := false, execution := out.executable}
+    cacheIO <| setAccessRightsIfChanged file ⟨r, r, r⟩
+    if ← cache.insertEntry descr file bytes false then
+      cacheIO <| setAccessRightsIfChanged (cache.artifactDir / descr.relPath) ⟨r, r, r⟩
+  if writeHash then writeFileHash file descr.hash
+  return true
+
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
 saves its hash in its `.hash` file. A file with other bytes under the artifact's name in the cache
@@ -861,7 +880,8 @@ nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
     try
-      let localOut := if remoteRead || out.service?.isNone then out else CacheOutput.ofData out.data
+      let localOut := if remoteRead || out.service?.isNone then out else
+        CacheOutput.ofData out.data out.remote?
       let arts ← resolveOutputs localOut
       let hit : CacheHit α :=
         {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache}
@@ -908,7 +928,7 @@ exists.
     if data.depHash == inputHash then
       if let some out := data.outputs? then
         try
-          let arts ← resolveOutputs (.ofData out)
+          let arts ← resolveOutputs (CacheOutput.ofData out data.remote?)
           if (← pkg.isArtifactCacheWritable) then
             let act := (← getLakeCache).writeOutputs pkg.cacheScope inputHash out
               (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive) (overwrite := false)
@@ -942,6 +962,7 @@ public def resolveArtifact
   (descr : ArtifactDescr)
   (service? : Option CacheServiceName) (scope? : Option CacheServiceScope) (exe := false)
   (sha256? : Option Sha256Map := none)
+  (held? : Option RemoteExec.RecordOutput := none)
 : JobM Artifact := do
   let ws ← getWorkspace
   let path := ws.lakeCache.artifactDir / descr.relPath
@@ -949,6 +970,9 @@ public def resolveArtifact
   | .ok mtime =>
     return {descr, path, mtime}
   | .error (.noFileOrDirectory ..) => withLogErrorPos do
+    if let some held := held? then
+      if ws.lakeEnv.remoteExec?.isSome then
+        return {descr, path, mtime := 0, held? := some held}
     -- we redownload artifacts on any error
     if let some serviceName := service? then
       if let some service := ws.findCacheService? serviceName.toString then
@@ -1070,6 +1094,7 @@ With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.
 public def restoreArtifact
   (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
 : JobM Artifact := do
+  if art.held?.isSome then return art.useLocalFile file
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
@@ -1527,6 +1552,7 @@ public def Internal.buildLeanO
   (weakArgs traceArgs : Array String := #[])
   (leanIncludeDir? : Option (FilePath × BuildTrace) := none)
   (srcName? : Option FilePath := none)
+  (fetchSource : JobM Unit := pure ())
 : SpawnM (Job FilePath) := do
   let lean ← getLeanInstall
   let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
@@ -1534,6 +1560,7 @@ public def Internal.buildLeanO
     Internal.addLeanOTrace traceArgs leanIncludeDir?
     addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
     let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+      fetchSource
       Internal.compileLeanO oFile srcFile args srcName?
     return art.path
 

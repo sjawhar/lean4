@@ -48,6 +48,23 @@ public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array Art
     descrs := descrs.push hash
   return descrs
 
+/-- A descriptor selected by the output's extension. -/
+public def ModuleOutputDescrs.find? (self : ModuleOutputDescrs) : String → Option ArtifactDescr
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "usepack" => self.usepack?
+  | "usage" => self.usage?
+  | "resolved" => self.resolved?
+  | "usekey" => self.usekey?
+  | _ => none
+
 public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Json := Id.run do
   let mut obj : JsonObject := {}
   obj := obj.insert "m" self.isModule
@@ -132,6 +149,8 @@ public structure ModuleOutputArtifacts where
   Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
   -/
   untraced : Bool := false
+  /-- The service record selected together with these outputs, not a later read of their trace. -/
+  remote? : Option RemoteExec.Record := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -150,6 +169,23 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   resolved? := arts.resolved?.map (·.descr)
   usekey? := arts.usekey?.map (·.descr)
   keptFrom? := arts.keptFrom?
+
+/-- An artifact selected by the output's extension. -/
+public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String → Option Artifact
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "usepack" => self.usepack?
+  | "usage" => self.usage?
+  | "resolved" => self.resolved?
+  | "usekey" => self.usekey?
+  | _ => none
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see
