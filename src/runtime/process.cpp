@@ -25,13 +25,11 @@ Author: Jared Roesch
 #include <sys/wait.h>
 #include <spawn.h>
 #include <dlfcn.h>
+#ifndef __APPLE__
 #include <paths.h>
+#endif
 #include <signal.h>
 #include <limits.h> // NOLINT
-#ifdef __APPLE__
-#include <sys/param.h>
-#include <sys/stat.h>
-#endif
 #endif
 
 #ifdef __linux
@@ -502,29 +500,22 @@ static obj_res mk_child(optional<pipe> const & stdin_pipe, optional<pipe> const 
     return lean_io_result_mk_ok(r.steal());
 }
 
+#ifndef __APPLE__
 /* The directories `execvp` searches where the environment has no `PATH`: the C library's default. */
 static std::string default_search_path() {
-#ifdef __APPLE__
-    return _PATH_DEFPATH;
-#else
     std::string path(confstr(_CS_PATH, nullptr, 0), '\0');
     if (!path.empty()) {
         confstr(_CS_PATH, &path[0], path.size());
         path.pop_back();  // the terminating NUL
     }
     return path;
-#endif
 }
 
 /* `posix_spawn` of `/bin/sh file args...`, as `execvp` runs a file in no executable format. */
 static int spawn_shell(pid_t * pid, char const * file, posix_spawn_file_actions_t const * fa,
                        posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
     buffer<char *> sh_argv;
-#ifdef __APPLE__
-    sh_argv.push_back(argv[0]);  // Libc gen/FreeBSD/exec.c, execvPe: the shell's `argv[0]` is the command's
-#else
     sh_argv.push_back(const_cast<char *>(_PATH_BSHELL));  // glibc posix/execvpe.c, maybe_script_execute
-#endif
     sh_argv.push_back(const_cast<char *>(file));
     for (size_t i = 1; i < argv.size(); i++) sh_argv.push_back(argv[i]);
     return posix_spawn(pid, _PATH_BSHELL, fa, attr, sh_argv.data(), envp);
@@ -537,46 +528,12 @@ static int spawn_file(pid_t * pid, char const * file, posix_spawn_file_actions_t
     return rc == ENOEXEC ? spawn_shell(pid, file, fa, attr, argv, envp) : rc;
 }
 
-/* `execvp`'s search of the directories of `path` for `file`, with `posix_spawn` for its `execve`, in a child that
-   first changes to `cwd` if it is not null. */
-static int spawn_search(pid_t * pid, char const * file, char const * path, [[maybe_unused]] char const * cwd,
-                        posix_spawn_file_actions_t const * fa, posix_spawnattr_t const * attr, buffer<char *> & argv,
-                        char * const * envp) {
+/* `execvp`'s search of the directories of `path` for `file`, with `posix_spawn` for its `execve`. */
+static int spawn_search(pid_t * pid, char const * file, char const * path, posix_spawn_file_actions_t const * fa,
+                        posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
     if (!*file) return ENOENT;
     bool eacces = false;
     std::string candidate;
-#ifdef __APPLE__
-    // Libc gen/FreeBSD/exec.c, execvPe
-    // Its `stat` runs where the child looks for a candidate: under `cwd`, opened here once. Where `cwd` does not open,
-    // `fstatat` of a relative candidate fails and the search goes on as for a failed `stat`; the child's `chdir` to
-    // such a `cwd` fails too, unless it is searchable but not readable.
-    struct dir_fd { int fd; ~dir_fd() { if (fd >= 0) close(fd); } };
-    dir_fd dir{cwd ? open(cwd, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : AT_FDCWD};
-    size_t ln = strlen(file);
-    for (char const * p = path; p;) {
-        char const * end = strchr(p, ':');
-        if (!end) end = p + strlen(p);
-        if (p == end) candidate = "."; else candidate.assign(p, end);
-        p = *end ? end + 1 : nullptr;
-        if (candidate.size() + ln + 2 > MAXPATHLEN) continue;
-        candidate += '/';
-        candidate += file;
-        int rc = posix_spawn(pid, candidate.c_str(), fa, attr, argv.data(), envp);
-        switch (rc) {
-        case 0: return 0;
-        case ENOEXEC: return spawn_shell(pid, candidate.c_str(), fa, attr, argv, envp);
-        case ELOOP: case ENAMETOOLONG: case ENOENT: case ENOTDIR: break;
-        case E2BIG: case ENOMEM: case ETXTBSY: return rc;
-        default: {
-            struct stat st;
-            if (fstatat(dir.fd, candidate.c_str(), &st, 0) != 0) break;
-            if (rc != EACCES) return rc;
-            eacces = true;
-        }
-        }
-    }
-    return eacces ? EACCES : ENOENT;
-#else
     // glibc posix/execvpe.c, __execvpe_common
     if (strnlen(file, NAME_MAX + 1) > NAME_MAX) return ENAMETOOLONG;
     size_t path_len = strnlen(path, PATH_MAX - 1) + 1;
@@ -601,13 +558,11 @@ static int spawn_search(pid_t * pid, char const * file, char const * path, [[may
         if (!*end++) break;
     }
     return eacces ? EACCES : last;
-#endif
 }
 
-/* Starts `argv[0]` as `execvp` would in a child with the environment `envp` that first changes to `cwd`, if not
-   null. */
+/* Starts `argv[0]` as `execvp` would in a child with the environment `envp`. */
 static int spawn_command(pid_t * pid, posix_spawn_file_actions_t const * fa, posix_spawnattr_t const * attr,
-                         buffer<char *> & argv, buffer<char *> & envp, char const * cwd) {
+                         buffer<char *> & argv, buffer<char *> & envp) {
     char const * file = argv[0];
     if (strchr(file, '/')) return spawn_file(pid, file, fa, attr, argv, envp.data());
     char const * path = nullptr;
@@ -620,8 +575,9 @@ static int spawn_command(pid_t * pid, posix_spawn_file_actions_t const * fa, pos
         if (rc != ENOEXEC) return rc;
     }
     std::string search = path ? std::string(path) : default_search_path();
-    return spawn_search(pid, file, search.c_str(), cwd, fa, attr, argv, envp.data());
+    return spawn_search(pid, file, search.c_str(), fa, attr, argv, envp.data());
 }
+#endif
 
 /*
 Spawn with `posix_spawn` (glibc: `clone(CLONE_VM|CLONE_VFORK)`) instead of `fork`.
@@ -662,7 +618,12 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
     if (do_setsid) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
 
     pid_t pid = 0;
-    int rc = spawn_command(&pid, &fa, &attr, pargs, penv, cwd ? cwd.get()->data() : nullptr);
+#ifdef __APPLE__
+    // searches the parent's `PATH`, not `penv`'s, and runs no `/bin/sh` for a file in no executable format
+    int rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
+#else
+    int rc = spawn_command(&pid, &fa, &attr, pargs, penv);
+#endif
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     free_strv(penv);
