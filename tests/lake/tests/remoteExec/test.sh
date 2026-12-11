@@ -257,13 +257,16 @@ done
 
 # The bridge that carries a build's actions says its own `hello`, after the decision and the wait for
 # the workspace build lock; when the service no longer answers by then, no request is sent and nothing
-# is recorded. With `LAKE_REMOTE_EXEC_FALLBACK=fail` every module fails, the end-of-build line says
-# `unreachable`, and Lake exits with code 75, as every failure is the service's.
+# is recorded. With `LAKE_REMOTE_EXEC_FALLBACK=fail` every module fails once a new `hello` (on a bridge of
+# its own) finds the service gone too, the end-of-build line says `unreachable`, and Lake exits with code
+# 75, as every failure is the service's. The `hello`s: the decision's, the build bridge's, and the new one
+# that Rx.A and Rx.M share, or one each when one of them starts only after the other's has answered.
 runs=$(count_method run)
 (cd "$WORK/later" && FAKE_UNREACHABLE_LATER="$WORK/later.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "build service at grpc://fake:1 did not answer: fake: unreachable" build Rx)
 match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" "$WORK/later/produced.out"
-test_cmd_eq 2 grep -c hello "$WORK/later.state"
+hellos=$(grep -c hello "$WORK/later.state")
+test_exp "$hellos" -ge 3 -a "$hellos" -le 4
 test_cmd_eq "$runs" count_method run
 test_exp ! -e "$WORK/later/.lake/build/lib/lean/Rx/A.olean"
 # With the default fallback (`local`), the same build compiles every module on this machine.
@@ -282,38 +285,12 @@ test_cmd_eq "$runs" count_method run
 test_exp ! -e "$WORK/later2/.lake/build/lib/lean/Rx/A.olean"
 
 # An UNAVAILABLE answer to a request means the service did not answer: the line says `unreachable`.
-# With `fail`, the module fails, and Lake exits with code 75.
+# With `fail`, the module fails once its request, sent again after a new `hello` found the service, is
+# not answered either, and Lake exits with code 75 (the `session` group's F3 counts the requests).
 rm -rf "$WORK/timeout/.lake"
 (cd "$WORK/timeout" && FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "the build service's run of Rx.B failed" build Rx)
 match_text "lake: remote: unreachable; 2 cached (0 from manifest), 0 executed, 0 local;" "$WORK/timeout/produced.out"
-
-# After an UNAVAILABLE answer, a module whose job starts later sends no request and, with `fail`, fails at
-# once, and its error names the service. Rq.N waits for a local target, `slow`, that ends once the test
-# sees Lake's report of Rx.B's failure, which Lake prints only after it has noted the answer. `slow` runs
-# on a thread of its own, so that its wait holds no build worker. Rx.A and Rx.B are the only runs: Rx.M,
-# which Rq.N imports, starts after `slow` too.
-mkdir -p "$WORK/unavail-later/Rq"; cp -r Rx.lean Rx "$WORK/unavail-later/"
-printf 'import Lake\nopen Lake DSL\npackage rz\ntarget slow : Unit := Job.async (prio := .dedicated) do\n  let go : System.FilePath := ⟨(← IO.getEnv "UNAVAIL_GO").getD ""⟩\n  for _ in [0:1200] do\n    if ← go.pathExists then break\n    IO.sleep 100\nlean_lib Rx\nlean_lib Rq where\n  extraDepTargets := #[`slow]\n' > "$WORK/unavail-later/lakefile.lean"
-printf 'import Rx.M\n\n/-! A module whose build starts after a slow local target. -/\n\ndef n := m + 1\n' > "$WORK/unavail-later/Rq/N.lean"
-runs=$(count_method run)
-(
-  cd "$WORK/unavail-later"
-  echo '$' lake build Rx.B Rq.N
-  UNAVAIL_GO="$WORK/unavail-later.go" FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC_FALLBACK=fail \
-    LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build Rx.B Rq.N > produced.out 2>&1 & lake_pid=$!
-  for _ in $(seq 1 1200); do
-    { grep -qF "the build service's run of Rx.B failed" produced.out || dead "$lake_pid"; } && break
-    sleep 0.1
-  done
-  touch "$WORK/unavail-later.go"
-  rc=0; wait "$lake_pid" || rc=$?
-  cat produced.out
-  test_exp "$rc" = 75
-  match_text "the build service's run of Rx.B failed" produced.out
-  match_text "error: build service at grpc://fake:1 did not answer: Rx.B: the service did not answer" produced.out
-)
-test_cmd_eq "$((runs + 2))" count_method run
 
 # With `fail`, a service that does not answer fails the build with exit code 75, and the line says so.
 (cd "$WORK/unreach" && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
@@ -709,7 +686,7 @@ run_rows() {
   done
 }
 
-ALL_GROUPS="base lines timeout probe native digests"
+ALL_GROUPS="base lines timeout probe native digests session"
 selected=${REMOTE_EXEC_CASES:-$ALL_GROUPS}
 failed=0
 for g in ${selected//,/ }; do

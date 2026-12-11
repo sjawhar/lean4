@@ -2281,19 +2281,19 @@ again or sent by path (`runRetryingLost`). A request that answers `UNAVAILABLE`,
 leaves through `remoteUnavailable`. The service's result counts once, when it is the
 module's: before Lean's output fails the module (a compile that failed on the service was executed
 there), once the outputs are here, or before `materialize` fails for another reason; not when the
-fallback is about to compile the module instead. Each step sets the line the module writes if it
-fails there (`outcome`).
+fallback is about to compile the module instead, or the module sends its request again
+(`retryWhileUnavailable`). Each step sets the line the module writes if it fails there (`outcome`).
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM RemoteBuild := do
+    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s) with
     | .ok r => pure r
-    | .error e => e.leave s outcome why pos
+    | .error e => e.leave s outcome attempt pos
   let result ← match r with
     | .ok r => pure r
-    | .error e => leaveRunError s outcome why pos runEpoch mod.name.toString recordRemoteModule e
+    | .error e => leaveRunError s outcome attempt pos runEpoch mod.name.toString recordRemoteModule e
   let locMap := mod.remoteOutputFiles
   let found ← result.outputs.mapM fun o =>
     match locMap.find? (·.1 == o.rel) with
@@ -2316,7 +2316,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     throw e
   -- From here on, a failure is the module's with the run's fields
   outcome.set (run.asError "materialize")
-  materializeOrLeave s outcome why pos mod.name.toString recordRemoteModule result.cached
+  materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
     (found.map fun (_, d, p, x) => (d, p, x))
   outcome.set (run.asError "source-changed")
   mod.checkSourceUnchanged presetup
@@ -2376,8 +2376,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     line.outcome.set (.error "no-build")
   else if !(← useService s line.outcome) then
     return none
-  let some b ← retryWhileUnavailable s line.outcome fun why =>
-      buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why)
+  let some b ← retryWhileUnavailable s line.outcome fun attempt =>
+      buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome attempt)
         (remote? := (some ·.record)) (finalTrace := (·.depTrace))
     | return none
   line.outcome.set b.outcome

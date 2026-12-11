@@ -689,7 +689,7 @@ The service does not answer when its `hello` finds it unreachable, or when a req
 | --- | --- |
 | `local` (the default) | Lake builds the module on this machine and publishes nothing. Until the service answers again, each later module also builds here, at once and with no request. |
 | `wait` | Lake builds nothing on this machine. It asks the service again after 1, 2, 4 … 30 s. When its first new try fails, and then once a minute, it prints `waiting for the build service at <endpoint> since <time>` (in UTC) on standard error. |
-| `fail` | The module fails with the code `UNAVAILABLE`. The build exits with code 75 when each of its failures is of this kind or a toolchain mismatch (below). |
+| `fail` | Lake builds nothing on this machine. When a request of the module is not answered, Lake waits 1 s and says `hello` again on a bridge of its own, so the requests in flight go on, and if the service answers, it sends the request once more. A module that starts after the service did not answer says that `hello` first. Modules that need a `hello` at the same time share one. The module fails with the code `UNAVAILABLE` when the `hello` finds the service not answering, or when the second request is not answered either, so Lake sends each request at most twice. The build exits with code 75 when each of its failures is of this kind or a toolchain mismatch (below). |
 
 Under `local`, Lake asks the service again with a `hello` on a bridge of its own: 1 s after the failure, then 2, 4, 8 and 16 s after the answer to the one before, and then every 30 s. A module that is ready to build does not wait for these `hello` requests. When the service answers:
 

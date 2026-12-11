@@ -128,6 +128,8 @@ check("and one line for the hello's answer, right after it, with its time",
       and before_first <= answers[0]["t"] <= time.time(), json.dumps(answers))
 check("every request line has the time it came, `t`",
       all(isinstance(x.get("t"), float) and before_first <= x["t"] <= time.time() for x in requests), json.dumps(requests))
+check("every line, the hello's answer included, names the fake that got the request, `pid`",
+      all(x.get("pid") == b.p.pid for x in log), json.dumps(log))
 actions = [json.loads(l) for l in open(os.path.join(work, "fake.log.actions"))]
 check("FAKE_LOG.actions holds one line per run", len(actions) == 2, str(len(actions)))
 check("an action names no local path", work not in json.dumps(actions), json.dumps(actions))
@@ -238,6 +240,25 @@ for var, code in (("FAKE_TIMEOUT_TARGET", "TIMEOUT"), ("FAKE_UNAVAILABLE_TARGET"
     t2 = b10.call("run", req)
     check("and another target runs", t2.get("result", {}).get("exitCode") == 0, json.dumps(t2))
     b10.close()
+
+# --- A simulated upload-timeout reply: no upload or deadline is exercised by this fake. After a delay, the first run
+# returns the bridge's UNAVAILABLE message; a later run, in any fake on the same CAS, answers as usual.
+bs = Bridge(FAKE_UPLOAD_TIMEOUT_REPLY_ONCE="selftest-stall:1")
+result(bs.call("hello", {"protocol": 1}))
+t0 = time.monotonic()
+s1 = bs.call("run", dict(req, target="selftest-stall"))
+waited = time.monotonic() - t0
+check("FAKE_UPLOAD_TIMEOUT_REPLY_ONCE returns the simulated reply after its delay",
+      s1.get("error", {}).get("code") == "UNAVAILABLE" and waited >= 1
+      and s1["error"].get("message") == "uploading the action's inputs: the wait's bound ran out: the service did not "
+                                        "answer within 1s: context deadline exceeded", f"{json.dumps(s1)} after {waited:.2f} s")
+bs.close()
+bs2 = Bridge(FAKE_UPLOAD_TIMEOUT_REPLY_ONCE="selftest-stall:1")
+result(bs2.call("hello", {"protocol": 1}))
+s2 = bs2.call("run", dict(req, target="selftest-stall"))
+check("and a later run of the target, by another fake on the same CAS, answers as usual",
+      s2.get("result", {}).get("exitCode") == 0, json.dumps(s2))
+bs2.close()
 
 # --- FAKE_UNREACHABLE_LATER: the first connection's hello is reachable, every later one is not
 later = os.path.join(work, "later.state")
