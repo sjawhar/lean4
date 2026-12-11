@@ -15,8 +15,9 @@
 # status reply's `watch` and `named`, `lake resident status --place`) is recorded (`WATCH-FAIL:` lines) and fails the
 # case at its end, so that a run shows each of a case's watch assertions and that the rest of the case ran. At the first
 # such failure on a build, the case prints that build's state and that of the previous build of its process
-# (`show_failed_build`). The run prints once, at its start, the runner's inotify limits and the inotify instances that
-# the user holds (`inotify:`).
+# (`show_failed_build`), and for a build that started a new process after an earlier resident build of the case, what
+# shows why that build's process ended (`show_ended`). The run prints once, at its start, the runner's inotify limits
+# and the inotify instances that the user holds (`inotify:`).
 #
 # With LAKE_RESIDENT=0 (the run with the process off) every build runs with the process off: each line gives
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
@@ -120,6 +121,10 @@ WFAILS=()
 WOBJ='{}'
 # The watch log object of each build that `wobj` read, by client pid; the builds whose state a failure printed
 declare -A WOBJS=() SHOWN=()
+# What `keep_builder` kept of each resident build, by client pid: its process's record, the state of its workspace's
+# configuration files, and the client of the case's resident build before it; LAST_BUILD is the last such client
+declare -A RECS=() CONFIGS=() BEFORE=()
+LAST_BUILD=
 declare -A BGS=()
 track_bg() {
   local started
@@ -414,9 +419,86 @@ prev_build() {
       else $l[$i].builderPid as $b | [$l[:$i][] | select(.builderPid == $b)] | last | .clientPid // empty end' \
     "$RLOG" 2>/dev/null || true
 }
+# config_state DIR: the files of the workspace DIR whose change ends its process (`Server.watchedFiles`), each one that
+# exists as a line `<name> <device> <inode> <size> <modification time> <change time>`
+config_state() {
+  (cd "$1" && stat -L -c '%n %d %i %s %y %z' lakefile.lean lakefile.toml lake-manifest.json lean-toolchain) \
+    2>/dev/null || true
+}
+# keep_builder: where a resident process ran the last build (client RB_PID), keeps what `show_ended` reads if a later
+# build of the case starts a new process: the process's record and the state of its workspace's configuration files,
+# as they are just after the build
+keep_builder() {
+  local b rec
+  # A local build's line names the client itself as its builder
+  if [ "$(rfield "$RB_PID" handled)" != resident ]; then return 0; fi
+  b=$(builder_of "$RB_PID")
+  BEFORE[$RB_PID]=$LAST_BUILD
+  LAST_BUILD=$RB_PID
+  rec=$(resident_record "$b") || return 0
+  RECS[$RB_PID]=$(cat "$rec" 2>/dev/null) || return 0
+  CONFIGS[$RB_PID]=$(config_state "$(jq -r '.workspace' <<<"${RECS[$RB_PID]}" 2>/dev/null)")
+}
+# show_ended PID: client PID's build started a new process. Where the case has a resident build before it, prints what
+# shows why that build's process ended: that build's state (`show_build`), whether its process runs, its exit status
+# file (a process that ends itself leaves none), each file of its Lake build and of its workspace's configuration that
+# is not as `keep_builder` kept it (S2 ends a process at such a change), and its key and memory reading beside the new
+# process's
+show_ended() {
+  local p=$1 old=${BEFORE[$1]-$LAST_BUILD} b rec new id state
+  if [ -z "$old" ] || [ "$old" = "$p" ]; then return 0; fi
+  b=$(builder_of "$old") rec=${RECS[$old]:-}
+  echo "--- client $p's build started a new process; the case's resident build before it: client $old's, in process $b"
+  show_build "$old" "${WOBJS[$old]:-}"
+  if [ -z "$rec" ]; then
+    echo "process $b: no record of it was there to keep after client $old's build"
+    return 0
+  fi
+  id=$(jq -r '.id' <<<"$rec")
+  if proc_alive "$b" "$(jq -r '.startTime' <<<"$rec")"; then state=runs; else state='has ended'; fi
+  echo "process $b $state; its exit status file $LAKE_RESIDENT_DIR/$id.exit:" \
+    "$(cat "$LAKE_RESIDENT_DIR/$id.exit" 2>/dev/null || echo none)"
+  new=${RECS[$p]:-}
+  if [ -z "$new" ]; then new=$(cat "$(resident_record "$(builder_of "$p")")" 2>/dev/null); fi
+  "$PYTHON" -c 'import json, os, sys
+b, old, nb, new = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4] or "{}")
+names = ("dev", "ino", "size", "mtime", "ctime")
+show = lambda v: " ".join("%s %s" % nv for nv in zip(names, v))
+files, lines = old.get("lakeBuild") or [], []
+for f in files:
+    was = [f.get(n) for n in names]
+    try:
+        s = os.stat(f["path"])
+    except OSError as e:
+        lines.append("  %s: %s; its record: %s" % (f["path"], e.strerror, show(was)))
+        continue
+    now = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+    if now != was:
+        differs = ", ".join(n for n, x, y in zip(names, was, now) if x != y)
+        lines.append("  %s: %s differs; its record: %s; now: %s, links %d"
+                     % (f["path"], differs, show(was), show(now), s.st_nlink))
+print("process %s: of the %d files of its Lake build, %d are not as its record gives them%s"
+      % (b, len(files), len(lines), " (S2 ends a process whose Lake build changes):" if lines else ""))
+for line in lines:
+    print(line)
+key = lambda r: "keyHash %s, memory %s" % (r.get("keyHash"), json.dumps(r.get("memory")))
+print("process %s: %s" % (b, key(old)))
+same = "the same key" if new.get("keyHash") == old.get("keyHash") else "another key"
+print("process %s, the new one: %s" % (nb, "%s (%s)" % (key(new), same) if new else "no record"))' \
+    "$b" "$rec" "$(builder_of "$p")" "$new"
+  state=$(config_state "$(jq -r '.workspace' <<<"$rec")")
+  if [ "$state" = "${CONFIGS[$old]:-}" ]; then
+    echo "process $b: its workspace's configuration files are as they were after client $old's build:"
+  else
+    echo "process $b: its workspace's configuration files after client $old's build:"
+    printf '%s\n' "${CONFIGS[$old]:-}"
+    echo "and now:"
+  fi
+  printf '%s\n' "$state"
+}
 # show_failed_build: once for each build that a watch assertion fails on (client RB_PID), the state of the previous
 # build of its process, where the client log has one, and its own (`show_build`): what started each build, a fallback's
-# reason as `watch`, a new process or a reload
+# reason as `watch`, a new process or a reload; and for a build that started a new process, `show_ended`
 show_failed_build() {
   local p=${RB_PID:-} prev
   if [ -z "$p" ] || [ -n "${SHOWN[$p]:-}" ]; then return 0; fi
@@ -425,6 +507,8 @@ show_failed_build() {
   echo "--- the build of client $p, which a watch assertion fails on; the previous build of its process: ${prev:-none}"
   if [ -n "$prev" ]; then show_build "$prev" "${WOBJS[$prev]:-}"; fi
   show_build "$p" "${WOBJS[$p]:-}"
+  # A report only: no failure in it ends the case
+  if [ "$(rfield "$p" newProcess)" = true ]; then show_ended "$p" || true; fi
 }
 
 # --- The watch log ---
@@ -434,6 +518,8 @@ show_failed_build() {
 wobj() {
   resident_on || return 0
   if [ "${WOBJ_FOR:-}" != "$RB_PID" ]; then
+    # Kept for a failure's report only: no failure in it ends the case
+    keep_builder || true
     settle
     WOBJ=
     if [ -f "$LAKE_RESIDENT_WATCH_LOG" ]; then
@@ -1994,17 +2080,24 @@ service_on() {
   SERVICE=1
   SYSROOT=$("$LAKE" env printenv LEAN_SYSROOT)
 }
-# lake_beside_lean DIR: DIR becomes a toolchain holding the test's Lake beside Lean, as remoteExec/test.sh:155-168's
-# `toolchain` makes it, and LAKE its Lake. Lean loads Lake's shared library as a plugin wherever it loads a plugin of
-# the workspace, and a service request names that library only under the sysroot, which the test's own Lake's is not.
+# lake_beside_lean DIR: DIR becomes a toolchain holding the test's Lake beside Lean, as remoteExec/test.sh's `toolchain`
+# makes it, and LAKE its Lake. Lean loads Lake's shared library as a plugin wherever it loads a plugin of the
+# workspace, and a service request names that library only under the sysroot, which the test's own Lake's is not.
+# Its `bin/lake` is a copy, never a hard link, and the helper fails where the test runner's own `lake`, read before it
+# changes anything, is not the same file after the copy, as `toolchain` does: a link moves that file's change time,
+# which ends each resident Lake process of a test that runs at the same time.
 lake_beside_lean() {
-  local sysroot f
+  local sysroot f lake id='device %d, inode %i, links %h, changed %z' before after
+  lake=$(command -v "$LAKE")
+  before=$(stat -L -c "$id" -- "$lake")
   sysroot=$(lean --print-prefix)
   mkdir -p "$1/bin"
   for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
   for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
-  f=$(command -v "$LAKE")
-  ln "$f" "$1/bin/lake" 2> /dev/null || cp "$f" "$1/bin/lake"
+  cp "$lake" "$1/bin/lake"
+  after=$(stat -L -c "$id" -- "$lake")
+  [ "$after" = "$before" ] ||
+    fail "$CASE: lake_beside_lean changed $lake, the test runner's own lake: before: $before; after: $after"
   LAKE=$1/bin/lake
 }
 

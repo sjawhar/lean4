@@ -157,14 +157,24 @@ print(" ".join(sorted("%s=%s" % (l.get("target"), l.get("result")) for l in ls i
 # plugin wherever it loads a plugin of the workspace, and a request names that library only under the sysroot:
 # the test's Lake has it in tests/lake/.lake/build, so it sends no request that loads a plugin (`plugin … has no
 # path in the action's input root`). Beside Lean, Lake's library is the sysroot's lib/lean/libLake_shared.so.
+# `bin/lake` is a copy, never a hard link: a link, and its removal, moves the change time of $LAKE's file, and each
+# resident Lake process that runs that file then ends, its Lake build changed; where $LAKE is the test runner's own
+# `lake`, those are the processes of every test that runs at the same time. So `toolchain` reads that file's device,
+# inode, link count and change time before it changes anything, and fails where they are not the same after the copy.
 toolchain() {
-  local sysroot f
+  local sysroot f lake id='device %d, inode %i, links %h, changed %z' before after
+  lake=$(command -v "$LAKE")
+  before=$(stat -L -c "$id" -- "$lake")
   sysroot=$(lean --print-prefix)
   rm -rf "$1"; mkdir -p "$1/bin"
   for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
   for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
-  f=$(command -v "$LAKE")
-  ln "$f" "$1/bin/lake" 2> /dev/null || cp "$f" "$1/bin/lake"
+  cp "$lake" "$1/bin/lake"
+  after=$(stat -L -c "$id" -- "$lake")
+  if [ "$after" != "$before" ]; then
+    echo "FAILURE: toolchain changed $lake, the file of \$LAKE: before: $before; after: $after"
+    return 1
+  fi
 }
 
 group_base() {
