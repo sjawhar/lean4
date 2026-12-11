@@ -2,8 +2,8 @@
 `IO.Process.spawn` goes through `posix_spawn` on Unix (previously `fork` + `exec`). These checks pin down the
 semantics the two implementations must agree on: inherited and private environments with `set`/`unset`
 entries applied in order, `cwd`, the three stdio modes, `setsid`, the search of the child's `PATH` (or of the C
-library's default path where the child has none), a script without a `#!` line, and the failure of a command that
-cannot be executed.
+library's default path where the child has none), including an entry too long to search, a script without a `#!`
+line, and the failure of a command that cannot be executed.
 -/
 
 def run (args : IO.Process.SpawnArgs) : IO String := do
@@ -106,6 +106,18 @@ def childPathTest : IO String := do
 
 /-- info: "ran" -/
 #guard_msgs in #eval childPathTest
+
+/-- An entry of the child's `PATH` too long to search (4096 bytes: Linux's `PATH_MAX`, and above macOS's
+`MAXPATHLEN`) is skipped, as `execvp` skips it, and the command is found in the next entry (Unix only). -/
+def overlongEntryTest : IO String := do
+  if System.Platform.isWindows then return "ran"
+  IO.FS.withTempDir fun dir => do
+    let name := s!"lean-spawn-overlong-entry-{← IO.Process.getPID}-{← IO.rand 0 1000000000}"
+    writeExecutable (dir / name) "#!/bin/sh\necho ran\n"
+    run { cmd := name, env := #[("PATH", some s!"{"".pushn 'x' 4096}:{dir}")] }
+
+/-- info: "ran" -/
+#guard_msgs in #eval overlongEntryTest
 
 /-- An executable file without a `#!` line runs through `/bin/sh`, as with `execvp` (Unix only). -/
 def noShebangTest : IO String := do
