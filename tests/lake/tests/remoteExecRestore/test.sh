@@ -6,6 +6,18 @@ source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 source "$HERE/../remoteExec/restore.sh"
 use_base_lake
+# This test runs under the tested Lake's `lake env`, whose LD_LIBRARY_PATH names this toolchain's Lake libraries, which
+# the dynamic loader takes before the base Lake's own (its RUNPATH): run the base Lake with its libraries first.
+if [ -n "$BASE_LAKE" ]; then
+  base_root=$(cd "$(dirname "$BASE_LAKE")/.." && pwd)
+  cat > "$W/base-lake" <<EOF
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="$base_root/lib:$base_root/lib/lean\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$BASE_LAKE" "\$@"
+EOF
+  chmod +x "$W/base-lake"
+  BASE_LAKE="$W/base-lake"
+fi
 
 # In service mode with LAKE_REMOTE_CACHE set, Lake restores a module that the shared Lake cache holds, with the plain
 # route's checks, before it asks the build service, and sends the restored files by path to the actions that take
