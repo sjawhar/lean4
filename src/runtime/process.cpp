@@ -537,9 +537,11 @@ static int spawn_file(pid_t * pid, char const * file, posix_spawn_file_actions_t
     return rc == ENOEXEC ? spawn_shell(pid, file, fa, attr, argv, envp) : rc;
 }
 
-/* `execvp`'s search of the directories of `path` for `file`, with `posix_spawn` for its `execve`. */
-static int spawn_search(pid_t * pid, char const * file, char const * path, posix_spawn_file_actions_t const * fa,
-                        posix_spawnattr_t const * attr, buffer<char *> & argv, char * const * envp) {
+/* `execvp`'s search of the directories of `path` for `file`, with `posix_spawn` for its `execve`, in a child that
+   first changes to `cwd` if it is not null. */
+static int spawn_search(pid_t * pid, char const * file, char const * path, [[maybe_unused]] char const * cwd,
+                        posix_spawn_file_actions_t const * fa, posix_spawnattr_t const * attr, buffer<char *> & argv,
+                        char * const * envp) {
     if (!*file) return ENOENT;
     bool eacces = false;
     std::string candidate;
@@ -561,18 +563,22 @@ static int spawn_search(pid_t * pid, char const * file, char const * path, posix
         case ELOOP: case ENAMETOOLONG: case ENOENT: case ENOTDIR: break;
         case E2BIG: case ENOMEM: case ETXTBSY: return rc;
         default: {
+            // `stat` where the child looks for `candidate`
+            std::string where = cwd && candidate[0] != '/' ? std::string(cwd) + '/' + candidate : candidate;
             struct stat st;
-            if (stat(candidate.c_str(), &st) != 0) break;
+            if (stat(where.c_str(), &st) != 0) break;
             if (rc != EACCES) return rc;
             eacces = true;
         }
         }
     }
+    return eacces ? EACCES : ENOENT;
 #else
     // glibc posix/execvpe.c, __execvpe_common
     if (strnlen(file, NAME_MAX + 1) > NAME_MAX) return ENAMETOOLONG;
     size_t path_len = strnlen(path, PATH_MAX - 1) + 1;
     char const * end;
+    int last = ENOENT;  // the error of the last entry tried; where none is, glibc leaves `errno` as it was
     for (char const * p = path; ; p = end) {
         end = strchr(p, ':');
         if (!end) end = p + strlen(p);
@@ -583,20 +589,22 @@ static int spawn_search(pid_t * pid, char const * file, char const * path, posix
         candidate.assign(p, end);
         if (!candidate.empty()) candidate += '/';
         candidate += file;
-        switch (int rc = spawn_file(pid, candidate.c_str(), fa, attr, argv, envp)) {
+        last = spawn_file(pid, candidate.c_str(), fa, attr, argv, envp);
+        switch (last) {
         case EACCES: eacces = true; break;
         case ENOENT: case ESTALE: case ENOTDIR: case ENODEV: case ETIMEDOUT: break;
-        default: return rc;
+        default: return last;
         }
         if (!*end++) break;
     }
+    return eacces ? EACCES : last;
 #endif
-    return eacces ? EACCES : ENOENT;
 }
 
-/* Starts `argv[0]` as `execvp` in a child with the environment `envp` would. */
+/* Starts `argv[0]` as `execvp` would in a child with the environment `envp` that first changes to `cwd`, if not
+   null. */
 static int spawn_command(pid_t * pid, posix_spawn_file_actions_t const * fa, posix_spawnattr_t const * attr,
-                         buffer<char *> & argv, buffer<char *> & envp) {
+                         buffer<char *> & argv, buffer<char *> & envp, char const * cwd) {
     char const * file = argv[0];
     if (strchr(file, '/')) return spawn_file(pid, file, fa, attr, argv, envp.data());
     char const * path = nullptr;
@@ -609,7 +617,7 @@ static int spawn_command(pid_t * pid, posix_spawn_file_actions_t const * fa, pos
         if (rc != ENOEXEC) return rc;
     }
     std::string search = path ? std::string(path) : default_search_path();
-    return spawn_search(pid, file, search.c_str(), fa, attr, argv, envp.data());
+    return spawn_search(pid, file, search.c_str(), cwd, fa, attr, argv, envp.data());
 }
 
 /*
@@ -651,7 +659,7 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
     if (do_setsid) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
 
     pid_t pid = 0;
-    int rc = spawn_command(&pid, &fa, &attr, pargs, penv);
+    int rc = spawn_command(&pid, &fa, &attr, pargs, penv, cwd ? cwd.get()->data() : nullptr);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     free_strv(penv);
