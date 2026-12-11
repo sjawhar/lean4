@@ -1821,9 +1821,9 @@ def remoteHead (presetup : ModulePreSetup) (s : RemoteSession) : JobM (Except Pr
     ws.packages.foldl (fun dirs pkg => s!"lib/{pkg.keyName}" :: dirs) []
   return .ok {sysroot := sysrootStr, leanPath, plugins, dynlibs, inputFiles, digestInputs}
 
-/-- A module's outputs as a service action takes them (`Module.serviceFor`): the service record that describes them
-and, when this process promoted the module (`Module.promote`, which can restore another process's promotion), its
-outputs since then, which hold the service's bytes and are the files that requests name. -/
+/-- A module's outputs as a service action takes them (`Module.serviceFor`). A service compile has its record here;
+a checked shared-cache restore has an empty record, so every input goes by path. The record stays in memory.
+After a promotion, `promoted?` gives the service's replacement files. -/
 structure ModuleService where
   record : RemoteExec.Record
   promoted? : Option ModuleOutputArtifacts := none
@@ -1844,18 +1844,21 @@ builtin_initialize promotedModules : Std.Mutex (NameMap ModuleOutputArtifacts) �
 its entry in the `-o` outputs file takes too (`recBuildIRArts`). -/
 builtin_initialize serviceInputHashes : Std.Mutex (NameMap Hash) ← Std.Mutex.new {}
 
+/-- Whether a trace's output descriptors describe these module outputs. -/
+def ModuleOutputArtifacts.describedBy (arts : ModuleOutputArtifacts) (traced : ModuleOutputDescrs) : Bool :=
+  let ds := arts.descrs
+  let same (a b : Option ArtifactDescr) := a.map (·.hash) == b.map (·.hash)
+  ds.olean.hash == traced.olean.hash && ds.ilean.hash == traced.ilean.hash &&
+    same ds.oleanServer? traced.oleanServer? && same ds.oleanPrivate? traced.oleanPrivate? &&
+    same ds.irSig? traced.irSig? && same ds.ir? traced.ir? && same ds.c? traced.c? && same ds.bc? traced.bc?
+
 /-- The service record of the module's outputs `arts`, its job's result: its trace's, if the trace describes those
 outputs. -/
 def Module.serviceRecordOf? (mod : Module) (arts : ModuleOutputArtifacts) : JobM (Option RemoteExec.Record) := do
   let savedTrace ← readTraceFile mod.traceFile
   let some record := savedTrace.remote? | return none
   let some traced := savedTrace.moduleOutputDescrs? | return none
-  let ds := arts.descrs
-  let same (a b : Option ArtifactDescr) := a.map (·.hash) == b.map (·.hash)
-  let describes := ds.olean.hash == traced.olean.hash && ds.ilean.hash == traced.ilean.hash &&
-    same ds.oleanServer? traced.oleanServer? && same ds.oleanPrivate? traced.oleanPrivate? &&
-    same ds.irSig? traced.irSig? && same ds.ir? traced.ir? && same ds.c? traced.c? && same ds.bc? traced.bc?
-  return if describes then some record else none
+  return if arts.describedBy traced then some record else none
 
 /-- The two cutoff records declared as outputs of a module's service action. -/
 def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath) := [
@@ -2173,11 +2176,10 @@ def Module.withSavedKeptFrom (mod : Module) (arts : ModuleOutputArtifacts) : Job
   return {arts with keptFrom? := (← readTraceFile mod.traceFile).keptFrom?}
 
 /--
-Unpacks `ltar`, an archive of the module's outputs, into the build directory, with the archive's trace. In service
-mode (`LAKE_REMOTE_EXEC` set, whether or not the service answers), it adds the archive mark, the one key `fromArchive`,
-to that trace (`BuildMetadata.fromArchive`). Otherwise the trace stays as leantar wrote it.
+Unpacks `ltar` with the archive's trace. In service mode a checked shared-cache restore marks the trace
+`fromRemoteCache`; another archive gets `fromArchive`. Outside service mode, leantar's trace is unchanged.
 -/
-def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : JobM Unit := do
+def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) (fromRemoteCache := false) : JobM Unit := do
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
   let input := Json.arr #[Json.mkObj [
     ("file", toJson ltar.toString),
@@ -2191,12 +2193,12 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
   unless (← getLakeEnv).remoteExec?.isSome do return
-  -- Only the one key changes, not through `BuildMetadata.writeFile`: its `toJson` always adds `inputs` and `synthetic`,
-  -- whose absence a reader outside Lake takes as an archive restore. A trace that is no JSON object is left as it is,
-  -- for its reader to report
+  -- Keep leantar's trace shape: readers outside Lake use the absence of `inputs` and `synthetic`.
+  -- A trace that is no JSON object is left for its reader to report.
   if let .ok contents ← (IO.FS.readFile self.traceFile).toBaseIO then
     if let .ok trace@(.obj _) := Json.parse contents then
-      IO.FS.writeFile self.traceFile (trace.setObjVal! "fromArchive" true).pretty
+      let key := if fromRemoteCache then "fromRemoteCache" else "fromArchive"
+      IO.FS.writeFile self.traceFile (trace.setObjVal! key true).pretty
 
 /--
 The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build
@@ -2241,10 +2243,10 @@ def reapWitnesses (cache : Cache) : BaseIO Unit := do
       discard <| (IO.FS.removeFile entry.path).toBaseIO
 
 /-- Unpacks `ltar` (see `Module.unpackLtar`), and returns the messages of its log if it failed. -/
-def Module.tryUnpackLtar (mod : Module) (ltar : FilePath) (inputHash : Hash) :
+def Module.tryUnpackLtar (mod : Module) (ltar : FilePath) (inputHash : Hash) (fromRemoteCache := false) :
     JobM (Except Log Unit) := do
   try
-    mod.unpackLtar ltar inputHash
+    mod.unpackLtar ltar inputHash fromRemoteCache
     return .ok ()
   catch e =>
     return .error (← takeLogFrom e)
@@ -2890,9 +2892,9 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
 mutual
 
 /--
-The module's service outputs, selected once across its importers (`promoteOnce`). A saved record
-describes the module's outputs, not the imports against which its job reused them. Settle those
-imports before deciding whether to reuse the record. A service compile in this build already did so.
+The module's service inputs, selected once across its importers (`promoteOnce`). A checked shared-cache restore
+goes by path with no promotion or service record. A saved service record describes the module's outputs, not the
+imports against which its job reused them; settle those imports before reusing it.
 -/
 partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) :=
   promoteOnce modulePromotions mod.name do
@@ -2921,6 +2923,9 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
           if presetup.trace.inputs[1]?.any (·.hash == libs.hash) then return .ok {record}
         | .error _ => pure ()
       return ← mod.promote s (some setup)
+    let trace ← readTraceFile mod.traceFile
+    if trace.fromRemoteCache && trace.moduleOutputDescrs?.any (arts.describedBy ·) then
+      return .ok {record := {action := "", outputs := {}}}
     mod.promote s
 
 /--
@@ -3197,8 +3202,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   return {arts, record, outcome := run, depTrace}
 
 /--
-Replays a current trace or restores a local cache hit. Then the cutoff may keep a stale module whose outputs
-have a service record and no archive mark, or restore a usage-index entry with a record when the trace is missing,
+Replays a current trace or restores a Lake cache hit, including a checked shared-cache entry. The cutoff may then keep
+a stale module with a service record and no archive mark, or restore a usage-index entry when the trace is missing,
 unreadable or stale. A trace without a record or with an archive mark gets only the usage-index lookup.
 Otherwise sends the action (`buildRemote`). Its trace and cache mapping, when written, use the hash of the
 inputs after promotion. Returns `none` when the `local` fallback must fetch the outputs instead.
@@ -3220,12 +3225,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let traced := match savedTrace with
     | .ok data => data.depHash == inputHash
     | _ => false
-  -- Whether outputs go to the service, given the record of those that the caller would use and whether they come
-  -- from an archive or carry its mark (`SavedTrace.fromArchive`, `fetchFromCache?`): with a record never; else, when
-  -- the build uses the service, those, and with the usage cutoff on all others, whose setting is an input of the
-  -- trace, so the build's setting is the outputs'.
+  -- A current checked shared-cache trace replays without a service record. Cache-hit callers also
+  -- fold the usage requirement into `fromArchive`, so an unmarked local mapping cannot inherit
+  -- the tree's shared-cache mark.
   let needRecord (remote? : Option RemoteExec.Record) (fromArchive : Bool) : JobM Bool := do
     if remote?.isSome then return false
+    if !fromArchive && traced && savedTrace.fromRemoteCache then return false
     if fromArchive || usage then buildUsesService s else pure false
   let restore : JobM (Option ModuleOutputArtifacts) := do
     line.found.set none
@@ -3476,10 +3481,10 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
       | .wait wait => return .wait wait
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
-  /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
-  `true` for the hit's service record and whether it is an archive or has the mark (`CacheHit.fromArchive`; an archive
-  hit has no record): then it restores nothing, so that the caller builds the module. The trace of a restored entry,
-  and the entry of an unpacked archive, keep the mark of the entry or of the unpacked trace (`Module.unpackLtar`). -/
+  /- Restores a checked shared-cache hit, or a trace of one, without requiring a service record. For other hits,
+  `needRecord` takes the hit's service record and whether an archive, its mark or the usage cutoff requires a record.
+  An archive has no record. Local mappings never carry the shared-cache mark; an unpack's trace records its origin
+  (`Module.unpackLtar`). -/
   fetchFromCache? presetup savedTrace restoreAll (line? : Option ModuleLine) (inputHash? : Option Hash := none)
       (remoteRead := true) (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
@@ -3497,8 +3502,20 @@ where
       getArtifacts? inputHash savedTrace mod.pkg mod.name.toString (some presetup.srcHash) remoteRead
       | return .incomplete savedTrace none
     let archive := hit.arts matches .ltar ..
-    if (← needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive)) then
-      return .incomplete savedTrace none
+    let hit? : Option (CacheHit ModuleOutputs) ← do
+      if hit.fromRemoteCache || hit.fromRemoteRestore then
+        pure (some hit)
+      else
+        let usage ← usageCutoffEnabled
+        let refused ← needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive || usage)
+        let readShared := remoteRead && (← getLakeEnv).remoteCache?.isSome
+        if !refused then
+          pure (some hit)
+        else if readShared then
+          getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash) (localRead := false)
+        else
+          pure none
+    let some hit := hit? | return .incomplete savedTrace none
     match hit.arts with
     | .ltar ltar records =>
       updateAction .unpack
@@ -3528,7 +3545,7 @@ where
           pure (← make.toBaseIO).toOption
         else
           pure none
-      if let .error log ← mod.tryUnpackLtar ltar.path inputHash then
+      if let .error log ← mod.tryUnpackLtar ltar.path inputHash hit.fromRemoteCache then
         mod.rejectArchive inputHash ltar.path witness? log
         discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
         return .incomplete .missing none
@@ -3596,7 +3613,7 @@ where
         writeFetchTrace mod.traceFile inputHash
           (toJson arts.descrs.withoutRecords) hit.log
           (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
-          (fromArchive := hit.fromArchive)
+          (fromArchive := hit.fromArchive) (fromRemoteCache := hit.fromRemoteCache)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
       let arts ←
         if restoreAll then
@@ -3681,7 +3698,8 @@ where
       else if (← mod.pkg.isArtifactCacheReadable) then pure (some true)
       else pure none
     let some restore := restore? | return none
-    match ← fetchFromCache? presetup savedTrace restore (some line) (remoteRead := false)
+    match ← fetchFromCache? presetup savedTrace restore (some line)
+        (remoteRead := (← getLakeEnv).remoteCache?.isSome)
         (needRecord := needRecord) with
     | .complete arts => return some arts
     | .incomplete savedTrace (some ltar) =>

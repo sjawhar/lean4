@@ -463,6 +463,16 @@ def cachedLog? (log : Log) : Option Log :=
   let log := log.filter (·.level ≥ .info)
   if log.isEmpty then none else some log
 
+/-- The output of a verified shared-cache mapping, independent of the file stored in the local cache. -/
+public def remoteOutput (data : Json) (service? : Option CacheServiceName)
+    (scope : CacheServiceScope) (log : Log) (sha256 : Sha256Map) : CacheOutput := {
+  data := data
+  service? := service?
+  scope? := some scope
+  log? := cachedLog? log
+  sha256? := some sha256
+}
+
 /--
 Cache the outputs corresponding to the given input for the package. With `overwrite`, the new mapping replaces any
 old one through a new temporary file that is renamed over it (see `writeFileAtomic`), so two processes that write the
