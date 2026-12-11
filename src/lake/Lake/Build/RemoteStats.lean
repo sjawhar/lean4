@@ -44,6 +44,11 @@ shared-library results ("other actions"). A result is `cached` (served by the se
 (compiled on this machine by the fallback `local`, because the service did not answer or its
 toolchain mismatched). Each target counts once: one whose outputs the service made but could not
 deliver, and that the fallback then compiled, counts as `local`.
+`retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
+unavailable-service attempts, for Lean modules and other actions together (`retryWhileUnavailable`).
+It does not count the individual requests within an attempt: promotions and lost-input recovery
+(`runRetryingLost`, `rerunLostBlob`) can send requests again without restarting the job's action.
+A `hello` that only asks whether the service answers is not counted.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
 toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it
 stays only to keep the line's format.
@@ -57,6 +62,7 @@ public structure RemoteStats where
   otherExecuted : Nat := 0
   otherLocal : Nat := 0
   unavailableFailures : Nat := 0
+  retried : Nat := 0
   deriving Inhabited
 
 namespace RemoteStats
@@ -80,6 +86,10 @@ public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
 /-- Records one C object or shared library that the fallback built on this machine. -/
 public def addOtherLocal (self : RemoteStats) : RemoteStats :=
   {self with otherLocal := self.otherLocal + 1}
+
+/-- Records one service action that a job started again after the service did not answer it. -/
+public def addRetried (self : RemoteStats) : RemoteStats :=
+  {self with retried := self.retried + 1}
 
 /-- Records one unavailable-service (`fail`) or toolchain-mismatch (`wait` or `fail`) failure. -/
 public def addUnavailableFailure (self : RemoteStats) : RemoteStats :=

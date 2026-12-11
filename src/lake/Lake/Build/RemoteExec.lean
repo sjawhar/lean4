@@ -848,6 +848,10 @@ public def recordRemoteNative (cached : Bool) : JobM Unit := do
 public def recordRemoteNativeLocal : JobM Unit := do
   (← getRemoteStats).modify (·.addOtherLocal)
 
+/-- Records that a job starts its service action again after the service did not answer it. -/
+def recordRemoteRetry : JobM Unit := do
+  (← getRemoteStats).modify (·.addRetried)
+
 /-! ## Path rewriting (contract C2.1) -/
 
 /-- `lib/<pkg>/<Module/Path>.<ext>` in the action's input root (contract C2.1). -/
@@ -1020,7 +1024,8 @@ Runs `build`, the build action of a service action, until its result is the job'
 the request again: under `wait` once the service answers again (`awaitServiceAgain`); under `fail` once, after a new
 `hello` found the service answering (`remoteUnavailable` asked it; `remoteFailAttempts`); under `local` when a probe
 found the service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local`
-builds on this machine. Every other failure is the job's.
+builds on this machine. Every other failure is the job's. Each time the job restarts its action, it counts one retry
+on the `lake: retries:` line (`recordRemoteRetry`).
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
     (build : ServiceAttempt → JobM α) : JobM (Option α) := do
@@ -1037,6 +1042,7 @@ public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOut
       | .wait => awaitServiceAgain s outcome epoch
       | .fail => attempts := attempts + 1
       | .compileLocally => if (← remoteEpoch) == epoch then return none
+      recordRemoteRetry
   return none
 
 /--

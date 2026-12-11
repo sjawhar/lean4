@@ -239,6 +239,13 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
 is ok, unreachable, off: <reason>, or idle.
+Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
+restarts of build-service actions after the service did not answer, Lean modules and other actions
+together (one job starting its action three times counts 2). Promotions and lost-input recovery
+within one attempt do not count as job restarts. A clean run prints `lake: retries: 0`. The retry
+line is separate from the `lake: remote:` line and adds no line between the report and that line.
+Read it from Lake's own output; -q omits both remote-statistics lines, and a missing retry line
+leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
