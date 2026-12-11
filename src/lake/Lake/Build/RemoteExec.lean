@@ -150,10 +150,12 @@ def warnToolchainMismatch (message : String) : BaseIO Unit :=
 How many times this process found the build service answering again after it had not (fallback
 `wait`, `awaitService`; fallback `local`, the re-probe timer, `startProbeTimer`; fallback `fail`,
 `recheckService`). A job reads it before it sends a request; when the request fails and the count has
-moved since, a probe has found the service after the request was sent: the failure is not noted
-(`noteUnreachable`), so that it does not undo the probe's newer verdict, and this job sends the
-request again (under `fail`, when its one retry is left). Under `wait`, jobs whose requests failed
-together therefore cause one probe, not one each.
+moved since, a probe has found the service after the request was sent, and the failure is not noted
+(`noteUnreachable`), so that it does not undo the probe's newer verdict. Under `local` the moved count
+makes the job send the request again, and under `wait` it makes the job send it again without a probe
+of its own, so jobs whose requests failed together cause one probe, not one each
+(`retryWhileUnavailable`). Under `fail` it decides only what is noted: the job sends its request again
+when its attempt has its retry left and a new `hello` finds the service (`recheckService`).
 -/
 builtin_initialize remoteEpochRef : IO.Ref Nat ← IO.mkRef 0
 
@@ -208,8 +210,11 @@ and starts the bridge that carries its actions after the wait, so that bridge's 
 the service gone or another toolchain. Such a `hello` refuses every request. A refusal and a
 mismatch are recorded; an unreachable `hello` is not: the connection can be one that a probe
 (`awaitService`, the re-probe timer, `recheckService`) has already replaced, and its stale answer must
-not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`, and
-`callService` (under `local` and `fail`) and `retryWhileUnavailable` apply the epoch rule.
+not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`. `callService`
+(under `local` and `fail`) does not note it when the epoch moved since it was sent (`remoteEpochRef`).
+Whether the job sends it again is `retryWhileUnavailable`'s: under `local` when the epoch moved, under
+`wait` once `awaitService` finds the service (at once when the epoch moved), under `fail` when its
+retry is left and a new `hello` finds the service (`recheckService`).
 -/
 def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) :
     BaseIO (Option String) := do
@@ -497,9 +502,11 @@ def awaitService (client : RemoteExec.ClientConfig) (endpoint leanGithash : Stri
 /--
 The fallback `fail`'s new verdict on the service, for a job that read `verdicts` (`remoteVerdicts`)
 before it read the decision or sent its request: neither a decision `.unreachable` that the job finds
-nor its own request that the service did not answer fails the job before a `hello` that answered after
-that read finds the service not answering, so that one failed session does not fail the rest of the
-build. One job asks at a time, holding the decision's lock, which the others wait for; it waits
+nor its first attempt's request that the service did not answer fails the job before a `hello` that
+answered after that read finds the service not answering, so that one failed session does not fail the
+rest of the build. A request of the job's second attempt (`remoteFailAttempts`) that the service does
+not answer fails the job with no new `hello` (`remoteUnavailable` asks only while `ServiceAttempt.retry`).
+One job asks at a time, holding the decision's lock, which the others wait for; it waits
 `remoteProbeFirstDelayMs` (1 s) first, as the first probe of the fallback `wait` does, so that the new
 `hello` and the request sent again after it do not follow the failure at once. A job whose read came
 before another job's verdict takes that verdict (`remoteVerdictRef`) with no wait, so that the jobs
@@ -909,8 +916,8 @@ Records that the service in use did not answer a request sent at `epoch` (`remot
 the request was sent), so that the end-of-build line says `unreachable` and every later job takes
 the fallback: under `local` this starts the re-probe timer (`startProbeTimer`), and under `fail` a
 later job first has a new `hello` decide (`useService`, `recheckService`). A failure is not recorded
-when a probe found the service again after the request was sent (the epoch moved): the job sends the
-request again (`retryWhileUnavailable`).
+when a probe found the service again after the request was sent (the epoch moved). Whether the job
+sends the action again follows its fallback's rule (`retryWhileUnavailable`, `recheckService`).
 -/
 def noteUnreachable (s : RemoteSession) (epoch : Nat) (msg : String) : BaseIO Unit :=
   remoteDecisionRef.atomically do
@@ -961,9 +968,9 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
-/-- How many times in all a job under the fallback `fail` sends the request of a service action that the service does
-not answer: the first time, and once more after a new `hello`, 1 s after the failure, found the service answering
-(`recheckService`). -/
+/-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
+The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
+Lost-input recovery can send more than one `run` within an attempt (`runRetryingLost`). -/
 def remoteFailAttempts : Nat := 2
 
 /-- One attempt of the build action of a service action (`retryWhileUnavailable`), as `remoteUnavailable` reads it
@@ -994,7 +1001,6 @@ public def remoteUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome
   let fail := s.cfg.fallback == .fail
   let decision ← (if fail && attempt.retry then some <$> recheckService s attempt.verdicts else remoteDecision? :
     BaseIO (Option SessionDecision))
-  -- Under `fail` the job fails here, unless a new `hello` found the service and the job sends its request again
   let fails := fail && !(attempt.retry && decision matches some .active)
   if fails then count
   match decision with

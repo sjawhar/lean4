@@ -4,8 +4,9 @@
 # (`recheckService`, on a bridge of its own, 1 s after the failure); when that `hello` finds the service, the job sends
 # its request once more. So a killed bridge (F1), a simulated upload-timeout reply (F6), or a request that a session
 # could not get answered (F2) does not fail the rest of the build; a request that is never answered is sent
-# twice in all (F3); a service that is gone for good fails the module at once with its request's error, with no local
-# compile (F4); and a new `hello` that finds another Lean fails as a mismatch (F5). Each row builds in a directory of
+# twice in all (F3); a service that is gone for good fails the module with its request's error after the 1 s wait
+# and new `hello` find the service down, with no second action request or local compile (F4); and a new `hello` that
+# finds another Lean fails as a mismatch (F5). Each row builds in a directory of
 # its own under $WORK/session, with its own service and Lake cache (`enter`), fake log and LAKE_REMOTE_EXEC_LOG
 # (`logs`), and Lake's output in $WORK/session/<row>.out. The fake log names the fake process that got each line
 # (`pid`), so that a row tells the bridges apart.
@@ -133,6 +134,9 @@ if len(new) == 1:
     need(len(probes) == 1 and [kind(e) for e in between] == ["hello", "hello"] and between[1]["reachable"],
          "between the kill and the new connection: one hello, on a bridge of its own, that the service answered")
     need(not any(e.get("pid") in probes for e in es[first_n:]), "that bridge carried nothing else")
+    hellos = [e for e in es[last_k + 1:] if e.get("method") == "hello"]
+    need(len(hellos) == 2 and sorted(e["pid"] for e in hellos) == sorted(probes + [n]),
+         "over the whole recovery: one probe hello and the new action connection hello, with no further probes")
 done()' "$killed"
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M,Rq.N --expect '*:result=executed'
 )
@@ -141,9 +145,7 @@ done()' "$killed"
 # 2 s, then returns the live bridge's UNAVAILABLE upload-timeout message for Rx.A's first run. No upload is performed
 # and no upload deadline expires here. Subsequent runs answer normally. Rx.M's concurrent run goes on meanwhile.
 # Rx.A's job waits 1 s, says a fresh `hello`, and sends the same request once more. The healthy connection stays.
-# Rq.N, which imports nothing of Rx, starts only after the test sees the retry (or failure). Without recovery it
-# would fail with the stored error and send no request. An integration test with the real Go client and a controlled
-# CAS is needed separately to exercise the actual upload watchdog.
+# Rq.N, which imports nothing of Rx, starts only after the test sees the retry (or failure).
 row_F6() (
   enter F6; logs F6
   slow_pkg '/-! A module of its own, whose build starts after a slow local target. -/\n\ndef n := 1\n'
@@ -183,8 +185,7 @@ done()'
 # is sent twice (a new `hello` between them found the service), fails, and leaves the decision `.unreachable`. Rx.M and
 # Rq.N, which imports it, start only once the test has seen Lake report Rx.B's failure: Rx.M finds the decision
 # `.unreachable`, says a new `hello`, which finds the service, and both build on the service, on the connection that
-# carried Rx.B's requests (it was healthy, and stays). Without that `hello` Rx.M would fail with the stored error
-# (`build service at … did not answer: Rx.B: …`) and send no request.
+# carried Rx.B's requests (it was healthy, and stays).
 row_F2() (
   enter F2; logs F2
   slow_pkg 'import Rx.M\n\n/-! A module whose build starts after a slow local target. -/\n\ndef n := m + 1\n'
@@ -241,8 +242,8 @@ done()'
 )
 
 # F4: the service stops answering for good in the middle of the build (Rx.B's run finds it down, and so does every
-# `hello` after): Rx.B's request answers UNAVAILABLE, the new `hello` finds the service down, so Rx.B fails at once
-# with its request's error and is not sent again; nothing compiles here, and Lake exits with code 75.
+# `hello` after): Rx.B's request answers UNAVAILABLE; after the 1 s wait, the new `hello` finds the service down,
+# so Rx.B fails with its request's error and no second action request; nothing compiles here, and Lake exits with code 75.
 row_F4() (
   enter F4; logs F4
   rm -f "$SW/F4.down" "$SW/F4.down.tripped"

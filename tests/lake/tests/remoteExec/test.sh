@@ -20,8 +20,8 @@ test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --self-test
 
 # Each case's copy of the test package is made writable, as `enter` below makes its copies: `cp` keeps the mode of
 # the checked-in files, which CI makes read-only, and cases edit their copy (e.g. `failed` rewrites Rx/B.lean).
-for d in local remote remote2 failed timeout unreach later later-local later2 wrongtc killed termed termed-write stuck \
-    late late-ref fb-local fb-mixed fb-unavail fb-mat fb-mat-nf fb-seed fb-restore fb-wait fb-wait-mid \
+for d in local remote remote2 failed timeout unreach later later-local later2 later3 wrongtc killed termed termed-write stuck \
+    late late-ref fb-local fb-mixed fb-unavail fb-mat fb-mat-fail fb-mat-nf fb-seed fb-restore fb-wait fb-wait-mid \
     cf-seed cf-restore cf-svc cf-svc2; do
   mkdir -p "$WORK/$d"; cp -r lakefile.toml Rx.lean Rx "$WORK/$d/"; chmod -R u+w "$WORK/$d"
 done
@@ -278,11 +278,22 @@ test_cmd same_outputs "$WORK/later-local"
 # A later hello with a confirmed toolchain mismatch refuses requests under `fail` and exits 75.
 # The dedicated mismatch test also covers the local and wait policies on this second connection.
 runs=$(count_method run)
+hellos=$(count_method hello)
 (cd "$WORK/later2" && FAKE_UNVERIFIED_LATER="$WORK/later2.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "runs Lean 0000000000000000000000000000000000000000, but this Lake uses Lean" build Rx)
 match_text "lake: remote: off: build service at grpc://fake:1 runs Lean 0000000000000000000000000000000000000000" "$WORK/later2/produced.out"
 test_cmd_eq "$runs" count_method run
 test_exp ! -e "$WORK/later2/.lake/build/lib/lean/Rx/A.olean"
+test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
+
+# A later hello without verified toolchain identity is a permanent refusal: no recheck hello is sent.
+hellos=$(count_method hello)
+(cd "$WORK/later3" && FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$WORK/later3.state" \
+  LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
+  test_status_out 1 "did not verify its toolchain" build Rx)
+test_cmd_eq "$runs" count_method run
+test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
+test_exp ! -e "$WORK/later3/.lake/build/lib/lean/Rx/A.olean"
 
 # An UNAVAILABLE answer to a request means the service did not answer: the line says `unreachable`.
 # With `fail`, the module fails once its request, sent again after a new `hello` found the service, is
@@ -349,6 +360,20 @@ test_cmd same_outputs "$WORK/fb-mat"
 check_lines "$WORK/fb-mat.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
   --expect 'Rx|Rx.C:kind=lean,result=local,action=null,outputs=null,exitCode=0,wallMs>0' \
   --expect 'Rx.A|Rx.B|Rx.M:result!=local'
+
+# Under `fail`, an unanswered materialize starts the action again. Only the second, failing result counts:
+# the other three modules and Rx.C count as cached once each, and nothing compiles locally.
+skip=$(log_lines)
+(cd "$WORK/fb-mat-fail" && FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/Rx/C.olean LAKE_REMOTE_EXEC_FALLBACK=fail \
+  LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-mat-fail.jsonl" \
+  test_status_out 75 "materializing Rx.C from the build service failed" build Rx)
+match_text "lake: remote: unreachable; 4 cached (0 from manifest), 0 executed, 0 local;" "$WORK/fb-mat-fail/produced.out"
+test_cmd_eq "Rx.A Rx.B Rx.C Rx.C Rx.M" "$PYTHON" -c 'import json,sys
+es = map(json.loads, filter(str.strip, open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):]))
+print(" ".join(sorted(e["params"]["target"] for e in es if e.get("method") == "run")))' "$FAKE_LOG" "$skip"
+check_lines "$WORK/fb-mat-fail.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
+  --expect 'Rx.C:result=error,code=UNAVAILABLE' --expect 'Rx:result=import-failed' \
+  --expect 'Rx.A|Rx.B|Rx.M:result=cached'
 
 # Any other materialize failure is not a fallback: the build fails, and the module's one line is `error`
 # with code `materialize`.
