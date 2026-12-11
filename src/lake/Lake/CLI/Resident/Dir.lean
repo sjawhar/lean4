@@ -300,7 +300,7 @@ public def Record.toJson (r : Record) (sha256s : Array (Option String) := #[]) (
     ("keyHash", Json.str r.keyHash), ("lakeBuild", lakeBuildJson r.lakeBuild sha256s),
     ("port", Lean.toJson r.port), ("state", Json.str r.state), ("idleSince", Lean.toJson r.idleSince),
     ("startedAt", Lean.toJson r.startedAt), ("memory", memory)
-  ] ++ (r.watchSetupMs?.map fun ms => [("watchSetupMs", Lean.toJson ms)]).getD []
+  ] ++ Json.opt "watchSetupMs" r.watchSetupMs?
 
 /-- Reads a record. A record of another format gives its `format`, `workspace` and `pid` alone. -/
 public def Record.fromJson? (j : Json) : Except String Record := do

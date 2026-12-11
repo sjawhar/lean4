@@ -286,12 +286,6 @@ public structure PkgPaths where
   /-- The package's stamp files, `source.stamps` and `outputs.stamps`. -/
   stampFiles : Array String
 
-/-- Whether a component of `n` starts with `.`. -/
-def hasHiddenComponent : Name → Bool
-  | .anonymous => false
-  | .str p s => s.startsWith "." || hasHiddenComponent p
-  | .num p _ => hasHiddenComponent p
-
 /-- The directories that the globs of `lib` walk (`Glob.forEachModuleIn`), as `lexNorm` gives them, each with whether
 its glob's base is anonymous or has a component that starts with `.` (the glob fallback): such a walk lists the hidden
 entries of a source root, or lies under a hidden directory, and rule 2 watches neither. -/
@@ -299,7 +293,13 @@ public def globWalks (lib : LeanLib) : Array (String × Bool) :=
   lib.config.globs.filterMap fun
     | .one _ => none
     | .submodules n | .andSubmodules n =>
-      some ((lexNorm (Lean.modToFilePath lib.srcDir n "")).toString, n.isAnonymous || hasHiddenComponent n)
+      some ((lexNorm (Lean.modToFilePath lib.srcDir n "")).toString, n.isAnonymous || n.anyS (·.startsWith "."))
+
+/-- The directories that the globs of the libraries of `ws` walk (`globWalks`), each with its library, by package then
+library: with `fallback`, those of the glob fallback, else the others. -/
+public def globDirsOf (ws : Workspace) (fallback : Bool) : Array (LeanLib × String) :=
+  ws.packages.foldl (init := #[]) fun out pkg => pkg.leanLibs.foldl (init := out) fun out lib =>
+    (globWalks lib).foldl (init := out) fun out (d, fb) => if fb == fallback then out.push (lib, d) else out
 
 /-- The paths of a workspace that the placement compares, as `lexNorm` gives them, computed once for each load. -/
 public structure PlaceIndex where
@@ -341,20 +341,17 @@ public def PlaceIndex.of (ws : Workspace) : PlaceIndex := Id.run do
     ({pkg, buildDir := norm pkg.buildDir, modDirs := #[norm pkg.leanLibDir, norm pkg.irDir]
       outDirs := #[pkg.leanLibDir, pkg.irDir, pkg.binDir, pkg.staticLibDir, pkg.sharedLibDir].map norm
       includeDir := norm pkg.bootstrapIncludeDir, files
-      stampFiles := #[norm pkg.sourceStampFile, norm pkg.outputsStampFile]} : PkgPaths)
+      stampFiles := pkg.stampFiles.map norm} : PkgPaths)
   let srcDirs := ws.packages.foldl (init := (#[] : Array (LeanLib × String))) fun out pkg =>
     pkg.leanLibs.foldl (init := out) fun out lib => out.push (lib, norm lib.srcDir)
-  let globDirs := srcDirs.foldl (init := (#[] : Array (LeanLib × String))) fun out (lib, _) =>
-    (globWalks lib).foldl (init := out) fun out (d, fallback) => if fallback then out else out.push (lib, d)
   let cache := ws.lakeCache
   return {loadFiles, lakeDir := norm ws.root.lakeDir, configDir := norm (ws.root.lakeDir / "config"), pkgs,
           cacheOutputs := norm cache.outputsDir, cacheArtifacts := norm cache.artifactDir, cacheDir := norm cache.dir,
-          srcDirs, globDirs}
+          srcDirs, globDirs := globDirsOf ws false}
 
-/-- What the placement reads beside the workspace: its paths (`PlaceIndex`), whether a module's source is one that a
-module of the kept results has, and the module whose shared library (`dynlibFile`) a path is. -/
+/-- What the placement reads: the workspace's paths (`PlaceIndex`), whether a module's source is one that a module of
+the kept results has, and the module whose shared library (`dynlibFile`) a path is. -/
 public structure PlaceCtx where
-  ws : Workspace
   idx : PlaceIndex
   known : Module → BaseIO Bool
   dynlibOwner : FilePath → Option Module
@@ -377,9 +374,12 @@ public def linkKeys (mod : Module) : Array BuildKey :=
   #[.facet mod.key Module.linkInfoExportFacet, .facet mod.key Module.linkInfoNoExportFacet,
     .facet mod.key Module.dynlibFacet]
 
-/-- The module of the package of `pp` whose file `base` (a path under its `leanLibDir` or `irDir`, without `.hash` or a
-native `.trace`) is, by the module's own file functions: a library's module, else an executable's root, as `resolve`
-(`Keep.lean`) finds a module's key. -/
+/-- The module `n` of `pkg`: a library's module, else an executable's root. -/
+public def pkgModule? (pkg : Package) (n : Name) : Option Module :=
+  pkg.findModule? n <|> pkg.findTargetModule? n
+
+/-- The module of the package of `pp` (`pkgModule?`) whose file `base` (a path under its `leanLibDir` or `irDir`,
+without `.hash` or a native `.trace`) is, by the module's own file functions. -/
 def outputModule? (pp : PkgPaths) (base : String) : Option Module := Id.run do
   for dir in pp.modDirs do
     let some rel := relUnder? dir base | continue
@@ -388,7 +388,7 @@ def outputModule? (pp : PkgPaths) (base : String) : Option Module := Id.run do
       unless relPath.endsWith ext do continue
       let stem := (relPath.dropEnd ext.length).toString
       let name := nameOfComponents (stem.splitOn "/")
-      let some mod := pp.pkg.findModule? name <|> pp.pkg.findTargetModule? name | continue
+      let some mod := pkgModule? pp.pkg name | continue
       if (moduleFiles mod).any fun f => (lexNorm f).toString == base then return some mod
   return none
 
@@ -419,16 +419,17 @@ def PlaceIndex.nameClass? (idx : PlaceIndex) (p : String) : Option (String × St
   if p == idx.lakeDir ++ "/build.lock" then return some ("lock", "Lake's build lock, which no key's function reads")
   let digests := idx.lakeDir ++ "/usage-digests"
   let times := idx.lakeDir ++ "/module-times.tsv"
+  let tmpBase? := pidTmpBase? p
   -- The digest log's compaction writes `usage-digests.tmp.<pid>` (`loadDigestLog`)
   let digestsTmp := (p.dropPrefix? (digests ++ ".tmp.")).any fun pid => !pid.isEmpty && pid.all Char.isDigit
-  if p == digests || digestsTmp || p == times || pidTmpBase? p == some times then
+  if p == digests || digestsTmp || p == times || tmpBase? == some times then
     return some ("record", "a record of Lake's builds, which changes only the speed or the order of a build")
+  let base? := if p.endsWith ".lock" then some (p.dropEnd 5).toString else tmpBase?
   for pp in idx.pkgs do
     if pp.stampFiles.contains p then
       return some ("stamps", "a stamp file, read by a module's check, which trusts a record that matches the current \
         identity of what it describes; a write by anything but this process names every kept module of the package \
         at the next build's start (rule 6)")
-    let base? := if p.endsWith ".lock" then some (p.dropEnd 5).toString else pidTmpBase? p
     if base?.any pp.stampFiles.contains then
       return some ("stamps", "a stamp file's lock or temporary file, which no key's function reads")
   return none
@@ -685,6 +686,9 @@ partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
     let mut listed : Array (FilePath × Bool) := #[]
     let mut ok := true
     let mut lstats := 0
+    -- Without `collect`, an entry of another type does nothing
+    let entries := if collect then entries else
+      entries.filter fun (_, t) => t == DT_UNKNOWN || t == DT_DIR || t == DT_LNK
     -- In name order: where an addition fails (`ENOSPC`), the order decides which directories have a watch
     for (name, t) in entries.qsort (·.1 < ·.1) do
       let mut t := t
@@ -792,12 +796,12 @@ def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) :
 /-- Reads the watch's descriptor until it is empty (unless the drain is held) and places each event over the kept
 workspace (`placePath`); gives what this drain placed, each cache path and directory once, which `Named` also collects
 for the next build. -/
-public def Watch.drain (w : Watch) (mkCtx : Workspace → PlaceIndex → PlaceCtx) : BaseIO Drained := do
+public def Watch.drain (w : Watch) (mkCtx : PlaceIndex → PlaceCtx) : BaseIO Drained := do
   if ← drainHeld then return {}
   w.state.atomically do
     let s ← get
-    let some ws := s.ws? | return {}
-    let ctx := mkCtx ws s.idx
+    if s.ws?.isNone then return {}
+    let ctx := mkCtx s.idx
     let mut s := s
     let mut out : Drained := {}
     let mut cacheSeen : Std.HashSet String := {}
@@ -970,7 +974,7 @@ public def placeEvents (root : String) (watches : Array (Int × String)) (bytes 
   let some wsDir ← resolvePath? root | throw <| IO.userError s!"placeEvents: no directory {root}"
   let some ws ← (loadWorkspace {lakeEnv := env, wsDir}).run?' | throw <| IO.userError s!"placeEvents: no workspace"
   let idx := PlaceIndex.of ws
-  let ctx : PlaceCtx := {ws, idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  let ctx : PlaceCtx := {idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
   let toWd (i : Int) : UInt32 := if i < 0 then (0 - (-i).toNat.toUInt32) else i.toNat.toUInt32
   let mut s : WatchState := {fd := 0, ws? := some ws, idx, maxNamed := 100000}
   for (wd, dir) in watches do

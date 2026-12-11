@@ -727,7 +727,7 @@ def resolve (ws : Workspace) : BuildKey → Tgt × Name
   | .facet (.packageModule p m) f =>
     -- A module of a library that is also an executable's root has one key: Lake's builds of the library fetch it
     -- with the library's configuration, so the library's module comes first, then an executable's root alone
-    match (ws.findPackageByKey? p).bind fun pkg => pkg.toPackage.findModule? m <|> pkg.toPackage.findTargetModule? m with
+    match (ws.findPackageByKey? p).bind (pkgModule? ·.toPackage m) with
     | some mod => (.mod mod, f)
     | none => (.other, f)
   | .facet (.package p) f =>
@@ -924,10 +924,6 @@ def Kept.up (k : Kept) : Array (Array Nat) := Id.run do
 def Kept.holdsUnit (k : Kept) (u : BuildKey) : Bool :=
   (k.unitIdx[u]?).any fun i => (k.units[i]?).any (·.keys > 0)
 
-/-- Whether the kept store holds a key of the module `m`'s unit. -/
-def Kept.hasModule (k : Kept) (m : Module) : Bool :=
-  k.holdsUnit m.key
-
 /-- The module of the kept module unit whose shared library (`dynlibFile`) is `p`. -/
 def Kept.dynlibOwner (k : Kept) (p : FilePath) : Option Module :=
   let ps := (lexNorm p).toString
@@ -936,11 +932,11 @@ def Kept.dynlibOwner (k : Kept) (p : FilePath) : Option Module :=
       (moduleOf? k.ws u.key).filter fun m => (lexNorm m.dynlibFile).toString == ps
     else none
 
-/-- The context of rule 4's placement over the kept results `k?` and the workspace `ws`, whose paths are `idx`. -/
-def placeCtx (k? : Option Kept) (ws : Workspace) (idx : PlaceIndex) : PlaceCtx :=
+/-- The context of rule 4's placement over the kept results `k?` and the workspace's paths `idx`. -/
+def placeCtx (k? : Option Kept) (idx : PlaceIndex) : PlaceCtx :=
   match k? with
-  | some k => {ws, idx, known := fun m => return k.hasModule m, dynlibOwner := k.dynlibOwner}
-  | none => {ws, idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  | some k => {idx, known := fun m => return k.holdsUnit m.key, dynlibOwner := k.dynlibOwner}
+  | none => {idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
 
 /-- The records of a build, newest first in each hook's mutex. Consing copies no previous records, even after the
 mutex's reference has become multi-threaded. The keep groups them only after the hooks are unset. -/
@@ -1008,7 +1004,7 @@ public structure Build where
   dropped : IO.Ref (PersistentHashSet BuildKey)
   /-- The units of `prev?` that a drain inside the build named, by index. -/
   drainNamed : IO.Ref (Std.HashSet Nat)
-  /-- The cache paths of the module units of `prev?` in `keptStore`, once computed (`Build.cacheOwners`). -/
+  /-- The cache paths of the module units of `prev?` in `keptStore`, once computed (`Kept.cacheOwnersIn`). -/
   moduleOwners : IO.Ref (Option (Std.HashMap String Nat))
   refetched : IO.Ref Nat
   cfg : String
@@ -1225,7 +1221,7 @@ def Kept.nativeOwners (k : Kept) (store : BuildStore) (owners : Std.HashMap Stri
   let mut owners := owners
   for i in [0:k.units.size] do
     let u := k.units[i]!
-    if u.keys == 0 || (moduleOf? k.ws u.key).isSome then continue
+    if u.keys == 0 || u.isModule then continue
     let some file ← nativeFileOf k.ws store u.key | continue
     let some data ← traceData (nativeTraceFile file) | continue
     if let some d := (SavedTrace.ok data).artifactDescr? then
@@ -1380,7 +1376,7 @@ public def Reuse.beforeLoad (r : Reuse) : BaseIO Unit := do
   if (← r.pending.get).isNone then r.pending.set (some "reload")
 
 /-- The context of the watch's placement now: over the kept results, else the workspace alone. -/
-def Reuse.ctxNow (r : Reuse) : BaseIO (Workspace → PlaceIndex → PlaceCtx) := do
+def Reuse.ctxNow (r : Reuse) : BaseIO (PlaceIndex → PlaceCtx) := do
   let k? ← r.kept.get
   return placeCtx k?
 
@@ -1495,7 +1491,7 @@ of each package's `source.stamps` and `outputs.stamps`, which the build's start 
 def Reuse.observeStamps (r : Reuse) (ws : Workspace) : BaseIO Unit := do
   let mut observed : Array (FilePath × StampStat) := #[]
   for pkg in ws.packages do
-    for f in #[pkg.sourceStampFile, pkg.outputsStampFile] do
+    for f in pkg.stampFiles do
       observed := observed.push (f, trustedStamp (← StampStat.of f))
   r.stamps.atomically (modify fun s => {s with observed})
 
@@ -1561,9 +1557,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     return stamps.filterMap fun (f, s, _) => if (old.ids[f]?).any (·.same s) then none else some f
   -- The glob fallback, logged at each build: a library whose glob walks a directory below which rule 2 does not watch
   -- the hidden entries (a source root, or a directory under a hidden one) has its `modules` key named at each start
-  let globFallbacks := ws.packages.foldl (init := (#[] : Array (LeanLib × String))) fun out pkg =>
-    pkg.leanLibs.foldl (init := out) fun out lib =>
-      (globWalks lib).foldl (init := out) fun out (d, fallback) => if fallback then out.push (lib, d) else out
+  let globFallbacks := globDirsOf ws true
   let globLines := globFallbacks.map fun (lib, d) =>
     Json.mkObj [("kind", "globFallback"), ("library", toJson lib.name.toString), ("dir", toJson d)]
   let moduleOwners ← IO.mkRef (none : Option (Std.HashMap String Nat))
@@ -1592,12 +1586,13 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     named ← w.nameByStat named p.toString
   -- Each stamp file that something other than this process wrote since the kept results: every kept module of its
   -- package, whose check reads it
-  for f in stampsChanged do
-    let keys := k.units.filterMap fun u => do
+  let modStamps : Array (BuildKey × Array FilePath) := if stampsChanged.isEmpty then #[] else
+    k.units.filterMap fun u => do
       guard (u.isModule && u.keys > 0)
       let mod ← moduleOf? k.ws u.key
-      guard (lexNorm mod.pkg.sourceStampFile == f || lexNorm mod.pkg.outputsStampFile == f)
-      return u.key
+      return (u.key, mod.pkg.stampFiles.map lexNorm)
+  for f in stampsChanged do
+    let keys := modStamps.filterMap fun (key, files) => if files.contains f then some key else none
     named ← w.nameByStat named f.toString keys
   for (lib, d) in globFallbacks do
     named ← w.nameByStat named d #[.facet lib.key LeanLib.modulesFacet]
@@ -2560,8 +2555,8 @@ public def Reuse.statusFields (r : Reuse) (place : Array String) : BaseIO (List 
     ("place", toJson (place.map fun p => s!"{p}\tunplaced\tthe watch is {r.state}"))]
   let k? ← r.kept.get
   let placeLines ← match ← w.workspace? with
-    | some (ws, idx) => do
-      let ctx := placeCtx k? ws idx
+    | some (_, idx) => do
+      let ctx := placeCtx k? idx
       -- The units of the cache paths, which only a placement reads
       let owners ← match k? with
         | some k => if place.isEmpty then pure {} else k.cacheOwners k.store
