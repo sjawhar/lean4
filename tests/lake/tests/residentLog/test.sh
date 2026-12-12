@@ -19,7 +19,8 @@ source ../resident-lib.sh
 # record that names it).
 # A process's record reads `idle` only once the process has freed what its last build held, which it does after that
 # build's `exit` frame: before a client that must stop an idle process, and before a case edits a process's record, a
-# case waits for that (`wait_idle`).
+# case waits for that (`wait_idle`). Before such an edit it also waits until `lake resident status --hash` reads `done`
+# (`wait_hash`): until then the process can write its Lake build's SHA-256s to its record again.
 
 # The process and its record are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -448,8 +449,10 @@ if resident_on; then
   test_exp "$RB_EXIT" = 0
   expect_resident "$RB_PID"
   bu=$(builder_of "$RB_PID")
-  # The process writes its record again once it reads idle, which would undo the edit
+  # The process writes its record again once it reads idle, and once it writes its Lake build's SHA-256s (`--hash`
+  # then reads `done`): either write would undo the edit
   wait_idle "$bu"
+  wait_hash 60 done
   rec=$(resident_record "$bu") || fail "no record names the builder $bu"
   jq -c '.format = 2' "$rec" > "$rec.tmp"
   mv "$rec.tmp" "$rec"

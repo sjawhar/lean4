@@ -320,6 +320,34 @@ wait_idle() {
     fail "the record of process $1 does not read idle within 10 s: $(cat "$rec" 2>/dev/null)"
 }
 
+# hash_status: `lake resident status --hash` here, ended after 10 s, which prints one line `hash=<state> pieces=<n>`;
+# sets HASH_STATE and HASH_PIECES, and fails on another output or exit status
+hash_status() {
+  local out
+  out=$(timeout 10 "$LAKE" resident status --hash 2>&1) || fail "lake resident status --hash exited with $?: $out"
+  [[ $out =~ ^hash=([a-z]+)\ pieces=([0-9]+)$ ]] ||
+    fail "lake resident status --hash printed '$out', not one line hash=<state> pieces=<n>"
+  HASH_STATE=${BASH_REMATCH[1]} HASH_PIECES=${BASH_REMATCH[2]}
+}
+
+# hash_in STATE...: `hash_status` reads one of the states given
+hash_in() {
+  local s
+  hash_status
+  for s in "$@"; do [ "$HASH_STATE" != "$s" ] || return 0; done
+  return 1
+}
+
+# wait_hash SECS STATE...: waits up to SECS seconds until `lake resident status --hash` reads one of the states given.
+# The process can write its Lake build's SHA-256s to its record after its record reads idle, and after they appear in
+# it; once it reads `done`, no such write follows, so a case that edits the record waits for `done` first
+wait_hash() {
+  local secs=$1
+  shift
+  poll "$secs" hash_in "$@" ||
+    fail "lake resident status --hash does not read $* within $secs s: hash=$HASH_STATE pieces=$HASH_PIECES"
+}
+
 # resident_serve_procs [POD]: the pids of the live `lake resident serve` processes (not their start shells) whose
 # environment names POD (default the test's pod directory) as LAKE_RESIDENT_POD_DIR
 resident_serve_procs() {

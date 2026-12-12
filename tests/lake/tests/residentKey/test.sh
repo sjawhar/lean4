@@ -824,12 +824,11 @@ case_formatMismatch() {
   resident_on || return 0
   enter formatMismatch
   first -- observe
-  # The process writes its record again once it reads idle, and once it has computed its Lake build's SHA-256s after
-  # its first build: either write would undo the edit
+  # The process writes its record again once it reads idle, and once it writes its Lake build's SHA-256s after its
+  # first build (`lake resident status --hash` then reads `done`): either write would undo the edit
   wait_idle "$OLD_BUILDER"
+  wait_hash 60 done
   record=$(resident_record "$OLD_BUILDER")
-  poll 60 jq -e 'all(.lakeBuild[]; has("sha256"))' "$record" >/dev/null ||
-    fail "the record has no SHA-256 of its Lake build within 60 s: $(cat "$record")"
   jq '.format = 2' "$record" > "$record.new"
   mv "$record.new" "$record"
   build -- observe

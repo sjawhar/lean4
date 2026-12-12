@@ -1,7 +1,7 @@
 module
 import Lake
 
-/-! Tests resident startup, death, cancellation, nesting, and idle exit. -/
+/-! Tests resident startup, death, cancellation, nesting, idle exit, and the hash of the Lake build. -/
 
 open Lake DSL
 
@@ -17,6 +17,18 @@ target hold pkg : Unit := Job.async (prio := .dedicated) do
     if ← (pkg.dir / "go").pathExists then return
     IO.sleep 50
   error "residentLife hold timed out"
+
+target turnstile pkg : Unit := Job.async (prio := .dedicated) do
+  let waiting := pkg.dir / "turnstile.waiting"
+  let gate := pkg.dir / "turnstile.open"
+  IO.FS.writeFile waiting ""
+  for _ in [0:1200] do
+    if ← gate.pathExists then
+      IO.FS.removeFile gate
+      IO.FS.removeFile waiting
+      return
+    IO.sleep 50
+  error "residentLife turnstile timed out"
 
 target nested pkg : Unit := Job.async (prio := .dedicated) do
   let some lake ← IO.getEnv "LAKE_FOR_NESTED" | error "LAKE_FOR_NESTED is unset"

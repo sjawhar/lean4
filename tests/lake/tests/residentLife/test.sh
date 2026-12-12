@@ -8,7 +8,17 @@ source ../resident-lib.sh
 # dead, stopped or stale process is replaced), `clientKilled` and `processKilled` (a death during a build),
 # `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
-# process), and `nested` (a build inside a resident build).
+# process), `nested` (a build inside a resident build), and the SHA-256 of the Lake build's files, which a process
+# computes from the end of its first build, while it is idle (read with `lake resident status --hash`):
+# - `hashDuringBuild`: the hash reads `waiting pieces=0` during the first build, `paused` with the same count 1 s apart
+#   while a later build waits at a barrier, and goes on once the process is idle again.
+# - `hashPending`: the record writes of a first build and of a second build queued behind it give no `sha256`; once the
+#   hash reads `done`, the record gives each file's digest as `sha256sum` gives it.
+# - `hashIdentity`: the guard (`Guard.lean`) gives no digest of a file replaced before or during the hash; in a
+#   toolchain copy whose Lake file is replaced during the first build, and in a second process while its hash runs, no
+#   record write gives a digest of the replaced file, and the process exits.
+# - `hashAbsent`: with a 5 s sleep after each piece, the records of a first build and of two back-to-back builds give no
+#   `sha256`, and a SIGTERM while the hash is pending ends the process with its record removed.
 
 ./clean.sh
 
@@ -100,6 +110,48 @@ reserve_and_kill() {
   kill -KILL "$starter"
   collect "$starter"
   want_exit 137
+}
+# no_sha256 RECORD: the record gives no `sha256`, empty or not, for any file of its Lake build
+no_sha256() {
+  jq -e 'all(.lakeBuild[]; has("sha256") | not)' "$1" >/dev/null ||
+    fail "a record written while the hash is pending gives a SHA-256: $(cat "$1")"
+}
+# hash_past N: `hash_status` reads more than N pieces, the hash running or done
+hash_past() {
+  hash_status
+  [ "$HASH_PIECES" -gt "$1" ] && { [ "$HASH_STATE" = running ] || [ "$HASH_STATE" = done ]; }
+}
+# hash_reading: `hash_status` reads `running` with at least one piece read
+hash_reading() { hash_past 0 && [ "$HASH_STATE" = running ]; }
+# toolchain_copy DIR: DIR becomes a toolchain that holds a copy of this test's Lake beside Lean, as remoteExec/test.sh's
+# `toolchain` makes it. Its `bin/lake` is a copy, never a hard link: a link moves the change time of the test runner's
+# own `lake`, and each resident process of each test that runs it then ends. The helper fails where that file, read
+# before it changes anything, is not the same after the copy.
+toolchain_copy() {
+  local sysroot f id='device %d, inode %i, links %h, changed %z' before after
+  before=$(stat -L -c "$id" -- "$LAKE")
+  sysroot=$(lean --print-prefix)
+  mkdir -p "$1/bin"
+  for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
+  for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
+  cp "$LAKE" "$1/bin/lake"
+  after=$(stat -L -c "$id" -- "$LAKE")
+  [ "$after" = "$before" ] || fail "toolchain_copy changed $LAKE, the test runner's own lake: before: $before; after: $after"
+}
+# replace_identity FILE: FILE becomes a copy of itself: the same bytes, another identity
+replace_identity() { cp "$1" "$1.new"; mv "$1.new" "$1"; }
+# no_digest_until_gone PID RECORD FILE: until process PID exits, at most 10 s, no version of its record gives a `sha256`
+# for FILE
+no_digest_until_gone() {
+  local deadline=$(($(now_ms) + 10000))
+  while [ "$(now_ms)" -lt "$deadline" ]; do
+    kill -0 "$1" 2>/dev/null || return 0
+    if jq -e --arg f "$3" 'any(.lakeBuild[]; .path == $f and has("sha256"))' "$2" >/dev/null 2>&1; then
+      fail "process $1's record gives a SHA-256 of $3, which was replaced: $(cat "$2")"
+    fi
+    sleep 0.02
+  done
+  fail "process $1 still runs 10 s after its Lake file $3 was replaced"
 }
 
 # none + a high inherited fd, with no shell capable of closing it: start-failed.
@@ -356,5 +408,185 @@ expect_resident "$RB_PID"
 nested_client=$(cat nested-client)
 expect_local "$nested_client" inside-resident
 test_exp "$(rfield "$nested_client" exit)" = 0
+
+# The SHA-256 of the Lake build's files starts at the first idle after a build, and waits while a build runs. Each build
+# of a case has the same piece delay (LAKE_RESIDENT_HASH_PIECE_DELAY_MS), which is part of the key. With the process
+# off, no process answers `lake resident status --hash`: it prints nothing and exits 1.
+enter hashDuringBuild
+if ! resident_on; then
+  build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=200 -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  set +e
+  out=$(timeout 10 "$LAKE" resident status --hash 2>&1)
+  rc=$?
+  set -e
+  test_exp "$rc:$out" = 1:
+else
+  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=200 -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  # The process was idle before this build too, but the hash starts only once a build has ended
+  hash_status
+  test_exp "hash=$HASH_STATE pieces=$HASH_PIECES" = 'hash=waiting pieces=0'
+  touch go
+  collect "$client"; want_exit 0; expect_resident "$client"
+  pid=$(builder_of "$client")
+  wait_idle "$pid"
+  poll 10 hash_reading ||
+    fail "the hash does not run within 10 s of the first build's end: hash=$HASH_STATE pieces=$HASH_PIECES"
+  rm started go
+  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=200 -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  # While the build waits at its barrier, the hash waits before its next piece
+  wait_hash 10 paused
+  held=$HASH_PIECES
+  sleep 1
+  hash_status
+  test_exp "hash=$HASH_STATE pieces=$HASH_PIECES" = "hash=paused pieces=$held"
+  touch go
+  collect "$client"; want_exit 0; expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  wait_idle "$pid"
+  poll 10 hash_past "$held" ||
+    fail "the hash does not go on past $held pieces within 10 s of the process's idle: hash=$HASH_STATE pieces=$HASH_PIECES"
+fi
+
+# Two clients at once, with the same environment, limits and ignored signals: the second waits for the first's turn and
+# takes it as the first ends, so the hash, which starts at the first build's end, waits through the second build. The
+# 20 ms sleep after each piece makes the hash of the Lake file (about 4,000 pieces of 64 KiB, for a Lake of about 270
+# MB) last more than a minute, so it cannot end in the moment between the first build's end and the second build's
+# start; the 600 s idle period keeps the process past the case's 300 s wait for `done`. The target turnstile waits
+# until the case opens it, once for each build.
+enter hashPending
+GATES+=("$PWD/turnstile.open")
+if resident_on; then
+  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=20 LAKE_RESIDENT_IDLE=600 -- turnstile
+  first=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=20 LAKE_RESIDENT_IDLE=600 -- turnstile
+  second=$RB_PID second_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$second_out"
+  pid=$(active_builder)
+  rec=$(resident_record "$pid") || fail "no record names the process $pid"
+  no_sha256 "$rec"
+  hash_status
+  test_exp "$HASH_STATE" = waiting
+  touch turnstile.open
+  collect "$first"; want_exit 0; expect_resident "$first"
+  test_cmd poll 60 test -f turnstile.waiting
+  wait_hash 10 paused
+  no_sha256 "$rec"
+  touch turnstile.open
+  collect "$second"; want_exit 0; expect_resident "$second"
+  test_exp "$(builder_of "$second")" = "$pid"
+  wait_hash 300 done
+  jq -e 'all(.lakeBuild[]; .sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$rec" >/dev/null ||
+    fail "once the hash reads done, the record lacks a file's SHA-256: $(cat "$rec")"
+  jq -r '.lakeBuild[] | "\(.sha256)  \(.path)"' "$rec" > digests
+  test_cmd sha256sum --strict -c digests
+fi
+
+# The guard of each digest, called in no process by Guard.lean; then two processes of a toolchain copy whose Lake file is
+# replaced, before the hash starts (during the first build) and while it runs. No client of the replacing file reaches
+# such a process, so the case reads the process's record.
+enter hashIdentity
+head -c 200000 /dev/urandom > guard.bin
+guard_file=$PWD/guard.bin
+guard_sha=$(sha256sum guard.bin | cut -d' ' -f1)
+(cd "$WORK" && test_cmd "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Guard.lean" "$guard_file" "$guard_sha")
+if resident_on; then
+  own_lake=$LAKE
+  toolchain_copy "$WORK/hashIdentity-toolchain"
+  LAKE=$WORK/hashIdentity-toolchain/bin/lake
+  lake_file=$(realpath "$LAKE")
+  # Beside Lean, the copy takes Lake's library from the toolchain, not this test's: the workspace has no Lake
+  # configuration to elaborate, and its module Held waits at a barrier while it is elaborated
+  rm lakefile.lean P.lean
+  printf 'name = "hashIdentity"\n[[lean_lib]]\nname = "Held"\n' > lakefile.toml
+  cat > Held.lean <<EOF
+module
+
+/-! A module whose elaboration waits at a gate, for the resident hash identity test. -/
+
+public section
+
+#eval show IO Unit from do
+  IO.FS.writeFile "$PWD/started" ""
+  for _ in [0:1200] do
+    if ← System.FilePath.pathExists "$PWD/go" then return
+    IO.sleep 50
+  throw (IO.userError "residentLife hashIdentity gate timed out")
+def heldValue : Nat := 1
+EOF
+  start_build -- Held
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  rec=$(resident_record "$pid") || fail "no record names the process $pid"
+  hash_status
+  test_exp "$HASH_STATE" = waiting
+  replace_identity "$lake_file"
+  touch go
+  collect "$client"; want_exit 0; expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  no_digest_until_gone "$pid" "$rec" "$lake_file"
+  build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=200 -- Held
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  pid=$(builder_of "$RB_PID")
+  wait_idle "$pid"
+  rec=$(resident_record "$pid") || fail "no record names the process $pid"
+  poll 10 hash_reading ||
+    fail "the second process's hash does not run within 10 s: hash=$HASH_STATE pieces=$HASH_PIECES"
+  replace_identity "$lake_file"
+  no_digest_until_gone "$pid" "$rec" "$lake_file"
+  LAKE=$own_lake
+fi
+
+# With a 5 s sleep after each piece, the hash cannot end within the case
+enter hashAbsent
+GATES+=("$PWD/turnstile.open")
+if resident_on; then
+  slow=LAKE_RESIDENT_HASH_PIECE_DELAY_MS=5000
+  start_build "$slow" -- turnstile
+  first=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  pid=$(active_builder)
+  rec=$(resident_record "$pid") || fail "no record names the process $pid"
+  no_sha256 "$rec"
+  touch turnstile.open
+  collect "$first"; want_exit 0; expect_resident "$first"
+  wait_idle "$pid"
+  no_sha256 "$rec"
+  poll 10 hash_reading ||
+    fail "the hash does not run within 10 s of the first build's end: hash=$HASH_STATE pieces=$HASH_PIECES"
+  # Back-to-back builds: two clients at once, with the same environment, limits and ignored signals; the second takes
+  # the turn as the first ends
+  start_build "$slow" -- turnstile
+  second=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  start_build "$slow" -- turnstile
+  third=$RB_PID third_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$third_out"
+  no_sha256 "$rec"
+  touch turnstile.open
+  collect "$second"; want_exit 0; expect_resident "$second"
+  test_cmd poll 60 test -f turnstile.waiting
+  no_sha256 "$rec"
+  touch turnstile.open
+  collect "$third"; want_exit 0; expect_resident "$third"
+  test_exp "$(builder_of "$second")" = "$pid"
+  test_exp "$(builder_of "$third")" = "$pid"
+  wait_idle "$pid"
+  no_sha256 "$rec"
+  wait_hash 10 running paused
+  # An early exit while the hash is pending: the process removes its record and writes no digest before it
+  kill -TERM "$pid"
+  wait_gone "$pid" 5
+  test_exp ! -e "$rec"
+fi
 
 resident_end
