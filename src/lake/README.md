@@ -637,7 +637,7 @@ These commands fetch held files they need:
 
 The builds that supply `lake check` and `lake comparator` exports use eager outputs. In their usual sandbox, the build service is unavailable and Lake rebuilds missing files locally. With `--inadvisably-no-sandbox`, the build can fetch a file recorded in a current trace instead of compiling again.
 
-Lake cannot detect arbitrary reads of build paths by programs such as scripts and test drivers. If a program reads files by path outside the commands above, set `LAKE_REMOTE_EXEC_LAZY=0` when building the targets it reads. In service mode, an eager build fetches missing outputs from current traces without running the compile action again.
+Lake cannot detect arbitrary reads of build paths by programs such as scripts and test drivers. If a program reads files by path outside the commands above, set `LAKE_REMOTE_EXEC_LAZY=0` when building the targets it reads. In service mode, an eager build fetches missing outputs from current traces without running the compile action again, including under `--no-build`. Setting `LAKE_REMOTE_EXEC_LAZY=0` does not restore the old refusal for a deleted file when a current service record still holds that output.
 
 ### Native Code on the Service
 
