@@ -42,7 +42,7 @@
 #   recorded, sorted). For each candidate of rule 9's keep, `{"kind": "candidate", "path", "key", "names": [{"path",
 #   "f", "own": {"f", "d", "i", "c"}, "latest": {"f", "k"}, "counted", "failed"}]}`.
 # - `lake resident status`: its first line `jobResults=<n> storeEntries=<n>`; where the process's watch is not off, a
-#   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths.
+#   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths; last, a line `memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`.
 # - `lake resident status --place <file>`: for each path of the file, one line `<path>\t<kind>\t<value>[\t<reason>]`:
 #   `module\t<module>`, `key\t<key> ...` (the keys it names), `none\t<class>\t<reason>` (a class of rule 4 that names
 #   nothing), or `unplaced\t<why>`.
@@ -1863,8 +1863,10 @@ case_off() {
   settle
   rstatus
   if ! resident_on; then status_off; return 0; fi
-  [ "$ST_EXIT" = 0 ] && [ "$ST_OUT" = 'jobResults=0 storeEntries=0' ] ||
-    fail "$CASE: with the watch off, status between builds must print jobResults=0 storeEntries=0"
+  [ "$ST_EXIT" = 0 ] && [ "${ST_OUT%%$'\n'*}" = 'jobResults=0 storeEntries=0' ] ||
+    fail "$CASE: with the watch off, status between builds must print jobResults=0 storeEntries=0 first"
+  [[ ${ST_OUT#*$'\n'} =~ ^memoryReads=[0-9]+\ memoryReadAtMs=[0-9]+\ memoryReadMs=[0-9]+$ ]] ||
+    fail "$CASE: status must finish with its memory read counts and times: $ST_OUT"
 }
 
 # Config/Module.lean:99–219, with the native fixture's default directories. The fixture's package and module

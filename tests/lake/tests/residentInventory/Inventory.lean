@@ -5,7 +5,7 @@ import Lake.CLI.Resident.State
 
 /-!
 LINUX-2856: inventories Lake's process state and the types of the state it keeps, exits, process
-spawns, and the `Lake.Env` fields whose changes invalidate a resident workspace.
+spawns, the `Lake.Env` fields whose changes invalidate a resident workspace, and memory-read test settings.
 -/
 
 public section
@@ -167,6 +167,24 @@ private def fields (env : Environment) (decls : Array (Name × ConstantInfo)) (l
       check (!read.contains field) s!"{label}: {field} is buildOnly, but envLoadView reads it"
   IO.println s!"residentInventory {label}: envLoadView reads {read.size} fields"
 
+-- Test settings are not `Lake.Env` fields: their sole reader is checked separately from `envLoadView`.
+private def testSettings (env : Environment) (decls : Array (Name × ConstantInfo)) : IO Unit := do
+  let setting := "LAKE_RESIDENT_MEMINFO_DELAY_MS"
+  let readers := decls.filterMap fun (name, info) =>
+    if (info.value? (allowOpaque := true)).any fun body =>
+        (body.find? fun e => e == .lit (.strVal setting)).isSome then
+      some (userName name)
+    else none
+  sameNames s!"lakeEnv test setting {setting}" readers
+    #[`Lake.Resident.MemorySettings.read, `Lake.Resident.configLines]
+  let ignored ← evalIn (Array String) env `Lake.Resident.builtinIgnored
+  check (!ignored.contains setting) s!"lakeEnv: test setting {setting} must be part of the key"
+  let some (helpName, _) := decls.find? (userName ·.1 == `Lake.helpBuild)
+    | throw <| IO.userError "lakeEnv: Lake.helpBuild is missing"
+  let help ← evalIn String env helpName
+  check ((help.splitOn "\n").any (·.startsWith s!"  {setting} test setting:"))
+    s!"lakeEnv: {setting} must be documented as a test setting"
+
 end ResidentInventory
 
 open ResidentInventory in
@@ -179,5 +197,6 @@ def main : IO Unit := do
   spawns decls (← evalIn (Array (Name × String)) env `Lake.Resident.spawnSites)
   fields env decls `lakeEnv `Lake.Env
     (← evalIn (Array (Name × Lake.Resident.FieldClass)) env `Lake.Resident.lakeEnvFields)
+  testSettings env decls
 
 end

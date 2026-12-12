@@ -11,8 +11,8 @@ source ../resident-lib.sh
 #   `lake resident config` gives the defaults; each setting moves the share.
 # - idleCross: AnonPages rises in steps of 256 MiB; the idle process outlives each step below the share and exits
 #   within 2 s of the step that passes it.
-# - quickCross: AnonPages rises by 512 MiB at once, from below the share to above it and below the guard's line; the
-#   idle process exits within 2 s, in each of 3 rounds (a reader slower than 500 ms would pass one round by chance).
+# - readInterval: with a 100 ms read delay, idle and held-build windows of at least 30 s have at least 29 reads and a mean gap of 997–1,003 ms; noDelay checks read lengths unset and at 100.
+# - quickCross: the 1 s reader exits within 2 s of a 512 MiB crossing in each of 3 rounds, with the read delay unset and at 100 ms.
 # - buildCross: AnonPages passes the share during a build; the process does not exit during the build, the build's
 #   output, status and `.olean` files equal those of a reference build, and the process exits after the build.
 # With the process off (`LAKE_RESIDENT=0` in the run), buildCross's builds run and log `reason: off`, and
@@ -47,6 +47,7 @@ trap on_exit EXIT
 # The test sets each setting it depends on: the memory settings take their defaults, one process at a time, and an
 # idle period long enough that no process exits for it during a case (the trap stops them).
 unset LAKE_RESIDENT_MEMORY_SHARE LAKE_RESIDENT_GUARD_PERCENT LAKE_RESIDENT_MEMORY_MARGIN LAKE_RESIDENT_POD_MAX
+unset LAKE_RESIDENT_MEMINFO_DELAY_MS
 export LAKE_RESIDENT_IDLE=300
 export LAKE_ARTIFACT_CACHE=false
 
@@ -71,20 +72,21 @@ OFF=".memory.on == false and $WHY"
 # stays_alive PID MS WHAT: process PID runs for the next MS milliseconds.
 stays_alive() {
   local t0
-  t0=$(now_ms)
-  while [ $(($(now_ms) - t0)) -lt "$2" ]; do
-    proc_alive "$1" || fail "process $1 exited $(($(now_ms) - t0)) ms into $3"
+  t0=$(mono_ms)
+  while [ $(($(mono_ms) - t0)) -lt "$2" ]; do
+    proc_alive "$1" || fail "process $1 exited $(($(mono_ms) - t0)) ms into $3"
     sleep 0.05
   done
 }
 
-# gone_within PID T0 MS: process PID ends at most MS milliseconds after T0 (`now_ms`); sets GONE_MS.
+# gone_within PID T0 MS [WHAT]: process PID ends at most MS milliseconds after T0 (`mono_ms`); sets GONE_MS.
 gone_within() {
   while proc_alive "$1"; do
-    [ $(($(now_ms) - $2)) -le "$3" ] || fail "process $1 still runs $(($(now_ms) - $2)) ms after the crossing (bound $3 ms)"
+    [ $(($(mono_ms) - $2)) -le "$3" ] || fail "${4:-crossing}: process $1 still runs $(($(mono_ms) - $2)) ms after the crossing (bound $3 ms)"
     sleep 0.05
   done
-  GONE_MS=$(($(now_ms) - $2))
+  GONE_MS=$(($(mono_ms) - $2))
+  [ "$GONE_MS" -le "$3" ] || fail "${4:-crossing}: process $1 exited $GONE_MS ms after the crossing (bound $3 ms)"
 }
 
 # rec_ok PID COND WHAT: the record of process PID meets the jq condition COND.
@@ -239,14 +241,14 @@ case_idleCross() {
   cp "$BASE" "$mi"
   mem_case idleCross "$mi" "$LIMIT_V1" '.memory.on == true'
   p=$MC_PID
-  # Three steps of 256 MiB that stay below the share, each held 1.2 s (at least two reads), then the step that passes
+  # Three steps of 256 MiB that stay below the share, each held 1.2 s (at least one read), then the step that passes
   # it by 2 MiB.
   for kb in $((SHARE8_KB - 3 * STEP_KB + 2048)) $((SHARE8_KB - 2 * STEP_KB + 2048)) $((SHARE8_KB - STEP_KB + 2048)); do
     set_meminfo "$mi" AnonPages "$kb"
     stays_alive "$p" 1200 "AnonPages $kb kB, below the share"
   done
   set_meminfo "$mi" AnonPages $((SHARE8_KB + 2048))
-  t0=$(now_ms)
+  t0=$(mono_ms)
   gone_within "$p" "$t0" 2000
   echo "idleCross: process $p exited $GONE_MS ms after AnonPages passed the share"
   # Below the share again, the next build starts a new process.
@@ -260,18 +262,22 @@ case_idleCross() {
 
 case_quickCross() {
   resident_on || return 0
-  local mi=$WORK/meminfo.quick p t0 round
-  for round in 1 2 3; do
-    cp "$BASE" "$mi"
-    set_meminfo "$mi" AnonPages $((SHARE8_KB - STEP_KB))
-    mem_case "quickCross round $round" "$mi" "$LIMIT_V1" '.memory.on == true'
-    p=$MC_PID
-    stays_alive "$p" 1200 "AnonPages 256 MiB below the share"
-    # 512 MiB at once: 256 MiB above the share, below the guard's line.
-    set_meminfo "$mi" AnonPages $((SHARE8_KB + STEP_KB))
-    t0=$(now_ms)
-    gone_within "$p" "$t0" 2000
-    echo "quickCross round $round: process $p exited $GONE_MS ms after AnonPages passed the share"
+  local mi=$WORK/meminfo.quick p t0 round delay
+  for delay in unset 100; do
+    for round in 1 2 3; do
+      cp "$BASE" "$mi"
+      set_meminfo "$mi" AnonPages $((SHARE8_KB - STEP_KB))
+      local envs=()
+      if [ "$delay" = 100 ]; then envs+=(LAKE_RESIDENT_MEMINFO_DELAY_MS=100); fi
+      mem_case "quickCross delay $delay round $round" "$mi" "$LIMIT_V1" '.memory.on == true' "${envs[@]}"
+      p=$MC_PID
+      stays_alive "$p" 1200 "quickCross delay $delay round $round, AnonPages 256 MiB below the share"
+      # 512 MiB at once: 256 MiB above the share, below the guard's line.
+      set_meminfo "$mi" AnonPages $((SHARE8_KB + STEP_KB))
+      t0=$(mono_ms)
+      gone_within "$p" "$t0" 2000 "quickCross delay $delay round $round"
+      echo "quickCross delay $delay round $round: process $p exited $GONE_MS ms after AnonPages passed the share"
+    done
   done
 }
 
@@ -292,6 +298,109 @@ public section
 
 def A.v : Nat := 2
 EOF
+}
+
+# mono_ms: Linux's monotonic uptime, in milliseconds.
+mono_ms() {
+  local up rest
+  read -r up rest < /proc/uptime
+  local frac=${up#*.}000
+  echo $((10#${up%.*} * 1000 + 10#${frac:0:3}))
+}
+
+# memory_status WHAT: the last finished read's count, start and length, live from the process in `y`.
+memory_status() {
+  local out line
+  out=$(cd "$WORK/y" && timeout 10 "$LAKE" resident status) || fail "$1: status did not answer"
+  line=${out##*$'\n'}
+  [[ $line =~ ^memoryReads=([0-9]+)\ memoryReadAtMs=([0-9]+)\ memoryReadMs=([0-9]+)$ ]] ||
+    fail "$1: status lacks the memory read fields: $out"
+  MR_COUNT=${BASH_REMATCH[1]} MR_AT=${BASH_REMATCH[2]} MR_MS=${BASH_REMATCH[3]}
+  [ "$MR_COUNT" -gt 0 ] && [ "$MR_AT" -gt 0 ] || fail "$1: no finished memory read: $line"
+  echo "$1: $line"
+}
+
+# read_window WHAT PID [CLIENT]: two samples at least 30 s apart; CLIENT, where given, stays held throughout.
+read_window() {
+  local what="readInterval $1" p=$2 c=${3:-} count at t0 elapsed reads gap
+  if [ -n "$c" ]; then
+    kill -0 "$c" 2>/dev/null || fail "$what: build ended before the first sample"
+    rec_ok "$p" '.state == "building"' "$what: first sample is during the build"
+  fi
+  memory_status "$what first"
+  [ "$MR_MS" -ge 100 ] || fail "$what: memoryReadMs $MR_MS is below the 100 ms delay"
+  count=$MR_COUNT at=$MR_AT t0=$(mono_ms)
+  while [ $(($(mono_ms) - t0)) -lt 30000 ]; do
+    proc_alive "$p" || fail "$what: process exited during the window"
+    if [ -n "$c" ]; then
+      kill -0 "$c" 2>/dev/null || fail "$what: build ended during the window"
+    fi
+    sleep 0.1
+  done
+  memory_status "$what last"
+  elapsed=$(($(mono_ms) - t0))
+  [ "$elapsed" -ge 30000 ] || fail "$what: sample window $elapsed ms is below 30 s"
+  [ "$MR_MS" -ge 100 ] || fail "$what: memoryReadMs $MR_MS is below the 100 ms delay"
+  if [ -n "$c" ]; then
+    kill -0 "$c" 2>/dev/null || fail "$what: build ended before the last sample"
+    rec_ok "$p" '.state == "building"' "$what: last sample is during the build"
+  fi
+  reads=$((MR_COUNT - count)) gap=$((MR_AT - at))
+  echo "$what: $reads reads, $gap ms between read starts, $elapsed ms sample window"
+  [ "$reads" -ge 29 ] || fail "$what: $reads reads, want at least 29"
+  [ "$gap" -ge $((997 * reads)) ] && [ "$gap" -le $((1003 * reads)) ] ||
+    fail "$what: mean gap $gap/$reads ms is outside 997–1,003 ms"
+}
+
+case_readInterval() {
+  resident_on || return 0
+  local p previous c started=$WORK/ri.started go=$WORK/ri.go i last
+  mem_case "readInterval noDelay unset" "$BASE" "$LIMIT_V1" "$ON8"
+  p=$MC_PID
+  wait_idle "$p"
+  last=0
+  for i in 1 2 3; do
+    sleep 1.1
+    memory_status "readInterval noDelay unset sample $i"
+    [ "$MR_COUNT" -gt "$last" ] || fail "readInterval noDelay unset: no new read at sample $i"
+    [ "$MR_MS" -lt 20 ] || fail "readInterval noDelay unset: memoryReadMs $MR_MS is not under 20 ms"
+    last=$MR_COUNT
+  done
+  previous=$p
+  # The delay is part of the key: changing only it starts another process.
+  ybuild "$BASE" "$LIMIT_V1" LAKE_RESIDENT_MEMINFO_DELAY_MS=100 --
+  want_exit 0
+  expect_resident "$RB_PID"
+  expect_new "$RB_PID" true
+  p=$(builder_of "$RB_PID")
+  [ "$p" != "$previous" ] || fail "readInterval noDelay: the delay setting did not change the key"
+  wait_idle "$p"
+  last=0
+  for i in 1 2 3; do
+    sleep 1.1
+    memory_status "readInterval noDelay 100 sample $i"
+    [ "$MR_COUNT" -gt "$last" ] || fail "readInterval noDelay 100: no new read at sample $i"
+    [ "$MR_MS" -ge 100 ] || fail "readInterval noDelay 100: memoryReadMs $MR_MS is below 100 ms"
+    last=$MR_COUNT
+  done
+  rec_ok "$p" 'has("memoryReads") == false and has("memoryReadAtMs") == false and has("memoryReadMs") == false' \
+    "readInterval: read statistics stay out of the record"
+  read_window idle "$p"
+  rm -f "$started" "$go"
+  hold_a "$started" "$go"
+  cd "$WORK/y"
+  rbuild_bg LAKE_RESIDENT_MEMINFO_DELAY_MS=100 --
+  c=$RB_PID
+  cd "$WORK"
+  wait_file "$started" 60 || fail "readInterval held: build did not reach its held module within 60 s"
+  read_window held "$p" "$c"
+  [ ! -e "$go" ] || fail "readInterval held: module was released during the window"
+  touch "$go"
+  await_client "$c" 60
+  want_exit 0
+  expect_resident "$c"
+  expect_new "$c" false
+  [ "$(builder_of "$c")" = "$p" ] || fail "readInterval held: build ran in another process"
 }
 
 # norm_out FILE: FILE without job times, with each job's position `[2/8]` as `[_/8]`, its lines sorted: jobs that run at
@@ -334,7 +443,7 @@ case_buildCross() {
   [ "$(rfield "$c" exit)" = 0 ] || fail "client $c: want exit 0; line: $(rline "$c")"
   if resident_on; then
     [ "$(builder_of "$c")" = "$p" ] || fail "the build did not run in process $p"
-    gone_within "$p" "$(now_ms)" 2000
+    gone_within "$p" "$(mono_ms)" 2000
     echo "buildCross: process $p exited $GONE_MS ms after its client"
   fi
   # The reference build: the first build of a new process in the copy, with AnonPages below the share.
@@ -360,6 +469,7 @@ case_reader
 case_defaultShare
 case_idleCross
 case_quickCross
+case_readInterval
 case_buildCross
 
 resident_end
