@@ -86,14 +86,15 @@ test_exp ! -e "$W/hash-short/$OUT/A.trace"
 test_cmd_eq '' requests hash-short materialize
 match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/hash-short.out"
 
-# A hash request outage hands the successful remote compile off to the local fallback.
+# A hash upload outage must not discard a compile whose outputs the service can still supply.
 new_chain hash-outage
 FAKE_CAS="$W/hash-outage-cas" FAKE_UNAVAILABLE_TARGET=T.A:hashes LAKE_REMOTE_EXEC_FALLBACK=local \
   remote_build hash-outage "$W/hash-outage" T.A
 test_cmd_eq 'T.A' module_runs hash-outage
 test_cmd_eq 'T.A:hashes' lazy_check runs "$W/hash-outage.requests" LakeHash
-test_cmd_eq 'local T.A' remote_results hash-outage
-match_text '0 cached (0 from manifest), 0 executed, 1 local;' "$W/hash-outage.out"
+test_cmd_eq 'executed T.A' remote_results hash-outage
+match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/hash-outage.out"
+lazy_check all-fetched "$W/hash-outage.requests" "$W/hash-outage" T.A
 
 # L-7: a lost kept output must not be replaced by a different action's result.
 # The next build must succeed without cleaning the tree.

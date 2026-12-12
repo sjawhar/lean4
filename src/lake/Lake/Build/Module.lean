@@ -3452,7 +3452,8 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   let result ← match answer with
     | .ok r => pure r
     | .error e =>
-      if e.code == .unavailable then
+      -- An eager build uploads its own copy here instead, and an outage fails that upload as `UNAVAILABLE`.
+      if e.code == .unavailable || e.code == .timeout then
         return .error (.unavailable epoch s!"rebuilding {mod.name} on the build service failed: {e.message}")
       return .error (.failed s!"rebuilding {mod.name} on the build service failed: {e.message}")
   unless result.exitCode == 0 && result.action == record.action &&
@@ -3529,7 +3530,7 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
 
 def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (usage : Bool) (inputHash : Hash) (savedTrace : SavedTrace) :
-    JobM (Except PromotionError (Std.TreeMap String Hash)) := do
+    JobM (Except PromotionError (Option (Std.TreeMap String Hash))) := do
   let cached? ← if (← mod.pkg.isArtifactCacheReadable) then
       try (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash catch e => do
         dropLogFrom e
@@ -3556,12 +3557,13 @@ def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteE
       hashes := hashes.insert ext h
     else
       missing := missing.push (rel, ext, file, o)
-  let result ← match ← hashHeldFiles s mod.name.toString (missing.map fun (rel, _, file, o) => (rel, file, o)) with
-    | .ok result => pure result
+  let result? ← match ← hashHeldFiles s mod.name.toString (missing.map fun (rel, _, file, o) => (rel, file, o)) with
+    | .ok result? => pure result?
     | .error e => return .error e
+  let some result := result? | return .ok none
   for i in [0:missing.size] do
     hashes := hashes.insert missing[i]!.2.1 result[i]!
-  return .ok hashes
+  return .ok (some hashes)
 
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
 service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
@@ -3631,16 +3633,17 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if record.action.isEmpty || record.outputs.size != found.size then
       error s!"{mod.name}: the build service returned an invalid output record"
     mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
-    let hashes ← if s.cfg.lazy then do
+    let hashes? : Option (Std.TreeMap String Hash) ← if s.cfg.lazy then do
       if usage then
         unless (← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]) do
           remoteUnavailable s outcome why pos (← remoteEpoch)
             s!"the build service did not answer while fetching cutoff inputs for {mod.name}"
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
       match ← mod.heldOutputHashes s record usage inputHash savedTrace with
-      | .ok hashes => pure hashes
+      | .ok hashes? => pure hashes?
       | .error e => e.leave s outcome why pos
-    else do
+    else pure none
+    let hashes ← hashes?.getDM do
       materializeOrLeave s outcome why pos mod.name.toString (found.map fun (_, d, p, x) => (d, p, x))
       pure {}
     outcome.set (run.asError "source-changed")

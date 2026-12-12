@@ -959,21 +959,22 @@ was sent. An `UNAVAILABLE` answer means the service did not answer (contract C5.
 request got before a probe (`awaitService`) found the service again must not undo that verdict; the
 job sends the request again or probes, by `retryWhileUnavailable`'s epoch rule. An `UNAVAILABLE`
 answer whose `missing` names one of `lost`, inputs that the caller can make again
-(`runRetryingLost`), came from a service that answered, and is not noted either. -/
+(`runRetryingLost`), came from a service that answered, and is not noted either. With `noteOutage`
+false no answer is noted: the caller does without the request (`hashHeldFiles`). -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
-    (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error Json) := do
+    (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) : BaseIO (Except RemoteExec.Error Json) := do
   let r ← RemoteExec.call s.client method params
   if let .error e := r then
-    if e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then
+    if noteOutage && e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then
       noteUnreachable s epoch s!"build service at {s.cfg.endpoint} did not answer: {e.message}"
   return r
 
 /-- Sends a `run` request and parses its result; `epoch` is `remoteEpoch`, read before, and `lost` the
-inputs whose loss the caller handles (see `callService`). A result that does not parse is an `internal`
-error whose code text is Lake's `malformed-result`, the code of its line. -/
-public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : Array RemoteExec.Digest := #[]) :
-    JobM (Except RemoteExec.Error RemoteExec.RunResult) := do
-  match ← callService s epoch "run" params lost with
+inputs whose loss the caller handles (see `callService`, also for `noteOutage`). A result that does not parse is an
+`internal` error whose code text is Lake's `malformed-result`, the code of its line. -/
+public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : Array RemoteExec.Digest := #[])
+    (noteOutage := true) : JobM (Except RemoteExec.Error RemoteExec.RunResult) := do
+  match ← callService s epoch "run" params lost noteOutage with
   | .error e => return .error e
   | .ok j => match RemoteExec.RunResult.ofJson? j with
     | .ok r => return .ok r
@@ -1429,16 +1430,16 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
 /-- Sends the prepared request. On `INVALID`, `retryInvalid?` can give the request's by-path form, which the request's
 build kept, so that the retry promotes no input again. -/
 def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
-    (retryInvalid? : Option (JobM (Option Json))) :
+    (retryInvalid? : Option (JobM (Option Json))) (noteOutage := true) :
     JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
   let epoch ← remoteEpoch
-  let answer ← runAction s epoch params lost
+  let answer ← runAction s epoch params lost noteOutage
   if let some retry := retryInvalid? then
     if let .error e := answer then
       if e.code == .invalid then
         if let some params ← retry then
           let epoch ← remoteEpoch
-          return (epoch, ← runAction s epoch params lost)
+          return (epoch, ← runAction s epoch params lost noteOutage)
   return (epoch, answer)
 
 mutual
@@ -1503,22 +1504,22 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
 /--
 Sends `build`'s prepared request. If the answer identifies an evicted input, remakes
 that blob and prepares and sends the request once more. The answer carries the epoch
-from before its request so the caller can distinguish an outage from a stale failure.
+from before its request so the caller can distinguish an outage from a stale failure. `noteOutage` is `callService`'s.
 -/
 public partial def runRetryingLost (s : RemoteSession)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    (retryInvalid? : Option (JobM (Option Json)) := none) (noteOutage := true) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
     | .error e => return .error e
-  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid? noteOutage
   let lost := lostInputs r byDigest
   if lost.isEmpty then return .ok (epoch, r)
   let (params, byDigest) ← match ← remakeLost s lost build with
     | .ok r => pure r
     | .error e => return .error e
-  let (epoch, result) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+  let (epoch, result) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid? noteOutage
   unless (lostInputs result byDigest).isEmpty do
     return .error (.failed "the build service still lacks a requested input after rebuilding it")
   return .ok (epoch, result)
@@ -1686,11 +1687,12 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{rel}\t{hash bytes}"
 "#
 
-/-- Asks the service for the real Lake hashes of the given outputs, without downloading them. -/
+/-- The hash action needs uploads that eager builds avoid. On `UNAVAILABLE` or `TIMEOUT`, `none` asks the caller to
+fetch and hash the outputs locally instead, without changing the session's verdict on other requests. -/
 public def hashHeldFiles (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) :
-    JobM (Except PromotionError (Array Hash)) := do
-  if files.isEmpty then return .ok #[]
+    JobM (Except PromotionError (Option (Array Hash))) := do
+  if files.isEmpty then return .ok (some #[])
   let rels := files.map (·.1)
   let params := Json.mkObj [
     ("argv", toJson (#[s!"{s.sysroot}/bin/lean", "--run", "lakehash.lean"] ++ rels)),
@@ -1705,13 +1707,15 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     ("mnemonic", "LakeHash"),
     ("target", s!"{target}:hashes")]
   let byDigest := files.map fun (_, file, o) => (o.digest, file)
-  let (epoch, answer) ← match ← runRetryingLost s (pure (.ok (params, byDigest))) with
+  let (_, answer) ← match ← runRetryingLost s (pure (.ok (params, byDigest))) (noteOutage := false) with
     | .ok answer => pure answer
     | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
     | .ok result => pure result
-    | .error e => return .error (PromotionError.ofError e epoch (bad e.message))
+    | .error e =>
+      if e.code == .unavailable || e.code == .timeout then return .ok none
+      return .error (.failed (bad e.message))
   unless result.exitCode == 0 && result.outputs.isEmpty do
     return .error (.failed (bad s!"unexpected hash action result (exit code {result.exitCode})"))
   let lines := result.stdout.split '\n' |>.toList
@@ -1727,7 +1731,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     unless actual == rel.toSlice && n < 2^64 do
       return .error (.failed (bad s!"unexpected hash line for {rel}"))
     hashes := hashes.push (Hash.ofHashable n.toUInt64)
-  return .ok hashes
+  return .ok (some hashes)
 
 /-- A native artifact that a service action made (`NativeAction.buildRemote`), with the service's record of it, the
 job's line, and the trace of the action's inputs after the request promoted them (`NativeAction.retrace`). -/

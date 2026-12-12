@@ -623,6 +623,8 @@ In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `
 
 With `LAKE_REMOTE_EXEC_LAZY=1`, Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads. The setting does not change trace hashes or action keys. Valid values have no effect outside service mode. Lake rejects invalid values even when no service is configured.
 
+When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. This does not compile the module locally or change its cached or executed result, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. Other hash-action errors still fail the build.
+
 With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, or whose inputs Lake could not trace again, has no saved trace, so Lake writes all of its outputs, as with `LAKE_REMOTE_EXEC_LAZY=0`.
 
 These commands fetch held files they need:
