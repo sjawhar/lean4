@@ -264,6 +264,7 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_GUARD_PERCENT memory guard's line, percent of the limit (default: 75)
   LAKE_RESIDENT_MEMORY_MARGIN bytes below the guard's line for the default share (default: 1 GiB)
   LAKE_RESIDENT_MEMINFO       file read for MemTotal and AnonPages (default: /proc/meminfo)
+  LAKE_RESIDENT_MEMINFO_DELAY_MS test setting: milliseconds waited after each memory read (default: 0)
   LAKE_RESIDENT_MEMLIMIT      file read for the memory limit (default: cgroup limit file)
   LAKE_RESIDENT_LOG           client log file (default: <directory>/clients.log)
   LAKE_RESIDENT_START_TIMEOUT seconds a client waits for a new process's record (default: 10)
@@ -1174,8 +1175,12 @@ have. With the watch off (`LAKE_RESIDENT_WATCH=0`) the process frees what a buil
 just after the build ends, so between two builds both are 0 once it has done so; with it
 on, they count the kept results, and a second line `watch=<value> named=<n>` gives the
 watch's state and the count of paths it named since the last build, each of at most 100
-of them on a line `named <path>` after it. `lake resident status --place <file>` prints
-instead, for each path of the file (one to a line), one line: the path, a tab and where
+of them on a line `named <path>` after it. The last line is
+`memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`: the number of memory reads since
+the process started, the last finished read's start on the monotonic clock, and its
+length, both in milliseconds. These live counts and times are not in the record on disk.
+`lake resident status --place <file>` prints instead, for each path of the file (one
+to a line), one line: the path, a tab and where
 the watch places an event on it: `module <module>`, `key <key>...`, `none <class>
 <reason>` or `unplaced <why>`, the fields separated by tabs. Without a process of this
 workspace and Lake it prints nothing and exits with 1. It starts, stops and waits for no

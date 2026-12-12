@@ -167,6 +167,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_GUARD_PERCENT", toString defaultGuardPercent),
     ("LAKE_RESIDENT_MEMORY_MARGIN", toString defaultMemoryMargin),
     ("LAKE_RESIDENT_MEMINFO", defaultMeminfo.toString),
+    ("LAKE_RESIDENT_MEMINFO_DELAY_MS", "0"),
     ("LAKE_RESIDENT_MEMLIMIT", memLimit.toString),
     ("LAKE_RESIDENT_LOG", (settings.dir / "clients.log").toString),
     ("LAKE_RESIDENT_START_TIMEOUT", toString defaultStartTimeoutSecs),

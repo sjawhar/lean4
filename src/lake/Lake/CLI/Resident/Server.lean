@@ -126,6 +126,18 @@ structure HeldState where
   /-- The kept store of the last build, between builds, where the watch is on (`Reuse.endBuild`). -/
   keptStore? : Option (IO.Ref BuildStore) := none
 
+/-- The last finished memory read and its live status counters, published together after the read ends. -/
+structure MemoryState where
+  reading : MemoryReading
+  reads : Nat
+  readAtMs : Nat
+  readMs : Nat
+
+def MemoryState.read (settings : MemorySettings) : BaseIO MemoryState := do
+  let readAtMs ← IO.monoMsNow
+  let reading ← Resident.readMemory settings
+  return {reading, reads := 1, readAtMs, readMs := (← IO.monoMsNow) - readAtMs}
+
 structure Server where
   podRoot : FilePath
   secretPath : FilePath
@@ -161,8 +173,8 @@ structure Server where
   /-- The process's own standard error, which no client's build writes to. -/
   stderr : IO.FS.Stream
   memorySettings : MemorySettings
-  /-- The last reading of the pod's memory, which the record gives. -/
-  memory : IO.Ref MemoryReading
+  /-- The last finished memory read, with counters that only the live status reply gives. -/
+  memory : Std.Mutex MemoryState
   /-- Kept open for the process's life: their handles hold the lock and the signal handler. -/
   lockHandle : IO.FS.Handle
   signalHandler : Signal
@@ -176,7 +188,7 @@ def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) : IO Unit
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
     idleSince, startedAt := st.startedAt, watchSetupMs? := ← st.reuse.setupMs?
   }
-  Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.get).toJson)
+  Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.atomically get).reading.toJson)
 
 /-- The identities of `paths`. -/
 def snapshot (paths : Array FilePath) : BaseIO (Array (FilePath × Option FileId)) :=
@@ -235,20 +247,21 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     let some alive := s.clientAlive? | return
     unless ← alive.get do shutdown st.pfx st.id
 
-/-- Reads the pod's memory, keeps the reading for the record, and says whether `AnonPages` has
-reached the share. -/
+/-- Reads the pod's memory and publishes the finished reading, its count, start and length in one step. -/
 def Server.readMemory (st : Server) : BaseIO Bool := do
-  let reading ← Resident.readMemory st.memorySettings
-  st.memory.set reading
-  return reading.over
+  let sample ← MemoryState.read st.memorySettings
+  st.memory.atomically (modify fun prev => {sample with reads := prev.reads + 1})
+  return sample.reading.over
 
-/-- The timer: reads the pod's memory every 500 ms, also during a build, drains the watch (rule 3), and checks
-whether the process must exit. -/
-partial def Server.timerLoop (st : Server) : IO Unit := do
-  IO.sleep 500
+/-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory,
+also during a build. Late work never moves the following deadlines. -/
+partial def Server.timerLoop (st : Server) (deadline : Nat) (readNext := false) : IO Unit := do
+  let now ← IO.monoMsNow
+  if now < deadline then IO.sleep (deadline - now).toUInt32
+  if readNext then discard st.readMemory
   st.reuse.drain
-  st.exitIfDue (checkFiles := true) (memoryOver := ← st.readMemory)
-  st.timerLoop
+  st.exitIfDue (checkFiles := true) (memoryOver := (← st.memory.atomically get).reading.over)
+  st.timerLoop (deadline + 500) (!readNext)
 
 /-- A build request of a client. -/
 structure BuildRequest where
@@ -764,8 +777,11 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   let place := ((parsePayload? payload).bind fun j => (j.getObjValAs? (Array String) "place").toOption).getD #[]
   let (jobResults, storeEntries) ← (← st.held.atomically get).counts
   let watch ← st.reuse.statusFields place
+  let memory ← st.memory.atomically get
   conn.send <| jsonFrame Frame.status <| Json.mkObj <| [
-    ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries)] ++ watch
+    ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries),
+    ("memoryReads", toJson memory.reads), ("memoryReadAtMs", toJson memory.readAtMs),
+    ("memoryReadMs", toJson memory.readMs)] ++ watch
 
 /-- This process's peak resident size (`VmHWM` of `/proc/self/status`), in KiB. -/
 def selfPeakKiB? : BaseIO (Option Nat) := do
@@ -894,14 +910,14 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let some info ← procInfo? pid | return 1
   let me : ProcId := {pid, startTime := info.startTime}
   let memorySettings ← MemorySettings.read
-  let memory ← IO.mkRef (← readMemory memorySettings)
+  let memory ← Std.Mutex.new (← MemoryState.read memorySettings)
   let lakeBuild ← lakeBuildFiles
   let startedAt ← wallMs
   let record (port : Nat) : Record := {
     format, id, pid, startTime := me.startTime, workspace := entry.workspace, keyHash := entry.keyHash
     lakeBuild, port, state := "starting", idleSince := 0, startedAt
   }
-  writeRecord pfx ((record 0).toJson #[] (← memory.get).toJson)
+  writeRecord pfx ((record 0).toJson #[] (← memory.atomically get).reading.toJson)
   let lockHandle ← IO.FS.Handle.mk (lockFile pfx) .append
   lockHandle.lock
   let holds (e : PodRecord) (grace : Nat) : BaseIO Bool := do
@@ -921,7 +937,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   IO.setAccessRights cookieTmp {user := {read := true, write := true}}
   IO.FS.writeFile cookieTmp cookie
   IO.FS.rename cookieTmp secretPath
-  writeRecord pfx ((record port).toJson #[] (← memory.get).toJson)
+  writeRecord pfx ((record port).toJson #[] (← memory.atomically get).reading.toJson)
   repeat
     if ← sigterm.isResolved then shutdown pfx id
     let some e ← readPodRecord? pdir id | shutdown pfx id
@@ -953,7 +969,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
         if s.phase == .idle then st.writeRecord .idle s.idleSince
     finally st.turn.unlock
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
-  discard <| IO.asTask (prio := .dedicated) st.timerLoop
+  discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
   st.acceptLoop listener
   return 0
 

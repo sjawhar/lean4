@@ -31,6 +31,8 @@ def noLimit : Nat := 2 ^ 62
 public structure MemorySettings where
   /-- `LAKE_RESIDENT_MEMINFO`, else `/proc/meminfo`. -/
   meminfo : FilePath
+  /-- `LAKE_RESIDENT_MEMINFO_DELAY_MS`: test setting, milliseconds waited after each read; unset adds no wait. -/
+  delayMs : Nat
   /-- `LAKE_RESIDENT_MEMLIMIT`; unset, cgroup v1's file where it reads, else cgroup v2's. -/
   limitFile? : Option FilePath
   /-- `LAKE_RESIDENT_MEMORY_SHARE`: the share, in percent of the limit. -/
@@ -43,6 +45,7 @@ public structure MemorySettings where
 public def MemorySettings.read : BaseIO MemorySettings := do
   return {
     meminfo := (← envPath? "LAKE_RESIDENT_MEMINFO").getD defaultMeminfo
+    delayMs := (← envNat? "LAKE_RESIDENT_MEMINFO_DELAY_MS").getD 0
     limitFile? := ← envPath? "LAKE_RESIDENT_MEMLIMIT"
     sharePercent? := ← envNat? "LAKE_RESIDENT_MEMORY_SHARE"
     guardPercent := (← envNat? "LAKE_RESIDENT_GUARD_PERCENT").getD defaultGuardPercent
@@ -93,8 +96,8 @@ def readLimit (s : MemorySettings) : BaseIO (Except String (FilePath × String))
     | .error e => errors := errors.push s!"{file}: {e}"
   return .error s!"no readable limit: {"; ".intercalate errors.toList}"
 
-/-- Reads `AnonPages` and the limit, as the guard reads them. -/
-public def readMemory (s : MemorySettings) : BaseIO MemoryReading := do
+/-- Reads the files for `readMemory`, including each reason the reading is off. -/
+def readMemoryFiles (s : MemorySettings) : BaseIO MemoryReading := do
   let text ← match ← (IO.FS.readFile s.meminfo).toBaseIO with
     | .ok text => pure text
     | .error e => return {on := false, why := s!"no readable AnonPages in {s.meminfo}: {e}"}
@@ -126,5 +129,11 @@ public def readMemory (s : MemorySettings) : BaseIO MemoryReading := do
     why := s!"MemTotal of {s.meminfo}, {memTotal} bytes, is at most the limit in {file}, {limit} \
       bytes, so its AnonPages is the pod's; the share is {shareWhy}"
   }
+
+/-- Reads `AnonPages` and the limit, as the guard reads them, then waits for the test setting's delay, if any. -/
+public def readMemory (s : MemorySettings) : BaseIO MemoryReading := do
+  let reading ← readMemoryFiles s
+  if s.delayMs > 0 then IO.sleep s.delayMs.toUInt32
+  return reading
 
 end Lake.Resident
