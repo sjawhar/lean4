@@ -43,3 +43,10 @@ for fallback in fail default; do
   done
 done
 test_exp "$failures" = 0
+
+new_chain hash-internal
+FAKE_ERROR_TARGET=T.A:hashes:INTERNAL LAKE_REMOTE_EXEC_LAZY=1 remote_status 1 hash-internal "$W/hash-internal" T.B
+match_text 'hashing T.A on the build service failed: T.A:hashes: the service answered INTERNAL' \
+  "$W/hash-internal.out"
+test_cmd_eq T.A:hashes lazy_check runs "$W/hash-internal.requests" LakeHash
+test_cmd_eq '' requests hash-internal materialize

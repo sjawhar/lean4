@@ -623,7 +623,7 @@ In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `
 
 With `LAKE_REMOTE_EXEC_LAZY=1`, Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads. The setting does not change trace hashes or action keys. Valid values have no effect outside service mode. Lake rejects invalid values even when no service is configured.
 
-When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. This does not compile the module locally or change its cached or executed result, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. Other hash-action errors still fail the build.
+When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. If fetching succeeds, the module keeps its cached or executed result without a local compile, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. A failed fetch follows the usual fallback policy. Other hash-action errors still fail the build.
 
 With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, or whose inputs Lake could not trace again, has no saved trace, so Lake writes all of its outputs, as with `LAKE_REMOTE_EXEC_LAZY=0`.
 
@@ -723,7 +723,7 @@ Under `local`, Lake asks the service again with a `hello` on a bridge of its own
 * If the service runs another Lean, the later modules build on this machine with the result `toolchain-mismatch`, and Lake stops asking.
 * If the service refuses, nothing changes, and Lake asks again.
 
-Lake stops asking when the build ends: it waits at most 1 s for a `hello` still in flight, and then goes on, or exits, without its answer. A compile that failed on the service, and the answers `OOM`, `TIMEOUT` and `DISK_LIMIT`, are the result of the module, never a reason to fall back.
+Lake stops asking when the build ends: it waits at most 1 s for a `hello` still in flight, and then goes on, or exits, without its answer. A compile that failed on the service, and the answers `OOM`, `TIMEOUT` and `DISK_LIMIT`, are the result of the module, not a reason to fall back. A `TIMEOUT` while replaying a lost output follows `LAKE_REMOTE_EXEC_FALLBACK`, as `UNAVAILABLE` does. The hash action has its own fetch-and-hash fallback, described in [Outputs the service holds](#outputs-the-service-holds).
 
 ### Another Lean on the Service
 
