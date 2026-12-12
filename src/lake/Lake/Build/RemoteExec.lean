@@ -1638,18 +1638,23 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
 end
 
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
-`replay?` selects this reader's retry instead of using a registered producer.
-Returns `false` only when the `local` fallback must supply the files. -/
+`replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
+blobs of `files`, which a request for several targets got (`materializeTogether`): the first try takes it as the answer
+of its own request. Returns `false` only when the `local` fallback must supply the files. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none) :
-    JobM Bool := do
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none)
+    (lost? : Option RemoteExec.Error := none) : JobM Bool := do
   if files.isEmpty then return true
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
+  let first ← IO.mkRef (lost?.filter fun e => files.any fun (digest, _, _) => isLostBlob e digest)
   let fetched ← retryWhileUnavailable (α := Unit) s outcome fun why => do
     let pos ← getLogPos
     let digests := files.map (·.1)
     let epoch ← remoteEpoch
-    let answer : Except RemoteExec.Error RemoteExec.MaterializeResult ← materializeFiles s epoch files digests
+    let answer : Except RemoteExec.Error RemoteExec.MaterializeResult ←
+      match ← first.swap none with
+      | some e => pure (.error e)
+      | none => materializeFiles s epoch files digests
     let missing := match answer with
       | .ok _ => #[]
       | .error e =>
@@ -1678,6 +1683,102 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
         remoteUnavailable s outcome why pos epoch msg
       error msg
   return fetched.isSome
+
+/-- M: a request's files are read in turn (build-remote/internal/daemon/session.go:965); 32 × r24's 114 ms ≈ 4 s. -/
+def materializeFilesPerRequest : Nat := 32
+
+/--
+The materialize requests of one closure that may be in flight, K, and their bytes in flight, from the daemon's
+`config.json`, the first in its search order (build-remote/internal/config/config.go:193-215, agent-infra bbdfed3a),
+each setting it leaves out at its default, as is a `casConcurrency` below 1 (config.go:139): K is a quarter of
+`casConcurrency`, the blob reads that the daemon makes at once for all its clients (config.go:26, 256), and the bytes
+are `requestMiBInFlight` (config.go:34, 256 MiB).
+-/
+def materializeLimits : BaseIO (Nat × Nat) := do
+  let env (name : String) : BaseIO (Option String) := return (← IO.getEnv name).filter (!·.isEmpty)
+  let mut dirs : Array FilePath := #[]
+  if let some dir ← env "BUILD_REMOTE_CONFIG_DIR" then dirs := dirs.push (FilePath.mk dir)
+  if let some dir ← env "XDG_CONFIG_HOME" then
+    dirs := dirs.push (FilePath.mk dir / "build-remote")
+  else if let some home ← env "HOME" then
+    dirs := dirs.push (FilePath.mk home / ".config" / "build-remote")
+  dirs := dirs.push (FilePath.mk "/etc/build-remote")
+  let config? ← dirs.findSomeM? fun dir => do
+    let file := dir / "config.json"
+    unless (← file.pathExists) do return none
+    return some ((← (IO.FS.readFile file).toBaseIO).toOption.bind fun text => (Json.parse text).toOption)
+  let limit (key : String) (default : Nat) : Nat :=
+    ((config?.join.bind fun j => (j.getObjValAs? Nat key).toOption).filter (· > 0)).getD default
+  return (max 1 (limit "casConcurrency" 256 / 4), limit "requestMiBInFlight" 256 * 1024 * 1024)
+
+/--
+Materializes the files of `groups` (those of one target each), `n` in all, in `min K ⌈n / M⌉` requests of about
+equal size (`materializeLimits`, `materializeFilesPerRequest`), split further only where one would pass the byte
+limit, and sent together, at most K and that many bytes at once; every answer is awaited. A request whose answer
+names the lost blob of a group is sent again without the files of that group. Returns, for each group, the answer
+that named its lost blob. The files of such a group, and of a request that failed otherwise, stay missing, for the
+caller to fetch with the group's own `materializeHeldFiles?`, which notes an outage and takes the fallback; no
+answer is noted here.
+-/
+public def materializeTogether (s : RemoteSession) (groups : Array (Array (RemoteExec.Digest × FilePath × Bool))) :
+    JobM (Array (Option RemoteExec.Error)) := do
+  let (requestsInFlight, bytesInFlight) ← materializeLimits
+  let mut pending : Array (Nat × RemoteExec.Digest × FilePath × Bool) := #[]
+  let mut group := 0
+  for files in groups do
+    pending := pending ++ files.map fun (digest, file, exe) => (group, digest, file, exe)
+    group := group + 1
+  let mut lost : Array (Option RemoteExec.Error) := groups.map fun _ => none
+  while !pending.isEmpty do
+    let count := min requestsInFlight ((pending.size + materializeFilesPerRequest - 1) / materializeFilesPerRequest)
+    let mut requests : Array (Array (Nat × RemoteExec.Digest × FilePath × Bool)) := #[]
+    for i in [:count] do
+      let mut request : Array (Nat × RemoteExec.Digest × FilePath × Bool) := #[]
+      let mut bytes := requestBytes
+      for entry in pending.extract (i * pending.size / count) ((i + 1) * pending.size / count) do
+        if !request.isEmpty && bytes + entryBytes entry > bytesInFlight then
+          requests := requests.push request
+          request := #[]
+          bytes := requestBytes
+        request := request.push entry
+        bytes := bytes + entryBytes entry
+      requests := requests.push request
+    let answers ← sendAll requestsInFlight bytesInFlight requests
+    let mut again : Array (Nat × RemoteExec.Digest × FilePath × Bool) := #[]
+    for (request, answer) in requests.zip answers do
+      let .error e := answer | continue
+      let named := request.filter fun (_, digest, _) => isLostBlob e digest
+      unless named.isEmpty do
+        for (g, _) in named do lost := lost.set! g (some e)
+        again := again ++ request
+    pending := again.filter fun (g, _) => lost[g]!.isNone
+  return lost
+where
+  /-- At most the bytes of a request line without its files. -/
+  requestBytes : Nat := 64
+  /-- At most the bytes of a file's entry in a request line: each path byte escaped, the digest and the fields. -/
+  entryBytes (entry : Nat × RemoteExec.Digest × FilePath × Bool) : Nat :=
+    6 * entry.2.2.1.toString.utf8ByteSize + (toString entry.2.1.size).utf8ByteSize + 128
+  sendAll (requestsInFlight bytesInFlight : Nat)
+      (requests : Array (Array (Nat × RemoteExec.Digest × FilePath × Bool))) :
+      JobM (Array (Except RemoteExec.Error Json)) := do
+    let epoch ← remoteEpoch
+    let mut answers : Array (Except RemoteExec.Error Json) := #[]
+    let mut inFlight : Array (Task (Except RemoteExec.Error Json)) := #[]
+    let mut bytes := 0
+    for request in requests do
+      let size := request.foldl (fun n entry => n + entryBytes entry) requestBytes
+      if !inFlight.isEmpty && (inFlight.size == requestsInFlight || bytes + size > bytesInFlight) then
+        for task in inFlight do answers := answers.push (← IO.wait task)
+        inFlight := #[]
+        bytes := 0
+      let files := request.map fun (_, d, p, exe) =>
+        Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
+      let params := Json.mkObj [("files", Json.arr files)]
+      inFlight := inFlight.push (← BaseIO.asTask (callService s epoch "materialize" params (noteOutage := false)))
+      bytes := bytes + size
+    for task in inFlight do answers := answers.push (← IO.wait task)
+    return answers
 
 def lakeHashScript : String := r#"import Init
 

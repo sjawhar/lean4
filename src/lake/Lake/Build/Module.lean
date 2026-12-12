@@ -1789,27 +1789,43 @@ public def Module.hasMissingRecordedOutputs (mod : Module) (select : String → 
   mod.foldMissingRecordedOutputs record (fun ext => select ext && descrs.hasOutput ext)
     none false fun _ _ _ _ => .done true
 
-/-- The missing files of a selected record. The bridge installs the recorded bytes and executable bit;
-the Lake hash is checked before those bytes can be saved under an artifact-cache name. -/
-def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
-    (descrs? : Option ModuleOutputDescrs := none) (arts? : Option ModuleOutputArtifacts := none)
-    (replay? : Option (RemoteSession → BlobReplay) := none) :
-    JobM Bool := do
-  let needed ← mod.foldMissingRecordedOutputs record exts.contains arts? #[] fun acc output file ext =>
+/-- The selected outputs `exts` of `record` missing from the build directory, each with its file and its descriptor in
+`descrs?`. -/
+def Module.missingRecordedOutputs (mod : Module) (record : RemoteExec.Record) (exts : Array String)
+    (descrs? : Option ModuleOutputDescrs) (arts? : Option ModuleOutputArtifacts) :
+    BaseIO (Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) :=
+  mod.foldMissingRecordedOutputs record exts.contains arts? #[] fun acc output file ext =>
     .yield (acc.push (output, file, descrs?.bind (·.find? ext)))
-  if needed.isEmpty then return true
-  let some s ← remoteSession?
-    | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
-  unless (← materializeHeldFiles? s mod.name.toString
-      (needed.map fun (o, p, _) => (o.digest, p, o.executable)) (replay?.map (· s))) do
-    return false
+
+/-- Checks each fetched file of `files` against its record's digest and its descriptor's Lake hash before its bytes
+can be saved under an artifact-cache name; removes each that does not match, with an error. Whether all matched. -/
+def Module.saveFetchedOutputs (mod : Module)
+    (files : Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) : JobM Bool := do
   let cache? ← if (← mod.pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
-  for (o, file, descr?) in needed do
+  let mut matched := true
+  for (o, file, descr?) in files do
     let some descr := descr? | continue
     if (← saveMaterializedArtifact cache? o file descr) then continue
     removeFileIfExists file
     clearFileHash file
-    error s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}"
+    logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}"
+    matched := false
+  return matched
+
+/-- The missing files of a selected record. The bridge installs the recorded bytes and executable bit;
+`saveFetchedOutputs` checks them. `lost?` is an answer that named lost blobs of them (`materializeHeldFiles?`). -/
+def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
+    (descrs? : Option ModuleOutputDescrs := none) (arts? : Option ModuleOutputArtifacts := none)
+    (replay? : Option (RemoteSession → BlobReplay) := none) (lost? : Option RemoteExec.Error := none) :
+    JobM Bool := do
+  let needed ← mod.missingRecordedOutputs record exts descrs? arts?
+  if needed.isEmpty then return true
+  let some s ← remoteSession?
+    | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
+  unless (← materializeHeldFiles? s mod.name.toString
+      (needed.map fun (o, p, _) => (o.digest, p, o.executable)) (replay?.map (· s)) lost?) do
+    return false
+  unless (← mod.saveFetchedOutputs needed) do failure
   return true
 
 def Module.fetchSelectedOutputs (mod : Module) (arts : ModuleOutputArtifacts) (exts : Array String) : JobM Unit := do
@@ -3486,26 +3502,39 @@ def Module.serviceReplay (mod : Module) (s : RemoteSession) (record : RemoteExec
     (setup : JobM ModulePreSetup) (context : OutputFetchContext := .build) : BlobReplay :=
   {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest context}
 
-/-- Materializes the requested service outputs. Pass the build's selected artifacts when available;
-without them this reads the saved trace and does not start the module's elaboration job. -/
-public def Module.fetchOutputs (mod : Module) (exts : Array String)
-    (context : OutputFetchContext := .build) (arts? : Option ModuleOutputArtifacts := none) : JobM Unit := do
+/-- The module's service record (the one selected with `arts?`, else its saved trace's), its output descriptors and
+those of `exts` that they name, if any. -/
+def Module.recordedOutputs? (mod : Module) (exts : Array String) (arts? : Option ModuleOutputArtifacts) :
+    JobM (Option (RemoteExec.Record × ModuleOutputDescrs × Array String)) := do
   let (record?, descrs?) ← match arts? with
     | some arts => pure (← mod.serviceRecordOf? arts, some arts.descrs)
     | none =>
       let savedTrace ← readTraceFile mod.traceFile
       pure (savedTrace.remote?, savedTrace.moduleOutputDescrs?)
-  let some record := record? | return
-  let some descrs := descrs? | return
+  let some record := record? | return none
+  let some descrs := descrs? | return none
   let exts := exts.filter descrs.hasOutput
-  if exts.isEmpty then return
+  if exts.isEmpty then return none
+  return some (record, descrs, exts)
+
+/-- `Module.fetchOutputs`, whose first request takes `lost?`, an answer that named lost blobs of these outputs
+(`materializeHeldFiles?`). -/
+def Module.fetchOutputsAfter (mod : Module) (exts : Array String) (context : OutputFetchContext)
+    (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) : JobM Unit := do
+  let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | return
   -- An untraced result already registered the source mode of its action when it ran.
   let replay? := if context == .build && arts?.any (·.untraced) then none else some fun s =>
     mod.serviceReplay s record (do (← mod.presetup.fetch).await) (context := context)
-  unless (← mod.fetchRecordedOutputs? record exts (some descrs) arts? replay?) do
+  unless (← mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?) do
     if context == .env then
       error s!"{mod.name}: the build service did not answer; run `lake build {mod.name}` to rebuild its outputs"
     mod.buildHeldLocally exts (arts?.map (·.descrs))
+
+/-- Materializes the requested service outputs. Pass the build's selected artifacts when available;
+without them this reads the saved trace and does not start the module's elaboration job. -/
+public def Module.fetchOutputs (mod : Module) (exts : Array String)
+    (context : OutputFetchContext := .build) (arts? : Option ModuleOutputArtifacts := none) : JobM Unit :=
+  mod.fetchOutputsAfter exts context arts? none
 
 def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
   withRegisterJob s!"{self.name}:ltar" <| withCurrPackage self.pkg do
@@ -5064,14 +5093,53 @@ public def Module.fetchImportFiles (mod : Module) (context : OutputFetchContext 
     (arts? : Option ModuleOutputArtifacts := none) : JobM Unit :=
   mod.fetchOutputs importFileExts context arts?
 
-/-- Fetch all the outputs of the module's saved service action. -/
-public def Module.fetchAllOutputs (mod : Module) : JobM Unit :=
-  mod.fetchOutputs ((mod.remoteOutputFiles true).toArray.map (·.2.1))
+/--
+`Module.fetchOutputs` of each of `modules` (a module, the outputs to fetch and its selected artifacts). With lazy
+outputs, the files that they all miss are materialized together first (`materializeTogether`), and each file that is
+then present is checked as `fetchOutputs` checks it. A module that still misses a file fetches it on its own, as
+before: with its replay of a blob that the batch found lost, the fallback, and the errors of `--no-build` and of
+`context`. Eager outputs are fetched one module at a time.
+-/
+public def fetchModuleOutputs (modules : Array (Module × Array String × Option ModuleOutputArtifacts))
+    (context : OutputFetchContext := .build) : JobM Unit := do
+  unless (← getLakeEnv).remoteExec?.any (·.lazy) do
+    for (mod, exts, arts?) in modules do mod.fetchOutputs exts context arts?
+    return
+  let mut held : Array ((Module × Array String × Option ModuleOutputArtifacts) ×
+    Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) := #[]
+  for (mod, exts, arts?) in modules do
+    let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | continue
+    let needed ← mod.missingRecordedOutputs record exts (some descrs) arts?
+    unless needed.isEmpty do held := held.push ((mod, exts, arts?), needed)
+  let session? ← if held.size > 1 then remoteSession? else pure none
+  let lost : Array (Option RemoteExec.Error) ← match session? with
+    | none => pure (held.map fun _ => none)
+    | some s =>
+      materializeTogether s (held.map fun (_, files) => files.map fun (o, file, _) => (o.digest, file, o.executable))
+  if session?.isSome then
+    let mut matched := true
+    for ((mod, _, _), files) in held do
+      let present ← files.filterM fun (_, file, _) => file.pathExists
+      unless present.isEmpty do matched := (← mod.saveFetchedOutputs present) && matched
+    unless matched do failure
+  for (((mod, exts, arts?), files), lost?) in held.zip lost do
+    let missing ← files.anyM fun (_, file, _) => do return !(← file.pathExists)
+    if missing then mod.fetchOutputsAfter exts context arts? lost?
+
+/-- Fetches the parts of `modules` that Lean can load when importing them, with their selected artifacts when given. -/
+public def fetchImportFilesOf (modules : Array (Module × Option ModuleOutputArtifacts))
+    (context : OutputFetchContext := .build) : JobM Unit :=
+  fetchModuleOutputs (modules.map fun (mod, arts?) => (mod, importFileExts, arts?)) context
+
+/-- Fetches all outputs of the saved service actions of `modules`. -/
+public def fetchAllOutputsOf (modules : Array Module) : JobM Unit :=
+  fetchModuleOutputs (modules.map fun mod => (mod, (mod.remoteOutputFiles true).toArray.map (·.2.1), none))
 
 def fetchSetupImportFiles (imports : Array Module) : JobM Unit := do
-  for imp in imports do
+  let modules ← imports.mapM fun imp => do
     let arts ← (← imp.elabArts.fetch).await
-    imp.fetchImportFiles (arts? := some arts)
+    return (imp, some arts)
+  fetchImportFilesOf modules
 
 def fetchEditedImportFiles (fileName : String) (directImports : Array Module) : JobM Unit := do
   unless (← getLakeEnv).remoteExec?.any (·.lazy) do return

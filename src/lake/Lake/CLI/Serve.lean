@@ -123,11 +123,13 @@ where
 public def Package.anyTracedModule (pkg : Package) (visit : Module → LogIO Bool) : LogIO Bool :=
   pkg.anyTracedModuleM visit
 
-/-- Run a reader on all modules with saved traces. -/
-public def Package.forEachTracedModule (pkg : Package) (f : Module → JobM Unit) : JobM Unit :=
+/-- The modules with saved traces. -/
+public def Package.tracedModules (pkg : Package) : JobM (Array Module) := do
+  let mods ← IO.mkRef (#[] : Array Module)
   discard <| pkg.anyTracedModuleM fun mod => do
-    f mod
+    mods.modify (·.push mod)
     return false
+  return (← mods.get)
 
 /--
 Start the Lean LSP for the `Workspace` loaded from `config`
@@ -147,10 +149,12 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
         | throw <| IO.userError "build failed"
       if needsFetch then
         ws.runFetchM (cfg := cfg) (caption := "fetch server indexes") do
+          let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
           for pkg in ws.packages do
-            pkg.forEachTracedModule fun mod => do
+            for mod in ← pkg.tracedModules do
               unless (← mod.ileanFile.pathExists) do
-                mod.fetchOutputs #["ilean"]
+                mods := mods.push (mod, #["ilean"], none)
+          fetchModuleOutputs mods
       pure (ws.augmentedEnvVars, ws.root.moreGlobalServerArgs)
     else
       IO.eprintln "warning: package configuration has errors, falling back to plain `lean --server`"
