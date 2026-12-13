@@ -98,6 +98,7 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
   echo "# usage cutoff $cutoff"
+  export LAKE_REMOTE_EXEC_CC="$NATIVE_CC"
   make_precompiled "$W/push-$s"
   push_build "push-$s" "$W/push-$s" P
   for mod in P U; do
@@ -117,6 +118,7 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     restore_check by-path "$W/restore-$s.requests" "$mod:c.o.export" "$W/restore-$s" "$W/push-$s" "$mod"
   done
   restore_check by-path "$W/restore-$s.requests" T.B "$W/restore-$s" "$W/push-$s" P
+  export LAKE_REMOTE_EXEC_CC="$W/service-cc"
 
   # With no shared cache, even a compiler that cannot run must not prevent service-mode native builds.
   for compiler in good bad; do
