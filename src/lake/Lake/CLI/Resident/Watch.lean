@@ -1089,7 +1089,8 @@ public def Watch.nameByStat (w : Watch) (named : Named) (p : String) (keys : Arr
   let maxNamed ← w.state.atomically (return (← get).maxNamed)
   return named.add maxNamed p true keys #[] #[]
 
-/-- Checks roots without adding watches on a build's path. -/
+/-- Checks roots without adding watches on a build's path. A root whose watch ended gives `gap` even where it does not
+exist now, so that the walk after this build's keep watches it again where the build makes it. -/
 public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
   let setup := (← w.phase.get) == "setup"
   w.state.atomically do
@@ -1099,7 +1100,7 @@ public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
       let r := s.roots[i]!
       let real? := (← (IO.FS.realPath r.path).toBaseIO).toOption
       let exists_ ← r.path.isDir
-      if !setup && (r.lost || r.wd?.isNone) && exists_ then reason? := reason?.orElse fun _ => some "gap"
+      if !setup && (r.lost || (r.wd?.isNone && exists_)) then reason? := reason?.orElse fun _ => some "gap"
       if let (some a, some b) := (r.real?, real?) then
         if a != b then reason? := some "reload"
       s := {s with roots := s.roots.set! i {r with real?}}
