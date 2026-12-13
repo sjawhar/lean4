@@ -1528,8 +1528,9 @@ public def resetKeepHooks : BaseIO Unit := do
 
 /-- The hook at the build store of build `b` (`storeHook`). A hit of a kept key that the build has not reached drains
 the watch, takes out of the store the keys that the build has not reached of each unit that the drain names and of each
-unit above it, and, where the key is still in the store, walks from it (rule 6). A miss counts a key that the store
-held clean at the build's start and that no drain took out (`refetchedKeys`). -/
+unit above it, and, where the key is still in the store, walks from it (rule 6). A miss of a key that the store held at
+the build's start marks it reached, so that no later drain takes the created job out and no walk replays its kept
+records, and counts it where no drain took it out (`refetchedKeys`). -/
 def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
   hit key ctx := do
     unless held b.start key do return
@@ -1541,6 +1542,7 @@ def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
   miss key := do
     b.recs.ran.atomically (modify (key :: ·))
     if held b.start key then
+      discard <| b.reach key
       unless (← b.dropped.get).contains key do b.refetched.modify (· + 1)
 
 /-! ## The start of a build (rule 6) -/
