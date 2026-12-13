@@ -84,7 +84,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   buildDirLater cacheDirLater reload ancestorRetarget firstOffPath buildDuringWalk walkLockFree retiredDrain gapWindow
   gapWindowQ walkEvents checkHeld exitAtNotify checkFailedFetch keepStopped checkNewest keepWaitOn linkedQueued
   editDuringBuild
-  ownWrites ownWritesCache ownWritesCacheNoRestore stampsWritten hashKeptNoLink outputsFile rehash verbosityChange
+  ownWrites ownWritesCache ownWritesCacheNoRestore checkKeepsCompiled stampsWritten hashKeptNoLink outputsFile rehash
+  verbosityChange
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
@@ -1470,6 +1471,16 @@ check_dropped() {
     wexp "the check's end line: a dropped unit *$s" "$(jq -r --arg s "$s" 'any(.[]; endswith($s))' <<<"$units")" true
   done
 }
+# check_kept SUFFIX...: the background check's last `end` line drops no unit whose key ends with SUFFIX
+check_kept() {
+  resident_on || return 0
+  local units s
+  units=$(jq -c -s 'map(select(.kind == "check" and .step == "end")) | last // {} | .droppedUnits // []' \
+    "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null) || units='[]'
+  for s in "$@"; do
+    wexp "the check's end line: a dropped unit *$s" "$(jq -r --arg s "$s" 'any(.[]; endswith($s))' <<<"$units")" false
+  done
+}
 # check_restarted: the background check stopped for the last build and started again, reading that build's keep: after
 # the check's first `stopped` line, its next `start` line (waited for up to 10 s) gives the `invocation` of the last
 # build's object
@@ -2292,6 +2303,63 @@ steps_ownWritesCache() {
   against_fresh --
   against_fresh --
   wreused W.A W.B W
+}
+
+# Modules compiled to objects, whose keys reach no function of the lakefile (natives, with the artifact cache on and
+# restoring, as c-same-watch's package: L.M and L.R, whose objects the executable `app` links, and N.A, whose object N's
+# static library takes): the background check after the first build reruns each object's function in check-only mode,
+# with the object's key on the call stack as a build fetches it (the artifact cache names the key in its lookup), finds
+# it up to date and keeps the units, so the next build reuses them, as a fresh Lake builds the tree; P.A, whose dynlib
+# fetches the extern library natc, is dropped. Then, each after a build that loads the workspace again and with the walk
+# held: L.M's object replaced by a file with other bytes makes the check drop L.M; N.A's object changed in place with its
+# modification time kept, so that the rerun sees the cache entry's file and time and only the kept candidates'
+# identities show the change, makes the check drop N.A.
+case_checkKeepsCompiled() {
+  local o entry before
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter natives
+  export LAKE_RESIDENT_WATCH_HOLD_WALK=$CASE_DIR/walk.go
+  local_build --
+  wb0 --
+  lw first 0
+  touch "$CASE_DIR/walk.go"
+  wait_watch_on
+  check_dropped P.A
+  check_kept +L +L.M +L.R +N.A
+  against_fresh --
+  wreused L L.M L.R N.A
+  rm "$CASE_DIR/walk.go"
+  against_fresh -- -R
+  lw reload 0
+  o=.lake/build/ir/L/M.c.o.export
+  test_exp -f "$o"
+  # A new file, so that the cache entry that the object is a link to keeps its bytes
+  cp "$o" "$o.new"
+  chmod u+w "$o.new"
+  printf 'x' >> "$o.new"
+  mv -f "$o.new" "$o"
+  touch "$CASE_DIR/walk.go"
+  wait_watch_on
+  check_dropped +L.M
+  rm "$CASE_DIR/walk.go"
+  against_fresh -- -R
+  lw reload 0
+  o=.lake/build/ir/N/A.c.o.export
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$o.hash").o
+  [ "$o" -ef "$entry" ] ||
+    fail "$CASE: $o is not the file of its cache entry $entry (no hard link to the cache?): the in-place change needs it"
+  # The cache entry's modification time is a rerun's trace time: kept as it was, only the size and the change time,
+  # which the kept candidates' identities hold, show the change
+  before=$(stat -c '%i %h %y' -- "$o")
+  touch -r "$o" "$CASE_DIR/object.time"
+  chmod u+w "$o"
+  printf 'x' >> "$o"
+  touch -m -r "$CASE_DIR/object.time" "$o"
+  test_exp "$(stat -c '%i %h %y' -- "$o")" = "$before"
+  test_exp "$o" -ef "$entry"
+  touch "$CASE_DIR/walk.go"
+  wait_watch_on
+  check_dropped +N.A
 }
 
 # subruns VAR NOUN ITEM...: runs this script once for each ITEM, with VAR set to it, and prints each run's exit; the
