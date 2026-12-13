@@ -35,13 +35,12 @@ entry whose type it does not give. Each text declares its libc function with a b
 GNU statement expression, between the preprocessor lines `%:if defined(__linux__)` and `%:else` (`%:` is the C digraph
 of `#`, which an extern text reads as an argument reference); elsewhere it gives `-1`, and the watch is `unavailable`.
 
-After each load the process adds one watch for each directory under the covered roots (`coveredRoots`): each library's
-source roots (less subdirectories whose names start with `.`, but those under a directory that a library's glob walks),
-each package's build and output directories, and the Lake cache's `outputs/<scope>/` and `artifacts/` directories. The
-drain (`Watch.drain`) reads the descriptor until it is empty and places each event by Lake's own path functions over
-the kept workspace (`placePath`): it names a module's unit, another unit's key, a path of the Lake cache or a directory
-whose owners the kept results give, names nothing with a class, or makes the next build a fallback (`overflow`,
-`unplaced`, `gap`). It keeps no index of files.
+After a build's exit frame and keep, the walk fills its own table of the covered roots (`coveredRoots`): each library's
+source roots (less hidden subdirectories outside recursive globs), each package's build and output directories, and
+the Lake cache's `outputs/<scope>/` and `artifacts/` directories. It reads its descriptor between directories, parks
+for a build, and publishes its table and named paths together. Until then the timer and status read its phase without
+waiting for the walk. After publication the drain (`Watch.drain`) places events by Lake's path functions over the kept
+workspace (`placePath`), naming units or making the next build a fallback. It keeps no index of files.
 -/
 
 open System Lean
@@ -577,12 +576,67 @@ public structure Named where
   fallback? : Option String := none
   deriving Inhabited
 
-/-- What a setup's walk gave, for the watch log's object of the build that it set up: its `lstat` calls, its watches
-(`wds`) and the symbolic links that it recorded. -/
+/-- The fields of a walk's `published` record. -/
 public structure SetupWalk where
   lstats : Nat
   wds : PersistentHashMap UInt32 (FilePath × Bool)
   links : PersistentHashSet String
+
+/-- The stop shared by the keep, walk and check; each records the generation at which it started. -/
+public structure BackgroundStop where
+  generation : IO.Ref Nat
+  requestAt : IO.Ref Nat
+
+public def BackgroundStop.new : BaseIO BackgroundStop :=
+  return {generation := ← IO.mkRef 0, requestAt := ← IO.mkRef 0}
+
+public def BackgroundStop.request (s : BackgroundStop) : BaseIO Nat := do
+  s.requestAt.set (← wallMs)
+  s.generation.modifyGet fun generation => (generation + 1, generation + 1)
+
+public def BackgroundStop.stopped (s : BackgroundStop) (generation : Nat) : BaseIO Bool :=
+  return (← s.generation.get) != generation
+
+/-- Appends `bytes` with one `write`, so a reader that measures the file never sees a partial watch-log line. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int open(const char *, int, ...); extern long write(int, const void *, unsigned long);
+  extern int close(int); extern int *__errno_location(void);
+  int fd_ = open(lean_string_cstr(#1), 01 | 02000 | 0100 | 02000000, 0666);
+  uint32_t e_ = 0;
+  if (fd_ < 0) e_ = (uint32_t)*__errno_location();
+  else {
+    long n_ = write(fd_, lean_sarray_cptr(#2), lean_sarray_size(#2));
+    if (n_ < 0) e_ = (uint32_t)*__errno_location();
+    else if ((unsigned long)n_ != lean_sarray_size(#2)) e_ = 5;
+    close(fd_);
+  }
+  e_;
+%:else
+  (uint32_t)38;
+%:endif
+})"]
+opaque appendOnce (path : @& String) (bytes : @& ByteArray) : BaseIO UInt32
+
+public def appendWatchLog (file? : Option FilePath) (lines : Array Json) : BaseIO Unit := do
+  let some file := file? | return
+  if lines.isEmpty then return
+  let bytes := (lines.foldl (fun s line => s ++ line.compress ++ "\n") "").toUTF8
+  if (← appendOnce file.toString bytes) == ENOSYS then
+    discard <| (show IO Unit from do (← IO.FS.Handle.mk file .append).write bytes).toBaseIO
+
+public def setupFields (sw : SetupWalk) : List (String × Json) :=
+  let watches := sw.wds.foldl (init := (#[] : Array (String × Bool))) fun out _ (d, source) =>
+    out.push (d.toString, source)
+  let watches := watches.qsort (·.1 < ·.1)
+  [("walkLstats", toJson sw.lstats),
+    ("watches", Json.arr (watches.map fun (p, source) => Json.mkObj [("path", toJson p), ("source", toJson source)])),
+    ("watchCount", toJson watches.size), ("links", toJson (sw.links.toList.toArray.qsort (· < ·)))]
+
+public def watchMoment (file? : Option FilePath) (kind step : String)
+    (fields : List (String × Json) := []) : BaseIO Unit := do
+  appendWatchLog file? #[Json.mkObj ([("kind", toJson kind), ("step", toJson step),
+    ("at", toJson (← wallMs))] ++ fields)]
 
 /-- The watch of the kept workspace. -/
 public structure WatchState where
@@ -607,19 +661,40 @@ public structure WatchState where
   noDtype : Bool := false
   /-- The walk's `lstat` calls since the last setup. -/
   walkLstats : Nat := 0
-  /-- The last setup's walk, until the watch log's object of a build takes it (`Watch.takeSetup`). -/
-  setup? : Option SetupWalk := none
   deriving Inhabited
+
+public structure WalkProgress where
+  state : WatchState
+  pending : List (FilePath × Bool) := []
+  root : Nat := 0
+  started : Nat := 0
+  hold? : Option (FilePath × Option FilePath) := none
+  held : Bool := false
+  parked : Bool := false
+  /-- The events that this walk read and placed on `state`. -/
+  placed : Nat := 0
+  /-- The events that this walk read and placed on no table. -/
+  dropped : Nat := 0
 
 /-- The watch: its descriptor and state, under a lock, since the timer, a build's start, its hook and its end each
 drain it. -/
 public structure Watch where
   state : Std.Mutex WatchState
+  phase : IO.Ref String
+  walk : IO.Ref (Option WalkProgress)
+  retired : IO.Ref (List (PersistentHashMap UInt32 (FilePath × Bool)))
+  /-- The events that the walks replaced since the last publish had read (`Watch.setup`). -/
+  dropped : IO.Ref Nat
+  /-- Whether the descriptor may still hold events of retired watches that a walk removed: a stop can park the walk
+  before it has read them all, and the next walk, also one after a setup, reads the rest before it adds a watch. -/
+  drainRetired : IO.Ref Bool
 
 /-- A new watch, where Linux's inotify is available. -/
 public def Watch.new (maxNamed : Nat) : BaseIO (Option Watch) := do
   let .ok fd := callResult (← inotifyInit1 IN_NONBLOCK_CLOEXEC) | return none
-  return some {state := ← Std.Mutex.new {fd, maxNamed}}
+  return some {
+    state := ← Std.Mutex.new {fd, maxNamed}, phase := ← IO.mkRef "setup"
+    walk := ← IO.mkRef none, retired := ← IO.mkRef [], dropped := ← IO.mkRef 0, drainRetired := ← IO.mkRef false}
 
 /-- The fallback reason `r`, unless the state already holds one. -/
 def Named.fall (n : Named) (r : String) : Named :=
@@ -671,21 +746,23 @@ those that `PlaceIndex.watchesHidden` gives), recording each symbolic link it me
 failed in a way that loses events (`failed`); with `collect`, gives the files and directories it listed, which a caller
 that adds a new directory takes as created; `false` where an addition failed in a way that loses events (`gap`). A
 directory that is gone (`ENOENT`) adds nothing. Each entry's type is the listing's (`listTyped`); only an entry whose
-type it does not give is read with `lstat` (`walkLstats`).
+type it does not give is read with `lstat` (`walkLstats`). Once `stopped` gives true, it adds no more directories under
+`dir` and gives them last, each with its source flag, for the walk to add after its stop (`WalkProgress.readEvents`).
 -/
-partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
-    BaseIO (WatchState × Array (FilePath × Bool) × Bool) := do
+partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) (stopped : BaseIO Bool := pure false) :
+    BaseIO (WatchState × Array (FilePath × Bool) × Bool × Array (FilePath × Bool)) := do
   match callResult (← inotifyAddWatch s.fd dir.toString watchMask) with
   | .error e =>
-    if e == ENOENT then return ({s with failed := s.failed.erase dir.toString}, #[], true)
-    return ({s with failed := s.failed.insert dir.toString source}, #[], false)
+    if e == ENOENT then return ({s with failed := s.failed.erase dir.toString}, #[], true, #[])
+    return ({s with failed := s.failed.insert dir.toString source}, #[], false, #[])
   | .ok wd =>
     let mut s := {s with wds := s.wds.insert wd (dir, source), dirWds := s.dirWds.insert dir.toString wd,
                          failed := s.failed.erase dir.toString}
-    let some entries ← listTyped dir s.noDtype | return (s, #[], true)
+    let some entries ← listTyped dir s.noDtype | return (s, #[], true, #[])
     let mut listed : Array (FilePath × Bool) := #[]
     let mut ok := true
     let mut lstats := 0
+    let mut rest : Array (FilePath × Bool) := #[]
     -- Without `collect`, an entry of another type does nothing
     let entries := if collect then entries else
       entries.filter fun (_, t) => t == DT_UNKNOWN || t == DT_DIR || t == DT_LNK
@@ -707,40 +784,33 @@ partial def addTree (s : WatchState) (dir : FilePath) (source collect : Bool) :
         let p := lexNorm (dir / name)
         if collect then listed := listed.push (p, true)
         if source && name.startsWith "." && !s.idx.watchesHidden p.toString then continue
-        let (s', more, ok') ← addTree s p source collect
+        if ← stopped then
+          rest := rest.push (p, source)
+          continue
+        let (s', more, ok', rest') ← addTree s p source collect stopped
         s := s'
         if collect then listed := listed ++ more
         ok := ok && ok'
+        rest := rest ++ rest'
       else if collect then listed := listed.push (lexNorm (dir / name), false)
-    return ({s with walkLstats := s.walkLstats + lstats}, listed, ok)
+    return ({s with walkLstats := s.walkLstats + lstats}, listed, ok, rest)
 
 /-- Whether the walk's listing is to report `DT_UNKNOWN` for every entry, as on a filesystem whose listing gives no
 types: the test setting `LAKE_RESIDENT_WATCH_NO_DTYPE` is `1`. -/
 def noDtype : BaseIO Bool :=
   return (← IO.getEnv "LAKE_RESIDENT_WATCH_NO_DTYPE") == some "1"
 
-/-- Removes every watch and adds those of the covered roots of `ws` (rule 2), after the first load and after every new
-load; the named paths and the fallback start again. -/
+/-- Replaces the workspace without walking it; the background task owns the next setup's table. -/
 public def Watch.setup (w : Watch) (ws : Workspace) : BaseIO Unit := do
-  let t0 ← IO.monoMsNow
-  let dtUnknown ← noDtype
-  w.state.atomically do
-    let s ← get
-    for (wd, _) in s.wds.toList do inotifyRmWatch s.fd wd
-    let mut s : WatchState :=
-      {fd := s.fd, ws? := some ws, idx := PlaceIndex.of ws, maxNamed := s.maxNamed, noDtype := dtUnknown}
-    let mut roots := coveredRoots ws
-    let mut gap := false
-    for i in [0:roots.size] do
-      let r := roots[i]!
-      unless s.dirWds.contains r.path.toString do
-        let (s', _, ok) ← addTree s r.path r.source false
-        s := s'
-        unless ok do gap := true
-      roots := roots.set! i {r with wd? := s.dirWds.find? r.path.toString}
-    let named : Named := if gap then ({} : Named).fall "gap" else {}
-    set {s with roots, named, setupMs? := some ((← IO.monoMsNow) - t0),
-                setup? := some {lstats := s.walkLstats, wds := s.wds, links := s.links}}
+  w.phase.set "setup"
+  let previous ← w.walk.swap none
+  if let some p := previous then w.dropped.modify (· + p.placed + p.dropped)
+  let old ← w.state.atomically get
+  let old := previous.map (·.state) |>.getD old
+  unless old.wds.isEmpty do w.retired.modify (old.wds :: ·)
+  let s : WatchState := {
+    fd := old.fd, ws? := some ws, idx := PlaceIndex.of ws, roots := coveredRoots ws, maxNamed := old.maxNamed}
+  w.state.atomically (set s)
 
 /-- Whether the drain is held (`LAKE_RESIDENT_WATCH_DRAIN_HOLD` names a file that exists). -/
 def drainHeld : BaseIO Bool := do
@@ -753,11 +823,12 @@ def WatchState.rootOf? (s : WatchState) (wd : UInt32) : Option Nat :=
 
 /--
 Places one event of the watch state `s` (rule 4): updates the watches (an ended watch, a new directory's watches with
-the entries it lists as created) and gives what it names, or its fallback.
+the entries it lists as created) and gives what it names, or its fallback, and the directories of a new directory that
+it did not add once `stopped` gave true (`addTree`).
 -/
-def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) :
-    BaseIO (WatchState × Array (String × Placed)) := do
-  if has e.mask IN_Q_OVERFLOW then return (s, #[("", .fallback "overflow")])
+def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) (stopped : BaseIO Bool := pure false) :
+    BaseIO (WatchState × Array (String × Placed) × Array (FilePath × Bool)) := do
+  if has e.mask IN_Q_OVERFLOW then return (s, #[("", .fallback "overflow")], #[])
   if has e.mask IN_IGNORED || has e.mask IN_DELETE_SELF || has e.mask IN_MOVE_SELF then
     let mut s := s
     let mut out : Array (String × Placed) := #[]
@@ -767,36 +838,202 @@ def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) :
     if has e.mask IN_IGNORED then
       if let some (dir, _) := s.wds.find? e.wd then
         s := {s with wds := s.wds.erase e.wd, dirWds := s.dirWds.erase dir.toString}
-    return (s, out)
-  let some (dir, source) := s.wds.find? e.wd | return (s, #[("", .fallback "unplaced")])
-  if e.name.isEmpty then return (s, #[("", .fallback "unplaced")])
+    return (s, out, #[])
+  let some (dir, source) := s.wds.find? e.wd | return (s, #[("", .fallback "unplaced")], #[])
+  if e.name.isEmpty then return (s, #[("", .fallback "unplaced")], #[])
   let p := lexNorm (dir / e.name)
   let ps := p.toString
   -- An event on a symbolic link under a covered root
   if s.links.contains ps then
     let s := if has e.mask IN_DELETE || has e.mask IN_MOVED_FROM then {s with links := s.links.erase ps} else s
-    return (s, #[(ps, .fallback "unplaced")])
+    return (s, #[(ps, .fallback "unplaced")], #[])
   if has e.mask IN_CREATE || has e.mask IN_MOVED_TO then
     if let .ok md ← p.symlinkMetadata.toBaseIO then
       if md.type == .symlink then
-        return ({s with links := s.links.insert ps}, #[(ps, .fallback "unplaced")])
+        return ({s with links := s.links.insert ps}, #[(ps, .fallback "unplaced")], #[])
   let placed ← placePath ctx p e.mask
   if has e.mask IN_ISDIR && (has e.mask IN_CREATE || has e.mask IN_MOVED_TO) then
     -- A new directory: its watches first, then each entry it lists, taken as created
-    if source && e.name.startsWith "." && !s.idx.watchesHidden ps then return (s, #[(ps, placed)])
-    let (s, listed, ok) ← addTree s p source true
+    if source && e.name.startsWith "." && !s.idx.watchesHidden ps then return (s, #[(ps, placed)], #[])
+    let (s, listed, ok, rest) ← addTree s p source true stopped
     let mut out : Array (String × Placed) := #[(ps, placed)]
     unless ok do out := out.push (ps, .fallback "gap")
     for (q, isDir) in listed do
       let mask := IN_CREATE ||| (if isDir then IN_ISDIR else 0)
       out := out.push (q.toString, ← placePath ctx q mask)
-    return (s, out)
-  return (s, #[(ps, placed)])
+    return (s, out, rest)
+  return (s, #[(ps, placed)], #[])
+
+def walkHold? (ws : Workspace) : BaseIO (Option (FilePath × Option FilePath)) := do
+  let some text ← IO.getEnv "LAKE_RESIDENT_WATCH_HOLD_WALK" | return none
+  match text.splitOn ":" with
+  | [file] => return some (FilePath.mk file, none)
+  | file :: dirs => return some (FilePath.mk file, some (lexNorm (ws.dir / ":".intercalate dirs)))
+  | _ => return none
+
+/-- The test setting `LAKE_RESIDENT_WATCH_HOLD_RETIRED`: after a walk's first read of retired watches' events, which
+gave `dropped`, holds the walk while the file that it names does not exist, until `stopped` gives true. -/
+def holdRetired (log? : Option FilePath) (dropped : Nat) (stopped : BaseIO Bool) : BaseIO Unit := do
+  let some file ← envPath? "LAKE_RESIDENT_WATCH_HOLD_RETIRED" | return
+  watchMoment log? "setup" "retiredHeld" [("droppedEvents", toJson dropped)]
+  repeat
+    if (← stopped) || (← file.pathExists) then break
+    IO.sleep 10
+
+/-- Reads the walk's events until the descriptor is empty or `stopped` gives true, each read's events placed on the
+walk's table; a new directory's directories that its addition left at the stop go first in `pending`. -/
+def WalkProgress.readEvents (p : WalkProgress) (mkCtx : PlaceIndex → PlaceCtx) (log? : Option FilePath)
+    (stopped : BaseIO Bool) : BaseIO (WalkProgress × Bool) := do
+  let mut s := p.state
+  let mut restart := false
+  let mut placedEvents := p.placed
+  let mut rest : Array (FilePath × Bool) := #[]
+  repeat
+    if ← stopped then break
+    let (err, bytes) ← inotifyRead s.fd 65536
+    if err != 0 then
+      unless err == EAGAIN do s := {s with named := s.named.fall "gap"}
+      break
+    if bytes.isEmpty then break
+    for e in decodeEvents bytes do
+      if has e.mask IN_Q_OVERFLOW then restart := true
+      let old := s.wds
+      let (next, placed, left) ← s.onEvent (mkCtx s.idx) e stopped
+      s := next
+      placedEvents := placedEvents + 1
+      rest := rest ++ left
+      if s.roots.any (·.lost) then restart := true
+      -- Only a new directory adds watches (`onEvent`)
+      if has e.mask IN_ISDIR && (has e.mask IN_CREATE || has e.mask IN_MOVED_TO) then
+        for (wd, (path, _)) in s.wds.toList do
+          unless old.contains wd do watchMoment log? "setup" "added" [("path", toJson path.toString)]
+      for (path, event) in placed do
+        match event with
+        | .names keys cache dirs => s := {s with named := s.named.add s.maxNamed path false keys cache dirs}
+        | .fallback reason => s := {s with named := s.named.fall reason}
+        | .nothing .. => pure ()
+  return ({p with state := s, placed := placedEvents, pending := rest.toList ++ p.pending}, restart)
+
+/-- The private table survives a park, but no dedicated thread survives it. -/
+public partial def Watch.runWalk (w : Watch) (stop : BackgroundStop) (generation : Nat)
+    (mkCtx : PlaceIndex → PlaceCtx) (log? : Option FilePath) : BaseIO Bool := do
+  if (← w.phase.get) != "setup" then return true
+  let saved ← w.walk.swap none
+  let initial ← w.state.atomically get
+  let some workspace := initial.ws? | return false
+  let mut p ← match saved with
+    | some p => do
+      watchMoment log? "setup" "walkResumed"
+      pure {p with parked := false}
+    | none => do
+      watchMoment log? "setup" "walkStart"
+      let roots ← initial.roots.mapM fun root => do
+        return {root with real? := (← (IO.FS.realPath root.path).toBaseIO).toOption}
+      w.state.atomically (modify fun state => {state with roots})
+      pure {
+        state := {initial with roots, noDtype := ← noDtype}, started := ← IO.monoMsNow
+        hold? := ← walkHold? workspace}
+  let park (p : WalkProgress) : BaseIO Bool := do
+    w.walk.set (some {p with parked := true})
+    watchMoment log? "setup" "walkParked" [("droppedEvents", toJson p.dropped)]
+    return false
+  let mut retired ← w.retired.swap []
+  unless retired.isEmpty do w.drainRetired.set true
+  while !retired.isEmpty do
+    let mut left := retired.head!
+    for (wd, _) in left.toList do
+      if ← stop.stopped generation then
+        w.retired.set (left :: retired.tail!)
+        return ← park p
+      inotifyRmWatch initial.fd wd
+      left := left.erase wd
+    retired := retired.tail!
+  let mut reads := 0
+  while ← w.drainRetired.get do
+    if ← stop.stopped generation then return ← park p
+    let (err, bytes) ← inotifyRead initial.fd 65536
+    if err != 0 || bytes.isEmpty then
+      w.drainRetired.set false
+      break
+    -- Each event here is a retired watch's, read before this walk adds any; all but their `IN_IGNORED` are dropped
+    for e in decodeEvents bytes do
+      unless has e.mask IN_IGNORED do p := {p with dropped := p.dropped + 1}
+    reads := reads + 1
+    if reads == 1 then holdRetired log? p.dropped (stop.stopped generation)
+  repeat
+    if ← stop.stopped generation then return ← park p
+    if !p.held then
+      if let some (file, dir?) := p.hold? then
+        if dir?.isNone || dir?.any (fun dir => p.state.dirWds.contains dir.toString) then
+          unless ← file.pathExists do
+            IO.sleep 10
+            continue
+          p := {p with held := true}
+    let (next, restart) ← p.readEvents mkCtx log? (stop.stopped generation)
+    p := next
+    if restart then
+      w.walk.set (some p)
+      w.setup workspace
+      return ← w.runWalk stop generation mkCtx log?
+    let mut s := p.state
+    let mut next? := p.pending.head?
+    if let some _ := next? then p := {p with pending := p.pending.tail!}
+    else if p.root < s.roots.size then
+      let root := s.roots[p.root]!
+      p := {p with root := p.root + 1}
+      if s.dirWds.contains root.path.toString then continue
+      next? := some (root.path, root.source)
+    let some (dir, source) := next? | do
+      let mut roots := s.roots
+      let mut changed := false
+      for i in [0:roots.size] do
+        let root := roots[i]!
+        let real? := (← (IO.FS.realPath root.path).toBaseIO).toOption
+        let wd? := s.dirWds.find? root.path.toString
+        if root.real?.isSome && root.real? != real? then changed := true
+        if root.real?.isNone && real?.isSome && wd?.isNone then changed := true
+        roots := roots.set! i {root with wd?, real?, lost := false}
+      if changed then
+        w.walk.set (some p)
+        w.setup workspace
+        return ← w.runWalk stop generation mkCtx log?
+      if ← stop.stopped generation then return ← park p
+      s := {s with roots, setupMs? := some ((← IO.monoMsNow) - p.started)}
+      w.state.atomically (set s)
+      w.phase.set "checking"
+      watchMoment log? "setup" "published"
+        (setupFields {lstats := s.walkLstats, wds := s.wds, links := s.links} ++
+          [("droppedEvents", toJson ((← w.dropped.swap 0) + p.dropped))])
+      return true
+    match callResult (← inotifyAddWatch s.fd dir.toString watchMask) with
+    | .error e =>
+      unless e == ENOENT do
+        s := {s with failed := s.failed.insert dir.toString source, named := s.named.fall "gap"}
+    | .ok wd =>
+      s := {s with wds := s.wds.insert wd (dir, source), dirWds := s.dirWds.insert dir.toString wd}
+      s := {s with roots := s.roots.map fun root =>
+        if root.path == dir then {root with wd? := some wd} else root}
+      if let some entries ← listTyped dir s.noDtype then
+        let mut children : Array (FilePath × Bool) := #[]
+        for (name, dtype) in entries.qsort (·.1 < ·.1) do
+          let path := lexNorm (dir / name)
+          let mut dtype := dtype
+          if dtype == DT_UNKNOWN then
+            s := {s with walkLstats := s.walkLstats + 1}
+            let .ok md ← path.symlinkMetadata.toBaseIO | continue
+            dtype := if md.type == .dir then DT_DIR else if md.type == .symlink then DT_LNK else DT_REG
+          if dtype == DT_LNK then s := {s with links := s.links.insert path.toString}
+          else if dtype == DT_DIR then
+            unless source && name.startsWith "." && !s.idx.watchesHidden path.toString do
+              children := children.push (path, source)
+        p := {p with pending := children.toList ++ p.pending}
+    p := {p with state := s}
 
 /-- Reads the watch's descriptor until it is empty (unless the drain is held) and places each event over the kept
 workspace (`placePath`); gives what this drain placed, each cache path and directory once, which `Named` also collects
 for the next build. -/
 public def Watch.drain (w : Watch) (mkCtx : PlaceIndex → PlaceCtx) : BaseIO Drained := do
+  if (← w.phase.get) == "setup" then return {}
   if ← drainHeld then return {}
   w.state.atomically do
     let s ← get
@@ -815,7 +1052,7 @@ public def Watch.drain (w : Watch) (mkCtx : PlaceIndex → PlaceCtx) : BaseIO Dr
         break
       if bytes.isEmpty then break
       for e in decodeEvents bytes do
-        let (s', placed) ← s.onEvent ctx e
+        let (s', placed, _) ← s.onEvent ctx e
         s := s'
         for (p, pl) in placed do
           match pl with
@@ -839,8 +1076,12 @@ public def Watch.drain (w : Watch) (mkCtx : PlaceIndex → PlaceCtx) : BaseIO Dr
     return out
 
 /-- Takes what the watch named since the last build's start, which starts again. -/
-public def Watch.takeNamed (w : Watch) : BaseIO Named :=
-  w.state.atomically (modifyGet fun s => (s.named, {s with named := {}}))
+public def Watch.takeNamed (w : Watch) : BaseIO Named := do
+  let named ← w.state.atomically (modifyGet fun s => (s.named, {s with named := {}}))
+  if let some p ← w.walk.get then
+    w.walk.set (some {p with state := {p.state with named := {}}})
+    return p.state.named
+  return named
 
 /-- Names the path `p` that the start of a build read (`by: stat`): a kept module's source, a stamp file, or the
 directory of the glob fallback, with the units `keys` that it names. -/
@@ -848,62 +1089,24 @@ public def Watch.nameByStat (w : Watch) (named : Named) (p : String) (keys : Arr
   let maxNamed ← w.state.atomically (return (← get).maxNamed)
   return named.add maxNamed p true keys #[] #[]
 
-/--
-The watch's start of a build (rule 6, first bullet): adds the watches of each covered root that has no live watch
-where it exists now, each with its walk, and reads the real path of each root. A root that exists now and had no live
-watch since the last build's start, or whose watch ended, is a `gap`; a root whose real path differs from the last
-build's (both existing) is a `reload`, after which the watches are those of the new paths. Each directory whose watch
-could not be added (`failed`) is added again, and the build is a `gap` either way, since writes under it went unseen.
--/
+/-- Checks roots without adding watches on a build's path. -/
 public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
-  let ws? ← w.state.atomically (return (← get).ws?)
-  let reload ← w.state.atomically do
+  let setup := (← w.phase.get) == "setup"
+  w.state.atomically do
     let mut s ← get
     let mut reason? : Option String := none
     for i in [0:s.roots.size] do
       let r := s.roots[i]!
       let real? := (← (IO.FS.realPath r.path).toBaseIO).toOption
       let exists_ ← r.path.isDir
-      let mut r := r
-      if r.lost && exists_ then reason? := reason?.orElse fun _ => some "gap"
-      if r.wd?.isNone && exists_ then
-        reason? := reason?.orElse fun _ => some "gap"
-        let (s', _, _) ← addTree s r.path r.source false
-        s := s'
-        r := {r with wd? := s.dirWds.find? r.path.toString}
+      if !setup && (r.lost || r.wd?.isNone) && exists_ then reason? := reason?.orElse fun _ => some "gap"
       if let (some a, some b) := (r.real?, real?) then
         if a != b then reason? := some "reload"
-      r := {r with real? := real?, lost := false}
-      s := {s with roots := s.roots.set! i r}
-    for (d, source) in s.failed.toList do
-      reason? := reason?.orElse fun _ => some "gap"
-      if s.dirWds.contains d then
-        s := {s with failed := s.failed.erase d}
-      else
-        let (s', _, _) ← addTree s (FilePath.mk d) source false
-        s := s'
+      s := {s with roots := s.roots.set! i {r with real?}}
+    unless s.failed.isEmpty do reason? := reason?.orElse fun _ => some "gap"
     set s
     return reason?
-  if reload == some "reload" then
-    if let some ws := ws? then
-      -- The watches move to the roots' new real paths
-      let named ← w.state.atomically (return (← get).named)
-      w.setup ws
-      let roots ← w.state.atomically (return (← get).roots)
-      let mut reals : Array (Option FilePath) := #[]
-      for r in roots do reals := reals.push (← (IO.FS.realPath r.path).toBaseIO).toOption
-      w.state.atomically (modify fun s => {s with named, roots := (s.roots.zip reals).map fun (r, real?) =>
-        {r with real?}})
-  return reload
 
-/-- The watch's end of a build's keep: a root that exists with no live watch is a `gap` at the next build's start. -/
-public def Watch.endBuild (w : Watch) : BaseIO Unit := do
-  w.state.atomically do
-    let mut s ← get
-    for i in [0:s.roots.size] do
-      let r := s.roots[i]!
-      if r.wd?.isNone && (← r.path.isDir) then s := {s with roots := s.roots.set! i {r with lost := true}}
-    set s
 
 /-- Whether a covered root lies above `p`, or is `p`. -/
 public def Watch.covers (w : Watch) (p : FilePath) : BaseIO Bool := do
@@ -919,10 +1122,6 @@ public def Watch.links (w : Watch) : BaseIO (Array String) :=
 public def Watch.setupMs? (w : Watch) : BaseIO (Option Nat) :=
   w.state.atomically do return (← get).setupMs?
 
-/-- Takes the last setup's walk, where a setup ran since the last take: the watch log's object of the build that it
-set up gives it. -/
-public def Watch.takeSetup (w : Watch) : BaseIO (Option SetupWalk) :=
-  w.state.atomically (modifyGet fun s => (s.setup?, {s with setup? := none}))
 
 /-- The workspace of the watch, with its placement's paths, once a load set it up. -/
 public def Watch.workspace? (w : Watch) : BaseIO (Option (Workspace × PlaceIndex)) :=

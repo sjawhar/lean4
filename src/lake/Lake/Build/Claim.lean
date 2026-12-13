@@ -864,6 +864,7 @@ def detachedPushScript : String :=
 
 /-- Moves `Cache.pushLogFile` to `push.log.1` once it is larger than `pushLogMaxBytes`. -/
 def rotatePushLog (cache : Cache) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let log := cache.pushLogFile
   if let .ok md ← log.metadata.toBaseIO then
     if md.byteSize > pushLogMaxBytes then
@@ -921,7 +922,8 @@ outlives the build and a Ctrl-C that stops it. Its output goes to `Cache.pushLog
 without the workspace build lock (`spawnProc` with `inheritBuildLock := false`), which it would hold
 until it ends, past the build.
 -/
-public def startBuildPush (env : Env) (cache : Cache) : IO Bool :=
+public def startBuildPush (env : Env) (cache : Cache) : IO Bool := do
+  if ← getCheckOnly then return false
   buildPush.atomically do
     if (← get).started then
       return false
@@ -974,6 +976,7 @@ Runs `lake cache push` of `cache`'s queue and waits for it, appending its output
 by then. Returns its exit code.
 -/
 public def runForegroundPush (env : Env) (cache : Cache) : IO UInt32 := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot push cache entries"
   rotatePushLog cache
   let out ← outputProc {
     cmd := env.lake.lake.toString, args := #["cache", "push", "--wait"], env := pushEnv env cache

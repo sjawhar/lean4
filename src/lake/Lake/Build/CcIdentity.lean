@@ -222,6 +222,28 @@ public def resetCcIdentity : BaseIO Unit := do
   compilerMemo.set {}
   macrosMemo.set {}
 
+/-- Successful compiler-identity inputs of a candidate keep. No running task survives in the snapshot. -/
+public structure CcIdentitySnapshot where
+  compilers : Array ((String × String) × Hash) := #[]
+  macros : Array ((String × String × Array String) × Hash) := #[]
+
+def IdentityMemo.snapshot [BEq κ] [Hashable κ] (memo : IdentityMemo κ) : BaseIO (Array (κ × Hash)) := do
+  (← memo.get).foldlM (init := #[]) fun entries key task => do
+    unless ← IO.hasFinished task do return entries
+    let .ok hash := task.get | return entries
+    return entries.push (key, hash)
+
+/-- Keeps the identity inputs that a check can reuse without running the compiler. -/
+public def snapshotCcIdentity : BaseIO CcIdentitySnapshot := do
+  return {compilers := ← compilerMemo.snapshot, macros := ← macrosMemo.snapshot}
+
+/-- Installs the candidate keep's identity inputs; a missing input still fails through the spawn guard. -/
+public def restoreCcIdentity (snapshot : CcIdentitySnapshot) : BaseIO Unit := do
+  compilerMemo.set <| snapshot.compilers.foldl (init := {}) fun memo (key, hash) =>
+    memo.insert key (.pure (.ok hash))
+  macrosMemo.set <| snapshot.macros.foldl (init := {}) fun memo (key, hash) =>
+    memo.insert key (.pure (.ok hash))
+
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
 Objective-C and Objective-C++: the one its extension names (C for others), and the C++ variant

@@ -763,6 +763,7 @@ public def ContentHashes.record (hashes : ContentHashes) (file : FilePath) (hash
 `write` per record; after a failure to open it, the build appends nothing more. -/
 def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsage.FileStamp)
     (digest : ModuleUsage.Digest) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let some path := log.file? | return
   -- after the read, which can write the log again (`loadDigestLog`)
   discard <| IO.wait log.loaded

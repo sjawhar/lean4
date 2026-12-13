@@ -1739,6 +1739,7 @@ def ModuleLine.checkKeptSource (line? : Option ModuleLine) (mod : Module)
 
 /-- Writes the job's line `o`, unless the job wrote its line already. -/
 def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
+  if ← getCheckOnly then return
   let some log := line.log? | return
   if ← line.written.swap true then return
   let start ← match ← line.start.get with
@@ -2208,6 +2209,7 @@ mode (`LAKE_REMOTE_EXEC` set, whether or not the service answers), it adds the a
 to that trace (`BuildMetadata.fromArchive`). Otherwise the trace stays as leantar wrote it.
 -/
 def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : JobM Unit := do
+  if ← getCheckOnly then error "check-only mode cannot unpack a module"
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
   let input := Json.arr #[Json.mkObj [
     ("file", toJson ltar.toString),
@@ -2267,6 +2269,7 @@ removed the archive. A witness's name holds the day it was made (`witness.<day>.
 day, so a witness in use is never removed.
 -/
 def reapWitnesses (cache : Cache) : BaseIO Unit := do
+  if ← getCheckOnly then return
   if ← witnessesReaped.modifyGet (fun done => (done, true)) then
     return
   let .ok entries ← cache.quarantineDir.readDir.toBaseIO
@@ -2312,6 +2315,7 @@ def Module.rejectArchive
   (mod : Module) (inputHash : Hash) (ltar : FilePath) (witness? : Option FilePath)
   (log : Log)
 : JobM Unit := do
+  if ← getCheckOnly then error "check-only mode cannot reject an archive"
   rejectedArchives.atomically (modify (·.insert (mod.archiveKey inputHash)))
   discard <| mod.clearOutputArtifacts.toBaseIO
   discard <| (removeFileIfExists mod.traceFile).toBaseIO
@@ -3445,6 +3449,7 @@ link hash to `descr.hash`. Otherwise, and on any error, `file` stays as it is; a
 verbose level.
 -/
 def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : JobM Unit := do
+  if ← getCheckOnly then return
   let entry := cache.artifactDir / descr.relPath
   unless (← (file.isSameFile entry).toBaseIO) matches .ok false do return
   linkCarryCheck "linkCacheEntry"
@@ -4220,6 +4225,7 @@ where
   acceptKept (presetup : ModulePreSetup) (setup : ModuleSetup) (data : BuildMetadata)
     (descrs : ModuleOutputDescrs) (cacheWith? : Option Bool)
   : JobM (Option ModuleOutputArtifacts) := do
+    if ← getCheckOnly then return none
     linkCarryCheck "Module.recBuildElabArts.acceptKept"
     writeFileHash mod.oleanFile descrs.olean.hash
     writeFileHash mod.ileanFile descrs.ilean.hash
@@ -4364,6 +4370,7 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
+      if ← getCheckOnly then error "check-only mode cannot generate module code"
       createParentDirs mod.irSetupFile
       let irSetup ← mkModuleSetup mod presetup
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty

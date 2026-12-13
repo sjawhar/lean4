@@ -189,6 +189,11 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_WATCH_MAX_NAMED", toString defaultWatchMaxNamed),
     ("LAKE_RESIDENT_WATCH_DRAIN_HOLD", ""),
     ("LAKE_RESIDENT_WATCH_NO_DTYPE", ""),
+    ("LAKE_RESIDENT_WATCH_HOLD_WALK", ""),
+    ("LAKE_RESIDENT_WATCH_HOLD_CHECK", ""),
+    ("LAKE_RESIDENT_WATCH_HOLD_NOTIFY", ""),
+    ("LAKE_RESIDENT_WATCH_HOLD_RETIRED", ""),
+    ("LAKE_RESIDENT_WATCH_HOLD_KEEP", ""),
     ("LAKE_LINK_CARRY_LOG", "")
   ]
   let pod ← podRoot
@@ -651,6 +656,7 @@ public def Settings.logFile (s : Settings) (dir? : Option FilePath := none) : Fi
 them to the client. -/
 public structure WatchLine where
   watch : String := "off"
+  keepStopped : Bool := false
   reusedModules : Nat := 0
   checkedModules : Nat := 0
   targetModules : Nat := 0
@@ -660,13 +666,14 @@ public structure WatchLine where
 public def WatchLine.toJsonFields (w : WatchLine) : List (String × Json) :=
   [("watch", Json.str w.watch), ("reusedModules", Lean.toJson w.reusedModules),
     ("checkedModules", Lean.toJson w.checkedModules), ("targetModules", Lean.toJson w.targetModules),
-    ("refetchedKeys", Lean.toJson w.refetchedKeys)]
+    ("refetchedKeys", Lean.toJson w.refetchedKeys), ("keepStopped", Lean.toJson w.keepStopped)]
 
 /-- The watch's fields of a JSON object (an `exit` frame), each missing one as its default. -/
 public def WatchLine.ofJson (j : Json) : WatchLine :=
   let n (k : String) := (j.getObjValAs? Nat k).toOption.getD 0
   {watch := (j.getObjValAs? String "watch").toOption.getD "off", reusedModules := n "reusedModules",
-   checkedModules := n "checkedModules", targetModules := n "targetModules", refetchedKeys := n "refetchedKeys"}
+   checkedModules := n "checkedModules", targetModules := n "targetModules", refetchedKeys := n "refetchedKeys",
+   keepStopped := (j.getObjValAs? Bool "keepStopped").toOption.getD false}
 
 /-- One line of the client log. -/
 public structure LogLine where

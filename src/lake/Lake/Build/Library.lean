@@ -119,6 +119,7 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
   let bootstrap := self.pkg.bootstrap
   (Job.collectArray (oJobs ++ moreOJobs) "objs").mapM fun oFiles => do
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
+      if ← getCheckOnly then error "check-only mode cannot build a static library"
       if bootstrap then
         -- The Lean core build is not built with the bundled `llvm-ar`,
         -- so it must be special-cased to resolve issues with the system `ar`.

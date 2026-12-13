@@ -7,14 +7,16 @@ module
 prelude
 public import Lake.Build.Index
 public import Lake.Build.Run
+import all Lake.Build.Run
 public import Lake.Config.Workspace
 public import Lake.CLI.Resident.Watch
 public import Lake.CLI.Resident.Dir
 import Lake.Build.Job.Register
 public import Lake.Build.RemoteExec
+import all Lake.Build.RemoteExec
 public import Lake.Build.RemoteStats
 import Lake.Build.Module
-import Lake.Build.CcIdentity
+public import Lake.Build.CcIdentity
 import Lake.Build.ModuleTimes
 import Lake.Build.StampStore
 import Lake.Build.Infos
@@ -42,13 +44,14 @@ job, each module's source identity as Lake's stat gave it, the files whose link 
 keys whose outputs have no service record only because the build did not use the service. It records no fetch and no
 file that a job checks.
 
-- **The keep** (`Reuse.endBuild`, after the `exit` frame, on the freeing task): keeps of the build's store the keys
-  that rule 5 keeps, and for each unit (a module's keys but its link keys, one link key, or one key of a library, a
-  package, an executable or an extern library) that the build ran fills in the rows of `keepRows` against the store as
-  the build left it, and stores the units its rows fetch (packed as indices), its seed reasons, its source's identity,
-  its `linked` mark (with rule 9's read of the link records) and its service mark, and the records of its keys.
+- **The keep** (`Reuse.endBuild`, after the `exit` frame, on the freeing task): fills the rows and records of the units
+  this build ran, then publishes the kept store, edges, classes and candidate identities together. Before the watch is
+  on, an arriving build stops the keep without publishing any partial state.
+- **The background check** (`Reuse.check`, after `Watch.runWalk` publishes): runs each candidate key's function in its
+  own check-only context, serves fetches from the kept store, compares its trace or result and the candidate file
+  identities, and removes each changed unit with all units above it. A build stops it before changing the environment.
 - **The start of a build** (`Reuse.begin`): the drain, the watch's roots, the identity of each package's stamp files as
-  the build read them, a fallback (`first`, `reload`, `overflow`, `unplaced`, `gap`, `options`) that drops the kept
+  the build read them, a fallback (`first`, `reload`, `setup`, `checking`, `overflow`, `unplaced`, `gap`, `options`) that drops the kept
   results; else the `lstat` of each kept module's source, each kept module of a package whose stamp file something
   other than this process wrote, the `modules` key of each library of the glob fallback, the seeds, the dirty units by
   the stored edges, and the store as the kept store less the keys of the dirty units.
@@ -72,10 +75,15 @@ the reason), whether it is a module's link key, and the declarations that the fa
 own branch conditions, are `fillRow`'s, which fills a row in from the configuration and the results in a store.
 -/
 
+public inductive KeepComparison where
+  | trace
+  | result (fn : Name)
+
 /-- One row of the table. -/
 public structure KeepRow where
   facet : Name
   memoize : Bool := true
+  compare : KeepComparison := .trace
   registers : Bool := false
   records : Array String := #[]
   /-- The reason rule 5 never keeps the facet's keys, if it never does. -/
@@ -100,13 +108,13 @@ public def keepRows : Array KeepRow := #[
    names := #[`Lake.Module.input]},
   {facet := Module.importsFacet,
    names := #[`Lake.Module.input]},
-  {facet := Module.transImportsFacet,
+  {facet := Module.transImportsFacet, compare := .result `Lake.Resident.compareModules,
    names := #[`Lake.LeanLibConfig.srcDir, `Lake.Module.imports, `Lake.Module.transImports, `Lake.PackageConfig.srcDir]},
-  {facet := Module.precompileImportsFacet,
+  {facet := Module.precompileImportsFacet, compare := .result `Lake.Resident.compareModules,
    names := #[`Lake.LeanLibConfig.precompileLibrary, `Lake.LeanLibConfig.precompileModules, `Lake.LeanLibConfig.srcDir,
    `Lake.Module.imports, `Lake.Module.precompileImports, `Lake.PackageConfig.precompileModules,
    `Lake.PackageConfig.srcDir]},
-  {facet := Module.importInfoFacet,
+  {facet := Module.importInfoFacet, compare := .result `Lake.Resident.compareImportInfo,
    names := #[`Lake.LeanConfig.allowNonModules, `Lake.LeanConfig.requiresModuleSystem, `Lake.LeanLib.extraDep,
    `Lake.LeanLibConfig.globs, `Lake.LeanLibConfig.roots, `Lake.LeanLibConfig.srcDir, `Lake.Module.header,
    `Lake.Module.metaExportInfo, `Lake.Package.defaultTargets, `Lake.PackageConfig.buildArchive,
@@ -211,11 +219,11 @@ public def keepRows : Array KeepRow := #[
    names := #[`Lake.LeanConfig.backend, `Lake.Module.bco, `Lake.Module.coExport]},
   {facet := Module.oNoExportFacet, memoize := false,
    names := #[`Lake.LeanConfig.backend, `Lake.Module.coNoExport]},
-  {facet := Module.linkInfoExportFacet, link := true,
+  {facet := Module.linkInfoExportFacet, link := true, compare := .result `Lake.Resident.compareLinkInfo,
    names := #[`Lake.ExternLib.static, `Lake.LeanConfig.moreLinkArgs, `Lake.LeanConfig.weakLinkArgs,
    `Lake.LeanLib.moreLinkLibs, `Lake.LeanLib.moreLinkObjs, `Lake.LeanLibConfig.nativeFacets, `Lake.Module.transImports,
    `Lake.ModuleFacet.fetch, `Lake.Package.externLibs, `Lake.Package.transDeps, `Lake.Target.fetchIn]},
-  {facet := Module.linkInfoNoExportFacet, link := true,
+  {facet := Module.linkInfoNoExportFacet, link := true, compare := .result `Lake.Resident.compareLinkInfo,
    names := #[`Lake.ExternLib.static, `Lake.LeanConfig.moreLinkArgs, `Lake.LeanConfig.weakLinkArgs,
    `Lake.LeanLib.moreLinkLibs, `Lake.LeanLib.moreLinkObjs, `Lake.LeanLibConfig.nativeFacets, `Lake.Module.transImports,
    `Lake.ModuleFacet.fetch, `Lake.Package.externLibs, `Lake.Package.transDeps, `Lake.Target.fetchIn]},
@@ -230,14 +238,14 @@ public def keepRows : Array KeepRow := #[
    `Lake.PackageConfig.precompileModules, `Lake.PackageConfig.restoreAllArtifacts?, `Lake.PackageConfig.testDriver,
    `Lake.Target.fetchIn, `Lake.withRegisterJob]},
   -- Library facets (`Build/Library.lean`)
-  {facet := LeanLib.defaultFacet,
+  {facet := LeanLib.defaultFacet, compare := .result `Lake.Resident.compareUnit,
    names := #[`Lake.LeanLib.defaultFacets, `Lake.LeanLib.facetCore]},
-  {facet := LeanLib.modulesFacet,
+  {facet := LeanLib.modulesFacet, compare := .result `Lake.Resident.compareModules,
    names := #[`Lake.LeanLib.extraDep, `Lake.LeanLibConfig.globs, `Lake.LeanLibConfig.srcDir, `Lake.Module.imports,
    `Lake.PackageConfig.srcDir]},
-  {facet := LeanLib.elabArtsFacet,
+  {facet := LeanLib.elabArtsFacet, compare := .result `Lake.Resident.compareUnit,
    names := #[`Lake.LeanLib.modules, `Lake.Module.elabArts]},
-  {facet := LeanLib.irArtsFacet,
+  {facet := LeanLib.irArtsFacet, compare := .result `Lake.Resident.compareUnit,
    names := #[`Lake.LeanLib.modules, `Lake.Module.irArts]},
   {facet := LeanLib.leanArtsFacet, memoize := false,
    names := #[`Lake.LeanLib.irArts]},
@@ -265,18 +273,18 @@ public def keepRows : Array KeepRow := #[
    `Lake.PackageConfig.libPrefixOnWindows, `Lake.PackageConfig.lintDriver, `Lake.PackageConfig.nativeLibDir,
    `Lake.PackageConfig.restoreAllArtifacts?, `Lake.PackageConfig.testDriver, `Lake.Target.fetchIn,
    `Lake.withRegisterJob]},
-  {facet := LeanLib.extraDepFacet,
+  {facet := LeanLib.extraDepFacet, compare := .result `Lake.Resident.compareUnit,
    names := #[`Lake.LeanLib.extraDepTargets, `Lake.LeanLibConfig.needs, `Lake.Package.extraDep,
    `Lake.Package.fetchTargetJob, `Lake.PartialBuildKey.fetchIn]},
   -- Package facets (`Build/Package.lean`)
-  {facet := Package.depsFacet},
-  {facet := Package.transDepsFacet,
+  {facet := Package.depsFacet, compare := .result `Lake.Resident.comparePackages},
+  {facet := Package.transDepsFacet, compare := .result `Lake.Resident.comparePackages,
    names := #[`Lake.Package.transDeps]},
-  {facet := Package.defaultModulesFacet,
+  {facet := Package.defaultModulesFacet, compare := .result `Lake.Resident.compareModules,
    names := #[`Lake.LeanExeConfig.exeName, `Lake.LeanExeConfig.extraDepTargets, `Lake.LeanExeConfig.nativeFacets,
    `Lake.LeanExeConfig.needs, `Lake.LeanExeConfig.root, `Lake.LeanExeConfig.srcDir, `Lake.LeanLib.modules,
    `Lake.Module.transImports, `Lake.Package.defaultTargets]},
-  {facet := Package.extraDepFacet, registers := true,
+  {facet := Package.extraDepFacet, registers := true, compare := .result `Lake.Resident.compareUnit,
    names := #[`Lake.Package.defaultTargets, `Lake.Package.extraDepTargets, `Lake.Package.fetchTargetJob,
    `Lake.Package.optBuildCache, `Lake.PackageConfig.buildArchive, `Lake.PackageConfig.buildDir,
    `Lake.PackageConfig.lintDriver, `Lake.PackageConfig.preferReleaseBuild, `Lake.PackageConfig.testDriver,
@@ -901,6 +909,10 @@ public structure Kept where
   /-- Each kept key whose outputs its run took with no service record only because that build did not use the
   service. -/
   serviceKeys : Std.HashSet BuildKey := {}
+  invocation : String := ""
+  candidates : Std.HashMap BuildKey (Array (FilePath × SrcId)) := {}
+  config : BuildConfig := {}
+  ccInputs : CcIdentitySnapshot := {}
 
 @[inline] def pushU32 (bs : ByteArray) (v : UInt32) : ByteArray :=
   bs.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
@@ -924,11 +936,12 @@ def Kept.up (k : Kept) : Array (Array Nat) := Id.run do
 def Kept.holdsUnit (k : Kept) (u : BuildKey) : Bool :=
   (k.unitIdx[u]?).any fun i => (k.units[i]?).any (·.keys > 0)
 
-/-- The module of the kept module unit whose shared library (`dynlibFile`) is `p`. -/
+/-- The module of the module unit of the table, kept or not, whose shared library (`dynlibFile`) is `p`: rule 4 names
+it whether or not its unit holds a key. -/
 def Kept.dynlibOwner (k : Kept) (p : FilePath) : Option Module :=
   let ps := (lexNorm p).toString
   k.units.findSome? fun u =>
-    if u.isModule && u.keys > 0 then
+    if u.isModule then
       (moduleOf? k.ws u.key).filter fun m => (lexNorm m.dynlibFile).toString == ps
     else none
 
@@ -1013,6 +1026,22 @@ public structure Build where
   ignored : Array (String × Option String) := #[]
   watchLog? : Option FilePath := none
   summary : IO.Ref (Option Summary)
+  context : BuildContext
+  stop : BackgroundStop
+  generation : Nat
+  holdKeep? : Option (String × FilePath) := none
+  stopPoint : IO.Ref (Option String)
+  stopAt : IO.Ref Nat
+  stopMono : IO.Ref Nat
+  stopRequestAt : IO.Ref Nat
+  keepStopped : Bool := false
+  candidates : Bool := false
+  candidateStats : Option (IO.Ref (PersistentHashMap FilePath (Option IO.FS.Metadata))) := none
+  invocation : String
+  startAt : Nat
+  exitAt : IO.Ref Nat
+  stopWaitMs : Nat := 0
+  dropMs : Nat := 0
 
 /-- The classes of a unit at a build's start (`classes` line), as bits beside the seed bits. -/
 def classNamed : UInt8 := 32
@@ -1324,6 +1353,14 @@ def Build.drainIn (b : Build) (w : Watch) : BaseIO Unit := do
 
 /-! ## The kept results' owner: the resident process's reuse -/
 
+/-- A keep that a build's stop ended (`Reuse.endBuild`): when it started and when it reached the stop, and how long the
+drops of the kept store and of the build's stores took (`Reuse.noteStoreDrop`), by the monotonic clock in
+milliseconds. -/
+public structure KeepStop where
+  startMs : Nat
+  stopMs : Nat
+  dropMs : Nat
+
 /-- The watch and the kept results of the resident process. -/
 public structure Reuse where
   /-- The watch, where it is on and Linux's inotify is available. -/
@@ -1338,6 +1375,16 @@ public structure Reuse where
   /-- The stamp files' baseline, which only a new load clears (`beforeLoad`). -/
   stamps : Std.Mutex StampBaseline
   cpus : Nat
+  stop : BackgroundStop
+  generation : IO.Ref Nat
+  /-- The walk and the check's task, with when it started by the monotonic clock in milliseconds. -/
+  background : IO.Ref (Option (Task Unit × Nat))
+  stoppedKeep : IO.Ref Bool
+  keepStop : IO.Ref (Option KeepStop)
+  startAt : IO.Ref Nat
+  stopWaitMs : IO.Ref Nat
+  dropMs : IO.Ref Nat
+  keptRef : IO.Ref BuildStore
 
 /-- The reuse of a process whose settings are `settings`: its watch where it is on and available. -/
 public def Reuse.new (settings : Settings) : BaseIO Reuse := do
@@ -1347,10 +1394,54 @@ public def Reuse.new (settings : Settings) : BaseIO Reuse := do
       | none => pure (none, "unavailable")
     else pure (none, "off")
   return {watch?, state, kept := ← IO.mkRef none, build := ← IO.mkRef none, pending := ← IO.mkRef none,
-          loads := ← IO.mkRef 0, stamps := ← Std.Mutex.new {}, cpus := ← cpuCount}
+          loads := ← IO.mkRef 0, stamps := ← Std.Mutex.new {}, cpus := ← cpuCount,
+          stop := ← BackgroundStop.new, generation := ← IO.mkRef 0, background := ← IO.mkRef none,
+          stoppedKeep := ← IO.mkRef false, keepStop := ← IO.mkRef none,
+          startAt := ← IO.mkRef 0, stopWaitMs := ← IO.mkRef 0,
+          dropMs := ← IO.mkRef 0, keptRef := ← IO.mkRef {}}
 
 /-- Whether the process keeps results between builds. -/
 public def Reuse.active (r : Reuse) : Bool := r.watch?.isSome
+
+public def Reuse.requestStop (r : Reuse) : BaseIO Nat := do
+  if r.active then r.stop.request else pure 0
+
+/--
+Waits until the walk and the check have stopped, and drops the kept store where the check has not ended. Records the
+next build's `stopWaitMs`, from its stop request (`requestMs`, by the monotonic clock), or from the start of the work
+that it stopped where that came later, to that work's stop, so that a build that queued behind another counts no part
+of that build; and its `dropMs`, the drops that it waits for after the stop: those of a stopped keep and of the kept
+store.
+-/
+public def Reuse.stopBackground (r : Reuse) (requestMs : Nat := 0) : BaseIO Unit := do
+  let background? ← r.background.swap none
+  if let some (task, _) := background? then IO.wait task
+  let stoppedMs ← IO.monoMsNow
+  let keep? ← r.keepStop.swap none
+  let some w := r.watch? | return
+  let mut stopWaitMs := 0
+  let mut dropMs := 0
+  if let some k := keep? then
+    stopWaitMs := k.stopMs - max requestMs k.startMs
+    dropMs := k.dropMs
+  unless (← w.phase.get) == "on" do
+    if let some (_, startMs) := background? then stopWaitMs := stopWaitMs + (stoppedMs - max requestMs startMs)
+    let dropStart ← IO.monoMsNow
+    r.kept.set none
+    r.keptRef.set {}
+    dropMs := dropMs + ((← IO.monoMsNow) - dropStart)
+  r.stopWaitMs.set stopWaitMs
+  r.dropMs.set dropMs
+
+/-- Whether the keep of the last build stopped for a build that comes after it. -/
+public def Reuse.keepStopped (r : Reuse) : BaseIO Bool :=
+  return (← r.keepStop.get).isSome
+
+/-- Adds the drop of the stopped keep's build's stores (`Server.endBuild`), from `startMs` by the monotonic clock to
+now, to that keep's drops. -/
+public def Reuse.noteStoreDrop (r : Reuse) (startMs : Nat) : BaseIO Unit := do
+  let now ← IO.monoMsNow
+  r.keepStop.modify (·.map fun k => {k with dropMs := k.dropMs + (now - startMs)})
 
 /-- The watch's last setup time in milliseconds (`watchSetupMs`), where the watch is on and has been set up. -/
 public def Reuse.setupMs? (r : Reuse) : BaseIO (Option Nat) := do
@@ -1402,14 +1493,6 @@ def watchLogFile? (w : Watch) (err : IO.FS.Stream) : BaseIO (Option FilePath) :=
     return none
   return some p
 
-/-- Appends the JSON lines `ls` to the watch log `file?`, where it is set. -/
-def appendWatchLog (file? : Option FilePath) (ls : Array Json) : BaseIO Unit := do
-  let some file := file? | return
-  if ls.isEmpty then return
-  discard <| (show IO Unit from do
-    let h ← IO.FS.Handle.mk file .append
-    h.putStr (ls.foldl (fun (s : String) j => s ++ j.compress ++ "\n") "")
-    h.flush).toBaseIO
 
 /-- The names of the classes of `bits` (`named`, `target`, `linked`, `service`, `above`, `dropped`), in that order. -/
 def classNames (bits : UInt8) : Array String :=
@@ -1466,6 +1549,18 @@ def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
 def lstat? (p : FilePath) : BaseIO (Option IO.FS.Metadata) := do
   return (← p.symlinkMetadata.toBaseIO).toOption
 
+def candidateStat (memo : IO.Ref (PersistentHashMap FilePath (Option IO.FS.Metadata))) (p : FilePath) :
+    BaseIO (Option IO.FS.Metadata) := do
+  if let some md? := (← memo.get).find? p then return md?
+  let md? ← lstat? p
+  memo.modify fun old => if old.contains p then old else old.insert p md?
+  return md?
+
+def Build.stat (b : Build) : FilePath → BaseIO (Option IO.FS.Metadata) :=
+  match b.candidateStats with
+  | some memo => candidateStat memo
+  | none => lstat?
+
 /-- The kept results of `k`'s sources that differ from their `lstat` now (`readSourceStamp?`'s identity, a link count
 above 1, or no regular file): the named units with their paths, and whether the read found the source with more than
 one link, which makes its class `linked` (rule 5, "How each key is classed") rather than `named`. -/
@@ -1521,14 +1616,16 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   discard <| w.drain (← r.ctxNow)
   let rootReason? ← w.startBuild
   let mut named ← w.takeNamed
+  if rootReason?.isSome then w.setup ws
   let mut prev? ← r.kept.modifyGet fun k => (k, none)
   let pending ← r.pending.modifyGet fun p => (p, none)
   let mut fallback? : Option String := none
   if let some p := pending then fallback? := some p
-  else if prev?.isNone then fallback? := some "first"
   else if rootReason? == some "reload" then fallback? := some "reload"
-  else if let some f := named.fallback? then fallback? := some f
   else if rootReason? == some "gap" then fallback? := some "gap"
+  else if (← w.phase.get) != "on" then fallback? := some (← w.phase.get)
+  else if prev?.isNone then fallback? := some "first"
+  else if let some f := named.fallback? then fallback? := some f
   if fallback?.isNone then
     if let some k := prev? then
       if ctx.outputsFile?.isSome || k.cfg != cfg || k.includes != includes || k.ignored != ignored then
@@ -1561,13 +1658,27 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let moduleOwners ← IO.mkRef (none : Option (Std.HashMap String Nat))
   let new (fallback? : Option String) (start keptStore : BuildStore) (prev? : Option Kept) (named : Named) :
       BaseIO Build := do
+    let candidates := (← w.phase.get) != "on"
+    let candidateStats ← if candidates then some <$> IO.mkRef {} else pure none
     return {
       fallback?, ws, storeRef, start, keptStore, prev?, named, recs := ← BuildRecs.new,
       reached := ← Shards.new 64 {}, walkLock := ← Std.Mutex.new (), dropped := ← IO.mkRef {},
-      drainNamed := ← IO.mkRef {}, moduleOwners,
+      drainNamed := ← IO.mkRef {}, moduleOwners, context := ctx, stop := r.stop,
+      stopAt := ← IO.mkRef 0, stopMono := ← IO.mkRef 0, stopRequestAt := ← IO.mkRef 0,
+      generation := ← r.generation.get, stopPoint := ← IO.mkRef none, holdKeep? := ← do
+        let some text ← IO.getEnv "LAKE_RESIDENT_WATCH_HOLD_KEEP" | pure none
+        match text.splitOn ":" with
+        | point :: file => pure (some (point, FilePath.mk (":".intercalate file)))
+        | _ => pure none
+      candidates, candidateStats,
+      keepStopped := ← r.stoppedKeep.swap false, invocation := ← remoteInvocationId.get,
+      startAt := ← r.startAt.get, exitAt := ← IO.mkRef 0,
+      stopWaitMs := ← r.stopWaitMs.get, dropMs := ← r.dropMs.get,
       refetched := ← IO.mkRef 0, cfg, includes, cc?, ignored, watchLog?, summary := ← IO.mkRef none
     }
-  if fallback?.isSome then prev? := none
+  if fallback?.isSome then
+    prev? := none
+    r.keptRef.set {}
   let some k := prev? | do
     let b ← new fallback? {} {} none named
     r.build.set (some b)
@@ -1662,7 +1773,9 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
 
 /-- Has the next build's start come through `Reuse.begin` (`Server.handling`), and its stamp files through
 `Reuse.observeStamps` and `Reuse.stampWritten`. -/
-public def Reuse.handling (r : Reuse) : BaseIO Unit := do
+public def Reuse.handling (r : Reuse) (generation : Nat) : BaseIO Unit := do
+  r.generation.set generation
+  r.startAt.set (← wallMs)
   if r.active then
     buildStartHook.set (some r.begin)
     stampOpenHook.set (some r.observeStamps)
@@ -1706,13 +1819,45 @@ def madeOutput (job : OpaqueJob) : BaseIO Bool := do
   unless ← IO.hasFinished job.task do return false
   return job.task.get.state.action > .replay
 
+
+def Build.keepGoing (b : Build) (point : String) : BaseIO Bool := do
+  if (← b.stopPoint.get).isSome then return false
+  if let some (held, file) := b.holdKeep? then
+    if held == point then
+      repeat
+        if b.candidates && (← b.stop.stopped b.generation) then break
+        if ← file.pathExists then break
+        IO.sleep 10
+  unless b.candidates do return true
+  unless ← b.stop.stopped b.generation do return true
+  let first ← b.stopPoint.modifyGet fun old => if old.isNone then (true, some point) else (false, old)
+  if first then
+    b.stopRequestAt.set (← b.stop.requestAt.get)
+    b.stopAt.set (← wallMs)
+    b.stopMono.set (← IO.monoMsNow)
+  return false
 /-- The watch's fields of the build that ran (at its end, before its `exit` frame), with each module's outcome: each
 module that the build reached is `reused` (its unit was clean at the build's start and none of its kept keys ran),
 `built` (a registered job of its unit made output) or `checked`, with the number of its kept keys whose function ran
 and its first reason. -/
-public def Reuse.summary (r : Reuse) : BaseIO WatchLine := do
-  let some b ← r.build.get | return {watch := r.state}
+public def Reuse.summary (r : Reuse) (full := false) : BaseIO WatchLine := do
+  let some b ← r.build.get | do
+    let watch ← match r.watch? with
+      | some w => w.phase.get
+      | none => pure r.state
+    return {watch, keepStopped := ← r.stoppedKeep.get}
   if let some s ← b.summary.get then return s.line
+  if !full && b.prev?.isNone then
+    let ran ← b.recs.ran.atomically get
+    let mut units : Std.HashSet BuildKey := {}
+    for key in ran do
+      let unit := unitKey key
+      if unit matches .packageModule .. then units := units.insert unit
+    for shard in b.reached.shards.toArray do
+      for key in (← shard.atomically get).toList do
+        let unit := unitKey key
+        if unit matches .packageModule .. then units := units.insert unit
+    return {watch := b.fallback?.getD "on", checkedModules := units.size, keepStopped := b.keepStopped}
   let watch := (b.fallback?.getD "on")
   -- The units whose keys ran, with the count of those that the kept store held; the units whose jobs made output
   let ran ← b.recs.ran.atomically get
@@ -1746,6 +1891,8 @@ public def Reuse.summary (r : Reuse) : BaseIO WatchLine := do
   let fills ← IO.mkRef ({} : Std.HashMap BuildKey Fill)
   let us := (ranUnits.toArray.map (·.1)) ++ reachedUnits.toArray
   for u in us do
+    if full then
+      unless ← b.keepGoing "modules" do return {watch, keepStopped := b.keepStopped}
     let .packageModule _ m := u | continue
     if seen.contains u then continue
     seen := seen.insert u
@@ -1773,7 +1920,7 @@ public def Reuse.summary (r : Reuse) : BaseIO WatchLine := do
   for key in b.namedNew do
     unless key matches .packageModule .. do units := units.push (key.toString, "named")
   let line : WatchLine := {
-    watch, reusedModules := (modules.filter (·.outcome == "reused")).size
+    watch, keepStopped := b.keepStopped, reusedModules := (modules.filter (·.outcome == "reused")).size
     checkedModules := (modules.filter (·.outcome != "reused")).size
     targetModules := (modules.filter (·.target)).size, refetchedKeys := ← b.refetched.get
   }
@@ -1848,8 +1995,8 @@ least it. A candidate is `linked` where its links are more than Lake's own plus 
 time is later than the latest `c` that any record gives for its device and inode. A line that does not parse, and a
 record of another `v` or that cannot be read, count nothing. With `lines`, each candidate's line of the watch log.
 -/
-def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandidate) (lines : Bool) :
-    BaseIO LinkReading := do
+def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandidate) (lines : Bool)
+    (stopped : BaseIO Bool := pure false) : BaseIO LinkReading := do
   if cands.isEmpty then return {}
   let artifactPrefix ← match ← (absolutePath artifactDir).toBaseIO with
     | .ok p => pure (p.toString ++ "/")
@@ -1876,6 +2023,7 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
     let base := (e.fileName.dropEnd 6).toString
     let mut wanted : Std.HashSet (String × Nat) := {}
     for (lo, hi) in bounds[1:] do
+      if ← stopped then return {}
       let some (p, nums?) := LinkRecord.nameOf? bs lo hi | continue
       let some (d, i, pd, pi, c, f) := nums? | continue
       unless ids.contains (d, i) do continue
@@ -1907,6 +2055,7 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
     let mut counted := 0
     let mut nameJsons : Array Json := #[]
     for p in order do
+      if ← stopped then return {}
       let nls := byPath.getD p #[]
       let ds := LinkRecord.dirOf p
       let dirMd ← match dirMds[ds]? with
@@ -1957,14 +2106,15 @@ def candidate (p : FilePath) (md : IO.FS.Metadata) (lake : UInt64) : Array LinkC
 /-- The candidates among an output at `file` and its cache entry `entry?`: Lake's own count of the output is 2 where it
 is its cache entry (the same device and inode, `isCacheEntry`), else 1 (the artifact cache is off, or holds a copy);
 a cache entry that is another file is a checked file of its own, of count 1. -/
-def outputLinked (file : FilePath) (entry? : Option FilePath) : BaseIO (Array LinkCandidate) := do
-  let md? ← lstat? file
+def outputLinked (file : FilePath) (entry? : Option FilePath)
+    (stat : FilePath → BaseIO (Option IO.FS.Metadata) := lstat?) : BaseIO (Array LinkCandidate) := do
+  let md? ← stat file
   let entry := entry?.getD file
   if entry == file then
     return match md? with
       | some md => candidate file md 1
       | none => #[]
-  let e? ← lstat? entry
+  let e? ← stat entry
   match md?, e? with
   | some md, some e =>
     if e.device == md.device && e.inode == md.inode then return candidate file md 2
@@ -1973,11 +2123,11 @@ def outputLinked (file : FilePath) (entry? : Option FilePath) : BaseIO (Array Li
   | none, some e => return candidate entry e 1
   | none, none => return #[]
 
-/-- The candidates among the checked files of a module's kept `elabArts`: its outputs and their cache entries, their
-`.hash` files, its trace and its cache mapping. The outputs and their `.hash` files are left out where Lake's own stat
-counted them in this build (`outputStatHook`). -/
+/-- The link candidates of a module's elaboration and IR artifacts. Lake's own output stats replace the keep's
+stats where they counted those files; the remaining stats also identify pre-on candidates for the background check. -/
 def moduleLinked (ws : Workspace) (store : BuildStore) (mod : Module)
-    (lakeStat? : Option (Bool × Array (FilePath × IO.FS.Metadata × UInt64))) : BaseIO (Array LinkCandidate) := do
+    (lakeStat? : Option (Bool × Array (FilePath × IO.FS.Metadata × UInt64)))
+    (stat : FilePath → BaseIO (Option IO.FS.Metadata) := lstat?) : BaseIO (Array LinkCandidate) := do
   let cache := ws.lakeCache
   let mut out : Array LinkCandidate := #[]
   if let some (_, fs) := lakeStat? then
@@ -1988,37 +2138,49 @@ def moduleLinked (ws : Workspace) (store : BuildStore) (mod : Module)
   let outs := elabOutputs arts
   unless lakeStat?.isSome do
     for a in outs do
-      out := out ++ (← outputLinked a.path (some (cache.artifactDir / a.descr.relPath)))
+      out := out ++ (← outputLinked a.path (some (cache.artifactDir / a.descr.relPath)) stat)
   unless lakeStat?.any (·.1) do
     for a in outs do
       let entry := cache.artifactDir / a.descr.relPath
       if a.path == entry then continue
       let hashFile := FilePath.mk (a.path.toString ++ ".hash")
-      if let some h ← lstat? hashFile then
+      if let some h ← stat hashFile then
         out := out ++ candidate hashFile h 1
   let mut files := #[mod.traceFile]
   if ← IO.hasFinished job.task then
     files := files.push (cache.outputsFile mod.pkg.cacheScope job.task.get.state.trace.hash)
+  if let some ir ← resultIn? store mod.irArts then
+    for a in elabOutputs ir do
+      if outs.any (·.path == a.path) then continue
+      let entry := cache.artifactDir / a.descr.relPath
+      out := out ++ (← outputLinked a.path (some entry) stat)
+      if a.path != entry then
+        let hashFile := FilePath.mk (a.path.toString ++ ".hash")
+        if let some md ← stat hashFile then out := out ++ candidate hashFile md 1
+    files := files.push mod.irTraceFile
+    if let some irJob := store.getInfo? mod.irArts then
+      files := files.push (cache.outputsFile mod.pkg.cacheScope irJob.getTrace.hash)
   for p in files do
-    if let some md ← lstat? p then
+    if let some md ← stat p then
       out := out ++ candidate p md 1
   return out
 
 /-- The candidates among a native key's checked files: its file and its cache entry, which its trace names (without a
 trace that names one, the file alone, of count 1), its trace, its `.hash` and its cache mapping, of the trace's input
 hash. -/
-def nativeLinked (ws : Workspace) (store : BuildStore) (key : BuildKey) : BaseIO (Array LinkCandidate) := do
+def nativeLinked (ws : Workspace) (store : BuildStore) (key : BuildKey)
+    (stat : FilePath → BaseIO (Option IO.FS.Metadata) := lstat?) : BaseIO (Array LinkCandidate) := do
   let some file ← nativeFileOf ws store key | return #[]
   let cache := ws.lakeCache
   let traceFile := nativeTraceFile file
   let data? ← traceData traceFile
   let entry? := data?.bind fun d => (SavedTrace.ok d).artifactDescr?.map (cache.artifactDir / ·.relPath)
-  let mut out ← outputLinked file entry?
+  let mut out ← outputLinked file entry? stat
   let mut files := #[traceFile, FilePath.mk (file.toString ++ ".hash")]
   if let some d := data? then
     if let some pkg := pkgOf? ws key then files := files.push (cache.outputsFile pkg.cacheScope d.depHash)
   for p in files do
-    if let some md ← lstat? p then
+    if let some md ← stat p then
       out := out ++ candidate p md 1
   return out
 
@@ -2153,7 +2315,8 @@ With `again` (*fill again*), only the rows: the unit's `linked` mark and source 
 -/
 def fillUnit (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (store : BuildStore) (r : RecsSnap)
     (idx : ModIndex) (filled : BuildKey → Bool)
-    (chain : BuildKey → BaseIO (Array BuildKey × Bool × Array BuildKey)) (again : Bool) (u : BuildKey) :
+    (chain : BuildKey → BaseIO (Array BuildKey × Bool × Array BuildKey)) (again : Bool) (u : BuildKey)
+    (stat : FilePath → BaseIO (Option IO.FS.Metadata)) :
     BaseIO UnitFill := do
   let mod? : Option Module := match idx.units[u]? with
     | some mod => some mod
@@ -2200,12 +2363,12 @@ def fillUnit (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (stor
   let mut out : UnitFill := {key := u, down := down.toArray, seeds, mismatch, fetched, above, caches}
   if again then return out
   if let some mod := mod? then
-    out := {out with links := (← moduleLinked ws store mod r.outputs[u]?)}
+    out := {out with links := (← moduleLinked ws store mod r.outputs[u]? stat)}
     for key in keys do
       if isNative key && held store key then
-        out := {out with links := out.links ++ (← nativeLinked ws store key)}
+        out := {out with links := out.links ++ (← nativeLinked ws store key stat)}
   else if isNative u then
-    out := {out with links := (← nativeLinked ws store u)}
+    out := {out with links := (← nativeLinked ws store u stat)}
   if let some mod := mod? then
     if let some id := r.sources[u]? then
       out := {out with src? := some (mod.leanFile, id)}
@@ -2242,8 +2405,250 @@ structure ClassPass where
   units : Std.HashSet BuildKey
   bad : Array BuildKey
 
+def candidateFiles (k : Kept) (u : KUnit) : BaseIO (Array FilePath) := do
+  let mut files : Array FilePath := #[]
+  if let some mod := moduleOf? k.ws u.key then
+    files := #[mod.traceFile, mod.irTraceFile]
+    let artifacts : Array (Option ModuleOutputArtifacts) :=
+      #[← resultIn? k.store mod.elabArts, ← resultIn? k.store mod.irArts]
+    for arts? in artifacts do
+      if let some arts := arts? then
+        for a in elabOutputs arts do
+          files := files.push a.path |>.push (FilePath.mk (a.path.toString ++ ".hash"))
+          files := files.push (k.ws.lakeCache.artifactDir / a.descr.relPath)
+    let hashes := #[(k.store.getInfo? mod.elabArts).map (·.getTrace.hash),
+      (k.store.getInfo? mod.irArts).map (·.getTrace.hash)]
+    for hash? in hashes do
+      if let some hash := hash? then files := files.push (k.ws.lakeCache.outputsFile mod.pkg.cacheScope hash)
+  let keys := if u.isModule then classFacets.map (.facet u.key ·) |>.filter isNative else #[u.key].filter isNative
+  for key in keys do
+    if let some file ← nativeFileOf k.ws k.store key then
+      let trace := nativeTraceFile file
+      files := files.push file |>.push trace |>.push (FilePath.mk (file.toString ++ ".hash"))
+      if let some metadata ← traceData trace then
+        if let some descr := (SavedTrace.ok metadata).artifactDescr? then
+          files := files.push (k.ws.lakeCache.artifactDir / descr.relPath)
+        if let some pkg := pkgOf? k.ws key then
+          files := files.push (k.ws.lakeCache.outputsFile pkg.cacheScope metadata.depHash)
+  return files
+
+def Build.candidateIdentities (b : Build) (k : Kept) : BaseIO Kept := do
+  unless b.candidates do return k
+  let some stats := b.candidateStats | return k
+  let stats ← stats.get
+  let mut candidates : Std.HashMap BuildKey (Array (FilePath × SrcId)) := {}
+  for unit in k.units do
+    unless ← b.keepGoing "identities" do return k
+    if unit.keys == 0 then continue
+    let mut ids : Array (FilePath × SrcId) := #[]
+    let mut seen : Std.HashSet FilePath := {}
+    for file in ← candidateFiles k unit do
+      if seen.contains file then continue
+      seen := seen.insert file
+      if let some (some md) := stats.find? file then ids := ids.push (file, SrcId.ofMetadata md)
+    candidates := candidates.insert unit.key ids
+  return {k with candidates}
+
+def compareModules (a b : Array Module) : Bool :=
+  a.size == b.size && (a.zip b).all (fun (a, b) => a.name == b.name && a.pkg.keyName == b.pkg.keyName)
+
+def comparePackages (a b : Array Package) : Bool :=
+  a.size == b.size && (a.zip b).all (fun (a, b) => a.keyName == b.keyName)
+
+def compareUnit (_ _ : Unit) : Bool := true
+
+def compareImportInfo (a b : ModuleImportInfo) : Bool :=
+  #[a.trace, a.transTrace, a.metaTransTrace, a.allTransTrace, a.legacyTransTrace, a.irSigTrace, a.irSigTransTrace].map
+    (·.hash) ==
+  #[b.trace, b.transTrace, b.metaTransTrace, b.allTransTrace, b.legacyTransTrace, b.irSigTrace, b.irSigTransTrace].map
+    (·.hash)
+
+def compareLinkInfo (a b : ModuleLinkInfo) : Bool :=
+  a.args == b.args && a.objs == b.objs && reprStr a.libs == reprStr b.libs
+
+unsafe def compareResultImpl (fn : Name) (a b : Opaque) : Bool :=
+  if fn == `Lake.Resident.compareModules then compareModules a.cast b.cast
+  else if fn == `Lake.Resident.comparePackages then comparePackages a.cast b.cast
+  else if fn == `Lake.Resident.compareUnit then compareUnit a.cast b.cast
+  else if fn == `Lake.Resident.compareImportInfo then compareImportInfo a.cast b.cast
+  else if fn == `Lake.Resident.compareLinkInfo then compareLinkInfo a.cast b.cast
+  else false
+
+@[implemented_by compareResultImpl]
+opaque compareResult (fn : Name) (a b : Opaque) : Bool
+
+/--
+Whether rule 10's check keeps a key, from the rerun of its function in check-only mode (`rerun`) and the kept job's
+result (`kept`): the rerun ended `.ok`, with no cancellation, no request to rebuild and no action above a replay; it
+fetched no key that the kept store does not hold (`missing`); the kept job ended `.ok`; their traces have the same hash
+and modification time; and the key's row (`row?`) compares their results by its function, or compares by trace.
+-/
+public def keepAfterRerun (row? : Option KeepRow) (missing : Bool) (kept rerun : JobResult Opaque) : Bool :=
+  match rerun, kept with
+  | .ok value state, .ok previous previousState =>
+    !(state.canceled || state.wantsRebuild || state.action > .replay) && !missing &&
+      state.trace.hash == previousState.trace.hash && state.trace.mtime == previousState.trace.mtime &&
+      match row? with
+      | some row =>
+        match row.compare with
+        | KeepComparison.result fn => compareResult fn previous value
+        | KeepComparison.trace => true
+      | none => false
+  | _, _ => false
+
+def infoOf? (ws : Workspace) (key : BuildKey) : Option BuildInfo :=
+  match resolve ws key with
+  | (.mod mod, f) => some (mod.facetCore f)
+  | (.lib lib, f) => some (lib.facetCore f)
+  | (.pkg pkg, f) => some (pkg.facetCore f)
+  | (.exe exe, f) => some (exe.facetCore f)
+  | _ => none
+
+def runFacet (info : BuildInfo) : FetchM OpaqueJob := do
+  match info with
+  | .facet _ kind data facet =>
+    let some config := (← getWorkspace).findFacetConfig? facet | error "unknown facet"
+    if h : config.kind = kind then
+      return (← config.fetchFn (cast (by simp [h]) data)).toOpaque
+    else error "facet kind mismatch"
+  | .target .. => error "check-only mode cannot run a custom target"
+
+partial def checkFetch (k : Kept) (stop : BackgroundStop) (generation : Nat) (missing : IO.Ref Bool) :
+    IndexBuildFn RecBuildM := fun info => do
+  if ← stop.stopped generation then error "background check stopped"
+  if let some job := k.store.get? info.key then return job
+  match hinfo : info with
+  | .facet _ kind data facet =>
+    if let some config := k.ws.findFacetConfig? facet then
+      if !config.memoize then
+        if h : config.kind = kind then
+          let job ← EquipT.run (config.fetchFn (cast (by simp [h]) data))
+            (checkFetch k stop generation missing)
+          return cast (by simp [hinfo, BuildInfo.key, BuildData]) job
+    missing.set true
+    error "background check fetched a key absent from the kept store"
+  | .target .. =>
+    missing.set true
+    error "background check fetched a custom target"
+
+def waitCheckJobs (jobs : JobQueue) : BaseIO Unit := do
+  repeat
+    let pending ← jobs.swap []
+    if pending.isEmpty then return
+    for job in pending do discard <| IO.wait job.task
+
+def checkKey (k : Kept) (ctx : BuildContext) (store : IO.Ref BuildStore)
+    (stop : BackgroundStop) (generation : Nat) (key : BuildKey) : BaseIO Bool := do
+  try
+    if ← stop.stopped generation then return false
+    let some old := k.store.get? key | return false
+    let some info := infoOf? k.ws key | return false
+    let missing ← IO.mkRef false
+    let result ← (runFacet info).toFn (checkFetch k stop generation missing) none {} store ctx {}
+    let .ok job _ := result | return false
+    let result ← IO.wait job.task
+    let kept : JobResult Opaque := match old.task.get with
+      | .ok previous s => .ok (Opaque.mk previous) s
+      | .error e s => .error e s
+    return keepAfterRerun (rowOf? key) (← missing.get) kept result
+  finally
+    waitCheckJobs ctx.registeredJobs
+
+public def Reuse.check (r : Reuse) (generation : Nat) (log? : Option FilePath) : BaseIO Unit := do
+  unless r.active do return
+  let some k ← r.kept.get | return
+  let invocation := [("invocation", toJson k.invocation)]
+  watchMoment log? "check" "start" invocation
+  let hold? ← envPath? "LAKE_RESIDENT_WATCH_HOLD_CHECK"
+  checkOnly.set true
+  restoreCcIdentity k.ccInputs
+  let jobs ← mkJobQueue
+  let ctx ← mkBuildContext k.ws {k.config with cancelTk? := none, outputsFile? := none} jobs
+  let ctx := {ctx with stamps := ← openStamps (k.ws.packages.map (·.buildDir))}
+  let finish : BaseIO Unit := do
+    discard <| IO.wait ctx.digestLog.loaded
+    for (_, task) in ctx.stamps.files do discard <| IO.wait task
+    checkOnly.set false
+  let keys := DPHashMap.foldl (fun out key _ => out.push key) #[] k.store
+  let results ← parallelCpus r.cpus keys fun chunk => do
+    let ctx := {ctx with registeredJobs := ← mkJobQueue}
+    let mut results := #[]
+    for key in chunk do
+      if ← r.stop.stopped generation then break
+      results := results.push (← checkKey k ctx r.keptRef r.stop generation key)
+    return results
+  if ← r.stop.stopped generation then
+    finish
+    watchMoment log? "check" "stopped" invocation
+    return
+  let results := results.flatten
+  let mut bad := Array.replicate k.units.size false
+  for i in [0:keys.size] do
+    unless results[i]! do
+      if let some unit := k.unitIdx[unitKey keys[i]!]? then bad := bad.set! unit true
+  for (key, files) in k.candidates do
+    for (file, id) in files do
+      if ← r.stop.stopped generation then break
+      let same := (← lstat? file).any fun md => id.same (SrcId.ofMetadata md)
+      unless same do
+        if let some unit := k.unitIdx[key]? then bad := bad.set! unit true
+  if let some file := hold? then
+    repeat
+      if ← r.stop.stopped generation then break
+      if ← file.pathExists then break
+      IO.sleep 10
+  finish
+  if ← r.stop.stopped generation then
+    watchMoment log? "check" "stopped" invocation
+    return
+  let dropped := closure k.up bad
+  let mut store := k.store
+  let mut droppedUnits : Array String := #[]
+  for i in [0:k.units.size] do
+    if dropped[i]! && k.units[i]!.keys > 0 then droppedUnits := droppedUnits.push k.units[i]!.key.toString
+  for key in keys do
+    if (k.unitIdx[unitKey key]?).any (dropped.getD · false) then store := store.erase key
+  -- A dropped unit holds no key; it gets no `dropped`, which marks only a unit that a build ran and its keep did not
+  -- keep, and its edges and reasons stand until the next keep's drop (rule 5), so they only add units to check
+  let units := k.units.mapIdx fun i u => if dropped[i]! then {u with keys := 0} else u
+  let recs := k.recs.filter fun key _ => held store key
+  r.kept.set (some {k with store, units, recs, candidates := {}, ccInputs := {}})
+  r.keptRef.set store
+  let count := DPHashMap.foldl (fun n _ _ => n + 1) 0 store
+  watchMoment log? "check" "end" (invocation ++ [("kept", toJson count),
+    ("dropped", toJson (keys.size - count)), ("droppedUnits", toJson droppedUnits)])
+
+public def Reuse.startBackground (r : Reuse) (reset release notify : BaseIO Unit) : BaseIO Unit := do
+  let some w := r.watch? | return
+  if (← w.phase.get) == "on" then return
+  let generation ← r.generation.get
+  if ← r.stop.stopped generation then return
+  let log? ← watchLogFile? w (← IO.getStderr)
+  let holdNotify? ← envPath? "LAKE_RESIDENT_WATCH_HOLD_NOTIFY"
+  let startMs ← IO.monoMsNow
+  let task ← BaseIO.asTask do
+    let mkCtx ← r.ctxNow
+    let walk ← BaseIO.asTask (prio := .dedicated) (w.runWalk r.stop generation mkCtx log?)
+    let published ← IO.wait walk
+    if published then
+      if let some file := holdNotify? then
+        repeat
+          if ← r.stop.stopped generation then break
+          if ← file.pathExists then break
+          IO.sleep 10
+      notify
+    if published && !(← r.stop.stopped generation) then
+      r.check generation log?
+      -- A build that stops this task waits only for the stop: it resets the process's state itself
+      -- (`Server.handling`), and its own end gives the pages back
+      unless ← r.stop.stopped generation do reset
+      unless ← r.stop.stopped generation do release
+      unless ← r.stop.stopped generation do w.phase.set "on"
+  r.background.set (some (task, startMs))
+
 /-- The keep of build `b` (rule 5): the kept state, and the keep's figures. -/
-def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
+def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) := do
+  unless ← b.keepGoing "snapshot" do return none
   let recsSnap ← b.recs.snap
   let final ← b.storeRef.get
   let service := (← serviceModules).foldl (fun (s : NameSet) n => s.insert n) {}
@@ -2272,6 +2677,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
         if service.contains m then bad := bad.push u
       units := units.insert u
     return ({entries := es, info, ran, units, bad} : ClassPass)
+  unless ← b.keepGoing "classify" do return none
   let entries := (passes.map (·.entries)).flatten
   let entryInfo := (passes.map (·.info)).flatten
   let ran := (passes.map (·.ran)).flatten
@@ -2312,6 +2718,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
     if (prev.down u).any (fun j => ranUnits.contains prev.units[j]!.key) then
       again := again.push u.key
   let toFill := ranUnits.toArray.filter (!bad.contains ·)
+  unless ← b.keepGoing "fill" do return none
   let modIdx ← moduleIndex cpus b.ws final (toFill ++ again)
   let memo ← Std.Mutex.new ({} : PersistentHashMap BuildKey (Array BuildKey × Bool × Array BuildKey))
   let chain (f : BuildKey) : BaseIO (Array BuildKey × Bool × Array BuildKey) := do
@@ -2319,8 +2726,12 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
     let c ← chainFrom b.ws branches final modIdx filled f
     memo.atomically (modify (·.insert f c))
     return c
-  let fillChunk (refill : Bool) (c : Array BuildKey) : BaseIO (Array UnitFill) :=
-    c.mapM (fillUnit b.ws branches final recsSnap modIdx filled chain refill ·)
+  let fillChunk (refill : Bool) (c : Array BuildKey) : BaseIO (Array UnitFill) := do
+    let mut out := #[]
+    for key in c do
+      unless ← b.keepGoing "fill" do break
+      out := out.push (← fillUnit b.ws branches final recsSnap modIdx filled chain refill key b.stat)
+    return out
   let fills := (← parallelCpus cpus toFill (fillChunk false)).flatten
   let refills := (← parallelCpus cpus again (fillChunk true)).flatten
   -- The build-cache branch that the keep read for each dependency's `extraDep` whose row it filled
@@ -2341,6 +2752,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
   st := {st with buildCache := buildCache.qsort (·.1 < ·.1)}
   -- Rule 9's read of the records, once, for the candidates of every unit that ran; a unit with a candidate that the
   -- read marks is `linked`
+  unless ← b.keepGoing "links" do return none
   let mut cands : Array LinkCandidate := #[]
   let mut owners : Array Nat := #[]
   let mut fi := 0
@@ -2353,10 +2765,17 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
       owners := owners.push fi
     fi := fi + 1
   discard <| flushLinkRecord b.ws.lakeCache.dir b.ws.root.dir
+  -- The build's object reports the build's own flush (`Reuse.endBuild`), which a later build that flushes nothing must
+  -- not take as its own
+  discard takeLinkFlush
+  -- With the watch `on` no stop ends the keep (`keepGoing`), so none ends its read either; a candidate that the read
+  -- gives no answer for counts as linked, so that no unit is kept clean without one
   let reading ← readLinkRecords b.ws.lakeCache.dir b.ws.lakeCache.artifactDir cands b.watchLog?.isSome
+    (do return b.candidates && (← b.stop.stopped b.generation))
+  unless ← b.keepGoing "links" do return none
   let mut linkedFill : Array Bool := fills.map fun _ => false
-  for k in [0:cands.size] do
-    if reading.linked[k]! then linkedFill := linkedFill.set! owners[k]! true
+  for (owner, k) in owners.zipIdx do
+    if reading.linked.getD k true then linkedFill := linkedFill.setIfInBounds owner true
   st := {st with candidates := cands.size, reading}
   -- The table's faults, of units filled and filled again: each such key is kept out, and its unit is checked at the
   -- next build (`dropped`), so that no chain stops at a key that the kept store no longer holds
@@ -2371,6 +2790,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
       mismatch := mismatch.insert key
   st := {st with tableMismatch := mismatch.size, mismatches := mismatchLines}
   -- The kept store: the store less the keys rule 5 does not keep
+  unless ← b.keepGoing "filter" do return none
   let mut excludedKeys : Array BuildKey := #[]
   for j in [0:entries.size] do
     let some (k, _) := entries[j]? | continue
@@ -2416,6 +2836,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
     units := units.modify i fun u => {u with seeds := u.seeds ||| bitDropped}
   -- The kept keys of each unit, and whether a native key is kept
   let excludedSet : Std.HashSet BuildKey := excludedKeys.foldl (·.insert ·) {}
+  unless ← b.keepGoing "keys" do return none
   let mut keysOf : Array Nat := Array.replicate units.size 0
   let mut native := false
   for j in [0:entries.size] do
@@ -2429,6 +2850,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
       if i < keysOf.size then keysOf := keysOf.modify i (· + 1)
   -- The packed edges: each unit filled its new ones, each other unit its old ones. Drop: a unit none of whose keys the
   -- kept store holds keeps no edge and no reason but `dropped`
+  unless ← b.keepGoing "edges" do return none
   let mut edges := ByteArray.emptyWithCapacity (prev.edges.size + 1024)
   for i in [0:units.size] do
     let lo := edges.size / 4
@@ -2444,6 +2866,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
         for j in prev.down prev.units[i]! do edges := pushU32 edges j.toUInt32
     units := units.modify i fun u => {u with lo, hi := edges.size / 4, keys}
   -- The service requirement of each kept key
+  unless ← b.keepGoing "service" do return none
   let mut serviceKeys : Std.HashSet BuildKey := {}
   for k in prev.serviceKeys do
     if held store k && held b.start k then serviceKeys := serviceKeys.insert k
@@ -2455,6 +2878,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
   for i in [0:units.size] do
     units := units.modify i fun u => {u with serviceMark := serviceUnits.contains i}
   -- The records: a key that ran its new ones, a key served from the store its old ones
+  unless ← b.keepGoing "records" do return none
   let mut recs : Std.HashMap BuildKey KeyRecs := {}
   for (k, r) in prev.recs do
     if held store k && held b.start k then recs := recs.insert k r
@@ -2475,28 +2899,23 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Kept × KeepStats) := do
       | none => ccIdentity b.ws.lakeEnv.lean.cc
     else pure none
   st := {st with linkedUnits := (units.filter fun u => u.keys > 0 && u.linked).size}
-  return ({ws := b.ws, store, unitIdx, units, edges, recs, cfg := b.cfg, includes := b.includes, native, cc?,
-           cacheBranch := branch, ignored := b.ignored, serviceKeys}, st)
+  let ccInputs ← if b.candidates then snapshotCcIdentity else pure {}
+  return some ({
+    ws := b.ws, store, unitIdx, units, edges, recs, cfg := b.cfg, includes := b.includes, native, cc?
+    cacheBranch := branch, ignored := b.ignored, serviceKeys, invocation := b.invocation
+    config := b.context.toBuildConfig
+    ccInputs}, st)
 
-/-- The watch log's fields of a setup's walk (rule 7): its `lstat` calls, each watched directory with its source flag
-(sorted by path) and their count, and the recorded links (sorted). -/
-def setupFields (sw : SetupWalk) : List (String × Json) :=
-  let watches := sw.wds.foldl (init := (#[] : Array (String × Bool))) fun out _ (d, source) =>
-    out.push (d.toString, source)
-  let watches := watches.qsort (·.1 < ·.1)
-  [("walkLstats", toJson sw.lstats),
-    ("watches", Json.arr (watches.map fun (p, source) => Json.mkObj [("path", toJson p), ("source", toJson source)])),
-    ("watchCount", toJson watches.size), ("links", toJson (sw.links.toList.toArray.qsort (· < ·)))]
 
-/-- The watch log's `build` object of build `b`, with the keep's figures `st`, what the build's flush of the link record
-gave (`carry`: the check's time, and the act of rule 9's trigger list that ran it) and, where a setup of the watch ran
-for the build, its walk. -/
-def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.Flush) (setup? : Option SetupWalk) :
-    Json :=
+/-- The build's detailed watch-log object, computed after its exit frame. -/
+def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.Flush) (exitAt : Nat) : Json :=
   let named := b.named.order.map fun p =>
     Json.mkObj [("path", toJson p), ("by", Json.str (if (b.named.paths.find? p).getD false then "stat" else "watch"))]
   let fields : List (String × Json) := [
     ("kind", "build"), ("watch", toJson s.line.watch), ("named", Json.arr named),
+    ("invocation", toJson b.invocation), ("startAt", toJson b.startAt), ("exitAt", toJson exitAt),
+    ("storeAtStart", toJson (DPHashMap.foldl (fun n _ _ => n + 1) 0 b.start)),
+    ("stopWaitMs", toJson b.stopWaitMs), ("dropMs", toJson b.dropMs),
     ("namedCount", toJson b.named.count), ("tableMismatch", toJson st.tableMismatch),
     ("mismatches", Json.arr st.mismatches),
     ("modules", Json.arr (s.modules.map fun m => Json.mkObj [("module", toJson m.module.toString),
@@ -2508,7 +2927,7 @@ def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.F
       ("counted", toJson st.reading.counted), ("notCounted", toJson st.reading.notCounted),
       ("linked", toJson st.linkedUnits)]),
     ("carryNs", toJson carry.carryNs), ("carryTrigger", toJson carry.trigger?)]
-  Json.mkObj (fields ++ (setup?.map setupFields).getD [])
+  Json.mkObj (fields ++ s.line.toJsonFields)
 
 /--
 The keep, after the build's `exit` frame, on the freeing task: a drain at the build's end, then of the build's store
@@ -2517,31 +2936,47 @@ kept store, which the process counts as what it holds, or none where it keeps no
 -/
 public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := do
   resetKeepHooks
+  r.keepStop.set none
+  let startMs ← IO.monoMsNow
   let some w := r.watch? | do
-    -- With no watch (`off`, `unavailable`) the build's object gives the watch's value alone (rule 7)
     appendWatchLog (← envPath? "LAKE_RESIDENT_WATCH_LOG") #[Json.mkObj [("kind", "build"), ("watch", toJson r.state),
       ("named", Json.arr #[]), ("namedCount", toJson (0 : Nat)), ("tableMismatch", toJson (0 : Nat)),
       ("modules", Json.arr #[])]]
     return none
-  let some b ← r.build.modifyGet fun b => (b, none) | do
-    match ← r.kept.get with
-    | some k => return some (← IO.mkRef k.store)
-    | none => return none
+  let some b ← r.build.get | do
+    r.stoppedKeep.set false
+    return if (← r.kept.get).isSome then some r.keptRef else none
   discard <| w.drain (placeCtx b.prev?)
-  let s ← match ← b.summary.get with
-    | some s => pure s
-    | none => do
-      discard <| r.summary
-      pure ((← b.summary.get).getD {line := {watch := r.state}})
+  let frame ← r.summary
+  let go ← b.keepGoing "modules"
+  if go then discard <| r.summary (full := true)
+  r.build.set none
   let carry ← takeLinkFlush
-  let (kept, st) ← b.keep r.cpus
-  w.endBuild
-  -- Taken at each build's object, so that a later build's object gives only a setup that ran for it
-  let setup? ← w.takeSetup
-  if b.watchLog?.isSome then
-    appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carry setup?))
-  r.kept.set (some kept)
-  return some (← IO.mkRef kept.store)
+  let kept? ← if (← b.stopPoint.get).isNone then b.keep r.cpus else pure none
+  let publish ← b.keepGoing "publish"
+  if let some (kept, stats) := kept? then
+    if publish then
+      let kept ← b.candidateIdentities kept
+      if ← b.keepGoing "publish" then
+        let summary := (← b.summary.get).getD {line := frame}
+        appendWatchLog b.watchLog? (stats.reading.lines.push (buildObject b summary stats carry (← b.exitAt.get)))
+        r.kept.set (some kept)
+        r.keptRef.set kept.store
+        return some r.keptRef
+  r.stoppedKeep.set true
+  let point := (← b.stopPoint.get).getD "publish"
+  let now ← b.stopAt.get
+  appendWatchLog b.watchLog? #[
+    Json.mkObj ([("kind", Json.str "build"), ("stopped", toJson true), ("stopPoint", toJson point),
+      ("invocation", toJson b.invocation), ("startAt", toJson b.startAt), ("exitAt", toJson (← b.exitAt.get))] ++
+      frame.toJsonFields),
+    Json.mkObj [("kind", "keepStopped"), ("point", toJson point),
+      ("requestAt", toJson (← b.stopRequestAt.get)), ("at", toJson now)]]
+  let dropStart ← IO.monoMsNow
+  r.kept.set none
+  r.keptRef.set {}
+  r.keepStop.set (some {startMs, stopMs := ← b.stopMono.get, dropMs := (← IO.monoMsNow) - dropStart})
+  return none
 
 /-! ## The status reply -/
 
@@ -2568,8 +3003,9 @@ public def Reuse.statusFields (r : Reuse) (place : Array String) : BaseIO (List 
     | none => pure (place.map fun p => s!"{p}\tunplaced\tthe process has no workspace")
   r.drain
   let named ← w.state.atomically (return (← get).named)
+  let phase ← w.phase.get
   let pending ← r.pending.get
-  let watch := (pending.orElse fun _ => named.fallback?).getD "on"
+  let watch := if phase != "on" then phase else (pending.orElse fun _ => named.fallback?).getD "on"
   return [("watch", toJson watch), ("named", toJson named.count), ("namedPaths", toJson (named.order.extract 0 100)),
     ("place", toJson placeLines)]
 

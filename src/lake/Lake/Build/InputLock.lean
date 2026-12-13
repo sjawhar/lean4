@@ -78,6 +78,7 @@ public def resetInputLockState (stderr : IO.FS.Stream) : BaseIO Unit := do
 
 /-- Opens and locks `file`, returning the handle and the milliseconds spent waiting, if any. -/
 def lockInputFile (file : FilePath) : IO (IO.FS.Handle × Option Nat) := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot create an input lock"
   createParentDirs file
   let h ← IO.FS.Handle.mk file .append
   if (← h.tryLock) then
@@ -92,6 +93,7 @@ Returns `none` if the lock is off or could not be taken; the job should then bui
 If the build was canceled while the job waited, releases the lock and cancels the job.
 -/
 public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option InputLock) := do
+  if ← getCheckOnly then return none
   if (← isBuildLockDisabled) || (← getNoBuild) then
     return none
   let file := (← getLakeCache).inputLockFile scope inputHash

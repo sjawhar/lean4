@@ -233,6 +233,7 @@ public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
 
 /-- Write a trace file containing the metadata. -/
 public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) : IO Unit := do
+  if ← getCheckOnly then return
   createParentDirs path
   IO.FS.writeFile path (toJson data).pretty
 
@@ -256,6 +257,7 @@ public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
   (remote? : Option RemoteExec.Record := none) (fromArchive := false)
 : JobM Unit := do
+  if ← getCheckOnly then return
   let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
   linkCarryCheck "writeFetchTrace"
   data.writeFile path
@@ -266,6 +268,7 @@ public def writeFetchTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
   (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none)
 : IO Unit := do
+  if ← getCheckOnly then return
   linkCarryCheck "writeBuildTrace"
   BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
 
@@ -409,6 +412,10 @@ was saved.
   (finalTrace : α → BuildTrace := fun _ => depTrace)
   (saveTrace : α → Bool := fun _ => true)
 : JobM α := do
+  if ← getCheckOnly then
+    updateAction action
+    modify ({· with wantsRebuild := true})
+    error "check-only mode cannot rebuild a target"
   linkCarryCheck "buildAction"
   updateAction action
   let noBuildTraceFile := traceFile.addExtension "nobuild"
@@ -496,6 +503,7 @@ the file's times, which the outputs stamp records (`Module.stampOutputFiles`), a
 see it. The write waits on rule 9's check (`linkCarryCheck`).
 -/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
+  if ← getCheckOnly then return
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
   let hex := hash.toString
   if let .ok held ← (IO.FS.readFile hashFile).toBaseIO then
@@ -528,6 +536,7 @@ public def cacheFileHashIfExists (file : FilePath) (text := false) : IO Unit := 
 
 /-- Remove the cached hash of a file (its `.hash` file) if it exists, after rule 9's check (`linkCarryCheck`). -/
 public def clearFileHash (file : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   linkCarryCheck "clearFileHash"
   removeFileIfExists <| file.toString ++ ".hash"
 
@@ -544,6 +553,7 @@ public def fetchFileHash (file : FilePath) (text := false) : JobM Hash := do
     if let some hash ← Hash.load? hashFile then
       return hash
   let hash ← computeFileHash file text
+  if ← getCheckOnly then return hash
   linkCarryCheck "fetchFileHash"
   createParentDirs hashFile
   IO.FS.writeFile hashFile hash.toString
@@ -588,6 +598,7 @@ bits, changes the file's status-change time, and with it the stamp under which t
 file's records (`Lean.ModuleUsage.fileDigestStamped`).
 -/
 def setAccessRightsIfChanged (file : FilePath) (rights : IO.FileRight) : IO Unit := do
+  if ← getCheckOnly then return
   if (← Lean.ModuleUsage.fileMode file) != some rights.flags then
     IO.setAccessRights file rights
 
@@ -599,6 +610,7 @@ their recorded hashes. Their bytes are kept there for diagnosis; Lake never read
   cache.dir / "quarantine"
 
 partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (Option FilePath) := do
+  if ← getCheckOnly then return none
   let dest := dir / s!"{name}.{n}"
   match (← (hardLinkRecorded file dest).toBaseIO) with
   | .ok made =>
@@ -628,6 +640,7 @@ Returns the new path, or `none` if `file` no longer exists (e.g., another proces
 first).
 -/
 public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : IO (Option FilePath) := do
+  if ← getCheckOnly then return none
   linkCarryCheck "Cache.quarantine"
   IO.FS.createDirAll cache.quarantineDir
   quarantineAs cache.quarantineDir file name 0
@@ -683,6 +696,7 @@ Replaces the build output `file` with a hard link to the cache entry `entry`, wh
 as it is.
 -/
 def relinkToEntry (entry file : FilePath) (rights : IO.FileRight) : LogIO Unit := do
+  if ← getCheckOnly then return
   linkCarryCheck "relinkToEntry"
   let tmp := file.addExtension "relink"
   let relink : IO LinkMade := do
@@ -732,6 +746,7 @@ def Cache.insertEntry
   (cache : Cache) (descr : ArtifactDescr) (file : FilePath) (contents bytes : ByteArray) (text : Bool)
   (rights : IO.FileRight)
 : LogIO Bool := do
+  if ← getCheckOnly then return false
   let entry := cache.artifactDir / descr.relPath
   if (← (file.isSameFile entry).toBaseIO) matches .ok true then
     return true
@@ -1133,6 +1148,7 @@ public def restoreArtifact
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
     return art.useLocalFile file
+  if ← getCheckOnly then error "check-only mode cannot restore an artifact"
   linkCarryCheck "restoreArtifact"
   if art.path != file && (← file.pathExists) then
     if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
@@ -1522,6 +1538,7 @@ existing file at `name` is kept: Lake removes its outputs before it writes new o
 def placeFileAs (src name tmp : FilePath) : JobM FilePath := do
   if src == name || (← name.pathExists) then
     return name
+  if ← getCheckOnly then error "check-only mode cannot place an artifact"
   -- Removing an output keeps its `.hash` file, which would describe older contents
   clearFileHash name
   createParentDirs name

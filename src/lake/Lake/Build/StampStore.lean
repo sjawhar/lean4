@@ -196,6 +196,7 @@ Writes the stamp file `file` of `records` (whose keys must differ): a temporary 
 Lake's tests, which read and edit records.
 -/
 public def writeStampFile (file : FilePath) (records : Array (String × String)) : IO Unit := do
+  if ← getCheckOnly then return
   let tmp := file.addExtension s!"{← IO.Process.getPID}.tmp"
   createParentDirs file
   let pieces := mergeStamps {} (fun _ => false) ∅ (records.map fun (k, v) => newPiece k v)
@@ -384,6 +385,7 @@ its temporary file and the stamp file) wait on rule 9's check (`linkCarryCheck`)
 -/
 def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChange) :
     BaseIO Unit := do
+  if ← getCheckOnly then return
   linkCarryCheck "writeStampChanges"
   let tmp := file.addExtension s!"{← IO.Process.getPID}.tmp"
   let write : IO Unit := do
@@ -476,6 +478,7 @@ partial def writeWhenQuiet (generation : Nat) (notBefore : Nat := 0) : BaseIO Un
 
 /-- Adds `change` to the pending changes. -/
 def queueChange (change : FilePath × String × StampChange) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let now ← IO.monoNanosNow
   stampPending.modify fun p =>
     {changes := change :: p.changes, newest := now,
