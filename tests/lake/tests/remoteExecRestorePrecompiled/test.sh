@@ -13,8 +13,10 @@ wrap_base_lake
 # the service gets no request for the module. With the plain route's native entries in the cache too, Lake restores the
 # native outputs (the `.c.o`, the module's dynamic library and the library's shared library) under the plain route's
 # key, which names the client's C compiler, sends them to the service's actions by path, never records a native output
-# that the service built under that key, and never restores one that an older Lake recorded there. Each case runs with
-# the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`) and `RESTORE_CUTOFFS` the cutoffs.
+# that the service built under that key, and never restores one that an older Lake recorded there. Case 9 also checks
+# that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the usage
+# cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
+# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -498,10 +500,84 @@ case_native_unrunnable() {
   same_native_keys "cc-none-$s" "cc-miss-$s"
 }
 
+case_native_plain_route() (
+  unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
+  local route pkg label push tree dir seed dynlib plain key mapping run name
+  local -a found
+  for route in ${RESTORE_PLAIN_RUNS:-cache trace genuine}; do
+    pkg=plain$route$cutoff
+    label="plain-$route-$s"
+    push="$W/$label-push"
+    make_precompiled "$push" "$pkg" own
+    push_build "$label-push" "$push" "${NATIVE_TARGETS[@]}"
+    native_mapped "$pkg"
+    dynlib=$(module_libs "$push")
+
+    if [ "$route" = genuine ]; then
+      tree="$W/$label"
+      make_precompiled "$tree" "$pkg" own
+      LAKE_CACHE_DIR="$W/$label-push.cache" build_at "$label" "$tree" -v +P:dynlib
+      match_pat '(Fetched|Reused|Replayed) P:dynlib([ (]|$)' "$W/$label.out"
+      no_match_pat 'Built .*:(c\.o(\.export|\.noexport)?|dynlib|shared)([ (]|$)' "$W/$label.out"
+      restore_check same "$tree" "$push" "$dynlib"
+      continue
+    fi
+    case $route in
+      cache|trace) ;;
+      *)
+        echo "FAILURE: no plain-route run $route" >&2
+        return 1 ;;
+    esac
+
+    dir=$(pkg_mappings "$pkg")
+    cp -a "$dir" "$W/$label.mappings"
+    test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+    seed="$W/$label-seed"
+    make_precompiled "$seed" "$pkg" own
+    LAKE_REMOTE_EXEC_CC=$OLD_SERVICE_CC restore_build "$label-seed" "$label-seed" "$seed" \
+      -o "$W/$label-seed.outputs" +P:dynlib
+    test_cmd_eq P:dynlib run_targets "$label-seed"
+    restore_check recorded "$seed" "$push" "$W/$label-seed.cache" "$W/$label-seed.outputs" "$dynlib"
+    restore_check differ "$seed" "$push" "$dynlib"
+    plain=$(dep_hash "$push/.lake/build/$dynlib.trace")
+    key=$(dep_hash "$seed/.lake/build/$dynlib.trace")
+    found=("$W/$label-seed.cache"/outputs/*/"$key.json")
+    test_exp "${#found[@]}" = 1
+    mapping=${found[0]}
+    test_exp -f "$mapping"
+    rm -rf "$dir"
+    cp -a "$W/$label.mappings" "$dir"
+
+    for run in hit miss; do
+      name="$label-$run"
+      tree="$W/$name"
+      if [ "$run" = miss ]; then
+        test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+      fi
+      if [ "$route" = trace ]; then
+        plant_old_tree "$tree" "$seed" "$push" "$pkg" "$dynlib" "$mapping" "$W/$name.cache" "$plain"
+      else
+        restore_check seed "$mapping" "$seed/.lake/build/$dynlib" "$W/$name.cache" "$plain"
+        make_precompiled "$tree" "$pkg" own
+      fi
+      LAKE_CACHE_DIR="$W/$name.cache" LAKE_REMOTE_CACHE=ok build_at "$name" "$tree" -v +P:dynlib
+      restore_check same "$tree" "$push" "$dynlib"
+      restore_check differ "$tree" "$seed" "$dynlib"
+      if [ "$run" = hit ]; then
+        match_pat '(Fetched|Reused|Replayed) P:dynlib([ (]|$)' "$W/$name.out"
+      else
+        match_text 'Built P:dynlib' "$W/$name.out"
+      fi
+    done
+    rm -rf "$dir"
+    cp -a "$W/$label.mappings" "$dir"
+  done
+)
+
 for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
   echo "# usage cutoff $cutoff"
   run_cases case_module_only case_native_hit case_native_bytes case_native_miss case_native_partial \
-    case_native_unrunnable
+    case_native_unrunnable case_native_plain_route
 done

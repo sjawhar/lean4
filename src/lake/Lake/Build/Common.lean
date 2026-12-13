@@ -1186,6 +1186,10 @@ If `platformIndependent := true`, the artifact will be included in
 platform-independent caches.
 
 If `remoteRead := false`, the shared remote cache is not read (see `getArtifacts?`).
+
+Outside service mode (`LAKE_REMOTE_EXEC` unset), a saved trace or a cache entry that carries a service record is an
+output of service mode, which this route never takes: such a trace counts as missing, and after such an entry only the
+shared remote cache is read (`localRead := false`). An entry with no record restores as before.
 -/
 public def buildArtifactUnlessUpToDate
   (file : FilePath) (build : JobM PUnit)
@@ -1196,13 +1200,19 @@ public def buildArtifactUnlessUpToDate
   let builtHere ← trackBuilds
   let depTrace ← getTrace
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
-  let savedTrace ← readTraceFile traceFile
+  let plainRoute := (← getLakeEnv).remoteExec?.isNone
+  let savedTrace ← do
+    let t ← readTraceFile traceFile
+    pure (if plainRoute && t.remote?.isSome then SavedTrace.missing else t)
   if let some pkg ← getCurrPackage? then
     let inputHash := depTrace.hash
     let fetchArt? restore := do
       let target ← currentRemoteCacheTarget
       let some (hit : CacheHit (XArtifact exe)) ←
           getArtifacts? inputHash savedTrace pkg target none remoteRead
+        | return none
+      let some hit ← if !plainRoute || hit.remote?.isNone then pure (some hit) else
+          getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
       let art := hit.arts
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
