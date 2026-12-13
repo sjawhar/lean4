@@ -466,3 +466,186 @@ run_cases case_read_through case_read_404 case_read_invalid_mapping case_read_ba
   case_read_bad_descriptor case_read_transport case_read_status case_read_artifact_status \
   case_read_status_persistence case_read_silent case_read_shared_runs case_read_compile_slots \
   case_read_slot_wait_time case_read_fast_refusals case_service_cached_mapping
+
+# Archives must not hold their modules' importers while another archive is downloading.
+echo 'def apart := 1' > Apart.lean
+cat >> lakefile.toml << 'EOF'
+
+[[lean_lib]]
+name = "Apart"
+EOF
+ARCHIVES="$TEST_DIR/archives.py"
+archives() { test_cmd "$PYTHON" "$ARCHIVES" "$@"; }
+
+# Lake's `leantar` in these cases is a shim (`archives.py shim`) in a `LEAN_SYSROOT` farm of the
+# toolchain: it runs the real one and records each unpack run in `$UNPACK_LOG`
+SYSROOT="$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")"
+test_exp -x "$SYSROOT/bin/leantar"
+FARM="$WORK_DIR/farm"
+mkdir -p "$FARM/bin"
+for e in "$SYSROOT"/*; do [ "$(basename "$e")" = bin ] || ln -s "$e" "$FARM/$(basename "$e")"; done
+for e in "$SYSROOT"/bin/*; do
+  [ "$(basename "$e")" = leantar ] || ln -s "$e" "$FARM/bin/$(basename "$e")"
+done
+printf '#!/usr/bin/env bash\nexec %q %q shim %q "$@"\n' "$PYTHON" "$ARCHIVES" "$SYSROOT/bin/leantar" \
+  > "$FARM/bin/leantar"
+chmod +x "$FARM/bin/leantar"
+export UNPACK_LOG="$WORK_DIR/unpack-runs"
+# The prior readonly-cache case removed the package's cache setting. These fetches need a writable
+# cache, as a tree fetch does, so the producer's archives and each restore's outputs are cached.
+export LAKE_ARTIFACT_CACHE=true
+
+# The machine that uploads builds the three libraries once, in a cache of its own, with each
+# module's archive: the mappings that `-o` writes then name each module's archive alone, as those of
+# the shared remote cache do
+ARCHIVE_CACHE_DIR="$WORK_DIR/archive-cache"
+test_cmd rm -rf .lake/build
+LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" LAKE_RESTORE_ARTIFACTS=true \
+  test_run build Many Chain Apart -o archives.jsonl
+match_text '.ltar' archives.jsonl
+test_cmd rm -rf archive-build
+test_cmd cp -r .lake/build archive-build
+archive_of() { "$PYTHON" "$ARCHIVES" archive archives.jsonl "archive-build/lib/lean/$1.trace"; }
+
+# seed_archives ARG...: the remote cache holds the mappings and archives of `archives.jsonl` alone
+# (`seed_remote.py`, with its arguments ARG...)
+seed_archives() {
+  rm -rf "$STORE_DIR/a0"
+  "$PYTHON" "$TEST_DIR/seed_remote.py" --store "$STORE_DIR/a0" --scope "$(remote_scope)" \
+    --outputs archives.jsonl --cache "$ARCHIVE_CACHE_DIR" --build archive-build "$@"
+}
+
+# restore_archives SERVICE VAR=VALUE...: a fresh tree and cache restore the three libraries from the
+# remote cache SERVICE with the shim and the environment VAR=VALUE..., and compile nothing
+restore_archives() {
+  local service=$1
+  shift
+  fresh
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_REMOTE_CACHE="$service" \
+    LAKE_RESTORE_ARTIFACTS=true "$@"
+    test_not_out 'Built ' -v build Many Chain Apart)
+}
+
+case_archives_alone() {
+  seed_archives
+  restore_archives slow
+  archives alone "$UNPACK_LOG"
+  archives snapshot .lake/build "$WORK_DIR/alone.json"
+  restore_archives slow
+  archives alone "$UNPACK_LOG"
+  archives snapshot .lake/build "$WORK_DIR/repeated.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/repeated.json"
+  echo "# archives_alone: passed"
+}
+
+case_archives_bad() {
+  # Fail after leantar writes M7, so rejection must clear its outputs before compilation.
+  local bad failed
+  bad="$(seed_archives --bad sha256 --bad-target Many.M3)"
+  test_exp -n "$bad"
+  failed="$(archive_of Many/M7)"
+  fresh
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" FAIL_ARCHIVE="$failed" \
+    LAKE_REMOTE_CACHE=slow LAKE_RESTORE_ARTIFACTS=true
+    test_out 'SHA-256' -v build Many Chain Apart)
+  archives built produced.out Many.M3 Many.M7
+  match_text "$failed did not unpack" produced.out
+  match_text "injected failure for $failed" produced.out
+  test_exp ! -e "$CACHE_DIR/artifacts/$bad"
+  archives alone "$UNPACK_LOG" "$failed"
+  match_text 'moved it to:' produced.out
+  archives snapshot .lake/build "$WORK_DIR/bad.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/bad.json" Many/M3. Many/M7.
+  echo "# archives_bad: passed"
+}
+
+case_archives_truncated() {
+  # A truncated local archive bypasses download validation, but only its module may compile.
+  local m5
+  m5="$(archive_of Many/M5)"
+  test_cmd rm -rf staging
+  LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" test_run cache stage archives.jsonl staging
+  fresh
+  test_run cache unstage staging
+  test_cmd chmod u+w "$CACHE_DIR/artifacts/$m5"
+  "$PYTHON" -c 'import os, sys; os.truncate(sys.argv[1], os.path.getsize(sys.argv[1]) // 2)' \
+    "$CACHE_DIR/artifacts/$m5"
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_RESTORE_ARTIFACTS=true
+    test_out "$m5: file is corrupted" -v build Many Chain Apart)
+  archives built produced.out Many.M5
+  archives alone "$UNPACK_LOG" "$m5"
+  archives snapshot .lake/build "$WORK_DIR/truncated.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/truncated.json" Many/M5.
+  echo "# archives_truncated: passed"
+}
+
+case_archives_ready_not_held() {
+  # The first download of `Apart`'s archive gets no answer (`slowlisted`): Lake gives it up after
+  # 3 s without progress and reads it again 1 s later. Meanwhile the four modules of `Chain`, each of
+  # which waits for the one it imports, restore: no unpack waits for an archive that has not arrived.
+  local apart c4
+  apart="$(archive_of Apart)"
+  c4="$(archive_of Chain/C4)"
+  seed_archives
+  "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + ".art")' \
+    "$ARCHIVE_CACHE_DIR/artifacts/$apart" > "$STORE_DIR/slow-objects"
+  restore_archives slowlisted
+  archives before "$UNPACK_LOG" "$c4" "$apart"
+  echo "# archives_ready_not_held: passed"
+}
+
+case_archives_reads_coalesce() {
+  # The reads that come together go in one `curl` run, which waits a moment for the reads that come
+  # after its first: the 16 mappings of `Many`, which the jobs of its modules read at once, then
+  # their 16 archives, take at most 4 runs, where a run for each read that finds one free would
+  # take at least 8.
+  local runs
+  seed_archives
+  fresh
+  rm -f "$WORK_DIR/curl-runs"
+  (export CURL="$WORK_DIR/count-curl.sh" LAKE_REMOTE_CACHE=ok LAKE_RESTORE_ARTIFACTS=true
+    test_not_out 'Built ' build Many)
+  runs="$(grep -c . "$WORK_DIR/curl-runs")"
+  echo "the restore took $runs curl runs, of $(tr '\n' ' ' < "$WORK_DIR/curl-runs")reads"
+  test_cmd_eq 32 "$PYTHON" -c 'import sys; print(sum(int(l) for l in open(sys.argv[1])))' "$WORK_DIR/curl-runs"
+  test_exp "$runs" -le 4
+  echo "# archives_reads_coalesce: passed"
+}
+
+olean_hash() {
+  "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"]["o"][0].split(".")[0])' "$1"
+}
+
+case_archives_stale_hash() {
+  # The read-only cache cannot rewrite the planted hash; trusting it after unpack would change C3's input.
+  local c2 lib=.lake/build/lib/lean/Chain stale want
+  c2="$(archive_of Chain/C2)"
+  stale="$(olean_hash archive-build/lib/lean/Chain/C1.trace)"
+  want="$(olean_hash archive-build/lib/lean/Chain/C2.trace)"
+  test_exp "$stale" != "$want"
+  test_cmd rm -rf staging
+  LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" test_run cache stage archives.jsonl staging
+  fresh
+  test_run cache unstage staging
+  mkdir -p "$lib"
+  cat archive-build/lib/lean/Chain/C1.olean > "$lib/C2.olean"
+  printf %s "$stale" > "$lib/C2.olean.hash"
+  echo stale > "$lib/C2.olean.server"
+  printf %s "$stale" > "$lib/C2.olean.server.hash"
+  : > "$UNPACK_LOG"
+  (unset LAKE_ARTIFACT_CACHE
+    export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_RESTORE_ARTIFACTS=true
+    test_not_out 'Built ' -v build Chain)
+  match_text "$c2" "$UNPACK_LOG"
+  test_cmd cmp archive-build/lib/lean/Chain/C2.olean "$lib/C2.olean"
+  test_exp ! -e "$lib/C2.olean.server"
+  test_exp ! -e "$lib/C2.olean.server.hash"
+  if [ -e "$lib/C2.olean.hash" ]; then test_cmd_eq "$want" cat "$lib/C2.olean.hash"; fi
+  echo "# archives_stale_hash: passed"
+}
+
+run_cases case_archives_alone case_archives_bad case_archives_truncated \
+  case_archives_ready_not_held case_archives_reads_coalesce case_archives_stale_hash
