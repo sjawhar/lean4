@@ -26,7 +26,8 @@ namespace Lake
 
 /--
 A SHA-256 digest: 64 lowercase hexadecimal digits, as `sha256sum` prints it. Only `sha256Bytes`,
-`sha256File` and `Sha256.ofHex?` make one, so its digits are always well-formed.
+`sha256FileWith` (and `sha256File` through it) and `Sha256.ofHex?` make one, so its digits are always
+well-formed.
 -/
 public structure Sha256 where
   private mk ::
@@ -247,17 +248,19 @@ def finish (s : State) (rest : ByteArray) (len : Nat) : State :=
   compressBlocks s (pushBE64 padded (len * 8).toUInt64) 0 blocks
 
 /--
-Hashes the rest of the file `h`. `s` is the state after the whole blocks of the first `len` bytes
-of the file, and `pending` holds the bytes after those blocks (fewer than 64).
+Hashes the rest of the file `h`, running `beforePiece` before each read of a piece. `s` is the state
+after the whole blocks of the first `len` bytes of the file, and `pending` holds the bytes after those
+blocks (fewer than 64).
 -/
-partial def hashHandle (h : IO.FS.Handle) (s : State) (pending : ByteArray) (len : Nat) :
-    IO Sha256 := do
+partial def hashHandle (h : IO.FS.Handle) (beforePiece : IO Unit) (s : State) (pending : ByteArray)
+    (len : Nat) : IO Sha256 := do
+  beforePiece
   let piece ← h.read 65536
   if piece.isEmpty then
     return ⟨(finish s pending len).toHex⟩
   let data := if pending.isEmpty then piece else pending ++ piece
   let blocks := data.size / 64
-  hashHandle h (compressBlocks s data 0 blocks) (data.extract (blocks * 64) data.size)
+  hashHandle h beforePiece (compressBlocks s data 0 blocks) (data.extract (blocks * 64) data.size)
     (len + piece.size)
 
 /-- Whether `c` is a lowercase hexadecimal digit. -/
@@ -296,8 +299,16 @@ public def sha256Bytes (b : ByteArray) : Sha256 :=
   ⟨(finish (compressBlocks .init b 0 blocks) (b.extract (blocks * 64) b.size) b.size).toHex⟩
 
 /--
+The SHA-256 digest of the file at `path`, as `sha256File` gives it, with `beforePiece` run before each
+read of a piece of 64 KiB (the last read, which gives no bytes, too), so that a caller can pause the
+hash between pieces.
+-/
+public def sha256FileWith (path : FilePath) (beforePiece : IO Unit) : IO Sha256 := do
+  hashHandle (← IO.FS.Handle.mk path .read) beforePiece .init .empty 0
+
+/--
 The SHA-256 digest of the file at `path` (the digest that `sha256sum` prints).
 It reads the file in pieces of 64 KiB.
 -/
-public def sha256File (path : FilePath) : IO Sha256 := do
-  hashHandle (← IO.FS.Handle.mk path .read) .init .empty 0
+public def sha256File (path : FilePath) : IO Sha256 :=
+  sha256FileWith path (pure ())

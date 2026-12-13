@@ -1716,7 +1716,7 @@ def printStatus (reply : Resident.StatusReply) : BaseIO Unit := do
       for path in reply.namedPaths do discard <| (IO.println s!"named {path}").toBaseIO
   discard <| (IO.println s!"memoryReads={reply.memoryReads} memoryReadAtMs={reply.memoryReadAtMs} memoryReadMs={reply.memoryReadMs}").toBaseIO
 
-/-- Runs `lake resident` (`config`, `status [--place <file>]`, or `serve --id <id>`). -/
+/-- Runs `lake resident` (`config`, `status [--place <file> | --hash]`, or `serve --id <id>`). -/
 def runResident : List String → BaseIO ExitCode
 | ["config"] => do
   for line in ← Resident.configLines do
@@ -1725,6 +1725,10 @@ def runResident : List String → BaseIO ExitCode
 | ["status"] => do
   let some reply ← Resident.status | return 1
   printStatus reply
+  return 0
+| ["status", "--hash"] => do
+  let some reply ← Resident.status | return 1
+  discard <| (IO.println s!"hash={reply.hash} pieces={reply.hashPieces}").toBaseIO
   return 0
 | ["status", "--place", file] => do
   let .ok text ← (IO.FS.readFile file).toBaseIO

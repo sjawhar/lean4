@@ -269,6 +269,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_LOG           client log file (default: <directory>/clients.log)
   LAKE_RESIDENT_START_TIMEOUT seconds a client waits for a new process's record (default: 10)
   LAKE_RESIDENT_START_DELAY_MS milliseconds a new process waits before its first record (default: 0)
+  LAKE_RESIDENT_HASH_PIECE_DELAY_MS test setting: milliseconds the hash of the Lake build's files
+                              sleeps after each piece of 64 KiB (default: 0)
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
@@ -1165,7 +1167,7 @@ USAGE:
 
 COMMANDS:
   config                print each LAKE_RESIDENT_* setting, its value and its source
-  status [--place <file>]
+  status [--place <file> | --hash]
                         ask the resident process of the workspace in the current
                         directory and of this Lake what it holds of its builds
 
@@ -1185,6 +1187,16 @@ the watch places an event on it: `module <module>`, `key <key>...`, `none <class
 <reason>` or `unplaced <why>`, the fields separated by tabs. Without a process of this
 workspace and Lake it prints nothing and exits with 1. It starts, stops and waits for no
 process, loads no workspace, and writes no line to the client log.
+`lake resident status --hash` prints instead one line `hash=<state> pieces=<n>`: where the
+process is in its SHA-256 of each file of its Lake build, which its record gives once
+written, and how many reads of at most 64 KiB the hash has made. The hash starts once the
+process's first build has ended, and its state is `waiting` before that, `running` while
+it reads or its digests wait for their record write, `paused` while a build runs (it
+waits before its next read until the process is idle again), `done` once the record write
+of its digests has finished (no later write changes them), and `stopped` where that write
+failed (a later record write, at the end of a build, gives them). A file whose identity
+changed before or during the hash has no digest. Without a process of this workspace and
+Lake it prints nothing and exits with 1.
 "
 
 def helpEnv :=

@@ -51,7 +51,8 @@ and runs the builds that its clients send, one at a time, as `lake build` runs t
 build's environment, directory and output the client's. After a build's `exit` frame, still in the
 build's turn, it keeps of the build's store what the watch allows (`Lake.CLI.Resident.Keep`; none with
 `LAKE_RESIDENT_WATCH=0`) and frees the rest. A status query (`lake resident status`) counts what it
-holds, without a build's turn.
+holds, without a build's turn. From the end of its first build, while it is idle, it computes the
+SHA-256 of each file of its Lake build for its record (`Server.startHash`).
 -/
 
 open System Lean Std.Internal.UV
@@ -138,6 +139,37 @@ def MemoryState.read (settings : MemorySettings) : BaseIO MemoryState := do
   let reading ← Resident.readMemory settings
   return {reading, reads := 1, readAtMs, readMs := (← IO.monoMsNow) - readAtMs}
 
+/-- Where the hash of the Lake build's files is (`lake resident status --hash`). -/
+inductive HashState where
+  /-- No build has ended yet. -/
+  | waiting
+  /-- The hash reads, or its digests wait for their record write. -/
+  | running
+  /-- A build runs: the hash waits before its next piece until the process is idle again. -/
+  | paused
+  /-- The record write of the digests has finished: no later write changes them. -/
+  | done
+  /-- The hash has ended, but the record write of its digests failed; a later record write gives them. -/
+  | stopped
+  deriving BEq
+
+/-- The name that `lake resident status --hash` prints. -/
+def HashState.name : HashState → String
+  | .waiting => "waiting"
+  | .running => "running"
+  | .paused => "paused"
+  | .done => "done"
+  | .stopped => "stopped"
+
+/-- The hash of the Lake build's files, which starts at the first idle after a build (`Server.startHash`). -/
+structure HashProgress where
+  state : HashState := .waiting
+  /-- The reads of at most 64 KiB that the hash has made (`sha256FileWith`). -/
+  pieces : Nat := 0
+  /-- Each file's digest where the guard (`LakeBuildFile.sha256?`) gave one, once the digest writer has published
+  them. -/
+  sha256s : Array (Option String) := #[]
+
 structure Server where
   podRoot : FilePath
   secretPath : FilePath
@@ -154,7 +186,9 @@ structure Server where
   buildLockOff : Bool
   startedAt : Nat
   lakeBuild : Array LakeBuildFile
-  sha256s : Task (Array (Option String))
+  /-- `LAKE_RESIDENT_HASH_PIECE_DELAY_MS`. -/
+  hashPieceDelayMs : Nat
+  hash : Std.Mutex HashProgress
   sigterm : IO.Promise Int
   status : Std.Mutex Status
   /-- Held by the build that runs. -/
@@ -182,7 +216,7 @@ structure Server where
 def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
 def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) : IO Unit := do
-  let sha256s ← if ← IO.hasFinished st.sha256s then IO.wait st.sha256s else pure #[]
+  let sha256s := (← st.hash.atomically get).sha256s
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
@@ -692,12 +726,72 @@ def Server.markFreeing (st : Server) : BaseIO Unit := do
   st.watched.set (← snapshot st.watchedFiles)
   st.status.atomically (modify fun s => {s with phase := .freeing})
 
-/-- Moves the process back to `idle` and publishes its idle record (with each file's SHA-256 once computed). The
-idle period starts here, once the process has freed what the build held. -/
+/--
+The SHA-256 of the Lake build's file `f`, given only where the file's identity just before the open and
+just after the last piece is the one recorded for the process (`f.id`): a file replaced or changed
+before or during the hash, or one that cannot be read, gives `none`, so that no digest of another file
+stands beside the recorded identity. `beforePiece` runs before each read of a piece (`sha256FileWith`).
+-/
+public def LakeBuildFile.sha256? (f : LakeBuildFile) (beforePiece : IO Unit) : BaseIO (Option String) := do
+  let path := FilePath.mk f.path
+  if (← fileId? path) != some f.id then return none
+  let .ok digest ← (sha256FileWith path beforePiece).toBaseIO | return none
+  if (← fileId? path) != some f.id then return none
+  return some digest.hex
+
+/--
+Runs before each piece of the hash: after a piece, sleeps `LAKE_RESIDENT_HASH_PIECE_DELAY_MS`; then,
+while the process is not idle, waits until it is, so that a build competes with at most the piece
+being read. It reads the phase in brief steps of the status lock and holds no lock while it waits.
+-/
+def Server.beforeHashPiece (st : Server) : IO Unit := do
+  if st.hashPieceDelayMs > 0 then
+    if (← st.hash.atomically get).pieces > 0 then IO.sleep st.hashPieceDelayMs.toUInt32
+  if (← st.status.atomically get).phase != .idle then
+    st.hash.atomically (modify fun h => {h with state := .paused})
+    repeat
+      IO.sleep 20
+      if (← st.status.atomically get).phase == .idle then break
+  st.hash.atomically (modify fun h => {h with state := .running, pieces := h.pieces + 1})
+
+/-- Publishes the hash's digests and writes them to the record where the process is idle; whether it
+wrote. Its caller holds the turn, so no build writes the record meanwhile; it holds the status, so that
+no exit removes the record under the write. -/
+def Server.writeDigests (st : Server) (sha256s : Array (Option String)) : IO Bool := do
+  st.hash.atomically (modify fun h => {h with sha256s})
+  st.status.atomically do
+    let s ← get
+    if s.phase != .idle then return false
+    st.writeRecord .idle s.idleSince
+    return true
+
+/--
+Starts the hash of the Lake build's files on a task of its own, at the first idle after a build
+(`markIdle`): the process is idle before its first build too, but that build must not compete with the
+hash. Once the hash has ended, the digest writer waits for the turn, which a build holds, and writes the
+digests (`writeDigests`); the hash is `done` once that write has finished, `stopped` where it failed.
+-/
+def Server.startHash (st : Server) : BaseIO Unit := do
+  let start ← st.hash.atomically do
+    if (← get).state != .waiting then return false
+    modify fun h => {h with state := .running}
+    return true
+  unless start do return
+  let hashed ← BaseIO.asTask (prio := .dedicated) <| st.lakeBuild.mapM (·.sha256? st.beforeHashPiece)
+  discard <| BaseIO.mapTask (t := hashed) (prio := .dedicated) fun sha256s => do
+    st.turn.lock
+    let written ← (st.writeDigests sha256s).toBaseIO
+    st.turn.unlock
+    st.hash.atomically (modify fun h => {h with state := if written matches .ok true then .done else .stopped})
+
+/-- Moves the process back to `idle` and publishes its idle record (with its Lake build's SHA-256s once
+written). The idle period starts here, once the process has freed what the build held, and so does the
+hash of the Lake build's files, at the first idle after a build (`startHash`). -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   let now ← IO.monoMsNow
   st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now, clientAlive? := none})
   discard <| (st.writeRecord .idle now).toBaseIO
+  st.startHash
 
 /-- The number of entries of `store`. -/
 def storeSize (store : BuildStore) : Nat :=
@@ -769,8 +863,9 @@ def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
   return (jobResults, storeEntries)
 
 /-- Answers a status query: reads its `status` frame, with the paths to place (`place`), and sends the
-counts of what the process holds (`HeldState.counts`) and the watch's fields (`Reuse.statusFields`),
-with no build's turn and no change to the process but the watch's drain. -/
+counts of what the process holds (`HeldState.counts`), the hash's state and reads (`HashProgress`) and
+the watch's fields (`Reuse.statusFields`), with no build's turn and no change to the process but the
+watch's drain. -/
 def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   let some (type, payload) ← conn.readFrame? (some 10000) | return
   unless type == Frame.status do return
@@ -778,10 +873,12 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   let (jobResults, storeEntries) ← (← st.held.atomically get).counts
   let watch ← st.reuse.statusFields place
   let memory ← st.memory.atomically get
+  let hash ← st.hash.atomically get
   conn.send <| jsonFrame Frame.status <| Json.mkObj <| [
     ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries),
     ("memoryReads", toJson memory.reads), ("memoryReadAtMs", toJson memory.readAtMs),
-    ("memoryReadMs", toJson memory.readMs)] ++ watch
+    ("memoryReadMs", toJson memory.readMs), ("hash", Json.str hash.state.name),
+    ("hashPieces", toJson hash.pieces)] ++ watch
 
 /-- This process's peak resident size (`VmHWM` of `/proc/self/status`), in KiB. -/
 def selfPeakKiB? : BaseIO (Option Nat) := do
@@ -944,14 +1041,13 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     if e.phase == "admitted" && e.server? == some me then break
     unless ← holds e admissionGraceMs do shutdown pfx id
     IO.sleep 20
-  let sha256s ← BaseIO.asTask (prio := .dedicated) <| lakeBuild.mapM fun (f : LakeBuildFile) =>
-    return (← (sha256File (FilePath.mk f.path)).toBaseIO).toOption.map (·.hex)
   let now ← IO.monoMsNow
   let st : Server := {
     podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := entry.workspace
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
-    lakeBuild, sha256s, sigterm, status := ← Std.Mutex.new {idleSince := now}
+    lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
+    status := ← Std.Mutex.new {idleSince := now}
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
     watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
     stderr := ← IO.getStderr
@@ -959,15 +1055,6 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord .idle now
-  -- The record gets the Lake build's SHA-256s once they are computed. The writer waits for a build that holds the
-  -- turn, and holds the status so that no exit removes the record under it.
-  discard <| IO.mapTask (t := sha256s) (prio := .dedicated) fun _ => do
-    st.turn.lock
-    try
-      st.status.atomically do
-        let s ← get
-        if s.phase == .idle then st.writeRecord .idle s.idleSince
-    finally st.turn.unlock
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
   st.acceptLoop listener
