@@ -1632,7 +1632,7 @@ when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step 
 there (`outcome`).
 -/
 def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace : BuildTrace)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
+    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobK ρ NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (act.serviceRequest s) with
@@ -1672,7 +1672,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
 
 /-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of `nativeArtifacts`. -/
 def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
-    (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
+    (outcome : IO.Ref RemoteOutcome) : JobK ρ (Artifact × NativeArtifact) := do
   modifyTrace s.mixTimeout
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -1750,9 +1750,10 @@ their promotion (`NativeAction.retrace`). The fallback `local` builds the artifa
 `buildArtifactUnlessUpToDate`'s path, with no record (it replays a file that is up to date, or restores one from the
 Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
 (`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
-`LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
+`LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`). Its waits
+for the service's `run` and `materialize` answers hold no worker of the task pool (`JobK`).
 -/
-public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
+public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobK ρ Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let write (o : RemoteOutcome) : IO Unit := do
@@ -1776,7 +1777,7 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
   if (← getLakeEnv).remoteExec?.isNone then
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
   let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
-  cJob.mapM fun cFile => do
+  cJob.mapK fun cFile => do
     Internal.addLeanOTrace traceArgs leanIncludeDir?
     let compile := Internal.compileLeanO oFile cFile args srcName?
     let art ← match ← remoteSession? with
@@ -1801,7 +1802,7 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
     (libFile : FilePath) (linkObjs : Array (Job FilePath)) (linkLibs : Array (Job Dynlib))
     (weakArgs traceArgs : Array String) (plugin : Bool) : SpawnM (Job Dynlib) :=
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
-  (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
+  (Job.collectArray linkLibs "linkLibs").mapK fun libs => do
     addPureTrace traceArgs "traceArgs"
     let args := weakArgs ++ traceArgs
     -- The default `linkDeps` of `buildLeanSharedLibSync`: whether the link takes `libs` as arguments
@@ -1811,7 +1812,8 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
       | linkHere
     let some rel := rel?
       | linkHere
-    let registered ← objs.allM fun obj => do return (← nativeArtifact? obj).isSome
+    -- In `BaseIO`: a loop in `JobK` nests a continuation for each object
+    let registered ← objs.allM (m := BaseIO) fun obj => do return (← nativeArtifact? obj).isSome
     unless registered && !(linkDeps && !libs.isEmpty) do
       return ← linkHere
     Internal.addLeanSharedLibTrace

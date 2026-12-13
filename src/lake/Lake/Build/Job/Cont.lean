@@ -127,4 +127,15 @@ public instance : MonadJobK (JobK ρ) where
   ofJobK x := x
   toJobK x := x
 
+/--
+`Job.mapM` with `f` written in `JobK`: each of its waits holds no worker of the task pool, and the
+code after it runs as a task once the wait ends.
+-/
+public def Job.mapK [OptDataKind β] (self : Job α) (f : α → JobK β β)
+    (prio := Task.Priority.max) (sync := false) : SpawnM (Job β) :=
+  self.bindM (prio := prio) (sync := sync) fun a => do
+    -- `Job.bindM` keeps this run's state and takes the trace from the job it returns
+    let done (b : β) : JobM (JobTask β) := do return Task.pure (.ok b {trace := ← Lake.getTrace})
+    return .ofTask (← (f a).run false done fun e => throw e)
+
 end Lake
