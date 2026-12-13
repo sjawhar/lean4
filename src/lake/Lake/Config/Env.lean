@@ -55,6 +55,7 @@ public structure RemoteExecConfig where
   sysroot? : Option System.FilePath := none
   cc : System.FilePath := "/usr/bin/cc"
   path : String := "/theorem/llvm-bin:/usr/local/bin:/usr/bin:/bin"
+  nativeId? : Option String := none
   client : System.FilePath := "lean-remote"
   socket? : Option System.FilePath := none
   fallback : RemoteFallback := .compileLocally
@@ -423,6 +424,7 @@ where
       sysroot? := (← get "LAKE_REMOTE_EXEC_SYSROOT").map FilePath.mk
       cc := (← get "LAKE_REMOTE_EXEC_CC").getD "/usr/bin/cc"
       path := (← get "LAKE_REMOTE_EXEC_PATH").getD "/theorem/llvm-bin:/usr/local/bin:/usr/bin:/bin"
+      nativeId? := ← get "LAKE_REMOTE_EXEC_NATIVE_ID"
       client := (← get "LAKE_REMOTE_EXEC_CLIENT").getD "lean-remote"
       socket? := (← get "LAKE_REMOTE_EXEC_SOCKET").map FilePath.mk
       repo? := ← get "LAKE_REMOTE_EXEC_REPO"

@@ -199,6 +199,7 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_CC         C compiler and linker of the native actions (default: /usr/bin/cc)
   LAKE_REMOTE_EXEC_PATH       PATH of the native actions
                               (default: /theorem/llvm-bin:/usr/local/bin:/usr/bin:/bin)
+  LAKE_REMOTE_EXEC_NATIVE_ID  worker native toolchain identity; enables shared-cache native restores
   LAKE_REMOTE_EXEC_TIMEOUT    longest time that one action can run, in seconds: 1 to 21600
                               (default: 3600)
   LAKE_REMOTE_EXEC_INSTANCE   service instance name (default: lean)

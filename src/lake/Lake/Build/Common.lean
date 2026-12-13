@@ -1334,6 +1334,18 @@ public def restoreServiceArtifact?
     writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (remote? := record)
   return some (← restoreArtifact file hit.arts (record.executable recordExt), record)
 
+public def restoreSharedNativeArtifact?
+  (pkg : Package) (inputHash : Hash) (file traceFile : FilePath)
+: JobM (Option Artifact) := do
+  unless (← pkg.isArtifactCacheReadable) do return none
+  let target ← currentRemoteCacheTarget
+  let some (hit : CacheHit (XArtifact false)) ←
+      getArtifactsUsingCache? inputHash pkg target none (localRead := false)
+    | return none
+  removeFileIfExists file
+  writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := true)
+  return some (← restoreArtifact file hit.arts)
+
 /--
 **For internal use only.**
 Saves `file`, a native artifact of service mode, to the Lake cache as `buildArtifactUnlessUpToDate` saves a build's

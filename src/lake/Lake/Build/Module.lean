@@ -1783,10 +1783,8 @@ def Module.writeUnwrittenLine (mod : Module) (line : ModuleLine) (job : Job Modu
 
 /--
 The path part of a module's action (contract C2.1): plugins, dynlibs and `LEAN_PATH`, rewritten to input-root-relative
-form. A plugin or dynlib of the workspace goes in by the digest and executable bit of its output on the service when it
-has one (`nativeServiceOutput`, which first promotes a native artifact of this build that has no service record), so
-that neither its local bytes nor its mode enter the action; any other one of the workspace with a path in the input
-root (an `extern_lib`'s, or one that `buildNativeSharedLib` links on this machine) goes in by path.
+form. A plugin or dynlib with a service record goes by digest. A checked shared-cache restore, an `extern_lib`, or a
+library linked on this machine goes by path.
 A toolchain plugin, one with a path below the local sysroot (`pathBelow?`), is named under the remote one. A plugin or
 dynlib with no path in the input root (`remoteBuildPath`) and none below the sysroot makes the request fail.
 -/
