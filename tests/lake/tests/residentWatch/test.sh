@@ -21,7 +21,8 @@
 #
 # With LAKE_RESIDENT=0 (the run with the process off) every build runs with the process off: each line gives
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
-# Assertions about the disabled watch run only with the process on. Off Linux, or when a first build gives
+# Assertions about the disabled watch run only with the process on; those about rule 9's link record and carry log,
+# which Lake writes with the process off too, are recorded in both runs. Off Linux, or when a first build gives
 # `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` also skips when
 # /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off. `aliasedRoots` leaves out
 # its check of the kernel's watch count, with a `SKIP:` line, where the fdinfo of its process's inotify descriptor gives
@@ -48,6 +49,8 @@
 #   nothing), or `unplaced\t<why>`.
 # - Rule 9's link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` and `<key>.dirs.jsonl` with `<key>.lock`,
 #   `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the workspace's root.
+# - LAKE_LINK_CARRY_LOG: one line for each build, with the process off and on, `{"check": <bool>, "trigger": <name or
+#   null>, "carryNs": <n>, "names": <n>}`: whether rule 9's check ran in the build, and the trigger that ran it.
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
   hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
@@ -112,7 +115,7 @@ export LAKE_RESIDENT_POD_MAX=2 LAKE_RESIDENT_IDLE=600
 export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
-  LAKE_RESIDENT_WATCH_NO_DTYPE
+  LAKE_RESIDENT_WATCH_NO_DTYPE LAKE_LINK_CARRY_LOG
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -157,6 +160,16 @@ wexp() {
   resident_on || return 0
   if [ "$2" != "$3" ]; then wfail "$1: want $3, got $2"; fi
 }
+# rfail MESSAGE / rexp WHAT GOT WANT: as wfail and wexp, for an assertion about rule 9's link record or carry log, which
+# Lake writes with the process off too, so that it is recorded in both runs
+rfail() {
+  WFAILS+=("$*")
+  echo "WATCH-FAIL: $CASE: $*"
+  if resident_on; then show_failed_build; fi
+}
+rexp() {
+  if [ "$2" != "$3" ]; then rfail "$1: want $3, got $2"; fi
+}
 watch_end() {
   if [ ${#WFAILS[@]} -gt 0 ]; then
     fail "$CASE: ${#WFAILS[@]} watch assertions failed, the first: ${WFAILS[0]}"
@@ -194,14 +207,6 @@ enter() {
   cd "$TREE"
   echo "# residentWatch: $CASE ($1${2:+ with $2})"
 }
-
-# put FILE TEXT: writes TEXT (printf's format) to FILE in place, as an editor that writes through the file does
-put() {
-  # shellcheck disable=SC2059
-  printf "$2" > "$1"
-}
-
-fsize() { if [ -f "$1" ]; then stat -c %s -- "$1"; else echo 0; fi; }
 
 # settle: waits (at most 30 s) until the case's process reads idle, which it does only once its last build's keep
 # ended; nothing where no process runs
@@ -303,7 +308,8 @@ warm() {
 # and holds the two equal: the same exit, and (same.py) the same job lines less their times and the same outputs.
 # --prepare runs CMD after copying, with FRESH_TREE set; --first runs CMD (its words split at spaces) on the case's
 # build before the fresh build, so that the watch assertions it records stand where a comparison then ends the case.
-# RB_* stay the case's build's; FRESH_TREE, FRESH_OUT and FRESH_EXIT are the fresh build's.
+# RB_* stay the case's build's; FRESH_TREE, FRESH_OUT and FRESH_EXIT are the fresh build's. The fresh build appends to a
+# LAKE_LINK_CARRY_LOG of its own, so that a case's carry log holds only the lines of the case's builds.
 against_fresh() {
   local -a flags=() copies=() envs=() first=()
   local fresh d pid code out from prepare='' here=$PWD
@@ -330,8 +336,8 @@ against_fresh() {
   cd "$FRESH_TREE"
   if [ "$SERVICE" = 1 ]; then mapfile -t envs < <(svc_env "$FRESH_TREE"); fi
   build_spec "$@"
-  build LAKE_RESIDENT=0 "LAKE_CACHE_DIR=$fresh/cache" "LAKE_RESIDENT_WATCH_LOG=$fresh/watch.jsonl" "${envs[@]}" \
-    "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
+  build LAKE_RESIDENT=0 "LAKE_CACHE_DIR=$fresh/cache" "LAKE_RESIDENT_WATCH_LOG=$fresh/watch.jsonl" \
+    "LAKE_LINK_CARRY_LOG=$fresh/carry.jsonl" "${envs[@]}" "${BUILD_ENVS[@]}" -- "${BUILD_ARGS[@]}"
   cd "$here"
   echo "--- the fresh build of $FRESH_TREE (exit $RB_EXIT)"
   cat "$RB_OUT"
@@ -658,8 +664,6 @@ status_off() {
 
 # --- Files ---
 
-# rkey DIR: the key of the link record of the workspace whose root is DIR (rule 9)
-rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
 # olean MODULE [TREE]: the path of MODULE's `.olean` in TREE (default the case's tree)
 olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}"; }
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
@@ -3359,14 +3363,43 @@ wcounted() {
   [ -n "$line" ] || { wfail "no candidate line of $1"; return 0; }
   wexp "a counted name of $1" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"$line")" "$2"
 }
+# stamp_k WHAT BEFORE AFTER carried|own: AFTER (`<f> <k>`, a directory's latest stamp line after a build) is a line
+# after BEFORE (`<f> <k>`), whose `k` is BEFORE's (`carried`: the build's check found the directory as BEFORE gives it)
+# or its own `f` (`own`)
+stamp_k() {
+  local f0 k0 f1 k1
+  if [ "$2" = none ] || [ "$3" = none ]; then rfail "$1: no stamp line before ($2) or after ($3) the build"; return 0; fi
+  read -r f0 k0 <<<"$2"
+  read -r f1 k1 <<<"$3"
+  [ "$f1" -gt "$f0" ] || rfail "$1: the build wrote no stamp line (latest f $f1, before $f0)"
+  if [ "$4" = carried ]; then rexp "$1: k of the build's stamp line" "$k1" "$k0"
+  else rexp "$1: k of the build's stamp line" "$k1" "$f1"; fi
+}
+# carry_expect WHAT FILE FROM CHECK TRIGGER [CARRYNS]: the LAKE_LINK_CARRY_LOG FILE gained one line past byte FROM, with
+# `check` CHECK, `trigger` TRIGGER (`null` for none) and, where given, `carryNs` CARRYNS
+carry_expect() {
+  local lines n
+  lines=$(tail -c +$(($3 + 1)) "$2" 2>/dev/null) || lines=''
+  n=$(grep -c . <<<"$lines" || true)
+  if [ "$n" != 1 ]; then rfail "$1: LAKE_LINK_CARRY_LOG gained $n lines, not one (want check $4, trigger $5)"; return 0; fi
+  rexp "$1: LAKE_LINK_CARRY_LOG check" "$(jq -r '.check' <<<"$lines" 2>/dev/null)" "$4"
+  rexp "$1: LAKE_LINK_CARRY_LOG trigger" "$(jq -r '.trigger' <<<"$lines" 2>/dev/null)" "$5"
+  if [ -n "${6:-}" ]; then rexp "$1: LAKE_LINK_CARRY_LOG carryNs" "$(jq -r '.carryNs' <<<"$lines" 2>/dev/null)" "$6"; fi
+}
 
 # The second tree edits W.C, whose output directory holds W.A's and W.B's outputs too, and Lake builds it there: the
 # rebuild's check finds the directory as its latest stamp line gives it, so its stamp line carries that line's `k`,
-# and the first tree's keep counts the unchanged modules' names: W.A and W.B reuse.
+# and the first tree's keep counts the unchanged modules' names under that line: W.A and W.B reuse.
 case_linkCarryRebuild() {
   carry_trees
+  local dirs dir before after
+  dirs=$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl
+  dir=$(realpath "$CASE_DIR/second/.lake/build/lib/lean/W")
+  before=$(latest_stamp "$dirs" "$dir")
   put "$CASE_DIR/second/W/C.lean" 'def c : Nat := 9\n'
   in_second local_build --
+  after=$(latest_stamp "$dirs" "$dir")
+  stamp_k "the rebuild's stamp line of $dir" "$before" "$after" carried
   carry_check W.A=reused W.B=reused
   if resident_on; then
     local line
@@ -3375,6 +3408,10 @@ case_linkCarryRebuild() {
     wexp "a counted name of W.A's .olean" "$(jq -r '[.names[]? | select(.counted)] | length > 0' <<<"${line:-{\}}")" true
     wexp "its latest stamp line's k at most the name's f" \
       "$(jq -r '[.names[]? | select(.counted) | (.latest.k <= .f)] | all' <<<"${line:-{\}}")" true
+    wexp "its latest stamp line's f, the rebuild's flush" \
+      "$(jq -r '[.names[]? | select(.counted) | .latest.f] | first // "none"' <<<"${line:-{\}}")" "${after%% *}"
+    wexp "its own flush's stamp line, of the name's f" \
+      "$(jq -r '[.names[]? | select(.counted) | (.own.f == .f)] | all' <<<"${line:-{\}}")" true
   fi
 }
 
@@ -3481,12 +3518,12 @@ case_linkCarryEarlyWrite() {
   carry_check W.A=linked
 }
 
-# A build of the second tree whose check passes; before its flush, another writer (here this test, under the record's
-# lock, as a `lake cache` command's flush) stamps the same directory: the build's stamp line has its own `k`, and the
-# names from before do not count.
+# A build of the second tree whose check passes, at its first act (W.C's `buildAction`); before its flush, another
+# writer (here this test, under the record's lock, as a `lake cache` command's flush) stamps the same directory: the
+# build's stamp line has its own `k`, and the names from before do not count.
 case_linkCarryInterleave() {
   carry_trees
-  local second=$CASE_DIR/second dirs lock dir
+  local second=$CASE_DIR/second dirs lock dir carry=$CASE_DIR/interleave-carry.jsonl injected=
   dirs=$LAKE_CACHE_DIR/links/$SECOND_KEY.dirs.jsonl
   lock=$LAKE_CACHE_DIR/links/$SECOND_KEY.lock
   dir=$(realpath "$second/.lake/build/lib/lean/W")
@@ -3494,23 +3531,28 @@ case_linkCarryInterleave() {
   local recorded=1
   have_record "$dirs" || recorded=0
   hold_lock "$lock"
-  (exec env LAKE_RESIDENT=0 "$LAKE" --dir "$second" build > "$CASE_DIR/interleave.out" 2>&1) &
+  (exec env LAKE_RESIDENT=0 "LAKE_LINK_CARRY_LOG=$carry" "$LAKE" --dir "$second" build > "$CASE_DIR/interleave.out" 2>&1) &
   local writer=$!
   track_bg "$writer"
   poll 120 grep -q 'Built W.C' "$CASE_DIR/interleave.out" || { release_lock; fail "$CASE: the second tree did not build W.C"; }
   if [ "$recorded" = 1 ]; then
-    "$PYTHON" -c 'import json, os, sys
+    injected=$("$PYTHON" -c 'import json, os, sys
 dirs, d = sys.argv[1], sys.argv[2]
 rows = [json.loads(l) for l in open(dirs) if l.strip()][1:]
 f = 1 + max([r.get("f", 0) for r in rows] + [0])
 st = os.stat(d)
 with open(dirs, "a") as out:
-    out.write(json.dumps({"dir": d, "d": st.st_dev, "i": st.st_ino, "c": st.st_ctime_ns, "f": f, "k": f}) + "\n")' \
-      "$dirs" "$dir"
+    out.write(json.dumps({"dir": d, "d": st.st_dev, "i": st.st_ino, "c": st.st_ctime_ns, "f": f, "k": f}) + "\n")
+print(f)' "$dirs" "$dir")
   fi
   release_lock
   wait "$writer" || { cat "$CASE_DIR/interleave.out"; fail "$CASE: the second tree's build failed"; }
   expect_local "$writer" off
+  # The check ran before 'Built W.C', so before the line that the test wrote
+  carry_expect "the second tree's build" "$carry" 0 true buildAction
+  if [ -n "$injected" ]; then
+    stamp_k "the build's stamp line of $dir" "$injected $injected" "$(latest_stamp "$dirs" "$dir")" own
+  fi
   carry_check W.A=linked
 }
 
@@ -3539,20 +3581,33 @@ case_linkCarryCompact() {
   wexp "the second builds' outcomes after the rewrite" "$after" "$before"
 }
 
-# No-change builds of the first tree that its kept store serves run no function, so there is no check and no flush:
-# its record keeps its size and modification time, and `carryNs` is 0.
+# No-change builds of the first tree that its kept store serves run no function, so there is no act of rule 9's trigger
+# list, no check and no flush: its record keeps its size and modification time, each build's LAKE_LINK_CARRY_LOG line
+# gives no check, and `carryNs` is 0.
 case_linkCarryIdle() {
+  # Set before the first tree's process starts, so that the builds below run in that process also where the key still
+  # holds the variable
+  export LAKE_LINK_CARRY_LOG=$WORK/$CASE/carry.jsonl
   carry_trees
-  local key rec dirs before
+  # A build does not stamp a source changed less than 2 s before it starts (`maySourceStamp`), and a later build writes
+  # that stamp, an act of rule 9's trigger list: with the process off, `carry_trees`' builds come right after the copy,
+  # so one more build 3 s later writes the stamps before the no-change builds that the row is about
+  sleep 3
+  wb0 --
+  local key rec dirs before from n
   key=$(rkey "$TREE")
   rec=$LAKE_CACHE_DIR/links/$key.jsonl
   dirs=$LAKE_CACHE_DIR/links/$key.dirs.jsonl
   have_record "$rec" || return 0
   have_record "$dirs" || return 0
-  before=$(stat -c '%s %Y' "$rec" "$dirs")
-  against_fresh --
-  against_fresh --
-  test_exp "$(stat -c '%s %Y' "$rec" "$dirs")" = "$before"
+  before=$(stat -c '%s %y' -- "$rec" "$dirs")
+  for n in first second; do
+    from=$(fsize "$LAKE_LINK_CARRY_LOG")
+    against_fresh --
+    settle
+    carry_expect "the $n no-change build" "$LAKE_LINK_CARRY_LOG" "$from" false null 0
+  done
+  test_exp "$(stat -c '%s %y' -- "$rec" "$dirs")" = "$before"
   if resident_on; then wobj; wexp "carryNs" "$(wq '.carryNs')" 0; fi
 }
 

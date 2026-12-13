@@ -4,17 +4,19 @@ source ../resident-lib.sh
 
 ./clean.sh
 resident_setup
-copy_to_work lakefile.toml Inventory.lean Tables.lean Tiny.lean
+copy_to_work lakefile.toml Inventory.lean Tables.lean Tiny.lean CarryShapes.lean
 
 # The same script checks all four tables, also in the run with the process off.
 # No Lake build is hidden inside `lake env lean --run`.
 test_cmd "$LAKE" env lean --run Inventory.lean
 
-# The watch's inventories ("The four lists"): each case of Tables.lean runs alone and prints one `FAIL:` line for each
-# field, table row, facet and site that fails, so that a run shows them all; the test fails after the last case where
-# any failed.
+# The watch's inventories ("The four lists") and rule 9's `carryTriggers`: each case of Tables.lean runs alone and prints
+# one `FAIL:` line for each field, table row, facet and site that fails, so that a run shows them all; the test fails
+# after the last case where any failed. `carryShapes` reads the shapes of CarryShapes.lean, built here with the process
+# off, so that the package's resident process starts at the build below.
 failed=()
-for c in buildConfig perBuildTables keepRows hardLinks; do
+test_cmd env LAKE_RESIDENT=0 "$LAKE" build CarryShapes || failed+=("CarryShapes build")
+for c in buildConfig perBuildTables keepRows hardLinks carryTriggers carryShapes; do
   test_cmd "$LAKE" env lean --run Tables.lean "$c" || failed+=("$c")
 done
 

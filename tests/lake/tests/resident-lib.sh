@@ -664,3 +664,22 @@ with open(sys.argv[1], "w") as f:
     f.write(f"{usage.ru_maxrss}\n")
 sys.exit(os.waitstatus_to_exitcode(status))' "$@"
 }
+
+# put FILE TEXT: writes TEXT (printf's format) to FILE in place, as an editor that writes through the file does
+put() {
+  # shellcheck disable=SC2059
+  printf "$2" > "$1"
+}
+
+fsize() { if [ -f "$1" ]; then stat -c %s -- "$1"; else echo 0; fi; }
+
+# rkey DIR: the key of the link record of the workspace whose root is DIR (rule 9)
+rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
+
+# latest_stamp FILE DIR: `<f> <k>` of DIR's latest stamp line in the stamps file FILE (the largest `f`), or `none`
+latest_stamp() {
+  local out
+  out=$(jq -r -s --arg d "$2" '[.[1:][] | select(.dir? == $d)]
+    | if length == 0 then "none" else (max_by(.f) | "\(.f) \(.k)") end' "$1" 2>/dev/null) || out=none
+  printf '%s\n' "$out"
+}

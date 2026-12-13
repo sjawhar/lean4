@@ -1,0 +1,6 @@
+name = "lazy"
+defaultTargets = ["W"]
+
+[[lean_lib]]
+name = "W"
+globs = ["W.*"]
