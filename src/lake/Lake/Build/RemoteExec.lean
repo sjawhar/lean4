@@ -16,6 +16,7 @@ public import Lean.Setup
 import Init.Data.Iterators.Consumers.Collect
 import Init.Data.String.Search
 import Lake.Build.InputLock
+import Lake.Util.BuildSlots
 import Lake.Util.Proc
 import Lean.Compiler.FFI
 import Std.Data.HashMap
@@ -1442,6 +1443,52 @@ def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteEx
           return (epoch, ← runAction s epoch params lost noteOutage)
   return (epoch, answer)
 
+/--
+Moves each build output of `target` in `files` out of the build directory, as a file that does not have the build
+service's bytes (its description says what it should have and what it has), with a warning: into the Lake cache's
+quarantine when the package writes the cache, else away. The caller fetches the service's bytes again.
+-/
+public def discardServiceOutputs (pkg : Package) (target : String) (files : Array (FilePath × String)) :
+    JobM Unit := do
+  let cache? ← if (← pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
+  for (file, found) in files do
+    clearFileHash file
+    let moved ← match cache? with
+      | some cache => describeQuarantine cache file (file.fileName.getD "output")
+      | none =>
+        removeFileIfExists file
+        pure "removed it"
+    logWarning s!"{target}: build output {file} does not have the build service's bytes ({found}); {moved}, \
+      fetching them again from the build service"
+
+/-- Fails the job of `target` because its build outputs `files`, each with what it should have, do not have the build
+service's bytes, and `why`. -/
+public def failOutputIntegrity (target : String) (files : Array (FilePath × String)) (why : String) : JobM α :=
+  let list := files.foldl (init := "") fun msg (file, expected) => s!"{msg}\n- {file} (expected {expected})"
+  error s!"{target}: integrity error: these build outputs do not have the build service's bytes, and {why}:{list}"
+
+/--
+Saves `file`, the native output `out` of `target`'s service action, as `saveServiceArtifact?` does with `pin`. A file
+that does not have the service's bytes is discarded (`discardServiceOutputs`), fetched again with `refetch`, which
+returns whether it could, and saved again; if that fails, the job fails with an integrity error.
+-/
+def saveNativeServiceOutput (pkg : Package) (inputHash : Hash) (target : String) (file : FilePath) (ext : String)
+    (out : RemoteExec.RecordOutput) (record : RemoteExec.Record) (log : Log) (pin : SavePin) (refetch : JobM Bool)
+    (expected? : Option Hash := none) : JobM Artifact := do
+  let should := match expected? with
+    | some hash => s!"hash {hash}"
+    | none => s!"digest {out.digest}"
+  let save := saveServiceArtifact? pkg inputHash file ext out record log pin expected?
+  let found ← match ← save with
+    | .ok art => return art
+    | .error found => pure found
+  discardServiceOutputs pkg target #[(file, s!"expected {should}, {found}")]
+  unless (← refetch) do
+    failOutputIntegrity target #[(file, should)] "Lake could not fetch them again from the build service"
+  match ← save with
+  | .ok art => return art
+  | .error _ => failOutputIntegrity target #[(file, should)] "they still differ after Lake fetched them again"
+
 mutual
 
 /--
@@ -1602,8 +1649,8 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
 Promotes the native artifact of `act` (see "Promotion of the inputs of service actions"): runs its action on the
 service, its inputs promoted first (`NativeAction.serviceInputs`), and, with `skipCacheLookup`, past the service's
 action cache; then materializes the output over the artifact's file with the output's executable bit, and writes the
-service's record into the file's trace, its Lake cache entry (`cacheServiceArtifact`) and `nativeArtifacts`, the trace
-and the entry under the hash of the action's inputs after their promotion (`NativeAction.retrace`). The trace of a
+service's record into the file's trace, its Lake cache entry (`saveNativeServiceOutput`) and `nativeArtifacts`, the
+trace and the entry under the hash of the action's inputs after their promotion (`NativeAction.retrace`). The trace of a
 `--no-build` run goes, and the artifact's `-o` entry, which its job wrote under the job's trace, becomes that hash mapped
 to the promoted file (`NativeArtifact.notePromoted`). The run, the materialize and the writes hold the input lock of
 the artifact's input under the hash from before that promotion (`promotionRun`); under it, a cache entry that has the
@@ -1628,12 +1675,16 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   if let .error e := materialized then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
   let record := RemoteExec.Record.ofOutputs result.action #[(act.kind.outputName, out.digest, out.executable)]
+  let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let depTrace ← act.retrace s a.depTrace
   let savedTrace ← readTraceFile (nativeTraceFile act.file)
-  let art ← cacheServiceArtifact a.pkg depTrace.hash act.file act.kind.cacheExt out.executable (some record)
-    savedTrace.log
+  -- This holds the input lock, under which no promotion may wait for another lock: no rerun of a lost blob here
+  let refetch : JobM Bool := do
+    return (← materializeFiles s (← remoteEpoch) #[(out.digest, act.file, out.executable)]) matches .ok _
+  let art ← saveNativeServiceOutput a.pkg depTrace.hash act.target act.file act.kind.cacheExt output record
+    savedTrace.log .link refetch
   a.notePromoted depTrace savedTrace art record
-  return .ok {digest := out.digest, executable := out.executable}
+  return .ok output
 
 end
 
@@ -1683,6 +1734,47 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
         remoteUnavailable s outcome why pos epoch msg
       error msg
   return fetched.isSome
+
+/--
+The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
+against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. A file that does
+not have its output's bytes is discarded (`discardServiceOutputs`), fetched again by its digest and checked again; if
+that fails, the job fails with an integrity error. The fetch runs the producer of a lost blob again
+(`materializeHeldFiles?`) only with `rerunLost`: a promotion holds its input's lock, under which it may wait for no
+other lock.
+-/
+public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : String)
+    (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
+    (rerunLost := true) : JobM (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := do
+  let check := withBuildSlot (m := JobM) do
+    let mut hashes : Std.TreeMap String Hash := {}
+    let mut kept : Std.TreeMap String ByteArray := {}
+    let mut bad : Array (FilePath × RemoteExec.RecordOutput) := #[]
+    for (key, file, out) in files do
+      match ← serviceOutputBytes? file out with
+      | some (bytes, hash) =>
+        hashes := hashes.insert key hash
+        if keep key then kept := kept.insert key bytes
+      | none => bad := bad.push (file, out)
+    return (hashes, kept, bad)
+  let should (out : RemoteExec.RecordOutput) := s!"digest {out.digest}"
+  let (hashes, kept, bad) ← check
+  if bad.isEmpty then return (hashes, kept)
+  discardServiceOutputs pkg target
+    (bad.map fun (file, out) => (file, s!"expected {should out}, but it is missing or has other bytes"))
+  let digests := bad.map fun (file, out) => (out.digest, file, out.executable)
+  let fetched ← if rerunLost then
+      try materializeHeldFiles? s target digests catch _ => pure false
+    else
+      pure ((← materializeFiles s (← remoteEpoch) digests) matches .ok _)
+  unless fetched do
+    failOutputIntegrity target (bad.map fun (file, out) => (file, should out))
+      "Lake could not fetch them again from the build service"
+  let (hashes, kept, bad) ← check
+  unless bad.isEmpty do
+    failOutputIntegrity target (bad.map fun (file, out) => (file, should out))
+      "they still differ after Lake fetched them again"
+  return (hashes, kept)
 
 /-- M: a request's files are read in turn (build-remote/internal/daemon/session.go:965); 32 × r24's 114 ms ≈ 4 s. -/
 def materializeFilesPerRequest : Nat := 32
@@ -1848,13 +1940,14 @@ instance : ToOutputJson NativeBuild := ⟨(ToOutputJson.toOutputJson ·.art)⟩
 The build action of a native artifact on the service (`buildNativeArtifact`): `run` the action, its inputs promoted
 first and a lost input made again (`NativeAction.serviceRequest`, `runRetryingLost`), replay its output and fail on a
 bad exit as a local build does (`proc`), then materialize its output at the artifact's file with the output's
-executable bit and hash it (as an artifact with the extension `NativeKind.cacheExt`), and compute the job's trace
+executable bit and hash it (as an artifact with the extension `NativeKind.cacheExt`) from bytes checked against the
+output's digest (`checkServiceOutputs`, with `pkg`'s cache), and compute the job's trace
 `depTrace` again from its inputs after their promotion (`NativeAction.retrace`). A request that answers
 `UNAVAILABLE`, or a promotion whose request does, leaves through `remoteUnavailable`. The service's result counts once,
 when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step sets the line the job writes if it fails
 there (`outcome`).
 -/
-def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace : BuildTrace)
+def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Package) (depTrace : BuildTrace)
     (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
@@ -1891,7 +1984,11 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
     materializeOrLeave s outcome why pos act.target #[(out.digest, act.file, out.executable)]
   finally
     if (← why.get).isNone then recordRemoteNative result.cached
-  let art ← computeArtifact act.file act.kind.cacheExt
+  let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
+  let (hashes, _) ← checkServiceOutputs s pkg act.target #[(name, act.file, output)]
+  let some hash := hashes.get? name
+    | error s!"{act.target}: the check of the build service's output gave no hash"
+  let art ← computeArtifactOfHash act.file hash act.kind.cacheExt
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
@@ -1923,9 +2020,9 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
       if savedTrace.remote?.isSome then pure false else buildUsesService s
     unless toService do
       discard <| savedTrace.replayCachedIfUpToDate inputHash
-      let (art, record?) ← replayServiceArtifact pkg inputHash savedTrace file ext name
-      outcome.set (.ofRecord "local-cache" record?)
-      return ← finish art record? depTrace
+      if let some (art, record?) ← replayServiceArtifact pkg inputHash savedTrace act.target file ext name then
+        outcome.set (.ofRecord "local-cache" record?)
+        return ← finish art record? depTrace
   else if let some (art, record) ← restoreServiceArtifact? pkg inputHash savedTrace file traceFile name then
     outcome.set (.ofRecord "local-cache" record)
     return ← finish art (some record) depTrace
@@ -1937,11 +2034,15 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     else useService s outcome
   if useIt then
     let built? ← retryWhileUnavailable s outcome fun why =>
-      buildAction depTrace traceFile (act.buildRemote s depTrace outcome why) (remote? := (some ·.record))
+      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome why) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
-      let art ← cacheServiceArtifact pkg b.depTrace.hash file ext (b.record.executable name) (some b.record)
-        (← readTraceFile traceFile).log
+      let some out := b.record.outputs.get? name
+        | error s!"{act.target}: the build service's record names no output {name}"
+      let refetch : JobM Bool := do
+        try materializeHeldFiles? s act.target #[(out.digest, file, out.executable)] catch _ => pure false
+      let art ← saveNativeServiceOutput pkg b.depTrace.hash act.target file ext out b.record
+        (← readTraceFile traceFile).log .rename refetch (expected? := some b.art.descr.hash)
       outcome.set b.outcome
       return ← finish art (some b.record) b.depTrace
   let result ← fallbackResult
@@ -1961,7 +2062,8 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
 Builds the native artifact of `act` in service mode (contract C3.1) as `buildArtifactUnlessUpToDate` builds it with
 `build` (under the extension `NativeKind.cacheExt` in the Lake cache), with the current job's trace and the timeout
 rule (`RemoteSession.mixTimeout`). The artifact is up to date when its trace has the job's input hash and describes
-the file (`SavedTrace.fileUpToDate`): the job replays it (`replayServiceArtifact`) with the trace's service record. A
+the file (`SavedTrace.fileUpToDate`): the job replays it (`replayServiceArtifact`) with the trace's service record,
+unless its bytes no longer have the trace's hash, when it is quarantined and `useService` decides as below. A
 file that a local build made has no record: while the build does not use the service (`buildUsesService`: under
 `--no-build`, or the service does not answer, is refused or runs another Lean), it replays with none, and goes to
 the service later in this build only when a service action takes it as an input (`NativeArtifact.serviceOutput`);
@@ -1970,8 +2072,8 @@ of the service's bytes, as the next build does. An artifact that is not up to da
 its trace or entry has a service record (`restoreServiceArtifact?`; the shared remote cache is not read, because its
 native bytes come from another machine's compiler). Else `useService` decides: the service runs the action
 (`NativeAction.buildRemote`, its inputs promoted first), its output is materialized at the file's path, and the trace
-and the Lake cache entry (`cacheServiceArtifact`) get the service's record, under the hash of the action's inputs after
-their promotion (`NativeAction.retrace`). The fallback `local` builds the artifact here with `build` on
+and the Lake cache entry (`saveNativeServiceOutput`) get the service's record, under the hash of the action's inputs
+after their promotion (`NativeAction.retrace`). The fallback `local` builds the artifact here with `build` on
 `buildArtifactUnlessUpToDate`'s path, with no record (it replays a file that is up to date, or restores one from the
 Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
 (`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
