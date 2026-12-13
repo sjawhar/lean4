@@ -2528,8 +2528,9 @@ def runFacet (info : BuildInfo) : FetchM OpaqueJob := do
     else error "facet kind mismatch"
   | .target .. => error "check-only mode cannot run a custom target"
 
+-- Each fetch of a rerun is guarded and stacked as `recFetchAcyclic` guards and stacks a build's, kept keys included
 partial def checkFetch (k : Kept) (stop : BackgroundStop) (generation : Nat) (missing : IO.Ref Bool) :
-    IndexBuildFn RecBuildM := fun info => do
+    IndexBuildFn RecBuildM := fun info => guardCycle info.key do
   if ← stop.stopped generation then error "background check stopped"
   if let some job := k.store.get? info.key then return job
   match hinfo : info with
@@ -2537,8 +2538,9 @@ partial def checkFetch (k : Kept) (stop : BackgroundStop) (generation : Nat) (mi
     if let some config := k.ws.findFacetConfig? facet then
       if !config.memoize then
         if h : config.kind = kind then
-          let job ← EquipT.run (config.fetchFn (cast (by simp [h]) data))
-            (checkFetch k stop generation missing)
+          let stack ← getCallStack
+          let job ← EquipT.run (config.fetchFn (cast (by simp [h]) data)) fun i =>
+            withCallStack stack (checkFetch k stop generation missing i)
           return cast (by simp [hinfo, BuildInfo.key, BuildData]) job
     missing.set true
     error "background check fetched a key absent from the kept store"
@@ -2559,7 +2561,11 @@ def checkKey (k : Kept) (ctx : BuildContext) (store : IO.Ref BuildStore)
     let some old := k.store.get? key | return false
     let some info := infoOf? k.ws key | return false
     let missing ← IO.mkRef false
-    let result ← (runFacet info).toFn (checkFetch k stop generation missing) none {} store ctx {}
+    -- As a build fetches the key as a root (`recFetchAcyclic`): the key on the call stack, and each fetch of its
+    -- function made with that stack. A function that names its target from the stack, as the artifact cache's lookup
+    -- does (`currentRemoteCacheTarget`), reads it there
+    let result ← (runFacet info).toFn (fun i => withCallStack [key] (checkFetch k stop generation missing i)) none
+      [key] store ctx {}
     let .ok job _ := result | return false
     let result ← IO.wait job.task
     let kept : JobResult Opaque := match old.task.get with
