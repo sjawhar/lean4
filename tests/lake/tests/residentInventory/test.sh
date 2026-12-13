@@ -16,8 +16,14 @@ test_cmd "$LAKE" env lean --run Inventory.lean
 # built here with the process off, so that the package's resident process starts at the build below; `keepRows` reads
 # the traces of the jobs of the fixture build of traces/ (its target `facetTraces`), also with the process off.
 failed=()
-test_cmd env LAKE_RESIDENT=0 "$LAKE" build CarryShapes || failed+=("CarryShapes build")
-test_cmd env LAKE_RESIDENT=0 "$LAKE" -d traces build facetTraces || failed+=("traces build")
+build LAKE_RESIDENT=0 -- CarryShapes
+cat "$RB_OUT"
+want_exit 0
+expect_local "$RB_PID" off
+build LAKE_RESIDENT=0 -- -d traces facetTraces
+cat "$RB_OUT"
+want_exit 0
+expect_local "$RB_PID" off
 for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTriggers carryShapes; do
   test_cmd "$LAKE" env lean --run Tables.lean "$c" || failed+=("$c")
 done
