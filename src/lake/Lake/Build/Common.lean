@@ -609,8 +609,9 @@ partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (O
 
 /--
 Moves `file` into the cache's quarantine directory as `<name>.<n>`, with the least `n` not yet
-taken, so an earlier quarantined file is never replaced. Returns the new path, or `none` if
-`file` no longer exists (e.g., another process quarantined it first).
+taken, so an earlier quarantined file is never replaced. Returns the new path, or `none` if the move
+found no file or directory: usually because `file` no longer exists (e.g., another process quarantined
+it first), but a quarantine directory removed meanwhile gives the same result.
 -/
 public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : IO (Option FilePath) := do
   IO.FS.createDirAll cache.quarantineDir
@@ -619,13 +620,54 @@ public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : 
 /-- Describes where `Cache.quarantine` moved a file, given its result. -/
 def describeMoved : Option FilePath → String
   | some dest => s!"moved it to: {dest}"
-  | none => "it was already moved away by another process"
+  | none => "moved nothing: the file or the quarantine directory was gone"
 
 /-- Describes the outcome of `Cache.quarantine`; a failure to quarantine is reported, not thrown. -/
 public def describeQuarantine (cache : Cache) (file : FilePath) (name : String) : BaseIO String := do
   match (← (cache.quarantine file name).toBaseIO) with
   | .ok moved => return describeMoved moved
   | .error e => return s!"could not move it into quarantine: {e}"
+
+/--
+Whether a directory entry named `file` may exist, without following a symbolic link as `FilePath.pathExists` does: only
+"no such file or directory" counts as absent, so a probe that fails otherwise does not skip a cleanup.
+-/
+public def entryExists (file : FilePath) : BaseIO Bool := do
+  return !((← file.symlinkMetadata.toBaseIO) matches .error (.noFileOrDirectory ..))
+
+/-- Removes the build output `file`, and describes what happened to it; a failure is reported, not thrown. -/
+def removeOutput (file : FilePath) : BaseIO String := do
+  match (← (removeFileIfExists file).toBaseIO) with
+  | .ok _ => return "removed it"
+  | .error e => return s!"could not remove it: {e}"
+
+/--
+Moves the build output `file` into the cache's quarantine directory as `describeQuarantine` does, or, where that fails,
+removes it (`removeOutput`). Describes what happened to it; a failure is reported, not thrown.
+-/
+def quarantineOutput (cache : Cache) (file : FilePath) (name : String) : BaseIO String := do
+  match (← (cache.quarantine file name).toBaseIO) with
+  | .ok (some dest) => return describeMoved (some dest)
+  | .ok none =>
+    -- `quarantineAs` also returns `none` when the quarantine directory went missing, so `file` can still be there.
+    if ← entryExists file then return s!"could not move it into quarantine; {← removeOutput file}"
+    return "it was already gone"
+  | .error e => return s!"could not move it into quarantine ({e}); {← removeOutput file}"
+
+/--
+Tries to take the build output `file`, which does not have the bytes it should, out of the build directory: into the
+quarantine of `cache?`, if set (`quarantineOutput`), else by removing it (`removeOutput`). Separately, it tries to remove
+`file`'s `.hash` file. Describes what happened; neither step throws, and a failure of one does not skip the other. It
+acts on the path, so it takes for granted that no other process writes `file` meanwhile.
+-/
+public def discardOutput (cache? : Option Cache) (file : FilePath) (name : String) : BaseIO String := do
+  let unhashed ← match (← (clearFileHash file).toBaseIO) with
+    | .ok _ => pure ""
+    | .error e => pure s!"; could not remove its hash file: {e}"
+  let moved ← match cache? with
+    | some cache => quarantineOutput cache file name
+    | none => removeOutput file
+  return moved ++ unhashed
 
 /-- Hashes `bytes` as `computeFileHash` does; text that is not valid UTF-8 has no hash. -/
 def hashBytes? (bytes : ByteArray) (text : Bool) : Option Hash :=
@@ -961,8 +1003,8 @@ public def cacheArtifact
 Caches `file` like `cacheArtifact`, unless its contents no longer hash to `expected`, the hash
 recorded for it when it was built or packed. Such a file changed after that, e.g., it is a hard
 link to a cache entry that was corrupted in place, and caching it would publish the corrupt bytes
-under a fresh hash. On such a mismatch, this caches nothing, moves `file` into the cache's
-quarantine directory, logs a warning (naming `owner?`, if set, and ending with `next`, what the caller does then), and
+under a fresh hash. On such a mismatch, this caches nothing, tries to take `file` out of the build directory
+(`discardOutput`), logs a warning (naming `owner?`, if set, and ending with `next`, what the caller does then), and
 returns `none`. `pin` says how the save takes the file (see `Cache.saveArtifactIfMatches`).
 -/
 public def recacheArtifact?
@@ -973,8 +1015,7 @@ public def recacheArtifact?
   match (← cache.saveArtifactIfMatches file expected ext text exe useLocalFile (pin := pin)) with
   | .ok art => return some art
   | .error found =>
-    clearFileHash file
-    let moved ← describeQuarantine cache file (artifactPath expected ext).toString
+    let moved ← discardOutput (some cache) file (artifactPath expected ext).toString
     let pre := match owner? with | some owner => s!"{owner}: " | none => ""
     logWarning s!"{pre}build output {file} does not match its trace \
       (expected {expected}, {found}); {moved}, {next}"

@@ -1299,12 +1299,15 @@ describe), the `.hash` written when it was packed. Returns the artifacts, or the
 or have no recorded hash, after checking (and caching or quarantining) all. A `.ltar` without a
 recorded hash is removed instead (it is packed again when needed). The usage-cutoff records are
 cached by `cacheUsageRecords`. Each output of `remote?` in the build directory is saved as `pin` says (`SavePin`), so
-that with a pin only bytes that Lake checked reach the cache. With `refetch`, a mismatch of one says that the caller
-fetches the service's bytes again, rather than rebuilding.
+that with a pin only bytes that Lake checked reach the cache. `heldNext`, if set, is what the caller does after a
+mismatch of one of those outputs, which the warning names, rather than rebuilding. Each of those outputs whose mismatch
+`recacheArtifact?` reports is also added to `rejected?`, if set, then, so the caller learns of it even if a later step
+throws.
 -/
 def Module.recacheOutputArtifacts?
   (mod : Module) (isModule useLocalFile postponesCompile : Bool) (descrs : ModuleOutputDescrs)
-  (remote? : Option RemoteExec.Record := none) (pin := SavePin.unpinned) (refetch := false)
+  (remote? : Option RemoteExec.Record := none) (pin := SavePin.unpinned) (heldNext : Option String := none)
+  (rejected? : Option (IO.Ref (Array String)) := none)
 : JobM (Except (Array String) ModuleOutputArtifacts) := do
   let olean? ← recache mod.oleanFile "olean" descrs.olean.hash
   let oleanServer? ← recacheIf isModule mod.oleanServerFile "olean.server" descrs.oleanServer?
@@ -1349,9 +1352,12 @@ where
     if let some held := held? then
       unless (← file.pathExists) do
         return some {descr := artifactWithExt expected ext, path := file, mtime := 0, held? := some held}
-    recacheArtifact? (some mod.name.toString) file expected ext (exe := held?.any (·.executable))
+    let art? ← recacheArtifact? (some mod.name.toString) file expected ext (exe := held?.any (·.executable))
       (useLocalFile := useLocalFile) (pin := if held?.isSome then pin else .unpinned)
-      (next := if refetch && held?.isSome then "fetching the build service's bytes again" else "rebuilding")
+      (next := match held?, heldNext with | some _, some next => next | _, _ => "rebuilding")
+    if art?.isNone && held?.isSome then
+      if let some rejected := rejected? then rejected.modify (·.push ext)
+    return art?
   recacheIf c file ext (descr? : Option ArtifactDescr) : JobM (Option (Option Artifact)) := do
     if c then
       match descr? with
@@ -3091,10 +3097,12 @@ descriptor as it is saved, from the file that has its name when its save starts 
 rename pin for the job's own result, which no other job reads meanwhile, and with the link pin `inPromotion`, when the
 importers that wait for the promotion may already look for the files. So the cache gets only bytes that Lake checked.
 An output that does not match, or that another file replaced meanwhile in a way that its pin counts as a mismatch, is
-quarantined, fetched again from the service by its digest, checked as any fetch (`fetchRecordedOutputs?`, which
-reruns no producer of a lost blob `inPromotion`) and saved. If that fails, the module fails with an integrity error:
-neither the cache nor the build directory may keep other bytes than the service's. A cache that cannot be written
-gives a warning, and the outputs stay as they are.
+discarded as far as Lake can (`discardOutput`), fetched again from the service by its digest, checked as any fetch
+(`fetchRecordedOutputs?`, which reruns no producer of a lost blob `inPromotion`) and saved. If the discard left the
+file at its path (the fetch fetches only missing outputs), if the fetch fails, or if that save finds a mismatch again,
+the module fails with an integrity error; after a failed fetch or a second mismatch, Lake first tries to discard the
+file at the output's path. A cache that cannot be written gives a warning, and the outputs stay as they are, unless the
+save reported a mismatch before it failed: that output is handled as any mismatch.
 -/
 def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
     (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (usage : Bool) (inPromotion := false) :
@@ -3108,17 +3116,32 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
       keeping the build outputs:{details}"
     return arts
   let restore ← mod.pkg.restoreAllArtifacts
-  let recache := withBuildSlot do
-    mod.recacheOutputArtifacts? presetup.isModule restore presetup.postponeCompile arts.descrs (some record)
-      (pin := if inPromotion then .link else .rename) (refetch := true)
-  let mut checked ← try recache catch e => return ← notSaved e
+  let recache (heldNext : String) (rejected : IO.Ref (Array String)) :
+      JobM (Except (Array String) ModuleOutputArtifacts) := do
+    try
+      withBuildSlot do
+        mod.recacheOutputArtifacts? presetup.isModule restore presetup.postponeCompile arts.descrs (some record)
+          (pin := if inPromotion then .link else .rename) (heldNext := heldNext) (rejected? := some rejected)
+    catch e =>
+      let failed ← rejected.get
+      if failed.isEmpty then throw e
+      let log ← takeLogFrom e
+      let details := log.entries.foldl (fun msg entry => s!"{msg}\n- {entry.message}") ""
+      logWarning s!"{mod.name}: could not save build-service outputs to the local cache:{details}"
+      return .error failed
+  let rejected ← IO.mkRef (#[] : Array String)
+  let mut checked ← try recache "fetching the build service's bytes again" rejected catch e => return ← notSaved e
   if let .error failed := checked then
+    let stuck ← (arts.expectedFiles (← rejected.get)).filterM fun (file, _) => entryExists file
+    unless stuck.isEmpty do
+      failOutputIntegrity mod.name.toString stuck "Lake could not take them out of the build directory"
     let refetch := mod.fetchRecordedOutputs? record failed (some arts.descrs) (some arts) (rerunLost := !inPromotion)
     let fetched ← try refetch catch _ => pure false
     unless fetched do
+      discardUncheckedOutputs mod.pkg mod.name.toString ((arts.expectedFiles failed).map (·.1))
       failOutputIntegrity mod.name.toString (arts.expectedFiles failed)
         "Lake could not fetch them again from the build service"
-    checked ← try recache catch e => return ← notSaved e
+    checked ← try recache "failing the job" (← IO.mkRef #[]) catch e => return ← notSaved e
   let cached ← match checked with
     | .ok cached => pure cached
     | .error failed =>

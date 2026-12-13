@@ -194,13 +194,6 @@ def promotion_inputs(log, tree, before):
         assert old != stem(tree, target).with_suffix('.olean').read_bytes(), (target, 'promotion did not change bytes')
 
 
-def check_wrong_digest(log, target, ext, materialized):
-    result, = [row for row in map(json.loads, log.read_text().splitlines()) if row['target'] == target]
-    observed = digest(materialized.read_bytes())
-    assert result['outputs'][ext] != observed, (target, ext, result['outputs'], observed)
-
-
-
 def main():
     command, *args = sys.argv[1:]
     if command == 'requests':
@@ -216,9 +209,6 @@ def main():
                         [spec.split(':')[0] for spec in modules])
     elif command == 'promotion-inputs':
         promotion_inputs(*map(Path, args))
-    elif command == 'wrong-digest':
-        log, target, ext, materialized = args
-        check_wrong_digest(Path(log), target, ext, Path(materialized))
     else:
         raise ValueError(command)
 

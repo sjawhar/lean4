@@ -1444,22 +1444,29 @@ def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteEx
   return (epoch, answer)
 
 /--
-Moves each build output of `target` in `files` out of the build directory, as a file that does not have the build
-service's bytes (its description says what it should have and what it has), with a warning: into the Lake cache's
-quarantine when the package writes the cache, else away. The caller fetches the service's bytes again.
+Tries to take each build output of `target` in `files` out of the build directory (`discardOutput`), as a file that
+does not have the build service's bytes (its description says what it should have and what it has): into the Lake
+cache's quarantine when the package writes the cache, else by removing it. Its warning names what happened, a failure
+included, and ends with `next`, what the caller does then.
 -/
-public def discardServiceOutputs (pkg : Package) (target : String) (files : Array (FilePath × String)) :
-    JobM Unit := do
+public def discardServiceOutputs (pkg : Package) (target : String) (files : Array (FilePath × String))
+    (next := "fetching them again from the build service") : JobM Unit := do
   let cache? ← if (← pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
   for (file, found) in files do
-    clearFileHash file
-    let moved ← match cache? with
-      | some cache => describeQuarantine cache file (file.fileName.getD "output")
-      | none =>
-        removeFileIfExists file
-        pure "removed it"
-    logWarning s!"{target}: build output {file} does not have the build service's bytes ({found}); {moved}, \
-      fetching them again from the build service"
+    let moved ← discardOutput cache? file (file.fileName.getD "output")
+    logWarning s!"{target}: build output {file} does not have the build service's bytes ({found}); {moved}, {next}"
+
+/--
+Tries to discard each file of `files` (`discardOutput`), build outputs of `target` whose fetch, check or save failed,
+with a warning, before the job fails: the file at such a path, if any, may not have the service's bytes.
+-/
+public def discardUncheckedOutputs (pkg : Package) (target : String) (files : Array FilePath) : JobM Unit := do
+  let cache? ← if (← pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
+  for file in files do
+    if ← entryExists file then
+      let moved ← discardOutput cache? file (file.fileName.getD "output")
+      logWarning s!"{target}: build output {file} may not have the build service's bytes, as Lake could not check or \
+        save it; {moved}, failing the job"
 
 /-- Fails the job of `target` because its build outputs `files`, each with what it should have, do not have the build
 service's bytes, and `why`. -/
@@ -1468,9 +1475,11 @@ public def failOutputIntegrity (target : String) (files : Array (FilePath × Str
   error s!"{target}: integrity error: these build outputs do not have the build service's bytes, and {why}:{list}"
 
 /--
-Saves `file`, the native output `out` of `target`'s service action, as `saveServiceArtifact?` does with `pin`. A file
-that does not have the service's bytes is discarded (`discardServiceOutputs`), fetched again with `refetch`, which
-returns whether it could, and saved again; if that fails, the job fails with an integrity error.
+Saves `file`, the native output `out` of `target`'s service action, as `saveServiceArtifact?` does with `pin`. Lake
+tries to discard a file that does not have the service's bytes (`discardServiceOutputs`), fetches it again with
+`refetch`, which returns whether it could, and saves it again. If the fetch fails or throws, or the second save reports
+a mismatch too, the job fails with an integrity error, after Lake tries to discard the file at its path; it tries that
+too before a save that throws fails the job.
 -/
 def saveNativeServiceOutput (pkg : Package) (inputHash : Hash) (target : String) (file : FilePath) (ext : String)
     (out : RemoteExec.RecordOutput) (record : RemoteExec.Record) (log : Log) (pin : SavePin) (refetch : JobM Bool)
@@ -1478,16 +1487,26 @@ def saveNativeServiceOutput (pkg : Package) (inputHash : Hash) (target : String)
   let should := match expected? with
     | some hash => s!"hash {hash}"
     | none => s!"digest {out.digest}"
-  let save := saveServiceArtifact? pkg inputHash file ext out record log pin expected?
+  let save : JobM (Except String Artifact) := do
+    try
+      saveServiceArtifact? pkg inputHash file ext out record log pin expected?
+    catch e =>
+      discardUncheckedOutputs pkg target #[file]
+      throw e
   let found ← match ← save with
     | .ok art => return art
     | .error found => pure found
   discardServiceOutputs pkg target #[(file, s!"expected {should}, {found}")]
-  unless (← refetch) do
+  let fetched ← try refetch catch _ => pure false
+  unless fetched do
+    discardUncheckedOutputs pkg target #[file]
     failOutputIntegrity target #[(file, should)] "Lake could not fetch them again from the build service"
   match ← save with
   | .ok art => return art
-  | .error _ => failOutputIntegrity target #[(file, should)] "they still differ after Lake fetched them again"
+  | .error found =>
+    if ← entryExists file then
+      discardServiceOutputs pkg target #[(file, s!"expected {should}, {found}")] (next := "failing the job")
+    failOutputIntegrity target #[(file, should)] "they still differ after Lake fetched them again"
 
 mutual
 
@@ -1737,42 +1756,47 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
 
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
-against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. A file that does
-not have its output's bytes is discarded (`discardServiceOutputs`), fetched again by its digest and checked again; if
-that fails, the job fails with an integrity error. The fetch runs the producer of a lost blob again
-(`materializeHeldFiles?`) only with `rerunLost`: a promotion holds its input's lock, under which it may wait for no
-other lock.
+against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. Lake tries to
+discard a file that does not have its output's bytes, or that it cannot read (`discardServiceOutputs`), fetches it again
+by its digest and checks it again. If the fetch fails or throws, or the check rejects it again, the job fails with an
+integrity error, after Lake tries to discard each such file still there. The fetch runs the producer of a lost blob
+again (`materializeHeldFiles?`) only with `rerunLost`: a promotion holds its input's lock, under which it may wait for
+no other lock.
 -/
 public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
     (rerunLost := true) : JobM (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := do
-  let check := withBuildSlot (m := JobM) do
+  let check (absent : String) := withBuildSlot (m := JobM) do
     let mut hashes : Std.TreeMap String Hash := {}
     let mut kept : Std.TreeMap String ByteArray := {}
-    let mut bad : Array (FilePath × RemoteExec.RecordOutput) := #[]
+    let mut bad : Array (FilePath × RemoteExec.RecordOutput × String) := #[]
     for (key, file, out) in files do
-      match ← serviceOutputBytes? file out with
-      | some (bytes, hash) =>
+      match ← (serviceOutputBytes? file out).toBaseIO with
+      | .ok (some (bytes, hash)) =>
         hashes := hashes.insert key hash
         if keep key then kept := kept.insert key bytes
-      | none => bad := bad.push (file, out)
+      | .ok none => bad := bad.push (file, out, absent)
+      | .error e => bad := bad.push (file, out, s!"but Lake could not read it: {e}")
     return (hashes, kept, bad)
   let should (out : RemoteExec.RecordOutput) := s!"digest {out.digest}"
-  let (hashes, kept, bad) ← check
+  let (hashes, kept, bad) ← check "but it is missing or has other bytes"
   if bad.isEmpty then return (hashes, kept)
-  discardServiceOutputs pkg target
-    (bad.map fun (file, out) => (file, s!"expected {should out}, but it is missing or has other bytes"))
-  let digests := bad.map fun (file, out) => (out.digest, file, out.executable)
+  discardServiceOutputs pkg target (bad.map fun (file, out, found) => (file, s!"expected {should out}, {found}"))
+  let digests := bad.map fun (file, out, _) => (out.digest, file, out.executable)
   let fetched ← if rerunLost then
       try materializeHeldFiles? s target digests catch _ => pure false
     else
-      pure ((← materializeFiles s (← remoteEpoch) digests) matches .ok _)
+      try pure ((← materializeFiles s (← remoteEpoch) digests) matches .ok _) catch _ => pure false
   unless fetched do
-    failOutputIntegrity target (bad.map fun (file, out) => (file, should out))
+    discardUncheckedOutputs pkg target (bad.map (·.1))
+    failOutputIntegrity target (bad.map fun (file, out, _) => (file, should out))
       "Lake could not fetch them again from the build service"
-  let (hashes, kept, bad) ← check
+  let (hashes, kept, bad) ← check "but it has other bytes"
   unless bad.isEmpty do
-    failOutputIntegrity target (bad.map fun (file, out) => (file, should out))
+    let present ← bad.filterM fun (file, _) => entryExists file
+    discardServiceOutputs pkg target (next := "failing the job")
+      (present.map fun (file, out, found) => (file, s!"expected {should out}, {found}"))
+    failOutputIntegrity target (bad.map fun (file, out, _) => (file, should out))
       "they still differ after Lake fetched them again"
   return (hashes, kept)
 
