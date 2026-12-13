@@ -699,13 +699,19 @@ case_claim_push_retry() {
 
 case_claim_push_spawn_fails() {
   # A push that cannot be started leaves the build free to start one again: the system refuses
-  # the `fork` of the first start (a preload fails the first spawn of the push's shell,
-  # `/bin/bash`), and the build's next queued output starts the push, which uploads both
-  # outputs. The follow file of the failed start is not left behind.
+  # the first start (a preload fails the first spawn with the argument `--follow`, which only the
+  # detached push has), and the build's next queued output starts the push, which uploads both
+  # outputs. The follow file of the failed start is not left behind. The build keeps a
+  # descriptor above 9 open, as `lbq.sh` does, so a resident client starts its process with the
+  # push's shell (`/bin/bash`) too: a preload that refused that shell's first spawn would refuse
+  # the client's start instead of the push.
   claim_fresh
   test_cmd cc -shared -fPIC -o "$WORK_DIR/fail-spawn.so" "$TEST_DIR/FailSpawn.c" -ldl
-  PROBE_FAIL_SPAWN=/bin/bash LAKE_PRELOAD="$WORK_DIR/fail-spawn.so" \
+  local fd
+  exec {fd}> "$WORK_DIR/fd-above-9"
+  PROBE_FAIL_SPAWN=--follow LAKE_PRELOAD="$WORK_DIR/fail-spawn.so" \
     run_build 0 "$TREE_A" "$CACHE_A" "$LOG_A" Claim.A Claim.B
+  exec {fd}>&-
   match_text 'could not start `lake cache push`' "$LOG_A"
   wait_push "$CACHE_A"
   test_cmd_eq 1 pushes_started "$CACHE_A"
@@ -714,13 +720,17 @@ case_claim_push_spawn_fails() {
 }
 
 case_claim_push_start_wfail() {
-  # A push that can never start (every spawn of its shell refused) is a cache failure, not a
-  # build failure: a `--wfail` build still succeeds, reports it once (at verbose level, not
-  # once per compile), and records it in its read status.
+  # A push that can never start (every spawn with the push's argument `--follow` refused, with a
+  # descriptor above 9 open as in claim_push_spawn_fails) is a cache failure, not a build failure:
+  # a `--wfail` build still succeeds, reports it once (at verbose level, not once per compile),
+  # and records it in its read status.
   claim_fresh
   test_cmd cc -shared -fPIC -o "$WORK_DIR/fail-spawn.so" "$TEST_DIR/FailSpawn.c" -ldl
-  PROBE_FAIL_SPAWN=/bin/bash PROBE_FAIL_SPAWN_ALWAYS=1 LAKE_PRELOAD="$WORK_DIR/fail-spawn.so" \
+  local fd
+  exec {fd}> "$WORK_DIR/fd-above-9"
+  PROBE_FAIL_SPAWN=--follow PROBE_FAIL_SPAWN_ALWAYS=1 LAKE_PRELOAD="$WORK_DIR/fail-spawn.so" \
     run_build 0 "$TREE_A" "$CACHE_A" "$LOG_A" --wfail Claim.A Claim.B
+  exec {fd}>&-
   test_cmd_eq 2 claim_check built-by "$LOG_A"
   test_cmd_eq 1 count 'could not start `lake cache push`' "$LOG_A"
   no_match_text 'warning: could not start' "$LOG_A"
