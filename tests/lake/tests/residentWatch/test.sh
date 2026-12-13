@@ -89,7 +89,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
-  targetWritesAfterReach targetPartialReach drainRecreated walkRemovedUnit walkFailedUnit walkFirstRun
+  targetWritesAfterReach targetPartialReach drainRecreated drainRecreatedFallback walkRemovedUnit walkFailedUnit
+  walkFirstRun
   walkDroppedFill walkCacheProbe
   symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
   hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
@@ -3514,7 +3515,11 @@ case_targetPartialReach() {
 # A drain drops T.M's kept keys before they are reached, the build creates them again, a second drain names T.M, and
 # +T.M:elabArts is fetched again: the created jobs stay in the store, so the build registers as many jobs as a fresh
 # Lake's and runs T.M's keys as many times as a build with one drain (`redrainOnce`), where each runs once.
-case_drainRecreated() {
+case_drainRecreated() { drain_recreated redrain; }
+# drainRecreated with a second drain that is a fallback, which takes out every kept key that the build has not reached
+case_drainRecreatedFallback() { drain_recreated redrainFallback; }
+# drain_recreated TARGET: drainRecreated's steps, with TARGET as the build of the two drains
+drain_recreated() {
   local once
   enter targets
   warm --
@@ -3528,7 +3533,7 @@ case_drainRecreated() {
   against_fresh --
   against_fresh --
   wreused T.M
-  against_fresh -- redrain
+  against_fresh -- "$1"
   if resident_on; then
     wobj
     wexp "client $RB_PID: T.M's keysRun, against the build with one drain" "$(wkeys_run T.M)" "$once"

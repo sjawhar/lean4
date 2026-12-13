@@ -4,7 +4,7 @@ source ../resident-lib.sh
 
 ./clean.sh
 resident_setup
-copy_to_work lakefile.toml Inventory.lean Tables.lean Compare.lean Tiny.lean CarryShapes.lean traces
+copy_to_work lakefile.toml Inventory.lean Tables.lean Compare.lean Erase.lean Tiny.lean CarryShapes.lean traces
 
 # The same script checks all four tables, also in the run with the process off.
 # No Lake build is hidden inside `lake env lean --run`.
@@ -23,6 +23,8 @@ for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTrig
 done
 # Rule 10's check drops a key of a `.nil` trace whose rerun has another result, and keeps one with the kept result.
 test_cmd "$LAKE" env lean --run Compare.lean || failed+=("checkCompare")
+# A drain takes a key out of the build's store only while its job is the one that the store held at the build's start.
+test_cmd "$LAKE" env lean --run Erase.lean || failed+=("eraseStartJobs")
 
 # Exercise this test's own small package and the per-client log in either mode.
 rbuild_bg -- Tiny

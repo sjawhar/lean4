@@ -77,3 +77,12 @@ target redrain pkg : Unit := do
   rewriteM pkg
   discard <| (← (← needModule `T.Y).olean.fetch).wait?
   return (← (← needModule `T.M).elabArts.fetch).map fun _ => ()
+
+/-- `drainRecreatedFallback`: one drain, then a symbolic link made under `T`, an event that the watch cannot place, so
+the drain at the hit on `+T.Y:olean` is a fallback, which takes every kept key that the build has not reached out of the
+store, before `+T.M:elabArts` is fetched again. -/
+target redrainFallback pkg : Unit := do
+  drainOnce pkg
+  discard <| IO.Process.run {cmd := "ln", args := #["-s", "M.lean", (pkg.dir / "T" / "stray").toString]}
+  discard <| (← (← needModule `T.Y).olean.fetch).wait?
+  return (← (← needModule `T.M).elabArts.fetch).map fun _ => ()
