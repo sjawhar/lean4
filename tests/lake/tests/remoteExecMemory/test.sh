@@ -14,6 +14,14 @@ source ../common.sh
 # slope is read in the base variant. The `failfast` case checks that a failure under --fail-fast, while the other
 # modules wait, ends the build in time and leaves the package buildable.
 #
+# Form D1 also covers a native action's build on the service (`NativeAction.buildRemote`, a C object or a shared
+# library): its waits for its `run` answer and for its `materialize` answer hold no worker. It takes no build slot, so
+# no native case waits for one. Each native case (`native-run`, `native-materialize`) builds `Mx:static` of a package of
+# N1 independent modules whose modules a build before it brought in, so that the N1 C objects that the static library
+# takes (`CCompile`) are the only requests that the build sends, and all of them wait in the case's place. It prints (a)
+# and checks (e), and (c), the fake's highest count in flight of the native requests of its wait, at least 0.9 times
+# the count without the change.
+#
 # The read broker's wait has no case here: form D1 leaves that wait as it is, still lending its worker.
 #
 # LINUX-2683, row F, form F1: with the usage cutoff on, the first read of an importee's `.usekey` parses the whole key
@@ -82,6 +90,10 @@ SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
 SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
 SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
+# The native cases' references are each one's count in flight in one pool-Job run without the change
+# (lbp-l22-laketests-full-20261212t224305z-5decf7), where all N1 native requests of each case were in flight at once
+NATIVE_RUN_INFLIGHT_REF_128=${NATIVE_RUN_INFLIGHT_REF_128:-128}
+NATIVE_MATERIALIZE_INFLIGHT_REF_128=${NATIVE_MATERIALIZE_INFLIGHT_REF_128:-128}
 # The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs without row F's change
 # (lbp-l22-laketests-full-20261206t235648z-6accd3). Its (d) is printed and never asserted: F1 does not make a cold build
 # faster, so with F1 the case sits at its reference, and a pool Job's first run is slower on both sides alike (at 128
@@ -113,7 +125,7 @@ VIEWS_EDITED=$((N2 / 2))
 VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
-    {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 \
+    {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 \
     VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES}; do
   echo "remoteExecMemory: $v=${!v}"
 done
@@ -124,6 +136,8 @@ export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
 export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/../remoteExec/fake_lean_remote.py" FAKE_CAS="$WORK/cas"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
+# The C compiler of the native actions on the fake: this machine's `cc`, as in ../remoteExec/cases/native.sh
+export LAKE_REMOTE_EXEC_CC="$(command -v cc)"
 
 # peak_rss.py's own tests first, so that the cases test Lake and not it
 test_cmd "$PYTHON" -m unittest
@@ -177,6 +191,18 @@ seed() {
   env LAKE_CACHE_DIR="$dir.cache" $(variant_env "$variant") "$LAKE" -d "$dir" build Mx > "$dir.log" 2>&1 || {
     tail -n 40 "$dir.log"; echo "remoteExecMemory: the $variant seed build failed"; exit 1; }
   match_pat "lake: remote: ok; [0-9]+ cached \(0 from manifest\), [0-9]+ executed, 0 local;" "$dir.log"
+}
+
+# native_seed: as a seed, a build of `Mx:static` of a package of N1 modules, the base seed's, fills the fake's action
+# cache with the C compile (`CCompile`) of the object of each, so that the fake runs no compiler while a native case is
+# measured
+native_seed() {
+  local dir="$WORK/seed-native" modules="[0-9]+ cached \(0 from manifest\), [0-9]+ executed, 0 local"
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$N1"
+  echo "\$ lake -d work/seed-native build Mx:static"
+  env LAKE_CACHE_DIR="$dir.cache" "$LAKE" -d "$dir" build Mx:static > "$dir.log" 2>&1 || {
+    tail -n 40 "$dir.log"; echo "remoteExecMemory: the native seed build failed"; exit 1; }
+  match_pat "lake: remote: ok; $modules; other actions: 0 cached, $N1 executed, 0 local" "$dir.log"
 }
 
 # start_build DIR VAR=VALUE... [LAKE_ARG...]: starts `lake build [LAKE_ARG...] Mx` of the package DIR in service mode
@@ -269,6 +295,40 @@ slope_kib() {
 slope() {
   local bound="${1^^}_SLOPE_BOUND_KIB"
   check "case=$1 (b) slope_kib_per_module" "$(slope_kib "$1")" "<=" "${!bound}" "$bound"
+}
+
+# native_case METHOD: the native case of METHOD, `run` or `materialize`. A build of a new package of N1 modules brings
+# its modules in through the fake; then `lake build Mx:static Mx`, started by start_build, replays them and builds the
+# object of each (`c.o.noexport`, a `CCompile` of the native seed), which are the only requests that it sends, with
+# each native request of METHOD answering 1 s late. Prints the build's figures, and checks (e) and (c). DIR.inflight
+# takes the fake's highest count in flight of METHOD's requests. A build that fails counts a failure and returns 1.
+native_case() {
+  local method=$1 label="native-$1" n=$N1 dir anon threads wall reading in_flight ref
+  dir="$WORK/$label-$n"
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n"
+  echo "\$ lake -d work/$label-$n build Mx"
+  if ! env LAKE_CACHE_DIR="$dir.cache" FAKE_CONCURRENT=1 "$LAKE" -d "$dir" build Mx > "$dir.modules.log" 2>&1 ||
+      ! match_text "lake: remote: ok; $n cached (0 from manifest), 0 executed, 0 local;" "$dir.modules.log"; then
+    tail -n 40 "$dir.modules.log"
+    echo "remoteExecMemory: case=$label n=$n: the build of its modules failed: FAIL"
+    failures=$((failures + 1)); return 1
+  fi
+  echo "\$ lake -d work/$label-$n build Mx:static Mx"
+  case $method in
+    run) start_build "$dir" FAKE_SLEEP_MS=1000 FAKE_INFLIGHT="$dir.inflight" Mx:static ;;
+    materialize) start_build "$dir" FAKE_MATERIALIZE_SLEEP_MS=1000 FAKE_INFLIGHT_MATERIALIZE="$dir.inflight" \
+      Mx:static ;;
+  esac
+  finish_build "$label" "$n" "$dir" \
+    "0 cached (0 from manifest), 0 executed, 0 local; other actions: $n cached, 0 executed, 0 local" || return 1
+  in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
+  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
+    "wall_s=$wall reading=$reading"
+  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $THREADS_BOUND" \
+    "((e)'s bound, LEAN_NUM_THREADS + 16) without the change: printed only"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  ref="NATIVE_${method^^}_INFLIGHT_REF_$n"
+  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
 }
 
 # usekey_bytes DIR: the bytes of the `.usekey` records of the package DIR, the `k` parts of its packs
@@ -425,6 +485,8 @@ for name in run materialize slot; do
   build_case "$name" cutoff "$N2" || true
   build_case "$name" cache "$N2" || true
 done
+native_seed
+for method in run materialize; do native_case "$method" || true; done
 fail_fast
 # The chain's seed, whose package is the largest of the test: once its outputs are in the fake's CAS, which is all that
 # a case reads of a seed, the package goes
