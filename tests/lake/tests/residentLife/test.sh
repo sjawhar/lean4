@@ -10,11 +10,14 @@ source ../resident-lib.sh
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
 # process), `nested` (a build inside a resident build), and the SHA-256 of the Lake build's files, which a process
 # computes from the end of its first build, while it is idle (read with `lake resident status --hash`):
-# - `hashDuringBuild`: the hash reads `waiting pieces=0` during the first build and has started once it ends; while a
-#   second build, queued behind the first, waits at a barrier, it reads `paused` with the same count 1 s apart; and it
-#   goes on once the process is idle again.
-# - `hashPending`: the record writes of a first build and of a second build queued behind it give no `sha256`; once the
-#   hash reads `done`, the record gives each file's digest as `sha256sum` gives it.
+# - `hashWaiterDies`: a client that dies while it waits for the turn holds the hash only until its handler has taken
+#   the turn and that build has ended; the hash then goes on.
+# - `hashDuringBuild`: the hash reads `waiting pieces=0` during the first build; once that build ends, with a second
+#   build queued behind it, `paused pieces=0`, and the same 1 s later while that build waits at a barrier; and it goes
+#   on once the process is idle again.
+# - `hashPending`: the record writes of a first build and of a second build queued behind it give no `sha256`, the hash
+#   reading `paused pieces=0` between them; once the hash reads `done`, the record gives each file's digest as
+#   `sha256sum` gives it.
 # - `hashIdentity`: the guard (`Guard.lean`) gives no digest of a file replaced before or during the hash; in a
 #   toolchain copy whose Lake file is replaced during the first build, and in a second process while its hash runs, no
 #   record write gives a digest of the replaced file, and the process exits.
@@ -124,9 +127,6 @@ hash_past() {
 }
 # hash_reading: `hash_status` reads `running` with at least one piece read
 hash_reading() { hash_past 0 && [ "$HASH_STATE" = running ]; }
-# hash_pieces RECORD: the reads of the hash of RECORD's Lake build (`sha256FileWith`): for each file, its size divided
-# by 64 KiB, rounded up, and one more read at its end, which gives no bytes
-hash_pieces() { jq '[.lakeBuild[].size | (. + 65535) / 65536 | floor + 1] | add' "$1"; }
 # toolchain_copy DIR: DIR becomes a toolchain that holds a copy of this test's Lake beside Lean, as remoteExec/test.sh's
 # `toolchain` makes it. Its `bin/lake` is a copy, never a hard link: a link moves the change time of the test runner's
 # own `lake`, and each resident process of each test that runs it then ends. The helper fails where that file, read
@@ -413,27 +413,42 @@ nested_client=$(cat nested-client)
 expect_local "$nested_client" inside-resident
 test_exp "$(rfield "$nested_client" exit)" = 0
 
-# The SHA-256 of the Lake build's files starts at the first idle after a build, and waits while a build runs. Each build
-# of a case has the same piece delay (LAKE_RESIDENT_HASH_PIECE_DELAY_MS), which is part of the key. The hash sleeps that
-# delay before each piece but the first, so a hash of P pieces (`hash_pieces`) sleeps P - 1 times, and it shows a pause
-# only once the sleep in progress has ended. Each case's delay holds for any P from 2 up: P is 2 for a Lake build of one
-# file of at most 64 KiB, such as a toolchain copy of a dynamically linked `lake`, whose libraries lie outside the copy,
-# and about 4,170 for a static `lake` of about 270 MB. With the process off, no process answers
-# `lake resident status --hash`: it prints nothing and exits 1.
+# The SHA-256 of the Lake build's files starts at the first idle after a build, and waits while a build runs and while
+# a build client waits for the turn. Each build of a case has the same piece delay (LAKE_RESIDENT_HASH_PIECE_DELAY_MS),
+# which is part of the key; the hash sleeps it before each piece but the first.
 #
+# hashWaiterDies: a client that dies while it waits for the turn still counts as waiting until its handler takes the
+# turn, which it then serves as a build whose client is gone. The hash, which starts at the first build's end, waits
+# until that build has ended, and must then go on.
+enter hashWaiterDies
+GATES+=("$PWD/turnstile.open")
+if resident_on; then
+  start_build -- turnstile
+  first=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  start_build -- P
+  waiter=$RB_PID waiter_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$waiter_out"
+  kill -KILL "$waiter"
+  collect "$waiter"; want_exit 137
+  touch turnstile.open
+  collect "$first"; want_exit 0; expect_resident "$first"
+  poll 30 hash_past 0 ||
+    fail "the hash does not go on after a client died waiting for the turn: hash=$HASH_STATE pieces=$HASH_PIECES"
+fi
+
 # hashDuringBuild: two clients at once, with the same environment, limits and ignored signals, both at the target
-# turnstile, which waits until the case opens it, once for each build. The second waits for the first's turn and takes
-# it as soon as the first build's thread, which has just started the hash (`Server.handle`: `endBuild`, then the turn's
-# unlock), releases it, and then sets the build phase that the hash reads. The hash's second piece comes only after its
-# first sleep, 10 s: the case rests on that handoff, from the hash's start to the second build's phase, taking less than
-# those 10 s, so that the hash is still pending when it reads the phase; no event lets the case wait for it, so with a
-# Lake build of 2 pieces a longer stall reads the hash's end before the build. The hash's check before the first piece,
-# with no sleep, can come before or after that, so after the first build it reads `running` or `paused`. Its pause shows
-# once the first sleep has ended, which the 300 attempts, 0.1 s apart, of the wait for it outlast.
+# turnstile, which waits until the case opens it, once for each build. The second counts as waiting for the turn
+# before it prints its waiting line, which the case reads before it opens the turnstile, and until it has set its build
+# phase. So the hash, which starts at the first build's end, pauses at its first check, before any piece, and stays
+# paused through the second build, whatever the size of the Lake build and however long that build takes to take the
+# turn. Each build waits 200 ms between taking the turn and setting its phase (`LAKE_RESIDENT_TURN_DELAY_MS`), so that a
+# hash that did not wait for the waiting client would read pieces then and fail the case. With the process off, no
+# process answers `lake resident status --hash`: it prints nothing and exits 1.
 enter hashDuringBuild
 GATES+=("$PWD/turnstile.open")
 if ! resident_on; then
-  build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=10000 -- P
+  build -- P
   want_exit 0
   expect_resident "$RB_PID"
   set +e
@@ -442,60 +457,45 @@ if ! resident_on; then
   set -e
   test_exp "$rc:$out" = 1:
 else
-  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=10000 -- turnstile
+  start_build LAKE_RESIDENT_TURN_DELAY_MS=200 -- turnstile
   first=$RB_PID
   test_cmd poll 60 test -f turnstile.waiting
   # The process was idle before this build too, but the hash starts only once a build has ended
   hash_status
   test_exp "hash=$HASH_STATE pieces=$HASH_PIECES" = 'hash=waiting pieces=0'
-  start_build LAKE_RESIDENT_HASH_PIECE_DELAY_MS=10000 -- turnstile
+  start_build LAKE_RESIDENT_TURN_DELAY_MS=200 -- turnstile
   second=$RB_PID second_out=$RB_OUT
   test_cmd poll 10 grep -q 'waiting for another Lake process' "$second_out"
   touch turnstile.open
   collect "$first"; want_exit 0; expect_resident "$first"
   pid=$(builder_of "$first")
-  wait_hash 30 running paused
-  test_cmd poll 60 test -f turnstile.waiting
-  # While the build waits at its barrier, the hash waits before its next piece
+  # From its start to its first check the hash reads `running pieces=0`
   wait_hash 30 paused
-  held=$HASH_PIECES
+  test_exp "pieces=$HASH_PIECES" = pieces=0
+  test_cmd poll 60 test -f turnstile.waiting
   sleep 1
   hash_status
-  test_exp "hash=$HASH_STATE pieces=$HASH_PIECES" = "hash=paused pieces=$held"
+  test_exp "hash=$HASH_STATE pieces=$HASH_PIECES" = 'hash=paused pieces=0'
   touch turnstile.open
   collect "$second"; want_exit 0; expect_resident "$second"
   test_exp "$(builder_of "$second")" = "$pid"
   wait_idle "$pid"
-  poll 10 hash_past "$held" ||
-    fail "the hash does not go on past $held pieces once the process is idle: hash=$HASH_STATE pieces=$HASH_PIECES"
+  poll 10 hash_past 0 ||
+    fail "the hash does not go on once the process is idle: hash=$HASH_STATE pieces=$HASH_PIECES"
 fi
 
 # Two clients at once at the target turnstile, as in hashDuringBuild, so the hash, which starts at the first build's
-# end, waits through the second build. The delay comes from `hash_pieces` of a process that a build in `probe`, a
-# workspace of its own, starts: about 10 s of sleep in all, at most 5 s at a time. The case rests, as hashDuringBuild
-# does, on the second build's phase coming before the hash's last piece, which comes about 10 s after the hash's start,
-# 5 s for a Lake build of 2 pieces; its pause shows once the sleep in progress has ended; and once the second build has
-# ended, its sleeps add up to less than 10 s plus 1 ms a piece (12.5 s for about 4,170 pieces), besides its reads,
-# against the 600 s idle period that starts at that end and the wait for `done`, which makes 3,000 attempts 0.1 s apart.
+# end, pauses before its first piece and stays paused through the second build. With no piece delay it ends with its
+# reads after the second build; the 600 s idle period, from that build's end, keeps the process through them. As in
+# hashDuringBuild, each build waits 200 ms after it takes the turn, when a hash that did not wait for the waiting client
+# would read pieces.
 enter hashPending
 GATES+=("$PWD/turnstile.open")
 if resident_on; then
-  mkdir probe
-  printf 'name = "probe"\n[[lean_lib]]\nname = "P"\n' > probe/lakefile.toml
-  cp P.lean probe/P.lean
-  cd probe
-  build -- P
-  want_exit 0; expect_resident "$RB_PID"
-  probe_rec=$(resident_record "$(builder_of "$RB_PID")") || fail "no record names the process $(builder_of "$RB_PID")"
-  pieces=$(hash_pieces "$probe_rec")
-  cd ..
-  stop_residents
-  delay=$(((10000 + pieces - 2) / (pieces - 1)))
-  if [ "$delay" -gt 5000 ]; then delay=5000; fi
-  start_build "LAKE_RESIDENT_HASH_PIECE_DELAY_MS=$delay" LAKE_RESIDENT_IDLE=600 -- turnstile
+  start_build LAKE_RESIDENT_TURN_DELAY_MS=200 LAKE_RESIDENT_IDLE=600 -- turnstile
   first=$RB_PID
   test_cmd poll 60 test -f turnstile.waiting
-  start_build "LAKE_RESIDENT_HASH_PIECE_DELAY_MS=$delay" LAKE_RESIDENT_IDLE=600 -- turnstile
+  start_build LAKE_RESIDENT_TURN_DELAY_MS=200 LAKE_RESIDENT_IDLE=600 -- turnstile
   second=$RB_PID second_out=$RB_OUT
   test_cmd poll 10 grep -q 'waiting for another Lake process' "$second_out"
   pid=$(active_builder)
@@ -507,6 +507,7 @@ if resident_on; then
   collect "$first"; want_exit 0; expect_resident "$first"
   test_cmd poll 60 test -f turnstile.waiting
   wait_hash 10 paused
+  test_exp "pieces=$HASH_PIECES" = pieces=0
   no_sha256 "$rec"
   touch turnstile.open
   collect "$second"; want_exit 0; expect_resident "$second"
