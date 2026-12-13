@@ -33,9 +33,10 @@
 # that its builds run in one process also where the key holds them: LAKE_RESIDENT_WATCH_HOLD_WALK=<file>[:<directory>]
 # holds the walk while <file> does not exist, before its first `inotify_add_watch`, or once it has watched and listed
 # <directory> (relative to the workspace's root), so that a directory made in the hold reaches the walk by its event
-# alone; LAKE_RESIDENT_WATCH_HOLD_CHECK=<file> holds the background check before its end; and
-# LAKE_RESIDENT_WATCH_HOLD_KEEP=<point>:<file> holds the keep at `modules`, `fill`, `links` or `publish`. Each file
-# lies in the case's directory, which no watch covers.
+# alone; LAKE_RESIDENT_WATCH_HOLD_CHECK=<file> holds the background check before its end;
+# LAKE_RESIDENT_WATCH_HOLD_NOTIFY=<file> holds the background task after the walk's publish, before it writes the record
+# under the process's status; and LAKE_RESIDENT_WATCH_HOLD_KEEP=<point>:<file> holds the keep at `modules`, `fill`,
+# `links` or `publish`. Each file lies in the case's directory, which no watch covers.
 #
 # The shapes these cases read, which the watch writes:
 # - The watch log, one JSON object to a line. At each build's start, `{"kind": "classes", "units": [{"key", "classes":
@@ -49,7 +50,8 @@
 #   `Lake.BuildKey.toString`) with its reason. The object also gives `invocation` (the build's invocation id), `startAt`
 #   and `exitAt` (when the build started to run, after any wait for a stop and a drop, and when it sent its `exit`
 #   frame, in ms on the clock of the client line's `at`), `storeAtStart` (the entries of its store at its start),
-#   `stopWaitMs` and `dropMs` (its waits for the stop of a keep, walk or check, and for the drop of what they held). A
+#   `stopWaitMs` (its wait for the stop of a keep, walk or check, from its stop request or from the start of that work
+#   where it came later) and `dropMs` (its wait for the drops of the stores that a stopped keep or check held). A
 #   build whose keep a later build stopped gives instead, at the stop, `{"kind": "build", "stopped": true,
 #   "stopPoint", "startAt", "exitAt"}` with its `exit` frame's fields and no module list. For each candidate of rule
 #   9's keep, `{"kind": "candidate", "path", "key", "names": [{"path", "f", "own": {"f", "d", "i", "c"}, "latest":
@@ -58,11 +60,11 @@
 #   walk's `{"kind": "setup", "step"}` with the step `walkStart`, `walkParked`, `walkResumed`, `added` (a directory
 #   that it watched on an event that it read before its publish, with its `path`) or `published` (with `walkLstats`,
 #   its `lstat` calls, `watches`: [{"path", "source"}], each watched directory sorted by path, `watchCount`, `links`,
-#   the symbolic links that it recorded, sorted, and `droppedEvents`); the background check's `{"kind": "check",
-#   "step", "invocation"}` with the step `start`, `stopped` or `end` and the invocation of the build whose keep it reads
-#   (`end` also gives the counts `kept` and `dropped`, and `droppedUnits`, the keys of the units that it dropped); and
-#   a stopped keep's `{"kind": "keepStopped", "point", "requestAt"}` (`requestAt`: when a build asked the stop; `at`:
-#   when the keep reached it).
+#   the symbolic links that it recorded, sorted, and `droppedEvents`, the events that it read that no published table
+#   holds); the background check's `{"kind": "check", "step", "invocation"}` with the step `start`, `stopped` or `end`
+#   and the invocation of the build whose keep it reads (`end` also gives the counts `kept` and `dropped`, and
+#   `droppedUnits`, the keys of the units that it dropped); and a stopped keep's `{"kind": "keepStopped", "point",
+#   "requestAt"}` (`requestAt`: when a build asked the stop; `at`: when the keep reached it).
 # - `lake resident status`: its first line `jobResults=<n> storeEntries=<n>`; where the process's watch is not off, a
 #   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths; last, a line `memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`.
 # - `lake resident status --place <file>`: for each path of the file, one line `<path>\t<kind>\t<value>[\t<reason>]`:
@@ -75,9 +77,9 @@
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
   hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
-  buildDirLater cacheDirLater reload ancestorRetarget firstOffPath buildDuringWalk walkLockFree gapWindow walkEvents
-  checkHeld keepStopped checkNewest keepWaitOn editDuringBuild ownWrites ownWritesCache ownWritesCacheNoRestore
-  stampsWritten hashKeptNoLink outputsFile rehash verbosityChange
+  buildDirLater cacheDirLater reload ancestorRetarget firstOffPath buildDuringWalk walkLockFree gapWindow gapWindowQ
+  walkEvents checkHeld exitAtNotify checkFailedFetch keepStopped checkNewest keepWaitOn linkedQueued editDuringBuild
+  ownWrites ownWritesCache ownWritesCacheNoRestore stampsWritten hashKeptNoLink outputsFile rehash verbosityChange
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
@@ -138,7 +140,7 @@ export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
   LAKE_RESIDENT_WATCH_NO_DTYPE LAKE_RESIDENT_WATCH_HOLD_WALK LAKE_RESIDENT_WATCH_HOLD_CHECK \
-  LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG
+  LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -163,9 +165,10 @@ watch_cleanup() {
   if [ "$rc" != 0 ] && resident_on; then show_failed_build; fi
   if [ -n "${STAMPS_HOLD:-}" ]; then touch "$STAMPS_HOLD.go"; fi
   for p in "${!BGS[@]}"; do resident_signal KILL "$p" "${BGS[$p]}"; done
-  # A held walk, check or keep goes on, so that the process ends on the trap's SIGTERM
+  # A held walk, check, notify or keep goes on, so that the process ends on the trap's SIGTERM
   if [ -n "${CASE_DIR:-}" ]; then
-    touch "$CASE_DIR/go" "$CASE_DIR/release" "$CASE_DIR/walk.go" "$CASE_DIR/check.go" "$CASE_DIR/keep.go"
+    touch "$CASE_DIR/go" "$CASE_DIR/release" "$CASE_DIR/walk.go" "$CASE_DIR/check.go" "$CASE_DIR/notify.go" \
+      "$CASE_DIR/keep.go"
   fi
   (exit "$rc")
   resident_cleanup
@@ -1312,16 +1315,16 @@ case_rootRemade() {
 }
 
 # A root's `.lake/build` that the first build made: rule 10's walk, after that build, watches it, so the build after the
-# watch is `on` reuses every module. Then it is removed and made again by a build with the process off: the next build
-# is a `gap`, its walk after its `exit` frame, and once the watch is `on` again an `.olean` removed there names its
-# module.
+# watch is `on` is no `gap`; it checks every module, since the first build compiled them and kept none (rule 5). Then
+# it is removed and made again by a build with the process off: the next build is a `gap`, its walk after its `exit`
+# frame, and once the watch is `on` again an `.olean` removed there names its module.
 case_buildDirLater() {
   enter plain
   wb0 --
   lw first 0
   wait_watch_on
   against_fresh --
-  lw on 5 0 0
+  lw on 0 5
   rm -rf .lake/build
   local_build --
   against_fresh --
@@ -1596,6 +1599,33 @@ gap_window_checked() {
   wreused Warn
 }
 
+# c-watch-gap's case (3) alone: in the same window another process only makes W.Q under W's glob, so no module below
+# `W:modules` changes and no later event names one. Only the check's comparison of `W:modules`' result can drop it;
+# a check that keeps the old list leaves W.Q out of the next build, unlike a fresh Lake.
+case_gapWindowQ() {
+  enter plain
+  export LAKE_RESIDENT_WATCH_HOLD_WALK=$CASE_DIR/walk.go
+  local_build --
+  wb0 --
+  lw first 0
+  watch_phase setup checking on
+  put W/Q.lean 'def q : Nat := 1\n'
+  echo "gapWindowQ: W/Q.lean made at $(now_ms), the walk held"
+  touch "$CASE_DIR/walk.go"
+  wait_watch_on
+  if resident_on; then
+    echo "gapWindowQ: the watch log's setup and check lines since the first build:"
+    tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -c 'select(.kind == "setup" or .kind == "check")'
+  fi
+  check_dropped W:modules
+  against_fresh --first gap_window_q_built --
+}
+gap_window_q_built() {
+  lw on - -
+  wmod W.Q built
+  wreused Warn
+}
+
 # With the walk held after it watched and listed W, another process makes W/New with the module W.New.A: the walk reads
 # the hold's events before its publish, watches W/New (its `added` line before its `published` line) and names the
 # module set and W.New.A; after the watch is `on`, an edit of W/New/A.lean names W.New.A, and the next build builds it
@@ -1650,6 +1680,145 @@ case_checkHeld() {
   wreused W.A W.B Warn
 }
 
+# Rule 10's background task held after the walk's publish, before its `notify`, which writes the record under the
+# process's status (LAKE_RESIDENT_WATCH_HOLD_NOTIFY, whose file the case never makes; the stop that the exit requests
+# ends the hold): an exit that comes due there ends the process within S9's 2 s, through `shutdown` (its record gone and
+# no exit status file), and the next build starts a new process. One step for each order that reaches the exit check:
+# `timer`, SIGTERM while the first build's task holds, which the timer's exit check reads; `afterBuild`, SIGTERM during
+# a build that came while the watch was `checking`, whose end starts a task that publishes at once (no second walk) and
+# holds, while the exit check of the build's connection (or the timer's, if it comes first) reads the signal.
+case_exitAtNotify() {
+  if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
+    CASE=$CASE.$RESIDENT_WATCH_STEP
+    "steps_exitAtNotify_$RESIDENT_WATCH_STEP"
+    return
+  fi
+  subruns RESIDENT_WATCH_STEP step timer afterBuild
+}
+steps_exitAtNotify_timer() {
+  enter plain
+  export LAKE_RESIDENT_WATCH_HOLD_NOTIFY=$CASE_DIR/notify.go
+  local_build --
+  wb0 --
+  lw first 0
+  notify_held
+  if resident_on; then
+    term_target
+    resident_signal TERM "$BUILDER" "$TERM_START"
+    term_exit "$(now_ms)"
+  fi
+  wb0 --
+  lw first 0
+}
+steps_exitAtNotify_afterBuild() {
+  local held tries=0
+  enter targets
+  export LAKE_RESIDENT_WATCH_HOLD_NOTIFY=$CASE_DIR/notify.go
+  local_build --
+  wb0 --
+  lw first 0
+  notify_held
+  term_target
+  rm -f "$CASE_DIR/held.started" "$CASE_DIR/go"
+  start_build -- hold
+  held=$RB_PID
+  wait_file "$CASE_DIR/held.started" 120 || { touch "$CASE_DIR/go"; collect "$held"; cat "$RB_OUT"; fail "$CASE: hold did not start"; }
+  # The process defers SIGTERM for the build of a connected client
+  if resident_on; then resident_signal TERM "$BUILDER" "$TERM_START"; fi
+  touch "$CASE_DIR/go"
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  lw checking 0
+  if resident_on; then
+    wexp "client $RB_PID: builder" "$(builder_of "$RB_PID")" "$BUILDER"
+    # The bound runs from the build's `idle` record, which the process writes once it has freed what the build held
+    while [ -e "$TERM_REC" ] && [ "$(jq -r '.state' "$TERM_REC" 2>/dev/null)" != idle ]; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 2400 ] || fail "$CASE: the record $TERM_REC does not read idle within 120 s of client $RB_PID's end"
+      sleep 0.05
+    done
+    term_exit "$(now_ms)"
+    wexp "walkStart lines in the watch log (the first build's walk alone)" \
+      "$(jq -s 'map(select(.kind == "setup" and .step == "walkStart")) | length' "$LAKE_RESIDENT_WATCH_LOG")" 1
+  fi
+  wb0 --
+  lw first 0
+}
+# notify_held: rule 10's task of the case's process holds after its walk's publish, before its notify: the status reads
+# `checking`, answered within 1 s, the watch log has the walk's `published` line after the last build, and no check has
+# started
+notify_held() {
+  resident_on || return 0
+  local t0 t1 v
+  watch_phase checking on
+  poll 10 published_since || wfail "no published line of a walk after client $RB_PID's build"
+  t0=$(now_ms)
+  v=$(watch_value)
+  t1=$(now_ms)
+  wexp "status's watch with rule 10's task held before its notify" "$v" checking
+  [ $((t1 - t0)) -le 1000 ] || wfail "status answered in $((t1 - t0)) ms with rule 10's task held, want at most 1000 ms"
+  wexp "check lines with rule 10's task held before its notify" \
+    "$(jq -s 'map(select(.kind == "check")) | length' "$LAKE_RESIDENT_WATCH_LOG")" 0
+}
+published_since() {
+  tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null |
+    jq -e -s 'any(.[]; .kind == "setup" and .step == "published")' > /dev/null 2>&1
+}
+# term_target: TERM_START, the start time of the case's process (BUILDER), and TERM_REC, its record
+term_target() {
+  resident_on || return 0
+  TERM_START=$(proc_start_time "$BUILDER") || fail "$CASE: the process $BUILDER does not run"
+  TERM_REC=$(resident_record "$BUILDER") || fail "$CASE: no record names the process $BUILDER"
+}
+# term_exit FROM: the case's process, sent SIGTERM, ends within S9's 2 s of FROM (`now_ms`), through `shutdown`, which
+# removes its record first, so that its start shell writes no exit status. Past the bound the case fails with what tells
+# a held status from a slow exit: whether `lake resident status`, whose answer reads the status, answers within 10 s
+term_exit() {
+  local ms out rc
+  while proc_alive "$BUILDER" "$TERM_START"; do
+    ms=$(($(now_ms) - $1))
+    if [ "$ms" -gt 2000 ]; then
+      out=$(timeout 10 "$LAKE" resident status 2>&1) && rc=0 || rc=$?
+      fail "$CASE: the process $BUILDER still runs $ms ms after its exit came due; lake resident status then:" \
+        "exit $rc, output: $out; after it, the process $(proc_alive "$BUILDER" "$TERM_START" && echo runs ||
+        echo has ended) and its record is $(test -e "$TERM_REC" && echo there || echo gone)"
+    fi
+    sleep 0.05
+  done
+  wexp "the record of the process $BUILDER after its exit" "$(test -e "$TERM_REC" && echo there || echo gone)" gone
+  wexp "the exit status file of the process $BUILDER" "$(test -e "${TERM_REC%.json}.exit" && echo there || echo none)" \
+    none
+}
+
+# The background check of a key whose function fails at a fetch after it fetched its native facets (`recBuildDynlib` of
+# P.A, a module of the precompiled library P, fetches the `dynlib` of the extern library natc, which no keep keeps): the
+# check drops P.A, and no file of the tree or of the Lake cache changes from before the check to 2 s after its end, so
+# that no job that the check started writes once check-only mode has ended.
+case_checkFailedFetch() {
+  local before after
+  enter natives
+  export LAKE_RESIDENT_WATCH_HOLD_WALK=$CASE_DIR/walk.go
+  local_build --
+  wb0 --
+  lw first 0
+  watch_phase setup checking on
+  before=$(files_state)
+  touch "$CASE_DIR/walk.go"
+  wait_watch_on
+  resident_on || return 0
+  check_dropped P.A
+  sleep 2
+  after=$(files_state)
+  if [ "$before" != "$after" ]; then
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
+    wfail "files of the tree or of the Lake cache changed from before the check to 2 s after its end"
+  fi
+}
+# files_state: each file of the case's tree and Lake cache, with its size, modification time and inode
+files_state() { { find "$TREE" "$LAKE_CACHE_DIR" -type f -printf '%p %s %T@ %i\n' 2>/dev/null || true; } | sort; }
+
 # A build that comes while a keep runs, before the check has ended, stops that keep and waits for no keep (decision
 # (a)): the keep, held at a point (LAKE_RESIDENT_WATCH_HOLD_KEEP), stops there and publishes nothing, and the build ends
 # while the hold's file is still absent, with `keepStopped: true` and `watch: setup`, its object `storeAtStart: 0`,
@@ -1694,6 +1863,8 @@ steps_keepStopped_queued() {
   if resident_on && ! poll 30 grep -q 'waiting for another Lake process' "${CLIENT_OUTPUTS[$second]}"; then
     wfail "client $second gave no waiting line behind client $first"
   fi
+  # The second build's stop request then comes at least 2 s before the first build's keep begins
+  sleep 2
   touch "$CASE_DIR/go"
   collect "$first"
   cat "$RB_OUT"
@@ -1757,6 +1928,8 @@ keep_stopped_after() {
   wexp "client $RB_PID: storeAtStart" "$(wq '.storeAtStart // "none"')" 0
   wexp "client $RB_PID: stopWaitMs and dropMs" \
     "$(wq '[.stopWaitMs, .dropMs] | map(type == "number" and . >= 0) | all')" true
+  # In `queued` the stop request came 2 s before the keep began: the wait for the stop counts none of that
+  wexp "client $RB_PID: stopWaitMs below 1000" "$(wq '.stopWaitMs < 1000')" true
   wexp "client $RB_PID: startAt, not before the keepStopped line's at" "$(jq -r --argjson s "$(wq '.startAt // null')" \
     '.[0].at as $a | ($s | type) == "number" and ($a | type) == "number" and $s >= $a' <<<"$line")" true
   wait_watch_on
@@ -1842,6 +2015,70 @@ case_keepWaitOn() {
   expect_resident "$RB_PID"
   lw on 5 0 0
   wstopped false
+}
+
+# The artifact cache on, so that the tree's link record has lines for rule 9's read: a build with the watch `on` that
+# checks W.A, whose `.olean` has a third link outside the tree (its cache entry is the second; made before that build,
+# so its keep counts it), keeps W.A `linked`, and the next build checks it (`linked`). Steps: `alone`, the next build
+# after that keep; `queued`, the next build's client connects while that keep is held at `fill`: with the watch `on` the
+# stop that it requests ends no part of the keep (`keepGoing`), rule 9's read of the records included.
+case_linkedQueued() {
+  if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
+    CASE=$CASE.$RESIDENT_WATCH_STEP
+    steps_linkedQueued "$RESIDENT_WATCH_STEP"
+    return
+  fi
+  subruns RESIDENT_WATCH_STEP step alone queued
+}
+steps_linkedQueued() {
+  local from first objs got
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  export LAKE_RESIDENT_WATCH_HOLD_KEEP=fill:$CASE_DIR/keep.go
+  touch "$CASE_DIR/keep.go"
+  warm --
+  mkdir -p "$CASE_DIR/outside"
+  ln "$(olean W.A)" "$CASE_DIR/outside/A.olean"
+  # An attribute event names W.A: the build checks it and writes no output, so its keep reads the linked `.olean`
+  touch W/A.lean
+  if [ "$1" = queued ]; then rm "$CASE_DIR/keep.go"; fi
+  from=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  build --
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  lw on - -
+  first=$RB_PID
+  if [ "$1" = queued ]; then
+    start_build --
+    # No sign tells that the client has asked for the turn; its connect, `hello` and `build` frame take milliseconds
+    sleep 2
+    if resident_on && not_running "$RB_PID"; then
+      wfail "client $RB_PID ended while the keep of client $first's build was held"
+    fi
+    touch "$CASE_DIR/keep.go"
+    collect "$RB_PID"
+  else
+    # The process reads idle once the keep has ended, so that no stop comes during it
+    settle
+    build --
+  fi
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  lw on - -
+  resident_on || return 0
+  settle
+  objs=$(tail -c +$((from + 1)) "$LAKE_RESIDENT_WATCH_LOG" |
+    jq -c -s 'map(select(.kind == "build" and (.stopped | not)))' 2>/dev/null) || objs='[]'
+  wexp "client $first's keep: records that rule 9's read read, at least 1" \
+    "$(jq -r '(.[0].keep.records // 0) >= 1' <<<"$objs")" true
+  wexp "client $first's keep: linked units" "$(jq -r '.[0].keep.linked // "none"' <<<"$objs")" 1
+  got=$(jq -r '[.[1].modules[]? | select(.module == "W.A")] | .[0] // {} | "\(.outcome) \(.reason)"' <<<"$objs")
+  case $got in
+    'checked linked' | 'built linked') ;;
+    *) wfail "client $RB_PID: W.A's outcome and reason: want checked or built, linked; got $got" ;;
+  esac
 }
 
 # A write by another process during the build, after the build reached the module (the target `hold` waits, once

@@ -2,8 +2,8 @@ import Lake
 import Lake.CLI.Resident.Keep
 
 /-!
-LINUX-2856, `residentInventory`'s case `keepRows` (4): the fixture build that gives the trace of each job of its build
-store, so that the case finds each row of `Lake.Resident.keepRows` whose job's trace is `.nil`.
+LINUX-2856, `residentInventory`'s case `keepRows` (4): actual built-in facet configurations select the memoized jobs
+whose traces require a result comparison. Incorrect `keepRows.memoize` metadata cannot narrow this fixture.
 -/
 
 open System Lake DSL
@@ -16,10 +16,8 @@ lean_exe app where
   root := `Main
 
 /--
-Fetches each facet that rule 10's check runs (each row of `Lake.Resident.keepRows` that is memoized and not never
-kept) of each module of the library, of the library, the package and the executable, then writes `facet-traces.txt`:
-for each facet job of the build store that ended `.ok`, `nil` or `traced` (whether its trace's hash is `Hash.nil`), its
-facet and its key; for each facet that it does not fetch, `skipped`, the facet and why.
+Fetches each eligible memoized built-in facet of each module, library, package and executable, then writes the
+finished store jobs' traces to `facet-traces.txt`. The two LLVM-only facets are skipped without an LLVM backend.
 -/
 target facetTraces pkg : Unit := do
   let pkg : Package := pkg
@@ -28,29 +26,48 @@ target facetTraces pkg : Unit := do
     mods := mods ++ (← (← lib.modules.fetch).await)
   let mut out := ""
   let mut jobs : Array OpaqueJob := #[]
-  for row in Lake.Resident.keepRows do
-    unless row.memoize && row.never?.isNone do continue
-    if (row.facet == Module.bcFacet || row.facet == Module.bcoFacet) && !Lean.Internal.hasLLVMBackend () then
-      out := out ++ s!"skipped {row.facet} the toolchain has no LLVM backend\n"
+  let configs := Lake.initFacetConfigs.toArray
+  if configs.isEmpty then error "facetTraces: no built-in facet configurations"
+  let mut requested : Array Lean.Name := #[]
+  let mut eligible := 0
+  for ⟨facet, config⟩ in configs do
+    unless config.memoize do continue
+    let some row := Lake.Resident.keepRows.find? (·.facet == facet)
+      | error s!"facetTraces: built-in facet {facet} has no keepRows row"
+    unless row.never?.isNone do continue
+    eligible := eligible + 1
+    if (facet == Module.bcFacet || facet == Module.bcoFacet) && !Lean.Internal.hasLLVMBackend () then
+      out := out ++ s!"skipped {facet} the toolchain has no LLVM backend\n"
       continue
-    let kind := row.facet.getRoot
+    requested := requested.push facet
+    let kind := facet.getRoot
     let targets : Array BuildKey :=
       if kind == Module.facetKind then mods.map (·.key)
       else if kind == LeanLib.facetKind then pkg.leanLibs.map (·.key)
       else if kind == Package.facetKind then #[pkg.key]
       else if kind == LeanExe.facetKind then pkg.leanExes.map (·.key)
       else #[]
+    if targets.isEmpty then error s!"facetTraces: no fixture target for eligible facet {facet}"
     for tgt in targets do
-      let key := PartialBuildKey.mk (.facet tgt (row.facet.replacePrefix kind .anonymous))
-      jobs := jobs.push (← key.fetchIn pkg)
+      let key := PartialBuildKey.mk (.facet tgt (facet.replacePrefix kind .anonymous))
+      -- These fetches run some jobs twice (the log builds `T.A:dynlib` twice), and two such jobs at once race on one
+      -- output file, so each is awaited before the next starts
+      let job ← key.fetchIn pkg
+      discard <| job.wait
+      jobs := jobs.push job
+  if eligible == 0 then error "facetTraces: no eligible memoized built-in facet"
   for job in jobs do
     discard <| job.wait
+  let mut seen : Lean.NameSet := {}
   for ⟨key, job⟩ in ← getBuildStoreSnapshot do
     let .facet _ facet := key | continue
     match ← job.wait with
     | .ok _ s =>
+      seen := seen.insert facet
       let word := if s.trace.hash == Hash.nil then "nil" else "traced"
       out := out ++ s!"{word} {facet} {key}\n"
     | .error .. => pure ()
+  for facet in requested do
+    unless seen.contains facet do error s!"facetTraces: no finished .ok fixture job for {facet}"
   IO.FS.writeFile (pkg.dir / "facet-traces.txt") out
   return .nil

@@ -33,6 +33,25 @@ namespace Lake
 public def timeNs (t : IO.FS.SystemTime) : Nat :=
   t.sec.toNat * 1000000000 + t.nsec.toNat
 
+/-! # Check-only mode
+
+Rule 10's background check of a resident Lake process runs the function of each kept key with Lake's
+checks, and each site that would write a file, spawn a process or call a cache or the build service
+does nothing in this mode.
+-/
+
+/--
+Whether check-only mode is on. It is a global flag, not a field of the build context, because the
+sites include plain {lean}`IO` functions that read no context, and because no build runs while the
+background check runs. A regular {lit}`initialize`, not {lit}`builtin_initialize`: scripts that import these
+helpers and run in the interpreter ({lit}`lean --run`) run only regular initializers, and an interpreted
+read of a {lit}`builtin_initialize` reference of Lake fails there.
+-/
+public initialize checkOnly : IO.Ref Bool ← IO.mkRef false
+
+@[inline] public def getCheckOnly : BaseIO Bool :=
+  checkOnly.get
+
 /-! # The carry of rule 9's link record
 
 The check of a build's own tree's stamp lines ({lit}`<key>.dirs.jsonl` in the Lake cache's {lit}`links/`, which the
@@ -232,6 +251,7 @@ lines once and {lit}`lstat`s each stamped directory, a call while it runs waits 
 returns at once. A call outside a build stores an empty carry, which the next build's start resets.
 -/
 public def linkCarryCheck (trigger : String) : BaseIO Unit := do
+  if ← getCheckOnly then return
   if ← linkCarryDone.get then return
   linkCarryState.atomically do
     let s ← get
@@ -244,6 +264,7 @@ public def linkCarryCheck (trigger : String) : BaseIO Unit := do
 
 /-- Creates any missing parent directories of {lean}`path`. -/
 public def createParentDirs (path : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   if let some dir := path.parent then IO.FS.createDirAll dir
 
 /--
@@ -251,6 +272,7 @@ Remove the file at {lean}`path` if it exists. A removal waits on rule 9's check 
 has the name, nothing changes and no check runs.
 -/
 public def removeFileIfExists (path : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   if (← path.symlinkMetadata.toBaseIO) matches .error (.noFileOrDirectory ..) then return
   linkCarryCheck "removeFileIfExists"
   try IO.FS.removeFile path catch
@@ -283,6 +305,7 @@ public def uniqueTmpPath (path : FilePath) : IO FilePath :=
 
 /-- Writes {lean}`content` to a new temporary file next to {lean}`path`, then releases its handle. -/
 partial def writeBinFileToNewTmp (path : FilePath) (content : ByteArray) : IO FilePath := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot create a temporary file"
   let tmp ← uniqueTmpPath path
   let h ← try IO.FS.Handle.mk tmp .writeNew catch
     | .alreadyExists .. => return ← writeBinFileToNewTmp path content
@@ -303,6 +326,7 @@ otherwise returns the link's error. Removes the temporary file on every path.
 -/
 def publishNewFile (path : FilePath) (content : ByteArray) (renameIfNoLink : Bool) :
     IO (Except IO.Error Unit) := do
+  if ← getCheckOnly then return .error <| IO.userError "check-only mode cannot publish a file"
   if (← path.pathExists) then return .ok ()
   let tmp ← writeBinFileToNewTmp path content
   -- `tmp` is this call's own file, so it removes it on every path
@@ -356,6 +380,7 @@ go to a new temporary file next to {lean}`path`, which is then renamed to it, so
 either its old file or all of {lean}`content`, and needs no hard link.
 -/
 public def writeBinFileReplacing (path : FilePath) (content : ByteArray) : IO Unit := do
+  if ← getCheckOnly then return
   let tmp ← writeBinFileToNewTmp path content
   try
     IO.FS.rename tmp path
@@ -399,6 +424,7 @@ or if a file is first deleted by a racing process. The removal of the directory 
 ({lit}`linkCarryCheck`), as each removal of a file in it does.
 -/
 public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   let ents ← try path.readDir catch
     | .noFileOrDirectory .. => return -- path did not exist or something else was faster
     | e => throw e
@@ -418,11 +444,13 @@ public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
 
 /-- Copy a file from {lean}`src` to {lean}`dst`. -/
 public def copyFile (src dst : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   let contents ← IO.FS.readBinFile src
   IO.FS.writeBinFile dst contents
 
 /-- Copy a directory and all its contents from {lean}`src` to {lean}`dst`. -/
 public partial def copyDirAll (src dst : FilePath) : IO Unit := do
+  if ← getCheckOnly then return
   IO.FS.createDirAll dst
   let ents ← src.readDir
   for ent in ents do
@@ -474,6 +502,7 @@ link record's check, rule 9's {lit}`linkCarryCheck`. Where the link is made, the
 record with `LinkMade.record` once the operation that the link is part of (a rename into place, a mode change) ends;
 an existing name or an error records nothing. -/
 public def hardLinkRecorded (orig link : FilePath) : IO LinkMade := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot create a hard link"
   linkCarryCheck "hardLinkRecorded"
   IO.FS.hardLink orig link
   return {orig, link}

@@ -115,6 +115,9 @@ structure Status where
   idleSince : Nat
   /-- Whether the process exits once no connection is served. -/
   exitRequested : Bool := false
+  /-- Set, under this lock, where `exitIfDue` has decided to exit: from then on no build is admitted (`greet`) and no
+  write of the record follows, since `shutdown` removes it outside this lock. -/
+  exiting : Bool := false
   /-- Whether the client of the build that runs is connected; `none` between builds. -/
   clientAlive? : Option (IO.Ref Bool) := none
   /-- The build clients that wait for the turn, each from its first failed try (`awaitTurn`) to the step that sets
@@ -268,17 +271,24 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
   IO.Process.forceExit 0
 
 /-- Exits where nothing is served and an exit is due: an exit request, `SIGTERM`, the idle period,
-`AnonPages` at the share (`memoryOver`), or a change (`changed?`). -/
-def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit :=
-  st.status.atomically do
+`AnonPages` at the share (`memoryOver`), or a change (`changed?`). It decides and marks the process `exiting` under the
+status, and waits for rule 10's background task only after it has released the status, which that task's `notify`
+takes (`endBuild`). -/
+def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
+  let due ← st.status.atomically do
     let s ← get
-    if s.phase != .idle || s.connections > 0 then return
+    if s.exiting || s.phase != .idle || s.connections > 0 then return false
     let due ← do
       if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
       else if (← IO.monoMsNow) - s.idleSince ≥ st.idleMs then pure true
       else if checkFiles then pure (← st.changed? (idle := true)).isSome
       else pure false
-    if due then shutdown st.pfx st.id
+    if due then set {s with exiting := true}
+    return due
+  if due then
+    discard st.reuse.requestStop
+    st.reuse.stopBackground
+    shutdown st.pfx st.id
 
 /-- Exits on `SIGTERM` during a build whose client has gone where no other client is connected: the
 build's connection is the only one counted (`connections` counts each client from its accept to its
@@ -359,7 +369,7 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
     else if (hello.getObjValAs? String "workspace").toOption != some st.workspace then some "workspace"
     else if isBuild && (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
     else none
-  let exiting := s.exitRequested || (← st.sigterm.isResolved)
+  let exiting := s.exiting || s.exitRequested || (← st.sigterm.isResolved)
   let part? := if isBuild && exiting then some "exiting" else part?
   if let some part := part? then
     conn.send (st.mismatch part)
@@ -369,16 +379,19 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   return some (if isBuild then .build else .status)
 
 /--
-Waits for the build's turn. From its first failed try it counts the client in `Status.waiting` and sets `counted`,
+Waits for the build's turn; gives the stop's generation and when it requested the stop, by the monotonic clock in
+milliseconds. From its first failed try it counts the client in `Status.waiting` and sets `counted`,
 before any line goes out, so that the hash waits with it (`Status.holdsHash`); `handle` stops counting it in the step
 that sets `building`. A client that waits behind a build whose driver runs gets, once, the line
 that `Workspace.withBuildLock` prints while it waits for the workspace's build lock
 (`LAKE_NO_BUILD_LOCK` is part of the key, so it is the process's own). Behind a build that frees what
 it held (`Phase.freeing`) it waits silently: that build has ended for its client.
 -/
-def Server.awaitTurn (st : Server) (conn : Conn) (counted : IO.Ref Bool) : IO Unit := do
+def Server.awaitTurn (st : Server) (conn : Conn) (counted : IO.Ref Bool) : IO (Nat × Nat) := do
+  let requestMs ← IO.monoMsNow
+  let generation ← st.reuse.requestStop
   repeat
-    if ← st.turn.tryLock then return
+    if ← st.turn.tryLock then return (generation, requestMs)
     let phase ← st.status.atomically do
       unless ← counted.get do
         counted.set true
@@ -397,6 +410,7 @@ def Server.awaitTurn (st : Server) (conn : Conn) (counted : IO.Ref Bool) : IO Un
     -- The holder of the turn has just taken it, or has freed what its build held and releases it
     | .idle => IO.sleep 10
   st.turn.lock
+  return (generation, requestMs)
 
 /-- Makes the process's environment and directory the client's, with `LAKE_RESIDENT_SERVER`. Only
 the thread that runs the build reads them, and no job of an earlier build runs. -/
@@ -590,18 +604,17 @@ structure Handled where
   out : IO.FS.Stream
   err : IO.FS.Stream
 
-/--
-Reads and decodes the `build` frame, makes the process's environment and directory the client's,
-resets the process's state, sets up the build's output streams, has each store of the build
-counted (`buildStoreObserver`), and has the build start through the reuse (`Reuse.handling`), whose
-kept store the build's own store then holds. The client sends nothing more: the end of its connection cancels the
-build, as `--fail-fast` does, and lets `SIGTERM` end the process at once (`exitIfOrphaned`).
--/
-def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
+def readBuildRequest (conn : Conn) : IO (Option BuildRequest) := do
   let some (type, payload) ← conn.readFrame? (some 60000) | return none
   unless type == Frame.build do return none
   let some json := parsePayload? payload | return none
-  let .ok req := BuildRequest.fromJson? json | return none
+  return (BuildRequest.fromJson? json).toOption
+
+/--
+Applies a decoded request only after the previous background work and store have stopped and dropped.
+The client's connection cancels the build, as `--fail-fast` does.
+-/
+def Server.handling (st : Server) (conn : Conn) (req : BuildRequest) (generation : Nat) : IO Handled := do
   let cancelTk ← IO.CancelToken.new
   let alive ← IO.mkRef true
   st.status.atomically (modify fun s => {s with clientAlive? := some alive})
@@ -619,8 +632,8 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   st.held.atomically (modify fun h => {h with keptStore? := none})
   buildStoreObserver.set <| some fun store =>
     st.held.atomically (modify fun h => {h with stores := h.stores.push store})
-  st.reuse.handling
-  return some {req, cancelTk, alive, buf, out, err}
+  st.reuse.handling generation
+  return {req, cancelTk, alive, buf, out, err}
 
 /-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel`: `rel` where it
 has an extension, else `rel` with `.lean`, else with `.toml`; `none` where there is none. -/
@@ -772,14 +785,14 @@ def Server.beforeHashPiece (st : Server) : IO Unit := do
       unless (← st.status.atomically get).holdsHash do break
   st.hash.atomically (modify fun h => {h with state := .running, pieces := h.pieces + 1})
 
-/-- Publishes the hash's digests and writes them to the record where the process is idle; whether it
-wrote. Its caller holds the turn, so no build writes the record meanwhile; it holds the status, so that
-no exit removes the record under the write. -/
+/-- Publishes the hash's digests and writes them to the record where the process is idle and not exiting; whether it
+wrote. Its caller holds the turn, so no build writes the record meanwhile; it holds the status, so that no exit removes
+the record under the write, nor before it (`Status.exiting`). -/
 def Server.writeDigests (st : Server) (sha256s : Array (Option String)) : IO Bool := do
   st.hash.atomically (modify fun h => {h with sha256s})
   st.status.atomically do
     let s ← get
-    if s.phase != .idle then return false
+    if s.phase != .idle || s.exiting then return false
     st.writeRecord .idle s.idleSince
     return true
 
@@ -844,24 +857,33 @@ waits for it: on a task of their own, which it awaits, keeps what the watch allo
 (`Reuse.endBuild`, which counts as held) and empties the stores of its jobs; gives each
 value that `processState` classes `reset` the value of a new process, with the process's own standard
 error in place of the client's, and gives the freed pages back to the system (`releasePoolMemory`,
-on this thread too, which ran the build's driver). A store that a job of the build filled again stays
-counted: the process then gives no pages back, runs no other build (`serveBuild`) and exits once its
-clients have their answers. Then moves the process back to `idle`.
+on this thread too, which ran the build's driver), unless a build that comes stopped the keep. A store that a job of
+the build filled again stays counted: the process then gives no pages back, runs no other build (`serveBuild`) and
+exits once its clients have their answers. Then moves the process back to `idle`.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
   let freeing ← BaseIO.asTask (prio := .dedicated) do
     -- The keep (`Reuse.endBuild`) reads the build's store before it is emptied
     let keptStore? ← st.reuse.endBuild
+    let dropStart ← IO.monoMsNow
     for store in held.stores do store.set {}
+    st.reuse.noteStoreDrop dropStart
     return (keptStore?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
   let (keptStore?, left) ← IO.wait freeing
   st.held.atomically (set ({stores := left, keptStore?} : HeldState))
-  resetProcessState st.stderr
+  -- The build that stopped the keep waits only for the stop and the drop (rule 10): it resets the process's state
+  -- itself (`handling`), and its own end gives the pages back
+  let stopped ← st.reuse.keepStopped
+  unless stopped do resetProcessState st.stderr
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
-  if left.isEmpty then releasePoolMemory
-  else st.status.atomically (modify fun s => {s with exitRequested := true})
+  if !left.isEmpty then st.status.atomically (modify fun s => {s with exitRequested := true})
+  else if !stopped then releasePoolMemory
   st.markIdle
+  st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
+    discard <| (show IO Unit from st.status.atomically do
+      let s : Status ← get
+      if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince).toBaseIO
 
 /--
 What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
@@ -924,6 +946,7 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
   h.buf.flush (close := true)
   let watch ← st.reuse.summary
   st.markFreeing
+  if let some build ← st.reuse.build.get then build.exitAt.set (← wallMs)
   if ← h.alive.get then
     let configImports ← importEnvMissCount
     let peak? ← if configImports > 1 then selfPeakKiB? else pure none
@@ -936,12 +959,12 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
 `mismatch` frame where a change ends the process first, or where the build's load could import Lake's
 configuration environment again (`importsAgain`, part `configImport`): the client then sends the build
 to a fresh process. -/
-def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
+def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generation : Nat) : IO Unit := do
   -- No build runs on stores that an earlier build's `endBuild` could not empty
   unless (← st.held.atomically get).stores.isEmpty do
     conn.send (st.mismatch "exiting")
     return
-  let some h ← st.handling conn | return
+  let h ← st.handling conn req generation
   if let some part ← st.changed? then
     h.buf.flush (close := true)
     conn.send (st.mismatch part)
@@ -978,7 +1001,9 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
   | .ok (some .build) =>
     let counted ← IO.mkRef false
     try
-      st.awaitTurn conn counted
+      let some req ← readBuildRequest conn | throw <| IO.userError "invalid resident build frame"
+      let (generation, requestMs) ← st.awaitTurn conn counted
+      st.reuse.stopBackground requestMs
       try
         -- A test setting: a wider handoff from the turn to `building`, for the tests of what the hash does in it
         if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
@@ -987,7 +1012,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
           let wasCounted ← counted.swap false
           modify fun s => {s with phase := .building, waiting := if wasCounted then s.waiting - 1 else s.waiting}
         st.writeRecord .building 0
-        st.serveBuild conn
+        st.serveBuild conn req generation
       finally
         -- A build that ended with no `exit` frame: an early return of `serveBuild`, or an exception
         if (← st.status.atomically get).phase == .building then st.markFreeing

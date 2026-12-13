@@ -473,6 +473,7 @@ one. Every append of this process waits for this read (`appendDigestLog`).
 -/
 def loadDigestLog (file : FilePath) :
     BaseIO (Std.HashMap FilePath (Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest)) := do
+  if ← getCheckOnly then return {}
   let .ok bytes ← (IO.FS.readBinFile file).toBaseIO | return {}
   let (records, intact) := DigestLog.decode bytes
   let latest := records.foldl (fun m (p, s, d) => m.insert p (s, d)) ({} : Std.HashMap _ _)
@@ -840,6 +841,7 @@ list writes nothing. A flush that fails leaves the names out (its error is in th
 only marks keys.
 -/
 public def flushLinkRecord (cacheDir root : FilePath) : BaseIO LinkRecord.Flush := do
+  if ← getCheckOnly then return {}
   let names ← takeLinkNames
   let carry? ← linkCarryState.atomically (modifyGet fun s => (s.carry?, {s with carry? := none, tree? := none}))
   linkCarryDone.set false
@@ -954,6 +956,7 @@ check ran in it, the act that ran it, the check's time and the count of names th
 changes nothing else.
 -/
 def appendCarryLog (flushed : LinkRecord.Flush) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let some file := (← IO.getEnv "LAKE_LINK_CARRY_LOG").filter (!·.isEmpty) | return
   let line := Json.mkObj [("check", toJson flushed.check), ("trigger", toJson flushed.trigger?),
     ("carryNs", toJson flushed.carryNs), ("names", toJson flushed.names)]

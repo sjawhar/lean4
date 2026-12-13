@@ -20,7 +20,7 @@ open Lean
 
 namespace Lake.Resident
 
-/-- How the resident process treats a `builtin_initialize` value of Lake from one build to the next. -/
+/-- How the resident process treats an initialized value of Lake from one build to the next. -/
 public inductive StateClass where
   /-- Given the value of a new process before each build, and again when the build ends. -/
   | reset
@@ -50,8 +50,9 @@ def attrReg : StateClass := .kept "registers an attribute of Lake's DSL; no buil
 def extension : StateClass := .kept "registers an environment extension of Lake's DSL; no build's state"
 def builtin : StateClass := .kept "registers a builtin elaborator or macro of Lake's DSL; no build's state"
 
-/-- Every `builtin_initialize` value of Lake, reset before each build or kept with its reason. -/
+/-- Every initialized value of Lake, reset before each build or kept with its reason. -/
 public def processState : Array (Name × StateClass) := #[
+  (`Lake.checkOnly, .kept "true only while the background check runs; cleared after its tasks stop or end"),
   (`Lake.compilerMemo, .reset),
   (`Lake.macrosMemo, .reset),
   (`Lake.registry, .kept "the claims this process holds; their compiles release them before the build ends"),
@@ -396,6 +397,34 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.BuildContext.usageCutoffInFlight, .untouched "the count of the usage cutoff's reads in flight")
 ]
 
+public inductive BackgroundClass where
+  | own (why : String)
+  | unset (why : String)
+  | guarded (why : String)
+  | reset (why : String)
+  | shared (why : String)
+
+public def backgroundGlobals : Array (Name × BackgroundClass) :=
+  let hooks := #[`Lake.buildStartHook, `Lake.storeHook, `Lake.registerHook, `Lake.sourceStatHook,
+    `Lake.outputStatHook, `Lake.remoteLineHook, `Lake.remoteStatHook, `Lake.serviceHook, `Lake.nativeHook,
+    `Lake.stampOpenHook, `Lake.stampWriteHook, `Lake.buildStoreObserver]
+  let guarded := #[`Lake.registry, `Lake.claimIds, `Lake.claimWaits, `Lake.runningCompiles, `Lake.buildPush,
+    `Lake.remoteProbeTimer, `Lake.remoteProbeTimerSerial, `Lake.tmpPathCount, `Lake.spawnMutex,
+    `Lake.buildLockHandle, `Lake.ReadBroker.state, `Lake.ReadBroker.waiters, `Lake.RemoteExec.connRef,
+    `Lake.RemoteExec.connSerial, `Lake.RemoteExec.waiters, `Lake.stampWriter, `Lake.stampWriting,
+    `Lake.dropFileLock]
+  let globals := processState.map fun (name, cls) =>
+    (name, if hooks.contains name then .unset "the build and record hooks are cleared before background work"
+      else if guarded.contains name then .guarded "check-only mode stops the write, spawn or service request before it"
+      else match cls with
+      | .reset => .reset "the background check is joined before resetProcessState and the next build"
+      | .kept why => .shared why)
+  globals ++ (perBuildTables.filterMap fun (name, _) =>
+    match name with
+    | .str `Lake.BuildContext _ =>
+      some (name, .own "a fresh check context; no build reads its queues, tables or configuration")
+    | _ => none)
+
 /-- How a Lake definition that changes a name in a directory before rule 9's check (`linkCarryCheck`) stands to that
 check (`residentInventory`'s `carryTriggers`). -/
 public inductive WriteClass where
@@ -607,6 +636,93 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.Resident.appendLogLine, residentFile),
   (`Lake.Resident.appendWatchLog, .unstamped "the log of `LAKE_RESIDENT_WATCH_LOG`"),
   (`Lake.Resident.serve, residentFile)
+]
+
+/-- Why a site that writes a file, spawns a process or calls the build service does not obey check-only mode. -/
+public inductive CheckOnlyClass where
+  /-- No run of the background check reaches it. -/
+  | unreachable (why : String)
+
+/-- Each site that does not use check-only mode's flag (`Lake.getCheckOnly`), by its declaration's name. -/
+public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
+  (`Lake.BuiltinLint.recordExceptionsToFiles, .unreachable "only the lint command records exception files"),
+  (`Lake.CacheMap.writeCacheEntries, .unreachable
+    "updateFile and writeFile, its only callers, return in check-only mode before they open the file"),
+  (`Lake.CacheService.downloadArtifacts.fetchUrls, .unreachable
+    "downloadArtifacts rejects check-only mode before its URL request helper runs"),
+  (`Lake.Check.runExternalKernel, .unreachable "only the check command runs the external kernel"),
+  (`Lake.Check.runSandBoxedWithStdoutTo.pipedOutput.loop, .unreachable
+    "pipedOutput copies the output of a process that spawnProc just started; check-only mode refuses the spawn"),
+  (`Lake.Check.safeLakeBuild, .unreachable "only the check and comparator commands prepare sandbox builds"),
+  (`Lake.Check.safeResolveDeps, .unreachable "only the check and comparator commands resolve sandbox dependencies"),
+  (`Lake.Check.safeResolveWorkspace, .unreachable "only the check and comparator commands load sandbox workspaces"),
+  (`Lake.Check.withRunExporter, .unreachable "only the check command prepares an export"),
+  (`Lake.Check.withSafeCheckExport, .unreachable "only the check command prepares a sandbox export"),
+  (`Lake.KeptChecker.writeRequests, .unreachable
+    "start runs it only on a checker that it has just spawned, and check-only mode refuses the spawn"),
+  (`Lake.LinkRecord.appendLines, .unreachable "flushLinkRecord rejects check-only mode before calling flushCore"),
+  (`Lake.LinkRecord.flushCore, .unreachable "flushLinkRecord rejects check-only mode before its file operations"),
+  (`Lake.LinkRecord.replaceWith, .unreachable "only flushCore and its appendLines helper replace a link record"),
+  (`Lake.Manifest.save, .unreachable "only workspace loading and dependency updates save the manifest"),
+  (`Lake.Manifest.saveEntries, .unreachable "only workspace loading and dependency updates save manifest entries"),
+  (`Lake.RemoteExec.call, .unreachable "callService, its only caller, refuses check-only mode before the request"),
+  (`Lake.RemoteExec.sayHello, .unreachable
+    "connect and probe say hello only on a bridge that spawnBridge just started; check-only mode refuses the spawn"),
+  (`Lake.Resident.Server.reply, .unreachable
+    "the server writes to a client's error stream at the end of that client's build; the check serves no client"),
+  (`Lake.Resident.appendLogLine, .unreachable "the client and server protocol write the client log, not facet functions"),
+  (`Lake.Resident.appendWatchLog, .unreachable "the watch and check drivers write their records, not facet functions"),
+  (`Lake.Resident.ensurePrivateDir, .unreachable "resident admission prepares the private directory before any check"),
+  (`Lake.Resident.ensureSecretRoot, .unreachable "resident admission prepares the secret directory before any check"),
+  (`Lake.Resident.reply, .unreachable
+    "the client copies the server's output to its own stdout and stderr; no facet function runs in the client"),
+  (`Lake.Resident.serve, .unreachable "the resident command starts the server; no facet starts one"),
+  (`Lake.Resident.watchLogFile?, .unreachable
+    "a build and startBackground read the watch log's path, warning on stderr, before the check sets the flag"),
+  (`Lake.Resident.withPodLock, .unreachable "resident admission locks the pod registry outside the check"),
+  (`Lake.Samply.run, .unreachable "only the samply command writes its profiling configuration"),
+  (`Lake.Shake.run, .unreachable "only the shake command rewrites source files"),
+  (`Lake.UsagePack.write, .unreachable
+    "packUsageRecords runs after a compile or service run, both refused in check-only mode; acceptKept returns first"),
+  (`Lake.Workspace.updateToolchain, .unreachable "only dependency updates write the toolchain file"),
+  (`Lake.Workspace.withBuildLock, .unreachable
+    "the build driver takes the workspace lock; the check calls facet functions directly"),
+  (`Lake.busyAcquireLockFile.busyLoop, .unreachable "no Lake code calls the legacy lock-file helper"),
+  (`Lake.claimTaker, .unreachable "only the cache push command takes queued claims"),
+  (`Lake.copyToStream, .unreachable
+    "it copies the output of a process that spawnProc has just started; check-only mode refuses the spawn"),
+  (`Lake.createLeanActionWorkflow, .unreachable "only package initialization writes a CI workflow"),
+  (`Lake.exitProcess, .unreachable "only the end of a build or of a command calls it, to end the process"),
+  (`Lake.flush, .unreachable "only the build driver's monitor and result report flush their output stream"),
+  (`Lake.importConfigFile, .unreachable "workspace loading imports configuration before the check"),
+  (`Lake.init, .unreachable "only the init command creates package files"),
+  (`Lake.initPkg, .unreachable "only package initialization writes a new lakefile"),
+  (`Lake.lake.cache.stage, .unreachable "only the cache stage command stages outputs"),
+  (`Lake.lake.cache.unstage, .unreachable "only the cache unstage command creates the destination directory"),
+  (`Lake.lake.translateConfig, .unreachable "only the translate-config command writes translated configuration"),
+  (`Lake.logToStream, .unreachable
+    "only stream loggers (MonadLog.stream, OutStream.logger), which commands and the build driver make, call it; \
+    the check's facet functions log to their job's log"),
+  (`Lake.materializeGitRepo, .unreachable "workspace loading materializes dependency repositories before the check"),
+  (`Lake.new, .unreachable "only the new command creates a package directory"),
+  (`Lake.prepareLeanCommand.mkArgs, .unreachable "only the lean command writes a temporary module setup"),
+  (`Lake.print!, .unreachable "only the build driver's monitor and result report print to the build's output stream"),
+  (`Lake.pushRemoteCache, .unreachable "only the cache push command runs the pusher"),
+  (`Lake.quarantineUnlessReplaced, .unreachable "only the cache push command captures an entry for quarantine"),
+  (`Lake.recordDrop, .unreachable "only the cache push command records rejected queue entries"),
+  (`Lake.reuseManifest, .unreachable "only dependency resolution reuses manifests and moves the packages directory"),
+  (`Lake.stageAlias, .unreachable "only the cache push command stages alias mappings"),
+  (`Lake.stageChunk, .unreachable "only the cache push command creates a staging chunk"),
+  (`Lake.stageLine, .unreachable "only the cache push command stages queue lines"),
+  (`Lake.stageMapping, .unreachable "only the cache push command stages remote mappings"),
+  (`Lake.stageModule, .unreachable "only the cache push command stages module archives"),
+  (`Lake.stageOutputs, .unreachable "only the cache push command stages output mappings"),
+  (`Lake.withLockFile, .unreachable "no Lake code calls the legacy lock-file helper"),
+  (`Lake.writeFileAtomic, .unreachable
+    "no facet function calls it: the cache map's writers return in check-only mode first, and its other callers are \
+    the build driver's read status, cache push, and the resident process's record writes; a record write that runs \
+    beside a check (the flag is process-wide) skips createParentDirs, whose directory admission made, and the \
+    removal of a temporary file whose write or rename failed")
 ]
 
 end Lake.Resident

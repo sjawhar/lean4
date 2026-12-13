@@ -285,6 +285,13 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               not read
   LAKE_RESIDENT_WATCH_NO_DTYPE test setting: 1 makes the watch's directory listing report no entry
                               types (DT_UNKNOWN), so that its walk calls lstat on each entry
+  LAKE_RESIDENT_WATCH_HOLD_WALK test setting: wait until the named file exists before the walk, or
+                              after listing a directory with <file>:<directory>
+  LAKE_RESIDENT_WATCH_HOLD_CHECK test setting: wait until the named file exists before the check ends
+  LAKE_RESIDENT_WATCH_HOLD_NOTIFY test setting: wait until the named file exists after the walk
+                              publishes, before the process writes its record again
+  LAKE_RESIDENT_WATCH_HOLD_KEEP test setting: <modules|fill|links|publish>:<file> holds the keep until
+                              the file exists; builds stop these holds before checking ends
   LAKE_LINK_CARRY_LOG         test setting: file to which each build, with the process on or off,
                               appends one JSON line: whether the link record's check ran, the act
                               that ran it, the check's time and the count of names flushed"

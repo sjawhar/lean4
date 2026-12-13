@@ -9,6 +9,7 @@ prelude
 public import Lake.Util.Log
 import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
+public import Lake.Util.IO
 
 namespace Lake
 
@@ -32,7 +33,8 @@ with `inheritBuildLock := false`: the lock is made non-inheritable for that spaw
 other spawn can overlap.
 -/
 public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
-    IO (IO.Process.Child args.toStdioConfig) :=
+    IO (IO.Process.Child args.toStdioConfig) := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot spawn a process"
   spawnMutex.atomically do
     let lock? ← if inheritBuildLock then pure none else buildLockHandle.get
     if let some h := lock? then h.setInheritable false

@@ -133,12 +133,11 @@ public def BuildOptions.sameLoad (a b : BuildOptions) : Bool :=
   a.updateToolchain == b.updateToolchain && !a.reconfigure && !a.updateDeps &&
   !b.reconfigure && !b.updateDeps
 
-/-- The variables that the key always leaves out: a tool call's id (`PI_TOOL_CALL_ID`), the shell's own, the watch
-log's path and two test settings of the watch, and the link record's carry log (`LAKE_LINK_CARRY_LOG`), which change no
-build's result. -/
+/-- Variables that affect reporting or test scheduling, but no build result. -/
 public def builtinIgnored : Array String :=
   #["PI_TOOL_CALL_ID", "_", "OLDPWD", "PWD", "SHLVL", "LAKE_RESIDENT_WATCH_LOG", "LAKE_RESIDENT_WATCH_DRAIN_HOLD",
-    "LAKE_RESIDENT_WATCH_NO_DTYPE", "LAKE_LINK_CARRY_LOG"]
+    "LAKE_RESIDENT_WATCH_NO_DTYPE", "LAKE_RESIDENT_WATCH_HOLD_WALK", "LAKE_RESIDENT_WATCH_HOLD_CHECK",
+    "LAKE_RESIDENT_WATCH_HOLD_NOTIFY", "LAKE_RESIDENT_WATCH_HOLD_KEEP", "LAKE_LINK_CARRY_LOG"]
 
 /-- The names of a `LAKE_RESIDENT_ENV_IGNORE` value `list`: comma-separated, trimmed, the empty ones left out. -/
 public def envIgnoreNames (list : String) : Array String :=

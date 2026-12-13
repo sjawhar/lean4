@@ -7,7 +7,7 @@ module
 
 prelude
 public import Lake.Util.Log
-import Lake.Util.IO
+public import Lake.Util.IO
 import Lake.Util.Proc
 import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
@@ -223,6 +223,8 @@ once `act` is done. With no token, the arguments are empty.
   [Monad m] [MonadFinally m] [MonadLiftT IO m]
   (token? : Option String) (act : Array String → m α)
 : m α := do
+  if ← (show IO Bool from getCheckOnly) then
+    return ← (show IO α from throw <| IO.userError "check-only mode cannot prepare a cache request")
   let some token := token?
     | act #[]
   IO.FS.withTempFile fun h path => do

@@ -242,6 +242,7 @@ def helloOutcome (endpoint leanGithash : String) (r : Except RemoteExec.Error Js
 
 /-- The verdict of the `hello` of this process's connection (started if there is none). -/
 def decide (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) : BaseIO SessionDecision := do
+  if ← getCheckOnly then return .refused "check-only mode cannot contact the build service"
   return helloOutcome endpoint leanGithash (← RemoteExec.hello client)
 
 /-- The first delay between two probes of the service (the fallback `wait`'s and the re-probe
@@ -264,6 +265,7 @@ def utcNowText : BaseIO String := do
 `decide` makes it. -/
 def probeVerdict (client : RemoteExec.ClientConfig) (endpoint leanGithash : String)
     (stop? : Option RemoteExec.ProbeStop := none) : BaseIO SessionDecision := do
+  if ← getCheckOnly then return .refused "check-only mode cannot probe the build service"
   return helloOutcome endpoint leanGithash (← RemoteExec.probe client stop?)
 
 /-! ## The re-probe timer of the fallback `local` -/
@@ -593,6 +595,7 @@ line goes out under a process-wide lock, as one write of the line and its newlin
 -/
 public def appendRemoteLog (path : FilePath) (kind target : String) (start : RemoteLogStart)
     (o : RemoteOutcome) : IO Unit := do
+  if ← getCheckOnly then return
   let outputs? := o.outputs?.map fun outs => Json.mkObj (outs.toList.map fun (ext, d) => (ext, toJson d))
   let line := Json.mkObj [
     ("kind", kind), ("target", target), ("result", o.result), ("action", toJson o.action?),
@@ -928,6 +931,8 @@ answer whose `missing` names one of `lost`, inputs that the caller can make agai
 (`runRetryingLost`), came from a service that answered, and is not noted either. -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error Json) := do
+  if ← getCheckOnly then
+    return .error {code := .invalid, message := "check-only mode cannot call the build service"}
   let r ← RemoteExec.call s.client method params
   if let .error e := r then
     if e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then

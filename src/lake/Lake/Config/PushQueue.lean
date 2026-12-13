@@ -143,6 +143,7 @@ of its own, so only the partial line is lost (`lake cache push` drops and record
 `lake cache push` skips the empty lines this leaves.
 -/
 public def appendPushQueue (cache : Cache) (entry : RemotePushEntry) : IO Unit := do
+  if ← getCheckOnly then return
   IO.FS.createDirAll cache.dir
   let line := ("\n" ++ (toJson entry).compress ++ "\n").toUTF8
   let lock ← IO.FS.Handle.mk cache.pushQueueLockFile .append
