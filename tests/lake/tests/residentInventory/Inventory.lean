@@ -176,7 +176,8 @@ private def testSettings (env : Environment) (decls : Array (Name × ConstantInf
   let help ← evalIn String env helpName
   for (setting, listed) in #[
       ("LAKE_RESIDENT_MEMINFO_DELAY_MS", #[`Lake.Resident.MemorySettings.read, `Lake.Resident.configLines]),
-      ("LAKE_RESIDENT_HASH_PIECE_DELAY_MS", #[`Lake.Resident.Settings.read, `Lake.Resident.configLines])] do
+      ("LAKE_RESIDENT_HASH_PIECE_DELAY_MS", #[`Lake.Resident.Settings.read, `Lake.Resident.configLines]),
+      ("LAKE_RESIDENT_TURN_DELAY_MS", #[`Lake.Resident.Settings.read, `Lake.Resident.configLines])] do
     let readers := decls.filterMap fun (name, info) =>
       if (info.value? (allowOpaque := true)).any fun body =>
           (body.find? fun e => e == .lit (.strVal setting)).isSome then

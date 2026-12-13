@@ -271,6 +271,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_START_DELAY_MS milliseconds a new process waits before its first record (default: 0)
   LAKE_RESIDENT_HASH_PIECE_DELAY_MS test setting: milliseconds the hash of the Lake build's files
                               sleeps after each piece of 64 KiB (default: 0)
+  LAKE_RESIDENT_TURN_DELAY_MS test setting: milliseconds a build waits once it holds the process's
+                              turn, before it starts (default: 0)
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)

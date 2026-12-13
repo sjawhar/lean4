@@ -99,6 +99,9 @@ public structure Settings where
   /-- `LAKE_RESIDENT_HASH_PIECE_DELAY_MS`: test setting, milliseconds the hash of the Lake build's files
   sleeps after each piece; unset adds no wait. -/
   hashPieceDelayMs : Nat
+  /-- `LAKE_RESIDENT_TURN_DELAY_MS`: test setting, milliseconds a build waits once it holds the process's turn,
+  before it sets the `building` phase; unset adds no wait. -/
+  turnDelayMs : Nat
   /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off (S12). -/
   watch : Bool
   /-- `LAKE_RESIDENT_WATCH_MAX_NAMED`: the paths named since the last build above which the watch falls back. -/
@@ -127,6 +130,7 @@ public def Settings.read : BaseIO Settings := do
     startTimeoutSecs := (← envNat? "LAKE_RESIDENT_START_TIMEOUT").getD defaultStartTimeoutSecs
     startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD defaultStartDelayMs
     hashPieceDelayMs := (← envNat? "LAKE_RESIDENT_HASH_PIECE_DELAY_MS").getD 0
+    turnDelayMs := (← envNat? "LAKE_RESIDENT_TURN_DELAY_MS").getD 0
     watch := (← IO.getEnv "LAKE_RESIDENT_WATCH") != some "0"
     watchMaxNamed := (← envNat? "LAKE_RESIDENT_WATCH_MAX_NAMED").getD defaultWatchMaxNamed
   }
@@ -177,6 +181,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_START_TIMEOUT", toString defaultStartTimeoutSecs),
     ("LAKE_RESIDENT_START_DELAY_MS", toString defaultStartDelayMs),
     ("LAKE_RESIDENT_HASH_PIECE_DELAY_MS", "0"),
+    ("LAKE_RESIDENT_TURN_DELAY_MS", "0"),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", ""),
     ("LAKE_RESIDENT_WATCH", "1"),

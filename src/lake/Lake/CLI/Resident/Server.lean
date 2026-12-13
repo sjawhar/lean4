@@ -188,6 +188,8 @@ structure Server where
   lakeBuild : Array LakeBuildFile
   /-- `LAKE_RESIDENT_HASH_PIECE_DELAY_MS`. -/
   hashPieceDelayMs : Nat
+  /-- `LAKE_RESIDENT_TURN_DELAY_MS`. -/
+  turnDelayMs : Nat
   hash : Std.Mutex HashProgress
   sigterm : IO.Promise Int
   status : Std.Mutex Status
@@ -961,6 +963,8 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     try
       st.awaitTurn conn
       try
+        -- A test setting: a wider handoff from the turn to `building`, for the tests of what the hash does in it
+        if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
         st.status.atomically (modify fun s => {s with phase := .building})
         st.writeRecord .building 0
         st.serveBuild conn
@@ -1047,6 +1051,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
+    turnDelayMs := settings.turnDelayMs
     status := ← Std.Mutex.new {idleSince := now}
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
     watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
