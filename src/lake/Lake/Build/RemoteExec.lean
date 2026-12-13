@@ -1498,7 +1498,7 @@ is taken after `build`, which promotes the request's inputs, and released while 
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    (retryInvalid? : Option (JobM (Option Json)) := none) (resetPrepared? : Option (BaseIO Unit) := none) :
     JobM (Except PromotionError α) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
@@ -1519,6 +1519,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     let mut answer := firstAnswer
     let lost := lostInputs answer byDigest
     unless lost.isEmpty do
+      if let some reset := resetPrepared? then reset
       unlock
       let (params, _) ← match ← remakeLost s lost build with
         | .ok r => pure r

@@ -2220,13 +2220,18 @@ def Module.retraceInputs (mod : Module) (presetup : ModulePreSetup) (s : RemoteS
     logVerbose s!"retrace snapshot: {mod.name} cpu_ns={stop - start}"
   mod.retraceInputsIn presetup s view
 
-/-- Falls back to the original trace when it cannot account for a promotion. -/
-def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) : JobM BuildTrace := do
-  match ← mod.retraceInputs presetup s with
+/-- Falls back to the original trace when the computation cannot account for a promotion. -/
+def Module.retraceOrOriginal (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
+    (computed : Except String BuildTrace) : JobM BuildTrace := do
+  match computed with
   | .ok trace => return trace
   | .error why =>
     logVerbose s!"{mod.name}: its trace keeps the hash from before the promotion of its inputs: {why}"
     return s.mixTimeout presetup.trace
+
+/-- Falls back to the original trace when it cannot account for a promotion. -/
+def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) : JobM BuildTrace := do
+  mod.retraceOrOriginal presetup s (← mod.retraceInputs presetup s)
 
 end RemoteExec
 
@@ -2980,11 +2985,20 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
 /-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the bytes that
 give the `.olean` artifact hash and the bytes parsed for the usage key must match the same run's record. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs) :
+    (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
+    (sharedTrace? : Option BuildTrace := none) :
     JobM (ModuleOutputArtifacts × BuildTrace) := do
   if !usage then
     let arts ← withBuildSlot do mod.computeArtifacts presetup.isModule presetup.postponeCompile
-    return (arts, ← mod.retrace presetup s)
+    let trace ← sharedTrace?.getDM (mod.retrace presetup s)
+    if sharedTrace?.isSome then
+      if (← getLakeEnv).verifyRetrace then
+        let .ok expected ← mod.retraceInputs presetup s
+          | error s!"shared retrace oracle: {mod.name} fresh computation failed"
+        unless sameRetrace trace expected do
+          error s!"shared retrace oracle: {mod.name} MISMATCH"
+      if (← getLakeEnv).traceRetrace then logVerbose s!"retrace share: {mod.name} hit"
+    return (arts, trace)
   let matchesDigest (ext : String) (bytes : ByteArray) :=
     (record.outputs.get? ext).any fun o => bytes.size == o.digest.size && (sha256Bytes bytes).hex == o.digest.hash
   let (arts, oleanDigest?) ← withBuildSlot do
@@ -3100,15 +3114,33 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
   let localHash? := if usage then some presetup.localTrace.hash else none
+  let attempt ← IO.mkRef (false, (none : Option BuildTrace))
+  let reset : BaseIO Unit := attempt.set (false, none)
+  let constantLibraries := mod.platformIndependent == some true ||
+    (presetup.plugins.isEmpty && presetup.dynlibs.isEmpty)
+  let onSettled (services : NameMap ModuleService) : JobM Unit := do
+    unless !usage && constantLibraries do return
+    let some imports ← (← mod.transImports.fetch).wait? | return
+    let covered ← imports.allM fun imp => do
+      unless services.contains imp.name do return false
+      let some canonical ← findModule? imp.name | return false
+      return canonical.key == imp.key
+    attempt.set (covered, none)
+  let build := do
+    reset
+    mod.serviceRequest presetup s usage source? incompatibleSetup? (onSettled? := some onSettled)
   let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
     if usage then
       let .ok trace ← mod.retraceInputs presetup s | return none
       mod.restorePromoted? trace localHash?
     else
-      mod.restorePromoted? (← mod.retrace presetup s) localHash?
+      let computed ← mod.retraceInputs presetup s
+      if let .ok trace := computed then
+        if (← attempt.get).1 then attempt.set (true, some trace)
+      mod.restorePromoted? (← mod.retraceOrOriginal presetup s computed) localHash?
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s usage source? incompatibleSetup?) restore?
-    (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
+    build restore? (retryInvalid? := source?.map mod.retrySourceByPath)
+    (resetPrepared? := some reset) fun result => do
   checkPromotionCanceled
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
@@ -3137,7 +3169,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
-  let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs?
+  let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? (← attempt.get).2
   checkPromotionCanceled
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
@@ -3149,10 +3181,11 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
 /-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
 that it takes by digest with its local path. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none) (concurrent := false) :
+    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none) (concurrent := false)
+    (onSettled? : Option (NameMap ModuleService → JobM Unit) := none) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent
+  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent onSettled?
   | .error e => return .error e
 
 /--
@@ -3238,13 +3271,14 @@ or has a `..` component (`checkInputRootNames`), which a module's or a package's
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (concurrent : Bool) :
+    (concurrent : Bool) (onSettled? : Option (NameMap ModuleService → JobM Unit) := none) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let services ← match ← settleImports setup.importArts s concurrent with
     | .ok services => pure services
     | .error e => return .error e
   checkPromotionCanceled
+  if let some onSettled := onSettled? then onSettled services
   let mut serviceArts := setup.importArts
   for (n, a) in setup.importArts do
     match services.find? n with

@@ -90,6 +90,7 @@ def check_deep():
     for target in TARGETS[:-1]:
         assert output.count(f"retrace oracle: {target} OK") == 2, (target, "both original retrace sites must agree")
     assert "retrace memo: hit" in output, "the deep fixture exercised no shared closed summary"
+    assert "retrace share: T.A1 hit" in output, "the eligible attempt exercised no shared retrace"
     saved = artifacts(tree)
     before = len(rows(tree / "requests.jsonl"))
     run(tree, env, "build", "--no-build", *TARGETS)
