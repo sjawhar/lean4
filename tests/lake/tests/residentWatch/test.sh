@@ -89,7 +89,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
-  targetWritesAfterReach targetPartialReach walkRemovedUnit walkFailedUnit walkFirstRun walkDroppedFill walkCacheProbe
+  targetWritesAfterReach targetPartialReach drainRecreated walkRemovedUnit walkFailedUnit walkFirstRun
+  walkDroppedFill walkCacheProbe
   symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
   hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
@@ -3509,6 +3510,36 @@ case_targetPartialReach() {
   against_fresh -- removeOlean
   test_exp -s "$(olean T.M)"
 }
+
+# A drain drops T.M's kept keys before they are reached, the build creates them again, a second drain names T.M, and
+# +T.M:elabArts is fetched again: the created jobs stay in the store, so the build registers as many jobs as a fresh
+# Lake's and runs T.M's keys as many times as a build with one drain (`redrainOnce`), where each runs once.
+case_drainRecreated() {
+  local once
+  enter targets
+  warm --
+  against_fresh -- redrainOnce
+  if resident_on; then
+    wobj
+    once=$(wkeys_run T.M)
+    wexp "client $RB_PID: T.M's keysRun with one drain is above 0" "$(test "$once" -gt 0 2>/dev/null && echo yes)" yes
+  fi
+  # That build's own writes name T.M at the next build, which checks it; the one after starts with T.M clean
+  against_fresh --
+  against_fresh --
+  wreused T.M
+  against_fresh -- redrain
+  if resident_on; then
+    wobj
+    wexp "client $RB_PID: T.M's keysRun, against the build with one drain" "$(wkeys_run T.M)" "$once"
+  fi
+  test_exp -n "$(job_count "$RB_OUT")"
+  test_exp "$(job_count "$RB_OUT")" = "$(job_count "$FRESH_OUT")"
+}
+# wkeys_run MODULE: the keysRun of MODULE in the build object that `wobj` read last, `none` where it lists no MODULE
+wkeys_run() { wq "[.modules[]? | select(.module == \"$1\")] | .[0].keysRun // \"none\""; }
+# job_count OUTPUT: the number of jobs in the success line of the build output in the file OUTPUT
+job_count() { sed -n 's/^Build completed successfully (\([0-9]*\) jobs)\.$/\1/p' "$1"; }
 
 # ============================================================================================================
 # How the keep walks the reach (walkA: WB precompiles its imports in a package with the extern library wext, WA

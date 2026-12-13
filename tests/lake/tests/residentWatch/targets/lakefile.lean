@@ -2,10 +2,10 @@ import Lake
 open System Lake DSL
 
 /-!
-The targets package of `residentWatch`: the library `T` (modules `T.M` and `T.X`, which imports
-`T.M`) and custom targets whose functions write `T.M`'s source or remove its `.olean` around their
-fetches of its keys, or hold a build once `T.M` is built. Files outside the tree (`held.started`,
-`go`) lie in the tree's parent, which no watch covers.
+The targets package of `residentWatch`: the library `T` (modules `T.M`, `T.X`, which imports
+`T.M`, and `T.Y`, which imports neither) and custom targets whose functions write `T.M`'s source or
+remove its `.olean` around their fetches of its keys, or hold a build once `T.M` is built. Files
+outside the tree (`held.started`, `go`) lie in the tree's parent, which no watch covers.
 -/
 
 package targets
@@ -52,3 +52,28 @@ target hold pkg : Unit := do
       if ← (pkg.dir / ".." / "go").pathExists then return
       IO.sleep 100
     error "residentWatch: go did not appear within 120 s"
+
+/-- Writes `T.M`'s source again with the same text: an event that names `T.M`, drained at the next hit of a kept key
+that the build has not reached. -/
+def rewriteM (pkg : Package) : IO Unit := do
+  let src := pkg.dir / "T" / "M.lean"
+  IO.FS.writeFile src (← IO.FS.readFile src)
+
+/-- `drainRecreated`: the hit on `+T.M:olean` drains an event that names `T.M`, which takes `T.M`'s kept keys out of
+the store; the build then creates them again. -/
+def drainOnce (pkg : Package) : FetchM Unit := do
+  rewriteM pkg
+  discard <| (← (← needModule `T.M).olean.fetch).wait?
+
+/-- `drainRecreated`'s reference: one drain. -/
+target redrainOnce pkg : Unit := do
+  drainOnce pkg
+  return .nil
+
+/-- `drainRecreated`: one drain, then a second event that names `T.M`, drained at the hit on `+T.Y:olean`, before
+`+T.M:elabArts` is fetched again: a key that the first drain's build created and that no walk of that build reaches. -/
+target redrain pkg : Unit := do
+  drainOnce pkg
+  rewriteM pkg
+  discard <| (← (← needModule `T.Y).olean.fetch).wait?
+  return (← (← needModule `T.M).elabArts.fetch).map fun _ => ()
