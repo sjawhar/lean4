@@ -117,6 +117,13 @@ structure Status where
   exitRequested : Bool := false
   /-- Whether the client of the build that runs is connected; `none` between builds. -/
   clientAlive? : Option (IO.Ref Bool) := none
+  /-- The build clients that wait for the turn, each from its first failed try (`awaitTurn`) to the step that sets
+  `building` for it (`handle`). Only the hash reads it (`holdsHash`): idle, exit and `connections` do not. -/
+  waiting : Nat := 0
+
+/-- Whether the hash waits before its next piece (`beforeHashPiece`): a build runs or frees what it held, or a build
+client waits for the turn, so that the hash reads no piece between a build and the one queued behind it. -/
+def Status.holdsHash (s : Status) : Bool := s.phase != .idle || s.waiting > 0
 
 /-- What the process holds of its builds, which `lake resident status` counts. -/
 structure HeldState where
@@ -145,7 +152,8 @@ inductive HashState where
   | waiting
   /-- The hash reads, or its digests wait for their record write. -/
   | running
-  /-- A build runs: the hash waits before its next piece until the process is idle again. -/
+  /-- A build runs, or a build client waits for the turn (`Status.holdsHash`): the hash waits before its next piece
+  until neither. -/
   | paused
   /-- The record write of the digests has finished: no later write changes them. -/
   | done
@@ -361,15 +369,22 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   return some (if isBuild then .build else .status)
 
 /--
-Waits for the build's turn. A client that waits behind a build whose driver runs gets, once, the line
+Waits for the build's turn. From its first failed try it counts the client in `Status.waiting` and sets `counted`,
+before any line goes out, so that the hash waits with it (`Status.holdsHash`); `handle` stops counting it in the step
+that sets `building`. A client that waits behind a build whose driver runs gets, once, the line
 that `Workspace.withBuildLock` prints while it waits for the workspace's build lock
 (`LAKE_NO_BUILD_LOCK` is part of the key, so it is the process's own). Behind a build that frees what
 it held (`Phase.freeing`) it waits silently: that build has ended for its client.
 -/
-def Server.awaitTurn (st : Server) (conn : Conn) : IO Unit := do
+def Server.awaitTurn (st : Server) (conn : Conn) (counted : IO.Ref Bool) : IO Unit := do
   repeat
     if ← st.turn.tryLock then return
-    match (← st.status.atomically get).phase with
+    let phase ← st.status.atomically do
+      unless ← counted.get do
+        counted.set true
+        modify fun s => {s with waiting := s.waiting + 1}
+      return (← get).phase
+    match phase with
     | .building =>
       unless st.buildLockOff do
         let lakeDir := match ← st.kept.get with
@@ -743,17 +758,18 @@ public def LakeBuildFile.sha256? (f : LakeBuildFile) (beforePiece : IO Unit) : B
 
 /--
 Runs before each piece of the hash: after a piece, sleeps `LAKE_RESIDENT_HASH_PIECE_DELAY_MS`; then,
-while the process is not idle, waits until it is, so that a build competes with at most the piece
-being read. It reads the phase in brief steps of the status lock and holds no lock while it waits.
+while a build runs or a build client waits for the turn (`Status.holdsHash`), waits until neither, so
+that a build competes with at most the piece being read. It reads the phase and the waiting clients
+in one read of the status, in brief steps of its lock, and holds no lock while it waits.
 -/
 def Server.beforeHashPiece (st : Server) : IO Unit := do
   if st.hashPieceDelayMs > 0 then
     if (← st.hash.atomically get).pieces > 0 then IO.sleep st.hashPieceDelayMs.toUInt32
-  if (← st.status.atomically get).phase != .idle then
+  if (← st.status.atomically get).holdsHash then
     st.hash.atomically (modify fun h => {h with state := .paused})
     repeat
       IO.sleep 20
-      if (← st.status.atomically get).phase == .idle then break
+      unless (← st.status.atomically get).holdsHash do break
   st.hash.atomically (modify fun h => {h with state := .running, pieces := h.pieces + 1})
 
 /-- Publishes the hash's digests and writes them to the record where the process is idle; whether it
@@ -960,12 +976,16 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     discard <| (st.answerStatus conn).toBaseIO
     return
   | .ok (some .build) =>
+    let counted ← IO.mkRef false
     try
-      st.awaitTurn conn
+      st.awaitTurn conn counted
       try
         -- A test setting: a wider handoff from the turn to `building`, for the tests of what the hash does in it
         if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
-        st.status.atomically (modify fun s => {s with phase := .building})
+        -- One step stops counting the client as waiting and sets `building`: no read of the status sees neither
+        st.status.atomically do
+          let wasCounted ← counted.swap false
+          modify fun s => {s with phase := .building, waiting := if wasCounted then s.waiting - 1 else s.waiting}
         st.writeRecord .building 0
         st.serveBuild conn
       finally
@@ -974,6 +994,9 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
         st.endBuild
         st.turn.unlock
     catch _ => pure ()
+    finally
+      -- A client still counted as waiting: it failed before the step that sets `building`
+      if ← counted.get then st.status.atomically (modify fun s => {s with waiting := s.waiting - 1})
   | _ => pure ()
   st.leave
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
