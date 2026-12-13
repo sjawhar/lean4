@@ -83,6 +83,10 @@ def main():
     elif command == 'mapping':
         store, path = args
         print(Path(store) / (trace(path)['depHash'] + '.json'))
+    elif command == 'mapping-target':
+        path, target = args
+        mapping = json.loads(Path(path).read_text())
+        assert mapping.get('target') == target, (path, mapping.get('target'), target)
     elif command == 'record':
         plain, built, cache, out = args
         p, b = trace(plain), trace(built)
