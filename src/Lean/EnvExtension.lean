@@ -87,7 +87,8 @@ def getState {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension �
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : σ :=
   (PersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) ext env).2
 
-/-- `getState` under another name. Despite its name, the read records what `getState` records. -/
+/-- `getState` under another name. Despite its name, the read records what
+`getState` records. -/
 def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
     (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode)
     (asyncDecl : Name := .anonymous) : σ :=
