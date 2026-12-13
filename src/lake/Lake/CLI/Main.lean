@@ -562,15 +562,16 @@ def endpointDeprecation : String :=
 /--
 The link record's start of a `lake cache` command that links (rule 9, "The carry"): the tree is `--dir`'s, on the Lake
 cache of the command's environment, else the tree's own, and the carry's check comes before the command's first link.
-Where the environment cannot be computed, no tree is set and the command's flush (`withLinkFlush`) writes nothing.
+Where the environment cannot be computed, no tree is set, the check stores an empty carry and the command's flush
+(`withLinkFlush`) writes nothing.
 -/
 def beginCacheLinks (opts : LakeOptions) : CliM PUnit := do
   try
     let lakeEnv ← opts.computeEnv
     let cache := lakeEnv.lakeCache?.getD ⟨opts.rootDir / defaultLakeDir / "cache"⟩
     LinkRecord.beginLinkBuild cache.dir opts.rootDir
-    linkCarryCheck
   catch _ => pure ()
+  linkCarryCheck "lake cache"
 
 protected def get : CliM PUnit := do
   processOptions lakeOption
@@ -970,7 +971,7 @@ protected def push : CliM PUnit := do
   -- The link record of the push's links: with no workspace loaded, the tree is `--dir`'s, and the carry's check comes
   -- before the push's first link
   LinkRecord.beginLinkBuild cache.dir opts.rootDir
-  linkCarryCheck
+  linkCarryCheck "lake cache push"
   let left ← pushRemoteCache lakeEnv lakeCfg cache opts.wait opts.follow?
   if left > 0 then
     logError s!"{left} queue entries could not be uploaded; they remain in {cache.pushQueueFile}"

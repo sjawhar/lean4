@@ -1405,6 +1405,8 @@ transfer running, which no `curl` option bounds.
 def runTransfer
   (cfg : TransferConfig) (token? : Option String) (retryUnauthorized retryTransient : Bool)
 : LoggerIO TransferState := do
+  -- A download's temporary file, and its rename into place, change names in the cache's artifacts
+  linkCarryCheck "CacheService.runTransfer"
   -- Each download goes to a temporary file of this run next to its path
   let tmpSuffix ← uniqueTmpSuffix
   let tmpOf (path : FilePath) : FilePath := path.toString ++ tmpSuffix
@@ -1566,6 +1568,7 @@ public def downloadArtifacts
   if descrs.isEmpty then
     logWarning "no artifacts to download"
     return
+  linkCarryCheck "CacheService.downloadArtifacts"
   let {infos, ..} ← descrs.foldlM (init := TransferDict.empty) fun s {descr} => do
     let hash := descr.hash
     let url := service.artifactUrl hash scope

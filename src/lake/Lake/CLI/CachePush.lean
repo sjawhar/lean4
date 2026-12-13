@@ -270,6 +270,7 @@ def quarantineUnlessReplaced (cache : Cache) (descr : ArtifactDescr) : BaseIO Ca
   -- Repaired since the first read: nothing to take
   if let some bytes ← bytesIfHash path descr.hash then
     return .good bytes
+  linkCarryCheck "quarantineUnlessReplaced"
   let took : IO (Option FilePath) := do
     IO.FS.createDirAll cache.quarantineDir
     let captured ← uniqueTmpPath (cache.quarantineDir / name)

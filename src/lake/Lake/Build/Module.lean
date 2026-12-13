@@ -1074,12 +1074,13 @@ def removeOutputFile (file : FilePath) : IO PUnit := do
   clearFileHash file
 
 /--
-Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files. Lake owns the
-usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
-`Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild never leaves an earlier build's records
-beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
+Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files, after rule 9's check
+(`linkCarryCheck`). Lake owns the usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and
+`.usekey` of the layout before packs, `Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild
+never leaves an earlier build's records beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
+  linkCarryCheck "Module.clearOutputArtifacts"
   try
     removeStamp mod.outputsStampFile mod.name.toString
     removeOutputFile mod.ltarFile
@@ -1664,6 +1665,7 @@ def Module.packLtar
   (self : Module) (arts : ModuleOutputArtifacts)
 : JobM Artifact := do
   self.checkArchivable arts
+  linkCarryCheck "Module.packLtar"
   let arts ← id do
     if (← self.checkArtifactsExist arts.isModule arts.c?.isNone) then
       return arts
@@ -2216,6 +2218,7 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
     "-C", self.irDir.toString,
     "-x", "-j", "-"
   ]
+  linkCarryCheck "Module.unpackLtar"
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
   unless (← getLakeEnv).remoteExec?.isSome do return
@@ -2972,6 +2975,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     JobM (Except PromotionError ModuleService) := do
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
+  -- Its restore and its materialization change the module's outputs with no `buildAction` before them
+  linkCarryCheck "Module.promote"
   let msg (what : String) := s!"promoting {mod.name}: {what}"
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
@@ -3442,6 +3447,7 @@ verbose level.
 def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : JobM Unit := do
   let entry := cache.artifactDir / descr.relPath
   unless (← (file.isSameFile entry).toBaseIO) matches .ok false do return
+  linkCarryCheck "linkCacheEntry"
   let tmp := file.addExtension "relink"
   let link : IO LinkMade := do
     removeFileIfExists tmp
@@ -3630,6 +3636,7 @@ where
     match hit.arts with
     | .ltar ltar records =>
       updateAction .unpack
+      linkCarryCheck "Module.recBuildElabArts.fetchFromCache?"
       -- The archive's outputs, and its trace, replace the module's: the `.hash` files of the old
       -- outputs go too, or they would describe the new ones (`fetchFileHash` trusts them)
       mod.clearOutputArtifacts
@@ -4113,6 +4120,7 @@ where
     setAside
   setAside : JobM (SavedTrace × Bool) := do
     unless (← getNoBuild) do
+      linkCarryCheck "Module.recBuildElabArts.setAside"
       mod.clearOutputArtifacts
       mod.clearOutputHashes
       removeFileIfExists mod.traceFile
@@ -4212,6 +4220,7 @@ where
   acceptKept (presetup : ModulePreSetup) (setup : ModuleSetup) (data : BuildMetadata)
     (descrs : ModuleOutputDescrs) (cacheWith? : Option Bool)
   : JobM (Option ModuleOutputArtifacts) := do
+    linkCarryCheck "Module.recBuildElabArts.acceptKept"
     writeFileHash mod.oleanFile descrs.olean.hash
     writeFileHash mod.ileanFile descrs.ilean.hash
     if let some c := descrs.c? then writeFileHash mod.cFile c.hash
@@ -4267,6 +4276,7 @@ where
   -- a partial result.
   unpackLocalLtar (inputHash : Hash) : JobM Bool := do
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
+    linkCarryCheck "Module.recBuildElabArts.unpackLocalLtar"
     unless expected? == some (← computeFileHash mod.ltarFile) do
       logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
       removeFileIfExists mod.ltarFile

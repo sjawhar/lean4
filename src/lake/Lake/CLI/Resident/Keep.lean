@@ -1445,9 +1445,8 @@ public def resetKeepHooks : BaseIO Unit := do
 
 /-- The hook at the build store of build `b` (`storeHook`). A hit of a kept key that the build has not reached drains
 the watch, takes out of the store the keys that the build has not reached of each unit that the drain names and of each
-unit above it, and, where the key is still in the store, walks from it (rule 6). A miss runs the link record's check
-before the build's first function, and counts a key that the store held clean at the build's start and that no drain
-took out (`refetchedKeys`). -/
+unit above it, and, where the key is still in the store, walks from it (rule 6). A miss counts a key that the store
+held clean at the build's start and that no drain took out (`refetchedKeys`). -/
 def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
   hit key ctx := do
     unless held b.start key do return
@@ -1457,7 +1456,6 @@ def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
       if let some w := r.watch? then b.drainIn w
       if held (← b.storeRef.get) key then b.walk key ctx
   miss key := do
-    linkCarryCheck
     b.recs.ran.atomically (modify (key :: ·))
     if held b.start key then
       unless (← b.dropped.get).contains key do b.refetched.modify (· + 1)
@@ -1576,7 +1574,6 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr #[])]))
     setRecordHooks (some b.recs)
     storeHook.set (some (r.hookFor b))
-    linkCarryCheck
     return
   let store := k.store
   let k := {k with store := {}}
@@ -2491,9 +2488,11 @@ def setupFields (sw : SetupWalk) : List (String × Json) :=
     ("watches", Json.arr (watches.map fun (p, source) => Json.mkObj [("path", toJson p), ("source", toJson source)])),
     ("watchCount", toJson watches.size), ("links", toJson (sw.links.toList.toArray.qsort (· < ·)))]
 
-/-- The watch log's `build` object of build `b`, with the keep's figures `st` and, where a setup of the watch ran for
-the build, its walk. -/
-def buildObject (b : Build) (s : Summary) (st : KeepStats) (carryNs : Nat) (setup? : Option SetupWalk) : Json :=
+/-- The watch log's `build` object of build `b`, with the keep's figures `st`, what the build's flush of the link record
+gave (`carry`: the check's time, and the act of rule 9's trigger list that ran it) and, where a setup of the watch ran
+for the build, its walk. -/
+def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.Flush) (setup? : Option SetupWalk) :
+    Json :=
   let named := b.named.order.map fun p =>
     Json.mkObj [("path", toJson p), ("by", Json.str (if (b.named.paths.find? p).getD false then "stat" else "watch"))]
   let fields : List (String × Json) := [
@@ -2508,7 +2507,7 @@ def buildObject (b : Build) (s : Summary) (st : KeepStats) (carryNs : Nat) (setu
     ("keep", Json.mkObj [("candidates", toJson st.candidates), ("records", toJson st.reading.records),
       ("counted", toJson st.reading.counted), ("notCounted", toJson st.reading.notCounted),
       ("linked", toJson st.linkedUnits)]),
-    ("carryNs", toJson carryNs)]
+    ("carryNs", toJson carry.carryNs), ("carryTrigger", toJson carry.trigger?)]
   Json.mkObj (fields ++ (setup?.map setupFields).getD [])
 
 /--
@@ -2534,13 +2533,13 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
     | none => do
       discard <| r.summary
       pure ((← b.summary.get).getD {line := {watch := r.state}})
-  let carryNs := (← takeLinkFlush).carryNs
+  let carry ← takeLinkFlush
   let (kept, st) ← b.keep r.cpus
   w.endBuild
   -- Taken at each build's object, so that a later build's object gives only a setup that ran for it
   let setup? ← w.takeSetup
   if b.watchLog?.isSome then
-    appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carryNs setup?))
+    appendWatchLog b.watchLog? (st.reading.lines.push (buildObject b s st carry setup?))
   r.kept.set (some kept)
   return some (← IO.mkRef kept.store)
 

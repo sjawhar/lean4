@@ -373,8 +373,8 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.nativeHook, hook),
   (`Lake.linkNames, .writerOnly "the names that this build's hard links made, which its end writes to the link record"),
   (`Lake.linkCarryDone, .start false "whether this build's check of the link record ran"),
-  (`Lake.linkCarryState, .start false "the check of the link record of this build's tree, made before its first \
-    function"),
+  (`Lake.linkCarryState, .start false "the tree of this build's link record, set at its start, and the check of its \
+    stamp lines, made at the build's first act of rule 9's trigger list"),
   (`Lake.BuildContext.leanTrace, .start false "Lean's githash, which the key fixes for the process"),
   (`Lake.BuildContext.leanIncludeDirs, .start true "a bootstrap package's include trace, which each kept `c.o` \
     trace mixes in"),
@@ -394,6 +394,219 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.BuildContext.keptChecker?, .start false "the kept-module checker, which each key that runs asks"),
   (`Lake.BuildContext.keptExclude, .start false "the modules that the kept-module checker leaves out"),
   (`Lake.BuildContext.usageCutoffInFlight, .untouched "the count of the usage cutoff's reads in flight")
+]
+
+/-- How a Lake definition that changes a name in a directory before rule 9's check (`linkCarryCheck`) stands to that
+check (`residentInventory`'s `carryTriggers`). -/
+public inductive WriteClass where
+  /-- It runs only after a trigger in each of its callers in a build: each caller that calls it before the check
+  changes a name through it. -/
+  | afterTrigger (why : String)
+  /-- It changes only names that the link record never stamps (no link is recorded in their directories). -/
+  | unstamped (why : String)
+  /-- It runs outside a build and a linking `lake cache` command. -/
+  | outsideBuild (why : String)
+
+def buildCommand : WriteClass :=
+  .afterTrigger "a build action's command, which its job runs in the build that it gives `buildAction` (or one of its \
+    runners), after the check"
+def gitQuery : WriteClass :=
+  .unstamped "runs a `git` query in a repository, which writes no file under a build directory or the Lake cache"
+def cachePush : WriteClass :=
+  .unstamped "`lake cache push`'s own files in the Lake cache (its staging directory, queue, locks, logs), in which no \
+    link is recorded"
+def residentFile : WriteClass :=
+  .unstamped "the resident process's private files (its directories, records, locks, secrets, logs), outside every \
+    build directory and the Lake cache"
+def checkCommand : WriteClass :=
+  .outsideBuild "`lake check`'s sandboxed runs and their temporary files, outside a build of this process"
+def initCommand : WriteClass := .outsideBuild "`lake new` and `lake init`, which make a package and build nothing"
+def loadStep : WriteClass :=
+  .outsideBuild "the workspace's load or `lake update`, which run before a build starts (and in the resident process, \
+    before its build's start)"
+
+/--
+Each Lake definition that changes a name in a directory before rule 9's check and neither runs the check first nor
+calls a definition that runs it on every path, with why that does not delay a carry (rule 9, "The check's trigger").
+-/
+public def writeSites : Array (Name × WriteClass) := #[
+  -- `Util/IO.lean`
+  (`Lake.createParentDirs, .afterTrigger "makes the directories of a path that its caller writes next"),
+  (`Lake.writeBinFileToNewTmp, .afterTrigger "the temporary file of `publishNewFile` and `writeBinFileReplacing`"),
+  (`Lake.publishNewFile, .afterTrigger "publishes the file that its caller names (`writeBinFileIfNew`, \
+    `writeFileIfNew`)"),
+  (`Lake.writeBinFileIfNew, .afterTrigger "a new cache entry of `Cache.insertEntry` and of `lake cache unstage`, each \
+    after its check"),
+  (`Lake.writeFileIfNew, .afterTrigger "the file that its caller names (`Cache.writeOutputsCore`'s mappings)"),
+  (`Lake.writeBinFileReplacing, .afterTrigger "a cache entry of `lake cache unstage --overwrite`, after the command's \
+    check"),
+  (`Lake.copyFile, .afterTrigger "a copy that `restoreArtifact`, `placeFileAs` and `lake cache stage` make after their \
+    checks"),
+  (`Lake.writeFileAtomic, .unstamped "a status, queue or record file: the Lake cache's read status, push queue and \
+    push status, a cache mapping under `outputs/`, the resident process's records"),
+  (`Lake.copyDirAll, .outsideBuild "copies a local dependency when the workspace's load materializes it"),
+  -- `Util/Lock.lean`, which no Lake code calls
+  (`Lake.busyAcquireLockFile.busyLoop, .outsideBuild "the lock file of `withLockFile`, which no Lake code calls"),
+  (`Lake.withLockFile, .outsideBuild "removes the lock file that its caller names; no Lake code calls it"),
+  -- `Util/Git.lean`
+  (`Lake.GitRepo.captureGit, gitQuery),
+  (`Lake.GitRepo.captureGit?, gitQuery),
+  (`Lake.GitRepo.testGit, gitQuery),
+  (`Lake.GitRepo.testExecGit, .outsideBuild "runs `git fetch` in a dependency's repository for `fetchRevision?`, which \
+    the workspace's load and `lake update` run"),
+  (`Lake.GitRepo.execGit, .outsideBuild "`git` commands that change a dependency's repository (init, fetch, checkout, \
+    clean), which the workspace's load and `lake update` run"),
+  (`Lake.GitRepo.clone, .outsideBuild "clones a dependency when the workspace's load materializes it"),
+  -- the transfers of the Lake cache and of the remote cache
+  (`Lake.CacheToken.run, .unstamped "runs the cache token command, whose standard output is the token"),
+  (`Lake.CacheToken.withCurlArgs, .unstamped "the token's header file, a temporary file in `$TMPDIR`"),
+  (`Lake.ReadBroker.runCurl, .afterTrigger "the broker's `curl` writes each body to the file its read names: under the \
+    build's temporary directory for `ReadBroker.getUrl?`, or the temporary name beside an artifact in the Lake cache \
+    for `ReadBroker.download`, whose caller (`resolveArtifact`) checks before it sends the read"),
+  (`Lake.ReadBroker.runLoop, .afterTrigger "runs `runCurl` for each run of the reads that wait, so its writes are those \
+    of the reads that `getUrl?` and `download` sent"),
+  (`Lake.ReadBroker.enqueue, .afterTrigger "starts `runLoop` for the reads that wait, which `send` adds"),
+  (`Lake.ReadBroker.finish, .afterTrigger "sends a failed read again through `enqueue`"),
+  (`Lake.ReadBroker.send, .afterTrigger "adds a read to the broker's queue (`enqueue`)"),
+  (`Lake.ReadBroker.sendWithToken, .afterTrigger "sends a read through `send` for `getUrl?` and `download`"),
+  (`Lake.ReadBroker.getUrl?, .unstamped "a read's body file under the build's temporary directory, which it removes"),
+  (`Lake.ReadBroker.download, .afterTrigger "a download into the Lake cache's artifacts for `downloadRemoteArtifact`, \
+    which `resolveArtifact` calls after its check"),
+  (`Lake.RemoteExec.spawnBridge, .unstamped "starts the build service's bridge, which writes a file only when a later \
+    request materializes an output, in `buildAction` or `Module.promote`, after the check"),
+  (`Lake.getUrl?, .unstamped "`curl` writes the body to a temporary file in `$TMPDIR`"),
+  (`Lake.getUrl, .unstamped "runs `curl`, whose standard output is the body"),
+  (`Lake.downloadArtifactCore, .afterTrigger "a download into the Lake cache's artifacts for `resolveArtifact`, after \
+    its check"),
+  (`Lake.downloadRemoteArtifact, .afterTrigger "a download into the Lake cache's artifacts for `resolveArtifact`, \
+    after its check"),
+  (`Lake.CacheService.downloadArtifact, .outsideBuild "downloads one artifact into the Lake cache; no Lake code calls \
+    it"),
+  (`Lake.CacheService.writeArtifactCopy, .afterTrigger "a copy of a downloaded artifact for `runTransfer`'s monitor \
+    and `downloadArtifacts`, each after the check"),
+  (`Lake.CacheService.monitorTransfer.handleTransfer, .afterTrigger "moves a download into place in `runTransfer`'s \
+    monitor, after `runTransfer`'s check"),
+  (`Lake.CacheService.monitorTransfer, .afterTrigger "`runTransfer`'s monitor, after its check"),
+  (`Lake.CacheService.downloadArtifacts.createExtraPaths, .afterTrigger "copies a downloaded artifact for \
+    `downloadArtifacts`, after its check"),
+  (`Lake.CacheService.downloadArtifacts.fetchUrls, .unstamped "the request's body, a temporary file in `$TMPDIR`, and \
+    `curl`, whose standard output is the answer"),
+  (`Lake.CacheService.requestRemoteObject, .unstamped "`curl` writes the answer's header and body to temporary files \
+    in `$TMPDIR`"),
+  (`Lake.CacheService.downloadRevisionOutputs?, .unstamped "a revision's mappings file under the Lake cache's \
+    `revisions/`, in which no link is recorded"),
+  (`Lake.uploadS3, .unstamped "uploads a file with `curl`, which writes no local file"),
+  (`Lake.CacheMap.updateFile, .unstamped "a mappings file that `-o` or a `lake cache` command names, in which no link \
+    is recorded"),
+  (`Lake.CacheMap.writeFile, .unstamped "a mappings file that `-o` or a `lake cache` command names, in which no link \
+    is recorded"),
+  (`Lake.Cache.writeOutputsCore, .unstamped "an input's mapping under the Lake cache's `outputs/`, in which no link is \
+    recorded"),
+  (`Lake.Cache.writeUsageIndex, .unstamped "the usage index under the Lake cache, in which no link is recorded"),
+  (`Lake.Cache.appendPushQueue, .unstamped "the Lake cache's push queue and its lock file"),
+  -- the build's own actions and records
+  (`Lake.compileLeanIR, buildCommand),
+  (`Lake.compileLeanModule, buildCommand),
+  (`Lake.compileO, buildCommand),
+  (`Lake.mkArgs, .afterTrigger "the response file of `compileStaticLib`, `compileSharedLib` and `compileExe`"),
+  (`Lake.compileStaticLib, buildCommand),
+  (`Lake.compileSharedLib, buildCommand),
+  (`Lake.compileExe, buildCommand),
+  (`Lake.Internal.compileLeanO, buildCommand),
+  (`Lake.Internal.linkLeanSharedLib, buildCommand),
+  (`Lake.download, .afterTrigger "a download into the path its caller names: `Package.fetchBuildArchive`'s archive, \
+    in `buildAction`'s build, and `downloadArtifactCore`'s artifact"),
+  (`Lake.untar, .afterTrigger "unpacks a build archive for `Package.fetchBuildArchive`, after its check, and for \
+    `lake unpack` (`Package.unpack`), outside a build"),
+  (`Lake.tar, .outsideBuild "packs a build directory for `lake pack` (`Package.pack`)"),
+  (`Lake.BuildMetadata.writeFile, .afterTrigger "a trace of `writeFetchTrace`, `writeBuildTrace` and \
+    `NativeArtifact.notePromoted`, each after its check"),
+  (`Lake.setAccessRightsIfChanged, .afterTrigger "the mode of a file of `relinkToEntry`, \
+    `Cache.saveArtifactIfMatches`, `resolveArtifact` and `restoreArtifact`, each after its check"),
+  (`Lake.reapWitnesses, .afterTrigger "removes old witnesses from the Lake cache's quarantine for the unpack of \
+    `Module.recBuildElabArts.fetchFromCache?`, after its check"),
+  (`Lake.quarantineAs, .afterTrigger "moves a file into the Lake cache's quarantine for `Cache.quarantine`, after its \
+    check"),
+  (`Lake.Module.rejectArchive, .afterTrigger "clears a module's outputs and moves an archive that did not unpack into \
+    the Lake cache's quarantine, for `Module.recBuildElabArts.fetchFromCache?`, after its check"),
+  (`Lake.runCompiler, .unstamped "runs the C compiler to print its version, its predefined macros or a tool's path; it \
+    writes no file"),
+  (`Lake.KeptChecker.start, .unstamped "starts the kept-module checker, a process of its own that reads a module's \
+    outputs and writes no file under a build directory or the Lake cache"),
+  (`Lake.lockInputFile, .unstamped "an input lock file in the Lake cache's `locks/`"),
+  (`Lake.prepareLeanCommand.mkArgs, .unstamped "the module setup of `lake lean`'s command, a temporary file in \
+    `$TMPDIR`"),
+  (`Lake.writeModuleTimesFile, .unstamped "`.lake/module-times.tsv` and its temporary file"),
+  (`Lake.appendRemoteLog, .unstamped "the log of `LAKE_REMOTE_EXEC_LOG`"),
+  (`Lake.appendDigestLog, .unstamped "the usage cutoff's digest log, `.lake/usage-digests`"),
+  (`Lake.loadDigestLog, .unstamped "rewrites the usage cutoff's digest log, `.lake/usage-digests`"),
+  (`Lake.Workspace.withBuildLock, .unstamped "the workspace build lock, `.lake/build.lock`"),
+  (`Lake.LinkRecord.replaceWith, .unstamped "the link record's own files in the Lake cache's `links/`"),
+  (`Lake.LinkRecord.appendLines, .unstamped "the link record's own files in the Lake cache's `links/`"),
+  (`Lake.LinkRecord.flushCore, .unstamped "the link record's own files and lock in the Lake cache's `links/`"),
+  (`Lake.appendCarryLog, .unstamped "the log of `LAKE_LINK_CARRY_LOG`"),
+  (`Lake.writeStampFile, .outsideBuild "writes a stamp file for Lake's tests; no Lake code calls it"),
+  (`Lake.rotatePushLog, cachePush),
+  (`Lake.startBuildPush, .unstamped "the push's follow file and log in the Lake cache, and the spawn of the detached \
+    `lake cache push`, which runs the check itself before its first link"),
+  (`Lake.runForegroundPush, .unstamped "the push's log in the Lake cache, and the run of `lake cache push`, which runs \
+    the check itself before its first link"),
+  -- `lake cache push`
+  (`Lake.recordDrop, cachePush),
+  (`Lake.claimTaker, cachePush),
+  (`Lake.stageMapping, cachePush),
+  (`Lake.stageOutputs, cachePush),
+  (`Lake.stageModule, cachePush),
+  (`Lake.stageAlias, cachePush),
+  (`Lake.stageLine, cachePush),
+  (`Lake.stageChunk, cachePush),
+  (`Lake.pushRemoteCache, cachePush),
+  -- commands that build nothing in this process
+  (`Lake.env, .outsideBuild "`lake env`'s command"),
+  (`Lake.lake.env, .outsideBuild "`lake env`'s command"),
+  (`Lake.Workspace.evalLeanFile, .outsideBuild "`lake lean`'s run of `lean`"),
+  (`Lake.Package.uploadRelease, .outsideBuild "`lake upload`'s run of `gh`"),
+  (`Lake.Package.unpack, .outsideBuild "`lake unpack`"),
+  (`Lake.serve, .outsideBuild "`lake serve`'s server"),
+  (`Lake.Samply.requireCmd, .outsideBuild "`lake samply`'s check of a command"),
+  (`Lake.Samply.run, .outsideBuild "`lake samply`'s profile"),
+  (`Lake.Shake.run, .outsideBuild "`lake shake`'s rewrite of the sources"),
+  (`Lake.BuiltinLint.recordExceptionsToFiles, .outsideBuild "`lake lint`'s exceptions files"),
+  (`Lake.lake.translateConfig, .outsideBuild "`lake translate-config`'s new configuration file"),
+  (`Lake.Check.whichExe, checkCommand),
+  (`Lake.Check.runSandBoxedWithStdoutTo.pipedOutput, checkCommand),
+  (`Lake.Check.runSandBoxedWithStdout, checkCommand),
+  (`Lake.Check.runSandBoxedExitCode, checkCommand),
+  (`Lake.Check.runSandBoxedBuild, checkCommand),
+  (`Lake.Check.safeResolveWorkspace, checkCommand),
+  (`Lake.Check.safeResolveDeps, checkCommand),
+  (`Lake.Check.withSafeCheckExport, checkCommand),
+  (`Lake.Check.safeLakeBuild, checkCommand),
+  (`Lake.Check.withRunExporter, checkCommand),
+  (`Lake.Check.runExternalKernel, checkCommand),
+  (`Lake.createLeanActionWorkflow, initCommand),
+  (`Lake.initPkg, initCommand),
+  (`Lake.init, initCommand),
+  (`Lake.new, initCommand),
+  -- the load
+  (`Lake.findLeanSysroot?, .outsideBuild "runs `lean --print-prefix` when Lake finds its toolchain, before a build"),
+  (`Lake.LeanInstall.get.getGithash, .outsideBuild "runs `lean --githash` when Lake finds its toolchain, before a \
+    build"),
+  (`Lake.importConfigFile, loadStep),
+  (`Lake.Manifest.save, loadStep),
+  (`Lake.Manifest.saveEntries, loadStep),
+  (`Lake.materializeGitRepo, loadStep),
+  (`Lake.reuseManifest, loadStep),
+  (`Lake.Workspace.updateToolchain, loadStep),
+  -- the resident process
+  (`Lake.Resident.spawnProcess, .outsideBuild "the client starts the resident process before it sends its build"),
+  (`Lake.Resident.signal, .unstamped "sends a signal with `kill`, which writes no file"),
+  (`Lake.Resident.ensurePrivateDir, residentFile),
+  (`Lake.Resident.ensureSecretRoot, residentFile),
+  (`Lake.Resident.withPodLock, residentFile),
+  (`Lake.Resident.appendLogLine, residentFile),
+  (`Lake.Resident.appendWatchLog, .unstamped "the log of `LAKE_RESIDENT_WATCH_LOG`"),
+  (`Lake.Resident.serve, residentFile)
 ]
 
 end Lake.Resident

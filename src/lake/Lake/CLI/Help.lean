@@ -284,7 +284,10 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_WATCH_DRAIN_HOLD test setting: while the file it names exists, the watch's queue is
                               not read
   LAKE_RESIDENT_WATCH_NO_DTYPE test setting: 1 makes the watch's directory listing report no entry
-                              types (DT_UNKNOWN), so that its walk calls lstat on each entry"
+                              types (DT_UNKNOWN), so that its walk calls lstat on each entry
+  LAKE_LINK_CARRY_LOG         test setting: file to which each build, with the process on or off,
+                              appends one JSON line: whether the link record's check ran, the act
+                              that ran it, the check's time and the count of names flushed"
 
 def helpQuery :=
 "Build targets and output results

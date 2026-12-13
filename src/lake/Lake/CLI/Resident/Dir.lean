@@ -188,7 +188,8 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_WATCH_LOG", ""),
     ("LAKE_RESIDENT_WATCH_MAX_NAMED", toString defaultWatchMaxNamed),
     ("LAKE_RESIDENT_WATCH_DRAIN_HOLD", ""),
-    ("LAKE_RESIDENT_WATCH_NO_DTYPE", "")
+    ("LAKE_RESIDENT_WATCH_NO_DTYPE", ""),
+    ("LAKE_LINK_CARRY_LOG", "")
   ]
   let pod ← podRoot
   let podDir := ((← realPathOf? pod).getD pod).toString

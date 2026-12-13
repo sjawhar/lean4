@@ -1236,6 +1236,7 @@ entry, which its job wrote under the job's trace, `depTrace`'s hash mapped to th
 `nativeArtifacts`, with `depTrace` and the file's hash. -/
 def NativeArtifact.notePromoted (a : NativeArtifact) (depTrace : BuildTrace) (savedTrace : SavedTrace) (art : Artifact)
     (record : RemoteExec.Record) : JobM Unit := do
+  linkCarryCheck "NativeArtifact.notePromoted"
   let traceFile := nativeTraceFile a.action.file
   let data := match savedTrace with
     | .ok data =>

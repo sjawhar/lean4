@@ -257,6 +257,7 @@ public def writeFetchTrace
   (remote? : Option RemoteExec.Record := none) (fromArchive := false)
 : JobM Unit := do
   let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
+  linkCarryCheck "writeFetchTrace"
   data.writeFile path
   data.replayCached
 
@@ -264,7 +265,9 @@ public def writeFetchTrace
 @[inline] public def writeBuildTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
   (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none)
-: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
+: IO Unit := do
+  linkCarryCheck "writeBuildTrace"
+  BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
 
 /-- Indicator of whether a build's output(s) are up-to-date. -/
 public inductive OutputStatus
@@ -406,6 +409,7 @@ was saved.
   (finalTrace : α → BuildTrace := fun _ => depTrace)
   (saveTrace : α → Bool := fun _ => true)
 : JobM α := do
+  linkCarryCheck "buildAction"
   updateAction action
   let noBuildTraceFile := traceFile.addExtension "nobuild"
   if (← getNoBuild) then
@@ -489,13 +493,14 @@ See `buildUnlessUpToDate?` for more details on how Lake determines whether
 /--
 Saves the hash of a file to its `.hash` file, unless that file already holds the hash's text: a rewrite would change
 the file's times, which the outputs stamp records (`Module.stampOutputFiles`), and the resident process's watch would
-see it.
+see it. The write waits on rule 9's check (`linkCarryCheck`).
 -/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
   let hex := hash.toString
   if let .ok held ← (IO.FS.readFile hashFile).toBaseIO then
     if held == hex then return
+  linkCarryCheck "writeFileHash"
   createParentDirs hashFile
   IO.FS.writeFile hashFile hex
 
@@ -521,8 +526,9 @@ public def cacheFileHashIfExists (file : FilePath) (text := false) : IO Unit := 
     | .noFileOrDirectory .. => pure ()
     | e => throw e
 
-/-- Remove the cached hash of a file (its `.hash` file) if it exists. -/
+/-- Remove the cached hash of a file (its `.hash` file) if it exists, after rule 9's check (`linkCarryCheck`). -/
 public def clearFileHash (file : FilePath) : IO Unit := do
+  linkCarryCheck "clearFileHash"
   removeFileIfExists <| file.toString ++ ".hash"
 
 /--
@@ -538,6 +544,7 @@ public def fetchFileHash (file : FilePath) (text := false) : JobM Hash := do
     if let some hash ← Hash.load? hashFile then
       return hash
   let hash ← computeFileHash file text
+  linkCarryCheck "fetchFileHash"
   createParentDirs hashFile
   IO.FS.writeFile hashFile hash.toString
   return hash
@@ -616,10 +623,12 @@ partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (O
 
 /--
 Moves `file` into the cache's quarantine directory as `<name>.<n>`, with the least `n` not yet
-taken, so an earlier quarantined file is never replaced. Returns the new path, or `none` if
-`file` no longer exists (e.g., another process quarantined it first).
+taken, so an earlier quarantined file is never replaced, after rule 9's check (`linkCarryCheck`).
+Returns the new path, or `none` if `file` no longer exists (e.g., another process quarantined it
+first).
 -/
 public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : IO (Option FilePath) := do
+  linkCarryCheck "Cache.quarantine"
   IO.FS.createDirAll cache.quarantineDir
   quarantineAs cache.quarantineDir file name 0
 
@@ -674,6 +683,7 @@ Replaces the build output `file` with a hard link to the cache entry `entry`, wh
 as it is.
 -/
 def relinkToEntry (entry file : FilePath) (rights : IO.FileRight) : LogIO Unit := do
+  linkCarryCheck "relinkToEntry"
   let tmp := file.addExtension "relink"
   let relink : IO LinkMade := do
     removeFileIfExists tmp
@@ -723,9 +733,10 @@ def Cache.insertEntry
   (rights : IO.FileRight)
 : LogIO Bool := do
   let entry := cache.artifactDir / descr.relPath
+  if (← (file.isSameFile entry).toBaseIO) matches .ok true then
+    return true
+  linkCarryCheck "Cache.insertEntry"
   if (← entry.pathExists) then
-    if (← (file.isSameFile entry).toBaseIO) matches .ok true then
-      return true
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
@@ -800,6 +811,7 @@ public def Cache.saveArtifactIfMatches
   -- make the local file unwritable where possible to discourage users from
   -- writing to such paths as this can corrupt the cache if the file is hard linked
   let r := {read := true, write := false, execution := exe && !text}
+  linkCarryCheck "Cache.saveArtifactIfMatches"
   cacheIO <| setAccessRightsIfChanged file ⟨r, r, r⟩
   let cached ← cache.insertEntry descr file contents bytes text ⟨r, r, r⟩
   cacheIO do
@@ -999,6 +1011,8 @@ public def resolveArtifact
       if let some service := ws.findCacheService? serviceName.toString then
         let some scope := scope?
           | error s!"artifact with associated cache service but no scope"
+        -- The download, which writes into the cache's artifacts, and the mode change after it
+        linkCarryCheck "resolveArtifact"
         match sha256? with
         | some sha256s =>
           -- A mapping of the shared remote cache. Its artifacts are read only while
@@ -1119,6 +1133,7 @@ public def restoreArtifact
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
     return art.useLocalFile file
+  linkCarryCheck "restoreArtifact"
   if art.path != file && (← file.pathExists) then
     if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
       -- Link it to the entry, so that later builds take the identity path above, but only to an
@@ -1231,6 +1246,7 @@ public def buildArtifactUnlessUpToDate
         | return none
       let art := hit.arts
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
+        linkCarryCheck "buildArtifactUnlessUpToDate.fetchArt?"
         removeFileIfExists file
         writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := hit.remote?)
       if restore then
@@ -1355,6 +1371,7 @@ public def restoreServiceArtifact?
     | return none
   let some record := hit.remote? | return none
   unless (← savedTrace.replayCachedIfUpToDate inputHash) do
+    linkCarryCheck "restoreServiceArtifact?"
     removeFileIfExists file
     writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (remote? := record)
   return some (← restoreArtifact file hit.arts (record.executable recordExt), record)
