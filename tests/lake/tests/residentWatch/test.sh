@@ -1293,13 +1293,21 @@ case_gap() {
   lw gap 0
 }
 
-# A covered root removed: `watch: gap`, every module checked, as a fresh Lake builds them.
+# A covered root removed: `watch: gap`, every module checked, as a fresh Lake builds them. That build makes the root
+# again, and rule 10's walk adds its watches after the build's `exit` frame; once the watch is `on` again, an `.olean`
+# removed in that root names its module, which the next build restores as a fresh Lake does.
 case_rootGone() {
   enter plain
   warm --
   rm -rf .lake/build
   against_fresh --
   lw gap 0
+  walk_after_exit
+  wait_watch_on
+  rm "$(olean W.A)"
+  against_fresh --
+  lw on - -
+  wmod W.A dirty named
 }
 
 # A build directory removed and made again by another build, after the watch is `on`: at the next build's start the
