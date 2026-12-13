@@ -280,6 +280,8 @@ public structure BuildContext extends BuildConfig, Context where
   remoteReadStatus : IO.Ref RemoteReadStatus
   /-- Counts and state for the build-service end-of-build line (`lake: remote: …`, contract C5.1). -/
   remoteStats : IO.Ref RemoteStats
+  /-- The current producer generation's retrace memo, initialized by `Workspace.startBuild`. -/
+  modulePromotionScope? : Option (Std.Mutex (Option Dynamic)) := none
   /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.
