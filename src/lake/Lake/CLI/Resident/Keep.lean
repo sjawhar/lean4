@@ -1009,7 +1009,7 @@ public structure Build where
   /-- What the watch named since the last build's start, with the sources that the start's read named. -/
   named : Named := {}
   recs : BuildRecs
-  /-- The keys that a walk reached, by shard. -/
+  /-- The keys that a walk reached or a miss created, by shard. -/
   reached : Shards 64 (PersistentHashSet BuildKey)
   /-- Held for each walk, and for the drain before it and its drops from the store. -/
   walkLock : Std.Mutex Unit
@@ -1296,11 +1296,23 @@ def Kept.namedUnits (k : Kept) (owners : BaseIO (Std.HashMap String Nat)) (keys 
       if let some i := owners[(lexNorm p).toString]? then out := out.push i
   return out
 
-/-- Takes the kept keys `drop` out of the build's store, which records them as dropped. -/
+/-- `current` less each key of `keys` whose job in it is the one that `start` holds, with those keys. A key with another
+job stays: the build created it after a drain read it unreached, and the next fetch would create it again. -/
+public def eraseStartJobs (start current : BuildStore) (keys : Array BuildKey) : BuildStore × Array BuildKey :=
+  keys.foldl (init := (current, #[])) fun (s, erased) key =>
+    match s.get? key, start.get? key with
+    | some job, some kept =>
+      if sameTask job.toOpaque kept.toOpaque then (s.erase key, erased.push key) else (s, erased)
+    | _, _ => (s, erased)
+
+/-- Takes the kept keys `drop` out of the build's store (`eraseStartJobs`), in the one update of the store that a fetch
+inserts its job into, and records the keys that it took out as dropped. -/
 def Build.dropKeys (b : Build) (drop : Array BuildKey) : BaseIO Unit := do
   unless drop.isEmpty do
-    b.storeRef.modify fun s => drop.foldl (·.erase ·) s
-    b.dropped.modify fun s => drop.foldl (·.insert ·) s
+    let erased ← b.storeRef.modifyGet fun s =>
+      let (s, erased) := eraseStartJobs b.start s drop
+      (erased, s)
+    b.dropped.modify fun s => erased.foldl (·.insert ·) s
 
 /-- Takes out of the build's store the kept keys that it has not reached of the units `units` and of each unit above
 them, under the walk's lock (rule 6, "A write that the build itself makes"); gives the units of `units` that lost a
@@ -1529,8 +1541,9 @@ public def resetKeepHooks : BaseIO Unit := do
 /-- The hook at the build store of build `b` (`storeHook`). A hit of a kept key that the build has not reached drains
 the watch, takes out of the store the keys that the build has not reached of each unit that the drain names and of each
 unit above it, and, where the key is still in the store, walks from it (rule 6). A miss of a key that the store held at
-the build's start marks it reached, so that no later drain takes the created job out and no walk replays its kept
-records, and counts it where no drain took it out (`refetchedKeys`). -/
+the build's start marks it reached, so that no later drain selects it and no walk replays its kept records over the job
+that the build creates (a drain that selected it before leaves that job, `eraseStartJobs`), and counts it where no drain
+took it out (`refetchedKeys`). -/
 def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
   hit key ctx := do
     unless held b.start key do return
@@ -1871,7 +1884,7 @@ public def Reuse.summary (r : Reuse) (full := false) : BaseIO WatchLine := do
   let mut built : Std.HashSet BuildKey := {}
   for (key, job) in ← b.recs.jobs.atomically get do
     if ← madeOutput job then built := built.insert (unitKey key)
-  -- The units that a walk reached
+  -- The units of the keys that a walk reached or a miss created
   let mut reachedUnits : Std.HashSet BuildKey := {}
   for m in b.reached.shards.toArray do
     for key in (← m.atomically get).toList do reachedUnits := reachedUnits.insert (unitKey key)
