@@ -73,3 +73,19 @@ use_base_lake() {
     echo 'REFERENCE NOT RUN: the comparisons with the base Lake require RESTORE_BASE_LAKE or RESTORE_BASE_LAKE_ARCHIVE'
   fi
 }
+
+# wrap_base_lake: replaces BASE_LAKE, if set, with a script that runs it with its own libraries first. A test runs under
+# the tested Lake's `lake env`, whose LD_LIBRARY_PATH names this toolchain's Lake libraries, which the dynamic loader
+# takes before the base Lake's own (its RUNPATH).
+wrap_base_lake() {
+  [ -n "$BASE_LAKE" ] || return 0
+  local root
+  root=$(cd "$(dirname "$BASE_LAKE")/.." && pwd)
+  cat > "$W/base-lake" <<EOF
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="$root/lib:$root/lib/lean\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$BASE_LAKE" "\$@"
+EOF
+  chmod +x "$W/base-lake"
+  BASE_LAKE="$W/base-lake"
+}

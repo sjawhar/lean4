@@ -261,6 +261,14 @@ public def withCcIdentity
   return {job with task}
 
 /--
+The trace that `addCcTrace` mixes in for the C compiler `cc` run with `args` on a source of language
+`lang`, or why `cc` could not report its version and predefined macros.
+-/
+public def ccTrace (cc : FilePath) (args : Array String) (lang : String) :
+    BaseIO (Except String BuildTrace) := do
+  return (← IO.wait (← ccIdentityTask cc args lang)).map (BuildTrace.ofHash · s!"C compiler: {cc}")
+
+/--
 Mixes the identity of the C compiler `cc` into the current job's trace, for a compile of a source
 of language `lang` (see `ccLanguage`) with the arguments `args` (all of them but the input and
 output files). The identity covers the effect of `args` on the compiler's predefined macros (other
@@ -271,6 +279,6 @@ the compiler cannot report its version and predefined macros. The job should con
 identity on its thread.
 -/
 public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : JobM PUnit := do
-  match (← IO.wait (← ccIdentityTask cc args lang)) with
-  | .ok hash => addTrace <| .ofHash hash s!"C compiler: {cc}"
+  match ← ccTrace cc args lang with
+  | .ok trace => addTrace trace
   | .error e => error s!"failed to identify the C compiler: {e}"

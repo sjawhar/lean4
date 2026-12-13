@@ -5,29 +5,77 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 source "$HERE/../remoteExec/restore.sh"
+use_base_lake
+wrap_base_lake
 
-# A module of a library that precompiles its modules, restored from the shared Lake cache in service mode: the native
-# action that compiles its C file takes the restored `.c` by path, and the service gets no request for the module.
-# With the usage cutoff off and on.
+# A library that precompiles its modules, in service mode with the shared Lake cache set. With the modules' entries
+# alone in the cache, the native action that compiles a restored module's C file takes the restored `.c` by path, and
+# the service gets no request for the module. With the plain route's native entries in the cache too, Lake restores the
+# native outputs (the `.c.o`, the module's dynamic library and the library's shared library) under the plain route's
+# key, which names the client's C compiler, sends them to the service's actions by path, never records a native output
+# that the service built under that key, and never restores one that an older Lake recorded there. Each case runs with
+# the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`) and `RESTORE_CUTOFFS` the cutoffs.
 
-# The local build runs LAKE_REMOTE_EXEC_CC as the fake does, with only PATH=$LAKE_REMOTE_EXEC_PATH (as in
-# remoteExecUsagePrecompiled).
-LAKE_REMOTE_EXEC_CC=$(command -v cc)
-export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin
+# The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
+# PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
+CLIENT_CC=$(command -v cc)
+export LAKE_REMOTE_EXEC_CC=$CLIENT_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin
 if lld=$(command -v ld.lld); then
   LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):$LAKE_REMOTE_EXEC_PATH"
 fi
-printf '#!/bin/sh\nexec env -i PATH="$LAKE_REMOTE_EXEC_PATH" "$LAKE_REMOTE_EXEC_CC" "$@"\n' > "$W/cc"
+printf '#!/bin/sh\nexec env -i PATH="%s" "%s" "$@"\n' "$LAKE_REMOTE_EXEC_PATH" "$CLIENT_CC" > "$W/cc"
 chmod +x "$W/cc"
 export LEAN_CC="$W/cc"
 
+# write_service_cc FILE ACTIONS [LINE]: a compiler for the service whose native actions write other valid bytes than
+# the client's: the client's compiler, then the line LINE (by default `written by the service compiler`) after the end
+# of the output, which neither the linker nor the dynamic loader reads, since each finds the parts of an ELF file
+# through the offsets in its headers. ACTIONS `all` adds the line to every output; `links` only to a link's
+# (`-shared`), so that a compile writes the client's bytes.
+write_service_cc() {
+  local links= line=${3:-written by the service compiler}
+  if [ "$2" = links ]; then links=1; fi
+  cat > "$1" <<EOF
+#!/bin/sh
+out=
+prev=
+link=
+for arg in "\$@"; do
+  if [ "\$prev" = -o ]; then out=\$arg; fi
+  if [ "\$arg" = -shared ]; then link=1; fi
+  prev=\$arg
+done
+env -i PATH="$LAKE_REMOTE_EXEC_PATH" "$CLIENT_CC" "\$@" || exit
+if [ -n "\$out" ] && { [ -z "$links" ] || [ -n "\$link" ]; }; then
+  printf '$line\n' >> "\$out"
+fi
+EOF
+  chmod +x "$1"
+}
+SERVICE_CC="$W/service-cc"
+write_service_cc "$SERVICE_CC" all
+SERVICE_LINK_CC="$W/service-link-cc"
+write_service_cc "$SERVICE_LINK_CC" links
+# The service's compiler when an older Lake had it link P's dynamic library: other bytes than SERVICE_CC's link
+OLD_SERVICE_CC="$W/old-service-cc"
+write_service_cc "$OLD_SERVICE_CC" links 'written by an older service compiler'
+
+# A C compiler that cannot run
+NO_CC="$W/no-cc"
+: > "$NO_CC"
+
+# make_precompiled TREE [PACKAGE [own]]: P precompiles its modules and imports U, and T.B imports P. A case with a
+# package of its own has a scope of its own in the shared cache. With `own`, P's library also holds P.Own, which
+# imports P.
 make_precompiled() {
-  make_pkg "$1"
-  local syslib="$LAKE_REMOTE_EXEC_SYSROOT/lib"
+  make_pkg "$1" "${2:-cutoff}"
+  local syslib="$LAKE_REMOTE_EXEC_SYSROOT/lib" roots=
+  if [ "${3:-}" = own ]; then roots='roots = ["P", "P.Own"]'; fi
   cat >> "$1/lakefile.toml" <<TOML
 
 [[lean_lib]]
 name = "P"
+$roots
 precompileModules = true
 weakLinkArgs = ["-L", "$syslib"]
 
@@ -40,17 +88,70 @@ TOML
     > "$1/P.lean"
   printf 'import P\n/-! An importer that uses the precompiled module and its dependency. -/\ndef b : Nat := p + u\n' \
     > "$1/T/B.lean"
+  if [ "${3:-}" = own ]; then
+    mkdir -p "$1/P"
+    printf 'import P\n/-! An importer in the precompiled library itself. -/\ndef own : Nat := p + 1\n' > "$1/P/Own.lean"
+  fi
 }
 
-for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
-  export LAKE_USAGE_CUTOFF=$cutoff
-  s=c$cutoff
-  echo "# usage cutoff $cutoff"
+# The directory of the shared cache's mappings of the package PACKAGE.
+pkg_mappings() { echo "${MAPPINGS%/cutoff/in}/$1/in"; }
+
+# P's native outputs: the `.c.o` of its native compile, its dynamic library and its library's shared library.
+NATIVE_TARGETS=(+P:c.o.export +P:dynlib P:shared)
+
+# native_mapped PACKAGE: the shared cache holds the plain route's entry of each of P's native outputs.
+native_mapped() {
+  local targets="$W/mapped-$1"
+  "$PYTHON" "$RESTORE_CHECK" mapped "$(pkg_mappings "$1")" > "$targets"
+  match_pat '(^|/)\+?P:c\.o\.export$' "$targets"
+  match_pat '(^|/)\+?P:dynlib$' "$targets"
+  match_pat '(^|/)P:shared$' "$targets"
+}
+
+# natives TREE: each native artifact in TREE, with its permission bits and content hash.
+natives() { "$PYTHON" "$RESTORE_CHECK" natives "$1"; }
+
+# module_libs TREE: the paths in TREE's build directory of the modules' dynamic libraries.
+module_libs() { (cd "$1/.lake/build" && ls lib/lean/*."$SHARED_LIB_EXT"); }
+# library_libs TREE [LIBRARY]: those of the libraries' shared libraries, or of LIBRARY's alone.
+library_libs() { (cd "$1/.lake/build" && ls lib/*"${2:-}.$SHARED_LIB_EXT"); }
+
+# native_lines LABEL PACKAGE RESULT: the build's lines of P's, P.Own's and U's objects, P's dynamic library and P's and
+# U's libraries' shared libraries have RESULT.
+native_lines() {
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$1.jsonl" \
+    --expect "P:c.o.export|P.Own:c.o.export|U:c.o.export:kind=c,result=$3" \
+    --expect "P:dynlib|$2/P:shared|$2/U:shared:kind=shared,result=$3"
+}
+
+# same_requests REF LABEL: the build LABEL sent the fake service the requests of the build REF, and the lines of the two
+# builds' logs are the same.
+same_requests() {
+  test_cmd diff <(fake_methods "$1" | sort) <(fake_methods "$2" | sort)
+  test_cmd diff <(sort "$W/$1.requests.actions") <(sort "$W/$2.requests.actions")
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$2.jsonl" --modules U,P,P.Own,T.B --unique \
+    --same-as "$W/$1.jsonl:kind,target,result,action,outputs,exitCode,code"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$1.jsonl" --modules U,P,P.Own,T.B --unique \
+    --same-as "$W/$2.jsonl:kind,target,result,action,outputs,exitCode,code"
+}
+
+# same_native_keys REF LABEL: each native output of the build LABEL has the key of the build REF in the tree's trace,
+# the Lake cache and the outputs file of `lake build -o`.
+same_native_keys() {
+  test_cmd diff <("$PYTHON" "$RESTORE_CHECK" keys "$W/$1" "$W/$1.cache" "$W/$1.outputs") \
+    <("$PYTHON" "$RESTORE_CHECK" keys "$W/$2" "$W/$2.cache" "$W/$2.outputs")
+}
+
+# (6) The shared cache holds the modules' entries and none of their native outputs: the native actions run on the
+# service, the one that compiles P's C file takes the restored `.c` by path, and the service gets no request for P or U.
+case_module_only() {
   make_precompiled "$W/push-$s"
   push_build "push-$s" "$W/push-$s" P
   for mod in P U; do
     test_exp -f "$(mapping_of "$W/push-$s" "$mod")"
   done
+  restore_check drop "$MAPPINGS" :
   make_precompiled "$W/restore-$s"
   restore_build "restore-$s" "restore-$s" "$W/restore-$s" T.B:elabArts
   line_result "restore-$s" P bucket
@@ -63,4 +164,284 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     restore_check by-path "$W/restore-$s.requests" "$mod:c.o.export" "$W/restore-$s" "$W/push-$s" "$mod"
   done
   restore_check by-path "$W/restore-$s.requests" T.B "$W/restore-$s" "$W/push-$s" P
+}
+
+# (8) The plain route pushes P's native outputs. A service-mode build of them from a fresh tree restores each one with
+# the content hash, name and mode that the plain route gave it, and the service gets no request. A second build on the
+# same tree replays them, with no request.
+case_native_hit() {
+  local pkg=hit$cutoff push="$W/hit-push-$s" tree="$W/hit-$s"
+  make_precompiled "$push" "$pkg" own
+  push_build "hit-push-$s" "$push" "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  make_precompiled "$tree" "$pkg" own
+  restore_build "hit-$s" "hit-$s" "$tree" "${NATIVE_TARGETS[@]}"
+  hello_only "hit-$s"
+  native_lines "hit-$s" "$pkg" bucket
+  test_cmd diff <(natives "$push") <(natives "$tree")
+  restore_build "hit-again-$s" "hit-$s" "$tree" "${NATIVE_TARGETS[@]}"
+  hello_only "hit-again-$s"
+  native_lines "hit-again-$s" "$pkg" local-cache
+  test_cmd diff <(natives "$push") <(natives "$tree")
+}
+
+# (8) The service's native actions write other valid bytes than the client's compiler. P's native outputs, restored
+# from the plain route's entries, keep the plain route's bytes, so B's input hash is the plain route's, and B, which the
+# cache holds too, is restored and not sent. An importer that the cache does not hold takes the restored library by
+# path, and the service gets no request for P's native outputs: P.Own, of P's own library, loads P's dynamic library,
+# and T.B, of another library, loads P's library's shared library.
+case_native_bytes() {
+  local pkg=bytes$cutoff push="$W/bytes-push-$s" tree own_libs lib_libs
+  make_precompiled "$push" "$pkg" own
+  push_build "bytes-push-$s" "$push" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  test_exp -f "$(pkg_mappings "$pkg")/$(dep_hash "$push/$OUT/B.trace").json"
+  own_libs=$(module_libs "$push")
+  lib_libs=$(library_libs "$push")
+
+  tree="$W/bytes-$s"
+  make_precompiled "$tree" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-$s" "bytes-$s" "$tree" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  hello_only "bytes-$s"
+  line_result "bytes-$s" T.B bucket
+  native_lines "bytes-$s" "$pkg" bucket
+  test_exp "$(dep_hash "$tree/$OUT/B.trace")" = "$(dep_hash "$push/$OUT/B.trace")"
+  test_cmd diff <(natives "$push") <(natives "$tree")
+
+  tree="$W/bytes-own-$s"
+  make_precompiled "$tree" "$pkg" own
+  printf '\ndef ownEdited : Nat := 0\n' >> "$tree/P/Own.lean"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-own-$s" "bytes-own-$s" "$tree" P.Own:elabArts
+  test_cmd_eq P.Own run_targets "bytes-own-$s"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/bytes-own-$s.jsonl" \
+    --expect 'P:c.o.export|U:c.o.export:kind=c,result=bucket' \
+    --expect "P:dynlib|$pkg/U:shared:kind=shared,result=bucket"
+  restore_check untouched "$W/bytes-own-$s.requests" "$tree" P U
+  restore_check native-by-path "$W/bytes-own-$s.requests" P.Own "$tree" "$push" $own_libs
+
+  tree="$W/bytes-cross-$s"
+  make_precompiled "$tree" "$pkg" own
+  printf '\ndef crossEdited : Nat := 0\n' >> "$tree/T/B.lean"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-cross-$s" "bytes-cross-$s" "$tree" T.B:elabArts
+  test_cmd_eq T.B run_targets "bytes-cross-$s"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/bytes-cross-$s.jsonl" \
+    --expect 'P:c.o.export|P.Own:c.o.export|U:c.o.export:kind=c,result=bucket' \
+    --expect "$pkg/P:shared|$pkg/U:shared:kind=shared,result=bucket"
+  restore_check untouched "$W/bytes-cross-$s.requests" "$tree" P P.Own U
+  restore_check by-path "$W/bytes-cross-$s.requests" T.B "$tree" "$push" P
+  restore_check native-by-path "$W/bytes-cross-$s.requests" T.B "$tree" "$push" $lib_libs
+}
+
+# (8) The shared cache holds the modules' entries and none of P's native outputs, and the service's native actions
+# write other bytes than the client's compiler. The service builds the native outputs, B's request takes the service's
+# libraries, and Lake records each native output under one key of service mode, never the plain route's: the tree's
+# trace, the Lake cache and the outputs file of `lake build -o` all name that key. A second build on the same tree, and
+# one on a fresh tree with the same Lake cache, send no request for them. A later plain-route build on the tree gives
+# them the bytes of the client's compiler.
+case_native_miss() {
+  local pkg=miss$cutoff push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
+  make_precompiled "$push" "$pkg" own
+  push_build "miss-push-$s" "$push" "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  restore_check drop "$(pkg_mappings "$pkg")" :
+  lib_libs=$(library_libs "$push")
+  make_precompiled "$tree" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-$s" "miss-$s" "$tree" -o "$W/miss-$s.outputs" \
+    T.B:elabArts "${NATIVE_TARGETS[@]}"
+  line_result "miss-$s" P bucket
+  line_result "miss-$s" U bucket
+  native_lines "miss-$s" "$pkg" executed
+  restore_check native-by-digest "$W/miss-$s.requests" T.B "$tree" $lib_libs
+  restore_check differ "$tree" "$push"
+  restore_check recorded "$tree" "$push" "$W/miss-$s.cache" "$W/miss-$s.outputs"
+
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-again-$s" "miss-$s" "$tree" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  hello_only "miss-again-$s"
+  native_lines "miss-again-$s" "$pkg" local-cache
+  make_precompiled "$fresh" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-fresh-$s" "miss-$s" "$fresh" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  restore_check no-native "$W/miss-fresh-$s.requests"
+  native_lines "miss-fresh-$s" "$pkg" local-cache
+
+  LAKE_CACHE_DIR="$W/miss-$s.cache" LAKE_REMOTE_CACHE=ok build_at "miss-plain-$s" "$tree" "${NATIVE_TARGETS[@]}"
+  test_cmd diff <(natives "$push") <(natives "$tree")
+}
+
+# partial_link PUSH PACKAGE NAME CC PATTERN BUILD_TARGET RUNS OBJECTS REL...: a run of case_native_partial. The shared
+# cache lacks the mappings whose targets PATTERN finds, and the service's compiler is CC. RUNS are the build's `run`
+# requests, one per line, the last of them the link, whose objects are OBJECTS (paths in the build directory, one word
+# each). Each REL, the library first, is recorded under service mode's key alone.
+partial_link() {
+  local push=$1 pkg=$2 name=$3 cc=$4 pattern=$5 target=$6 runs=$7 objects=$8
+  shift 8
+  local dir label="part-$name-$s" tree="$W/part-$name-$s" link=${runs##*$'\n'} obj mod object_targets=
+  for obj in $objects; do
+    mod=${obj#ir/}
+    mod=${mod%.c.o.export}
+    object_targets+="${object_targets:+|}${mod//\//.}:c.o.export"
+  done
+  dir=$(pkg_mappings "$pkg")
+  cp -a "$dir" "$W/$label.mappings"
+  test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" "$pattern")"
+  make_precompiled "$tree" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$cc restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" "$target"
+  test_cmd_eq "$runs" run_targets "$label"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" \
+    --expect 'U:c.o.export:kind=c,result=bucket' --expect "$pkg/U:shared:kind=shared,result=bucket" \
+    --expect "${runs//$'\n'/|}:result=executed"
+  if [ "$runs" = "$link" ]; then
+    # The link takes the restored objects, and every object, by path
+    line_kind_result "$label" "$object_targets" c bucket
+    restore_check native-by-path "$W/$label.requests" "$link" "$tree" "$push" $objects
+  else
+    restore_check same "$tree" "$push" $objects
+  fi
+  restore_check recorded "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$@"
+  LAKE_REMOTE_EXEC_CC=$cc restore_build "$label-again" "$label" "$tree" -o "$W/$label-again.outputs" "$target"
+  hello_only "$label-again"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label-again.jsonl" \
+    --expect "P:c.o.export|U:c.o.export:kind=c,result=local-cache" \
+    --expect "$pkg/U:shared|$link:kind=shared,result=local-cache"
+  restore_check recorded "$tree" "$push" "$W/$label.cache" "$W/$label-again.outputs" "$@"
+  LAKE_CACHE_DIR="$W/$label.cache" LAKE_REMOTE_CACHE=ok build_at "$label-plain" "$tree" "${NATIVE_TARGETS[@]}"
+  test_cmd diff <(natives "$push") <(natives "$tree")
+  rm -rf "$dir"
+  cp -a "$W/$label.mappings" "$dir"
+}
+
+# line_kind_result LABEL TARGET KIND RESULT: TARGET's line in the build's LAKE_REMOTE_EXEC_LOG has KIND and RESULT.
+line_kind_result() {
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$1.jsonl" --expect "$2:kind=$3,result=$4"
+}
+
+# old_link PUSH PACKAGE DYNLIB: the run `old` of case_native_partial, for P's dynamic library DYNLIB. Its seed is the
+# entry that an older Lake wrote when the service linked DYNLIB from inputs with the plain route's bytes: that Lake's key
+# of a native output of service mode had no marker, so it was the plain route's key of the link. Here the service links
+# DYNLIB with OLD_SERVICE_CC from P's restored object, and Lake writes that entry under service mode's key; the seed is
+# the same mapping file, with its artifact, under the plain route's key alone, in a Lake cache of its own. (a) With the
+# shared cache's entry of DYNLIB, a build restores that entry; (b) without it, the service builds DYNLIB, which Lake
+# records under service mode's key alone. Neither tree gets the seed's bytes.
+old_link() {
+  local push=$1 pkg=$2 dynlib=$3
+  local dir seed="part-old-seed-$s" plain key mapping label tree
+  local -a found
+  dir=$(pkg_mappings "$pkg")
+  cp -a "$dir" "$W/$seed.mappings"
+  test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+  make_precompiled "$W/$seed" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$OLD_SERVICE_CC restore_build "$seed" "$seed" "$W/$seed" -o "$W/$seed.outputs" +P:dynlib
+  test_cmd_eq P:dynlib run_targets "$seed"
+  restore_check recorded "$W/$seed" "$push" "$W/$seed.cache" "$W/$seed.outputs" "$dynlib"
+  restore_check differ "$W/$seed" "$push" "$dynlib"
+  plain=$(dep_hash "$push/.lake/build/$dynlib.trace")
+  key=$(dep_hash "$W/$seed/.lake/build/$dynlib.trace")
+  found=("$W/$seed.cache"/outputs/*/"$key.json")
+  test_exp "${#found[@]}" = 1
+  mapping=${found[0]}
+  test_exp -f "$mapping"
+  rm -rf "$dir"
+  cp -a "$W/$seed.mappings" "$dir"
+
+  label="part-old-hit-$s" tree="$W/part-old-hit-$s"
+  restore_check seed "$mapping" "$W/$seed/.lake/build/$dynlib" "$W/$label.cache" "$plain"
+  make_precompiled "$tree" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "$label" "$label" "$tree" +P:dynlib
+  hello_only "$label"
+  line_kind_result "$label" P:dynlib shared bucket
+  restore_check same "$tree" "$push" "$dynlib"
+  restore_check differ "$tree" "$W/$seed" "$dynlib"
+  restore_check mark "$tree/.lake/build/$dynlib.trace"
+
+  label="part-old-miss-$s" tree="$W/part-old-miss-$s"
+  test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+  restore_check seed "$mapping" "$W/$seed/.lake/build/$dynlib" "$W/$label.cache" "$plain"
+  make_precompiled "$tree" "$pkg" own
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
+  test_cmd_eq P:dynlib run_targets "$label"
+  line_kind_result "$label" P:dynlib shared executed
+  restore_check recorded --seed "$mapping" "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
+  restore_check differ "$tree" "$W/$seed" "$dynlib"
+  rm -rf "$dir"
+  cp -a "$W/$seed.mappings" "$dir"
+}
+
+# (8) The service builds a library of P that the shared cache lacks: P's dynamic library, with P's object restored
+# (`dynlib`); P's library's shared library, with every object of that library (P's and P.Own's) restored (`shared`);
+# and P's dynamic library, with P's object built by a service whose compile writes the client's bytes and whose link
+# writes other bytes (`equal`). P's library holds P.Own so that the plain keys of its two libraries differ (with P alone,
+# both link the same object with the same libraries and arguments, and so share one entry). In each run Lake records the
+# service's library under service mode's key alone, never under the plain route's key of the link: the tree's trace,
+# the Lake cache and the outputs file of `lake build -o` name one key. A second build on the same tree replays it with no
+# request, and a later plain-route build on the tree and Lake cache does not take it: it gets the bytes of the client's
+# compiler. In the run `old` (`old_link`), the Lake cache holds the entry that an older Lake wrote for P's dynamic
+# library, which the service linked, under the plain route's key with the service's record: Lake does not restore it,
+# but restores the shared cache's entry of the library, or else has the service build the library.
+# `RESTORE_PARTIAL_RUNS` selects runs.
+case_native_partial() {
+  local pkg=part$cutoff push="$W/part-push-$s" dynlib shared part
+  make_precompiled "$push" "$pkg" own
+  push_build "part-push-$s" "$push" "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  dynlib=$(module_libs "$push")
+  shared=$(library_libs "$push" P)
+  for part in ${RESTORE_PARTIAL_RUNS:-dynlib shared equal old}; do
+    case $part in
+      dynlib)
+        partial_link "$push" "$pkg" dynlib "$SERVICE_CC" '(^|/)\+?P:dynlib$' +P:dynlib P:dynlib ir/P.c.o.export \
+          "$dynlib" ;;
+      shared)
+        partial_link "$push" "$pkg" shared "$SERVICE_CC" '(^|/)P:shared$' P:shared "$pkg/P:shared" \
+          'ir/P.c.o.export ir/P/Own.c.o.export' "$shared" ;;
+      equal)
+        partial_link "$push" "$pkg" equal "$SERVICE_LINK_CC" '(^|/)\+?P:(c\.o\.export|dynlib)$' +P:dynlib \
+          $'P:c.o.export\nP:dynlib' ir/P.c.o.export "$dynlib" ir/P.c.o.export ;;
+      old)
+        old_link "$push" "$pkg" "$dynlib" ;;
+      *)
+        echo "FAILURE: no partial run $part" >&2
+        return 1 ;;
+    esac
+  done
+}
+
+# (4) A LEAN_CC that cannot run. Without LAKE_REMOTE_CACHE, service mode does not use it: the requests, the results and
+# the keys of the native outputs equal those with the client's compiler, and those of the base Lake. With
+# LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs, and the requests and
+# results equal those with no native entry in the shared cache.
+case_native_unrunnable() {
+  local pkg=cc$cutoff label
+  for label in "cc-ref-$s" "cc-unset-$s"; do
+    make_precompiled "$W/$label" "$pkg" own
+  done
+  LAKE_CACHE_DIR="$W/cc-ref-$s.cache" FAKE_CAS="$W/cc-ref-$s.cas" \
+    remote_build "cc-ref-$s" "$W/cc-ref-$s" -o "$W/cc-ref-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-unset-$s.cache" FAKE_CAS="$W/cc-unset-$s.cas" \
+    remote_build "cc-unset-$s" "$W/cc-unset-$s" -o "$W/cc-unset-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  same_requests "cc-ref-$s" "cc-unset-$s"
+  same_native_keys "cc-ref-$s" "cc-unset-$s"
+  if [ -n "$BASE_LAKE" ]; then
+    make_precompiled "$W/cc-base-$s" "$pkg" own
+    LAKE="$BASE_LAKE" LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-base-$s.cache" FAKE_CAS="$W/cc-base-$s.cas" \
+      remote_build "cc-base-$s" "$W/cc-base-$s" -o "$W/cc-base-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
+    same_requests "cc-base-$s" "cc-unset-$s"
+    same_native_keys "cc-base-$s" "cc-unset-$s"
+  fi
+
+  make_precompiled "$W/cc-push-$s" "$pkg" own
+  push_build "cc-push-$s" "$W/cc-push-$s" "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  make_precompiled "$W/cc-miss-$s" "$pkg" own
+  LEAN_CC=$NO_CC restore_build "cc-miss-$s" "cc-miss-$s" "$W/cc-miss-$s" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  restore_check drop "$(pkg_mappings "$pkg")" :
+  make_precompiled "$W/cc-none-$s" "$pkg" own
+  restore_build "cc-none-$s" "cc-none-$s" "$W/cc-none-$s" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  same_requests "cc-none-$s" "cc-miss-$s"
+}
+
+for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
+  export LAKE_USAGE_CUTOFF=$cutoff
+  s=c$cutoff
+  echo "# usage cutoff $cutoff"
+  run_cases case_module_only case_native_hit case_native_bytes case_native_miss case_native_partial \
+    case_native_unrunnable
 done

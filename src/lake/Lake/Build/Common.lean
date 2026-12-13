@@ -1315,6 +1315,34 @@ public def SavedTrace.fileUpToDate (self : SavedTrace) (inputHash : Hash) (file 
 
 /--
 **For internal use only.**
+Restores `file`, a native artifact of service mode, under `inputHash`, the plain route's key of the artifact, as
+`buildArtifactUnlessUpToDate` restores it with `restore := true` (`getArtifacts?`): from the cache entry that a saved
+trace up to date with that key names, else from the local mapping, or else from the shared remote cache, with that
+route's checks. The plain route records no service record, so an entry with one is the service's output: Lake then
+reads the shared remote cache alone (`localRead := false`), and a shared entry with one too is a miss. A trace that is
+not up to date, or has a service record, is written again, with the shared-cache mark (`BuildMetadata.fromRemoteCache`)
+when the mapping came from the shared remote cache. Returns the artifact and whether its mapping came from the shared
+remote cache.
+-/
+public def restorePlainNative?
+  (pkg : Package) (inputHash : Hash) (savedTrace : SavedTrace) (file traceFile : FilePath)
+: JobM (Option (Artifact × Bool)) := do
+  unless (← pkg.isArtifactCacheReadable) do return none
+  let target ← currentRemoteCacheTarget
+  let some (hit : CacheHit (XArtifact false)) ← getArtifacts? inputHash savedTrace pkg target none
+    | return none
+  let some hit ← if hit.remote?.isNone then pure (some hit) else
+      getArtifactsUsingCache? (α := XArtifact false) inputHash pkg target none (localRead := false)
+    | return none
+  if hit.remote?.isSome then return none
+  let replayed ← if savedTrace.remote?.isNone then savedTrace.replayCachedIfUpToDate inputHash else pure false
+  unless replayed do
+    removeFileIfExists file
+    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
+  return some (← restoreArtifact file hit.arts, hit.fromRemoteCache)
+
+/--
+**For internal use only.**
 Restores the artifact of `inputHash` from the Lake cache to `file`, whose trace file is `traceFile` (`getArtifacts?`,
 without the shared remote cache) if the saved trace or the cache entry that names it has a service record, with the
 executable bit that the record gives its output `recordExt`, and writes the trace as `buildArtifactUnlessUpToDate`
