@@ -1720,6 +1720,8 @@ Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the
 public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addLeanTrace
   addPlatformTrace -- shared libraries are platform-dependent artifacts
+  if let key :: _ ← getCallStack then
+    addPureTrace key.toString "native library target"
 
 /--
 **For internal use only.**
