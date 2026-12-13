@@ -1059,9 +1059,10 @@ with no record that goes to the service in its own job is not promoted here (`Na
 `Module.fetchRemote`). A service action whose request promoted inputs (its own, or those of a promotion's request)
 writes its trace, and its Lake cache entry and its `-o` entry where it writes them, under the hash of its inputs after
 the promotion, which the next build computes from the files (`Module.retrace`, `NativeAction.retrace`). Another job of
-the build that took the hash of an output before its promotion keeps that hash. A checked restore from the shared cache
-(`LAKE_REMOTE_CACHE`), a module or a native output, has no service record and is never promoted: a service action takes
-it by path (`Module.serviceFor`, `nativeServiceOutput`, `NativeAction.serviceInputs`).
+the build that took the hash of an output before its promotion keeps that hash. A checked restore (`LAKE_REMOTE_CACHE`:
+a module from the shared cache, or a native output under the plain route's key) has no service record and is never
+promoted: a service action takes it by path (`Module.serviceFor`, `nativeServiceOutput`), and a link that takes one takes
+each of its objects by path, the others promoted first (`NativeAction.serviceInputs`).
 
 With the usage cutoff on, a module promotion records usage just as a module's own service compile
 does. If it takes the source by path, Lake uses the outputs only in this build and does not leave a
@@ -1440,8 +1441,8 @@ partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
 and a link's objects by their output on the service (`NativeArtifact.serviceOutput`), each promoted first if it has no
-record; a link that takes a checked restore, which has no output on the service, takes each of its objects by path,
-with no promotion.
+record; a link that takes a checked restore, which has no output on the service, takes each of its objects by path, the
+others promoted first, so that no promotion writes a file that the request reads.
 -/
 public partial def NativeAction.serviceInputs (act : NativeAction) (s : RemoteSession) :
     JobM (Except PromotionError NativeRequestInputs) := do
@@ -1451,19 +1452,19 @@ public partial def NativeAction.serviceInputs (act : NativeAction) (s : RemoteSe
     -- waits for any running promotion of the module (`promoteOnce`)
     return (← promote s).map fun promoted? => .source ((promoted?.map (·.path)).getD file) rel
   | .objects files _ =>
-    let mut arts := #[]
+    let mut objs : Array (String × Option RemoteExec.RecordOutput × FilePath) := #[]
     for file in files do
       let some a ← nativeArtifact? file
         | return .error (.failed s!"{act.target}: the object {file} is no native artifact of this build")
-      arts := arts.push (a, file)
-    if arts.any (·.1.restored) then
-      return .ok (.objectsByPath (arts.map fun (a, file) => (a.action.rel, file)))
-    let mut objs := #[]
-    for (a, file) in arts do
+      if a.restored then
+        objs := objs.push (a.action.rel, none, file)
+        continue
       match ← a.serviceOutput s with
-      | .ok o => objs := objs.push (a.action.rel, o, file)
+      | .ok o => objs := objs.push (a.action.rel, some o, file)
       | .error e => return .error e
-    return .ok (.objects objs)
+    return .ok <| match objs.mapM fun (rel, o?, file) => o?.map (rel, ·, file) with
+      | some objs => .objects objs
+      | none => .objectsByPath (objs.map fun (rel, _, file) => (rel, file))
 
 /-- The `run` request of a native action with its inputs (`NativeAction.serviceInputs`, `NativeAction.request`), and
 each input that it takes by digest with its local path. It fails when one of its names in the input root is absolute
@@ -1760,7 +1761,7 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
 
 /--
 Builds the native artifact of `act` in service mode (contract C3.1) as `buildArtifactUnlessUpToDate` builds it with
-`build` (as `NativeKind.cacheExt` in the Lake cache), with the job's trace, the service marker (below) and the timeout
+`build` (as `NativeKind.cacheExt` in the Lake cache), with the job's trace, any service marker (below) and the timeout
 rule (`RemoteSession.mixTimeout`). The artifact is up to date when its trace has the job's input hash and describes
 the file (`SavedTrace.fileUpToDate`): the job replays it (`replayServiceArtifact`) with the trace's service record. A
 file that a local build made has no record: while the build does not use the service (`buildUsesService`: under
