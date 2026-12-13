@@ -4,12 +4,14 @@ import Lean
 import Lake.CLI.Resident.State
 
 /-!
-LINUX-2856, the watch's inventories ("The four lists"): `buildConfig` classes each field of
-`Lake.BuildConfig`, `perBuildTables` classes each per-build table, `keepRows` holds
-`Lake.Resident.keepRows` to the functions of Lake's built-in facets, `hardLinks` finds each hard
-link that Lake makes outside `Lake.hardLinkRecorded`, and `carryTriggers` finds each change of a name
-in a directory that does not wait on rule 9's check. `lean --run Tables.lean <case>` prints one
-`FAIL:` line for each failure of the case and exits 1 where there is one.
+LINUX-2856, the watch's inventories ("The four lists") and rule 10's: `state` and `perBuildTables` class each global
+that rule 10's walk or background check reads or writes, `buildConfig` classes each field of `Lake.BuildConfig`,
+`perBuildTables` classes each per-build table, `keepRows` holds `Lake.Resident.keepRows` to the functions of Lake's
+built-in facets and to the traces of a fixture build's jobs, `hardLinks` finds each hard link that Lake makes outside
+`Lake.hardLinkRecorded`, `carryTriggers` finds each change of a name in a directory that does not wait on rule 9's
+check, and `checkOnly` finds each site that writes a file, spawns a process or calls the build service outside
+check-only mode. `lean --run Tables.lean <case>` prints one `FAIL:` line for each failure of the case and exits 1 where
+there is one.
 -/
 
 public section
@@ -36,11 +38,14 @@ table of no rows, so that each member it would class fails:
   reuse; `fallback` where a kept result reads it, so that a change is the fallback `options`) or
   `neverKept (readers : Array Name) (why : String)` (its readers, by facet name, are never kept).
 - `Lake.Resident.keepRows : Array r`, one row for each built-in facet, where `r` has the fields
-  `facet : Name`, `never? : Option String` (the reason rule 5 never keeps the facet's keys) and
+  `facet : Name`, `memoize : Bool`, `never? : Option String` (the reason rule 5 never keeps the facet's keys),
   `names : Array Name`: the declarations that the facet's function uses, through the Lake
   definitions it calls, to fetch (facet accessors, `fetchIn`, `fetchTargetJob`), to read the
   configuration (each field of a target's configuration, the target-holding ones among them) and to
-  register a job (`Lake.withRegisterJob`).
+  register a job (`Lake.withRegisterJob`); and `compare : c`, how rule 10's check compares a rerun of a kept key with
+  the kept job, `c` being `trace` (by its trace) or `result (fn : Name)` (the job carries no trace: by `fn`, a
+  declaration that `Keep.lean` uses, on the two results, as a library's `modules` compares its modules by name and in
+  order).
 - `Lake.Resident.writeSites : Array (Name × c)`, one row for each Lake definition that changes a
   name in a directory before rule 9's check (by its name, as `carryTriggers` reads it), `c` being
   `afterTrigger (why : String)` (it runs only after a trigger in each of its callers, so that each
@@ -48,6 +53,16 @@ table of no rows, so that each member it would class fails:
   changes no name that the link record stamps: only `links/` and its lock, a log, `$TMPDIR`, or none,
   as a spawn of `git` that only reads) or `outsideBuild (why : String)` (it runs outside a build and a
   linking `lake cache` command).
+- `Lake.Resident.backgroundGlobals : Array (Name × c)`, one row for each global (a row of `processState` by its name,
+  or a field of `Lake.BuildContext` as `Lake.BuildContext.<field>`) that rule 10's walk or check reads or writes, `c`
+  being `own (why : String)` (a value of the walk's or the check's own, which no build reads: a field of the check's
+  own build context), `unset (why : String)` (a hook that is unset while they run, as each of rule 6's),
+  `guarded (why : String)` (only a site that check-only mode stops writes it), `reset (why : String)` (a `reset` row
+  that the check writes and that `resetProcessState` resets before the next build) or `shared (why : String)` (a build,
+  the timer or a status reply also reads or writes it, through no lock that they wait on).
+- `Lake.Resident.checkOnlySites : Array (Name × c)`, one row for each Lake definition that writes a file, spawns a
+  process or calls the build service and does not use check-only mode's flag, `c` being `unreachable (why : String)`
+  (no run of rule 10's check reaches it).
 -/
 
 private def scanned : Array Lean.Import :=
@@ -145,11 +160,22 @@ private def classRows (decl : Name) : MetaM (Option (Array (Name × Cls))) := do
     rows := rows.push (← nameOf pair[0]!, { word := lastString c, fields })
   return some rows
 
+/-- The projection `e.field`; `none` where the structure of `e` has no such field. -/
+private def projection? (e : Expr) (field : Name) : MetaM (Option Expr) := do
+  try
+    let p ← mkProjection e field
+    return some p
+  catch _ =>
+    return none
+
 /-- A row of `Lake.Resident.keepRows`, as this script reads it. -/
 private structure Row where
   facet : Name
+  memoize : Bool
   never? : Option String
   names : Array Name
+  /-- Its comparison of a rerun's result with the kept job's; `none` where the row has no field `compare`. -/
+  compare? : Option Cls
 
 private def keepRowsOf (env : Environment) : IO (Option (Array Row)) :=
   runMeta env do
@@ -157,9 +183,16 @@ private def keepRowsOf (env : Environment) : IO (Option (Array Row)) :=
     let mut rows : Array Row := #[]
     for e in ← arrayElems (mkConst `Lake.Resident.keepRows) do
       let facet ← nameOf (← mkProjection e `facet)
+      let memoize ← boolOf (← mkProjection e `memoize)
       let never ← optTextOf (← mkProjection e `never?)
       let names ← namesOf (← mkProjection e `names)
-      rows := rows.push { facet, never? := never, names }
+      let proj? ← projection? e `compare
+      let compare? ← match proj? with
+        | some p => do
+          let (c, fields) ← ctorView p
+          pure (some ({ word := lastString c, fields } : Cls))
+        | none => pure none
+      rows := rows.push { facet, memoize, never? := never, names, compare? }
     return some rows
 
 /--
@@ -212,6 +245,174 @@ private def buildConfig (env : Environment) (fails : Fails) : IO Unit := do
     if let some (_, cls) := rows.find? (·.1 == field) then
       failIf fails (cls.word != word) s!"buildConfig: {field} must be {word}, not {cls.word}"
   sameNames fails "buildConfig" actual (rows.map (·.1)) "has no class"
+
+/-! ## The built-in facets, and what rule 10's walk and check reach -/
+
+private def initConfigs : Array Name :=
+  #[`Lake.Module.initFacetConfigs, `Lake.LeanLib.initFacetConfigs, `Lake.Package.initFacetConfigs,
+    `Lake.LeanExe.initFacetConfigs, `Lake.ExternLib.initFacetConfigs, `Lake.InputFile.initFacetConfigs,
+    `Lake.InputDir.initFacetConfigs]
+
+/-- The facet and configuration arguments of each `insert facet config` in a term (`DNameMap.insert`). -/
+private partial def insertPairs (e : Expr) (acc : Array (Expr × Expr)) : Array (Expr × Expr) :=
+  match e with
+  | .app .. =>
+    let args := e.getAppArgs
+    let acc := match e.getAppFn, args.pop.back?, args.back? with
+      | .const (.str _ "insert") _, some facet, some config => acc.push (facet, config)
+      | _, _, _ => acc
+    args.foldl (fun acc a => insertPairs a acc) (insertPairs e.getAppFn acc)
+  | .lam _ t b _ | .forallE _ t b _ => insertPairs b (insertPairs t acc)
+  | .letE _ t v b _ => insertPairs b (insertPairs v (insertPairs t acc))
+  | .mdata _ b | .proj _ _ b => insertPairs b acc
+  | _ => acc
+
+/-- Each built-in facet, by its name, with its configuration, as each of `initConfigs` inserts it. -/
+private def builtinFacets (env : Environment) (fails : Fails) (label : String) : IO (Array (Name × Name)) := do
+  let mut facets : Array (Name × Name) := #[]
+  for init in initConfigs do
+    match env.find? init with
+    | none => fails.modify (·.push s!"{label}: {init} is missing")
+    | some info =>
+      let pairs := insertPairs (info.value? (allowOpaque := true) |>.getD (.bvar 0)) #[]
+      failIf fails pairs.isEmpty s!"{label}: the scan of {init} found no facet"
+      for pair in pairs do
+        match pair with
+        | (.const facetConst _, .const config _) =>
+          facets := facets.push (← runMeta env (nameOf (mkConst facetConst)), config)
+        | (facet, config) =>
+          fails.modify (·.push s!"{label}: {init} inserts {facet} ↦ {config}, which this scan cannot read")
+  return facets
+
+private def facetCores : Array Name :=
+  #[`Lake.Module.facetCore, `Lake.Package.facetCore, `Lake.LeanLib.facetCore, `Lake.LeanExe.facetCore,
+    `Lake.ExternLib.facetCore, `Lake.InputFile.facetCore, `Lake.InputDir.facetCore]
+
+/-- A facet accessor: an `abbrev` (or a facet's `fetch`) whose body is a facet's `facetCore` (`Build/Infos.lean`). -/
+private def facetAccessor (env : Environment) (c : Name) : Bool := Id.run do
+  let some (.defnInfo d) := env.find? c | return false
+  unless (d.hints matches .abbrev) || lastString c == "fetch" do return false
+  return d.value.getUsedConstants.any (facetCores.contains ·)
+
+/-
+Rule 10 ("The lock", "The background check"): `state` and `perBuildTables` class each global that the walk or the check
+reads or writes (`Lake.Resident.backgroundGlobals`). The check runs the function of each key that the newest keep kept,
+in a build context of its own, its fetches of other keys served from the kept store, and a facet with
+`memoize := false` runs where a kept key fetches it: so it reads or writes each global that the configuration of a
+facet that is not never kept uses, through the Lake definitions it calls, but not through a fetch of another key (a
+facet accessor, `fetchIn`, `fetchTargetJob`, another facet's configuration). The walk is rule 2's (`Watch.setup`), with
+the placement of the events that it reads before the publish (`WatchState.onEvent`), by their names at `c9bb2874`.
+-/
+
+private def walkEntries : Array Name := #[`Lake.Resident.Watch.setup, `Lake.Resident.WatchState.onEvent]
+
+-- Rule 6's hooks: those of the reuse (`Keep.lean`), and the stamps' start observer and own-write guard
+private def rule6Hooks : Array Name :=
+  #[`Lake.buildStartHook, `Lake.storeHook, `Lake.registerHook, `Lake.sourceStatHook, `Lake.outputStatHook,
+    `Lake.remoteLineHook, `Lake.remoteStatHook, `Lake.serviceHook, `Lake.nativeHook, `Lake.stampOpenHook,
+    `Lake.stampWriteHook]
+
+private def backgroundClasses : Array String := #["own", "unset", "guarded", "reset", "shared"]
+
+private def nameSet (names : Array Name) : NameSet :=
+  names.foldl (init := {}) fun s n => s.insert n
+
+/-- The declaration named `name`, by its user name where it is private. -/
+private def findDecl? (env : Environment) (name : Name) : Option Name :=
+  if env.contains name then some name
+  else (lakeDecls env).findSome? fun (n, _) => if userName n == name then some n else none
+
+/--
+Each of `members` that the bodies of `starts` use, through the Lake definitions that they call, with the start that
+reaches it first; neither a fetch of another key (a facet accessor, `fetchIn`, `fetchTargetJob`, another facet's
+configuration) nor the facet tables are read.
+-/
+private def reachFrom (env : Environment) (starts : Array (Name × String)) (members : NameSet) :
+    Std.HashMap Name String := Id.run do
+  let mut found : Std.HashMap Name String := {}
+  let mut seen : NameSet := {}
+  for (start, via) in starts do
+    if seen.contains start then continue
+    seen := seen.insert start
+    let mut todo := #[start]
+    while !todo.isEmpty do
+      let decl := todo.back!
+      todo := todo.pop
+      let some info := env.find? decl | continue
+      for c in usedConsts info ++ (Lean.Compiler.getImplementedBy? env decl).toArray do
+        let u := userName c
+        let last := lastString u
+        if members.contains u && !found.contains u then found := found.insert u via
+        if last == "fetchIn" || last == "fetchTargetJob" || last.endsWith "FacetConfig" || last == "initFacetConfigs" ||
+            facetAccessor env c then
+          continue
+        if inLake env c && !seen.contains c then
+          seen := seen.insert c
+          todo := todo.push c
+  return found
+
+/-- What rule 10's walk and check read or write of `members`, each with what reaches it first (`reachFrom`). -/
+private def backgroundReach (env : Environment) (fails : Fails) (label : String) (members : NameSet) :
+    IO (Std.HashMap Name String) := do
+  let rows := (← keepRowsOf env).getD #[]
+  let mut starts : Array (Name × String) := #[]
+  for (facet, config) in ← builtinFacets env fails label do
+    if rows.any (fun row => row.facet == facet && row.never?.isNone) then
+      starts := starts.push (config, s!"the check's run of {facet}")
+  for entry in walkEntries do
+    match findDecl? env entry with
+    | some decl => starts := starts.push (decl, s!"the walk ({entry})")
+    | none => fails.modify (·.push s!"{label}: {entry}, which this case reads as rule 10's walk, is missing")
+  return reachFrom env starts members
+
+/--
+The failures of `Lake.Resident.backgroundGlobals` (`rows`) against `part`, the globals that the case `label` classes:
+each member of `part` that has no row and that the walk or the check reads or writes (`reached`) or that is one of rule
+6's hooks, and each row of a member of `part` without one of `backgroundClasses` and its reason, or against a pin: a
+hook of rule 6 is `unset`, a field of `BuildContext` is `own`, and only a member of `resets` is `reset`.
+-/
+private def classBackground (env : Environment) (fails : Fails) (label : String) (part resets : Array Name)
+    (rows : Array (Name × Cls)) (reached : Std.HashMap Name String) : IO Unit := do
+  let mut classed : NameSet := {}
+  for (global, cls) in rows do
+    unless part.contains global do continue
+    failIf fails (classed.contains global) s!"{label}: duplicate entry {global} in Lake.Resident.backgroundGlobals"
+    classed := classed.insert global
+    failIf fails (!backgroundClasses.contains cls.word)
+      s!"{label}: {global} has the background class {cls.word}, none of own, unset, guarded, reset and shared"
+    failIf fails (← textAt env cls 0).trimAscii.copy.isEmpty s!"{label}: {global} is classed {cls.word} without a reason"
+    failIf fails (rule6Hooks.contains global && cls.word != "unset")
+      s!"{label}: {global}, a hook of rule 6, must be unset while the walk and the check run, not {cls.word}"
+    failIf fails ((`Lake.BuildContext).isPrefixOf global && cls.word != "own")
+      s!"{label}: {global}, a field of the check's own build context, must be own, not {cls.word}"
+    failIf fails (cls.word == "reset" && !resets.contains global)
+      s!"{label}: {global} is classed reset, but processState does not reset it"
+  for global in part do
+    if classed.contains global then continue
+    match reached[global]? with
+    | some via =>
+      fails.modify (·.push s!"{label}: {global}, which {via} reads or writes, has no class in \
+        Lake.Resident.backgroundGlobals")
+    | none =>
+      failIf fails (rule6Hooks.contains global)
+        s!"{label}: {global}, a hook of rule 6, has no class in Lake.Resident.backgroundGlobals"
+  let count := (part.filter reached.contains).size
+  IO.println s!"residentInventory {label}: the walk and the check read or write {count} of its {part.size} globals"
+
+/-! ## `state` -/
+
+/--
+Each `kept` row of `processState` that rule 10's walk or check reads or writes, classed for them; `perBuildTables`
+classes the `reset` rows and the fields of `BuildContext`.
+-/
+private def state (env : Environment) (fails : Fails) : IO Unit := do
+  let rows ← evalIn (Array (Name × Lake.Resident.StateClass)) env `Lake.Resident.processState
+  let kept := rows.filterMap fun (name, cls) => match cls with
+    | .kept _ => some name
+    | .reset => none
+  let reached ← backgroundReach env fails "state" (nameSet kept)
+  let background ← tableRows env fails "state" `Lake.Resident.backgroundGlobals
+  classBackground env fails "state" kept #[] background reached
 
 /-! ## `perBuildTables` and `keepRows`' never-kept facets -/
 
@@ -276,31 +477,15 @@ private def perBuildTables (env : Environment) (fails : Fails) : IO Unit := do
         let fallback ← runMeta env (boolOf e)
         failIf fails (fallback != want) s!"perBuildTables: {table} must be start with fallback {want}"
   sameNames fails "perBuildTables" actual (rows.map (·.1)) "has no class"
+  let reached ← backgroundReach env fails "perBuildTables" (nameSet actual)
+  let background ← tableRows env fails "perBuildTables" `Lake.Resident.backgroundGlobals
+  classBackground env fails "perBuildTables" actual resets background reached
+  for (global, _) in background do
+    failIf fails (!state.any (·.1 == global) && !actual.contains global)
+      s!"perBuildTables: Lake.Resident.backgroundGlobals classes {global}, which is neither a row of processState nor \
+        a field of Lake.BuildContext"
 
 /-! ## `keepRows` -/
-
-private def initConfigs : Array Name :=
-  #[`Lake.Module.initFacetConfigs, `Lake.LeanLib.initFacetConfigs, `Lake.Package.initFacetConfigs,
-    `Lake.LeanExe.initFacetConfigs, `Lake.ExternLib.initFacetConfigs, `Lake.InputFile.initFacetConfigs,
-    `Lake.InputDir.initFacetConfigs]
-
-/-- The facet and configuration arguments of each `insert facet config` in a term (`DNameMap.insert`). -/
-private partial def insertPairs (e : Expr) (acc : Array (Expr × Expr)) : Array (Expr × Expr) :=
-  match e with
-  | .app .. =>
-    let args := e.getAppArgs
-    let acc := match e.getAppFn, args.pop.back?, args.back? with
-      | .const (.str _ "insert") _, some facet, some config => acc.push (facet, config)
-      | _, _, _ => acc
-    args.foldl (fun acc a => insertPairs a acc) (insertPairs e.getAppFn acc)
-  | .lam _ t b _ | .forallE _ t b _ => insertPairs b (insertPairs t acc)
-  | .letE _ t v b _ => insertPairs b (insertPairs v (insertPairs t acc))
-  | .mdata _ b | .proj _ _ b => insertPairs b acc
-  | _ => acc
-
-private def facetCores : Array Name :=
-  #[`Lake.Module.facetCore, `Lake.Package.facetCore, `Lake.LeanLib.facetCore, `Lake.LeanExe.facetCore,
-    `Lake.ExternLib.facetCore, `Lake.InputFile.facetCore, `Lake.InputDir.facetCore]
 
 -- The configurations of a target, whose fields a facet's branches read (`Config/*Config.lean`).
 private def configStructs : Array Name :=
@@ -317,12 +502,6 @@ private def configField (env : Environment) (c : Name) : Bool := Id.run do
   let struct := info.ctorName.getPrefix
   unless configStructs.contains struct do return false
   return (isSubobjectField? env struct (.mkSimple (lastString c))).isNone
-
-/-- A facet accessor: an `abbrev` (or a facet's `fetch`) whose body is a facet's `facetCore` (`Build/Infos.lean`). -/
-private def facetAccessor (env : Environment) (c : Name) : Bool := Id.run do
-  let some (.defnInfo d) := env.find? c | return false
-  unless (d.hints matches .abbrev) || lastString c == "fetch" do return false
-  return d.value.getUsedConstants.any (facetCores.contains ·)
 
 /--
 What a facet's function names: from its configuration constant `start`, the constants of each body,
@@ -351,20 +530,78 @@ private def facetNames (env : Environment) (start : Name) : NameSet := Id.run do
         todo := todo.push c
   return named
 
+/-
+(4): rule 10's check keeps a key whose rerun gives the kept job's trace, and where the job carries no trace, the kept
+result by the comparison that its row names. The fixture build of `traces/` (its target `facetTraces`, run with the
+process off before this case) writes `facet-traces.txt`: for each facet job of its store that ended `.ok`, `nil` or
+`traced` (whether its trace's hash is `Hash.nil`), its facet and its key; for each facet that it does not fetch,
+`skipped`, the facet and why.
+-/
+
+private def tracesFile : System.FilePath := System.FilePath.mk "traces" / "facet-traces.txt"
+
+/-- What the fixture build gives of each facet: the keys of its jobs whose trace is `.nil`, whether it gave a job that
+ended `.ok`, and why it skipped the facet. -/
+private structure Traces where
+  nil : Std.HashMap String (Array String) := {}
+  seen : Std.HashSet String := {}
+  skipped : Std.HashMap String String := {}
+
+private def readTraces : IO (Option Traces) := do
+  unless (← tracesFile.pathExists) do return none
+  let mut t : Traces := {}
+  for line in (← IO.FS.readFile tracesFile).splitOn "\n" do
+    match line.splitOn " " with
+    | "nil" :: facet :: key :: _ =>
+      t := {t with seen := t.seen.insert facet, nil := t.nil.insert facet ((t.nil.getD facet #[]).push key)}
+    | "traced" :: facet :: _ => t := {t with seen := t.seen.insert facet}
+    | "skipped" :: facet :: why => t := {t with skipped := t.skipped.insert facet (" ".intercalate why)}
+    | _ => pure ()
+  return some t
+
+/--
+(4): each row of a facet that rule 10's check runs (memoized and not never kept) names its comparison, a `result` one
+where the fixture build gives a job of the facet whose trace is `.nil`; and the fixture build gives a job of each such
+facet that it does not skip.
+-/
+private def keepCompare (env : Environment) (fails : Fails) (rows : Array Row) : IO Unit := do
+  let traces? ← readTraces
+  failIf fails traces?.isNone
+    s!"keepRows: {tracesFile} is missing, so the fixture build of traces/ (its target facetTraces) did not run"
+  let uses := keepWrites env
+  let mut checked := 0
+  for row in rows do
+    unless row.memoize && row.never?.isNone do continue
+    checked := checked + 1
+    let facet := toString row.facet
+    match row.compare? with
+    | none =>
+      fails.modify (·.push s!"keepRows: the row of {row.facet} names no comparison of a rerun's result with the kept \
+        job's (its field compare)")
+    | some cls =>
+      failIf fails (cls.word != "trace" && cls.word != "result")
+        s!"keepRows: the row of {row.facet} has the comparison {cls.word}, neither trace nor result"
+      failIf fails (cls.word == "result" && cls.fields.isEmpty)
+        s!"keepRows: the row of {row.facet} compares results with no declaration"
+      if let (true, some e) := (cls.word == "result", cls.fields[0]?) then
+        let fn ← runMeta env (nameOf e)
+        failIf fails (findDecl? env fn).isNone
+          s!"keepRows: the row of {row.facet} compares results with {fn}, which is no declaration"
+        failIf fails (!uses.contains fn)
+          s!"keepRows: the row of {row.facet} compares results with {fn}, which Keep.lean does not use"
+      if let some keys := (traces?.bind fun t => t.nil[facet]?) then
+        failIf fails (cls.word != "result") s!"keepRows: the job of {keys[0]!} has the trace .nil in the fixture build, \
+          so the row of {row.facet} must name a comparison of its result, not {cls.word}"
+    if let some traces := traces? then
+      failIf fails (!traces.seen.contains facet && !traces.skipped.contains facet)
+        s!"keepRows: the fixture build gives no job of {row.facet} that ended .ok"
+  if let some traces := traces? then
+    for (facet, why) in traces.skipped.toList do
+      IO.println s!"residentInventory keepRows: the fixture build skipped {facet}: {why}"
+  IO.println s!"residentInventory keepRows: {checked} rows of facets that rule 10's check runs"
+
 private def keepRows (env : Environment) (fails : Fails) : IO Unit := do
-  let mut facets : Array (Name × Name) := #[]
-  for init in initConfigs do
-    match env.find? init with
-    | none => fails.modify (·.push s!"keepRows: {init} is missing")
-    | some info =>
-      let pairs := insertPairs (info.value? (allowOpaque := true) |>.getD (.bvar 0)) #[]
-      failIf fails pairs.isEmpty s!"keepRows: the scan of {init} found no facet"
-      for pair in pairs do
-        match pair with
-        | (.const facetConst _, .const config _) =>
-          facets := facets.push (← runMeta env (nameOf (mkConst facetConst)), config)
-        | (facet, config) =>
-          fails.modify (·.push s!"keepRows: {init} inserts {facet} ↦ {config}, which this scan cannot read")
+  let facets ← builtinFacets env fails "keepRows"
   let rows ← match ← keepRowsOf env with
     | some rows => pure rows
     | none =>
@@ -387,6 +624,7 @@ private def keepRows (env : Environment) (fails : Fails) : IO Unit := do
   for row in rows do
     failIf fails (!facets.any (·.1 == row.facet)) s!"keepRows: the row of {row.facet} names no built-in facet"
   IO.println s!"residentInventory keepRows: {facets.size} facets, {rows.size} rows"
+  keepCompare env fails rows
 
 /-! ## `hardLinks` -/
 
@@ -994,23 +1232,124 @@ private def carryShapes (env : Environment) (fails : Fails) : IO Unit := do
       that checks"
   IO.println s!"residentInventory carryShapes: {decls.size} constants scanned; settled in round {r.rounds}"
 
+/-! ## `checkOnly` -/
+
+/-
+Rule 10's background check runs the function of each kept key in check-only mode, in which every site that writes a
+file, spawns a process or calls a cache or the service obeys one flag and does nothing ("The background check"). The
+case reads the body of each Lake definition, as `hardLinks` does, for a site: a primitive of `changePrims`, an open of a
+file (`openPrims`) in a mode other than `read`, a spawn (`rawSpawns`, or a call of one of `spawnFns` outside their own
+bodies) or a request to the build service (a call of one of `serviceFns` outside their own bodies); a cache's downloads
+and uploads are spawns, and its restores write. A call of a guarded wrapper is no site: a wrapper (`spawnFns`,
+`serviceFns`) is guarded where it uses the flag, or where each primitive and wrapper that it calls is a guarded wrapper.
+Each other site must use the flag, a Lake declaration named `checkOnly` or `getCheckOnly` (the plan gives it no name),
+or be classed in `Lake.Resident.checkOnlySites` as one that no run of the check reaches.
+-/
+
+private def rawSpawns : Array Name := #[`IO.Process.spawn, `IO.Process.output, `IO.Process.run]
+
+-- `Util/RemoteExec.lean`: each request to the build service goes through one of these
+private def serviceFns : Array Name := #[`Lake.RemoteExec.call, `Lake.RemoteExec.hello, `Lake.RemoteExec.probe]
+
+private def writeModes : Array Name :=
+  #[`IO.FS.Mode.write, `IO.FS.Mode.writeNew, `IO.FS.Mode.append, `IO.FS.Mode.readWrite]
+
+private def flagNames : Array String := #["checkOnly", "getCheckOnly"]
+
+/-- The primitives and wrappers of a site that the body of `d` uses (`used`, by their user names). -/
+private def sitePrims (d : Name) (used : Array Name) : Array Name :=
+  let opens :=
+    if writeModes.any used.contains || !used.contains `IO.FS.Mode.read then openPrims.filter used.contains else #[]
+  let wrappers :=
+    if spawnFns.contains d || serviceFns.contains d then #[] else (spawnFns ++ serviceFns).filter used.contains
+  changePrims.filter used.contains ++ opens ++ rawSpawns.filter used.contains ++ wrappers
+
+/-- The guarded wrappers, from the constants that each body uses (`bodies`) and the flag's declarations (`flags`). -/
+private def guardedWrappers (bodies : Std.HashMap Name (Array Name)) (flags : NameSet) : NameSet := Id.run do
+  let wrappers := spawnFns ++ serviceFns
+  let mut guarded : NameSet := {}
+  let mut grew := true
+  while grew do
+    grew := false
+    for w in wrappers do
+      if guarded.contains w then continue
+      let used := bodies.getD w #[]
+      let calls := (changePrims ++ openPrims ++ rawSpawns ++ wrappers).filter fun p => p != w && used.contains p
+      if used.any flags.contains || (!calls.isEmpty && calls.all guarded.contains) then
+        guarded := guarded.insert w
+        grew := true
+  return guarded
+
+private def siteVerb (prim : Name) : String :=
+  if serviceFns.contains prim then "calls the build service"
+  else if rawSpawns.contains prim || spawnFns.contains prim then "spawns a process"
+  else "writes a file"
+
+-- Sites of the kinds that the plan names: a `.hash` file's write, a compiler's spawn, a request to the service
+private def checkPins : Array (Name × String) :=
+  #[(`Lake.writeFileHash, "its IO.FS.writeFile"), (`Lake.compileO, "its spawn of the C compiler"),
+    (`Lake.callService, "its request to the build service")]
+
+private def checkOnly (env : Environment) (fails : Fails) : IO Unit := do
+  let mut flags : NameSet := {}
+  let mut bodies : Std.HashMap Name (Array Name) := {}
+  for (name, info) in lakeDecls env do
+    let user := userName name
+    if flagNames.contains (lastString user) then flags := flags.insert user
+    let some body := bodyOf info | continue
+    let d := ownerOf user
+    bodies := bodies.insert d (bodies.getD d #[] ++ body.getUsedConstants.map userName)
+  failIf fails flags.isEmpty
+    "checkOnly: check-only mode is missing: no Lake declaration is named checkOnly or getCheckOnly"
+  let guarded := guardedWrappers bodies flags
+  let rows ← tableRows env fails "checkOnly" `Lake.Resident.checkOnlySites
+  let mut classed : NameSet := {}
+  for (decl, cls) in rows do
+    failIf fails (classed.contains decl) s!"checkOnly: duplicate table entry {decl}"
+    classed := classed.insert decl
+    failIf fails (cls.word != "unreachable") s!"checkOnly: {decl} has the class {cls.word}, not unreachable"
+    failIf fails (← textAt env cls 0).trimAscii.copy.isEmpty s!"checkOnly: {decl} is classed without a reason"
+  let sorted := bodies.toArray.qsort fun a b => a.1.toString < b.1.toString
+  let mut sites : NameSet := {}
+  let mut siteCount := 0
+  let mut guardedSites := 0
+  for (d, used) in sorted do
+    let prims := (sitePrims d used).filter (!guarded.contains ·)
+    let some prim := prims[0]? | continue
+    sites := sites.insert d
+    siteCount := siteCount + 1
+    if used.any flags.contains then
+      guardedSites := guardedSites + 1
+    else if !classed.contains d then
+      fails.modify (·.push s!"checkOnly: {d} {siteVerb prim} ({prim}), and neither uses check-only mode nor is \
+        classed in Lake.Resident.checkOnlySites as one that no run of the check reaches")
+  for (decl, _) in rows do
+    failIf fails (!sites.contains decl)
+      s!"checkOnly: stale table entry {decl}: it writes no file, spawns no process and calls no build service"
+  for (d, what) in checkPins do
+    failIf fails (!sites.contains d) s!"checkOnly: the scan finds no site in {d} ({what})"
+  IO.println s!"residentInventory checkOnly: {siteCount} definitions write a file, spawn a process or call the build \
+    service, {guardedSites} of them in check-only mode; {rows.size} table entries"
+
 end ResidentTables
 
 open ResidentTables in
 def main (args : List String) : IO UInt32 := do
   let [case] := args
     | throw <| IO.userError "usage: lean --run Tables.lean \
-        <buildConfig|perBuildTables|keepRows|hardLinks|carryTriggers|carryShapes>"
+        <state|buildConfig|perBuildTables|keepRows|hardLinks|checkOnly|carryTriggers|carryShapes>"
   let fails : Fails ← IO.mkRef #[]
   if case == "carryShapes" then
     carryShapes (← importModules #[{ module := `CarryShapes }] {}) fails
   else
     let env ← importModules scanned {}
     match case with
+    | "state" => state env fails
     | "buildConfig" => buildConfig env fails
     | "perBuildTables" => perBuildTables env fails
     | "keepRows" => keepRows env fails
     | "hardLinks" => hardLinks env fails
+    | "checkOnly" => checkOnly env fails
     | "carryTriggers" => carryTriggers env fails
     | _ => throw <| IO.userError s!"unknown case {case}"
   let failures ← fails.get

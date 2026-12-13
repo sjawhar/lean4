@@ -348,6 +348,34 @@ wait_hash() {
     fail "lake resident status --hash does not read $* within $secs s: hash=$HASH_STATE pieces=$HASH_PIECES"
 }
 
+# watch_value [DIR]: the watch's value in the reply of `lake resident status` in DIR (default the current directory),
+# ended after 10 s: the value of its `watch=<value>` line (`setup` and `checking` while rule 10's walk and background
+# check run, `on`, a fallback's reason, `unavailable`), `off` where the reply has no such line, and `none` where no
+# process answers
+watch_value() {
+  local out
+  out=$(cd "${1:-.}" && timeout 10 "$LAKE" resident status 2>/dev/null) || { echo none; return 0; }
+  out=$(sed -n 's/^watch=\([^ ]*\) named=.*/\1/p' <<<"$out")
+  echo "${out:-off}"
+}
+
+# wait_watch_on [DIR]: waits, for at most 60 s, until `watch_value DIR` reads `on`. Rule 10's walk and background check
+# run after a build that needs them (a process's first build, a new load, a covered root with no live watch), and a
+# build that starts before the check has ended checks every module, so a case that asserts `watch: on`, a reuse or a
+# kept store after such a build waits first. Returns at once with the process off, or with the watch off or
+# unavailable; fails where the status does not read `on` within 60 s
+wait_watch_on() {
+  local dir=${1:-.} deadline v
+  resident_on || return 0
+  deadline=$(($(now_ms) + 60000))
+  while :; do
+    v=$(watch_value "$dir")
+    case $v in on | off | unavailable) return 0 ;; esac
+    [ "$(now_ms)" -lt "$deadline" ] || fail "lake resident status in $dir does not read watch=on within 60 s: watch=$v"
+    sleep 0.2
+  done
+}
+
 # resident_serve_procs [POD]: the pids of the live `lake resident serve` processes (not their start shells) whose
 # environment names POD (default the test's pod directory) as LAKE_RESIDENT_POD_DIR
 resident_serve_procs() {
