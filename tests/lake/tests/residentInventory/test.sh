@@ -4,21 +4,25 @@ source ../resident-lib.sh
 
 ./clean.sh
 resident_setup
-copy_to_work lakefile.toml Inventory.lean Tables.lean Tiny.lean CarryShapes.lean
+copy_to_work lakefile.toml Inventory.lean Tables.lean Compare.lean Tiny.lean CarryShapes.lean traces
 
 # The same script checks all four tables, also in the run with the process off.
 # No Lake build is hidden inside `lake env lean --run`.
 test_cmd "$LAKE" env lean --run Inventory.lean
 
-# The watch's inventories ("The four lists") and rule 9's `carryTriggers`: each case of Tables.lean runs alone and prints
-# one `FAIL:` line for each field, table row, facet and site that fails, so that a run shows them all; the test fails
-# after the last case where any failed. `carryShapes` reads the shapes of CarryShapes.lean, built here with the process
-# off, so that the package's resident process starts at the build below.
+# The watch's inventories ("The four lists"), rule 10's and rule 9's `carryTriggers`: each case of Tables.lean runs
+# alone and prints one `FAIL:` line for each field, table row, facet, global and site that fails, so that a run shows
+# them all; the test fails after the last case where any failed. `carryShapes` reads the shapes of CarryShapes.lean,
+# built here with the process off, so that the package's resident process starts at the build below; `keepRows` reads
+# the traces of the jobs of the fixture build of traces/ (its target `facetTraces`), also with the process off.
 failed=()
 test_cmd env LAKE_RESIDENT=0 "$LAKE" build CarryShapes || failed+=("CarryShapes build")
-for c in buildConfig perBuildTables keepRows hardLinks carryTriggers carryShapes; do
+test_cmd env LAKE_RESIDENT=0 "$LAKE" -d traces build facetTraces || failed+=("traces build")
+for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTriggers carryShapes; do
   test_cmd "$LAKE" env lean --run Tables.lean "$c" || failed+=("$c")
 done
+# Rule 10's check drops a key of a `.nil` trace whose rerun has another result, and keeps one with the kept result.
+test_cmd "$LAKE" env lean --run Compare.lean || failed+=("checkCompare")
 
 # Exercise this test's own small package and the per-client log in either mode.
 rbuild_bg -- Tiny

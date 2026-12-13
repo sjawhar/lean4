@@ -11,6 +11,9 @@ source ../resident-lib.sh
 #   `lake resident config` gives the defaults; each setting moves the share.
 # - idleCross: AnonPages rises in steps of 256 MiB; the idle process outlives each step below the share and exits
 #   within 2 s of the step that passes it.
+# - crossDuringCheck: with rule 10's background check held after the first build (LAKE_RESIDENT_WATCH_HOLD_CHECK, whose
+#   file the case never makes), the status reads `watch=checking` and the record `idle`; AnonPages then passes the
+#   share, and the process exits within 2 s of the crossing.
 # - readInterval: with a 100 ms read delay, idle and held-build windows of at least 30 s have at least 29 reads and a mean gap of 997–1,003 ms; noDelay checks read lengths unset and at 100.
 # - quickCross: the 1 s reader exits within 2 s of a 512 MiB crossing in each of 3 rounds, with the read delay unset and at 100 ms.
 # - buildCross: AnonPages passes the share during a build; the process does not exit during the build, the build's
@@ -44,10 +47,10 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# The test sets each setting it depends on: the memory settings take their defaults, one process at a time, and an
-# idle period long enough that no process exits for it during a case (the trap stops them).
+# The test sets each setting it depends on: the memory settings take their defaults, the watch its default (on), one
+# process at a time, and an idle period long enough that no process exits for it during a case (the trap stops them).
 unset LAKE_RESIDENT_MEMORY_SHARE LAKE_RESIDENT_GUARD_PERCENT LAKE_RESIDENT_MEMORY_MARGIN LAKE_RESIDENT_POD_MAX
-unset LAKE_RESIDENT_MEMINFO_DELAY_MS
+unset LAKE_RESIDENT_MEMINFO_DELAY_MS LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_HOLD_CHECK
 export LAKE_RESIDENT_IDLE=300
 export LAKE_ARTIFACT_CACHE=false
 
@@ -260,6 +263,28 @@ case_idleCross() {
   [ "$(builder_of "$RB_PID")" != "$p" ] || fail "the build after the crossing ran in process $p"
 }
 
+case_crossDuringCheck() {
+  resident_on || return 0
+  local mi=$WORK/meminfo.check hold=$WORK/check.go p t0 v deadline
+  cp "$BASE" "$mi"
+  rm -f "$hold"
+  mem_case crossDuringCheck "$mi" "$LIMIT_V1" '.memory.on == true' LAKE_RESIDENT_WATCH_HOLD_CHECK="$hold"
+  p=$MC_PID
+  deadline=$(($(mono_ms) + 60000))
+  while :; do
+    v=$(watch_value "$WORK/y")
+    [ "$v" != checking ] || break
+    case $v in on | none) fail "crossDuringCheck: status's watch reads $v, not checking, with the check held" ;; esac
+    [ "$(mono_ms)" -lt "$deadline" ] || fail "crossDuringCheck: status's watch does not read checking within 60 s: $v"
+    sleep 0.2
+  done
+  rec_ok "$p" '.state == "idle"' "crossDuringCheck: the record while the check runs"
+  set_meminfo "$mi" AnonPages $((SHARE8_KB + STEP_KB))
+  t0=$(mono_ms)
+  gone_within "$p" "$t0" 2000 crossDuringCheck
+  echo "crossDuringCheck: process $p exited $GONE_MS ms after AnonPages passed the share, its check held"
+}
+
 case_quickCross() {
   resident_on || return 0
   local mi=$WORK/meminfo.quick p t0 round delay
@@ -468,6 +493,7 @@ case_buildCross() {
 case_reader
 case_defaultShare
 case_idleCross
+case_crossDuringCheck
 case_quickCross
 case_readInterval
 case_buildCross

@@ -222,15 +222,16 @@ stamp_own() {
   cexp "$1: k of the build's stamp line" "$k1" "$f1"
 }
 
-# first_keep: with the process on, a new resident process of the first tree builds it twice: its keep at the first build
-# reads the second tree's record for its candidates, and the second build reuses what that keep counted. W1OBJ is the
-# second build's object of the first tree's watch log, W1CLASSES that build's `classes` line (empty where it has none).
-# The current directory becomes the first tree.
+# first_keep: with the process on, a new resident process of the first tree builds it twice, the second time once its
+# watch is `on`: its keep at the first build reads the second tree's record for its candidates, and the second build
+# reuses what that keep counted. W1OBJ is the second build's object of the first tree's watch log, W1CLASSES that
+# build's `classes` line (empty where it has none). The current directory becomes the first tree.
 first_keep() {
   resident_on || return 0
   local watch=$CASE_DIR/watch-first.jsonl from
   cd "$TREE"
   rb "$watch" --
+  wait_watch_on
   from=$(fsize "$watch")
   rb "$watch" --
   W1OBJ=$(tail -c +$((from + 1)) "$watch" | jq -c -s 'map(select(.kind == "build")) | .[0] // {}') || W1OBJ='{}'
@@ -350,6 +351,7 @@ case_lazyResidentWriter() {
   # Every build of the case sets the carry log, so that the build that the row is about runs in the process that these
   # builds started also where the key still holds the variable
   rb "$watch" "LAKE_LINK_CARRY_LOG=$CARRY_LOG" --
+  wait_watch_on
   rb "$watch" "LAKE_LINK_CARRY_LOG=$CARRY_LOG" --
   before=$(latest_stamp "$dirs" "$lib")
   put W/C.lean 'def c : Nat := 9\n'

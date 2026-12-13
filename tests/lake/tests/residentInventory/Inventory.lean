@@ -108,11 +108,13 @@ private def holdsBuildResult (env : Environment) (type : Expr) : Bool := Id.run 
 
 private def state (env : Environment) (decls : Array (Name × ConstantInfo))
     (table : Array (Name × Lake.Resident.StateClass)) : IO Unit := do
-  -- src/Lean/Compiler/InitAttr.lean, builtinInitAttr and isIOUnitBuiltinInitFn:
-  -- getBuiltinInitFnNameFor? alone misses the IO Unit form (its parameter is anonymous).
+  -- InitAttr.lean: IO Unit initializers have anonymous attribute parameters; inspect both attributes directly.
   let actual := decls.filterMap fun (name, _) =>
-    if (builtinInitAttr.getParam? env name).isSome then some (userName name) else none
+    if (builtinInitAttr.getParam? env name).isSome || (regularInitAttr.getParam? env name).isSome then
+      some (userName name)
+    else none
   check (actual.contains `Lake.buildLockHandle) "state: failed to discover a known builtin initializer"
+  check (actual.contains `Lake.checkOnly) "state: failed to discover a known regular initializer"
   -- A build context holds its jobs through a field of a type definition (`registeredJobs : JobQueue`)
   check (holdsBuildResult env (.const `Lake.BuildContext [])) "state: the type scan misses a build context's jobs"
   for (name, cls) in table do
