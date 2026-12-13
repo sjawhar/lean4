@@ -37,9 +37,10 @@
   restore_check.py keys TREE CACHE OUT               each native artifact of TREE: its key in TREE's trace, and
                                                      the keys under which the Lake cache CACHE and the outputs
                                                      file OUT of `lake build -o` name its outputs
-  restore_check.py recorded [--seed SEED] TREE REF CACHE OUT [REL...]
+  restore_check.py recorded [--seed SEED] [--local] TREE REF CACHE OUT [REL...]
                                                      each REL (by default, each native artifact of REF) has a
-                                                     service record and one key, not its key in REF (the plain
+                                                     service record (with `--local`, none: the local fallback
+                                                     built it) and one key, not its key in REF (the plain
                                                      route's): TREE's trace, the Lake cache CACHE and the outputs
                                                      file OUT of `lake build -o` name its outputs under that key
                                                      alone, and none of them names REF's key, but CACHE may hold
@@ -48,6 +49,9 @@
                                                      service record and names an artifact with the bytes of
                                                      FILE, into the Lake cache CACHE under KEY, in MAPPING's
                                                      package scope, with that artifact
+  restore_check.py old-trace TRACE PLAIN DEST        writes the trace TRACE, which has a service record, to
+                                                     DEST with the key of the trace PLAIN, as a Lake without
+                                                     the service marker wrote it
   restore_check.py mapped DIR                        the target of each mapping of the shared cache in DIR
   restore_check.py drop DIR PATTERN                  removes each mapping in DIR whose target the regular
                                                      expression PATTERN finds, and prints its target
@@ -259,12 +263,15 @@ def output_entries(out):
     return [(str(key), data) for key, data in map(json.loads, filter(None, Path(out).read_text().splitlines()[1:]))]
 
 
-def recorded(tree, ref, cache, out, rels, seed_mapping=None):
+def recorded(tree, ref, cache, out, rels, seed_mapping=None, local=False):
     cached, written = list(cache_mappings(cache)), output_entries(out)
     for rel in rels or native_files(ref):
         trace = trace_of(tree, rel)
         key, plain, outputs = str(trace['depHash']), str(trace_of(ref, rel)['depHash']), trace['outputs']
-        assert 'remote' in trace, f'{rel}: its trace has no service record'
+        if local:
+            assert 'remote' not in trace, f'{rel}: its trace has a service record'
+        else:
+            assert 'remote' in trace, f'{rel}: its trace has no service record'
         assert key != plain, f"{rel}: its trace has the plain route's key {plain}"
         in_cache = {k for k, data in cached if data == outputs}
         in_out = {k for k, data in written if data == outputs}
@@ -295,6 +302,15 @@ def seed(mapping, file, cache, key):
     (Path(cache) / 'artifacts').mkdir(parents=True, exist_ok=True)
     shutil.copy2(art, Path(cache) / 'artifacts' / rel)
     print(dest, 'is', src, 'with the artifact', rel)
+
+
+def old_trace(trace, plain, dest):
+    data = json.loads(Path(trace).read_text())
+    assert 'remote' in data, f'{trace}: no service record'
+    assert 'fromRemoteCache' not in data, f'{trace}: has the shared-cache mark'
+    data['depHash'] = json.loads(Path(plain).read_text())['depHash']
+    Path(dest).write_text(json.dumps(data))
+    print(dest, 'is', trace, 'under the key', data['depHash'])
 
 
 def keys(tree, cache, out):
@@ -357,13 +373,18 @@ def main():
     elif command == 'keys':
         keys(*args)
     elif command == 'recorded':
-        seed_mapping = None
-        if args[:1] == ['--seed']:
-            seed_mapping, *args = args[1:]
+        seed_mapping, local = None, False
+        while args[:1] in (['--seed'], ['--local']):
+            if args[0] == '--seed':
+                seed_mapping, *args = args[1:]
+            else:
+                local, args = True, args[1:]
         tree, ref, cache, out, *rels = args
-        recorded(tree, ref, cache, out, rels, seed_mapping)
+        recorded(tree, ref, cache, out, rels, seed_mapping, local)
     elif command == 'seed':
         seed(*args)
+    elif command == 'old-trace':
+        old_trace(*args)
     elif command == 'mapped':
         mapped(*args)
     elif command == 'drop':

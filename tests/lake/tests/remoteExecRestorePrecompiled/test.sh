@@ -233,11 +233,12 @@ case_native_bytes() {
 }
 
 # (8) The shared cache holds the modules' entries and none of P's native outputs, and the service's native actions
-# write other bytes than the client's compiler. The service builds the native outputs, B's request takes the service's
-# libraries, and Lake records each native output under one key of service mode, never the plain route's: the tree's
-# trace, the Lake cache and the outputs file of `lake build -o` all name that key. A second build on the same tree, and
-# one on a fresh tree with the same Lake cache, send no request for them. A later plain-route build on the tree gives
-# them the bytes of the client's compiler.
+# write other bytes than the client's compiler. The service builds the native outputs, so P, whose input hash holds the
+# hash of U's shared library, goes to the service too, and B's request takes the service's libraries. Lake records each
+# native output under one key of service mode, never the plain route's: the tree's trace, the Lake cache and the
+# outputs file of `lake build -o` all name that key. A second build on the same tree, and one on a fresh tree with the
+# same Lake cache, send no request for them. A later plain-route build on the tree gives them the bytes of the client's
+# compiler.
 case_native_miss() {
   local pkg=miss$cutoff push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
   make_precompiled "$push" "$pkg" own
@@ -248,7 +249,7 @@ case_native_miss() {
   make_precompiled "$tree" "$pkg" own
   LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-$s" "miss-$s" "$tree" -o "$W/miss-$s.outputs" \
     T.B:elabArts "${NATIVE_TARGETS[@]}"
-  line_result "miss-$s" P bucket
+  line_result "miss-$s" P executed
   line_result "miss-$s" U bucket
   native_lines "miss-$s" "$pkg" executed
   restore_check native-by-digest "$W/miss-$s.requests" T.B "$tree" $lib_libs
@@ -314,13 +315,28 @@ line_kind_result() {
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$1.jsonl" --expect "$2:kind=$3,result=$4"
 }
 
+# plant_old_tree TREE SEED PUSH PACKAGE DYNLIB MAPPING CACHE KEY: TREE and its Lake cache CACHE as a Lake without the
+# service marker left them after the service linked P's dynamic library DYNLIB in the tree SEED: in TREE, SEED's file of
+# DYNLIB and SEED's trace of it with the service's record under the plain route's key KEY (PUSH's key); in CACHE, the
+# seed MAPPING under KEY, with its artifact.
+plant_old_tree() {
+  local tree=$1 seed=$2 push=$3 pkg=$4 dynlib=$5 mapping=$6 cache=$7 key=$8
+  restore_check seed "$mapping" "$seed/.lake/build/$dynlib" "$cache" "$key"
+  make_precompiled "$tree" "$pkg" own
+  mkdir -p "$(dirname "$tree/.lake/build/$dynlib")"
+  cp "$seed/.lake/build/$dynlib" "$tree/.lake/build/$dynlib"
+  restore_check old-trace "$seed/.lake/build/$dynlib.trace" "$push/.lake/build/$dynlib.trace" \
+    "$tree/.lake/build/$dynlib.trace"
+}
+
 # old_link PUSH PACKAGE DYNLIB: the run `old` of case_native_partial, for P's dynamic library DYNLIB. Its seed is the
 # entry that an older Lake wrote when the service linked DYNLIB from inputs with the plain route's bytes: that Lake's key
 # of a native output of service mode had no marker, so it was the plain route's key of the link. Here the service links
 # DYNLIB with OLD_SERVICE_CC from P's restored object, and Lake writes that entry under service mode's key; the seed is
 # the same mapping file, with its artifact, under the plain route's key alone, in a Lake cache of its own. (a) With the
 # shared cache's entry of DYNLIB, a build restores that entry; (b) without it, the service builds DYNLIB, which Lake
-# records under service mode's key alone. Neither tree gets the seed's bytes.
+# records under service mode's key alone. In (c) and (d), as in (a) and (b), the tree also holds DYNLIB and its trace as
+# that older Lake left them (`plant_old_tree`). No tree keeps the seed's bytes.
 old_link() {
   local push=$1 pkg=$2 dynlib=$3
   local dir seed="part-old-seed-$s" plain key mapping label tree
@@ -352,6 +368,15 @@ old_link() {
   restore_check differ "$tree" "$W/$seed" "$dynlib"
   restore_check mark "$tree/.lake/build/$dynlib.trace"
 
+  label="part-old-trace-hit-$s" tree="$W/part-old-trace-hit-$s"
+  plant_old_tree "$tree" "$W/$seed" "$push" "$pkg" "$dynlib" "$mapping" "$W/$label.cache" "$plain"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "$label" "$label" "$tree" +P:dynlib
+  hello_only "$label"
+  line_kind_result "$label" P:dynlib shared bucket
+  restore_check same "$tree" "$push" "$dynlib"
+  restore_check differ "$tree" "$W/$seed" "$dynlib"
+  restore_check mark "$tree/.lake/build/$dynlib.trace"
+
   label="part-old-miss-$s" tree="$W/part-old-miss-$s"
   test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
   restore_check seed "$mapping" "$W/$seed/.lake/build/$dynlib" "$W/$label.cache" "$plain"
@@ -361,8 +386,37 @@ old_link() {
   line_kind_result "$label" P:dynlib shared executed
   restore_check recorded --seed "$mapping" "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
   restore_check differ "$tree" "$W/$seed" "$dynlib"
+
+  label="part-old-trace-miss-$s" tree="$W/part-old-trace-miss-$s"
+  plant_old_tree "$tree" "$W/$seed" "$push" "$pkg" "$dynlib" "$mapping" "$W/$label.cache" "$plain"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
+  test_cmd_eq P:dynlib run_targets "$label"
+  line_kind_result "$label" P:dynlib shared executed
+  restore_check recorded --seed "$mapping" "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
+  restore_check differ "$tree" "$W/$seed" "$dynlib"
   rm -rf "$dir"
   cp -a "$W/$seed.mappings" "$dir"
+}
+
+# fallback_link PUSH PACKAGE DYNLIB: the run `fallback` of case_native_partial. The shared cache lacks P's dynamic
+# library DYNLIB and the service does not answer, so the local fallback links DYNLIB from P's restored object, with the
+# client's compiler; Lake records it under service mode's key alone, with no service record.
+fallback_link() {
+  local push=$1 pkg=$2 dynlib=$3
+  local dir label="part-fallback-$s" tree="$W/part-fallback-$s"
+  dir=$(pkg_mappings "$pkg")
+  cp -a "$dir" "$W/$label.mappings"
+  test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+  make_precompiled "$tree" "$pkg" own
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local \
+    restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
+  test_cmd_eq '' run_targets "$label"
+  line_kind_result "$label" P:c.o.export c bucket
+  line_kind_result "$label" P:dynlib shared local
+  restore_check same "$tree" "$push" "$dynlib"
+  restore_check recorded --local "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
+  rm -rf "$dir"
+  cp -a "$W/$label.mappings" "$dir"
 }
 
 # (8) The service builds a library of P that the shared cache lacks: P's dynamic library, with P's object restored
@@ -373,10 +427,11 @@ old_link() {
 # service's library under service mode's key alone, never under the plain route's key of the link: the tree's trace,
 # the Lake cache and the outputs file of `lake build -o` name one key. A second build on the same tree replays it with no
 # request, and a later plain-route build on the tree and Lake cache does not take it: it gets the bytes of the client's
-# compiler. In the run `old` (`old_link`), the Lake cache holds the entry that an older Lake wrote for P's dynamic
-# library, which the service linked, under the plain route's key with the service's record: Lake does not restore it,
-# but restores the shared cache's entry of the library, or else has the service build the library.
-# `RESTORE_PARTIAL_RUNS` selects runs.
+# compiler. In the run `old` (`old_link`), the Lake cache, and in two of its builds the tree, hold what an older Lake
+# wrote for P's dynamic library, which the service linked, under the plain route's key with the service's record: Lake
+# takes neither, but restores the shared cache's entry of the library, or else has the service build the library. In
+# the run `fallback` (`fallback_link`), the service does not answer, and Lake records the library that its local
+# fallback links under service mode's key alone. `RESTORE_PARTIAL_RUNS` selects runs.
 case_native_partial() {
   local pkg=part$cutoff push="$W/part-push-$s" dynlib shared part
   make_precompiled "$push" "$pkg" own
@@ -384,7 +439,7 @@ case_native_partial() {
   native_mapped "$pkg"
   dynlib=$(module_libs "$push")
   shared=$(library_libs "$push" P)
-  for part in ${RESTORE_PARTIAL_RUNS:-dynlib shared equal old}; do
+  for part in ${RESTORE_PARTIAL_RUNS:-dynlib shared equal old fallback}; do
     case $part in
       dynlib)
         partial_link "$push" "$pkg" dynlib "$SERVICE_CC" '(^|/)\+?P:dynlib$' +P:dynlib P:dynlib ir/P.c.o.export \
@@ -397,6 +452,8 @@ case_native_partial() {
           $'P:c.o.export\nP:dynlib' ir/P.c.o.export "$dynlib" ir/P.c.o.export ;;
       old)
         old_link "$push" "$pkg" "$dynlib" ;;
+      fallback)
+        fallback_link "$push" "$pkg" "$dynlib" ;;
       *)
         echo "FAILURE: no partial run $part" >&2
         return 1 ;;
@@ -406,8 +463,8 @@ case_native_partial() {
 
 # (4) A LEAN_CC that cannot run. Without LAKE_REMOTE_CACHE, service mode does not use it: the requests, the results and
 # the keys of the native outputs equal those with the client's compiler, and those of the base Lake. With
-# LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs, and the requests and
-# results equal those with no native entry in the shared cache.
+# LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs: the requests, the results
+# and the native outputs' keys (with the service marker) equal those with no native entry in the shared cache.
 case_native_unrunnable() {
   local pkg=cc$cutoff label
   for label in "cc-ref-$s" "cc-unset-$s"; do
@@ -431,11 +488,14 @@ case_native_unrunnable() {
   push_build "cc-push-$s" "$W/cc-push-$s" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
   make_precompiled "$W/cc-miss-$s" "$pkg" own
-  LEAN_CC=$NO_CC restore_build "cc-miss-$s" "cc-miss-$s" "$W/cc-miss-$s" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  LEAN_CC=$NO_CC restore_build "cc-miss-$s" "cc-miss-$s" "$W/cc-miss-$s" -o "$W/cc-miss-$s.outputs" \
+    T.B:elabArts "${NATIVE_TARGETS[@]}"
   restore_check drop "$(pkg_mappings "$pkg")" :
   make_precompiled "$W/cc-none-$s" "$pkg" own
-  restore_build "cc-none-$s" "cc-none-$s" "$W/cc-none-$s" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  restore_build "cc-none-$s" "cc-none-$s" "$W/cc-none-$s" -o "$W/cc-none-$s.outputs" T.B:elabArts \
+    "${NATIVE_TARGETS[@]}"
   same_requests "cc-none-$s" "cc-miss-$s"
+  same_native_keys "cc-none-$s" "cc-miss-$s"
 }
 
 for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
