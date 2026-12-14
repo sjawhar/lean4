@@ -92,6 +92,6 @@ match_text 'for another Lake process to build this input' "$W/d13-b.out"
 for name in a b; do
   lazy_check service-files "$W/d13-$name" "$W/d13-a.requests" "$FAKE_CAS" Rx.A
   check_lines "$W/d13-$name.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 done
 test_cmd "$PYTHON" "$REMOTE_FIXTURES/probe_check.py" --fake "$W/d13-b.requests" "inputs=$FAKE_CAS"
