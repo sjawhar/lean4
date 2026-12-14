@@ -152,6 +152,15 @@ def check_cancelled():
                    for r in rows(tree / "requests.jsonl"))
 
 
+def check_cancelled_before_seal():
+    tree, env = seed("cancelled-before-seal", edited=False)
+    output = helper(tree, dict(env, FAKE_ANSWER_BARRIER=str(tree / "held"),
+                               FAKE_ANSWER_BARRIER_TARGET="T.A0"), "cancelledBeforeSeal")
+    assert "PASS cancelledBeforeSeal:" in output
+    assert not any(r.get("method") == "run" and r["params"]["target"] == "T.Root"
+                   for r in rows(tree / "requests.jsonl"))
+
+
 def check_memory_limit():
     tree, env = seed("memory", edited=False)
     assert "PASS memoryLimit:" in helper(tree, env, "memoryLimit")
@@ -224,8 +233,7 @@ def check_late_closure(race=False):
         assert mapping.pop("remote") == record
         mappings[0].write_text(json.dumps(mapping))
     value.write_text("two")
-    env.update(FAKE_CAS=str(tree / "cas2"), FAKE_LOG=str(tree / "requests.jsonl"),
-               RETRACE_VIEW_BARRIER=str(tree / "view"))
+    env.update(FAKE_CAS=str(tree / "cas2"), FAKE_LOG=str(tree / "requests.jsonl"))
     assert "PASS lateClosure:" in helper(tree, env, "snapshotRace" if race else "lateClosure")
     requests = [row["params"] for row in rows(tree / "requests.jsonl") if row.get("method") == "run"]
     assert [request["target"] for request in requests].count("T.Z") == 1
@@ -246,6 +254,7 @@ if __name__ == "__main__":
         "retry": check_retry,
         "corrupt-record": check_corrupt_record,
         "cancelled": check_cancelled,
+        "cancelled-before-seal": check_cancelled_before_seal,
         "memory-limit": check_memory_limit,
         "late-closure": check_late_closure,
         "snapshot-race": lambda: check_late_closure(race=True),

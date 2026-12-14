@@ -1870,12 +1870,21 @@ structure ModulePromotionState extends ModuleRetraceMemo where
 
 def retraceMemoLimit : Nat := 64 * 1024 * 1024
 
+/--
+A retrace's view from its two reads: the memo first, then the promoted map. A build's successful selections do not
+change, so a summary closed in the memo stays valid in a map read after it; in the other order, the memo could hold a
+summary of a promotion that the map lacks. The reads are arguments so that a test can hold a reader between them.
+-/
+def retraceView (readMemo : BaseIO ModuleRetraceMemo) (readPromoted : BaseIO (NameMap ModuleOutputArtifacts)) :
+    BaseIO ModulePromotionState := do
+  let memo ← readMemo
+  let promoted ← readPromoted
+  return {toModuleRetraceMemo := memo, promoted}
+
 /-- A sealed module's promotion entry is write-once; older closed summaries remain valid in this later map. -/
 def moduleRetraceView : JobM ModulePromotionState := do
   let build ← moduleBuildState
-  let memo ← build.retrace.atomically (m := BaseIO) get
-  let promoted ← build.promoted.atomically (m := BaseIO) get
-  return {toModuleRetraceMemo := memo, promoted}
+  retraceView (build.retrace.atomically (m := BaseIO) get) (build.promoted.atomically (m := BaseIO) get)
 
 def Module.sealSelection (mod : Module) : JobM Unit := do
   let build ← moduleBuildState

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""A public request can finish while its private summary dependency is still promoting."""
+"""A public request (R) can finish while a private import in its summary closure (X) is still promoting. The build's
+memo keeps no summary over X until X is sealed, so R's retraces while X is held and after X publishes both match
+fresh recursion."""
 import json
 from pathlib import Path
 import subprocess
@@ -73,7 +75,9 @@ def check_case(name, corrupt):
                 proc.wait()
     output = output_path.read_text()
     print(output, end="", flush=True)
-    assert "retrace share: T.R hit" not in output, "incomplete summary coverage authorized attempt sharing"
+    # R retraces before its request, while X is held, and again for its outputs, after X published: a summary over the
+    # unsealed X kept by the first retrace would fail the oracle at the second.
+    assert output.count("retrace oracle: T.R OK") >= 2, "R's retraces were not both checked against fresh recursion"
     assert "MISMATCH" not in output
     requests = [r["params"] for r in rows(tree / "requests.jsonl") if r.get("method") == "run"]
     latest_r = [r for r in requests if r["target"] == "T.R"][-1]
