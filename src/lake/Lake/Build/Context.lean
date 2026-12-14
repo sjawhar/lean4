@@ -16,6 +16,7 @@ public import Lean.Util.ModuleUsage
 public import Lake.Build.KeptChecker
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
+public import Lake.Build.Reservations
 
 open System
 namespace Lake
@@ -362,6 +363,11 @@ public structure BuildContext extends BuildConfig, Context where
   with no mutex, and a build makes two per counted run.
   -/
   usageCutoffInFlight : IO.Ref Nat
+  /--
+  The build's in-progress creations of memoized keys and the dependencies among their work, which make
+  the requests of one key that overlap in time share one creation (`Lake.fetchOrReserve`).
+  -/
+  storeReservations : StoreReservations
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext
