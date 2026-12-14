@@ -518,6 +518,7 @@ def mkBuildContext
   usageFacts := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
   remoteStats := ← IO.mkRef {}
+  deferredModuleLines := ← Std.Mutex.new none
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
     s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"
   cancelTk?
@@ -603,7 +604,7 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
-  let logOk ← flushModuleLines mctx.logger
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   if let some mt := bctx.moduleTimes? then
@@ -747,9 +748,11 @@ public def Workspace.checkNoBuild
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
   if let some checker := bctx.keptChecker? then discard <| checker.close.toBaseIO
+  -- No `finalizeBuild` writes this check's deferred module lines
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   -- Ends the stamp writes that `startBuild` started (a check sets no stamps)
   writeStamps
-  return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
+  return result.isOk && logOk -- `isOk` means no failures, and thus no `--no-build` failures
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild

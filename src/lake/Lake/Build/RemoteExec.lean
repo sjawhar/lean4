@@ -658,29 +658,40 @@ structure DeferredModuleLine where
   wallMs : Nat
   outcome : RemoteOutcome
 
-builtin_initialize deferredModuleLines :
-    Std.Mutex (Std.HashMap (FilePath × String) DeferredModuleLine) ← Std.Mutex.new {}
+/-- The module lines of one build that wait for its end, by log file and target. -/
+structure DeferredModuleLines where
+  lines : Std.Mutex (Std.HashMap (FilePath × String) DeferredModuleLine)
+  deriving TypeName
+
+/-- The deferred module lines in the build's cell `deferred` (`BuildContext.deferredModuleLines`). -/
+def DeferredModuleLines.of (deferred : Std.Mutex (Option Dynamic)) : BaseIO DeferredModuleLines :=
+  deferred.atomically (m := BaseIO) do
+    if let some state := (← get).bind (·.get? DeferredModuleLines) then return state
+    let state : DeferredModuleLines := {lines := ← Std.Mutex.new {}}
+    set (some (Dynamic.mk state))
+    return state
 
 /-- A lazy module can finish before a dependent reader falls back to compiling it locally. -/
-public def deferModuleLine (path : FilePath) (target : String) (start : RemoteLogStart)
-    (outcome : RemoteOutcome) : BaseIO Unit := do
+public def deferModuleLine (deferred : Std.Mutex (Option Dynamic)) (path : FilePath) (target : String)
+    (start : RemoteLogStart) (outcome : RemoteOutcome) : BaseIO Unit := do
   let wallMs := (← IO.monoMsNow) - start.monoMs
-  deferredModuleLines.atomically <| modify (·.insert (path, target) {start, wallMs, outcome})
+  (← DeferredModuleLines.of deferred).lines.atomically <| modify (·.insert (path, target) {start, wallMs, outcome})
 
 /-- Replaces the module job's deferred result, or writes the row for a reader with no module job. -/
-public def writeLocalModuleLine (path : FilePath) (target : String) (start : RemoteLogStart) : IO Unit := do
+public def writeLocalModuleLine (deferred : Std.Mutex (Option Dynamic)) (path : FilePath) (target : String)
+    (start : RemoteLogStart) : IO Unit := do
   let outcome : RemoteOutcome := {result := "local", exitCode? := some 0}
   let now ← IO.monoMsNow
   let key := (path, target)
-  let replaced ← deferredModuleLines.atomically (m := BaseIO) <| modifyGet fun lines =>
+  let replaced ← (← DeferredModuleLines.of deferred).lines.atomically (m := BaseIO) <| modifyGet fun lines =>
     match lines[key]? with
     | some row => (true, lines.insert key {row with wallMs := now - row.start.monoMs, outcome})
     | none => (false, lines)
   unless replaced do writeRemoteLog path "lean" target start (now - start.monoMs) outcome
 
 /-- Writes deferred module results once, after all readers in this build have finished. -/
-public def flushModuleLines (logger : MonadLog BaseIO) : BaseIO Bool := do
-  let lines ← deferredModuleLines.atomically <| modifyGet fun lines => (lines, {})
+public def flushModuleLines (deferred : Std.Mutex (Option Dynamic)) (logger : MonadLog BaseIO) : BaseIO Bool := do
+  let lines ← (← DeferredModuleLines.of deferred).lines.atomically <| modifyGet fun lines => (lines, {})
   let mut ok := true
   for ((path, target), row) in lines do
     if let .error e ← (writeRemoteLog path "lean" target row.start row.wallMs row.outcome).toBaseIO then

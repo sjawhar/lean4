@@ -226,3 +226,82 @@ rehash_case lazy-rehash 1
   match_text 'expected one hash for each requested output' "$W/hash-cache-off.out"
   test_exp ! -e "$W/hash-cache-off/$OUT/A.trace"
 )
+
+make_shake_root() {
+  mkdir -p "$1"
+  cat > "$1/lakefile.toml" <<'TOML'
+name = "shakelines"
+defaultTargets = ["ShakeRoot"]
+
+[[lean_lib]]
+name = "ShakeRoot"
+TOML
+  cat > "$1/ShakeRoot.lean" <<'LEAN'
+module
+/-! A module-system default target with no workspace import, for Shake. -/
+public def root : Nat := 1
+LEAN
+}
+# The lines of a build, in the order they were written: the Lean ones, or with `all` every one with its kind
+logged_results() {
+  "$PYTHON" - "$W/$1.jsonl" "${2:-}" <<'PY'
+import json, pathlib, sys
+path, every = pathlib.Path(sys.argv[1]), sys.argv[2] == 'all'
+for line in path.read_text().splitlines() if path.exists() else []:
+    row = json.loads(line)
+    if every:
+        print(row['kind'], row['result'], row['target'])
+    elif row['kind'] == 'lean':
+        print(row['result'], row['target'])
+PY
+}
+
+# L-9: `lake shake` without `--force` runs two builds in one process: the check of the default targets, whose replay
+# defers ShakeRoot's `local-cache` line, and the fetch of ShakeRoot's held import files. Each build writes its own
+# lines: a later build neither replaces the check's line nor is the one that writes it.
+(
+  export LAKE_REMOTE_EXEC_FALLBACK=local
+
+  # The service is down, so the fetch compiles ShakeRoot here, after the check replayed it.
+  tree="$W/shake-lines"
+  make_shake_root "$tree"
+  export LAKE_CACHE_DIR="$W/shake-lines-cache"
+  remote_build shake-lines-seed "$tree" ShakeRoot:elabArts
+  held_only "$tree" ShakeRoot
+  touch "$W/shake-lines-down"
+  FAKE_DOWN_FILE="$W/shake-lines-down" service_at shake-lines "$tree" shake ShakeRoot
+  test_cmd_eq $'local-cache ShakeRoot\nlocal ShakeRoot' logged_results shake-lines
+
+  # Once the import files are present, the check is the process's only build.
+  tree="$W/shake-check"
+  make_shake_root "$tree"
+  export LAKE_CACHE_DIR="$W/shake-check-cache"
+  remote_build shake-check-seed "$tree" ShakeRoot:elabArts
+  service_at shake-fetch "$tree" shake ShakeRoot
+  test_cmd_eq 'local-cache ShakeRoot' logged_results shake-fetch
+  held_only "$tree" ShakeRoot olean olean.server olean.private ir.sig ir
+  service_at shake-check "$tree" shake ShakeRoot
+  test_cmd_eq '' requests shake-check materialize
+  test_cmd_eq 'local-cache ShakeRoot' logged_results shake-check
+)
+
+# L-10: once the import files are present, the check is the only build of `lake shake`, and it writes its deferred
+# line when it ends. A line that it cannot append fails the check, as it fails a job that appends its line itself, so
+# Shake refuses to run.
+(
+  export LAKE_REMOTE_EXEC_FALLBACK=local
+  tree="$W/shake-unlogged"
+  make_shake_root "$tree"
+  export LAKE_CACHE_DIR="$W/shake-unlogged-cache"
+  remote_build shake-unlogged-seed "$tree" ShakeRoot:elabArts
+  service_at shake-unlogged-fetch "$tree" shake --fix ShakeRoot
+  match_text 'No edits required.' "$W/shake-unlogged-fetch.stdout"
+  # The deferred line is the check's only one: no other line can fail the check before its end.
+  test_cmd_eq 'lean local-cache ShakeRoot' logged_results shake-unlogged-fetch all
+  # Lake opens the log only to append a line, and opening a directory to append fails, also for root.
+  mkdir "$W/shake-unlogged-blocked.jsonl"
+  status_is nonzero service_at shake-unlogged-blocked "$tree" shake --fix ShakeRoot
+  match_text 'ShakeRoot: could not append its line to LAKE_REMOTE_EXEC_LOG' "$W/shake-unlogged-blocked.stderr"
+  match_text 'there are out of date oleans' "$W/shake-unlogged-blocked.stderr"
+  no_match_text 'No edits required.' "$W/shake-unlogged-blocked.stdout"
+)

@@ -1928,12 +1928,14 @@ structure ModuleLine where
   /-- When the job's work started. -/
   start : IO.Ref (Option RemoteLogStart)
   written : IO.Ref Bool
+  /-- The cell of the job's build where a lazy result waits for the build's end (`BuildContext.deferredModuleLines`). -/
+  deferred : Std.Mutex (Option Dynamic)
 
-def ModuleLine.new (cfg : RemoteExecConfig) : BaseIO ModuleLine :=
+def ModuleLine.new (cfg : RemoteExecConfig) (deferred : Std.Mutex (Option Dynamic)) : BaseIO ModuleLine :=
   return {
     log? := cfg.log?, mayRebuildLocally := cfg.lazy && cfg.fallback == .compileLocally
     outcome := ← IO.mkRef (.error "setup"), found := ← IO.mkRef none, start := ← IO.mkRef none
-    written := ← IO.mkRef false }
+    written := ← IO.mkRef false, deferred }
 
 /-- Notes outputs found without a compile (`ModuleLine.found`): `bucket` when the shared remote cache's
 mapping named them, which is not the service, so with no record; else `local-cache` with `record?`. -/
@@ -1972,7 +1974,7 @@ def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO
   let target := mod.name.toString
   if line.mayRebuildLocally && o.outputs?.isSome &&
       (o.result == "local-cache" || o.result == "kept" || o.result == "cached" || o.result == "executed") then
-    deferModuleLine log target start o
+    deferModuleLine line.deferred log target start o
   else
     appendRemoteLog log "lean" target start o
 
@@ -2752,7 +2754,7 @@ partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
       setTrace trace
     recordRemoteLocal
     if let some log := (← getLakeEnv).remoteExec?.bind (·.log?) then
-      writeLocalModuleLine log mod.name.toString start
+      writeLocalModuleLine (← getBuildContext).deferredModuleLines log mod.name.toString start
     return .ok arts
   let arts ← match rebuilt with
     | .ok arts => pure arts
@@ -4392,7 +4394,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   let moduleTimes? ← getModuleTimes?
   let prio := moduleTimes?.map (·.prio mod.name) |>.getD Task.Priority.default
   -- In service mode, the job writes one line to `LAKE_REMOTE_EXEC_LOG`, on every path (`ModuleLine`)
-  let line? ← (← getLakeEnv).remoteExec?.mapM fun cfg => liftM (ModuleLine.new cfg)
+  let deferred := (← getBuildContext).deferredModuleLines
+  let line? ← (← getLakeEnv).remoteExec?.mapM fun cfg => liftM (ModuleLine.new cfg deferred)
   -- While another build holds the claim of the module's input, the job waits without a thread,
   -- and then fetches again (see `runWithClaimWaits`)
   let job ← presetupJob.bindM (prio := prio) fun presetup => do
