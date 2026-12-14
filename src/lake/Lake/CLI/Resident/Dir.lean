@@ -273,7 +273,7 @@ public def ensureSecretRoot : IO FilePath := do
 public def secretFile (root : FilePath) (id : String) : FilePath := root / id
 
 /-- Lifecycle cleanup cannot wait on a background check or artifact carry. -/
-@[inline] private def removeLifecycleFile (path : FilePath) : BaseIO Unit :=
+@[inline] def removeLifecycleFile (path : FilePath) : BaseIO Unit :=
   discard <| (IO.FS.removeFile path).toBaseIO
 
 /-- Removes the secret file of `id` in `secretRoot`, if it exists. -/
