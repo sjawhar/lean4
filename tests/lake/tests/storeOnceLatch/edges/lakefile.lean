@@ -46,7 +46,20 @@ def signal (name : String) : IO Unit := do
 def event (line : String) : IO Unit := do
   IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
 
-def waitFor (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (name : String) : IO Unit := onDedicated do
   let path ← gateFile name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -54,7 +67,7 @@ def waitFor (name : String) : IO Unit := do
       throw <| IO.userError s!"{← variant}: gate timed out: {name}"
     IO.sleep 10
 
-def waitFinished (label : String) (job : Job α) : IO Unit := do
+def waitFinished (label : String) (job : Job α) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← IO.hasFinished job.task) do
     if (← IO.monoMsNow) - start ≥ 60000 then
@@ -62,7 +75,7 @@ def waitFinished (label : String) (job : Job α) : IO Unit := do
     IO.sleep 10
   event s!"{label} ended"
 
-def waitStored (ref : IO.Ref (Option (Job Unit))) : IO (Job Unit) := do
+def waitStored (ref : IO.Ref (Option (Job Unit))) : IO (Job Unit) := onDedicated do
   let start ← IO.monoMsNow
   while true do
     if let some job ← ref.get then return job
@@ -77,7 +90,8 @@ def recordingRaise (name : String) (act : FetchM α) : FetchM α := do
     event s!"fetch raised {name}"
     throw pos
 
-def waitCounts (pkg : Package) (name : Name) (made joined : Nat) : FetchM Bool := do
+def waitCounts (pkg : Package) (name : Name) (made joined : Nat) :
+    FetchM Bool := onDedicatedFetch do
   let key := (pkg.facet name).key
   let raised ← gateFile s!"raised-{name}"
   let start ← IO.monoMsNow
@@ -92,7 +106,7 @@ def waitCounts (pkg : Package) (name : Name) (made joined : Nat) : FetchM Bool :
     IO.sleep 10
   return false
 
-def waitNoLive (key : BuildKey) : FetchM Unit := do
+def waitNoLive (key : BuildKey) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (_, _, live) ← reservationCounts key
@@ -162,7 +176,7 @@ def snapshotFetchL (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) :
     error "expected a snapshot hit on L"
   fetchFrom snapshot (pkg.facet `l)
 
-def waitL2Published (pkg : Package) : FetchM Unit := do
+def waitL2Published (pkg : Package) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     if ((← getBuildStoreSnapshot).getInfo? (pkg.facet `l2) (α := Unit)).isSome then return
@@ -976,21 +990,24 @@ target run pkg : Unit := do
     discard <| IO.wait rv.r1Ready.result!
     discard <| IO.wait rv.r2Ready.result!
     let res := (← getBuildContext).storeReservations
-    let hold : BaseIO Unit := res.state.atomically do
+    let hold : IO Unit := res.state.atomically do
       rv.revivalBlocked.set true
       rv.startR1.resolve ()
-      let start ← IO.monoMsNow
-      while !(← rv.r1Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
-        IO.sleep 1
+      onDedicated do
+        let start ← IO.monoMsNow
+        while !(← rv.r1Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
+          IO.sleep 1
       -- Give awake R1 time to reach the table mutex before starting R2.
       IO.sleep 50
       rv.startR2.resolve ()
-      let start ← IO.monoMsNow
-      while !(← rv.r2Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
-        IO.sleep 1
-      let start ← IO.monoMsNow
-      while !(← rv.r2Entered.get) && (← IO.monoMsNow) - start < 200 do
-        IO.sleep 1
+      onDedicated do
+        let start ← IO.monoMsNow
+        while !(← rv.r2Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
+          IO.sleep 1
+      onDedicated do
+        let start ← IO.monoMsNow
+        while !(← rv.r2Entered.get) && (← IO.monoMsNow) - start < 200 do
+          IO.sleep 1
       rv.revivalBlocked.set false
     hold
     discard rv.r1.await
