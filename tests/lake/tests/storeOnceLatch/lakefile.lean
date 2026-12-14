@@ -33,7 +33,20 @@ def nextCreation : IO Nat := do
       | _ => throw e
   return n
 
-def waitFor (label : String) (ready : BaseIO Bool) (bounded := true) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (label : String) (ready : BaseIO Bool) (bounded := true) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← ready) do
     if bounded && (← IO.monoMsNow) - start ≥ 60000 then
@@ -49,7 +62,7 @@ def recordingRaise (act : FetchM α) : FetchM α := do
     signal "join-raised"
     throw pos
 
-def waitCounts (key : BuildKey) (joins : Nat) : FetchM Unit := do
+def waitCounts (key : BuildKey) (joins : Nat) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, _) ← reservationCounts key
@@ -220,7 +233,8 @@ def runSyncBoundary (pkg : Package) : FetchM (Job Unit) := do
     let token ← (← fetchHeld pkg).await
     checkToken token
     IO.println s!"sync request token={token}"
-  let release ← Job.async do
+  -- The sync join runs inside `input.resolve` on the root's worker; its `Task.get` adds no worker.
+  let release ← Job.async (prio := .dedicated) do
     if overlap then
       waitCounts (← heldKey pkg) 1
       -- Let the registered join enter Task.get before publishing the creator's job.
