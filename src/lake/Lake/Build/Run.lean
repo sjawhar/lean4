@@ -554,7 +554,10 @@ def Workspace.startBuild
 : BaseIO (Job α) := do
   -- Each caller ends the build with `writeStamps`
   startStampWrites
-  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
+  let bctx := {bctx with
+    stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
   let observer? ← buildStoreObserver.get
   let compute : SpawnM (Job α) := do
     if let some observe := observer? then

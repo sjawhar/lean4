@@ -676,7 +676,9 @@ A new binary entry is a hard link to `file` where the file system allows it. A t
 written, because its normalized bytes can differ from those of `file` (e.g., in line endings).
 Entries are written by `writeBinFileIfNew`, so an entry's name never holds part of a file.
 
-Returns whether the entry exists afterwards. Where a hard link into the cache fails (other than for
+Returns whether the entry exists afterwards: `some true` when the entry is `file` itself (the same
+inode, so it has `file`'s mode), `some false` when it is another file, `none` when there is no
+entry. Where a hard link into the cache fails (other than for
 an existing file), nothing publishes a whole entry without replacing a file, so this caches nothing
 and logs that at the verbose level; the build goes on with `file`. A hard link that fails because
 the file system cannot hard-link (`cannotHardLink`, i.e., `EPERM`) is remembered for the cache's
@@ -687,15 +689,15 @@ system) goes on to the temporary copy, whose write reports an error that prevent
 -/
 def Cache.insertEntry
   (cache : Cache) (descr : ArtifactDescr) (file : FilePath) (bytes : ByteArray) (text : Bool)
-: LogIO Bool := do
+: LogIO (Option Bool) := do
   let entry := cache.artifactDir / descr.relPath
   if (← entry.pathExists) then
     if (← (file.isSameFile entry).toBaseIO) matches .ok true then
-      return true
+      return some true
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
-        return true
+        return some false
       match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
       | .ok moved =>
         logWarning s!"{entry}: cached artifact does not match its content hash; \
@@ -704,28 +706,29 @@ def Cache.insertEntry
         error s!"failed to cache artifact: {entry}: cached artifact does not match its content \
           hash, and it could not be moved into quarantine: {e}"
     | .error (.noFileOrDirectory ..) => pure () -- removed since, e.g., by a garbage collection
-    | .error _ => return true
+    | .error _ => return some false
   else
     cacheIO <| createParentDirs entry
   if let some (_, e) := (← noHardLinkDirs.get).find? (·.1 == cache.artifactDir) then
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link an earlier \
       entry: {e}"
-    return false
-  let linked : Except IO.Error Unit ← cacheIO do
+    return none
+  let linked : Except IO.Error Bool ← cacheIO do
     unless text do
       match (← (IO.FS.hardLink file entry).toBaseIO) with
-      | .ok _ | .error (.alreadyExists ..) => return .ok ()
+      | .ok _ => return .ok true
+      | .error (.alreadyExists ..) => return .ok false
       | .error e =>
         -- The file system cannot hard-link, so the temporary copy cannot be linked either
         if cannotHardLink e then return .error e
-    writeBinFileIfNew entry bytes
+    return (← writeBinFileIfNew entry bytes).map fun _ => false
   match linked with
-  | .ok _ => return true
+  | .ok same => return some same
   | .error e =>
     if cannotHardLink e then
       noHardLinkDirs.modify (·.push (cache.artifactDir, e))
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link the entry: {e}"
-    return false
+    return none
 
 /--
 Returns the bytes that the cache entry of `file` holds (its contents, with normalized line endings
@@ -760,9 +763,11 @@ public def Cache.saveArtifactIfMatches
   -- writing to such paths as this can corrupt the cache if the file is hard linked
   let r := {read := true, write := false, execution := exe && !text}
   cacheIO <| setAccessRightsIfChanged file ⟨r, r, r⟩
-  let cached ← cache.insertEntry descr file bytes text
+  let entry? ← cache.insertEntry descr file bytes text
+  let cached := entry?.isSome
   cacheIO do
-    if cached then setAccessRightsIfChanged cacheFile ⟨r, r, r⟩
+    -- An entry that is `file` itself got its mode above
+    if entry? == some false then setAccessRightsIfChanged cacheFile ⟨r, r, r⟩
     if writeHash then writeFileHash file hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile

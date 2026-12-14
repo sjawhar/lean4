@@ -12,7 +12,7 @@ check_lines() {
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" "$@" --unique
 }
 
-# L-4 (bucket): seed the mock remote cache, then restore by input hash when the
+# The bucket result: seed the mock remote cache, then restore by input hash when the
 # service is down. Start the remoteCache fixture before other builds populate work/.
 (
   source ../remoteCache/lib.sh
@@ -28,7 +28,7 @@ check_lines() {
   check_lines bucket --modules T.A --expect 'T.A:result=bucket,rest=null'
 )
 
-# L-1: prepare a current trace, a stale B, and a service-cached action. Local
+# Prepare a current trace, a stale B, and a service-cached action. Local
 # depends on the other results so it cannot stop the service before they finish.
 make_log_tree() {
   local tree=$1 mod
@@ -82,7 +82,7 @@ PY
     --same-as "$W/mixed.jsonl:action,outputs"
 )
 
-# L-2: check both existing readers against the last legacy line. The second
+# Check both existing readers against the last legacy line. The second
 # summary is immediately after it, with the same counts plus the kept rows.
 summary() {
   "$PYTHON" - "$W/$1.out" "$W/$1.jsonl" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
@@ -134,7 +134,7 @@ test_cmd_eq T.A run_targets quiet
 build_at nonservice "$W/nonservice" T.A
 for label in quiet nonservice; do no_match_pat '^lake: (remote|usage cutoff): ' "$W/$label.out"; done
 
-# L-3: the fallback keeps B and the count reflects it even when no run was sent.
+# The fallback keeps B and the count reflects it even when no run was sent.
 make_chain "$W/outage"
 FAKE_CAS="$W/outage-cas" remote_build outage-seed "$W/outage" T.B
 unused_edit "$W/outage"
@@ -143,7 +143,7 @@ hello_only outage
 test_cmd_eq $'kept T.B\nlocal T.A' remote_results outage
 summary outage on on unreachable 0 0 1
 
-# L-4 (mismatch, error, import-failed): each also checks that the row comes from
+# The toolchain-mismatch, error and import-failed results: each also checks that the row comes from
 # the expected module's job rather than being a second row for a different job.
 make_chain "$W/mismatch"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_GITHASH=0000000000000000000000000000000000000000 remote_build mismatch "$W/mismatch" T.A
@@ -155,7 +155,7 @@ test_cmd_eq T.A run_targets error
 check_lines error --modules T.A,T.B --expect 'T.A:result=error,code=TEST_ERROR' \
   --expect 'T.B:result=import-failed,rest=null'
 
-# L-5 and the remaining L-4 results. Compare every field except the clock
+# The remaining failed results. Compare every field except the clock
 # fields with the release Lake for each failed compile and setting.
 run_failure() (
   label=$1 code=$2 result=$3
@@ -176,7 +176,7 @@ run_failure() (
   check_lines "$label" --modules T.A --expect "T.A:result=$result,rest=null"
 )
 if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
-  echo 'REFERENCE NOT RUN: L-5 requires C_SOURCE_REFERENCE_LAKE (release Lake)'
+  echo 'REFERENCE NOT RUN: the comparison of failed compiles requires C_SOURCE_REFERENCE_LAKE (release Lake)'
 else
   test_exp -x "$C_SOURCE_REFERENCE_LAKE"
 fi

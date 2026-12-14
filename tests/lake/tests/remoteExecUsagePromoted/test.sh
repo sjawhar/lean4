@@ -3,7 +3,7 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# R7: A and I finish locally. W brings the service back during its own local compile,
+# A and I finish locally. W brings the service back during its own local compile,
 # so M's service request has to promote A, I and W instead of reusing their local files.
 make_promotion() {
   make_pkg "$1"

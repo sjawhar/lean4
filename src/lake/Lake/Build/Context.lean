@@ -286,6 +286,14 @@ public structure BuildContext extends BuildConfig, Context where
   /-- Counts and state for the build-service end-of-build line (`lake: remote: …`, contract C5.1). -/
   remoteStats : IO.Ref RemoteStats
   /--
+  The build's module service and promotion state, which `Lake.Build.Module` keeps here (`moduleBuildState`). It is
+  `Dynamic` because its type is defined there, and `Workspace.startBuild` makes a new, empty cell for each build.
+  -/
+  moduleBuildState? : Option (Std.Mutex (Option Dynamic)) := none
+  /-- The build's native artifacts and promotions, which `Lake.Build.RemoteExec` keeps here (`nativeBuildState`), as
+  `moduleBuildState?` holds the modules'. -/
+  nativeBuildState? : Option (Std.Mutex (Option Dynamic)) := none
+  /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.
   -/

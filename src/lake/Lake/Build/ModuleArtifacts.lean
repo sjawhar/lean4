@@ -127,7 +127,10 @@ public structure ModuleOutputArtifacts where
   usekey? : Option Artifact := none
   /-- See `ModuleOutputDescrs.keptFrom?`. -/
   keptFrom? : Option Hash := none
-  /-- The service read the source by path with usage cutoff enabled. Do not publish these outputs. -/
+  /--
+  No trace describes these service outputs: the source went by path, or the promoted inputs could not be traced.
+  Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
+  -/
   untraced : Bool := false
 
 /-- Content hashes of the artifacts. -/
