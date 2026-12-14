@@ -14,7 +14,14 @@ def gateFile (name : String) : IO FilePath := do
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gateFile name) ""
 
-def waitFor (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def waitFor (name : String) : IO Unit := onDedicated do
   let file ← gateFile name
   let start ← IO.monoMsNow
   while !(← file.pathExists) do
