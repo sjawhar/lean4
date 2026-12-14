@@ -580,8 +580,8 @@ Records a compile in the usage index (`usageIndexDir`): `out`, its outputs entry
 outputs (`remote?`), if any, and the cached build `log` (`cachedLog?`), which a restore replays. The entry's `name`
 is the hash of its dependency state (`Module.indexUsage`). It names no cache service, so it resolves only against
 this cache. `compact?`, if given, is its compact usage record (`usageIndexCompactFile`), written first so a lookup
-that finds the entry finds the record too. Each file is written under a temporary name, flushed (see
-`writeFileFlushed`) and renamed onto its own; a write or rename that fails removes its temporary file.
+that finds the entry finds the record too. Each file is written under a temporary name, flushed to the operating system
+(not synced; see `writeFileFlushed`) and renamed onto its own; a write or rename that fails removes its temporary file.
 A reader sees the old complete file or the new one, and two writers of one name write the outputs of compiles of the
 same dependency state, either of which is valid. A rewrite makes the file recent again. Then removes the files beyond
 the `usageIndexSize` most recently written with their records, temporary files an hour older than this one (left by

@@ -153,13 +153,22 @@ returning, so that a failed write is reported here. {lean}`IO.FS.writeFile` leav
 its last part, in the stream's buffer, and the handle's finalizer ignores the error of that
 buffer's write when it closes the file (e.g., on a full disk): a caller that then renames the
 file would publish part of it.
+
+The bytes are flushed to the operating system, not synced to the disk, and an error that only
+closing the file would report is not seen: after a power loss, the file can hold less than
+{lean}`content`.
 -/
 public def writeFileFlushed (path : FilePath) (content : String) : IO Unit := do
   let h ← IO.FS.Handle.mk path .write
   h.putStr content
   h.flush
 
-/-- Checks buffered-write errors for binary content before the handle's finalizer can discard them. -/
+/--
+Writes the bytes {lean}`content` to the file {lean}`path` as {lean}`writeFileFlushed` writes a
+string: it flushes them before returning, so that a failed write is reported here and not
+discarded by the handle's finalizer. The bytes are flushed to the operating system, not synced to
+the disk.
+-/
 public def writeBinFileFlushed (path : FilePath) (content : ByteArray) : IO Unit := do
   let h ← IO.FS.Handle.mk path .write
   h.write content
@@ -168,8 +177,9 @@ public def writeBinFileFlushed (path : FilePath) (content : ByteArray) : IO Unit
 /--
 Replaces the contents of {lean}`path` with {lean}`content`: writes a temporary file next to it
 (see {lean}`uniqueTmpPath`) and renames it into place, so that a reader sees either the old or
-the new contents, never a part. The temporary file is flushed before the rename (see
-{lean}`writeFileFlushed`), so a write that fails is reported and renames nothing.
+the new contents, never a part. The temporary file is flushed to the operating system, not
+synced, before the rename (see {lean}`writeFileFlushed`), so a write that fails is reported and
+renames nothing.
 -/
 public def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
   createParentDirs path
@@ -203,8 +213,8 @@ public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
     | e => throw e
 
 /--
-Copy a file from {lean}`src` to {lean}`dst`, reporting a write of {lean}`dst` that fails (see
-{lean}`writeBinFileFlushed`).
+Copy a file from {lean}`src` to {lean}`dst`, reporting a write of {lean}`dst` that fails: the bytes
+are flushed to the operating system, not synced (see {lean}`writeBinFileFlushed`).
 -/
 public def copyFile (src dst : FilePath) : IO Unit := do
   let contents ← IO.FS.readBinFile src

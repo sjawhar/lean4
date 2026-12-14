@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""LINUX-2390: promotion overlaps imports, preserves inputs, and publishes only successful results."""
+"""LINUX-2390: promotion overlaps imports, preserves inputs, publishes only successful results, and a cancelled
+request waits for every settle worker before the build reports its failure."""
 import json
 import os
 from pathlib import Path
@@ -227,6 +228,57 @@ with (tree / "token-cancel.log").open("w") as log:
 check(case, no_record(tree, "A0"), "the held promotion publishes no service record after token cancellation")
 check(case, all(p["target"] != "T.Root" for p in runs(tree / "requests.jsonl")),
       "the token-cancelled edited module sends no request")
+
+case = "cancel-waits-for-workers"
+tree, env = seed(case, token_cancel=True)
+held = tree / "held"
+go = tree / "cancel.go"
+cancelled = tree / "cancelled"
+output = tree / "cancel-waits.log"
+workers = min(16, N)  # `maxImportPromotions`: each settle worker holds its first import at the service
+
+
+def ended(proc):
+    text = output.read_text()
+    return proc.poll() is not None or "logged failures" in text or "build failed" in text
+
+
+with output.open("w") as log:
+    proc = subprocess.Popen([LAKE, "-d", str(tree), "--fail-fast", "build", "T.Root:elabArts", "cancelPromotion"],
+                            stdout=log, stderr=subprocess.STDOUT,
+                            env=dict(env, FAKE_ANSWER_BARRIER=str(held), FAKE_ANSWER_BARRIER_TARGET="*",
+                                     PROMOTION_HELD=str(go), PROMOTION_CANCELLED=str(cancelled)))
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and len(list(tree.glob("held.*.ran"))) < workers and proc.poll() is None:
+            time.sleep(0.02)
+        all_held = len(list(tree.glob("held.*.ran"))) == workers
+        check(case, all_held, f"each of {workers} settle workers holds an import at the service")
+        go.touch()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not cancelled.exists() and proc.poll() is None:
+            time.sleep(0.02)
+        check(case, cancelled.exists(), "a custom Lake target sets the in-process token while every worker is held")
+        arrived = [p["target"] for p in runs(tree / "requests.jsonl")]
+        check(case, len(arrived) == workers, f"the service got one request from each worker ({len(arrived)})")
+        if all_held and cancelled.exists() and len(arrived) == workers:
+            # The released workers fail at their next cancellation check. The request awaits its workers in spawn
+            # order, and the first spawned is the likeliest to send the first request, so the last to arrive stays held.
+            last = arrived[-1]
+            for target in arrived[:-1]:
+                Path(f"{held}.{target}.answer").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not ended(proc):
+                time.sleep(0.05)
+            check(case, not ended(proc), f"the build reports no failure while {last} still waits at the service")
+            Path(f"{held}.{last}.answer").touch()
+            check(case, proc.wait(timeout=120) != 0, "the token-cancelled build fails once the held import answers")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+check(case, all(no_record(tree, f"A{i}") for i in range(N)), "no import publishes a service record")
+check(case, all(p["target"] != "T.Root" for p in runs(tree / "requests.jsonl")), "the edited module sends no request")
 
 if failures:
     sys.exit("promotion failures:\n" + "\n".join(failures))

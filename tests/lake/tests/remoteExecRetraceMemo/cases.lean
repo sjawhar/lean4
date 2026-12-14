@@ -106,6 +106,44 @@ def cancelled : FetchM (Job Unit) := withRegisterJob "cancellation fixture" <| J
   if trace.remote?.isSome then error "a cancelled promotion published a service record"
   logInfo "PASS cancelled: cancellation after restore publishes no trace, promotion, seal or summary"
 
+def cancelledBeforeSeal : FetchM (Job Unit) := withRegisterJob "seal cancellation fixture" <| Job.async do
+  let root ← selected `T.Root
+  let leaf ← selected `T.A0
+  discard <| (← root.presetup.fetch).await
+  let some session ← remoteSession? | error "the seal cancellation fixture needs service mode"
+  let some tk := (← getBuildContext).cancelTk? | error "the seal cancellation fixture needs a build token"
+  let some barrier ← IO.getEnv "FAKE_ANSWER_BARRIER" | error "the seal cancellation fixture needs an answer barrier"
+  let held := FilePath.mk (barrier ++ ".ran")
+  let release := FilePath.mk (barrier ++ ".answer")
+  let build ← moduleBuildState
+  -- The fixture owns A0's single flight and sets the token after A0's promotion, before the result reaches a waiter:
+  -- the waiter's `serviceFor` passes its first cancellation check and meets the token at the check before the seal.
+  let owner ← Job.async (prio := .dedicated) do
+    promoteOnce build.promotions leaf.name do
+      let result ← leaf.promote session
+      tk.set
+      return result
+  for _ in [:6000] do
+    if ← held.pathExists then break
+    IO.sleep 10
+  unless ← held.pathExists do error "precondition failed: A0's promotion did not reach the service"
+  let entered ← IO.Promise.new
+  let waiter ← Job.async (prio := .dedicated) do
+    entered.resolve ()
+    leaf.serviceFor session
+  discard <| IO.wait entered.result?
+  -- Nothing sets the token before the release; the pause covers the waiter's two steps to its first check.
+  IO.sleep 500
+  if ← IO.hasFinished waiter.task then error "precondition failed: the waiter did not wait for A0's promotion"
+  IO.FS.writeFile release ""
+  unless (← owner.wait) matches .ok (.ok _) _ do error "precondition failed: A0's promotion did not succeed"
+  unless (← waiter.wait).isCanceled do error "a waiter ignored the token set after A0's promotion"
+  let state ← moduleRetraceView
+  unless state.promoted.contains leaf.name do error "precondition failed: A0 is not promoted"
+  if state.selections.contains leaf.name || state.summaries.contains leaf.name then
+    error "a promotion cancelled before its seal sealed its selection or kept a summary"
+  logInfo "PASS cancelledBeforeSeal: a token set after a promotion and before its seal leaves it unsealed"
+
 def memoryLimit : FetchM (Job Unit) := withRegisterJob "memory fixture" <| Job.async do
   let root ← selected `T.Root
   let right ← selected `T.Right
@@ -139,26 +177,39 @@ def lateClosure (race : Bool) : FetchM (Job Unit) := withRegisterJob "closure fi
   if before.promoted.contains z.name || before.selections.contains z.name then
     error "the fixture settled Z before X's first summary"
   let first ← traced root setup session before
-  let pending? ← if race then do
-      let some barrier ← IO.getEnv "RETRACE_VIEW_BARRIER" | error "the race fixture needs a view barrier"
-      IO.FS.writeFile (barrier ++ ".armed") ""
+  let paused? ← if race then do
+      let build ← moduleBuildState
+      let held ← IO.Promise.new
+      let resume ← IO.Promise.new
+      let firstRead ← IO.mkRef true
+      -- Whichever read `retraceView` makes first, the reader then waits while Z is promoted and X's summary closes
+      let pause : BaseIO Unit := do
+        if ← firstRead.modifyGet (·, false) then
+          held.resolve ()
+          discard <| IO.wait resume.result?
       let reader ← Job.async (prio := .dedicated) do
-        traced root setup session (← moduleRetraceView)
-      for _ in [:6000] do
-        if (← IO.hasFinished reader.task) || (← (FilePath.mk (barrier ++ ".held")).pathExists) then break
-        IO.sleep 10
-      unless (← IO.hasFinished reader.task) || (← (FilePath.mk (barrier ++ ".held")).pathExists) do
-        error "the earlier reader reached neither its view nor the reversed-order barrier"
-      pure (some (reader, barrier))
+        let view ← retraceView
+          (do
+            let memo ← build.retrace.atomically (m := BaseIO) get
+            pause
+            return memo)
+          (do
+            let promoted ← build.promoted.atomically (m := BaseIO) get
+            pause
+            return promoted)
+        traced root setup session view
+      discard <| IO.wait held.result?
+      pure (some (reader, resume))
     else pure none
   promoteTest z session
   discard <| traced other otherSetup session (← moduleRetraceView)
-  if let some (reader, barrier) := pending? then
-    IO.FS.writeFile (barrier ++ ".release") ""
-    let earlier ← reader.await
-    unless sameRetrace earlier first do error "an earlier reader took a later summary"
   let last ← traced root setup session (← moduleRetraceView)
   if sameRetrace first last then error "Z's changed output did not change the consumer trace"
+  if let some (reader, resume) := paused? then
+    resume.resolve ()
+    -- Its memo from before Z's promotion holds no summary over Z, so its later promoted map gives the trace after Z
+    unless sameRetrace (← reader.await) last do
+      error "a reader paused between its reads paired a promoted map with a later memo"
   let earlier ← traced root setup session before
   unless sameRetrace earlier first do error "late publication changed an immutable earlier view"
   logInfo "PASS lateClosure: W/X/Z traces and closed summaries match fresh recursion before and after Z"
@@ -245,8 +296,8 @@ def generations (ws : Workspace) : IO Unit := do
 
 public def main (args : List String) : IO UInt32 := do
   let [tree, action] := args
-    | throw <| IO.userError "usage: lean --run cases.lean TREE {snapshot|failedSelection|retrySelection|cancelled|memoryLimit|lateClosure|snapshotRace|generations}"
-  unless ["snapshot", "failedSelection", "retrySelection", "cancelled", "memoryLimit", "lateClosure", "snapshotRace", "generations"].contains action do
+    | throw <| IO.userError "usage: lean --run cases.lean TREE {snapshot|failedSelection|retrySelection|cancelled|cancelledBeforeSeal|memoryLimit|lateClosure|snapshotRace|generations}"
+  unless ["snapshot", "failedSelection", "retrySelection", "cancelled", "cancelledBeforeSeal", "memoryLimit", "lateClosure", "snapshotRace", "generations"].contains action do
     throw <| IO.userError s!"unknown retrace fixture: {action}"
   let tree ← IO.FS.realPath tree
   let (elan?, lean?, lake?) ← findInstall?
@@ -261,6 +312,7 @@ public def main (args : List String) : IO UInt32 := do
   | "failedSelection" => ws.runBuild failedSelection {verbosity := .verbose}
   | "retrySelection" => ws.runBuild retrySelection {verbosity := .verbose}
   | "cancelled" => ws.runBuild cancelled {verbosity := .verbose, failFast := true}
+  | "cancelledBeforeSeal" => ws.runBuild cancelledBeforeSeal {verbosity := .verbose, failFast := true}
   | "memoryLimit" => ws.runBuild memoryLimit {verbosity := .verbose}
   | "lateClosure" => ws.runBuild (lateClosure false) {verbosity := .verbose}
   | "snapshotRace" => ws.runBuild (lateClosure true) {verbosity := .verbose}

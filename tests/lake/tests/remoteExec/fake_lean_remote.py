@@ -98,10 +98,11 @@ Knobs, all through the environment:
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
-  FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
+  FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target (`*` as for the answer barrier)
   FAKE_ANSWER_BARRIER file prefix: mark <prefix>.ran after the action ran or its cached result was
                       found, then wait for <prefix>.answer before answering
-  FAKE_ANSWER_BARRIER_TARGET  if set, restrict the answer barrier to this target
+  FAKE_ANSWER_BARRIER_TARGET  if set, restrict the answer barrier to this target; `*`: every target,
+                      each with its own files <prefix>.<target>.ran and <prefix>.<target>.answer
   FAKE_MODULE_INPUTS  comma-separated targets whose first input must be the path input
                       `src/<Target/Path>.lean`; answer INVALID otherwise, as the bridge does for a
                       declaration in its `config.json`
@@ -284,7 +285,8 @@ def undeclared():
 def wait_at_barrier(kind, mark, release, target):
     var = f"FAKE_{kind.upper()}_BARRIER"
     prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
-    if not prefix or (only and target != only): return
+    if not prefix or (only and only != "*" and target != only): return
+    if only == "*": prefix += "." + target
     open(prefix + "." + mark, "w").close()
     release_path = prefix + "." + release
     deadline = time.monotonic() + 30

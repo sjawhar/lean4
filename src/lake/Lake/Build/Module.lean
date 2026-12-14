@@ -2126,12 +2126,21 @@ structure ModulePromotionState extends ModuleRetraceMemo where
 
 def retraceMemoLimit : Nat := 64 * 1024 * 1024
 
+/--
+A retrace's view from its two reads: the memo first, then the promoted map. A build's successful selections do not
+change, so a summary closed in the memo stays valid in a map read after it; in the other order, the memo could hold a
+summary of a promotion that the map lacks. The reads are arguments so that a test can hold a reader between them.
+-/
+def retraceView (readMemo : BaseIO ModuleRetraceMemo) (readPromoted : BaseIO (NameMap ModuleOutputArtifacts)) :
+    BaseIO ModulePromotionState := do
+  let memo ← readMemo
+  let promoted ← readPromoted
+  return {toModuleRetraceMemo := memo, promoted}
+
 /-- A sealed module's promotion entry is write-once; older closed summaries remain valid in this later map. -/
 def moduleRetraceView : JobM ModulePromotionState := do
   let build ← moduleBuildState
-  let memo ← build.retrace.atomically (m := BaseIO) get
-  let promoted ← build.promoted.atomically (m := BaseIO) get
-  return {toModuleRetraceMemo := memo, promoted}
+  retraceView (build.retrace.atomically (m := BaseIO) get) (build.promoted.atomically (m := BaseIO) get)
 
 def Module.sealSelection (mod : Module) : JobM Unit := do
   let build ← moduleBuildState
@@ -2177,14 +2186,20 @@ def ModuleOutputArtifacts.changedImports (old new : ModuleOutputArtifacts) (impo
     (imports.irSig?.isSome && changed old.irSig? new.irSig?) ||
     (imports.ir?.isSome && changed old.ir? new.ir?)
 
--- Awaiting a service call does not observe the build's cooperative cancellation token.
+/--
+Cancels the job when the build's cooperative cancellation token is set. A promotion checks it around its service calls,
+because awaiting a service call does not observe the token.
+-/
 def checkPromotionCanceled : JobM Unit := do
   if let some tk := (← getBuildContext).cancelTk? then
     if ← tk.isSet then Job.cancelJob
 
 /--
-Most promotions are inputs, not archive consumers. `-o` needs an archive immediately; other consumers use
-`Module.recBuildLtar` to pack the validated outputs when they need one.
+Publishes `arts` to this build's importers after a promotion and removes the `--no-build` trace. For traced outputs
+under `-o`, packs an archive, which `-o` needs at once, then replaces the module's export with one for `depTrace`.
+Untraced outputs have no archive, so any earlier `-o` entry is removed instead. Without `-o` nothing is packed: most
+promotions are inputs, not archive consumers, and another consumer packs the validated outputs when it needs an
+archive (`Module.recBuildLtar`).
 -/
 def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOutputArtifacts) :
     JobM ModuleOutputArtifacts := do
@@ -3614,7 +3629,9 @@ partial def settleImports (importArts : NameMap ImportArtifacts) (s : RemoteSess
       let results ← order.mapM fun _ => IO.mkRef none
       let workers ← (List.range (min maxImportPromotions order.size)).mapM fun _ =>
         Job.async (settleImportsFrom order s state results)
-      for worker in workers do worker.await
+      -- Every worker ends, with its log kept, before a failure fails this request: a worker still waiting on the
+      -- service would otherwise outlive the failure that the build reports.
+      (Job.mixList workers).await
       for mod in order, result in results do
         if let some r ← result.get then settled := settled.insert mod.name r
   let mut services := {}

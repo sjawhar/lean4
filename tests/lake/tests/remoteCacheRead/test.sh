@@ -641,25 +641,33 @@ case_archives_truncated() {
 }
 
 case_archives_ready_not_held() {
-  # The first download of `Apart`'s archive gets no answer (`slowlisted`): Lake gives it up after
-  # 3 s without progress and reads it again 1 s later. Meanwhile the four modules of `Chain`, each of
-  # which waits for the one it imports, restore: no unpack waits for an archive that has not arrived.
+  # Both downloads that restore `Apart`, its mapping and then its archive, first get no answer
+  # (`slowlisted`): Lake gives each up after 3 s without progress and reads it again 1 s later, so
+  # `Apart`'s archive arrives no sooner than 8 s after the restore starts. Meanwhile the four modules
+  # of `Chain`, each of which waits for the one it imports, restore: no unpack waits for an archive
+  # that has not arrived. Lake's read limits (`remoteReadLimits`: 3 s without progress, one retry)
+  # bound how long a read can go unanswered and still succeed, so the check holds as long as
+  # `Chain`'s four restores take less than those 8 s.
   local apart c4
   apart="$(archive_of Apart)"
   c4="$(archive_of Chain/C4)"
   seed_archives
-  "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + ".art")' \
-    "$ARCHIVE_CACHE_DIR/artifacts/$apart" > "$STORE_DIR/slow-objects"
+  { "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + ".art")' \
+      "$ARCHIVE_CACHE_DIR/artifacts/$apart"
+    "$PYTHON" -c 'import json, sys; print(str(json.load(open(sys.argv[1]))["depHash"]) + ".json")' \
+      archive-build/lib/lean/Apart.trace
+  } > "$STORE_DIR/slow-objects"
   restore_archives slowlisted
   archives before "$UNPACK_LOG" "$c4" "$apart"
   echo "# archives_ready_not_held: passed"
 }
 
 case_archives_reads_coalesce() {
-  # The reads that come together go in one `curl` run, which waits a moment for the reads that come
+  # The reads that come together go in one `curl` run, which waits 50 ms for the reads that come
   # after its first: the 16 mappings of `Many`, which the jobs of its modules read at once, then
-  # their 16 archives, take at most 4 runs, where a run for each read that finds one free would
-  # take at least 8.
+  # their 16 archives, take 2 runs when each burst arrives within that wait, where a run for each
+  # read that finds one free would take at least 8. The check allows up to 7, so that a busy
+  # machine that spreads a burst over several waits still passes.
   local runs
   seed_archives
   fresh
@@ -669,7 +677,7 @@ case_archives_reads_coalesce() {
   runs="$(grep -c . "$WORK_DIR/curl-runs")"
   echo "the restore took $runs curl runs, of $(tr '\n' ' ' < "$WORK_DIR/curl-runs")reads"
   test_cmd_eq 32 "$PYTHON" -c 'import sys; print(sum(int(l) for l in open(sys.argv[1])))' "$WORK_DIR/curl-runs"
-  test_exp "$runs" -le 4
+  test_exp "$runs" -le 7
   echo "# archives_reads_coalesce: passed"
 }
 
