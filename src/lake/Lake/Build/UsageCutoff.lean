@@ -866,7 +866,7 @@ def usageCutoffReadTasks : JobM Nat := do
 (`LoggedRun`), which `replayRun` logs and returns or throws. -/
 def loggedRun (x : JobM β) : JobM (LoggedRun β) :=
   JobM.ofFn fun fetch pkg? stack store ctx s => do
-    return .ok (match ← x.toFn fetch pkg? stack store ctx {} with
+    return .ok (match ← x.toFnInline fetch pkg? stack store ctx {} with
       | .ok b s' => (s'.log.entries, .ok b)
       | .error e s' => (s'.log.entries, .error e.val)) s
 
@@ -884,14 +884,18 @@ def parallelRuns (xs : Array α) (f : α → JobM β) : JobM (Array (LoggedRun �
   let tasks ← usageCutoffReadTasks
   JobM.ofFn fun fetch pkg? stack store ctx s => do
     let run (x : α) : BaseIO (LoggedRun β) := do
-      return match ← (f x).toFn fetch pkg? stack store ctx {} with
+      return match ← (f x).toFnInline fetch pkg? stack store ctx {} with
         | .ok b s' => (s'.log.entries, .ok b)
         | .error e s' => (s'.log.entries, .error e.val)
     let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
     if xs.size ≤ size then
       return .ok (← xs.mapM run) s
-    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-      (xs.extract (i * size) ((i + 1) * size)).mapM run
+    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => do
+      ctx.storeReservations.enterWork
+      BaseIO.asTask do
+        let runs ← (xs.extract (i * size) ((i + 1) * size)).mapM run
+        ctx.storeReservations.leaveWork
+        return runs
     let mut runs := Array.mkEmpty xs.size
     for chunk in chunks do
       runs := runs ++ (← IO.wait chunk)
