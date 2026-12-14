@@ -109,13 +109,13 @@ def Phase.recordState : Phase → String
 /-- What the process does at the moment. -/
 structure Status where
   phase : Phase := .idle
-  /-- Accepted connections, including their handlers' cleanup. -/
-  connections : Nat := 0
-  /-- Connections whose terminal handling has ended; their cleanup may still hold the turn. -/
-  completedConnections : Nat := 0
+  /-- Build connections that `greet` welcomed with the cookie, each until its handler leaves. -/
+  clients : Nat := 0
+  /-- Of those clients, the ones whose terminal handling has ended; their cleanup may still hold the turn. -/
+  completedClients : Nat := 0
   /-- The last driver's return, by the monotonic clock in milliseconds; admission before the first build. -/
   idleSince : Nat
-  /-- Whether the process exits once no connection is served. -/
+  /-- Whether the process exits once no client is served. -/
   exitRequested : Bool := false
   /-- Set under this lock once an exit is decided: no later build is admitted and no record write follows,
   since `shutdown` removes the record outside this lock. -/
@@ -123,16 +123,17 @@ structure Status where
   /-- Whether the client of the build that runs is connected; `none` between builds. -/
   clientAlive? : Option (IO.Ref Bool) := none
   /-- The build clients that wait for the turn, each from its first failed try (`awaitTurn`) to the step that sets
-  `building` for it (`handle`). Only the hash reads it (`holdsHash`): idle, exit and `connections` do not. -/
+  `building` for it (`handle`). Only the hash reads it (`holdsHash`): idle, exit and `clients` do not. -/
   waiting : Nat := 0
 
 /-- Whether the hash waits before its next piece (`beforeHashPiece`): a build runs or frees what it held, or a build
 client waits for the turn, so that the hash reads no piece between a build and the one queued behind it. -/
 def Status.holdsHash (s : Status) : Bool := s.phase != .idle || s.waiting > 0
 
-/-- Cleanup alone must not extend the idle period, but a driver, an unfinished send or another client must. -/
+/-- Cleanup alone must not extend the idle period, but a driver, an unfinished send or another client must. A
+connection that `greet` has not welcomed is no client: it could hold the exit for `greet`'s 10 s, again and again. -/
 def Status.protectsIdle (s : Status) : Bool :=
-  s.phase == .building || s.connections > s.completedConnections
+  s.phase == .building || s.clients > s.completedClients
 
 /-- Rounds the truncated origin up so that the full period elapses before exit. -/
 public def idleDelayMs (originMs periodMs nowMs : Nat) : Nat :=
@@ -283,12 +284,12 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeSecret id
   IO.Process.forceExit 0
 
-/-- Exits for non-idle causes once nothing is served. Marks `exiting` under the status and joins the background
-task only after releasing that lock: the task's record notification takes it too. -/
+/-- Exits for non-idle causes once no client is served (`clients`). Marks `exiting` under the status and joins the
+background task only after releasing that lock: the task's record notification takes it too. -/
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
   let due ← st.status.atomically do
     let s ← get
-    if s.exiting || s.phase != .idle || s.connections > 0 then return false
+    if s.exiting || s.phase != .idle || s.clients > 0 then return false
     let due ← do
       if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
       else if checkFiles then pure (← st.changed? (idle := true)).isSome
@@ -325,13 +326,13 @@ partial def Server.idleLoop (st : Server) : IO Unit := do
     st.idleLoop
 
 /-- Exits on `SIGTERM` during a build whose client has gone where no other client is connected: the
-build's connection is the only one counted (`connections` counts each client from its accept to its
+build's client is the only one counted (`clients` counts each build connection from its welcome to its
 end, one that waits in `awaitTurn` too). The process defers `SIGTERM` for the build of a client, and a
 build with no client ends as `lake` ends on the signal; `shutdown` removes the record first and exits. -/
 def Server.exitIfOrphaned (st : Server) : IO Unit :=
   st.status.atomically do
     let s ← get
-    unless s.phase != .idle && s.connections == 1 && (← st.sigterm.isResolved) do return
+    unless s.phase != .idle && s.clients == 1 && (← st.sigterm.isResolved) do return
     let some alive := s.clientAlive? | return
     unless ← alive.get do shutdown st.pfx st.id
 
@@ -403,19 +404,29 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   let kind := (hello.getObjValAs? String "requestKind").toOption.getD "build"
   unless kind == "build" || kind == "status" do return none
   let isBuild := kind == "build"
-  let s ← st.status.atomically get
   let part? :=
     if (hello.getObjValAs? Nat "format").toOption != some format then some "format"
     else if (hello.getObjValAs? String "workspace").toOption != some st.workspace then some "workspace"
     else if isBuild && (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
     else none
-  let exiting := s.exiting || s.exitRequested || (← st.sigterm.isResolved)
-  let part? := if isBuild && exiting then some "exiting" else part?
+  -- A build counts as a client from the step that checks the exit: the idle exit either refuses it here or waits for it
+  let (part?, state) ← st.status.atomically do
+    let s ← get
+    let exiting := s.exiting || s.exitRequested || (← st.sigterm.isResolved)
+    let part? := if isBuild && exiting then some "exiting" else part?
+    if isBuild && part?.isNone then set {s with clients := s.clients + 1}
+    return (part?, s.phase.recordState)
   if let some part := part? then
     conn.send (st.mismatch part)
     return none
-  let state := s.phase.recordState
-  conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
+  try
+    conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
+  catch e =>
+    if isBuild then
+      st.status.atomically do
+        modify fun s => {s with clients := s.clients - 1}
+        st.idleChanged.notifyAll
+    throw e
   return some (if isBuild then .build else .status)
 
 /--
@@ -1039,13 +1050,13 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
   -- holds no copy of the imported files past this build
   if (← importEnvMissCount) > 1 then st.status.atomically (modify fun s => {s with exitRequested := true})
 
-/-- Ends a handler's service, including its queued or completed count. -/
-def Server.leave (st : Server) (handler := HandlerState.serving) : BaseIO Unit :=
+/-- Ends a build client's service, including its queued or completed count. -/
+def Server.leave (st : Server) (handler : HandlerState) : BaseIO Unit :=
   st.status.atomically do
     modify fun s => {s with
-      connections := s.connections - 1
+      clients := s.clients - 1
       waiting := if handler == .waiting then s.waiting - 1 else s.waiting
-      completedConnections := if handler == .completed then s.completedConnections - 1 else s.completedConnections}
+      completedClients := if handler == .completed then s.completedClients - 1 else s.completedClients}
     st.idleChanged.notifyAll
 
 /-- Serves one connection: the `hello`, then a status query at once, or a build in its turn, which it
@@ -1055,7 +1066,6 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
   match ← (st.greet conn).toBaseIO with
   | .ok (some .status) =>
     -- A status query is no client of the process: its lifetime does not wait for the query
-    st.leave
     discard <| (st.answerStatus conn).toBaseIO
     return
   | .ok (some .build) =>
@@ -1085,7 +1095,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
             -- `freeing` precedes the terminal send; only its return or failure permits an idle exit.
             st.status.atomically do
               handler.set .completed
-              modify fun s => {s with completedConnections := s.completedConnections + 1}
+              modify fun s => {s with completedClients := s.completedClients + 1}
               st.idleChanged.notifyAll
             st.endBuild
       finally
@@ -1093,7 +1103,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     catch _ => pure ()
     finally
       st.leave (← handler.get)
-  | _ => st.leave
+  | _ => pure ()
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
   if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
   st.exitIfDue (checkFiles := false) (memoryOver := false)
@@ -1102,7 +1112,6 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
 partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit := do
   let accepted ← listener.accept
   if let some (.ok socket) ← IO.wait accepted.result? then
-    st.status.atomically (modify fun s => {s with connections := s.connections + 1})
     discard <| IO.asTask (prio := .dedicated) (st.handle socket)
   st.acceptLoop listener
 
