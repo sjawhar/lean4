@@ -9,7 +9,7 @@ prelude
 public import Lake.Build.ReservationTable
 public import Lake.Build.Job.Basic
 public import Lake.Build.Store
-public import Std.Data.DHashMap
+public import Std.Data.DTreeMap.Basic
 public import Std.Sync.Mutex
 public import Init.System.Promise
 
@@ -159,14 +159,17 @@ public def JoinScope.outlivesOwner : JoinScope → Bool
   | .task _ | .lease .. => true
   | _ => false
 
-/-- The reservation table and the promises of its reserved keys change together under the mutex. -/
+/--
+The reservation table and the promises of its reserved keys change together under the mutex. Its maps
+are trees, as the table's are, so that an update under the mutex copies one path, not the whole map.
+-/
 public structure StoreReservationState where
   table : ReservationTable.Table BuildKey StoreSnap := {}
-  promises : Std.DHashMap BuildKey (fun key => IO.Promise (StoreCreationOutcome key)) := {}
+  promises : Std.DTreeMap BuildKey (fun key => IO.Promise (StoreCreationOutcome key)) BuildKey.quickCmp := {}
   /-- The records in a life now. -/
-  records : Std.HashMap ReservationTable.RecId StoreWork := {}
-  joinScopes : Std.HashMap ReservationTable.JoinId JoinScope := {}
-  counts : Std.HashMap BuildKey (Nat × Nat) := {}
+  records : Std.TreeMap ReservationTable.RecId StoreWork := {}
+  joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
+  counts : Std.TreeMap BuildKey (Nat × Nat) BuildKey.quickCmp := {}
 
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
 def registryShards : Nat := 64
