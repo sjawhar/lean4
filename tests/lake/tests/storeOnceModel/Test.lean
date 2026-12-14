@@ -1416,13 +1416,17 @@ structure FixedItem where
   property : Nat := 0
 
 /--
-Fixed systems too large for the default tier's 5 minutes. They and their controls run with the
-sweep, in its first shard only.
+Fixed systems too large for the default tier's 5 minutes. Under `STORE_ONCE_MODEL_FULL=1` each runs
+with its controls in its own shard (`fullOnlyHere`), claimed before that shard's sweep so that a
+search of many hours overlaps the sweep instead of following it.
 -/
 def fullOnly : List String := ["siblingJoin", "jobEndedLag"]
 
-def fixedItems (fullOnlyPhase : Bool) : Array FixedItem := Id.run do
-  let selected := fixed.filter fun sys => fullOnly.contains sys.name == fullOnlyPhase
+def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
+  (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
+
+def fixedItems (select : System → Bool) : Array FixedItem := Id.run do
+  let selected := fixed.filter select
   let mut items := selected.map fun sys => ({sys := sys, impl := repaired} : FixedItem)
   for (impl, designated, properties) in controls do
     for sys in selected do
@@ -1586,8 +1590,8 @@ def main : IO Unit := do
       (programs 3).size == 64 && (options 3).size == 448 &&
       universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
     throw <| IO.userError "finite-universe count disagrees with the plan"
-  let withFullOnly := full && shardI == 1
-  let fixedCount := (fixed.filter fun sys => withFullOnly || !fullOnly.contains sys.name).size
+  let outlier := fun (sys : System) => full && fullOnlyHere shardI shardN sys.name
+  let fixedCount := (fixed.filter fun sys => outlier sys || !fullOnly.contains sys.name).size
   let initialFixedCount := (fixed.filter fun sys => !fullOnly.contains sys.name).size
   let expected := fixedCount + shardSize (universeSize 2 twoBound) shardI shardN +
     (if full then shardSize (universeSize 3 (min 9 bound)) shardI shardN else 0)
@@ -1606,7 +1610,7 @@ def main : IO Unit := do
   let done ← IO.mkRef false
   let reporter ← IO.asTask (prio := .dedicated) <| monitor start tasks expected source refs pulses done start
   try
-    let items := fixedItems false
+    let items := fixedItems fun sys => !fullOnly.contains sys.name
     let next ← IO.mkRef 0
     let failures ← IO.mkRef ([] : List String)
     let fixedWorkers ← inputs.mapM fun (_, progress, pulse) =>
@@ -1617,17 +1621,14 @@ def main : IO Unit := do
     IO.println s!"fixed phase: {initialFixedCount} systems and {items.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
     (← IO.getStdout).flush
     let claim ← IO.mkRef 0
-    let workers ← inputs.mapM fun (worker, progress, pulse) =>
-      IO.asTask (prio := .dedicated) <| runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
+    let outliers := fixedItems outlier
+    next.set 0
+    let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
+      fixedWorker outliers next progress pulse failures
+      runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
     for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
-    if withFullOnly then
-      let items := fixedItems true
-      next.set 0
-      let outlierWorkers ← inputs.mapM fun (_, progress, pulse) =>
-        IO.asTask (prio := .dedicated) <| fixedWorker items next progress pulse failures
-      for worker in outlierWorkers do IO.ofExcept (← IO.wait worker)
-      let failed ← failures.get
-      unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
+    let failed ← failures.get
+    unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
     let totals ← refs.foldlM (fun t ref => do return mergeTotals t (← ref.get)) ({} : Totals)
     reportProgress start tasks expected source refs pulses
     IO.println s!"PASS properties=1,2,3,4 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks}"
