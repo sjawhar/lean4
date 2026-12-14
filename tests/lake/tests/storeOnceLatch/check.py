@@ -472,6 +472,7 @@ else:
         require("T ended" in text, "R ran before T finished")
         require("no live record @storeOnceStarted:a" in text, "R ran before A's first life ended")
         require("R fetched K" in text, "R did not fetch K after reviving A's record")
+        require(not cycle, f"false cycle error after A revived: {keys}")
     else:
         require(False, f"unknown case: {name}")
 
