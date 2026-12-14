@@ -26,7 +26,20 @@ def signal (name : String) : IO Unit := do
 def event (line : String) : IO Unit := do
   IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
 
-def waitFor (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (name : String) : IO Unit := onDedicated do
   let file ← gateFile name
   let start ← IO.monoMsNow
   while !(← file.pathExists) do
@@ -40,7 +53,7 @@ def checkCounts (key : BuildKey) (made joined : Nat) : FetchM Unit := do
     error s!"{← caseName}: {key}: expected counts {(made, joined)}, got {(gotMade, gotJoined)}"
   event s!"counts {key} reservations={gotMade} joins={gotJoined}"
 
-def waitForWJoin (key : BuildKey) : FetchM Bool := do
+def waitForWJoin (key : BuildKey) : FetchM Bool := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, _) ← reservationCounts key

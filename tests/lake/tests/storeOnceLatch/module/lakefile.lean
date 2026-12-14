@@ -22,7 +22,20 @@ def gatePath (name : String) : IO System.FilePath := do
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gatePath name) ""
 
-def waitFor (label : String) (ready : BaseIO Bool) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (label : String) (ready : BaseIO Bool) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← ready) do
     if (← IO.monoMsNow) - start ≥ 60000 then
@@ -38,7 +51,7 @@ def hold (key : BuildKey) : FetchM Unit := do
   signal "held-started"
   waitGate "release-held"
 
-def waitForJoin (key : BuildKey) : FetchM Unit := do
+def waitForJoin (key : BuildKey) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, _) ← reservationCounts key
