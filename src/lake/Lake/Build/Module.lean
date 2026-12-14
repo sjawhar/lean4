@@ -240,7 +240,7 @@ structure ModuleImportData where
     return {module := imp, transImports, includeSelf : ModuleImportData}
   -- One fold once every import is done (see `Job.zipWithAll`).
   let tasks := imps.toList.map (·.transImports.task)
-  return Job.ofTask <| Task.mapList (sync := true) (tasks := tasks) fun rs =>
+  let job := Job.ofTask <| Task.mapList (sync := true) (tasks := tasks) fun rs =>
     let r := (imps.toList.zip rs).foldl (init := (.ok .empty {} : JobResult OrdModuleSet)) fun r (imp, ri) =>
       match ri with
       | .ok transImps _ =>
@@ -267,6 +267,7 @@ structure ModuleImportData where
     match r with
     | .ok impSet s => .ok impSet.toArray s
     | .error e s => .error e s
+  return {job with token? := WorkToken.combine? (imps.toList.map (·.transImports.token?))}
 
 def computeTransImportsAux
   (fileName : String) (imports : Array Module)
@@ -653,10 +654,11 @@ def ModuleImportInfo.addImports
 : Job ModuleImportInfo :=
   if imps.isEmpty then s else
   let rs := Task.mapList (sync := true) id (imps.toList.map (·.2.task))
-  Job.ofTask <| s.task.bind (sync := true) fun r =>
-  rs.map (sync := true) fun rs =>
-    (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
-      Job.zipResults (·.addImport nonModule imp ·) r ri
+  let job := Job.ofTask <| s.task.bind (sync := true) fun r =>
+    rs.map (sync := true) fun rs =>
+      (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
+        Job.zipResults (·.addImport nonModule imp ·) r ri
+  {job with token? := WorkToken.combine? (s.token? :: imps.toList.map (·.2.token?))}
 
 set_option linter.unusedVariables.funArgs false in
 def fetchImportInfo
