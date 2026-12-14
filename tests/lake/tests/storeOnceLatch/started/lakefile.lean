@@ -228,6 +228,7 @@ def rawLater (act : FetchM Unit) : FetchM (Job Unit) :=
     if v.startsWith "rawTaskJoin-" || v == "fallbackEnds" then
       let job ← rawJob pkg v
       state.saved.set (some job)
+      if v == "fallbackEnds" then signal "t-saved"
       discard <| waitCounts pkg `a 1 1
       return .pure ()
     if v == "boundWorkJoin" then
@@ -311,6 +312,7 @@ def rawLater (act : FetchM Unit) : FetchM (Job Unit) :=
         discard <| (pkg.facet `k).fetch
         event "R fetched K"
       (← sharedState pkg).other.set (some r)
+      signal "r-saved"
     discard <| waitCounts pkg `a 1 1
     return ← Job.async (prio := .dedicated) do
       waitFor "fetch-returned"
@@ -396,13 +398,19 @@ target run pkg : Unit := do
     let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
     waitFor "created-a"
     let k ← rootRequest do discard <| (← (pkg.facet `k).fetch).await
-    discard k.await
+    waitFor "t-saved"
+    waitFor "r-saved"
+    -- Any later fetch searches the joins, and a search while A is finished ends T's fallback join on
+    -- every version; so take both jobs now, so no search runs between A's finish and R's revival.
+    let t ← savedJob pkg
+    let r ← otherJob pkg
     signal "pk"
     discard a.await
-    waitFinished "T" (← savedJob pkg)
+    waitFinished "T" t
     waitNoLive (pkg.facet `a).key
     signal "run-r"
-    discard (← otherJob pkg).await
+    discard r.await
+    discard k.await
   else
     let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
     waitFor "created-a"
