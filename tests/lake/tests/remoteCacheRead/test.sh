@@ -12,6 +12,64 @@ source ../common.sh
 
 source ../remoteCache/lib.sh
 
+file_faults() {
+  [ -e "$WORK_DIR/file-faults.so" ] || test_cmd cc -shared -fPIC -o "$WORK_DIR/file-faults.so" "$TEST_DIR/FileFaults.c"
+}
+
+mkdir -p cold
+awk 'BEGIN { for (i = 0; i < 64; i++) printf "line %d of the text output\n", i }' > cold/input.txt
+cat > cold/lakefile.lean << 'EOF'
+import Lake
+open System Lake DSL
+
+package cold
+
+input_file src where
+  path := "input.txt"
+
+@[default_target]
+target out (pkg) : FilePath := do
+  withCurrPackage pkg do
+    let file := pkg.buildDir / "out.txt"
+    buildFileAfterDep file (← src.fetch) (text := true) fun src => do
+      createParentDirs file
+      IO.FS.writeFile file (← IO.FS.readFile src)
+
+script atomic (args) do
+  let [file, size] := args | return 2
+  match ← (writeFileAtomic file ("".pushn 'a' size.toNat!)).toBaseIO with
+  | .ok _ => return 0
+  | .error e =>
+    let code := match e with
+      | .permissionDenied _ c _ => toString c
+      | _ => "none"
+    IO.eprintln s!"atomic: error code {code}: {e}"
+    return 3
+
+script index (args) do
+  let [dir, data, compact] := args | return 2
+  let compact? := if compact == "-" then none else some compact.toUTF8
+  match ← ((Cache.mk dir).writeUsageIndex "scope" ⟨1⟩ ⟨2⟩ (.str data) (compact? := compact?)).toBaseIO with
+  | .ok _ => return 0
+  | .error e =>
+    let code := match e with
+      | .permissionDenied _ c _ => toString c
+      | _ => "none"
+    IO.eprintln s!"index: error code {code}: {e}"
+    return 3
+
+script extra (args) do
+  let [dir, hash, ext] := args | return 2
+  let some hash := Hash.ofString? hash | return 2
+  -- The first descriptor is already cached, so this cannot contact the service.
+  let service := CacheService.downloadArtsService "http://127.0.0.1:9"
+  let descrs := #[artifactWithExt hash, artifactWithExt hash ext]
+  let (ok?, log) ← LoggerIO.captureLog (service.downloadArtifacts descrs ⟨dir⟩ (.ofString "extra"))
+  for entry in log.entries do
+    IO.eprintln s!"extra: {entry}"
+  return if ok?.isSome then 0 else 3
+EOF
+
 # A library of 16 modules, none of which imports another, so that a build of it reads all their
 # mappings (and then their artifacts) at once
 mkdir -p Many
@@ -647,5 +705,199 @@ case_archives_stale_hash() {
   echo "# archives_stale_hash: passed"
 }
 
+case_atomic_write_failure() {
+  # RLIMIT_FSIZE catches both buffered writes (2000 bytes) and writes larger than the stream buffer.
+  if [ "$UNAME" != Linux ]; then
+    echo "# atomic_write_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local dir="$WORK_DIR/atomic" old="$WORK_DIR/atomic-old" out="$WORK_DIR/atomic.out"
+  local new size prior dest ino output rc
+  file_faults
+  test_cmd rm -rf "$dir"
+  mkdir -p "$dir"
+  printf 'old bytes\n' > "$old"
+  for size in 2000 65536; do
+    new="$WORK_DIR/atomic-new-$size"
+    head -c "$size" /dev/zero | tr '\0' a > "$new"
+    for prior in present absent; do
+      dest="$dir/$prior-$size"
+      if [ "$prior" = present ]; then
+        cp "$old" "$dest"
+        ino=$(stat -c %i "$dest")
+      fi
+      echo "\$ (preload: files in $dir/ stop at 16 bytes; lake -d cold script run atomic $dest $size)"
+      rc=0
+      # A pipe keeps Lake's output outside the file-size limit.
+      output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$dir/" \
+        LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run atomic "$dest" "$size" 2>&1) || rc=$?
+      printf '%s\n' "$output" > "$out"
+      cat "$out"
+      echo "exit code $rc; files in $dir:"
+      ls -li "$dir"
+      test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+      match_pat "^file-faults: open $dest\\.[0-9]+\\.[0-9]+\\.[0-9a-f]+\\.tmp\$" "$out"
+      if [ "$size" = 2000 ]; then
+        match_pat '^file-faults: fwrite 2000 of 2000 full$' "$out"
+        match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+      else
+        match_pat '^file-faults: fwrite [0-9]+ of 65536 short 27$' "$out"
+      fi
+      if [ "$prior" = present ]; then
+        test_cmd cmp "$old" "$dest"
+        test_cmd_eq "$ino" stat -c %i "$dest"
+      else
+        test_exp ! -e "$dest" -a ! -L "$dest"
+      fi
+      archives leaks "$dir"
+      test_exp "$rc" = 3
+      match_pat '^atomic: error code 27: ' "$out"
+      test_run -d cold script run atomic "$dest" "$size"
+      test_cmd cmp "$new" "$dest"
+      archives leaks "$dir"
+    done
+  done
+}
+
+case_usage_index_failure() {
+  # The compact record precedes JSON; fault each separately to exercise both kinds of stream.
+  if [ "$UNAME" != Linux ]; then
+    echo "# usage_index_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local out="$WORK_DIR/usage-index.out" first="$WORK_DIR/usage-index.first"
+  local old="outputs of the old compile" new="outputs of the new compile, which replace them"
+  local entry=0000000000000002 listing ext compact cache idx saved json_ino pre_ino output rc
+  listing=$(printf '%s\n' "$entry.json" "$entry.pre")
+  file_faults
+  for ext in json pre; do
+    if [ "$ext" = json ]; then compact=-; else compact="the new compact record of the compile"; fi
+    cache="$WORK_DIR/usage-index-$ext"
+    idx="$cache/usage-index/scope/0000000000000001"
+    saved="$cache-old"
+    test_cmd rm -rf "$cache" "$saved"
+    test_run -d cold script run index "$cache" "$old" "the old compact record"
+    test_cmd_eq "$listing" ls -A "$idx"
+    test_cmd cp -r "$idx" "$saved"
+    json_ino=$(stat -c %i "$idx/$entry.json")
+    pre_ino=$(stat -c %i "$idx/$entry.pre")
+    echo "\$ (preload: files in $cache/usage-index/ stop at 16 bytes; lake -d cold script run index $cache '$new' '$compact')"
+    rc=0
+    # A pipe keeps Lake's output outside the file-size limit.
+    output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$cache/usage-index/" \
+      LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run index "$cache" "$new" "$compact" 2>&1) || rc=$?
+    printf '%s\n' "$output" > "$out"
+    cat "$out"
+    echo "exit code $rc; files in $idx:"
+    ls -li "$idx"
+    grep -m 1 '^file-faults: open ' "$out" > "$first" || true
+    match_pat "^file-faults: open $idx/$entry\\.$ext\\.tmp-[0-9]+-[0-9]+\$" "$first"
+    if [ "$ext" = json ]; then
+      match_pat '^file-faults: fwrite ([0-9]+) of \1 full$' "$out"
+    else
+      match_pat "^file-faults: fwrite ${#compact} of ${#compact} full\$" "$out"
+    fi
+    match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+    test_cmd cmp "$saved/$entry.json" "$idx/$entry.json"
+    test_cmd_eq "$json_ino" stat -c %i "$idx/$entry.json"
+    test_cmd cmp "$saved/$entry.pre" "$idx/$entry.pre"
+    test_cmd_eq "$pre_ino" stat -c %i "$idx/$entry.pre"
+    test_cmd_eq "$listing" ls -A "$idx"
+    test_exp "$rc" = 3
+    match_pat '^index: error code 27: ' "$out"
+    test_run -d cold script run index "$cache" "$new" "$compact"
+    test_cmd "$PYTHON" -c 'import json, sys; assert json.load(open(sys.argv[1]))["data"] == sys.argv[2]' \
+      "$idx/$entry.json" "$new"
+    if [ "$ext" = json ]; then
+      test_cmd cmp "$saved/$entry.pre" "$idx/$entry.pre"
+    else
+      test_cmd_eq "$compact" cat "$idx/$entry.pre"
+    fi
+    test_cmd_eq "$listing" ls -A "$idx"
+  done
+}
+
+case_artifact_copy_failure() {
+  # With the first descriptor cached, another extension exercises writeArtifactCopy without a transfer.
+  if [ "$UNAME" != Linux ]; then
+    echo "# artifact_copy_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local cache="$WORK_DIR/copy-cache" out="$WORK_DIR/copy.out" hash entry copy size output rc
+  file_faults
+  test_cmd rm -rf "$cache" cold/.lake/build
+  LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR="$cache" test_run -d cold build out
+  hash=$(cat cold/.lake/build/out.txt.hash)
+  entry="$cache/artifacts/$hash.art"
+  copy="$cache/artifacts/$hash.c"
+  test_exp -f "$entry"
+  size=$(wc -c < "$entry")
+  test_exp "$size" -lt 4096
+  echo "\$ (preload: files at $copy stop at 16 bytes; lake -d cold script run extra $cache $hash c)"
+  rc=0
+  output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$copy" \
+    LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run extra "$cache" "$hash" c 2>&1) || rc=$?
+  printf '%s\n' "$output" > "$out"
+  cat "$out"
+  echo "exit code $rc; files in $cache/artifacts:"
+  ls -li "$cache/artifacts"
+  test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+  match_pat "^file-faults: open $copy\\.[0-9]+\\.[0-9]+\\.[0-9a-f]+\\.tmp\$" "$out"
+  match_pat "^file-faults: fwrite $size of $size full\$" "$out"
+  match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+  test_exp ! -e "$copy" -a ! -L "$copy"
+  archives leaks "$cache"
+  test_exp "$rc" = 3
+  match_pat '^extra: error: failed to copy artifact: .*\(error code: 27\)$' "$out"
+  test_run -d cold script run extra "$cache" "$hash" c
+  test_cmd cmp "$entry" "$copy"
+  archives leaks "$cache"
+}
+
+case_place_copy_failure() {
+  # EXDEV forces placeFileAs to copy the cached C file through its temporary before compiling it.
+  if [ "$UNAME" != Linux ]; then
+    echo "# place_copy_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local name=.lake/build/ir/Apart.c out="$WORK_DIR/place.out" log="$WORK_DIR/place-cross-device.log"
+  local src size output rc
+  file_faults
+  fresh
+  test_out 'Built Apart' build Apart
+  src=$("$LAKE" query +Apart:c)
+  echo "the C file of Apart: $src"
+  test_exp "${src#"$CACHE_DIR/artifacts/"}" != "$src"
+  size=$(wc -c < "$src")
+  test_exp "$size" -lt 4096
+  test_cmd rm -rf .lake/build "$log"
+  echo "\$ (preload: no hard link to ir/Apart.c, files stop at 16 bytes once a .src.tmp file is created; lake -v build +Apart:c.o.export)"
+  rc=0
+  output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_CROSS_DEVICE=ir/Apart.c \
+    LAKE_TEST_CROSS_DEVICE_LOG="$log" LAKE_TEST_SMALL_FILES=.src.tmp LAKE_TEST_SMALL_FILES_TRACE=1 \
+    "$LAKE" -v build +Apart:c.o.export 2>&1) || rc=$?
+  printf '%s\n' "$output" > "$out"
+  cat "$out"
+  echo "exit code $rc; files in .lake/build/ir:"
+  ls -li .lake/build/ir || true
+  match_pat 'ir/Apart\.c$' "$log"
+  match_pat 'could not hard link .*, copying instead' "$out"
+  test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+  match_pat '^file-faults: open .*ir/Apart\.c\.o\.export\.[0-9]+\.src\.tmp$' "$out"
+  match_pat "^file-faults: fwrite $size of $size full\$" "$out"
+  match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+  test_exp ! -e "$name" -a ! -L "$name"
+  test_cmd_eq "" find .lake/build -name '*.src.tmp'
+  test_exp "$rc" != 0
+  match_pat 'could not copy .* to .*ir/Apart\.c: .*\(error code: 27\)$' "$out"
+  (export LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_CROSS_DEVICE=ir/Apart.c LAKE_TEST_CROSS_DEVICE_LOG="$log"
+    test_out 'Built Apart:c.o' -v build +Apart:c.o.export)
+  test_cmd cmp "$src" "$name"
+  test_exp "$(stat -c %i "$src")" != "$(stat -c %i "$name")"
+  test_exp -f .lake/build/ir/Apart.c.o.export
+  test_cmd_eq "" find .lake/build -name '*.src.tmp'
+}
+
 run_cases case_archives_alone case_archives_bad case_archives_truncated \
-  case_archives_ready_not_held case_archives_reads_coalesce case_archives_stale_hash
+  case_archives_ready_not_held case_archives_reads_coalesce case_archives_stale_hash \
+  case_atomic_write_failure case_usage_index_failure case_artifact_copy_failure case_place_copy_failure

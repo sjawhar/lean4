@@ -9,6 +9,7 @@
                                            unpacked LATER started
   archives.py archive MAPPINGS TRACE       the archive that the mappings file names for the input of TRACE
   archives.py built OUT MODULE...          the modules that OUT says Lake compiled are MODULE...
+  archives.py leaks DIR...                 no temporary file of Lake remains under DIR...
 """
 
 import hashlib
@@ -20,6 +21,11 @@ import stat
 import subprocess
 import sys
 import time
+
+
+TMP = re.compile(r'\.[0-9]+\.[0-9]+\.[0-9a-f]+\.tmp$')
+ENTRY = re.compile(r'^[0-9a-f]{16}(\.[a-z]+)*$')
+MAPPING = re.compile(r'^[0-9a-f]{16}\.json$')
 
 
 def unpack_runs(log):
@@ -73,6 +79,23 @@ def run_of(rows, archive):
     return found[0]
 
 
+def leaks(dirs):
+    found, count = [], 0
+    for d in dirs:
+        root = Path(d)
+        for p in root.rglob('*'):
+            if p.is_dir() and not p.is_symlink():
+                continue
+            count += 1
+            parts = p.relative_to(root.parent).parts[:-1]
+            if (TMP.search(p.name) or p.name.endswith('.relink') or
+                    ('artifacts' in parts and not ENTRY.match(p.name)) or
+                    ('outputs' in parts and not MAPPING.match(p.name))):
+                found.append(str(p))
+    assert not found, f'temporary files were left: {sorted(found)}'
+    return f'no temporary file among {count} files'
+
+
 def main():
     mode, *args = sys.argv[1:]
     if mode == 'shim':
@@ -109,6 +132,8 @@ def main():
         built = set(re.findall(r'Built (Many\.M\d+|Chain\.C\d|Apart)\b', out))
         assert built == set(args[1:]), sorted(built)
         print('compiled:', sorted(built))
+    elif mode == 'leaks':
+        print(leaks(args))
     else:
         raise ValueError('unknown mode ' + mode)
     return 0
