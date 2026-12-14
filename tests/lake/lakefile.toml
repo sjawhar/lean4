@@ -26,3 +26,10 @@ name = "lake"
 root = "LakeMain"
 needs = ["Lake"]
 supportInterpreter = true
+
+[[lean_exe]]
+name = "retraceCases"
+root = "cases"
+srcDir = "../../tests/lake/tests/remoteExecRetraceMemo"
+needs = ["Lake"]
+supportInterpreter = true
