@@ -46,6 +46,22 @@ held_only "$W/run-repair" T.B
   lazy_check by-digest "$W/stamp-lost-read.requests" "$tree" T.B T.A olean
 )
 
+# L-2 where B's request names A's olean at its artifact-cache entry (the cache written, artifacts not restored): A's
+# outputs come from a local build, B's request promotes A on the service, and the lost olean's producer is found under
+# the cache entry's path, which only that request's registration names; `Module.promote` registers A's build files.
+(
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false FAKE_CAS="$W/cache-path-cas"
+  new_chain cache-path-seed
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build cache-path-seed "$W/cache-path-seed" T.A
+  a=$(remote_digest "$W/cache-path-seed" T.A olean)
+  new_chain cache-path
+  tree="$W/cache-path"
+  build_at cache-path-local "$tree" T.A
+  FAKE_DROP_ONCE="$a" status_is 0 remote_build cache-path-read "$tree" T.B
+  test_cmd_eq $'T.A\nT.B\nT.A!\nT.B' module_runs cache-path-read
+  test_exp -f "$FAKE_CAS.dropped-${a%/*}"
+)
+
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 fresh_chain no-build
 FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/T/A.olean FAKE_MATERIALIZE_FAIL_ONCE=1 \
