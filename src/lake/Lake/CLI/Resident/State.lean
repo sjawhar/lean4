@@ -66,10 +66,6 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.noHardLinkDirs, .reset),
   (`Lake.inputLockWarned, .reset),
   (`Lake.processStderr, .reset),
-  (`Lake.modulePromotions, .reset),
-  (`Lake.untracedServiceRecords, .reset),
-  (`Lake.promotedModules, .reset),
-  (`Lake.serviceInputHashes, .reset),
   (`Lake.rejectedArchives, .reset),
   (`Lake.witnessesReaped, .reset),
   (`Lake.remoteReadProbeTask, .reset),
@@ -83,9 +79,6 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.remoteProbeAbandonedRef, .reset),
   (`Lake.remoteLogLock, bareLock),
   (`Lake.remoteDecisionReported, .reset),
-  (`Lake.nativeArtifacts, .reset),
-  (`Lake.nativePromotions, .reset),
-  (`Lake.lostBlobRuns, .reset),
   (`Lake.stampFiles, .reset),
   (`Lake.stampPending, .reset),
   (`Lake.stampWriter, .kept "each build starts and ends its writer (`startStampWrites`, `writeStamps`); \
@@ -249,6 +242,8 @@ public def lakeEnvFields : Array (Name × FieldClass) := #[
   (`usageCutoffKeep, .buildOnly),
   (`usageCutoffReadTasks?, .buildOnly),
   (`logUsageCutoffRecords, .buildOnly),
+  (`verifyRetrace, .buildOnly),
+  (`traceRetrace, .buildOnly),
   (`noSystemCache, .load),
   (`lakeCache?, .load),
   (`lakeSystemCache?, .load),
@@ -335,12 +330,6 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.noHardLinkDirs, .writerOnly "the caches whose file system did not hard-link; their inserts read it"),
   (`Lake.inputLockWarned, .writerOnly "whether an input lock's warning was printed in this build"),
   (`Lake.processStderr, .start false "the client's standard error, set at each build's start"),
-  (`Lake.modulePromotions, .writerOnly "the service promotions of this build, which a key that runs makes again"),
-  (`Lake.untracedServiceRecords, .writerOnly "the untraced service records of this build; no key whose result is \
-    such a record is kept"),
-  (`Lake.promotedModules, .neverKept #[`module.ltar] "the modules that this build promoted; `ltar` reads it, and no \
-    promoted result is kept"),
-  (`Lake.serviceInputHashes, .writerOnly "the service's input hashes of this build's promoted or remote modules"),
   (`Lake.rejectedArchives, .writerOnly "the archives that this build could not unpack, which its jobs do not restore"),
   (`Lake.witnessesReaped, .writerOnly "whether this build removed the quarantine's old witnesses"),
   (`Lake.remoteReadProbeTask, remoteState),
@@ -351,9 +340,6 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.remoteMismatchWarned, remoteState),
   (`Lake.remoteProbeAbandonedRef, remoteState),
   (`Lake.remoteDecisionReported, remoteState),
-  (`Lake.nativeArtifacts, .record `Lake.registerNativeArtifact),
-  (`Lake.nativePromotions, .writerOnly "the promotions of this build's native artifacts"),
-  (`Lake.lostBlobRuns, .writerOnly "the runs again of native actions whose output the service lost"),
   (`Lake.stampFiles, .start false "the stamp files, read again at each build's start"),
   (`Lake.stampPending, .writerOnly "the stamp changes of this build, which its end writes"),
   (`Lake.stampOpenHook, hook),
@@ -388,6 +374,10 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.BuildContext.outputsRef?, .start true "`-o`'s table: a build with `-o` is the fallback `options`"),
   (`Lake.BuildContext.stamps, .start false "the stamp files as the build found them; each key that runs reads them"),
   (`Lake.BuildContext.moduleTimes?, .record `Lake.ModuleTimes.markSeen),
+  (`Lake.BuildContext.moduleBuildState?, .start false "each build's module service and promotion state, which \
+    `Workspace.startBuild` makes new; a key that runs fills it, and the keep keeps no module that it holds as promoted \
+    or untraced (`serviceModules`)"),
+  (`Lake.BuildContext.nativeBuildState?, .record `Lake.registerNativeArtifactIn),
   (`Lake.BuildContext.sidecarCache, usageCache),
   (`Lake.BuildContext.fileDigests, usageCache),
   (`Lake.BuildContext.digestLog, usageCache),
@@ -471,6 +461,10 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.writeFileIfNew, .afterTrigger "the file that its caller names (`Cache.writeOutputsCore`'s mappings)"),
   (`Lake.writeBinFileReplacing, .afterTrigger "a cache entry of `lake cache unstage --overwrite`, after the command's \
     check"),
+  (`Lake.writeFileFlushed, .afterTrigger "the temporary file that its caller renames into place (`writeFileAtomic`, \
+    `Cache.writeUsageIndex`)"),
+  (`Lake.writeBinFileFlushed, .afterTrigger "the file that its caller names: `copyFile`'s copy, and the temporary file \
+    of `CacheService.writeArtifactCopy` and of `Cache.writeUsageIndex`'s compact record"),
   (`Lake.copyFile, .afterTrigger "a copy that `restoreArtifact`, `placeFileAs` and `lake cache stage` make after their \
     checks"),
   (`Lake.writeFileAtomic, .unstamped "a status, queue or record file: the Lake cache's read status, push queue and \
@@ -738,7 +732,10 @@ public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
     "no facet function calls it: the cache map's writers return in check-only mode first, and its other callers are \
     the build driver's read status, cache push, and the resident process's record writes; a record write that runs \
     beside a check (the flag is process-wide) skips createParentDirs, whose directory admission made, and the \
-    removal of a temporary file whose write or rename failed")
+    removal of a temporary file whose write or rename failed"),
+  (`Lake.writeFileFlushed, .unreachable
+    "no facet function calls it: its callers are writeFileAtomic, whose record writes beside a check must still write \
+    (see its entry), and Cache.writeUsageIndex, which returns in check-only mode first"),
 ]
 
 end Lake.Resident

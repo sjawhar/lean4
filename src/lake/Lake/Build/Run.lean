@@ -891,7 +891,10 @@ def Workspace.startBuild
   -- Each caller ends the build with `writeStamps`
   startStampWrites
   if let some observe ← stampOpenHook.get then observe bctx.workspace
-  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
+  let bctx := {bctx with
+    stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
   let observer? ← buildStoreObserver.get
   LinkRecord.beginLinkBuild bctx.workspace.lakeCache.dir bctx.workspace.root.dir
   let start? ← buildStartHook.get

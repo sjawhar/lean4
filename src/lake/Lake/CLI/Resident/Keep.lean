@@ -173,7 +173,8 @@ public def keepRows : Array KeepRow := #[
    names := #[`Lake.Module.elabArts, `Lake.Module.importInfo, `Lake.Module.input]},
   {facet := Module.metaExportInfoFacet,
    names := #[`Lake.Module.exportInfo, `Lake.Module.importInfo, `Lake.Module.irArts]},
-  {facet := Module.ltarFacet, registers := true, never? := some "reads promotedModules (Build/Module.lean)",
+  {facet := Module.ltarFacet, registers := true,
+   never? := some "reads the build's promoted modules (`ModuleBuildState.promoted`, Build/Module.lean)",
    names := #[`Lake.Module.irArts, `Lake.Package.defaultTargets, `Lake.PackageConfig.buildArchive,
    `Lake.PackageConfig.buildDir, `Lake.PackageConfig.enableArtifactCache?, `Lake.PackageConfig.irDir,
    `Lake.PackageConfig.leanLibDir, `Lake.PackageConfig.lintDriver, `Lake.PackageConfig.restoreAllArtifacts?,
@@ -1158,7 +1159,7 @@ def Build.replay (b : Build) (key : BuildKey) (ctx : BuildContext) : BaseIO Unit
     for f in r.stats do
       writeRemoteStats ctx.remoteStats f
     for a in r.natives do
-      registerNativeArtifact a
+      registerNativeArtifactIn ctx a
   -- `recBuildElabArts`'s mark of the module in `moduleTimes?`
   if let .facet (.packageModule _ m) f := key then
     if f == Module.elabArtsFacet then
@@ -2589,7 +2590,15 @@ public def Reuse.check (r : Reuse) (generation : Nat) (log? : Option FilePath) :
   restoreCcIdentity k.ccInputs
   let jobs ← mkJobQueue
   let ctx ← mkBuildContext k.ws {k.config with cancelTk? := none, outputsFile? := none} jobs
-  let ctx := {ctx with stamps := ← openStamps (k.ws.packages.map (·.buildDir))}
+  -- The check runs no `Workspace.startBuild`, which makes the build's module and native state cells
+  let ctx := {ctx with
+    stamps := ← openStamps (k.ws.packages.map (·.buildDir))
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
+  -- A kept key that a rerun fetches comes from the store without running, so its native artifacts go in here, as the
+  -- keeping build had them: a native link checks for its objects' artifacts (`nativeArtifact?`)
+  for (_, recs) in k.recs do
+    for a in recs.natives do registerNativeArtifactIn ctx a
   let finish : BaseIO Unit := do
     discard <| IO.wait ctx.digestLog.loaded
     for (_, task) in ctx.stamps.files do discard <| IO.wait task
@@ -2676,7 +2685,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
   unless ← b.keepGoing "snapshot" do return none
   let recsSnap ← b.recs.snap
   let final ← b.storeRef.get
-  let service := (← serviceModules).foldl (fun (s : NameSet) n => s.insert n) {}
+  let service := (← serviceModules b.context.moduleBuildState?).foldl (fun (s : NameSet) n => s.insert n) {}
   -- One pass over the build's store, by chunk of its root's branches, on Lake's thread pool
   let roots := match final.root with
     | .branch cs => cs
