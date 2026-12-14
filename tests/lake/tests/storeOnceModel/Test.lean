@@ -1,6 +1,7 @@
 import Init
 import Std.Data.HashMap
 import Std.Data.HashSet
+import Std.Data.TreeMap
 import Lake.Build.ReservationTable
 
 /-!
@@ -373,7 +374,7 @@ def makeTable (impl : Impl) (s : State) : ModelTable := Id.run do
   let t := s.table
   if impl.attemptsAsKeys then
     let live := t.live.fold (fun m _ records => records.foldl (fun m r => m.insert r [r]) m)
-      ({} : Std.HashMap Nat (List Nat))
+      ({} : PersistentMap Nat (List Nat))
     return {t with live := live, records := t.records.map fun id r => {r with key := id}}
   if impl.allStackKeys then
     let mut t := t
@@ -395,7 +396,7 @@ def restoreTable (impl : Impl) (s : State) (t : ModelTable) : ModelTable := Id.r
     else records
   let members := t.live.fold (fun members _ ids => ids.foldl (fun m id => m.insert id) members)
     ({} : Std.HashSet Nat)
-  let mut live : Std.HashMap Nat (List Nat) := {}
+  let mut live : PersistentMap Nat (List Nat) := {}
   for id in [0:n] do
     if members.contains id then
       let key := s.records[id]!.key
@@ -750,7 +751,7 @@ def recordStep (sys : System) (impl : Impl) (s : State) (id : Nat) : Except Viol
     let s := if impl.releaseKeys then finish repaired s id else s
     let s := if impl.releaseJoins then
         let t := makeTable impl s
-        let removed := t.joins.fold (fun n _ j => n + if j.target == id then 1 else 0) 0
+        let removed := t.joins.foldl (fun n _ j => n + if j.target == id then 1 else 0) 0
         applyTable impl s {t with joins := t.joins.filter fun _ j => j.target != id} removed
       else s
     let q := s.requests[r.request]!
