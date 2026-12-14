@@ -269,6 +269,8 @@ structure Impl where
   allStackKeys : Bool := false
   earlyShare : Bool := false
   attemptsAsKeys : Bool := false
+  extraKey : Bool := false
+  swapKey : Bool := false
   propertyOnly : Nat := 0
   deriving Repr
 
@@ -293,7 +295,9 @@ def controls : Array (Impl × String × List Nat) := #[
   ({name := "job-end-read-through-count", countOnlyEnd := true}, "jobEndedLag", [3]),
   ({name := "every-stack-key-counts", allStackKeys := true}, "outerEnded", [3]),
   ({name := "release-before-inner-await", earlyShare := true}, "boundWork", [3]),
-  ({name := "attempts-in-place-of-keys", attemptsAsKeys := true}, "retryAlias", [3])]
+  ({name := "attempts-in-place-of-keys", attemptsAsKeys := true}, "retryAlias", [3]),
+  ({name := "extraKey", extraKey := true}, "doubleFinish", [3]),
+  ({name := "swapKey", swapKey := true}, "doubleFinish", [3])]
 
 partial def stackValues (base code : Nat) : List Nat :=
   if code == 0 then [] else (code % base - 1) :: stackValues base (code / base)
@@ -525,7 +529,28 @@ def good (impl : Impl) (actor kind : Nat) (pc : PC) (s : State) : Option Move :=
 def oracleJoin (s : State) (q : RequestRow) : Bool :=
   oracleFetch s q || oracleWalk s q.target (oracleStack s q)
 
-def checkVerdict (impl : Impl) (expected : Bool) (keys? : Option (List Nat)) : Except Violation Unit := do
+/-- A key edge of the oracle's walk: a live record of `source` has a live fetch edge to `target`. -/
+def oracleFetchEdge (s : State) (source target : Nat) : Bool :=
+  s.edges.any fun e => e.key == target && s.records[e.source]!.key == source &&
+    actualLive s.records[e.source]! && edgeLive s e
+
+/--
+The named-key controls: a live key off the named cycle, added before the closing key or put in
+place of the second key, keeps the list closed and free of duplicates.
+-/
+def nameKeys (impl : Impl) (s : State) (keys : List Nat) : List Nat :=
+  if !impl.extraKey && !impl.swapKey then keys else
+  match (List.range s.store.size).find? (fun k => !keys.contains k && keyLive s k) with
+  | none => keys
+  | some other => if impl.extraKey then keys.dropLast ++ other :: keys.getLast?.toList else keys.set 1 other
+
+/--
+`current?` is the request at its join scan, whose join already counts. A join's stack links each live
+stack key to the next one inward, ending at the joined key; a root join has only its joined key, so
+a cycle through it can show only by closing there.
+-/
+def checkVerdict (impl : Impl) (s : State) (current? : Option RequestRow) (expected : Bool)
+    (keys? : Option (List Nat)) : Except Violation Unit := do
   if !checking impl 3 then return
   match keys? with
   | none => if expected then broken 3 "a closing join or fetch missed its live join cycle"
@@ -534,6 +559,15 @@ def checkVerdict (impl : Impl) (expected : Bool) (keys? : Option (List Nat)) : E
     unless keys.length >= 2 && keys.head? == keys.getLast? &&
         (keys.dropLast).eraseDups.length + 1 == keys.length do
       broken 3 s!"cycle keys are not a closed cycle without inner duplicates: {keys}"
+    let joins := (s.facts.filter (factLive s)).toList.map (fun f =>
+        (oracleStack s {key := f.key, stack := f.stack}, f.owner == 0)) ++
+      current?.toList.map fun q => (oracleStack s q, q.owner == 0)
+    let joinEdges := joins.flatMap fun (stack, _) => stack.tail.zip stack
+    let pairs := keys.zip keys.tail
+    if let some (a, b) := pairs.find? (fun (a, b) => !joinEdges.contains (a, b) && !oracleFetchEdge s a b) then
+      broken 3 s!"named keys {keys}: {a} -> {b} is neither a live fetch edge nor a counted join's stack link"
+    unless pairs.any joinEdges.contains || joins.any (fun (stack, root) => root && stack.head? == keys.head?) do
+      broken 3 s!"named keys {keys} pass through no counted join"
 
 def setRequest (s : State) (id : Nat) (q : RequestRow) : State :=
   {s with requests := s.requests.set! id q}
@@ -644,7 +678,7 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
   | .cons => return emit (setRequest (consEdge impl s q) id {q with pc := .counter})
   | .counter =>
     if s.counter == 0 then
-      checkVerdict impl (oracleFetch s q) none
+      checkVerdict impl s none (oracleFetch s q) none
       return emit (returnJob impl s id)
     return emit (setRequest s id {q with pc := .check})
   | .check =>
@@ -653,7 +687,7 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     let u := Id.run <| checkFetch (modelEdges impl s) (modelEnded impl s) (modelJobEnded impl s)
       never snapIdentity noSnapTokens (modelJoinLife impl s) noToken
       (makeTable impl s) (q.owner - 1) target
-    checkVerdict impl (oracleFetch s q) u.value
+    checkVerdict impl s none (oracleFetch s q) (u.value.map (nameKeys impl s))
     let s := applyTable impl s u.table u.endedJoins
     if u.value.isSome then
       if q.newCreation then
@@ -667,7 +701,8 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     let u := Id.run <| join (modelEdges impl s) (modelEnded impl s) (modelJobEnded impl s)
       never snapIdentity noSnapTokens (modelJoinLife impl s) noToken (makeTable impl s) q.target
       (searchStack impl s q) (if q.owner == 0 then none else some (q.owner - 1))
-    checkVerdict impl (oracleJoin s q) (match u.value with | .error keys => some keys | .ok _ => none)
+    checkVerdict impl s (some q) (oracleJoin s q)
+      (match u.value with | .error keys => some (nameKeys impl s keys) | .ok _ => none)
     let s := applyTable impl s u.table u.endedJoins id
     let s := {s with lock := 0}
     match u.value with
