@@ -3208,6 +3208,12 @@ def needServiceRecord (s : RemoteSession) (usage : Bool) (remote? : Option Remot
   if remote?.isSome then return false
   if fromArchive || usage then buildUsesService s else pure false
 
+/-- Replay alone cannot distinguish a plain shared-cache prefetch from other recordless local outputs. -/
+def needsSharedCacheCheck (usage : Bool) (savedTrace : SavedTrace) (inputHash : Hash) : JobM Bool := do
+  if usage || (← getLakeEnv).remoteCache?.isNone then return false
+  let .ok data := savedTrace | return false
+  return data.depHash == inputHash && data.remote?.isNone && !data.fromArchive && !data.fromRemoteCache
+
 /--
 Replays a current trace or restores a Lake cache hit, including a checked shared-cache entry. The cutoff may then keep
 a stale module with a service record and no archive mark, or restore a usage-index entry when the trace is missing,
@@ -3226,6 +3232,15 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- A replay or a restore that fails did not bring the outputs into the tree
   line.outcome.set (.error "materialize")
   let usage ← usageCutoffEnabled
+  let shared ← needsSharedCacheCheck usage savedTrace inputHash
+  if shared then
+    line.found.set none
+    -- A local trace or mapping cannot vouch for the shared entry, even when its input hash is current.
+    if let some arts ← fromCache .missing (fun _ _ => pure true) then
+      line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
+      return some arts
+  -- A failed unpack removes the outputs and the trace
+  let savedTrace ← if shared then readTraceFile mod.traceFile else pure savedTrace
   let cacheWith? ← if usage && (← mod.pkg.isArtifactCacheWritable) then
     some <$> mod.pkg.restoreAllArtifacts else pure none
   -- The outputs are checked before the saved log is replayed, so a module that is rebuilt because
@@ -3873,7 +3888,9 @@ where
     let some descrs := savedTrace.moduleOutputDescrs? | return none
     unless descrs.isComputed presetup.isModule presetup.postponeCompile do return none
     let admit : JobM Bool := do
-      return !(← needServiceRecord s (← usageCutoffEnabled) savedTrace.remote? savedTrace.fromArchive)
+      let usage ← usageCutoffEnabled
+      if ← needsSharedCacheCheck usage savedTrace (← getTrace).hash then return false
+      return !(← needServiceRecord s usage savedTrace.remote? savedTrace.fromArchive)
     mod.unchangedOutputs? savedTrace (← getTrace).hash (hashFiles := true) (admit := admit)
   fetchLocal (presetup : ModulePreSetup) (sawDone : Bool) (line? : Option ModuleLine) :
       JobM (ClaimLoop ModuleOutputArtifacts) := do

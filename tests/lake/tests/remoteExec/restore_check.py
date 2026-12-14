@@ -19,6 +19,8 @@
   restore_check.py corrupt MAPPING FIELD             corrupts the shared cache's mapping file MAPPING in FIELD
                                                      (srcHash, target, inputHash or sha256)
   restore_check.py mark TRACE                        the trace has the shared-cache mark and no service record
+  restore_check.py shared-reads LOG INPUT COUNT      exactly COUNT GETs of INPUT's mapping, or at most one when
+                                                     COUNT is at-most-one
   restore_check.py natives TREE                      each native artifact in TREE (a `.c.o.export`, `.c.o.noexport`
                                                      or shared library under the build directory): its path in the
                                                      build directory, its permission bits and its SHA-256
@@ -69,6 +71,16 @@ MESSAGE = re.compile(r'^(info|warning|error): .*?:\d+:\d+: (.*)$')
 
 def requests(log):
     return [row for row in map(json.loads, Path(log).read_text().splitlines()) if 'method' in row]
+
+
+def shared_reads(log, input_hash, expected):
+    paths = re.findall(r'^GET (\S+) -> ', Path(log).read_text(), re.MULTILINE)
+    count = sum(path.endswith(f'/in/{input_hash}.json') for path in paths)
+    if expected == 'at-most-one':
+        assert count <= 1, f'{input_hash}: {count} shared mapping GETs, expected at most one'
+    else:
+        assert count == int(expected), f'{input_hash}: {count} shared mapping GETs, expected {expected}'
+    print(f'{input_hash}: {count} shared mapping GETs')
 
 
 def module_path(module):
@@ -356,6 +368,8 @@ def main():
         corrupt(*args)
     elif command == 'mark':
         mark(*args)
+    elif command == 'shared-reads':
+        shared_reads(*args)
     elif command == 'natives':
         natives(*args)
     elif command == 'native-by-path':

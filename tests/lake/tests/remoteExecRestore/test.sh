@@ -51,27 +51,34 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   make_chain "$W/push-$s"
   push_build "push-$s" "$W/push-$s" T.A
   test_exp -f "$(mapping_of "$W/push-$s" T.A)"
+  a_hash=$(dep_hash "$W/push-$s/$OUT/A.trace")
   make_chain "$W/restore-$s"
+  : > "$SERVER_LOG"
   restore_build "restore-$s" "restore-$s" "$W/restore-$s" T.B
   line_result "restore-$s" T.A bucket
   test_cmd_eq T.B run_targets "restore-$s"
   restore_check untouched "$W/restore-$s.requests" "$W/restore-$s" T.A
   restore_check by-path "$W/restore-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A
   restore_check mark "$W/restore-$s/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   "$PYTHON" "$RESTORE_CHECK" outputs "$W/restore-$s" T.A T.B > "$W/restore-$s.outputs"
   "$PYTHON" "$RESTORE_CHECK" messages "$W/restore-$s.out" > "$W/restore-$s.messages"
   match_text B-eval-marker "$W/restore-$s.messages"
 
   # (2) The same tree builds again: A replays, with no request. Then B changes, and its request takes the replayed A
   # by path.
+  : > "$SERVER_LOG"
   restore_build "again-$s" "restore-$s" "$W/restore-$s" T.B
   hello_only "again-$s"
   restore_check mark "$W/restore-$s/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
   printf '\ndef unusedB : Nat := 0\n' >> "$W/restore-$s/T/B.lean"
+  : > "$SERVER_LOG"
   restore_build "edited-$s" "restore-$s" "$W/restore-$s" T.B
   test_cmd_eq T.B run_targets "edited-$s"
   restore_check untouched "$W/edited-$s.requests" "$W/restore-$s" T.A
   restore_check by-path "$W/edited-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
   # (3) An entry that fails one of the plain route's checks restores nothing, and A goes to the service: another
   # source hash, a downloaded file with another SHA-256, another input hash, another module name.
@@ -87,6 +94,19 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     line_result "$label" T.A executed
     cp "$W/mapping-$s.json" "$mapping"
   done
+
+  : > "$SERVER_LOG"
+  restore_build "recorded-$s" "bad-target-$s" "$W/bad-target-$s" T.B
+  hello_only "recorded-$s"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
+  unused_edit "$W/bad-target-$s"
+  : > "$SERVER_LOG"
+  restore_build "stale-$s" "bad-target-$s" "$W/bad-target-$s" T.A
+  stale_hash=$(dep_hash "$W/bad-target-$s/$OUT/A.trace")
+  test_exp "$stale_hash" != "$a_hash"
+  test_cmd_eq T.A run_targets "stale-$s"
+  restore_check shared-reads "$SERVER_LOG" "$stale_hash" 1
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
   # With the cutoff on, another worktree sharing the local cache must not let an unmarked local mapping hide the
   # checked shared-cache entry. Its own next build replays the marked trace, without even reading the shared cache.
@@ -107,12 +127,15 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     restore_check mark "$tree/$OUT/A.trace"
     test_exp "$(count_path /in/ "$SERVER_LOG")" = "$mappings_before"
     test_exp "$(count_path /a/ "$SERVER_LOG")" = "$artifacts_before"
+    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   fi
 
   # (4) Without LAKE_REMOTE_CACHE, the requests and results are those of the base Lake.
   make_chain "$W/unset-$s"
+  : > "$SERVER_LOG"
   LAKE_CACHE_DIR="$W/unset-$s.cache" FAKE_CAS="$W/unset-$s.cas" remote_build "unset-$s" "$W/unset-$s" T.B
   test_cmd_eq $'T.A\nT.B' run_targets "unset-$s"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
   if [ -n "$BASE_LAKE" ]; then
     make_chain "$W/unset-base-$s"
     LAKE="$BASE_LAKE" LAKE_CACHE_DIR="$W/unset-base-$s.cache" FAKE_CAS="$W/unset-base-$s.cas" \
@@ -138,6 +161,36 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     test_cmd_eq $'T.A\nT.B' run_targets "base-$s"
     test_cmd diff "$W/restore-$s.outputs" <("$PYTHON" "$RESTORE_CHECK" outputs "$W/base-$s" T.A T.B)
     test_cmd diff "$W/restore-$s.messages" <("$PYTHON" "$RESTORE_CHECK" messages "$W/base-$s.out")
+  fi
+
+  : > "$SERVER_LOG"
+  if [ "$cutoff" = 1 ]; then
+    restore_build "cutoff-on-current-$s" "plain-$s" "$W/plain-$s" T.A
+    test_cmd_eq T.A run_targets "cutoff-on-current-$s"
+  else
+    LAKE_CACHE_DIR="$W/plain-$s.cache" FAKE_CAS="$W/plain-current-$s.cas" \
+      remote_build "cache-unset-current-$s" "$W/plain-$s" T.A
+    hello_only "cache-unset-current-$s"
+  fi
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
+
+  if [ "$cutoff" = 0 ]; then
+    LAKE_CACHE_DIR="$W/push-$s.cache" build_at "archive-pack-$s" "$W/push-$s" T.A -o "$W/archive-$s.jsonl"
+    LAKE_CACHE_DIR="$W/push-$s.cache" test_run -d "$W/push-$s" cache add "$W/archive-$s.jsonl"
+    find "$W/push-$s.cache/artifacts" -type f ! -name '*.ltar' -delete
+    make_chain "$W/archive-$s"
+    LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" \
+      LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 \
+      remote_build "archive-fill-$s" "$W/archive-$s" T.A
+    test_cmd "$PYTHON" -c 'import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromRemoteCache"), t' \
+      "$W/archive-$s/$OUT/A.trace"
+    : > "$SERVER_LOG"
+    LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" LAKE_REMOTE_CACHE=ok \
+      remote_build "archive-current-$s" "$W/archive-$s" T.A
+    test_cmd_eq T.A run_targets "archive-current-$s"
+    restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
   fi
 
   # (7) A whose compile reads the client's environment: the plain route pushes A with the value 1. The restore and the
