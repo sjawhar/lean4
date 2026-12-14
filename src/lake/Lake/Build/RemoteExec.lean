@@ -918,35 +918,33 @@ public def remoteBuildPath (pkg : Package) (file : FilePath) : Option String :=
 public def importArtExts : Array (Array String) :=
   #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
 
-/--
-Rewrites a setup's `importArts` to paths in the input root, returning both the paths to upload
-and the inputs to take by digest from their selected service records.
--/
-public def rewriteImportArts (arts : NameMap ImportArtifacts)
-    (recordFor : Name → Option RemoteExec.Record) :
-    JobM (NameMap ImportArtifacts × Array (FilePath × String) ×
-      Array (FilePath × String × RemoteExec.RecordOutput)) := do
-  let mut out : NameMap ImportArtifacts := {}
-  let mut files := #[]
-  let mut digests := #[]
-  for (n, a) in arts do
-    let some imp ← findModule? n
-      | error s!"import {n} of a setup is not a module of the workspace"
+/-- An import of a module's `run` request in the input root (`rewriteImportArt`): its artifacts' paths there, the files
+that the request uploads by path, and the inputs that it takes by digest from the import's service record. -/
+public structure ImportRow where
+  arts : ImportArtifacts
+  files : Array (FilePath × String)
+  digests : Array (FilePath × String × RemoteExec.RecordOutput)
+
+/-- Rewrites the artifacts `a` of the import `imp` to paths in the input root: an artifact that `record?` names goes by
+digest, any other by path. -/
+public def rewriteImportArt (imp : Module) (a : ImportArtifacts) (record? : Option RemoteExec.Record) : ImportRow :=
+  Id.run do
     let mut arrays := #[]
+    let mut files := #[]
+    let mut digests := #[]
     for h : i in [0:a.toArrays.size] do
       let mut row := #[]
       for h' : j in [0:a.toArrays[i].size] do
         let ext := importArtExts[i]![j]!
         let rel := remoteLibPath imp ext
         let path := a.toArrays[i][j]
-        if let some o := (recordFor n).bind (·.outputs.get? ext) then
+        if let some o := record?.bind (·.outputs.get? ext) then
           digests := digests.push (path, rel, o)
         else
           files := files.push (path, rel)
         row := row.push (FilePath.mk rel)
       arrays := arrays.push row
-    out := out.insert n (.ofArrays arrays)
-  return (out, files, digests)
+    return {arts := .ofArrays arrays, files, digests}
 
 /-! ## Typed `run` and `materialize` -/
 
