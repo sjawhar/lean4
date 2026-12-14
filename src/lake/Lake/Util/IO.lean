@@ -9,6 +9,8 @@ prelude
 public import Init.System.IO
 import Init.Data.ToString.Macro
 import Std.Time.DateTime.Timestamp
+-- keepreuse2856: the list of the names that Lake's hard links made (`hardLinkRecorded`)
+import Std.Sync.Mutex
 
 open System
 
@@ -248,3 +250,71 @@ public def resolvePath (path : FilePath) : BaseIO FilePath := do
 @[inline] public def resolvePath? (path : FilePath) : BaseIO (Option FilePath) := do
   let path ← resolvePath path
   return if path.toString.isEmpty then none else some path
+
+-- keepreuse2856: the names that Lake's hard links make (plan v113, rule 9)
+
+-- One name that a hard link of Lake made: its absolute path, the file's device and inode, the device and inode of
+-- the name's directory, and the file's status-change time in nanoseconds, read once the operation that the link is
+-- part of ended.
+public structure LinkName where
+  path : FilePath
+  dir : FilePath
+  dev : UInt64
+  ino : UInt64
+  pdev : UInt64
+  pino : UInt64
+  ctime : Nat
+
+-- `N2856_LINK_RECORD=off`, read at the process's start: this Lake records no name, so it writes no record.
+public builtin_initialize linkRecordOff : Bool ← (· == some "off") <$> IO.getEnv "N2856_LINK_RECORD"
+
+-- The names that this process's hard links made since the last flush of its tree's record.
+builtin_initialize linkNames : Std.Mutex (List LinkName) ← Std.Mutex.new []
+
+-- A hard link that `hardLinkRecorded` made, from `orig` at `link`.
+public structure LinkMade where
+  orig : FilePath
+  link : FilePath
+
+-- The one way that Lake makes a hard link: `IO.FS.hardLink orig link`, which throws as that does. Where the link is
+-- made, the caller puts the new name into the record with `LinkMade.record` once the operation that the link is part
+-- of (a rename into place, a mode change) ends; an existing name or an error records nothing.
+public def hardLinkRecorded (orig link : FilePath) : IO LinkMade := do
+  IO.FS.hardLink orig link
+  return {orig, link}
+
+-- The absolute form of `p` that the record holds and its reader compares: below the current directory where `p` is
+-- relative, with no `.` component.
+public def absolutePath2856 (p : FilePath) : IO FilePath := do
+  let p ← if p.isAbsolute then pure p else do return (← IO.currentDir) / p
+  return FilePath.mk ("/" ++ "/".intercalate (p.components.filter fun c => c != "." && c != ""))
+
+-- A status-change time in nanoseconds.
+public def timeNs2856 (t : IO.FS.SystemTime) : Nat :=
+  t.sec.toNat * 1000000000 + t.nsec.toNat
+
+def linkName2856 (path : FilePath) (md : IO.FS.Metadata) : IO LinkName := do
+  let dir := path.parent.getD "/"
+  let d ← dir.symlinkMetadata
+  return {path, dir, dev := md.device, ino := md.inode, pdev := d.device, pino := d.inode,
+          ctime := timeNs2856 md.statusChanged}
+
+-- Puts the name that the link `m` made into this process's list, as it stands at `name` (the link's own, or where
+-- the operation that the link is part of moved it). Where the file has exactly two links, the name it started from
+-- goes in too, since no other name of the file exists. A failed read leaves the name out: a link that no record names
+-- only marks keys.
+public def LinkMade.record (m : LinkMade) (name : FilePath := m.link) : BaseIO Unit := do
+  if linkRecordOff then return
+  discard <| (show IO Unit from do
+    let name ← absolutePath2856 name
+    let md ← name.symlinkMetadata
+    let mut names := #[← linkName2856 name md]
+    if md.numLinks == 2 then
+      let orig ← absolutePath2856 m.orig
+      if orig != name then names := names.push (← linkName2856 orig md)
+    linkNames.atomically (m := IO) (modify fun xs => names.foldl (fun xs n => n :: xs) xs)).toBaseIO
+
+-- Takes the names of this process's list, leaving it empty.
+public def takeLinkNames : BaseIO (Array LinkName) := do
+  let names ← linkNames.atomically (modifyGet fun a => (a, []))
+  return names.reverse.toArray

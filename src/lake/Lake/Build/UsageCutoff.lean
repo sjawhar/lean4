@@ -720,8 +720,12 @@ public structure ContentHashes where
   the recorded stamp after this (`observedSince`). -/
   t0 : UInt64
 
+public builtin_initialize contentHashCreates2856 : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize usageParallelTasks2856 : IO.Ref Nat ← IO.mkRef 0
+
 /-- An empty `ContentHashes`, for one decision. -/
-public def ContentHashes.new : BaseIO ContentHashes :=
+public def ContentHashes.new : BaseIO ContentHashes := do
+  contentHashCreates2856.modify (· + 1)
   return {
     shards := ← Shards.new 256 {}
     imports := ← IO.mkRef {}
@@ -876,8 +880,10 @@ def parallelRuns (xs : Array α) (f : α → JobM β) : JobM (Array (LoggedRun �
     let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
     if xs.size ≤ size then
       return .ok (← xs.mapM run) s
-    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-      (xs.extract (i * size) ((i + 1) * size)).mapM run
+    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => do
+      usageParallelTasks2856.modify (· + 1)
+      BaseIO.asTask do
+        (xs.extract (i * size) ((i + 1) * size)).mapM run
     let mut runs := Array.mkEmpty xs.size
     for chunk in chunks do
       runs := runs ++ (← IO.wait chunk)
@@ -891,8 +897,10 @@ def parallelMap (xs : Array α) (f : α → BaseIO β) : JobM (Array β) := do
   let tasks ← usageCutoffReadTasks
   let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
   if xs.size ≤ size then return ← xs.mapM fun x => f x
-  let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-    (xs.extract (i * size) ((i + 1) * size)).mapM f
+  let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => do
+    usageParallelTasks2856.modify (· + 1)
+    BaseIO.asTask do
+      (xs.extract (i * size) ((i + 1) * size)).mapM f
   let mut out := Array.mkEmpty xs.size
   for chunk in chunks do
     out := out ++ (← IO.wait chunk)

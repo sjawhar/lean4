@@ -16,7 +16,7 @@ public import Lean.Setup
 import Lake.Build.InputLock
 import Lake.Util.Proc
 import Lean.Compiler.FFI
-import Std.Data.HashMap
+public import Lean.Data.PersistentHashMap
 import Std.Time
 
 /-! # Build-service mode for Lake (client side, contract C5.1)
@@ -651,6 +651,20 @@ public def appendRemoteLog (path : FilePath) (kind target : String) (start : Rem
     h.putStr text
     h.flush
 
+/--
+keepreuse2856: set by the probe arm's resident process for each of its builds that keeps results. Each line of
+`LAKE_REMOTE_EXEC_LOG` that a key's job writes goes to it with that key, its kind, target and outcome
+(`noteRemoteLine2856`), which the arm's replay writes again with `appendRemoteLog`.
+-/
+public builtin_initialize remoteLineHook2856 : IO.Ref (Option (BuildKey → String → String → RemoteOutcome → BaseIO Unit)) ←
+  IO.mkRef none
+
+/-- keepreuse2856: gives the line to `remoteLineHook2856` where it and the key are set. -/
+@[noinline] public def noteRemoteLine2856 (key? : Option BuildKey) (kind target : String) (o : RemoteOutcome) :
+    BaseIO Unit := do
+  if let some note ← remoteLineHook2856.get then
+    if let some key := key? then note key kind target o
+
 /-- The message that the job for `target` could not append its line to `LAKE_REMOTE_EXEC_LOG` (`e`). -/
 public def remoteLineAppendFailure (target : String) (e : IO.Error) : String :=
   s!"{target}: could not append its line to LAKE_REMOTE_EXEC_LOG: {e}"
@@ -816,24 +830,58 @@ public def remoteDecisionState : BaseIO RemoteState := do
 public def getRemoteStats : JobM (IO.Ref RemoteStats) :=
   (·.remoteStats) <$> getBuildContext
 
+/--
+keepreuse2856: set by the probe arm's resident process for each of its builds that keeps results. Each change of the
+build's `remoteStats` by a job goes to it with the key on top of the job's call stack (`noteStat2856`).
+-/
+public builtin_initialize remoteStatHook2856 : IO.Ref (Option (BuildKey → (RemoteStats → RemoteStats) → BaseIO Unit)) ←
+  IO.mkRef none
+
+/-- keepreuse2856: the key on top of the job's call stack, if any. -/
+@[inline] public def topKey2856 : JobM (Option BuildKey) :=
+  JobM.ofFn fun _ _ stack _ _ s => return .ok stack.head? s
+
+/-- keepreuse2856: gives `f` to `remoteStatHook2856` with the key on top of the call stack, where both are set. -/
+@[noinline] public def noteStat2856 (f : RemoteStats → RemoteStats) : JobM Unit := do
+  if let some note ← remoteStatHook2856.get then
+    if let some key ← topKey2856 then note key f
+
+/--
+keepreuse2856: set by the probe arm's resident process for each of its builds that keeps results. `noteService2856`
+gives it the key on top of the call stack where the job takes outputs with no service record only because the build
+does not use the service, where a build that uses the service would send them to it: a module's
+(`needServiceRecord`), a native artifact's (`NativeAction.fetch`), so that the arm marks the key's unit (`serviceMark`).
+-/
+public builtin_initialize serviceHook2856 : IO.Ref (Option (BuildKey → BaseIO Unit)) ← IO.mkRef none
+
+/-- keepreuse2856: gives the key on top of the call stack to `serviceHook2856`, where both are set. -/
+@[noinline] public def noteService2856 : JobM Unit := do
+  if let some note ← serviceHook2856.get then
+    if let some key ← topKey2856 then note key
+
 /-- Records one Lean module result. -/
 public def recordRemoteModule (cached : Bool) : JobM Unit := do
+  noteStat2856 (·.addLean cached)
   (← getRemoteStats).modify (·.addLean cached)
 
 /-- Records one Lean module that the fallback `local` compiled on this machine. -/
 public def recordRemoteLocal : JobM Unit := do
+  noteStat2856 (·.addLeanLocal)
   (← getRemoteStats).modify (·.addLeanLocal)
 
 /-- Records one Lean module kept by the usage cutoff or the kept-module checker. -/
 public def recordRemoteKept : JobM Unit := do
+  noteStat2856 (·.addKept)
   (← getRemoteStats).modify (·.addKept)
 
 /-- Records one result of the service for a C object or a shared library. -/
 public def recordRemoteNative (cached : Bool) : JobM Unit := do
+  noteStat2856 (·.addOther cached)
   (← getRemoteStats).modify (·.addOther cached)
 
 /-- Records one C object or shared library that the fallback `local` built on this machine. -/
 public def recordRemoteNativeLocal : JobM Unit := do
+  noteStat2856 (·.addOtherLocal)
   (← getRemoteStats).modify (·.addOtherLocal)
 
 /-! ## Path rewriting (contract C2.1) -/
@@ -1110,12 +1158,14 @@ promotion that fails with an error ends as `failed` with the error's messages, w
 it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
-    (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
+    (promises : Std.Mutex (PersistentHashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
+    (writes : IO.Ref (Nat × Nat))
     (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α) := do
   let (promise, owner) ← (promises.atomically (m := BaseIO) do
-    if let some p := (← get)[key]? then return (p, false)
+    if let some p := (← get).find? key then return (p, false)
     let p ← IO.Promise.new
     modify (·.insert key p)
+    writes.modify fun (inserts, erases) => (inserts + 1, erases)
     return (p, true) : BaseIO _)
   unless owner do
     return (← IO.wait promise.result?).getD (.error (.failed "the promotion of an input ended with no result"))
@@ -1124,7 +1174,9 @@ public def promoteOnce [BEq κ] [Hashable κ]
     let msg := "\n".intercalate (log.entries.map (·.message)).toList
     pure (.error (.failed (if msg.isEmpty then "the promotion of an input failed" else msg)))
   if r matches .error (.unavailable ..) then
-    promises.atomically (m := BaseIO) (modify (·.erase key))
+    promises.atomically (m := BaseIO) do
+      modify (·.erase key)
+      writes.modify fun (inserts, erases) => (inserts, erases + 1)
   promise.resolve r
   return r
 
@@ -1208,18 +1260,23 @@ can lose the same blob again.
 structure NativeBuildState where
   /-- Each native job of service mode registers its artifact however it got it (a replay, a restore, the service, the
   fallback), and a promotion registers its record. -/
-  artifacts : Std.Mutex (Std.HashMap FilePath NativeArtifact)
+  artifacts : Std.Mutex (PersistentHashMap FilePath NativeArtifact)
   /-- The promotions of the build's native artifacts (`NativeArtifact.serviceOutput`). -/
-  promotions : Std.Mutex (Std.HashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
+  promotions : Std.Mutex (PersistentHashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
   /-- The runs again of native actions whose output the service lost, by the output's digest (`rerunLostBlob`). -/
-  lostBlobRuns : Std.Mutex (Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
+  lostBlobRuns :
+    Std.Mutex (PersistentHashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
   deriving TypeName
 
-/-- The native state of the job's own build (`BuildContext.nativeBuildState?`). A job of an earlier build keeps its
-build's. -/
-def nativeBuildState : JobM NativeBuildState := do
-  let some cell := (← getBuildContext).nativeBuildState?
-    | error "the build has no native service state: `Workspace.startBuild` makes it"
+/-- Probe-only counts of actual inserts and unavailable-result erases since the last build reset, not map sizes. -/
+public builtin_initialize nativeArtifactWrites2856 : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+public builtin_initialize nativePromotionWrites2856 : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+public builtin_initialize lostBlobWrites2856 : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+/-- The native state in a build's cell (`BuildContext.nativeBuildState?`), made at its first use. -/
+def NativeBuildState.ofCell (cell : Std.Mutex (Option Dynamic)) : BaseIO NativeBuildState :=
   cell.atomically (m := BaseIO) do
     if let some state := (← get).bind (·.get? NativeBuildState) then return state
     let state : NativeBuildState := {
@@ -1227,13 +1284,37 @@ def nativeBuildState : JobM NativeBuildState := do
     set (some (Dynamic.mk state))
     return state
 
+/-- The native state of the job's own build (`BuildContext.nativeBuildState?`). A job of an earlier build keeps its
+build's. -/
+def nativeBuildState : JobM NativeBuildState := do
+  let some cell := (← getBuildContext).nativeBuildState?
+    | error "the build has no native service state: `Workspace.startBuild` makes it"
+  NativeBuildState.ofCell cell
+
 /-- Registers a native artifact of this build (`NativeBuildState.artifacts`). -/
 public def registerNativeArtifact (a : NativeArtifact) : JobM Unit := do
-  (← nativeBuildState).artifacts.atomically (m := BaseIO) (modify (·.insert a.action.file a))
+  (← nativeBuildState).artifacts.atomically (m := BaseIO) do
+    modify (·.insert a.action.file a)
+    nativeArtifactWrites2856.modify fun (inserts, erases) => (inserts + 1, erases)
+
+/-- Registers a native artifact in the build of `ctx`, as its job did in the keeping build: the reuse of a kept key,
+which runs in no job. A context of no build (`Workspace.startBuild` makes the cell) registers nothing. -/
+public def registerNativeArtifactIn (ctx : BuildContext) (a : NativeArtifact) : BaseIO Unit := do
+  let some cell := ctx.nativeBuildState? | return
+  (← NativeBuildState.ofCell cell).artifacts.atomically do
+    modify (·.insert a.action.file a)
+    nativeArtifactWrites2856.modify fun (inserts, erases) => (inserts + 1, erases)
+
+/--
+keepreuse2856: set by the probe arm's resident process for each of its builds that keeps results. Each native
+artifact that a native job registers (`buildNativeArtifact`) goes to it with the job's key, which the arm's replay
+registers again.
+-/
+public builtin_initialize nativeHook2856 : IO.Ref (Option (BuildKey → NativeArtifact → BaseIO Unit)) ← IO.mkRef none
 
 /-- The native artifact of this build at `file`, if a native job of service mode got it. -/
 public def nativeArtifact? (file : FilePath) : JobM (Option NativeArtifact) := do
-  (← nativeBuildState).artifacts.atomically (m := BaseIO) ((·[file]?) <$> get)
+  (← nativeBuildState).artifacts.atomically (m := BaseIO) ((·.find? file) <$> get)
 
 /-- The trace file of the native artifact at `file`, as `buildArtifactUnlessUpToDate` names it. -/
 def nativeTraceFile (file : FilePath) : FilePath :=
@@ -1299,6 +1380,9 @@ public def resetRemoteExecState : BaseIO Unit := do
   remoteMismatchWarned.atomically (set false)
   remoteProbeAbandonedRef.set false
   remoteDecisionReported.set false
+  nativeArtifactWrites2856.set (0, 0)
+  nativePromotionWrites2856.set (0, 0)
+  lostBlobWrites2856.set (0, 0)
 
 /-- A native action's inputs as its request takes them (`NativeAction.serviceInputs`). -/
 public inductive NativeRequestInputs
@@ -1441,7 +1525,7 @@ public partial def nativeServiceOutput (s : RemoteSession) (file : FilePath) :
 partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
   if let some o := a.output? then return .ok o
-  promoteOnce (← nativeBuildState).promotions a.action.file (a.action.promote s)
+  promoteOnce (← nativeBuildState).promotions a.action.file nativePromotionWrites2856 (a.action.promote s)
 
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
@@ -1518,7 +1602,8 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no native job of this build made it")
   let runs := (← nativeBuildState).lostBlobRuns
-  return (← promoteOnce runs digest (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
+  return (← promoteOnce runs digest lostBlobWrites2856
+    (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
 
 /--
 Runs the action of a promotion of the input `inputHash` of `pkg` with the request that `build` makes, and ends the
@@ -1698,6 +1783,8 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     unless toService do
       discard <| savedTrace.replayCachedIfUpToDate inputHash
       let (art, record?) ← replayServiceArtifact pkg inputHash savedTrace file ext name
+      -- keepreuse2856: a file with no record, replayed only because the build does not use the service
+      if record?.isNone then noteService2856
       outcome.set (.ofRecord "local-cache" record?)
       return ← finish art record? depTrace
   else if let some (art, record) ← restoreServiceArtifact? pkg inputHash savedTrace file traceFile name then
@@ -1729,6 +1816,8 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     outcome.set {result, exitCode? := some 0}
   else
     outcome.set (.ofRecord "local-cache" none)
+    -- keepreuse2856: a file with no record, taken here only because the service was not used for it
+    noteService2856
   return (art, {action := act, pkg, depTrace, record? := none})
 
 /--
@@ -1755,11 +1844,17 @@ Lake cache, without the shared remote cache); under `fail` and `wait` it follows
 public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
+  -- keepreuse2856: the key whose job writes the line and registers the artifact (`noteRemoteLine2856`)
+  let key? ← topKey2856
   let write (o : RemoteOutcome) : IO Unit := do
-    if let some log := s.cfg.log? then appendRemoteLog log act.kind.lineKind act.target start o
+    if let some log := s.cfg.log? then
+      appendRemoteLog log act.kind.lineKind act.target start o
+      noteRemoteLine2856 key? act.kind.lineKind act.target o
   withRemoteLine act.target write outcome do
     let (art, native) ← act.fetch s build outcome
     registerNativeArtifact native
+    if let some note ← nativeHook2856.get then
+      if let some key := key? then note key native
     return art
 
 /--

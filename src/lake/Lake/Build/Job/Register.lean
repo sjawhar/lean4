@@ -66,6 +66,20 @@ once the build is canceled, the job is canceled (`JobState.canceled`, see `isCan
     return .ok (.ofTask (.pure (.error 0 {log := jobLog, canceled}))) log
 
 /--
+keepreuse2856: set by the probe arm's resident process (`Lake.Resident.keepBegin2856`) for each of its builds that
+keeps results. `withRegisterJob` gives it each job it registers, as the monitor holds it (before `Job.renew`), with
+the key on top of the fetch's call stack, which is the key whose function registers it (`noteRegistered2856`).
+-/
+public builtin_initialize registerHook2856 : IO.Ref (Option (BuildKey → OpaqueJob → BaseIO Unit)) ← IO.mkRef none
+
+/-- keepreuse2856: gives `job` to `registerHook2856` with the key on top of the call stack, where both are set. -/
+@[noinline] public def noteRegistered2856 (job : OpaqueJob) : FetchM Unit :=
+  .ofFn fun _ _ stack _ _ log => do
+    if let some note ← registerHook2856.get then
+      if let some key := stack.head? then note key job
+    return .ok () log
+
+/--
 Registers the produced job for the top-level build monitor
 (e.g., the Lake CLI progress UI), assigning it `caption`.
 
@@ -75,6 +89,8 @@ Stray I/O, logs, and errors produced by `x` will be wrapped into the job.
   [OptDataKind α] (caption : String) (x : FetchM (Job α)) (optional := false)
 : FetchM (Job α) := do
   let job ← ensureJob x
+  -- keepreuse2856: the arm ties the job to its key (`noteRegistered2856`)
+  noteRegistered2856 {job with caption, optional}.toOpaque
   registerJob caption job optional
 
 /--

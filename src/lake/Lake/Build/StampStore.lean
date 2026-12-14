@@ -207,6 +207,8 @@ the value a write left. Only the start of a build and the end of a write take it
 builtin_initialize stampFiles : Std.Mutex (Std.HashMap FilePath (Task StampData)) ←
   Std.Mutex.new {}
 
+public builtin_initialize stampFileWrites2856 : IO.Ref Nat ← IO.mkRef 0
+
 /-- A change to a record, made by the next write of the queue. -/
 inductive StampChange
   /-- Set the record's value, if `keep` holds for the metadata of the new file. -/
@@ -255,6 +257,7 @@ its changes when it ends), so that the next build reads each file as a new proce
 public def resetStampCache : BaseIO Unit := do
   stampFiles.atomically (set ({} : Std.HashMap FilePath (Task StampData)))
   stampPending.set {}
+  stampFileWrites2856.set 0
 
 /-- The stamp file `file` as it is now (no records if it is missing or does not have the form). -/
 def readStamps (file : FilePath) : BaseIO StampData := do
@@ -272,6 +275,7 @@ def stampLoad (file : FilePath) : BaseIO (Task StampData) :=
     if let some t := (← get)[file]? then return t
     let t ← BaseIO.asTask (prio := .dedicated) (readStamps file)
     modify (·.insert file t)
+    stampFileWrites2856.modify (· + 1)
     return t
 
 /--
@@ -379,7 +383,9 @@ def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChang
       let bytes := encodeStamps old.bytes pieces
       IO.FS.writeBinFile tmp bytes
       IO.FS.rename tmp file
-      stampFiles.atomically <| modify (·.insert file (.pure {bytes, count := pieces.size}))
+      stampFiles.atomically do
+        modify (·.insert file (.pure {bytes, count := pieces.size}))
+        stampFileWrites2856.modify (· + 1)
     finally
       if let some lock := lock? then lock.unlock
   if let .error _ ← write.toBaseIO then

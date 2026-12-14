@@ -10,6 +10,8 @@ public import Lake.Build.Fetch
 import Lake.Config.Monad
 import Lake.Build.Topological
 import Lake.Util.StoreInsts
+-- keepreuse2856: rule 9's check before the first function that a build runs (plan v117)
+import Lake.Build.LinkRecord
 
 /-!
 # The Lake Build Index
@@ -25,6 +27,32 @@ open System (FilePath)
 
 namespace Lake
 
+/--
+keepreuse2856: set by the probe arm's resident process (`Lake.Resident.keepBegin2856`) for each of its builds in
+`check` mode that holds kept results: `fetchOrCreate2856` calls it at each store hit of a memoized facet, with the
+build's context, before it returns the stored job.
+-/
+public builtin_initialize keepHitHook2856 : IO.Ref (Option (BuildKey → BuildContext → BaseIO Unit)) ← IO.mkRef none
+
+/-- keepreuse2856: calls `keepHitHook2856` where it is set; out of line, so that a hit gains one call. -/
+@[noinline] def noteHit2856 (key : BuildKey) (ctx : BuildContext) : BaseIO Unit := do
+  if let some hit ← keepHitHook2856.get then hit key ctx
+
+/-- keepreuse2856: `fetchOrCreate key create` on the build store, with `noteHit2856` at a store hit and rule 9's check
+(`linkCarryCheck`) before the function of a key that the store does not serve. -/
+@[inline] def fetchOrCreate2856 (key : BuildKey) (create : FetchM (Job (BuildData key))) :
+    FetchM (Job (BuildData key)) :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    if let some job := (← store.get).get? key then
+      noteHit2856 key ctx
+      return .ok job log
+    linkCarryCheck
+    match ← create.toFn fetch pkg? stack store ctx log with
+    | .ok job log =>
+      store.modify (·.insert key job)
+      return .ok job log
+    | .error e log => return .error e log
+
 /-- Recursive build function for anything in the Lake build index. -/
 def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
   match info with
@@ -32,7 +60,10 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
     if let some decl := pkg.findTargetDecl? target then
       if h : decl.kind.isAnonymous then
         let key := BuildKey.packageTarget pkg.keyName target
-        fetchOrCreate key do (decl.targetConfig h).fetchFn pkg
+        fetchOrCreate key do
+          -- keepreuse2856: rule 9's check before the target's function (plan v117)
+          linkCarryCheck
+          (decl.targetConfig h).fetchFn pkg
       else
         let kind := ⟨decl.kind, by simp [decl.target_eq_type h]⟩
         let job := Job.pure (kind := kind) <| decl.mkConfigTarget pkg
@@ -45,8 +76,11 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
         let recFetch := config.fetchFn <| cast (by simp [h]) data
         if config.memoize then
           let key := BuildKey.facet target facet
-          fetchOrCreate key recFetch
+          -- keepreuse2856: the store hit of a memoized facet goes through the arm's hook (`fetchOrCreate2856`)
+          fetchOrCreate2856 key recFetch
         else
+          -- keepreuse2856: rule 9's check before the function of a facet that Lake does not memoize (plan v126)
+          linkCarryCheck
           recFetch
       else
         error s!"invalid target '{info}': \

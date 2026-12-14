@@ -40,6 +40,8 @@ import Lake.CLI.Resident.Client
 import Lake.CLI.Resident.State
 import Lake.CLI.Samply
 import Init.Data.String.Modify
+-- keepreuse2856: the flush of `lake cache push`'s links (plan v113, rule 9)
+import Lake.Build.LinkRecord
 
 -- # CLI
 
@@ -947,7 +949,13 @@ protected def push : CliM PUnit := do
   let some cache := lakeEnv.lakeCache?
     | error "no system cache detected; set `LAKE_CACHE_DIR` to the cache that holds the queue"
   let lakeCfg ← loadLakeConfig lakeEnv
+  -- keepreuse2856: rule 9's record of the push's links (plan v117); with no workspace loaded, the tree is the current
+  -- directory's, and the carry's check comes before the push's first link
+  let cwd ← IO.currentDir
+  beginLinkBuild cache.dir cwd
+  linkCarryCheck
   let left ← pushRemoteCache lakeEnv lakeCfg cache opts.wait opts.follow?
+  if let some e := (← flushLinkRecord cache.dir cwd).error? then logVerbose e
   if left > 0 then
     logError s!"{left} queue entries could not be uploaded; they remain in {cache.pushQueueFile}"
     exit 1

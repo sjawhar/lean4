@@ -20,6 +20,8 @@ import Lake.Config.PushQueue
 import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
+-- keepreuse2856: the tree's record of the links that Lake made (plan v113, rule 9)
+import Lake.Build.LinkRecord
 
 /-! # Build Runner
 
@@ -549,6 +551,14 @@ build leaves it unset.
 public builtin_initialize buildStoreObserver : IO.Ref (Option (IO.Ref BuildStore → BaseIO Unit)) ←
   IO.mkRef none
 
+/--
+keepreuse2856: set by the probe arm's resident process for its builds: `Workspace.startBuild` gives it each build's
+store and context before the build's job starts, so that the arm can make the kept store the build's store
+(`Lake.Resident.keepBegin2856`).
+-/
+public builtin_initialize keepStartHook2856 : IO.Ref (Option (IO.Ref BuildStore → BuildContext → BaseIO Unit)) ←
+  IO.mkRef none
+
 def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
 : BaseIO (Job α) := do
@@ -559,9 +569,15 @@ def Workspace.startBuild
     moduleBuildState? := some (← Std.Mutex.new none)
     nativeBuildState? := some (← Std.Mutex.new none)}
   let observer? ← buildStoreObserver.get
+  -- keepreuse2856: the build's tree for rule 9's carry, whose check runs before its first function (plan v117)
+  beginLinkBuild bctx.workspace.lakeCache.dir bctx.workspace.root.dir
+  let start? ← keepStartHook2856.get
   let compute : SpawnM (Job α) := do
     if let some observe := observer? then
       SpawnM.ofFn fun _ _ _ store _ _ => observe store
+    -- keepreuse2856: the arm's start of a build that keeps results (`keepStartHook2856`)
+    if let some begin := start? then
+      SpawnM.ofFn fun _ _ _ store ctx _ => begin store ctx
     Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
@@ -659,6 +675,10 @@ def finalizeBuild
   runQueuedPush bctx.workspace mctx.logger
   if let some outputsFile := cfg.outputsFile? then
     bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
+  -- keepreuse2856: after the build's last write, its links go into the tree's record (plan v117, rule 9)
+  let flushed ← flushLinkRecord bctx.workspace.lakeCache.dir bctx.workspace.root.dir
+  if let some e := flushed.error? then
+    mctx.logger.logEntry (.trace e)
   match result.out with
   | .ok a =>
     return a

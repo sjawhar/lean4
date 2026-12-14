@@ -11,7 +11,7 @@ import Init.While
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
-import Std.Data.HashMap
+import Lean.Data.PersistentHashMap
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
 
@@ -188,7 +188,7 @@ def computeMacrosHash
 
 /-- A table of results that each Lake process computes once per key. -/
 abbrev IdentityMemo (κ : Type) [BEq κ] [Hashable κ] :=
-  IO.Ref (Std.HashMap κ (Task (Except String Hash)))
+  IO.Ref (Lean.PersistentHashMap κ (Task (Except String Hash)))
 
 /--
 The task of the memoized result for `key`. The first caller of a missing key starts `compute` on a
@@ -197,18 +197,19 @@ manager start another worker, and every C object job of a build can ask before t
 computation ends.
 -/
 def IdentityMemo.task [BEq κ] [Hashable κ]
-  (memo : IdentityMemo κ) (key : κ) (compute : ExceptT String BaseIO Hash)
+  (memo : IdentityMemo κ) (writes : IO.Ref Nat) (key : κ) (compute : ExceptT String BaseIO Hash)
 : BaseIO (Task (Except String Hash)) := do
-  if let some task := (← memo.get)[key]? then
+  if let some task := (← memo.get).find? key then
     return task
   let promise ← IO.Promise.new
   let new := promise.resultD (.error "compiler identity was not computed")
   let task? ← memo.modifyGet fun m =>
-    match m[key]? with
+    match m.find? key with
     | some task => (some task, m)
     | none => (none, m.insert key new)
   if let some task := task? then
     return task
+  writes.modify (· + 1)
   discard <| BaseIO.asTask (prio := .dedicated) do promise.resolve (← compute.run)
   return new
 
@@ -216,10 +217,15 @@ builtin_initialize compilerMemo : IdentityMemo (String × String) ← IO.mkRef {
 
 builtin_initialize macrosMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
 
+public builtin_initialize compilerIdentityWrites2856 : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize macrosIdentityWrites2856 : IO.Ref Nat ← IO.mkRef 0
+
 /-- Forgets the compilers' identities, which a new process computes again. -/
 public def resetCcIdentity : BaseIO Unit := do
   compilerMemo.set {}
   macrosMemo.set {}
+  compilerIdentityWrites2856.set 0
+  macrosIdentityWrites2856.set 0
 
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
@@ -245,9 +251,9 @@ The task of the identity of the C compiler `cc` run with `args` on a source of l
 def ccIdentityTask
   (cc : FilePath) (args : Array String) (lang : String)
 : BaseIO (Task (Except String Hash)) := do
-  let compiler ← compilerMemo.task (cc.toString, lang) (computeCompilerHash cc lang)
+  let compiler ← compilerMemo.task compilerIdentityWrites2856 (cc.toString, lang) (computeCompilerHash cc lang)
   let args := withoutMacroArgs args
-  let macros ← macrosMemo.task (cc.toString, lang, args) (computeMacrosHash cc lang args)
+  let macros ← macrosMemo.task macrosIdentityWrites2856 (cc.toString, lang, args) (computeMacrosHash cc lang args)
   return compiler.bind (sync := true) fun c =>
     macros.map (sync := true) fun m => return (← c).mix (← m)
 
@@ -279,3 +285,13 @@ public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : Jo
   match (← IO.wait (← ccIdentityTask cc args lang)) with
   | .ok hash => addTrace <| .ofHash hash s!"C compiler: {cc}"
   | .error e => error s!"failed to identify the C compiler: {e}"
+
+/--
+keepreuse2856: the identity of the C compiler `cc` for C sources (`computeCompilerHash`, through the process's memo of
+it), which the probe arm reads at the start of a build whose kept results hold a native key; `none` where `cc`
+cannot report it.
+-/
+public def ccIdentity2856 (cc : FilePath) : BaseIO (Option Hash) := do
+  match (← IO.wait (← compilerMemo.task compilerIdentityWrites2856 (cc.toString, "c") (computeCompilerHash cc "c"))) with
+  | .ok hash => return some hash
+  | .error _ => return none

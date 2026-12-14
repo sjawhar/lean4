@@ -11,6 +11,7 @@ public import Lake.Load.Config
 public import Lake.Util.Log
 import Lake.CLI.Resident.Protocol
 import Lake.CLI.Resident.Memory
+import Lake.CLI.Resident.Keep
 import Lake.Load.Lean.Elab
 import Lake.Load.Workspace
 import Lake.Build.InputLock
@@ -534,8 +535,13 @@ def Server.handling (st : Server) (conn : Conn) : IO (Option Handled) := do
   let out := buf.stream 1 req.stdoutTty
   let err := buf.stream 2 req.stderrTty
   resetProcessState err
-  buildStoreObserver.set <| some fun store =>
-    st.held.atomically (modify fun h => {h with stores := h.stores.push store})
+  buildStoreObserver.set <| some fun store => do
+    -- keepreuse2856: where the process keeps results, it holds this build's store alone, which starts as the kept
+    -- store (`keepBegin2856`)
+    if ← keeping2856 then st.held.atomically (set ({stores := #[store]} : HeldState))
+    else st.held.atomically (modify fun h => {h with stores := h.stores.push store})
+  -- keepreuse2856: the build's start goes through the arm (`keepBegin2856`)
+  keepHandling2856
   return some {req, cancelTk, alive, buf, out, err}
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
@@ -549,6 +555,8 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
         for warning in warnings do logWarning warning
         return ws
       st.kept.set none
+      -- keepreuse2856: the kept results hold the objects of the workspace that this load replaces
+      keepReload2856
       -- The next load imports again a lakefile's imports other than Lean's and Lake's
       let ws ← tryFinally (loadWorkspace config) forgetWorkspaceImportEnvs
       loaded.set true
@@ -614,7 +622,22 @@ counted: the process then gives no pages back, runs no other build (`serveBuild`
 clients have their answers. Then moves the process back to `idle`.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
+  let t0 ← IO.monoNanosNow
   let held ← st.held.atomically get
+  -- keepreuse2856: the keep, before the process moves to `idle` (`keepEnd2856`); where it keeps results, the process
+  -- holds the kept store and frees the rest as the head does
+  if let some ref ← keepEnd2856 then
+    let a ← IO.monoNanosNow
+    for store in held.stores do store.set {}
+    st.held.atomically (set ({stores := #[ref]} : HeldState))
+    let b ← IO.monoNanosNow
+    resetProcessState st.stderr
+    let c ← IO.monoNanosNow
+    releasePoolMemory
+    let d ← IO.monoNanosNow
+    keepIdle2856 t0 [("freeNs", b - a), ("resetNs", c - b), ("releaseNs", d - c)]
+    st.markIdle
+    return
   let freeing ← BaseIO.asTask (prio := .dedicated) do
     for store in held.stores do store.set {}
     held.stores.filterM fun store => do return storeSize (← store.get) > 0
@@ -624,6 +647,7 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
   if left.isEmpty then releasePoolMemory
   else st.status.atomically (modify fun s => {s with exitRequested := true})
+  keepIdle2856 t0
   st.markIdle
 
 /--
@@ -671,11 +695,14 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
   if ← h.alive.get then
     conn.send <| jsonFrame Frame.exit <| Json.mkObj [
       ("exit", toJson status.toNat), ("reloaded", toJson reloaded)]
+  -- keepreuse2856: the start of the line's `afterExitNs`
+  keepExitFrame2856
 
 /-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`). -/
 def Server.serveBuild (st : Server) (conn : Conn) : IO Unit := do
-  -- No build runs on stores that an earlier build's `endBuild` could not empty
-  unless (← st.held.atomically get).stores.isEmpty do
+  -- No build runs on stores that an earlier build's `endBuild` could not empty; keepreuse2856: the store that the
+  -- arm keeps stops no build
+  unless (← st.held.atomically get).stores.isEmpty || (← keeping2856) do
     conn.send (st.mismatch "exiting")
     return
   let some h ← st.handling conn | return
