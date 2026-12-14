@@ -31,7 +31,20 @@ def gatePath (name : String) : IO FilePath := do
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gatePath name) ""
 
-def waitGate (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitGate (name : String) : IO Unit := onDedicated do
   let path ← gatePath name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -39,7 +52,7 @@ def waitGate (name : String) : IO Unit := do
       throw <| IO.userError s!"residentCrossBuildRetainedJob: gate timed out: {name}"
     IO.sleep 10
 
-def waitPromise (label : String) (ready : IO.Promise Unit) : IO Unit := do
+def waitPromise (label : String) (ready : IO.Promise Unit) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← IO.hasFinished ready.result!) do
     if (← IO.monoMsNow) - start ≥ 60000 then
@@ -47,7 +60,7 @@ def waitPromise (label : String) (ready : IO.Promise Unit) : IO Unit := do
     IO.sleep 10
   discard <| IO.wait ready.result!
 
-def waitJoined (key : BuildKey) : FetchM Unit := do
+def waitJoined (key : BuildKey) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, live) ← reservationCounts key
@@ -56,7 +69,7 @@ def waitJoined (key : BuildKey) : FetchM Unit := do
       error s!"residentCrossBuildRetainedJob: join latch timed out: {key}, reservations={made}, joins={joined}, live={live}"
     IO.sleep 10
 
-def waitRecordRetired (res : StoreReservations) (key : BuildKey) : IO Unit := do
+def waitRecordRetired (res : StoreReservations) (key : BuildKey) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while true do
     let live ← res.state.atomically do
