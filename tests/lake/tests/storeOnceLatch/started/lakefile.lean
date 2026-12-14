@@ -27,7 +27,20 @@ def signal (name : String) : IO Unit := do
 def event (line : String) : IO Unit := do
   IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
 
-def waitFor (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (name : String) : IO Unit := onDedicated do
   let path ← gateFile name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -35,7 +48,7 @@ def waitFor (name : String) : IO Unit := do
       throw <| IO.userError s!"{← variant}: gate timed out: {name}"
     IO.sleep 10
 
-def waitFinished (label : String) (job : Job α) : IO Unit := do
+def waitFinished (label : String) (job : Job α) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← IO.hasFinished job.task) do
     if (← IO.monoMsNow) - start ≥ 60000 then
@@ -49,7 +62,8 @@ def recordingRaise (name : String) (act : FetchM α) : FetchM α := do
     event s!"fetch raised {name}"
     throw pos
 
-def waitCounts (pkg : Package) (name : Name) (made joined : Nat) : FetchM Bool := do
+def waitCounts (pkg : Package) (name : Name) (made joined : Nat) :
+    FetchM Bool := onDedicatedFetch do
   let key := (pkg.facet name).key
   let raised ← gateFile s!"raised-{name}"
   let start ← IO.monoMsNow
@@ -64,7 +78,7 @@ def waitCounts (pkg : Package) (name : Name) (made joined : Nat) : FetchM Bool :
     IO.sleep 10
   return false
 
-def waitNoLive (key : BuildKey) : FetchM Unit := do
+def waitNoLive (key : BuildKey) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (_, _, live) ← reservationCounts key
@@ -122,15 +136,17 @@ def snapshotFetch (info : BuildInfo) : FetchM OpaqueJob := do
 
 def waitBoundCallback (pkg : Package) : JobM Unit := do
   let job ← savedJob pkg
-  let start ← IO.monoMsNow
-  while true do
-    match ← IO.getTaskState job.task with
-    | .running =>
-      if (← IO.monoMsNow) - start ≥ 60000 then error "boundWorkJoin: callback state latch timed out"
-      IO.sleep 10
-    | state =>
-      event s!"bound state {state}"
-      return
+  let state? : Option IO.TaskState ← onDedicated do
+    let start ← IO.monoMsNow
+    while true do
+      match ← IO.getTaskState job.task with
+      | .running =>
+        if (← IO.monoMsNow) - start ≥ 60000 then return none
+        IO.sleep 10
+      | state => return some state
+    return none
+  let some state := state? | error "boundWorkJoin: callback state latch timed out"
+  event s!"bound state {state}"
 
 def fetchK (pkg : Package) : FetchM Unit := do
   let start ← getLogPos

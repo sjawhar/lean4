@@ -24,13 +24,26 @@ def gateFile (name : String) : IO FilePath := return (← gateDir) / name
 
 def event (line : String) : IO Unit := do
   let h ← IO.FS.Handle.mk ((← gateDir) / "events.log") .append
-  h.putStrLn line
+  h.putStrLn s!"[{← IO.monoMsNow} ms] {line}"
   h.flush
 
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gateFile name) "go\n"
 
-def waitFor (name : String) (timeoutMs : Nat := 30000) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitFor (name : String) (timeoutMs : Nat := 30000) : IO Unit := onDedicated do
   let path ← gateFile name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -39,7 +52,7 @@ def waitFor (name : String) (timeoutMs : Nat := 30000) : IO Unit := do
     IO.sleep 10
 
 def waitCounts (pkg : Package) (name : Name) (made joined : Nat) (timeoutMs : Nat := 30000) :
-    FetchM Unit := do
+    FetchM Unit := onDedicatedFetch do
   let key := (pkg.facet name).key
   let start ← IO.monoMsNow
   let mut cur ← reservationCounts key
@@ -50,7 +63,7 @@ def waitCounts (pkg : Package) (name : Name) (made joined : Nat) (timeoutMs : Na
     cur ← reservationCounts key
   event s!"counts {key} reservations={cur.1} joins={cur.2.1}"
 
-def waitNoLive (key : BuildKey) (timeoutMs : Nat := 30000) : FetchM Unit := do
+def waitNoLive (key : BuildKey) (timeoutMs : Nat := 30000) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   let mut cur ← reservationCounts key
   while cur.2.2 > 0 do
@@ -108,6 +121,7 @@ def sharedState (pkg : Package) : FetchM CrossState := do
     signal "a-reserved"
     waitCounts pkg `a 1 1
     return ← Job.async (prio := .dedicated) do
+      event "build2 A waits for a-fetch-x"
       waitFor "a-fetch-x"
       discard <| (← (pkg.facet `x).fetch).await
       event "build2 A fetched X cleanly"
@@ -240,6 +254,7 @@ def runBuild2 (ws : Workspace) (j1 : Job Nat) (build1CellId : Nat) : IO Unit :=
     waitFor "x-reserved"
     let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
     discard x.await
+    event "build2 X returned"
     waitNoLive (pkg.facet `x).key
     let liveAfterX ← res.liveJoins.get
     unless liveAfterX == 0 do
@@ -249,7 +264,9 @@ def runBuild2 (ws : Workspace) (j1 : Job Nat) (build1CellId : Nat) : IO Unit :=
     let snapVal ← (← (pkg.facet `j1snap).fetch).await
     unless snapVal == 7 do
       error s!"build2: unexpected j1snap value: {snapVal}"
+    event "build2 j1snap fetched"
     let lJob ← (pkg.facet `l).fetch
+    event "build2 L returned"
     let liveAfterL ← res.liveJoins.get
     unless liveAfterL == 0 do
       error s!"build2: holding J1 resumed a join (liveJoins={liveAfterL})"
@@ -306,11 +323,12 @@ script crossBuildRetainedJob do
   let ws ← getWorkspace
   let gate : IO.Promise Unit ← IO.Promise.new
   let (j1, probe, cellId) ← runBuild1 ws gate.result?
-  let start ← IO.monoMsNow
-  while !(← IO.hasFinished probe) do
-    if (← IO.monoMsNow) - start > 5000 then
-      throw <| IO.userError "observation-a: retention probe timed out (J1 retained Build 1 state)"
-    IO.sleep 10
+  onDedicated do
+    let start ← IO.monoMsNow
+    while !(← IO.hasFinished probe) do
+      if (← IO.monoMsNow) - start > 5000 then
+        throw <| IO.userError "observation-a: retention probe timed out (J1 retained Build 1 state)"
+      IO.sleep 10
   if (← IO.wait probe).isSome then
     throw <| IO.userError "observation-a: retention probe resolved to some instead of none"
   if ← gate.isResolved then
