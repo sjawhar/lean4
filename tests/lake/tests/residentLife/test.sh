@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead,
-# idleSecondBuild and idleWaitingClient. Without it, the full suite runs.
+# RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead, idleSecondBuild,
+# idleWaitingClient, idleSilentSocket, orphanSilentSocket and orphanWaitingClient. Without it, the full suite runs.
 if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
   failed=()
   for c in $RESIDENT_LIFE_CASES; do
@@ -446,6 +446,97 @@ case_idleWaitingClient() {
   finish_life_observer
 }
 
+# A connection that sends no `hello` is no client: `greet` waits up to 10 s for one, past the 3 s expiry.
+case_idleSilentSocket() {
+  resident_on || return 0
+  local client pid start port silent opened
+  idle_setup idleSilentSocket 3 0
+  start_build "${IDLE_ENVS[@]}" -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  port=$(jq -r '.port' "$(resident_record "$pid")")
+  [[ $port =~ ^[0-9]+$ ]] || fail "the record of $pid gives no port: $port"
+  start_life_observer "$pid" "$start" "$client" 3000 4000
+  open_life_observer
+  touch go
+  collect "$client"; want_exit 0; expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  capture_life_origin
+  "${PYTHON:-python3}" -c 'import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+open(sys.argv[2], "w").write(str(time.monotonic_ns() // 1000000))
+time.sleep(12)' "$port" "$PWD/silent.ready" > silent.log 2>&1 &
+  silent=$!
+  LIFE_HELPERS[$silent]=$(proc_start_time "$silent")
+  poll 2 test -s silent.ready || { cat silent.log; fail "the silent connection did not open"; }
+  # Python's `time.monotonic_ns` and the origin's `IO.monoMsNow` both read CLOCK_MONOTONIC. A connection opened
+  # late could reach the process only after its decision at origin + 3001 ms, and so test nothing.
+  opened=$(cat silent.ready)
+  [[ $opened =~ ^[0-9]+$ ]] || fail "the silent connection's open time is '$opened'"
+  (( opened < LIFE_ORIGIN + 2000 )) ||
+    fail "the silent connection opened at $opened ms, less than 1 s before the expiry at $LIFE_ORIGIN + 3001 ms"
+  finish_life_observer
+  resident_signal TERM "$silent" "${LIFE_HELPERS[$silent]}"
+  unset "LIFE_HELPERS[$silent]"
+}
+
+# A build whose client has gone ends at once on SIGTERM: a connection that sends no `hello` is no other client.
+case_orphanSilentSocket() {
+  resident_on || return 0
+  local client pid start port silent
+  enter orphanSilentSocket
+  start_build -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  port=$(jq -r '.port' "$(resident_record "$pid")")
+  [[ $port =~ ^[0-9]+$ ]] || fail "the record of $pid gives no port: $port"
+  "${PYTHON:-python3}" -c 'import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+open(sys.argv[2], "w").close()
+time.sleep(12)' "$port" "$PWD/silent.ready" > silent.log 2>&1 &
+  silent=$!
+  LIFE_HELPERS[$silent]=$(proc_start_time "$silent")
+  poll 2 test -e silent.ready || { cat silent.log; fail "the silent connection did not open"; }
+  kill -TERM "$pid"
+  # The process defers SIGTERM while its build's client is connected
+  sleep 0.5
+  test_cmd proc_alive "$pid" "$start"
+  kill -KILL "$client"
+  collect "$client"; want_exit 137
+  test_cmd wait_gone "$pid" 2
+  resident_signal TERM "$silent" "${LIFE_HELPERS[$silent]}"
+  unset "LIFE_HELPERS[$silent]"
+}
+
+# A welcomed client that waits for the turn is another client: the orphaned build does not end the process on
+# SIGTERM, and that client still gets its build.
+case_orphanWaitingClient() {
+  resident_on || return 0
+  local client waiter waiter_out pid start
+  enter orphanWaitingClient
+  start_build -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  start_build -- P
+  waiter=$RB_PID waiter_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$waiter_out"
+  kill -TERM "$pid"
+  kill -KILL "$client"
+  collect "$client"; want_exit 137
+  sleep 0.5
+  test_cmd proc_alive "$pid" "$start"
+  touch go
+  collect "$waiter"; want_exit 0; expect_resident "$waiter"
+  test_exp "$(builder_of "$waiter")" = "$pid"
+  test_cmd wait_gone "$pid" 5
+}
+
 case_idleDefault() {
   local line displayed actual
   echo 'case idleDefault'
@@ -501,7 +592,7 @@ case_idleSetting() {
 
 if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
   case $RESIDENT_LIFE_CASES in
-    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient)
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient)
       "case_$RESIDENT_LIFE_CASES" ;;
     *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
   esac
@@ -533,6 +624,9 @@ case_idleHeldKeep
 case_idleSlowRead
 case_idleSecondBuild
 case_idleWaitingClient
+case_idleSilentSocket
+case_orphanSilentSocket
+case_orphanWaitingClient
 
 if resident_on; then
   # none/starting/building + a second client: one process, one waiting line, serialized builds.

@@ -16,6 +16,8 @@ source ../resident-lib.sh
 #   share, and the process exits within 2 s of the crossing.
 # - readInterval: with a 100 ms read delay, idle and held-build windows of at least 30 s have at least 29 reads and a mean gap of 997–1,003 ms; noDelay checks read lengths unset and at 100.
 # - quickCross: the 1 s reader exits within 2 s of a 512 MiB crossing in each of 3 rounds, with the read delay unset and at 100 ms.
+# - silentCross: a connection that sends no `hello` (`greet` waits up to 10 s for one) is open across the crossing;
+#   it is no client, and the process exits within 2 s of the crossing.
 # - buildCross: AnonPages passes the share during a build; the process does not exit during the build, the build's
 #   output, status and `.olean` files equal those of a reference build, and the process exits after the build.
 # With the process off (`LAKE_RESIDENT=0` in the run), buildCross's builds run and log `reason: off`, and
@@ -306,6 +308,30 @@ case_quickCross() {
   done
 }
 
+case_silentCross() {
+  resident_on || return 0
+  local mi=$WORK/meminfo.silent p t0 port silent
+  cp "$BASE" "$mi"
+  set_meminfo "$mi" AnonPages $((SHARE8_KB - STEP_KB))
+  mem_case silentCross "$mi" "$LIMIT_V1" '.memory.on == true'
+  p=$MC_PID
+  port=$(resident_record_json "$p" | jq -r '.port')
+  [[ $port =~ ^[0-9]+$ ]] || fail "silentCross: the record of $p gives no port: $port"
+  rm -f "$WORK/silent.ready"
+  "${PYTHON:-python3}" -c 'import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+open(sys.argv[2], "w").close()
+time.sleep(12)' "$port" "$WORK/silent.ready" > "$WORK/silent.log" 2>&1 &
+  silent=$!
+  poll 2 test -e "$WORK/silent.ready" || { cat "$WORK/silent.log"; fail "silentCross: the silent connection did not open"; }
+  set_meminfo "$mi" AnonPages $((SHARE8_KB + STEP_KB))
+  t0=$(mono_ms)
+  gone_within "$p" "$t0" 2000 silentCross
+  echo "silentCross: process $p exited $GONE_MS ms after AnonPages passed the share, a silent connection open"
+  kill "$silent" 2>/dev/null
+  wait "$silent" 2>/dev/null || true
+}
+
 # hold_a STARTED GO: `Y.A` changes, and its elaboration creates STARTED, then waits until GO exists (at most 60 s).
 hold_a() {
   cat > "$WORK/y/Y/A.lean" <<EOF
@@ -495,6 +521,7 @@ case_defaultShare
 case_idleCross
 case_crossDuringCheck
 case_quickCross
+case_silentCross
 case_readInterval
 case_buildCross
 
