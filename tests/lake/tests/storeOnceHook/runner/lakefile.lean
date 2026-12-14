@@ -30,7 +30,20 @@ def gatePath (name : String) : IO FilePath := do
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gatePath name) ""
 
-def waitGate (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitGate (name : String) : IO Unit := onDedicated do
   let path ← gatePath name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -81,14 +94,14 @@ def checkState (pkg : Package) : FetchM CheckState := do
 def storeRef : FetchM (IO.Ref BuildStore) :=
   .ofFn fun _ _ _ store _ log => return .ok store log
 
-def waitFinished (job : Job Unit) : IO Unit := do
+def waitFinished (job : Job Unit) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← IO.hasFinished job.task) do
     if (← IO.monoMsNow) - start ≥ 60000 then
       throw <| IO.userError "checkFetchEndedJoin: joining task timed out"
     IO.sleep 10
 
-def waitJoined (key : BuildKey) : FetchM Unit := do
+def waitJoined (key : BuildKey) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, live) ← reservationCounts key
