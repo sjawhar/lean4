@@ -7,6 +7,7 @@ module
 
 prelude
 public import Init.Prelude
+import Init.Notation
 
 namespace Lake
 
@@ -44,7 +45,11 @@ public instance [MonadLift m n] [MonadDStore κ β m] : MonadDStore κ β n wher
   fetch? k := liftM (m := m) (fetch? k)
   store k a := liftM (m := m) (store k a)
 
-@[inline] public def fetchOrCreate
+/--
+Look up `key`, run `create` on a miss and store its value. No lock spans the three steps, so two
+concurrent misses both run `create`: only a store that one thread uses may rely on it alone.
+-/
+@[inline] public def fetchOrCreateSequential
   [Monad m] (key : κ) [MonadStore1Of key α m] (create : m α)
 : m α := do
   if let some val ← fetch? key then
@@ -53,3 +58,20 @@ public instance [MonadLift m n] [MonadDStore κ β m] : MonadDStore κ β n wher
     let val ← create
     store key val
     return val
+
+/--
+A store's lookup-and-create operation, separate from `fetch?` and `store` so that a store shared by
+concurrent requests can run one creation for them. The low-priority instance, which every store has,
+is `fetchOrCreateSequential`.
+-/
+public class MonadFetchOrCreate1Of {κ : Type u} (key : κ) (α : semiOutParam (Type v)) (m : Type v → Type w) where
+  fetchOrCreate : m α → m α
+
+public instance (priority := low) instMonadFetchOrCreate1OfSequential
+  [Monad m] [MonadStore1Of key α m] : MonadFetchOrCreate1Of key α m where
+  fetchOrCreate create := fetchOrCreateSequential key create
+
+/-- Return the value stored for `key`, or create, store and return it. -/
+@[inline] public def fetchOrCreate
+  (key : κ) [MonadFetchOrCreate1Of key α m] (create : m α)
+: m α := MonadFetchOrCreate1Of.fetchOrCreate key create
