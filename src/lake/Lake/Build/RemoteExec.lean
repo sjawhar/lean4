@@ -1198,10 +1198,11 @@ public def PromotionError.leave (e : PromotionError) (s : RemoteSession) (outcom
   | .failed msg => error msg
 
 /--
-Runs `act`, the promotion of the input `key`, once in this process (`promises`): a job that needs the input while it
-runs waits for its result, and every later job gets that result. A promotion that met a service that did not answer is
-not kept, so a later request promotes again. A promotion that fails with an error ends as `failed` with the error's
-messages, which leave the log of the job that ran it.
+Runs `act`, the promotion of the input `key`, once per map `promises`, a build's (`ModuleBuildState.promotions`,
+`NativeBuildState.promotions`): a job that needs the input while it runs waits for its result, and every later job gets
+that result. A promotion that met a service that did not answer is not kept, so a later request promotes again. A
+promotion that fails with an error ends as `failed` with the error's messages, which leave the log of the job that ran
+it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
     (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
@@ -1250,7 +1251,7 @@ public inductive NativeInputs
   /--
   `CCompile`: the C file, an input by path: its local path and its path in the input root. `promote` gives the module
   that wrote it a service record, promoting the module if it has none (`Module.serviceFor`), and returns the module's C
-  file after a promotion of this process.
+  file after a promotion of this build.
   -/
   | source (file : FilePath) (rel : String)
     (promote : RemoteSession → JobM (Except PromotionError (Option Artifact)))
@@ -1277,9 +1278,9 @@ public structure NativeAction where
   args : Array String
   deriving Inhabited
 
-/-- A native artifact of this process: its action; the package and trace of its job (`NativeAction.fetch`, with the
+/-- A native artifact of this build: its action; the package and trace of its job (`NativeAction.fetch`, with the
 timeout rule); the service's record of the file when the file holds the service's output; and the file's hash after this
-process promoted it (`NativeAction.promote`), which then holds the service's output in place of the one its job
+build promoted it (`NativeAction.promote`), which then holds the service's output in place of the one its job
 hashed. -/
 public structure NativeArtifact where
   action : NativeAction
@@ -1293,17 +1294,41 @@ public structure NativeArtifact where
 def NativeArtifact.output? (a : NativeArtifact) : Option RemoteExec.RecordOutput :=
   a.record?.bind (·.outputs.get? a.action.kind.outputName)
 
-/-- The native artifacts of this process by their local path: each native job of service mode registers its artifact
-however it got it (a replay, a restore, the service, the fallback), and a promotion registers its record. -/
-builtin_initialize nativeArtifacts : Std.Mutex (Std.HashMap FilePath NativeArtifact) ← Std.Mutex.new {}
+/--
+The native artifacts and their promotions of one build (`nativeBuildState`), by local path, and its runs again of the
+native actions whose output the service lost. A later build of the same process starts with none of them, as a new
+process does: an earlier build's artifact or promotion names a file that a later build can make again, and the service
+can lose the same blob again.
+-/
+structure NativeBuildState where
+  /-- Each native job of service mode registers its artifact however it got it (a replay, a restore, the service, the
+  fallback), and a promotion registers its record. -/
+  artifacts : Std.Mutex (Std.HashMap FilePath NativeArtifact)
+  /-- The promotions of the build's native artifacts (`NativeArtifact.serviceOutput`). -/
+  promotions : Std.Mutex (Std.HashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
+  /-- The runs again of native actions whose output the service lost, by the output's digest (`rerunLostBlob`). -/
+  lostBlobRuns : Std.Mutex (Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
+  deriving TypeName
 
-/-- Registers a native artifact of this process (`nativeArtifacts`). -/
-public def registerNativeArtifact (a : NativeArtifact) : BaseIO Unit :=
-  nativeArtifacts.atomically (modify (·.insert a.action.file a))
+/-- The native state of the job's own build (`BuildContext.nativeBuildState?`). A job of an earlier build keeps its
+build's. -/
+def nativeBuildState : JobM NativeBuildState := do
+  let some cell := (← getBuildContext).nativeBuildState?
+    | error "the build has no native service state: `Workspace.startBuild` makes it"
+  cell.atomically (m := BaseIO) do
+    if let some state := (← get).bind (·.get? NativeBuildState) then return state
+    let state : NativeBuildState := {
+      artifacts := ← Std.Mutex.new {}, promotions := ← Std.Mutex.new {}, lostBlobRuns := ← Std.Mutex.new {}}
+    set (some (Dynamic.mk state))
+    return state
 
-/-- The native artifact of this process at `file`, if a native job of service mode got it. -/
-public def nativeArtifact? (file : FilePath) : BaseIO (Option NativeArtifact) :=
-  nativeArtifacts.atomically ((·[file]?) <$> get)
+/-- Registers a native artifact of this build (`NativeBuildState.artifacts`). -/
+public def registerNativeArtifact (a : NativeArtifact) : JobM Unit := do
+  (← nativeBuildState).artifacts.atomically (m := BaseIO) (modify (·.insert a.action.file a))
+
+/-- The native artifact of this build at `file`, if a native job of service mode got it. -/
+public def nativeArtifact? (file : FilePath) : JobM (Option NativeArtifact) := do
+  (← nativeBuildState).artifacts.atomically (m := BaseIO) ((·[file]?) <$> get)
 
 /-- The trace file of the native artifact at `file`, as `buildArtifactUnlessUpToDate` names it. -/
 def nativeTraceFile (file : FilePath) : FilePath :=
@@ -1314,7 +1339,7 @@ record `record`, and whose job's trace after the promotion of the action's input
 (`NativeAction.retrace`): writes the record into the file's trace, which keeps the log of `savedTrace` and, when
 `savedTrace` has another hash, takes `depTrace`; removes the trace of a `--no-build` run; makes the artifact's `-o`
 entry, which its job wrote under the job's trace, `depTrace`'s hash mapped to the file; and writes the record into
-`nativeArtifacts`, with `depTrace` and the file's hash. -/
+`NativeBuildState.artifacts`, with `depTrace` and the file's hash. -/
 def NativeArtifact.notePromoted (a : NativeArtifact) (depTrace : BuildTrace) (savedTrace : SavedTrace) (art : Artifact)
     (record : RemoteExec.Record) : JobM Unit := do
   let traceFile := nativeTraceFile a.action.file
@@ -1356,16 +1381,6 @@ def NativeArtifact.restorePromoted? (a : NativeArtifact) (depTrace : BuildTrace)
   let art ← restoreArtifact file art o.executable
   a.notePromoted depTrace savedTrace art record
   return some o
-
-/-- The promotions of this process's native artifacts by their local path (`NativeArtifact.serviceOutput`). -/
-builtin_initialize nativePromotions :
-    Std.Mutex (Std.HashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput))) ←
-  Std.Mutex.new {}
-
-/-- The runs again of native actions whose output the service lost, by the output's digest (`rerunLostBlob`). -/
-builtin_initialize lostBlobRuns :
-    Std.Mutex (Std.HashMap RemoteExec.Digest (IO.Promise (Except PromotionError RemoteExec.RecordOutput))) ←
-  Std.Mutex.new {}
 
 /-- A native action's inputs as its request takes them (`NativeAction.serviceInputs`). -/
 public inductive NativeRequestInputs
@@ -1439,7 +1454,7 @@ public def NativeAction.request (act : NativeAction) (s : RemoteSession) (ins : 
 /--
 The trace `depTrace` of the native action's job (`NativeAction.fetch`) as the next build computes it from the files,
 once a request of the action resolved its inputs (`NativeAction.serviceInputs`), which can promote them: a link's
-object or library that this process promoted (`NativeArtifact.promotedHash?`), or the C file of a `CCompile` whose
+object or library that this build promoted (`NativeArtifact.promotedHash?`), or the C file of a `CCompile` whose
 module it promoted (`NativeInputs.source`), has the hash of the service's output in place of the one that its job
 hashed. The first two inputs of a link's `depTrace` are the objects' trace and the libraries' trace, each with each
 one's job's trace in order (`buildNativeSharedLib`); the first input of a `CCompile`'s is the trace of the C file's
@@ -1462,7 +1477,7 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
     let some trace := depTrace.withInput? 0 cJob | keep
     return trace
   | .objects files libFiles =>
-    let promotedHashes (paths : Array FilePath) : BaseIO (Array (Option Hash)) :=
+    let promotedHashes (paths : Array FilePath) : JobM (Array (Option Hash)) :=
       paths.mapM fun path => return (← nativeArtifact? path).bind (·.promotedHash?)
     let objHashes ← promotedHashes files
     let libHashes ← promotedHashes libFiles
@@ -1490,8 +1505,8 @@ def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteEx
 mutual
 
 /--
-The output on the service of the native artifact of this process at `file`, as a request takes it by digest: from its
-service record or its promotion (`NativeArtifact.serviceOutput`). A file that no native job of this process made has
+The output on the service of the native artifact of this build at `file`, as a request takes it by digest: from its
+service record or its promotion (`NativeArtifact.serviceOutput`). A file that no native job of this build made has
 the output of its trace's record, if that record describes the file (`SavedTrace.fileRecord?`), and else none: a
 request takes such a file by path.
 -/
@@ -1504,11 +1519,11 @@ public partial def nativeServiceOutput (s : RemoteSession) (file : FilePath) :
   return (← a.serviceOutput s).map some
 
 /-- The output on the service of the native artifact `a`: from its service record, else from its promotion
-(`NativeAction.promote`, once per file in this process). -/
+(`NativeAction.promote`, once per file in this build). -/
 partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
   if let some o := a.output? then return .ok o
-  promoteOnce nativePromotions a.action.file (a.action.promote s)
+  promoteOnce (← nativeBuildState).promotions a.action.file (a.action.promote s)
 
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
@@ -1549,12 +1564,12 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
 
 /--
 Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
-that it takes by digest with its local path: a native artifact of this process, an import's output, or a plugin or
-dynlib that no native job of this process made, by its trace's record (`nativeServiceOutput`)), and returns the answer
+that it takes by digest with its local path: a native artifact of this build, an import's output, or a plugin or
+dynlib that no native job of this build made, by its trace's record (`nativeServiceOutput`)), and returns the answer
 with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
 those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
 the native action that made such a blob runs once more past the action cache, or with such an import's output by path;
-that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this process
+that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this build
 made fails the request (`rerunLostBlob`).
 -/
 public partial def runRetryingLost (s : RemoteSession)
@@ -1574,8 +1589,8 @@ public partial def runRetryingLost (s : RemoteSession)
 
 /--
 Makes a request again with `build` once the service lost its inputs `lost` (`runRetryingLost`): first runs once more
-each native action of this process that made one of them (`rerunLostBlob`), then has `build` send each other one by
-path, which it does for an import's output (`Module.remoteRunRequest`). A lost input that no native job of this process
+each native action of this build that made one of them (`rerunLostBlob`), then has `build` send each other one by
+path, which it does for an import's output (`Module.remoteRunRequest`). A lost input that no native job of this build
 made and that the request still takes by digest fails as `rerunLostBlob` fails for it.
 -/
 partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × FilePath))
@@ -1594,13 +1609,14 @@ partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × F
       if let .error pe ← rerunLostBlob s digest file then return .error pe
   return r
 
-/-- Runs the native action of this process that made the blob `digest` that the service lost, whose artifact is at
-`file`, once more past the service's action cache (`NativeAction.promote`), once per blob in this process. -/
+/-- Runs the native action of this build that made the blob `digest` that the service lost, whose artifact is at
+`file`, once more past the service's action cache (`NativeAction.promote`), once per blob in this build. -/
 public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest) (file : FilePath) :
     JobM (Except PromotionError Unit) := do
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no native job of this build made it")
-  return (← promoteOnce lostBlobRuns digest (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
+  let runs := (← nativeBuildState).lostBlobRuns
+  return (← promoteOnce runs digest (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
 
 /--
 Runs the action of a promotion of the input `inputHash` of `pkg` with the request that `build` makes, and ends the
@@ -1656,14 +1672,14 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
 Promotes the native artifact of `act` (see "Promotion of the inputs of service actions"): runs its action on the
 service, its inputs promoted first (`NativeAction.serviceInputs`), and, with `skipCacheLookup`, past the service's
 action cache; then materializes the output over the artifact's file with the output's executable bit, and writes the
-service's record into the file's trace, its Lake cache entry (`cacheServiceArtifact`) and `nativeArtifacts`, the trace
-and the entry under the hash of the action's inputs after their promotion (`NativeAction.retrace`). The trace of a
-`--no-build` run goes, and the artifact's `-o` entry, which its job wrote under the job's trace, becomes that hash mapped
-to the promoted file (`NativeArtifact.notePromoted`). The run, the materialize and the writes hold the input lock of
-the artifact's input under the hash from before that promotion (`promotionRun`); under it, a cache entry that has the
-service's record (another process promoted the artifact) is restored instead, with no request, and leaves the same
-records (`NativeArtifact.restorePromoted?`), but not with `skipCacheLookup`, whose run puts a lost blob back on the
-service. Returns the output.
+service's record into the file's trace, its Lake cache entry (`cacheServiceArtifact`) and `NativeBuildState.artifacts`,
+the trace and the entry under the hash of the action's inputs after their promotion (`NativeAction.retrace`). The trace
+of a `--no-build` run goes, and the artifact's `-o` entry, which its job wrote under the job's trace, becomes that hash
+mapped to the promoted file (`NativeArtifact.notePromoted`). The run, the materialize and the writes hold the input
+lock of the artifact's input under the hash from before that promotion (`promotionRun`); under it, a cache entry that
+has the service's record (another process promoted the artifact) is restored instead, with no request, and leaves the
+same records (`NativeArtifact.restorePromoted?`), but not with `skipCacheLookup`, whose run puts a lost blob back on
+the service. Returns the output.
 -/
 public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession) (skipCacheLookup := false) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
@@ -1750,7 +1766,8 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
-/-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of `nativeArtifacts`. -/
+/-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of
+`NativeBuildState.artifacts`. -/
 def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
     (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
   modifyTrace s.mixTimeout
@@ -1830,7 +1847,8 @@ their promotion (`NativeAction.retrace`). The fallback `local` builds the artifa
 `buildArtifactUnlessUpToDate`'s path, with no record (it replays a file that is up to date, or restores one from the
 Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
 (`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
-`LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
+`LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact
+(`NativeBuildState.artifacts`).
 -/
 public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
   let start ← RemoteLogStart.now
