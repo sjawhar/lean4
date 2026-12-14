@@ -109,14 +109,16 @@ def Phase.recordState : Phase → String
 /-- What the process does at the moment. -/
 structure Status where
   phase : Phase := .idle
-  /-- The connections that a handler serves. -/
+  /-- Accepted connections, including their handlers' cleanup. -/
   connections : Nat := 0
-  /-- When the process last moved to `idle` (`Server.markIdle`), by the monotonic clock. -/
+  /-- Connections whose terminal handling has ended; their cleanup may still hold the turn. -/
+  completedConnections : Nat := 0
+  /-- The last driver's return, by the monotonic clock in milliseconds; admission before the first build. -/
   idleSince : Nat
   /-- Whether the process exits once no connection is served. -/
   exitRequested : Bool := false
-  /-- Set, under this lock, where `exitIfDue` has decided to exit: from then on no build is admitted (`greet`) and no
-  write of the record follows, since `shutdown` removes it outside this lock. -/
+  /-- Set under this lock once an exit is decided: no later build is admitted and no record write follows,
+  since `shutdown` removes the record outside this lock. -/
   exiting : Bool := false
   /-- Whether the client of the build that runs is connected; `none` between builds. -/
   clientAlive? : Option (IO.Ref Bool) := none
@@ -127,6 +129,14 @@ structure Status where
 /-- Whether the hash waits before its next piece (`beforeHashPiece`): a build runs or frees what it held, or a build
 client waits for the turn, so that the hash reads no piece between a build and the one queued behind it. -/
 def Status.holdsHash (s : Status) : Bool := s.phase != .idle || s.waiting > 0
+
+/-- Cleanup alone must not extend the idle period, but a driver, an unfinished send or another client must. -/
+def Status.protectsIdle (s : Status) : Bool :=
+  s.phase == .building || s.connections > s.completedConnections
+
+/-- Rounds the truncated origin up so that the full period elapses before exit. -/
+public def idleDelayMs (originMs periodMs nowMs : Nat) : Nat :=
+  originMs + periodMs + 1 - nowMs
 
 /-- What the process holds of its builds, which `lake resident status` counts. -/
 structure HeldState where
@@ -201,9 +211,12 @@ structure Server where
   hashPieceDelayMs : Nat
   /-- `LAKE_RESIDENT_TURN_DELAY_MS`. -/
   turnDelayMs : Nat
+  /-- `LAKE_RESIDENT_IDLE_LOG`. -/
+  idleLog? : Option FilePath
   hash : Std.Mutex HashProgress
   sigterm : IO.Promise Int
   status : Std.Mutex Status
+  idleChanged : Std.Condvar
   /-- Held by the build that runs. -/
   turn : Std.BaseMutex
   /-- What the process holds of its builds. -/
@@ -270,25 +283,46 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeSecret id
   IO.Process.forceExit 0
 
-/-- Exits where nothing is served and an exit is due: an exit request, `SIGTERM`, the idle period,
-`AnonPages` at the share (`memoryOver`), or a change (`changed?`). It decides and marks the process `exiting` under the
-status, and waits for rule 10's background task only after it has released the status, which that task's `notify`
-takes (`endBuild`). -/
+/-- Exits for non-idle causes once nothing is served. Marks `exiting` under the status and joins the background
+task only after releasing that lock: the task's record notification takes it too. -/
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
   let due ← st.status.atomically do
     let s ← get
     if s.exiting || s.phase != .idle || s.connections > 0 then return false
     let due ← do
       if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
-      else if (← IO.monoMsNow) - s.idleSince ≥ st.idleMs then pure true
       else if checkFiles then pure (← st.changed? (idle := true)).isSome
       else pure false
-    if due then set {s with exiting := true}
+    if due then
+      set {s with exiting := true}
+      st.idleChanged.notifyAll
     return due
   if due then
     discard st.reuse.requestStop
     st.reuse.stopBackground
     shutdown st.pfx st.id
+
+/-- The deadline has its own worker: neither maintenance nor a completed build's cleanup may postpone it.
+Origins only advance, so sleeping to an older deadline is safe. Even another exit's background join cannot
+disarm this deadline; every wake rechecks the status. -/
+partial def Server.idleLoop (st : Server) : IO Unit := do
+  let (delay, origin, now) ← st.status.atomicallyOnce st.idleChanged
+    (do return !(← get).protectsIdle)
+    (do
+      let s ← get
+      let now ← IO.monoMsNow
+      let delay := idleDelayMs s.idleSince st.idleMs now
+      if delay == 0 then set {s with exiting := true}
+      return (delay, s.idleSince, now))
+  if delay == 0 then
+    if let some log := st.idleLog? then
+      appendLogLine log <| Json.mkObj [("pid", toJson st.pid), ("startTime", toJson st.startTime),
+        ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now)]
+    discard st.reuse.requestStop
+    shutdown st.pfx st.id
+  else
+    IO.sleep (min delay 4294967295).toUInt32
+    st.idleLoop
 
 /-- Exits on `SIGTERM` during a build whose client has gone where no other client is connected: the
 build's connection is the only one counted (`connections` counts each client from its accept to its
@@ -347,6 +381,12 @@ inductive Greeting where
   /-- The counts of `lake resident status` (`Server.answerStatus`). -/
   | status
 
+inductive HandlerState where
+  | serving
+  | waiting
+  | completed
+  deriving BEq
+
 /--
 Reads the client's `hello` and answers it: `welcome` after the cookie, the format, the workspace and,
 for a build, the key; `mismatch` where one but the cookie differs, or where a build comes while the
@@ -380,21 +420,21 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
 
 /--
 Waits for the build's turn; gives the stop's generation and when it requested the stop, by the monotonic clock in
-milliseconds. From its first failed try it counts the client in `Status.waiting` and sets `counted`,
+milliseconds. From its first failed try it counts the client in `Status.waiting` and sets its handler state,
 before any line goes out, so that the hash waits with it (`Status.holdsHash`); `handle` stops counting it in the step
 that sets `building`. A client that waits behind a build whose driver runs gets, once, the line
 that `Workspace.withBuildLock` prints while it waits for the workspace's build lock
 (`LAKE_NO_BUILD_LOCK` is part of the key, so it is the process's own). Behind a build that frees what
 it held (`Phase.freeing`) it waits silently: that build has ended for its client.
 -/
-def Server.awaitTurn (st : Server) (conn : Conn) (counted : IO.Ref Bool) : IO (Nat × Nat) := do
+def Server.awaitTurn (st : Server) (conn : Conn) (handler : IO.Ref HandlerState) : IO (Nat × Nat) := do
   let requestMs ← IO.monoMsNow
   let generation ← st.reuse.requestStop
   repeat
     if ← st.turn.tryLock then return (generation, requestMs)
     let phase ← st.status.atomically do
-      unless ← counted.get do
-        counted.set true
+      unless (← handler.get) == .waiting do
+        handler.set .waiting
         modify fun s => {s with waiting := s.waiting + 1}
       return (← get).phase
     match phase with
@@ -744,7 +784,14 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
   buildExit.set (.resident h.err)
   let prevOut ← IO.setStdout h.out
   let prevErr ← IO.setStderr h.err
-  let rc ← try st.driver.run h.req.args hooks finally
+  let rc ← try
+    let rc ← st.driver.run h.req.args hooks
+    let endedAt ← IO.monoMsNow
+    st.status.atomically do
+      modify fun s => {s with idleSince := endedAt}
+      st.idleChanged.notifyAll
+    pure rc
+  finally
     discard <| IO.setStdout prevOut
     discard <| IO.setStderr prevErr
   return (rc, ← loaded.get)
@@ -754,7 +801,12 @@ watched files as the build left them, so that an edit during the freeing ends th
 (`changed?`), and has a build that comes from then on wait for the turn silently (`awaitTurn`). -/
 def Server.markFreeing (st : Server) : BaseIO Unit := do
   st.watched.set (← snapshot st.watchedFiles)
-  st.status.atomically (modify fun s => {s with phase := .freeing})
+  st.status.atomically do
+    let s ← get
+    if s.exiting then return
+    set {s with phase := .freeing}
+    -- The origin must be readable even if cleanup never finishes.
+    discard <| (st.writeRecord .freeing s.idleSince).toBaseIO
 
 /--
 The SHA-256 of the Lake build's file `f`, given only where the file's identity just before the open and
@@ -802,7 +854,8 @@ Starts the hash of the Lake build's files on a task of its own, at the first idl
 hash. Once the hash has ended, the digest writer waits for the turn, which a build holds, and writes the
 digests (`writeDigests`); the hash is `done` once that write has finished, `stopped` where it failed.
 -/
-def Server.startHash (st : Server) : BaseIO Unit := do
+def Server.startHash (st : Server) : BaseIO Unit := st.status.atomically do
+  if (← get).exiting then return
   let start ← st.hash.atomically do
     if (← get).state != .waiting then return false
     modify fun h => {h with state := .running}
@@ -815,13 +868,14 @@ def Server.startHash (st : Server) : BaseIO Unit := do
     st.turn.unlock
     st.hash.atomically (modify fun h => {h with state := if written matches .ok true then .done else .stopped})
 
-/-- Moves the process back to `idle` and publishes its idle record (with its Lake build's SHA-256s once
-written). The idle period starts here, once the process has freed what the build held, and so does the
-hash of the Lake build's files, at the first idle after a build (`startHash`). -/
+/-- Publishes the idle record without moving the build-end origin past reply or cleanup. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
-  let now ← IO.monoMsNow
-  st.status.atomically (modify fun s => {s with phase := .idle, idleSince := now, clientAlive? := none})
-  discard <| (st.writeRecord .idle now).toBaseIO
+  st.status.atomically do
+    let s ← get
+    if s.exiting then return
+    set {s with phase := .idle, clientAlive? := none}
+    st.idleChanged.notifyAll
+    discard <| (st.writeRecord .idle s.idleSince).toBaseIO
   st.startHash
 
 /-- The number of entries of `store`. -/
@@ -880,10 +934,11 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   if !left.isEmpty then st.status.atomically (modify fun s => {s with exitRequested := true})
   else if !stopped then releasePoolMemory
   st.markIdle
-  st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
-    discard <| (show IO Unit from st.status.atomically do
-      let s : Status ← get
-      if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince).toBaseIO
+  unless (← st.status.atomically get).exiting do
+    st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
+      discard <| (show IO Unit from st.status.atomically do
+        let s : Status ← get
+        if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince).toBaseIO
 
 /--
 What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
@@ -984,9 +1039,14 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
   -- holds no copy of the imported files past this build
   if (← importEnvMissCount) > 1 then st.status.atomically (modify fun s => {s with exitRequested := true})
 
-/-- Ends the service of a connection. -/
-def Server.leave (st : Server) : BaseIO Unit :=
-  st.status.atomically (modify fun s => {s with connections := s.connections - 1})
+/-- Ends a handler's service, including its queued or completed count. -/
+def Server.leave (st : Server) (handler := HandlerState.serving) : BaseIO Unit :=
+  st.status.atomically do
+    modify fun s => {s with
+      connections := s.connections - 1
+      waiting := if handler == .waiting then s.waiting - 1 else s.waiting
+      completedConnections := if handler == .completed then s.completedConnections - 1 else s.completedConnections}
+    st.idleChanged.notifyAll
 
 /-- Serves one connection: the `hello`, then a status query at once, or a build in its turn, which it
 keeps until it has freed what the build held (`endBuild`). -/
@@ -999,31 +1059,41 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     discard <| (st.answerStatus conn).toBaseIO
     return
   | .ok (some .build) =>
-    let counted ← IO.mkRef false
+    let handler ← IO.mkRef HandlerState.serving
     try
       let some req ← readBuildRequest conn | throw <| IO.userError "invalid resident build frame"
-      let (generation, requestMs) ← st.awaitTurn conn counted
+      let (generation, requestMs) ← st.awaitTurn conn handler
       st.reuse.stopBackground requestMs
       try
         -- A test setting: a wider handoff from the turn to `building`, for the tests of what the hash does in it
         if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
-        -- One step stops counting the client as waiting and sets `building`: no read of the status sees neither
-        st.status.atomically do
-          let wasCounted ← counted.swap false
-          modify fun s => {s with phase := .building, waiting := if wasCounted then s.waiting - 1 else s.waiting}
-        st.writeRecord .building 0
-        st.serveBuild conn req generation
+        let admitted ← st.status.atomically do
+          let s ← get
+          if s.exiting then return false
+          let prev ← handler.swap HandlerState.serving
+          set {s with phase := .building, waiting := if prev == HandlerState.waiting then s.waiting - 1 else s.waiting}
+          st.idleChanged.notifyAll
+          return true
+        if admitted then
+          try
+            st.status.atomically do
+              let s ← get
+              st.writeRecord .building s.idleSince
+            st.serveBuild conn req generation
+          finally
+            if (← st.status.atomically get).phase == .building then st.markFreeing
+            -- `freeing` precedes the terminal send; only its return or failure permits an idle exit.
+            st.status.atomically do
+              handler.set .completed
+              modify fun s => {s with completedConnections := s.completedConnections + 1}
+              st.idleChanged.notifyAll
+            st.endBuild
       finally
-        -- A build that ended with no `exit` frame: an early return of `serveBuild`, or an exception
-        if (← st.status.atomically get).phase == .building then st.markFreeing
-        st.endBuild
         st.turn.unlock
     catch _ => pure ()
     finally
-      -- A client still counted as waiting: it failed before the step that sets `building`
-      if ← counted.get then st.status.atomically (modify fun s => {s with waiting := s.waiting - 1})
-  | _ => pure ()
-  st.leave
+      st.leave (← handler.get)
+  | _ => st.leave
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
   if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
   st.exitIfDue (checkFiles := false) (memoryOver := false)
@@ -1099,8 +1169,8 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
-    turnDelayMs := settings.turnDelayMs
-    status := ← Std.Mutex.new {idleSince := now}
+    turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?
+    status := ← Std.Mutex.new {idleSince := now}, idleChanged := ← Std.Condvar.new
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
     watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
     stderr := ← IO.getStderr
@@ -1110,6 +1180,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   st.writeRecord .idle now
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
+  discard <| IO.asTask (prio := .dedicated) st.idleLoop
   st.acceptLoop listener
   return 0
 

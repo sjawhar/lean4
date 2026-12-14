@@ -256,7 +256,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               $XDG_RUNTIME_DIR/lake-resident, else /tmp/lake-resident-<uid>);
                               used only under /home, /root, /run/user or /tmp (second guard;
                               cookies live at /tmp/lake-resident-<uid>/secrets)
-  LAKE_RESIDENT_IDLE          seconds with no build before the process exits (default: 1800)
+  LAKE_RESIDENT_IDLE          seconds from the last build's end before exit (default: 1799);
+                              running builds, terminal sends and queued clients are protected
   LAKE_RESIDENT_POD_MAX       resident processes the pod may hold (default: 1)
   LAKE_RESIDENT_POD_DIR       directory of the pod's count, `pod.lock` and `pod/<id>.json`
                               (default: /tmp/lake-resident-<uid>); used only under a covered path
@@ -273,6 +274,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               sleeps after each piece of 64 KiB (default: 0)
   LAKE_RESIDENT_TURN_DELAY_MS test setting: milliseconds a build waits once it holds the process's
                               turn, before it starts (default: 0)
+  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends its idle exit's origin,
+                              period and decision time, by the monotonic clock
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
@@ -287,7 +290,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               types (DT_UNKNOWN), so that its walk calls lstat on each entry
   LAKE_RESIDENT_WATCH_HOLD_WALK test setting: wait until the named file exists before the walk, or
                               after listing a directory with <file>:<directory>
-  LAKE_RESIDENT_WATCH_HOLD_CHECK test setting: wait until the named file exists before the check ends
+  LAKE_RESIDENT_WATCH_HOLD_CHECK test setting: wait until the named file exists before the check ends;
+                              nostop:<file> keeps waiting after a stop
   LAKE_RESIDENT_WATCH_HOLD_NOTIFY test setting: wait until the named file exists after the walk
                               publishes, before the process writes its record again
   LAKE_RESIDENT_WATCH_HOLD_RETIRED test setting: wait until the named file exists after the walk's

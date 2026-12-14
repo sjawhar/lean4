@@ -2580,7 +2580,11 @@ public def Reuse.check (r : Reuse) (generation : Nat) (log? : Option FilePath) :
   let some k ← r.kept.get | return
   let invocation := [("invocation", toJson k.invocation)]
   watchMoment log? "check" "start" invocation
-  let hold? ← envPath? "LAKE_RESIDENT_WATCH_HOLD_CHECK"
+  -- `nostop:<file>` keeps the hold through a stop, so that a test can tell an exit from a join on the check
+  let hold? := (← envPath? "LAKE_RESIDENT_WATCH_HOLD_CHECK").map fun path =>
+    match path.toString.splitOn ":" with
+    | "nostop" :: file => (FilePath.mk (":".intercalate file), false)
+    | _ => (path, true)
   checkOnly.set true
   restoreCcIdentity k.ccInputs
   let jobs ← mkJobQueue
@@ -2613,9 +2617,9 @@ public def Reuse.check (r : Reuse) (generation : Nat) (log? : Option FilePath) :
       let same := (← lstat? file).any fun md => id.same (SrcId.ofMetadata md)
       unless same do
         if let some unit := k.unitIdx[key]? then bad := bad.set! unit true
-  if let some file := hold? then
+  if let some (file, stops) := hold? then
     repeat
-      if ← r.stop.stopped generation then break
+      if stops && (← r.stop.stopped generation) then break
       if ← file.pathExists then break
       IO.sleep 10
   finish

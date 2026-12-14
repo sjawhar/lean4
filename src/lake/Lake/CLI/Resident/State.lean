@@ -633,6 +633,7 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.Resident.ensurePrivateDir, residentFile),
   (`Lake.Resident.ensureSecretRoot, residentFile),
   (`Lake.Resident.withPodLock, residentFile),
+  (`Lake.Resident.removeLifecycleFile, residentFile),
   (`Lake.Resident.appendLogLine, residentFile),
   (`Lake.Resident.appendWatchLog, .unstamped "the log of `LAKE_RESIDENT_WATCH_LOG`"),
   (`Lake.Resident.serve, residentFile)
@@ -676,10 +677,14 @@ public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
     "connect and probe say hello only on a bridge that spawnBridge just started; check-only mode refuses the spawn"),
   (`Lake.Resident.Server.reply, .unreachable
     "the server writes to a client's error stream at the end of that client's build; the check serves no client"),
-  (`Lake.Resident.appendLogLine, .unreachable "the client and server protocol write the client log, not facet functions"),
+  (`Lake.Resident.appendLogLine, .unreachable
+    "the client, the server protocol and the idle deadline write their logs, not facet functions"),
   (`Lake.Resident.appendWatchLog, .unreachable "the watch and check drivers write their records, not facet functions"),
   (`Lake.Resident.ensurePrivateDir, .unreachable "resident admission prepares the private directory before any check"),
   (`Lake.Resident.ensureSecretRoot, .unreachable "resident admission prepares the secret directory before any check"),
+  (`Lake.Resident.removeLifecycleFile, .unreachable
+    "only resident shutdown, a failed start and the reap of a retired slot remove a process's record, lock, exit \
+    status, secret and pod entry; no facet function or check reaches it"),
   (`Lake.Resident.reply, .unreachable
     "the client copies the server's output to its own stdout and stderr; no facet function runs in the client"),
   (`Lake.Resident.request, .unreachable

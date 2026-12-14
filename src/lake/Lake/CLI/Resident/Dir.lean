@@ -86,7 +86,7 @@ public structure Settings where
   sandbox : Bool
   /-- `LAKE_RESIDENT_DIR`, else `defaultDir`. -/
   dir : FilePath
-  /-- `LAKE_RESIDENT_IDLE`: seconds with no build before the process exits. -/
+  /-- `LAKE_RESIDENT_IDLE`: seconds from the last driver's return, protecting builds and unfinished clients. -/
   idleSecs : Nat
   /-- `LAKE_RESIDENT_POD_MAX`: the slots of the pod directory's registry. -/
   podMax : Nat
@@ -102,12 +102,15 @@ public structure Settings where
   /-- `LAKE_RESIDENT_TURN_DELAY_MS`: test setting, milliseconds a build waits once it holds the process's turn,
   before it sets the `building` phase; unset adds no wait. -/
   turnDelayMs : Nat
+  /-- `LAKE_RESIDENT_IDLE_LOG`: test setting, the file to which the process appends its idle exit's decision. -/
+  idleLog? : Option FilePath
   /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off (S12). -/
   watch : Bool
   /-- `LAKE_RESIDENT_WATCH_MAX_NAMED`: the paths named since the last build above which the watch falls back. -/
   watchMaxNamed : Nat
 
-public def defaultIdleSecs : Nat := 1800
+/-- Reserves time for shutdown and observation below the 30-minute lifetime ceiling. -/
+public def defaultIdleSecs : Nat := 1799
 public def defaultPodMax : Nat := 1
 public def defaultStartTimeoutSecs : Nat := 10
 public def defaultStartDelayMs : Nat := 0
@@ -131,6 +134,7 @@ public def Settings.read : BaseIO Settings := do
     startDelayMs := (← envNat? "LAKE_RESIDENT_START_DELAY_MS").getD defaultStartDelayMs
     hashPieceDelayMs := (← envNat? "LAKE_RESIDENT_HASH_PIECE_DELAY_MS").getD 0
     turnDelayMs := (← envNat? "LAKE_RESIDENT_TURN_DELAY_MS").getD 0
+    idleLog? := ← envPath? "LAKE_RESIDENT_IDLE_LOG"
     watch := (← IO.getEnv "LAKE_RESIDENT_WATCH") != some "0"
     watchMaxNamed := (← envNat? "LAKE_RESIDENT_WATCH_MAX_NAMED").getD defaultWatchMaxNamed
   }
@@ -182,6 +186,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_START_DELAY_MS", toString defaultStartDelayMs),
     ("LAKE_RESIDENT_HASH_PIECE_DELAY_MS", "0"),
     ("LAKE_RESIDENT_TURN_DELAY_MS", "0"),
+    ("LAKE_RESIDENT_IDLE_LOG", ""),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", ""),
     ("LAKE_RESIDENT_WATCH", "1"),
@@ -267,15 +272,19 @@ public def ensureSecretRoot : IO FilePath := do
 
 public def secretFile (root : FilePath) (id : String) : FilePath := root / id
 
+/-- Lifecycle cleanup cannot wait on a background check or artifact carry. -/
+@[inline] private def removeLifecycleFile (path : FilePath) : BaseIO Unit :=
+  discard <| (IO.FS.removeFile path).toBaseIO
+
 /-- Removes the secret file of `id` in `secretRoot`, if it exists. -/
 public def removeSecret (id : String) : BaseIO Unit := do
   unless id.isEmpty do
-    discard <| (removeFileIfExists (secretFile (← secretRoot) id)).toBaseIO
+    removeLifecycleFile (secretFile (← secretRoot) id)
 
 /-- Removes the non-secret files of a process in its directory, its record first. -/
 public def removeFiles (pfx : FilePath) : BaseIO Unit := do
   for f in [recordFile pfx, lockFile pfx, exitFile pfx] do
-    discard <| (removeFileIfExists f).toBaseIO
+    removeLifecycleFile f
 
 /-- The format of the record, of the pod registry's entries and of the protocol. -/
 public def format : Nat := 1
@@ -295,7 +304,7 @@ public structure Record where
   port : Nat
   /-- `starting` (until its admission), `idle` or `building`. -/
   state : String
-  /-- The end of the last build, by the monotonic clock (milliseconds). -/
+  /-- The last driver's return, by the monotonic clock in milliseconds; admission before any build, 0 while starting. -/
   idleSince : Nat
   /-- The start, by the wall clock (milliseconds). -/
   startedAt : Nat
@@ -554,7 +563,7 @@ public def writePodRecord (root : FilePath) (id : String) (json : Json) : IO Uni
 
 /-- Removes the pod-wide record of `id` in `root`, if it exists. -/
 public def removePodRecord (root : FilePath) (id : String) : BaseIO Unit :=
-  discard <| (removeFileIfExists (podRecordFile root id)).toBaseIO
+  removeLifecycleFile (podRecordFile root id)
 
 /-- Reads the pod-wide record of `id` in `root`; `none` where it is missing or does not parse. -/
 public def readPodRecord? (root : FilePath) (id : String) : BaseIO (Option PodRecord) := do
