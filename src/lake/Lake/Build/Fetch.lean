@@ -114,10 +114,10 @@ work that waits on it. A join can outlive the run through the joined record's cu
     self.toFnInline fetch pkg? stack store {ctx with storeReservations := res} log
 
 /-- A cycle that passes through a join, which `guardCycle` cannot see on one call stack. -/
-private def throwJoinCycle (cycle : List BuildKey) : FetchM α :=
+def throwJoinCycle (cycle : List BuildKey) : FetchM α :=
   error (buildCycleError cycle)
 
-private def recordEdge (edge : StoreScope → StoreEdge) : FetchM Unit :=
+def recordEdge (edge : StoreScope → StoreEdge) : FetchM Unit :=
   .ofFn fun fetch pkg? stack store ctx log => do
     let res := ctx.storeReservations
     let some work := res.work? | return .ok () log
@@ -140,7 +140,7 @@ public def recordSnapshotHit (job : Job α) : FetchM Unit := do
   let snap ← (← getBuildContext).storeReservations.newSnap job.toOpaque
   recordEdge (.snapshot snap)
 
-private inductive Reserve (key : BuildKey)
+inductive Reserve (key : BuildKey)
   | stored (job : Job (BuildData key))
   | reserved (work : StoreWork) (promise : IO.Promise (StoreCreationOutcome key))
   | joined (join : ReservationTable.JoinId) (promise : IO.Promise (StoreCreationOutcome key))
