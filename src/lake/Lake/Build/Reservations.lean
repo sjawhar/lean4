@@ -100,7 +100,7 @@ public def new (id : ReservationTable.RecId) (key : BuildKey) : BaseIO StoreWork
     creating := ← IO.mkRef true, jobDone := ← IO.mkRef false, life := ← IO.mkRef 0}
 
 /-- The job's finish map can run after continuations attached later, so the job's own end counts. -/
-private def jobLive (work : StoreWork) : BaseIO Bool := do
+def jobLive (work : StoreWork) : BaseIO Bool := do
   match ← work.job?.get with
   | none => return false
   | some job => return !(← work.jobDone.get) && !(← IO.hasFinished job.task)
@@ -118,7 +118,7 @@ end StoreWork
 
 namespace WorkToken
 
-private partial def taskIdsLoop (seen : Std.HashSet Nat) (acc : Array Nat) :
+partial def taskIdsLoop (seen : Std.HashSet Nat) (acc : Array Nat) :
     List WorkToken → List Nat
   | [] => acc.toList
   | .combine inputs :: rest => taskIdsLoop seen acc (inputs ++ rest)
@@ -137,7 +137,7 @@ public def taskIds (token? : Option WorkToken) : List Nat :=
 end WorkToken
 
 /-- The `.task` ids that `c` holds while it lives: its inputs and its resolved `inner`. -/
-private def TaskCell.heldIds (c : TaskCell) : BaseIO (List Nat) := do
+def TaskCell.heldIds (c : TaskCell) : BaseIO (List Nat) := do
   let innerTask ← c.inner.get
   let inner := if (← IO.hasFinished innerTask) then WorkToken.taskIds innerTask.get else []
   return (c.inputs ++ inner).eraseDups
@@ -169,7 +169,7 @@ public structure StoreReservationState where
   counts : Std.HashMap BuildKey (Nat × Nat) := {}
 
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
-private def registryShards : Nat := 64
+def registryShards : Nat := 64
 
 /--
 The table is shared by a build's tasks. A creation runs with its own record as `work?`, so the jobs
@@ -187,7 +187,7 @@ public structure StoreReservations where
 /-- Kept jobs of an earlier build in the same process can meet this build's tokens. -/
 builtin_initialize storeIds : IO.Ref Nat ← IO.mkRef 0
 
-private def nextId : BaseIO Nat :=
+def nextId : BaseIO Nat :=
   storeIds.modifyGet fun n => (n, n + 1)
 
 namespace StoreScope
@@ -200,7 +200,7 @@ public def tokenId? : StoreScope → Option Nat
 While the creation runs, no one knows which of its record's tasks the returned job will hold, so
 every task edge lives; after it, the job's own work lives with the job.
 -/
-private def live (work : StoreWork) (own : Std.HashSet Nat) : StoreScope → BaseIO Bool
+def live (work : StoreWork) (own : Std.HashSet Nat) : StoreScope → BaseIO Bool
   | .creation => work.creationLive
   | .task c => do
     if ← work.creating.get then return true
@@ -217,25 +217,25 @@ public def new : BaseIO StoreReservations := do
     state := ← Std.Mutex.new {}, liveJoins := ← IO.mkRef 0,
     registry := ← (Array.range registryShards).mapM fun _ => Std.Mutex.new {}}
 
-private def register (self : StoreReservations) (id : Nat) (cell : TaskCell) : BaseIO Unit := do
+def register (self : StoreReservations) (id : Nat) (cell : TaskCell) : BaseIO Unit := do
   let some shard := self.registry[id % registryShards]? | return
   shard.atomically (modify (·.insert id cell))
 
-private def lookup (self : StoreReservations) (id : Nat) : BaseIO (Option TaskCell) := do
+def lookup (self : StoreReservations) (id : Nat) : BaseIO (Option TaskCell) := do
   let some shard := self.registry[id % registryShards]? | return none
   shard.atomically (return (← get)[id]?)
 
-private def ownCells (self : StoreReservations) (ids : List Nat) : BaseIO (List TaskCell) :=
+def ownCells (self : StoreReservations) (ids : List Nat) : BaseIO (List TaskCell) :=
   ids.filterMapM self.lookup
 
 /-- The `.task` ids of `token?` that belong to this build. -/
 public def ownIds (self : StoreReservations) (token? : Option WorkToken) : BaseIO (List Nat) :=
   (WorkToken.taskIds token?).filterM fun id => return (← self.lookup id).isSome
 
-private def heldOf (self : StoreReservations) (c : TaskCell) : BaseIO (List TaskCell) := do
+def heldOf (self : StoreReservations) (c : TaskCell) : BaseIO (List TaskCell) := do
   self.ownCells (← c.heldIds)
 
-private partial def holdAll (self : StoreReservations)
+partial def holdAll (self : StoreReservations)
     (revived : Array TaskCell) (links : Array (TaskCell × TaskCell)) :
     List (TaskCell × TaskCell) → BaseIO (Array TaskCell × Array (TaskCell × TaskCell))
   | [] => return (revived, links)
@@ -247,7 +247,7 @@ private partial def holdAll (self : StoreReservations)
     else
       self.holdAll revived links rest
 
-private partial def unholdAll (self : StoreReservations)
+partial def unholdAll (self : StoreReservations)
     (dead : Array TaskCell) (links : Array (Nat × Nat)) :
     List (TaskCell × TaskCell) → BaseIO (Array TaskCell × Array (Nat × Nat))
   | [] => return (dead, links)
@@ -259,7 +259,7 @@ private partial def unholdAll (self : StoreReservations)
     else
       self.unholdAll dead links rest
 
-private def finishCell (self : StoreReservations) (c : TaskCell) :
+def finishCell (self : StoreReservations) (c : TaskCell) :
     BaseIO (Array TaskCell × Array (Nat × Nat)) := do
   if (← c.state.modifyGet fun s => (s, s ||| 1)) == 0 then
     let more ← self.heldOf c
@@ -267,7 +267,7 @@ private def finishCell (self : StoreReservations) (c : TaskCell) :
   else
     return (#[], #[])
 
-private partial def closureLoop (self : StoreReservations)
+partial def closureLoop (self : StoreReservations)
     (seen : Std.HashSet Nat) (acc : Array TaskCell) :
     List Nat → BaseIO (Array TaskCell)
   | [] => return acc
@@ -352,7 +352,7 @@ public def subtractEnded (self : StoreReservations) (n : Nat) : BaseIO Unit := d
   if n != 0 then self.liveJoins.modify (· - n)
 
 /-- The end of a record's life takes its dormant task joins out of the counter; they stay for revival. -/
-private def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) :
+def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   let s ← get
   let u ← ReservationTable.suspendDormant (m := BaseIO) (joinLife s) s.table id
@@ -360,7 +360,7 @@ private def suspendRecordJoins (self : StoreReservations) (id : ReservationTable
   self.subtractEnded u.endedJoins
 
 /-- The search over the given joins, or every live join, with this build's readers. -/
-private def searchJoins (self : StoreReservations) (s : StoreReservationState)
+def searchJoins (self : StoreReservations) (s : StoreReservationState)
     (table : ReservationTable.Table BuildKey StoreSnap) (only? : Option (List ReservationTable.JoinId)) :
     BaseIO (ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey))) :=
   ReservationTable.checkJoins (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s) snapEnded
@@ -391,7 +391,7 @@ public def install (self : StoreReservations) (u : ReservationTable.Update Build
   return u.value
 
 /-- Ends the record's present life; callers hold the table's lock. -/
-private def finishLife (self : StoreReservations) (work : StoreWork) :
+def finishLife (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   let s ← get
   unless s.records.contains work.id do return
@@ -399,7 +399,7 @@ private def finishLife (self : StoreReservations) (work : StoreWork) :
   self.install {u with finished := work.id :: u.finished}
 
 /-- Callers hold the table's lock: a share taken or the job's end recorded meanwhile decides. -/
-private def retireIfIdle (self : StoreReservations) (work : StoreWork) :
+def retireIfIdle (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   if (← work.count.get) != 0 then return
   if (← work.job?.get).isSome && !(← work.jobDone.get) then return
@@ -429,7 +429,7 @@ public def jobFinished (self : StoreReservations) (work : StoreWork) : BaseIO Un
     self.retireIfIdle work
 
 /-- A last hold may end a join whose record already finished, so it leaves the counter here. -/
-private def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
+def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   for c in dead do
     unless (← c.joins.get).isEmpty do self.suspendRecordJoins c.record
@@ -439,7 +439,7 @@ Takes the holds of `holder` on the `.task` tokens `held`, each recorded in the t
 raises the counter for the joins that a first hold brought back. Returns whether the holds made a
 join or an edge count from a key, so that a search is due. Callers hold the table's lock.
 -/
-private def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCell) :
+def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCell) :
     Std.AtomicT StoreReservationState BaseIO Bool := do
   let (revived, links) ← self.holdAll #[] #[] (held.map (holder, ·))
   let mut joins ← revived.foldlM (init := []) fun ids c => return (← c.joins.get) ++ ids
@@ -452,7 +452,7 @@ private def takeHolds (self : StoreReservations) (holder : TaskCell) (held : Lis
     check := check || r.check
   return check
 
-private def searchAll (self : StoreReservations) :
+def searchAll (self : StoreReservations) :
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
   let s ← get
   self.install (← self.searchJoins s s.table none)
@@ -507,7 +507,7 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
 Ends a token's task. A token that holds work stops under the table's lock, so that the links of its
 holds leave the table with them.
 -/
-private def releaseCell (self : StoreReservations) (cell : TaskCell) : BaseIO Unit := do
+def releaseCell (self : StoreReservations) (cell : TaskCell) : BaseIO Unit := do
   if !(← cell.heldIds).isEmpty then
     self.state.atomically do
       let (dead, links) ← self.finishCell cell
@@ -519,7 +519,7 @@ private def releaseCell (self : StoreReservations) (cell : TaskCell) : BaseIO Un
     if ← dead.anyM (fun c => return !(← c.joins.get).isEmpty) then
       self.state.atomically (self.suspendDeadLocked dead)
 
-private def release (self : StoreReservations) (token : WorkToken) : BaseIO Unit := do
+def release (self : StoreReservations) (token : WorkToken) : BaseIO Unit := do
   let .task id := token | return
   if let some cell ← self.lookup id then self.releaseCell cell
 
