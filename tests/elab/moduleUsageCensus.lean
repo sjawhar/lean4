@@ -1268,6 +1268,10 @@ def rawAccessors : List (Name × String) := [
   (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state, private to ScopedEnvExtension.lean"),
   (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries, private to Environment.lean"),
   (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries, private to Environment.lean"),
+  (`Lean.PersistentEnvExtension.getModuleEntriesRaw.chargedState, "the persistent getters' erased state at an \
+    extension's index, private to Environment.lean"),
+  (`Lean.PersistentEnvExtension.getModuleEntriesRaw.stateOutOfRange, "the persistent getters' out-of-range path to \
+    getStateImpl, which only panics, private to Environment.lean"),
   (`Lean.exportedAxiomsState, "exportedAxiomsExt's state with its imported entries, private to CollectAxioms.lean"),
   (`Lean.indirectModUseIdxs, "indirectModUseExt's imported declarers, private to ExtraModUses.lean"),
   (`Lean.SealedData.get, "unseals sealed imported data, private to ConstTrie.lean"),
@@ -1328,6 +1332,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
+    `Lean.PersistentEnvExtension.getModuleEntriesRaw.chargedState,
+    `Lean.PersistentEnvExtension.getModuleEntriesRaw.stateOutOfRange,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
     `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries,
     `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,

@@ -1831,8 +1831,8 @@ private unsafe def getStateImpl {σ} [Inhabited σ] (ext : EnvExtension σ) (ext
     panic! invalidExtMsg
 
 /-- Panics about a read of `ext` that `Environment.isRecordingDeps` forbids. -/
--- Out of line with a borrowed `ext`, so that `getStateImpl` stays small enough to be inlined.
-@[noinline] private def panicUnrecordedRead {σ} [Inhabited σ] (ext : @& EnvExtension σ) : σ :=
+-- Out of line with a borrowed `ext`, so that the inlined `getStatesUnsafe?` stays small.
+@[noinline] private def panicUnrecordedRead {σ τ} [Inhabited τ] (ext : @& EnvExtension σ) : τ :=
   panic! s!"environment extension `{ext.name}` (index {ext.idx}) read while recording \
     dependencies, but it neither logs its writes (`logWrites`) nor is generation-tracked and read \
     with `(genRecorded := true)` (see `Environment.isRecordingDeps`)"
@@ -1960,40 +1960,30 @@ different environment branches are reconciled.
     (asyncMode := ext.asyncMode) (log : WriteLog := .missing) : Environment :=
   modifyStateRaw (asyncMode := asyncMode) (log := log) ext env fun _ => s
 
--- `unsafe` fails to infer `Nonempty` here
-private unsafe def getStateRawUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtension σ)
-    (env : Environment) (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
-    (genRecorded := false) : σ := Id.run do
+-- inlined so that the `Option` is not allocated
+@[inline] private unsafe def getStatesUnsafe? {σ : Type} (ext : EnvExtension σ)
+    (env : Environment) (asyncMode : AsyncMode) (asyncDecl : Name)
+    (genRecorded : Bool) : Option (Array EnvExtensionState) := Id.run do
   if env.isRecordingDeps && (if ext.isGenTracked then !genRecorded else !ext.logWrites) then
     return panicUnrecordedRead ext
-  -- safety: `ext`'s constructor is private, so we can assume the entry at `ext.idx` is of type `σ`
+  -- the `.async` case is analogous to `findAsync?`; see there
   match asyncMode with
-  | .sync => ext.getStateImpl env.checked.get.extensions
+  | .sync => some env.checked.get.extensions
   | .async branch =>
     if asyncDecl.isAnonymous then
       panic! "called on `async` extension, must set `asyncDecl` \
         or pass `(asyncMode := .local)` to explicitly access local state"
-
-    -- analogous structure to `findAsync?`; see there
-    -- safety: `ext`'s constructor is private, so we can assume the entry at `ext.idx` is of type `σ`
-    if env.base.get env |>.constants.contains asyncDecl then
-      return ext.getStateImpl env.base.private.extensions
-
+    if env.base.get env |>.constants.contains asyncDecl then return some env.base.private.extensions
     -- specialization of the following branch, nested async decls are rare
     if let some c := env.asyncConsts.find? asyncDecl then
       match branch with
       | .asyncEnv =>
-        if let some exts := c.exts? then
-          return ext.getStateImpl exts.get
-        else
-          return ext.getStateImpl env.base.private.extensions
+        if let some exts := c.exts? then return some exts.get
+        else return some env.base.private.extensions
       | .mainEnv =>
         if c.isRealized then
-          if let some exts := c.exts? then
-            return ext.getStateImpl exts.get
-        else
-          return ext.getStateImpl env.base.private.extensions
-
+          if let some exts := c.exts? then return some exts.get
+        else return some env.base.private.extensions
     if let some (c, parent?) := env.asyncConsts.findRecAndParent? asyncDecl then
       -- If `parent?` is `none`, the current branch is the parent
       let parentExts? := match parent? with
@@ -2006,17 +1996,27 @@ private unsafe def getStateRawUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtens
           -- this specific case, accessing the latter will in particular not block longer than the
           -- former.
           | .mainEnv => if c.isRealized then c.exts? else parentExts?) then
-        return ext.getStateImpl exts.get
+        return some exts.get
       -- NOTE: if `exts?` is `none`, we should *not* try the following, more expensive branches that
       -- will just come to the same conclusion
     else if let some c := env.allRealizations.get.find? asyncDecl then
-      if let some exts := c.exts? then
-        return ext.getStateImpl exts.get
+      if let some exts := c.exts? then return some exts.get
     -- fallback; we could enforce that `asyncDecl` and its extension state always exist but the
     -- upside of doing is unclear and it is not true in e.g. the compiler. One alternative would be
     -- to add a `getState?` that does not panic in such cases.
-    ext.getStateImpl env.base.private.extensions
-  | _         => ext.getStateImpl env.base.private.extensions
+    some env.base.private.extensions
+  | _         => some env.base.private.extensions
+
+-- A small allocation's heartbeat, charged where persistent getters do not build their default state
+@[extern c inline "(lean_inc_heartbeat(), #2)"]
+private def _root_.Lean.chargeHeartbeat (a : α) : α := a
+-- `unsafe` fails to infer `Nonempty` here
+private unsafe def getStateRawUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtension σ)
+    (env : Environment) (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
+    (genRecorded := false) : σ :=
+  -- safety: `ext`'s constructor is private, so we can assume the entry at `ext.idx` is of type `σ`
+  match ext.getStatesUnsafe? env asyncMode asyncDecl genRecorded with
+  | some exts => ext.getStateImpl exts | none => default
 
 /--
 `getState` without its record of a read of a persistent extension's imported state (`usageStateWrapper`).
@@ -2313,11 +2313,11 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 -/
 private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
-  let exts := match level with
-    | .exported => env.base.private.extensions
-    | _         => env.serverBaseExts
-  -- safety: as in `getStateUnsafe`
-  unsafe (ext.toEnvExtension.getStateImpl exts).importedEntriesRaw[m]!
+  let exts := match level with | .exported => env.base.private.extensions | _ => env.serverBaseExts
+  unsafe (unsafeCast (chargedState exts) : PersistentEnvExtensionState α σ).importedEntriesRaw[m]!
+where @[inline] chargedState (exts : Array EnvExtensionState) : EnvExtensionState :=
+        if h : ext.toEnvExtension.idx < exts.size then chargeHeartbeat exts[ext.toEnvExtension.idx] else stateOutOfRange exts
+      @[noinline] stateOutOfRange exts : EnvExtensionState := unsafe unsafeCast (ext.toEnvExtension.getStateImpl exts)
 
 /--
 Retrieves additional IR extension state for the interpreter.
@@ -2328,9 +2328,9 @@ readers, which `import all` this file, may call it: `IR.findInterpDecl` and `IR.
 -/
 private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
-  -- safety: as in `getStateUnsafe`
   -- `importedEntries` is empty for extensions without any IR entries
-  unsafe (ext.toEnvExtension.getStateImpl env.base.private.irBaseExts).importedEntriesRaw[m]?.getD #[]
+  unsafe (unsafeCast (getModuleEntriesRaw.chargedState ext env.base.private.irBaseExts) :
+    PersistentEnvExtensionState α σ).importedEntriesRaw[m]?.getD #[]
 
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
@@ -2393,8 +2393,8 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 private def getStateRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ :=
-  (ext.toEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl)
-    (genRecorded := genRecorded) env).state
+  (unsafe (ext.toEnvExtension.getStatesUnsafe? env asyncMode asyncDecl genRecorded).map fun exts =>
+    (unsafeCast (getModuleEntriesRaw.chargedState ext exts) : PersistentEnvExtensionState α σ).state).getD (chargeHeartbeat default)
 
 /--
 Get the current state of the given extension in the given environment. For `genRecorded`, see
