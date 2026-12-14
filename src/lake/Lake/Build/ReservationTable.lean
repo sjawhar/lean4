@@ -339,6 +339,7 @@ structure Readers (m : Type → Type) (κ σ : Type) where
   snapTokens : σ → List Nat
   joinLife : JoinId → m JoinLife
   token : Nat → m (Option TokenView)
+  note : Nat → m Unit
 
 def liveToken [Monad m] (R : Readers m κ σ) (id : Nat) : m (Option TokenView) := do
   match ← R.token id with
@@ -485,6 +486,7 @@ partial def search [Monad m] (R : Readers m κ σ)
     (parents : Std.HashMap Node (Node × Witness κ σ)) (seen : Std.HashSet Node) :
     m (Option (Found κ σ)) := do
   let some node := queue[i]? | return none
+  R.note 8
   let es ← nodeEdges R table node
   let allowed := fun (target : Target κ σ) => match target with
     | .key _ => true
@@ -600,6 +602,7 @@ def cycleKeys (table : Table κ σ) (j : Join κ) (stack : List κ) (path : List
 
 partial def joinLoop [Monad m] (R : Readers m κ σ) (j : Join κ)
     (p : Progress κ σ) (blocked : Std.HashSet Nat) : m (Progress κ σ × Option (List κ)) := do
+  R.note 9
   let p ← pruneJoins R.joinLife p
   let (stack, pinned) ← joinStack R p.table j false
   let some found ← findFrom R p.table blocked stack true none [{record := j.target}]
@@ -640,26 +643,40 @@ def findCycle [Monad m] (R : Readers m κ σ)
 partial def checkLoop [Monad m] (R : Readers m κ σ) (newEdge? : Option (RecId × Target κ σ))
     (only? : Option (List JoinId)) (p : Progress κ σ) (blocked : Std.HashSet Nat) :
     m (Progress κ σ × Option (List κ)) := do
+  R.note 1
   let p ← pruneJoins R.joinLife p
   for (id, j) in p.table.joins do
     if !only?.all (·.contains id) then continue
     if !j.counted then continue
     let life ← R.joinLife id
     if life == .dormant then continue
-    if life == .ended then return ← checkLoop R newEdge? only? (p.apply (endJoin p.table id)) blocked
+    if life == .ended then
+      R.note 5
+      return ← checkLoop R newEdge? only? (p.apply (endJoin p.table id)) blocked
     let (stack, pinned) ← joinStack R p.table j (life == .fallback)
+    R.note 2
     let some found ← findCycle R p.table blocked j stack life newEdge? | continue
     let some closing := found.closing? | continue
     let (retiredProgress, retired) ← retireEnded R p (found.path ++ closingRecords p.table pinned closing)
-    if retired then return ← checkLoop R newEdge? only? retiredProgress blocked
+    if retired then
+      R.note 3
+      return ← checkLoop R newEdge? only? retiredProgress blocked
     let (blocked, valid) ← revalidate R p.table blocked found.edges
-    if !valid then return ← checkLoop R newEdge? only? p blocked
+    if !valid then
+      R.note 4
+      return ← checkLoop R newEdge? only? p blocked
     let currentLife ← R.joinLife id
     if currentLife == .dormant then continue
-    if currentLife == .ended then return ← checkLoop R newEdge? only? (p.apply (endJoin p.table id)) blocked
-    if currentLife == .fallback && usesSnapshot found then return ← checkLoop R newEdge? only? p blocked
+    if currentLife == .ended then
+      R.note 5
+      return ← checkLoop R newEdge? only? (p.apply (endJoin p.table id)) blocked
+    if currentLife == .fallback && usesSnapshot found then
+      R.note 6
+      return ← checkLoop R newEdge? only? p blocked
     let (currentStack, _) ← joinStack R p.table j (currentLife == .fallback)
-    if !currentStack.contains closing then return ← checkLoop R newEdge? only? p blocked
+    if !currentStack.contains closing then
+      R.note 7
+      return ← checkLoop R newEdge? only? p blocked
     return (p, some (cycleKeys p.table j currentStack found.path closing))
   return (p, none)
 
@@ -668,9 +685,10 @@ public def checkFetch [Monad m]
     (edges : RecId → m (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → m Bool)
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
-    (table : Table κ σ) (source : RecId) (target : Target κ σ) : m (Update κ σ (Option (List κ))) := do
+    (table : Table κ σ) (source : RecId) (target : Target κ σ) (note : Nat → m Unit := fun _ => pure ()) :
+    m (Update κ σ (Option (List κ))) := do
   if !active table source then return {table := table, value := none}
-  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token}
+  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token, note}
   let (p, cycle?) ← checkLoop R (some (source, target)) none {table := table} {}
   return {table := p.table, value := cycle?, endedJoins := p.debit, finished := p.finished}
 
@@ -682,8 +700,9 @@ public def checkJoins [Monad m]
     (edges : RecId → m (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → m Bool)
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
-    (table : Table κ σ) (only? : Option (List JoinId) := none) : m (Update κ σ (Option (List κ))) := do
-  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token}
+    (table : Table κ σ) (only? : Option (List JoinId) := none) (note : Nat → m Unit := fun _ => pure ()) :
+    m (Update κ σ (Option (List κ))) := do
+  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token, note}
   let (p, cycle?) ← checkLoop R none only? {table := table} {}
   return {table := p.table, value := cycle?, endedJoins := p.debit, finished := p.finished}
 
@@ -697,9 +716,9 @@ public def join [Monad m]
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
     (table : Table κ σ) (target : RecId) (stack : List κ) (owner? : Option RecId)
-    (scope? : Option Nat := none) (outlivesOwner : Bool := false) :
+    (scope? : Option Nat := none) (outlivesOwner : Bool := false) (note : Nat → m Unit := fun _ => pure ()) :
     m (Update κ σ (Except (List κ) JoinId)) := do
-  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token}
+  let R : Readers m κ σ := {edges, ended, jobEnded, snapEnded, snapId, snapTokens, joinLife, token, note}
   let j : Join κ := {stack, target, owner?, scope?, outlivesOwner}
   let (p, cycle?) ← joinLoop R j {table := table} {}
   if let some keys := cycle? then
