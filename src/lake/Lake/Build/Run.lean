@@ -548,7 +548,8 @@ def Workspace.startBuild
   startStampWrites
   let bctx := {bctx with
     stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))
-    modulePromotionScope? := some (← Std.Mutex.new none)}
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
   let compute := Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 

@@ -1822,54 +1822,65 @@ def remoteHead (presetup : ModulePreSetup) (s : RemoteSession) : JobM (Except Pr
   return .ok {sysroot := sysrootStr, leanPath, plugins, dynlibs, inputFiles, digestInputs}
 
 /-- A module's outputs as a service action takes them (`Module.serviceFor`): the service record that describes them
-and, when this process promoted the module (`Module.promote`, which can restore another process's promotion), its
+and, when this build promoted the module (`Module.promote`, which can restore another process's promotion), its
 outputs since then, which hold the service's bytes and are the files that requests name. -/
 structure ModuleService where
   record : RemoteExec.Record
   promoted? : Option ModuleOutputArtifacts := none
-
-/-- The service outputs of this process's modules, each found or promoted once (`Module.serviceFor`). -/
-builtin_initialize modulePromotions :
-    Std.Mutex (Std.HashMap Name (IO.Promise (Except PromotionError ModuleService))) ← Std.Mutex.new {}
-
-builtin_initialize untracedServiceRecords : Std.Mutex (NameMap RemoteExec.Record) ← Std.Mutex.new {}
-builtin_initialize promotedModules : Std.Mutex (NameMap ModuleOutputArtifacts) ← Std.Mutex.new {}
-builtin_initialize serviceInputHashes : Std.Mutex (NameMap Hash) ← Std.Mutex.new {}
 
 structure ModuleRetraceMemo where
   selections : NameMap Module := {}
   summaries : NameMap (Option ModuleMetaExportInfo) := {}
   retained : Nat := 0
 
-structure ModulePromotionState extends ModuleRetraceMemo where
-  promoted : NameMap ModuleOutputArtifacts := {}
-
-structure ModulePromotionScope where
-  state : Std.Mutex ModuleRetraceMemo
+/--
+The service and promotion state of one build (`moduleBuildState`). A later build of the same process starts with none of
+it, as a new process does: an earlier build's promotion names outputs that a later build can replace.
+-/
+structure ModuleBuildState where
+  /-- The service outputs of the build's modules, each found or promoted once (`Module.serviceFor`). -/
+  promotions : Std.Mutex (Std.HashMap Name (IO.Promise (Except PromotionError ModuleService)))
+  /-- Service records of by-path compiles that are usable only by jobs in this build. -/
+  untracedRecords : Std.Mutex (NameMap RemoteExec.Record)
+  /-- The outputs of the modules that this build promoted (`Module.promote`), by name: they hold the service's bytes in
+  place of the outputs that the module's job hashed. -/
+  promoted : Std.Mutex (NameMap ModuleOutputArtifacts)
+  /-- For each module that its job built on the service (`Module.fetchRemote`) or that this build promoted
+  (`Module.promote`), the hash of its trace and of its Lake cache entry (`RemoteBuild.depTrace`, `Module.retrace`),
+  which its entry in the `-o` outputs file takes too (`recBuildIRArts`). -/
+  serviceInputHashes : Std.Mutex (NameMap Hash)
+  /-- The build's closed selections and export summaries (`Module.sealSelection`, `Module.retraceInputsIn`). -/
+  retrace : Std.Mutex ModuleRetraceMemo
   deriving TypeName
 
-def modulePromotionScope : JobM (Option ModulePromotionScope) := do
-  let some cell := (← getBuildContext).modulePromotionScope? | return none
+/-- The state of the job's own build (`BuildContext.moduleBuildState?`). A job of an earlier build keeps its build's. -/
+def moduleBuildState : JobM ModuleBuildState := do
+  let some cell := (← getBuildContext).moduleBuildState?
+    | error "the build has no module service state: `Workspace.startBuild` makes it"
   cell.atomically (m := BaseIO) do
-    if let some value := (← get).bind (·.get? ModulePromotionScope) then return some value
-    let value : ModulePromotionScope := {state := ← Std.Mutex.new {}}
-    set (some (Dynamic.mk value))
-    return some value
+    if let some state := (← get).bind (·.get? ModuleBuildState) then return state
+    let state : ModuleBuildState := {
+      promotions := ← Std.Mutex.new {}, untracedRecords := ← Std.Mutex.new {}
+      promoted := ← Std.Mutex.new {}, serviceInputHashes := ← Std.Mutex.new {}, retrace := ← Std.Mutex.new {}}
+    set (some (Dynamic.mk state))
+    return state
+
+structure ModulePromotionState extends ModuleRetraceMemo where
+  promoted : NameMap ModuleOutputArtifacts := {}
 
 def retraceMemoLimit : Nat := 64 * 1024 * 1024
 
 /-- A sealed module's promotion entry is write-once; older closed summaries remain valid in this later map. -/
 def moduleRetraceView : JobM ModulePromotionState := do
-  let memo ← match ← modulePromotionScope with
-    | some scope => scope.state.atomically (m := BaseIO) get
-    | none => pure {}
-  let promoted ← promotedModules.atomically (m := BaseIO) get
+  let build ← moduleBuildState
+  let memo ← build.retrace.atomically (m := BaseIO) get
+  let promoted ← build.promoted.atomically (m := BaseIO) get
   return {toModuleRetraceMemo := memo, promoted}
 
 def Module.sealSelection (mod : Module) : JobM Unit := do
-  let some scope ← modulePromotionScope | return
+  let build ← moduleBuildState
   let charge := 1024 + mod.name.toString.utf8ByteSize
-  scope.state.atomically (m := BaseIO) do
+  build.retrace.atomically (m := BaseIO) do
     let state ← get
     unless state.selections.contains mod.name || state.retained + charge > retraceMemoLimit do
       set {state with selections := state.selections.insert mod.name mod, retained := state.retained + charge}
@@ -1938,6 +1949,7 @@ Most promotions are inputs, not archive consumers. `-o` needs an archive immedia
 -/
 def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOutputArtifacts) :
     JobM ModuleOutputArtifacts := do
+  let state ← moduleBuildState
   removeFileIfExists (mod.traceFile.addExtension "nobuild")
   let outputsRef? ← Internal.getOutputsRef? mod.pkg
   let mut arts := arts
@@ -1945,7 +1957,8 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOut
     arts := {arts with ltar? := some (← mod.packLtar arts)}
   -- The key of `trackOutputsIfEnabled` for a module that its job did not build on the service
   let jobHash := (← mod.elabArts.fetch).getTrace.hash
-  serviceInputHashes.atomically (m := BaseIO) do
+  -- `serviceInputHashes`, the `-o` entry and `promoted` change in one step, after the last step that can fail
+  state.serviceInputHashes.atomically (m := BaseIO) do
     let oldHash := ((← get).find? mod.name).getD jobHash
     if arts.untraced then
       modify (·.erase mod.name)
@@ -1954,7 +1967,7 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOut
       modify (·.insert mod.name depTrace.hash)
       if let (some ref, some ltar) := (outputsRef?, arts.ltar?) then
         ref.replace oldHash depTrace.hash ltar.descr (mod.platformIndependent.getD false)
-    promotedModules.atomically (m := BaseIO) (modify (·.insert mod.name arts))
+    state.promoted.atomically (m := BaseIO) (modify (·.insert mod.name arts))
   return arts
 
 /--
@@ -2036,8 +2049,9 @@ mutual
 
 /--
 The export info of `mod` (`metaExportInfo`) as the next build computes it once the promotions `promoted`
-(`ModulePromotionState.promoted`) are in place: from the outputs of its promotion if `mod` was promoted, and from the import info that
-its imports' export infos then give (`promotedImportInfo?`), as `computeExportInfo` and `computeMetaExportInfo` make it.
+(`ModulePromotionState.promoted`) are in place: from the outputs of its promotion if `mod` was promoted, and from the
+import info that its imports' export infos then give (`promotedImportInfo?`), as `computeExportInfo` and
+`computeMetaExportInfo` make it.
 It is `none` when the export info is the build's: neither `mod` nor a module that it imports, directly or not, was
 promoted.
 -/
@@ -2093,7 +2107,7 @@ end
 
 /--
 The module's library trace (the first of its local inputs, `recFetchPreSetup`) mixed again from the same jobs
-(`Module.fetchLibJobs`) with the hash of the service's output for each plugin or dynlib that this process promoted
+(`Module.fetchLibJobs`) with the hash of the service's output for each plugin or dynlib that this build promoted
 (`NativeArtifact.promotedHash?`); `none` when the module loads none that it promoted, or its trace takes no library
 trace (`platformIndependent`). Its error says why when those jobs do not give the library trace of the module's setup.
 -/
@@ -2188,20 +2202,18 @@ def Module.retraceInputsIn (mod : Module) (presetup : ModulePreSetup) (s : Remot
   let canceled ← match (← getBuildContext).cancelTk? with
     | some tk => tk.isSet
     | none => pure false
-  let (kept, retained) ← match ← modulePromotionScope with
-    | none => pure (0, 0)
-    | some scope => scope.state.atomically (m := BaseIO) do
-      let mut state ← get
-      let mut kept := 0
-      unless canceled do
-        for (name, (info?, charge)) in computed do
-          unless state.summaries.contains name || state.retained + charge > retraceMemoLimit do
-            state := {state with
-              summaries := state.summaries.insert name info?
-              retained := state.retained + charge}
-            kept := kept + 1
-        set state
-      return (kept, state.retained)
+  let (kept, retained) ← (← moduleBuildState).retrace.atomically (m := BaseIO) do
+    let mut state ← get
+    let mut kept := 0
+    unless canceled do
+      for (name, (info?, charge)) in computed do
+        unless state.summaries.contains name || state.retained + charge > retraceMemoLimit do
+          state := {state with
+            summaries := state.summaries.insert name info?
+            retained := state.retained + charge}
+          kept := kept + 1
+      set state
+    return (kept, state.retained)
   if timed then
     let stop ← IO.threadCpuNanosNow
     logVerbose s!"retrace memo: {mod.name} hits={← closed.hits.get} kept={kept} retained={retained} \
@@ -2440,8 +2452,8 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
   withRegisterJob s!"{self.name}:ltar" <| withCurrPackage self.pkg do
   (← self.irArts.fetch).mapM fun arts => do
     -- A promotion replaced the outputs that the module's job made
-    let arts := (← promotedModules.atomically (m := BaseIO)
-      (return (← get).find? self.name)).getD arts
+    let promoted ← (← moduleBuildState).promoted.atomically (m := BaseIO) get
+    let arts := (promoted.find? self.name).getD arts
     self.checkArchivable arts
     let art ← arts.ltar?.getDM do
       if (← getNoBuild) then
@@ -3048,15 +3060,16 @@ imports before deciding whether to reuse the record. A service compile in this b
 -/
 partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
   checkPromotionCanceled
-  let result ← promoteOnce modulePromotions mod.name do
+  let state ← moduleBuildState
+  let result ← promoteOnce state.promotions mod.name do
     let some arts ← (← mod.elabArts.fetch).wait?
       | return .error (.failed s!"{mod.name}: its build failed")
     if arts.untraced then
-      if let some record ← untracedServiceRecords.atomically (m := BaseIO) (return (← get).find? mod.name) then
+      if let some record ← state.untracedRecords.atomically (m := BaseIO) (return (← get).find? mod.name) then
         return .ok {record}
     if let some record ← mod.serviceRecordOf? arts then
       unless (← usageCutoffEnabled) do return .ok {record}
-      if ← serviceInputHashes.atomically (m := BaseIO) (return (← get).contains mod.name) then
+      if ← state.serviceInputHashes.atomically (m := BaseIO) (return (← get).contains mod.name) then
         return .ok {record}
       let some presetup ← (← mod.presetup.fetch).wait?
         | return .error (.failed s!"{mod.name}: its setup failed")
@@ -3200,7 +3213,7 @@ partial def settleImports (importArts : NameMap ImportArtifacts) (s : RemoteSess
     if let some imp ← findModule? n then imports := imports.push imp
   let mut settled : NameMap (Except PromotionError ModuleService) := {}
   if concurrent then
-    let known ← modulePromotions.atomically (m := BaseIO) do
+    let known ← (← moduleBuildState).promotions.atomically (m := BaseIO) do
       let promises ← get
       return imports.foldl (fun names imp => if promises.contains imp.name then names.insert imp.name else names)
         ({} : NameSet)
@@ -3499,10 +3512,11 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         if usage then modify fun st => {st with action := prevAction}
         return none
     line.outcome.set b.outcome
+    let state ← moduleBuildState
     if b.arts.untraced then
-      untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
+      state.untracedRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
-    serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+    state.serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
     let arts ← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage
     stamp b.arts.descrs
     return some arts
@@ -4556,7 +4570,7 @@ where
       return allArtsTrace.mix arts.olean.trace
   /-
   Records the module's archive in the `-o` outputs file, under the hash of the trace and the Lake
-  cache entry that its job's service action wrote (`ModulePromotionState.inputHashes`), else under `jobHash`.
+  cache entry that its job's service action wrote (`ModuleBuildState.serviceInputHashes`), else under `jobHash`.
   The entry of a module whose outputs a kept-module check accepted also carries their lineage
   (`{"l": <archive>, "kf": <hash>}`), so that a cache installing the file applies the supersede
   rule to it (`Cache.writeOutputsCore`). A later promotion of the module replaces the entry
@@ -4565,8 +4579,8 @@ where
   trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
     if arts.untraced then return arts
     if let some ref ← Internal.getOutputsRef? mod.pkg then
-      let inputHash := (← serviceInputHashes.atomically (m := BaseIO)
-        (return (← get).find? mod.name)).getD jobHash
+      let hashes ← (← moduleBuildState).serviceInputHashes.atomically (m := BaseIO) get
+      let inputHash := (hashes.find? mod.name).getD jobHash
       let (arts, ltar) ← id do
         if let some ltar := arts.ltar? then pure (arts, ltar) else
         let ltar ← mod.packLtar arts
@@ -4644,7 +4658,7 @@ public def Module.bcFacetConfig : ModuleFacetConfig bcFacet :=
   else return none
 
 /-- Gives the module a service record before the service takes its C file (`Module.serviceFor`), and returns its C
-file after a promotion of this process. -/
+file after a promotion of this build. -/
 def Module.serviceC? (mod : Module) (s : RemoteSession) : JobM (Except PromotionError (Option Artifact)) :=
   return (← mod.serviceFor s).map (·.promoted?.bind (·.c?))
 

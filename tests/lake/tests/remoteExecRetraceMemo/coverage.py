@@ -32,7 +32,7 @@ def check_case(name, corrupt):
     for stem, source in sources.items():
         (tree / f"T/{stem}.lean").write_text(source)
     env = dict(BASE, **REMOTE, LAKE_CACHE_DIR=str(tree / "cache"), FAKE_CAS=str(tree / "cas1"),
-               FAKE_LOG=str(tree / "requests.jsonl"), LAKE_RETRACE_TRACE="true")
+               FAKE_LOG=str(tree / "requests.jsonl"))
     targets = [f"T.{stem}:elabArts" for stem in sources]
     run(tree, env, "build", *targets)
     for stem in ("X", "Z", "R", "C"):

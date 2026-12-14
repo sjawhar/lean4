@@ -29,7 +29,7 @@ def snapshot : FetchM (Job Unit) := withRegisterJob "snapshot fixture" <| Job.as
   promoteTest leaf session
   let before ← moduleRetraceView
   let traceBefore ← traced root setup session before
-  let some scope ← modulePromotionScope | error "the fixture has no retrace memo"
+  let build ← moduleBuildState
   promoteTest right session
   let after ← moduleRetraceView
   let traceAfter ← traced root setup session after
@@ -38,7 +38,7 @@ def snapshot : FetchM (Job Unit) := withRegisterJob "snapshot fixture" <| Job.as
   let oldReader ← traced root setup session before
   unless sameRetrace oldReader traceBefore do error "a later memo contaminated an earlier promoted snapshot"
   if traceBefore.hash == traceAfter.hash then error "the fixture did not change the consumer's dependency key"
-  let openMemo ← scope.state.atomically (m := BaseIO) get
+  let openMemo ← build.retrace.atomically (m := BaseIO) get
   unless openMemo.selections.contains right.name do error "the late producer did not settle"
   promoteTest root session
   logInfo "PASS snapshot: open results stay local and late promotion preserves earlier readers"
@@ -112,8 +112,8 @@ def memoryLimit : FetchM (Job Unit) := withRegisterJob "memory fixture" <| Job.a
   let setup ← (← root.presetup.fetch).await
   let some session ← remoteSession? | error "the memory fixture needs service mode"
   promoteTest right session
-  let some scope ← modulePromotionScope | error "the fixture has no retrace memo"
-  scope.state.atomically (m := BaseIO) do
+  let build ← moduleBuildState
+  build.retrace.atomically (m := BaseIO) do
     modify fun state => {state with summaries := {}, retained := retraceMemoLimit}
   let view ← moduleRetraceView
   let trace ← traced root setup session view
@@ -173,7 +173,40 @@ def serviceRequests : IO (Array Lean.Json) := do
       requests := requests.push value
   return requests
 
+/-- Builds `target` here without the service or the artifact cache, so its outputs are local and promotable. -/
+def localBuild (target : String) : IO Unit := do
+  let some lake ← IO.getEnv "LAKE" | throw <| IO.userError "precondition failed: LAKE names no Lake to build with"
+  let out ← IO.Process.output {
+    cmd := lake, args := #["build", target]
+    env := #[("LAKE_REMOTE_EXEC", none), ("LAKE_ARTIFACT_CACHE", some "false"), ("LAKE_RESTORE_ARTIFACTS", some "false")]}
+  unless out.exitCode == 0 do
+    throw <| IO.userError s!"precondition failed: the local build of {target} failed:\n{out.stdout}{out.stderr}"
+
+/--
+One build that promotes A0 and then traces its consumer A1. The earlier build requires that the memo then holds A0's
+summary; the later build requires the retrace oracle, which compares A1's trace with fresh recursion.
+-/
+def promotedPair (label : String) (later : Bool) : FetchM (Job Unit) :=
+  withRegisterJob s!"generation fixture ({label})" <| Job.async do
+    let some session ← remoteSession? | error "the generation fixture needs service mode"
+    let producer ← selected `T.A0
+    let consumer ← selected `T.A1
+    promoteTest producer session
+    unless (← moduleRetraceView).promoted.contains producer.name do
+      error s!"precondition failed: A0 is not promoted in the {label} build"
+    logInfo s!"precondition: A0 is promoted in the {label} build"
+    if later then
+      unless (← getLakeEnv).verifyRetrace do error "precondition failed: the retrace oracle is off"
+      logInfo "precondition: the retrace oracle is on"
+    let setup ← (← consumer.presetup.fetch).await
+    discard <| traced consumer setup session (← moduleRetraceView)
+    unless later do
+      unless (← moduleRetraceView).summaries.contains producer.name do
+        error "precondition failed: the memo holds no summary of A0"
+      logInfo "precondition: the memo holds A0's summary"
+
 def generations (ws : Workspace) : IO Unit := do
+  let seedA0 ← IO.FS.readFile "T/A0.lean"
   let build : FetchM (Job Unit) := withRegisterJob "generation fixture" <| Job.async do
     let some session ← remoteSession? | error "the generation fixture needs service mode"
     let initial ← moduleRetraceView
@@ -194,6 +227,21 @@ def generations (ws : Workspace) : IO Unit := do
   IO.FS.writeFile "T/A0.lean" ((← IO.FS.readFile "T/A0.lean") ++ "\n")
   ws.runBuild build {verbosity := .verbose}
   IO.println "PASS generations: changed same-name producers match fresh traces in a later build"
+  -- A carried summary reaches a trace only when a later build promotes the producer again. The earlier build uses
+  -- the seed source, whose summary the first build already computed, so only the later build's change is new.
+  IO.FS.writeFile "T/A0.lean" seedA0
+  localBuild "T.A0"
+  ws.runBuild (promotedPair "earlier" false) {verbosity := .verbose}
+  let earlier ← IO.FS.readBinFile ".lake/build/lib/lean/T/A0.olean"
+  IO.FS.writeFile "T/A0.lean" (seedA0 ++ "def a0Generation : Nat := 2390\n")
+  localBuild "T.A0"
+  if (← IO.FS.readBinFile ".lake/build/lib/lean/T/A0.olean") == earlier then
+    throw <| IO.userError "precondition failed: A0's output did not change"
+  IO.println "precondition: A0's output changed"
+  ws.runBuild (promotedPair "later" true) {verbosity := .verbose}
+  -- The driver's `--no-build` check needs A0's consumers built against its changed output.
+  ws.runBuild build {verbosity := .verbose}
+  IO.println "PASS generations: a later build traces A1 with the A0 summary that it computes, not an earlier build's"
 
 public def main (args : List String) : IO UInt32 := do
   let [tree, action] := args
