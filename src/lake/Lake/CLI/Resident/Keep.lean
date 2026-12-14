@@ -2544,7 +2544,7 @@ def checkKey (k : Kept) (ctx : BuildContext) (store : IO.Ref BuildStore)
     let some old := k.store.get? key | return false
     let some info := infoOf? k.ws key | return false
     let missing ← IO.mkRef false
-    let result ← (runFacet info).toFn (checkFetch k stop generation missing) none {} store ctx {}
+    let result ← (runFacet info).toFnInline (checkFetch k stop generation missing) none {} store ctx {}
     let .ok job _ := result | return false
     let result ← IO.wait job.task
     let kept : JobResult Opaque := match old.task.get with
@@ -2799,6 +2799,9 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
   let mut store := final
   for k in excludedKeys do
     store := store.erase k
+  -- Drop per-build reservation tokens on kept jobs; `job.task` stays identical for `sameTask`.
+  store := DPHashMap.foldl (fun s k job =>
+    if job.token?.isSome then s.insert k {job with token? := none} else s) store store
   -- The units
   let mut unitIdx := prev.unitIdx
   let mut units := prev.units
