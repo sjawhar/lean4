@@ -2086,6 +2086,14 @@ structure ModuleRetraceMemo where
   summaries : NameMap (Option ModuleMetaExportInfo) := {}
   retained : Nat := 0
 
+/-- An import's rewritten request row of one build (`importRowFor`), with the artifacts and the service record action
+it was made from: a later request takes it only for the same ones. -/
+structure ImportRowEntry where
+  arts : Array (Array FilePath)
+  action? : Option String
+  row : ImportRow
+  digestJson : Array Json
+
 /--
 The service and promotion state of one build (`moduleBuildState`). A later build of the same process starts with none of
 it, as a new process does: an earlier build's promotion names outputs that a later build can replace.
@@ -2107,6 +2115,13 @@ structure ModuleBuildState where
   /-- The compiles on this machine of modules whose held outputs the service could not supply
   (`Module.buildHeldLocally`), each run once. -/
   heldBuilds : Std.Mutex (Std.HashMap Name (IO.Promise (Except PromotionError ModuleOutputArtifacts)))
+  /-- The workspace module of each import name that a request looked up (`buildFindModule?`). -/
+  modules : Std.Mutex (NameMap (Option Module))
+  /-- Each import's rewritten request row (`importRowFor`). -/
+  importRows : Std.Mutex (NameMap ImportRowEntry)
+  /-- The service record action of each import whose blob producers a request registered
+  (`Module.registerServiceReplay`). -/
+  importReplays : Std.Mutex (NameMap String)
   deriving TypeName
 
 /-- The state of the job's own build (`BuildContext.moduleBuildState?`). A job of an earlier build keeps its build's. -/
@@ -2118,21 +2133,57 @@ def moduleBuildState : JobM ModuleBuildState := do
     let state : ModuleBuildState := {
       promotions := ← Std.Mutex.new {}, untracedRecords := ← Std.Mutex.new {}
       promoted := ← Std.Mutex.new {}, serviceInputHashes := ← Std.Mutex.new {}, retrace := ← Std.Mutex.new {}
-      heldBuilds := ← Std.Mutex.new {}}
+      heldBuilds := ← Std.Mutex.new {}, modules := ← Std.Mutex.new {}, importRows := ← Std.Mutex.new {}
+      importReplays := ← Std.Mutex.new {}}
     set (some (Dynamic.mk state))
     return state
+
+/-- `findModule? n`, looked up once per build (`ModuleBuildState.modules`), during which the workspace does not
+change. -/
+def buildFindModule? (n : Name) : JobM (Option Module) := do
+  let build ← moduleBuildState
+  if let some m? ← build.modules.atomically (m := BaseIO) (return (← get).find? n) then return m?
+  let m? ← findModule? n
+  build.modules.atomically (m := BaseIO) (modify (·.insert n m?))
+  return m?
+
+/-- The import `n`'s row in a module's request (`rewriteImportArt`) for its artifacts `a` and its service record
+`record?`, made once per build. A build selects a module's service record once (`Module.serviceFor`), and the record's
+action names its outputs. -/
+def importRowFor (n : Name) (a : ImportArtifacts) (record? : Option RemoteExec.Record) : JobM ImportRowEntry := do
+  let build ← moduleBuildState
+  let action? := record?.map (·.action)
+  if let some e ← build.importRows.atomically (m := BaseIO) (return (← get).find? n) then
+    if e.arts == a.toArrays && e.action? == action? then return e
+  let some imp ← buildFindModule? n
+    | error s!"import {n} of a setup is not a module of the workspace"
+  let row := rewriteImportArt imp a record?
+  let e : ImportRowEntry := {
+    arts := a.toArrays, action?, row
+    digestJson := row.digests.map fun (_, rel, o) => remoteInputByDigest rel o}
+  build.importRows.atomically (m := BaseIO) (modify (·.insert n e))
+  return e
 
 structure ModulePromotionState extends ModuleRetraceMemo where
   promoted : NameMap ModuleOutputArtifacts := {}
 
 def retraceMemoLimit : Nat := 64 * 1024 * 1024
 
+/--
+A retrace's view from its two reads: the memo first, then the promoted map. A build's successful selections do not
+change, so a summary closed in the memo stays valid in a map read after it; in the other order, the memo could hold a
+summary of a promotion that the map lacks. The reads are arguments so that a test can hold a reader between them.
+-/
+def retraceView (readMemo : BaseIO ModuleRetraceMemo) (readPromoted : BaseIO (NameMap ModuleOutputArtifacts)) :
+    BaseIO ModulePromotionState := do
+  let memo ← readMemo
+  let promoted ← readPromoted
+  return {toModuleRetraceMemo := memo, promoted}
+
 /-- A sealed module's promotion entry is write-once; older closed summaries remain valid in this later map. -/
 def moduleRetraceView : JobM ModulePromotionState := do
   let build ← moduleBuildState
-  let memo ← build.retrace.atomically (m := BaseIO) get
-  let promoted ← build.promoted.atomically (m := BaseIO) get
-  return {toModuleRetraceMemo := memo, promoted}
+  retraceView (build.retrace.atomically (m := BaseIO) get) (build.promoted.atomically (m := BaseIO) get)
 
 def Module.sealSelection (mod : Module) : JobM Unit := do
   let build ← moduleBuildState
@@ -2181,14 +2232,20 @@ def ModuleOutputArtifacts.changedImports (old new : ModuleOutputArtifacts) (impo
     (imports.irSig?.isSome && changed old.irSig? new.irSig?) ||
     (imports.ir?.isSome && changed old.ir? new.ir?)
 
--- Awaiting a service call does not observe the build's cooperative cancellation token.
+/--
+Cancels the job when the build's cooperative cancellation token is set. A promotion checks it around its service calls,
+because awaiting a service call does not observe the token.
+-/
 def checkPromotionCanceled : JobM Unit := do
   if let some tk := (← getBuildContext).cancelTk? then
     if ← tk.isSet then Job.cancelJob
 
 /--
-Most promotions are inputs, not archive consumers. `-o` needs an archive immediately; other consumers use
-`Module.recBuildLtar` to pack the validated outputs when they need one.
+Publishes `arts` to this build's importers after a promotion and removes the `--no-build` trace. For traced outputs
+under `-o`, packs an archive, which `-o` needs at once, then replaces the module's export with one for `depTrace`.
+Untraced outputs have no archive, so any earlier `-o` entry is removed instead. Without `-o` nothing is packed: most
+promotions are inputs, not archive consumers, and another consumer packs the validated outputs when it needs an
+archive (`Module.recBuildLtar`).
 -/
 def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOutputArtifacts) :
     JobM ModuleOutputArtifacts := do
@@ -3620,7 +3677,9 @@ partial def settleImports (importArts : NameMap ImportArtifacts) (s : RemoteSess
       let results ← order.mapM fun _ => IO.mkRef none
       let workers ← (List.range (min maxImportPromotions order.size)).mapM fun _ =>
         Job.async (settleImportsFrom order s state results)
-      for worker in workers do worker.await
+      -- Every worker ends, with its log kept, before a failure fails this request: a worker still waiting on the
+      -- service would otherwise outlive the failure that the build reports.
+      (Job.mixList workers).await
       for mod in order, result in results do
         if let some r ← result.get then settled := settled.insert mod.name r
   let mut services := {}
@@ -3658,16 +3717,27 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     | .error e => return .error e
   checkPromotionCanceled
   let mut serviceArts := setup.importArts
-  let mut records : NameMap RemoteExec.Record := {}
   for (n, a) in setup.importArts do
-    let some imp ← findModule? n | continue
     let some service := services.find? n | continue
     if let some arts := service.promoted? then
+      let some imp ← buildFindModule? n | continue
       serviceArts := serviceArts.insert n (arts.importArtifacts a)
-      imp.registerServiceReplay s service.record (do (← imp.presetup.fetch).await) (arts? := some arts)
-    if s.cfg.lazy then
-      records := records.insert n service.record
-  let (importArts, importFiles, importDigests) ← rewriteImportArts serviceArts (records.find? ·)
+      -- An import's record and promoted outputs stay the same for the whole build, so its producers are registered once.
+      -- The action is noted only after its registration ends, so no request goes out before its imports' producers exist.
+      let replays ← (← moduleBuildState).importReplays.atomically (m := BaseIO) get
+      unless replays.find? n == some service.record.action do
+        imp.registerServiceReplay s service.record (do (← imp.presetup.fetch).await) (arts? := some arts)
+        (← moduleBuildState).importReplays.atomically (m := BaseIO) (modify (·.insert n service.record.action))
+  let mut importArts : NameMap ImportArtifacts := {}
+  let mut importFiles : Array (FilePath × String) := #[]
+  let mut importDigests : Array (FilePath × String × RemoteExec.RecordOutput) := #[]
+  let mut importDigestJson : Array Json := #[]
+  for (n, a) in serviceArts do
+    let e ← importRowFor n a (if s.cfg.lazy then (services.find? n).map (·.record) else none)
+    importArts := importArts.insert n e.row.arts
+    importFiles := importFiles ++ e.row.files
+    importDigests := importDigests ++ e.row.digests
+    importDigestJson := importDigestJson ++ e.digestJson
   let newSetup : ModuleSetup := {setup with
     importArts
     dynlibs := head.dynlibs.map FilePath.mk
@@ -3720,8 +3790,8 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let names := names ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
   if let .error e := checkInputRootNames mod.name.toString names then
     return .error e
-  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
-    digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
+  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++ importDigestJson ++
+    head.digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
     | some source =>
