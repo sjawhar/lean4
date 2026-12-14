@@ -503,10 +503,17 @@ def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goal : Option Nat :
 def factLive (s : State) (f : FactRow) : Bool :=
   f.owner == 0 || scopeLive s {key := f.key, owner := f.owner, kind := f.kind}
 
+/--
+A non-root join closes a cycle only through a stack link, so reaching its innermost joined key
+passes no join edge; a root join has only its joined key, and a cycle through it closes there.
+-/
+def oracleClosers (root : Bool) (stack : List Nat) : List Nat :=
+  if root then stack else stack.tail
+
 def oracleFetch (s : State) (q : RequestRow) : Bool :=
   q.owner != 0 && s.facts.any fun f =>
     if !factLive s f then false else
-      let stack := oracleStack s {key := f.key, stack := f.stack}
+      let stack := oracleClosers (f.owner == 0) (oracleStack s {key := f.key, stack := f.stack})
       oracleWalk s f.target [] (some (q.owner - 1)) &&
         (stack.contains q.key ||
           (Array.range s.records.size).any fun r => s.records[r]!.key == q.key && oracleWalk s r stack)
@@ -524,7 +531,7 @@ def good (impl : Impl) (actor kind : Nat) (pc : PC) (s : State) : Option Move :=
   some (⟨actor, kind, pc⟩, finalizeState (canonicalize impl s))
 
 def oracleJoin (s : State) (q : RequestRow) : Bool :=
-  oracleFetch s q || oracleWalk s q.target (oracleStack s q)
+  oracleFetch s q || oracleWalk s q.target (oracleClosers (q.owner == 0) (oracleStack s q))
 
 def checkVerdict (impl : Impl) (expected : Bool) (keys? : Option (List Nat)) : Except Violation Unit := do
   if !checking impl 3 then return
@@ -1316,9 +1323,12 @@ def checkHeldOwnKey : IO Unit := do
       else if r == heldRecord then [(.key x, some 31)]
       else if r == z then [(.key x, some 30)] else []
     let found := Id.run <| checkFetch edges never never never id noSnapTokens allLive (viewOf views) linked x (.key k)
-    unless found.value == some [x, k, z, x] do
-      throw <| IO.userError s!"tokenlessJob heldRecord={heldRecord}: name the live join owner, not arbitrary held records: {found.value}"
-  IO.println "API checks: cycles through holds keep the live join owner's key passed"
+    -- With `heldRecord = 3` the hold reaches task 31 outside the join, and the only cycle,
+    -- `x → k → x`, passes no join edge: the join's scope task 30 is not held.
+    let expected := if heldRecord == z then some [x, k, z, x] else none
+    unless found.value == expected do
+      throw <| IO.userError s!"tokenlessJob heldRecord={heldRecord}: a hold of the joining task puts its owner on the cycle; a held task outside the join gives no join edge: {found.value}"
+  IO.println "API checks: cycles through holds name the owner only through a hold of its joining task passed"
 
 def checkMemoEquality : IO Unit := do
   let left : State := {counter := 0}
