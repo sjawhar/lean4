@@ -52,7 +52,7 @@ once the build is canceled, the job is canceled (`JobState.canceled`, see `isCan
   [OptDataKind α] (x : FetchM (Job α))
 : FetchM (Job α) := .ofFn fun fetch pkg? stack store ctx log => do
   let iniPos := log.endPos
-  match (← (withLoggedIO x).toFn fetch pkg? stack store ctx log) with
+  match (← (withLoggedIO x).toFnInline fetch pkg? stack store ctx log) with
   | .ok job log =>
     if iniPos < log.endPos then
       let (log, jobLog) := log.split iniPos
