@@ -131,8 +131,12 @@ check("FAKE_LOG holds one line per request", [x["method"] for x in requests] ==
       json.dumps([x["method"] for x in requests]))
 answers = [x for x in log if "method" not in x]
 check("and one line for the hello's answer, right after it, with its time",
-      [x.get("answer") for x in answers] == ["hello"] and log[1] is answers[0] and answers[0]["reachable"] is True
+      [x.get("answer") for x in answers][:1] == ["hello"] and log[1] is answers[0] and answers[0]["reachable"] is True
       and before_first <= answers[0]["t"] <= time.time(), json.dumps(answers))
+check("and one line for each materialize answer, naming its request, and no other answer line",
+      [x.get("answer") for x in answers[1:]] == ["materialize"] * 3
+      and [x.get("id") for x in answers[1:]] == [x["id"] for x in requests if x["method"] == "materialize"],
+      json.dumps(answers))
 check("every request line has the time it came, `t`",
       all(isinstance(x.get("t"), float) and before_first <= x["t"] <= time.time() for x in requests), json.dumps(requests))
 actions = [json.loads(l) for l in open(os.path.join(work, "fake.log.actions"))]
@@ -853,6 +857,19 @@ def replays():
         check(f"FAKE_REPLAY_FILE={name} answers the recorded answer",
               {k: v for k, v in r.items() if k != "id"} == {k: v for k, v in rec.items() if k != "id"}, json.dumps(r))
         b.close()
+    for name in ("run-missing-input.json", "same-action-path.json", "same-action-digest.json",
+                 "lakehash-run.json", "lakehash-run-cached.json"):
+        rec = recorded_answer(name)
+        b = greeted(FAKE_REPLAY_TARGET="selftest-replay", FAKE_REPLAY_FILE=os.path.join(recorded, name))
+        r = b.call("run", dict(req, target="selftest-replay"))
+        check(f"replay {name}", r == dict(rec, id=r["id"]), json.dumps(r))
+        b.close()
+    for name in ("materialize-written.json", "materialize-present.json", "materialize-missing.json"):
+        rec = recorded_answer(name)
+        b = greeted(FAKE_REPLAY_METHOD="materialize", FAKE_REPLAY_FILE=os.path.join(recorded, name))
+        r = b.call("materialize", {"files": []})
+        check(f"replay {name}", r == dict(rec, id=r["id"]), json.dumps(r))
+        b.close()
     bare = os.path.join(work, "bare.json")
     for body, key in (({"code": "SOMETHING_NEW", "message": "a recorded error"}, "error"),
                       (recorded_answer("oom.json")["result"], "result")):
@@ -908,24 +925,85 @@ def malformed_result():
 # check of such inputs does; FAKE_DROP_ONCE: so does the first run that gives that digest, once
 @case
 def digest_inputs():
-    lost = hashlib.sha256(b"a blob that no one stored").hexdigest() + "/25"
+    expected = recorded_answer("run-missing-input.json")["error"]
+    lost, = expected["missing"]
     b = greeted()
     u = b.call("run", sh("true", inputs=[{"rel": "lost", "digest": lost}]))
-    check("an input by digest that the CAS lacks answers UNAVAILABLE, naming it in `missing`",
-          u.get("error", {}).get("code") == "UNAVAILABLE" and u["error"].get("missing") == [lost], json.dumps(u))
+    check("a missing input by digest has the recorded error shape", u.get("error") == expected, json.dumps(u))
     b.close()
     drop = sh("cat in.txt > out/out.txt # dropped", inputs=[{"rel": "in.txt", "digest": want}], outputs=["out/out.txt"])
     b = greeted(FAKE_DROP_ONCE=want)
     d1 = b.call("run", drop)
     d2 = b.call("run", drop)
     check("FAKE_DROP_ONCE: the first run that gives that digest answers as if the CAS lacked it",
-          d1.get("error", {}).get("code") == "UNAVAILABLE" and d1["error"].get("missing") == [want], json.dumps(d1))
+          d1.get("error") == dict(expected, missing=[want]), json.dumps(d1))
     check("and the next one runs", d2.get("result", {}).get("exitCode") == 0, json.dumps(d2))
     b.close()
     b = greeted(FAKE_DROP_ONCE=want)
     d3 = b.call("run", dict(drop, skipCacheLookup=True)).get("result", {})
     check("also on a later connection", d3.get("exitCode") == 0 and d3.get("cached") is False, json.dumps(d3))
     b.close()
+
+@case
+def materialize_results():
+    path = os.path.join(work, "materialize-once", "artifact")
+    log = os.path.join(work, "materialize.log")
+    data = b"x" * 64
+    digest = digest_of(data)
+    cas = os.path.join(work, "cas")
+    with open(os.path.join(cas, digest.split("/")[0]), "wb") as f:
+        f.write(data)
+    params = {"files": [{"path": path, "digest": digest}]}
+    opts = dict(FAKE_LOG=log, FAKE_MATERIALIZE_FAIL="UNAVAILABLE:/materialize-once/artifact",
+                FAKE_MATERIALIZE_FAIL_ONCE="1")
+    first = greeted(**opts)
+    missing = first.call("materialize", params)
+    first.close()
+    expected = recorded_answer("materialize-missing.json")["error"]
+    message = f"materializing {path}: the build service no longer holds {digest}"
+    check("first fetch fails with the live missing-blob shape and writes nothing",
+          missing.get("error") == dict(expected, message=message, missing=[digest])
+          and not os.path.exists(path), json.dumps(missing))
+    second = greeted(**opts)
+    answers = [result(second.call("materialize", params)) for _ in range(2)]
+    second.close()
+    want = [recorded_answer(name)["result"] for name in ("materialize-written.json", "materialize-present.json")]
+    check("next connection writes once and reports present on repeat", answers == want, answers)
+    rows = [r["result"] for r in map(json.loads, open(log)) if r.get("answer") == "materialize" and "result" in r]
+    check("FAKE_LOG records the materialize counts", rows == want, rows)
+
+@case
+def lazy_action_results():
+    b = greeted()
+    by_path = sh("true # lazy path and digest", inputs=[{"rel": "in.txt", "path": src}], skipCacheLookup=True)
+    by_digest = dict(by_path, inputs=[{"rel": "in.txt", "digest": want, "executable": False}])
+    pair = [result(b.call("run", p)) for p in (by_path, by_digest)]
+    reference = [recorded_answer(f"same-action-{kind}.json")["result"] for kind in ("path", "digest")]
+    check("path and digest inputs give equal executed actions with the recorded shape",
+          pair[0]["action"] == pair[1]["action"] and all(r.keys() == ref.keys() and not r["cached"]
+              for r, ref in zip(pair, reference)), pair)
+    # Exercise the response contract without needing Lean in this self-test.
+    hash_expected = [recorded_answer(f)["result"] for f in ("lakehash-run.json", "lakehash-run-cached.json")]
+    req_hash = sh("printf 'first.bin\\t3579764278262247849\\nsecond.bin\\t8529353654491211363\\n'",
+                  mnemonic="LakeHash", target="selftest:hashes")
+    pair = [result(b.call("run", req_hash)) for _ in range(2)]
+    b.close()
+    check("LakeHash result gives the recorded stdout and can be cached without outputs",
+          pair[0]["action"] == pair[1]["action"] and all(
+              r.keys() == ref.keys() and all(r[k] == ref[k] for k in ("stdout", "outputs", "cached", "stdoutDigest"))
+              for r, ref in zip(pair, hash_expected)), pair)
+    b = greeted(FAKE_HASH_SHORT="1")
+    short = result(b.call("run", req_hash))
+    b.close()
+    check("FAKE_HASH_SHORT omits the last line even from a cached answer",
+          short["cached"] and short["stdout"] == pair[0]["stdout"].splitlines(keepends=True)[0]
+          and short["stdoutDigest"] == digest_of(short["stdout"].encode()), short)
+    b = Bridge()
+    result(b.call("hello", {"protocol": 1, "skipCache": True}))
+    uncached = result(b.call("run", req_hash))
+    b.close()
+    check("hello skipCache executes a cached action and preserves the full stdout",
+          not uncached["cached"] and uncached["stdout"] == pair[0]["stdout"], uncached)
 
 # --- FAKE_HELLO_DELAY_S: hello answers that much later
 @case
