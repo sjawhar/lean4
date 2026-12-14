@@ -289,6 +289,13 @@ public structure BuildContext extends BuildConfig, Context where
   `moduleBuildState?` holds the modules'. -/
   nativeBuildState? : Option (Std.Mutex (Option Dynamic)) := none
   /--
+  The build's module lines of `LAKE_REMOTE_EXEC_LOG` that wait for its end, which `Lake.Build.RemoteExec` keeps here
+  (`deferModuleLine`), as `nativeBuildState?` holds its native state. `mkBuildContext` makes this cell, not
+  `Workspace.startBuild`, because the end of the build (`flushModuleLines`) gets the context from before
+  `startBuild`.
+  -/
+  deferredModuleLines : Std.Mutex (Option Dynamic)
+  /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.
   -/
