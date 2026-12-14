@@ -373,7 +373,7 @@ def makeTable (impl : Impl) (s : State) : ModelTable := Id.run do
   let t := s.table
   if impl.attemptsAsKeys then
     let live := t.live.fold (fun m _ records => records.foldl (fun m r => m.insert r [r]) m)
-      ({} : Std.HashMap Nat (List Nat))
+      ({} : PersistentMap Nat (List Nat))
     return {t with live := live, records := t.records.map fun id r => {r with key := id}}
   if impl.allStackKeys then
     let mut t := t
@@ -395,7 +395,7 @@ def restoreTable (impl : Impl) (s : State) (t : ModelTable) : ModelTable := Id.r
     else records
   let members := t.live.fold (fun members _ ids => ids.foldl (fun m id => m.insert id) members)
     ({} : Std.HashSet Nat)
-  let mut live : Std.HashMap Nat (List Nat) := {}
+  let mut live : PersistentMap Nat (List Nat) := {}
   for id in [0:n] do
     if members.contains id then
       let key := s.records[id]!.key

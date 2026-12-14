@@ -9,6 +9,7 @@ prelude
 public import Init.Data.Hashable
 public import Std.Data.HashMap.Basic
 public import Std.Data.HashSet.Basic
+public import Lean.Data.PersistentHashMap
 
 /-!
 # Build-store reservations
@@ -34,6 +35,61 @@ stable per-edge identity and their task ids, not equality instances.
 -/
 
 namespace Lake.ReservationTable
+
+/--
+A map that stays cheap to update while threads share it. The runtime keeps the table behind a mutex,
+whose value Lean marks as shared between threads and never updates in place, so each insertion into a
+`Std.HashMap` there would copy all of its buckets; a persistent trie copies only the path to the entry.
+It offers the `Std.HashMap` operations that the table, its runtime and its model use. `fold`, `map`
+and `filter` visit the entries in an unspecified order.
+-/
+public structure PersistentMap (κ : Type u) (β : Type v) [BEq κ] [Hashable κ] where
+  trie : Lean.PersistentHashMap κ β
+  size : Nat
+
+namespace PersistentMap
+
+variable {κ : Type u} {β : Type v} {γ : Type w} [BEq κ] [Hashable κ]
+
+public instance : EmptyCollection (PersistentMap κ β) := ⟨{trie := .empty, size := 0}⟩
+
+public instance : Inhabited (PersistentMap κ β) := ⟨{trie := .empty, size := 0}⟩
+
+@[inline] public def get? (m : PersistentMap κ β) (k : κ) : Option β :=
+  m.trie.find? k
+
+@[inline] public def contains (m : PersistentMap κ β) (k : κ) : Bool :=
+  m.trie.contains k
+
+@[inline] public def getD (m : PersistentMap κ β) (k : κ) (fallback : β) : β :=
+  m.trie.findD k fallback
+
+@[inline] public def isEmpty (m : PersistentMap κ β) : Bool :=
+  m.size == 0
+
+public def insert (m : PersistentMap κ β) (k : κ) (v : β) : PersistentMap κ β :=
+  {trie := m.trie.insert k v, size := if m.trie.contains k then m.size else m.size + 1}
+
+public def erase (m : PersistentMap κ β) (k : κ) : PersistentMap κ β :=
+  if m.trie.contains k then {trie := m.trie.erase k, size := m.size - 1} else m
+
+public def fold (f : γ → κ → β → γ) (init : γ) (m : PersistentMap κ β) : γ :=
+  m.trie.foldl f init
+
+public def toArray (m : PersistentMap κ β) : Array (κ × β) :=
+  m.trie.toArray
+
+public def map (f : κ → β → γ) (m : PersistentMap κ β) : PersistentMap κ γ :=
+  m.fold (fun out k v => out.insert k (f k v)) {}
+
+public def filter (f : κ → β → Bool) (m : PersistentMap κ β) : PersistentMap κ β :=
+  m.fold (fun out k v => if f k v then out.insert k v else out) {}
+
+public instance : GetElem? (PersistentMap κ β) κ β (fun m k => (m.get? k).isSome) where
+  getElem m k h := (m.get? k).get h
+  getElem? m k := m.get? k
+
+end PersistentMap
 
 /-- A retry gets a new record, separate from work that the failed creation started. -/
 public abbrev RecId := Nat
@@ -94,15 +150,18 @@ public structure TokenView where
 edges then count again from the holder's key. `keptLinks` likewise holds, by holding token, the
 `.task` ids that a finished record's tokens still hold, since a holder in another record can still
 reach them. `holders` maps a held `.task` id to its holding tokens and their records.
+
+The maps that grow with the build are persistent. `reservations` holds only the creations in progress,
+and `joins` keeps a `Std.HashMap` because a check visits the joins in its order.
 -/
 public structure Table (κ : Type u) (σ : Type v) [BEq κ] [Hashable κ] where
   reservations : Std.HashMap κ RecId := {}
-  records : Std.HashMap RecId (WorkRecord κ) := {}
-  live : Std.HashMap κ (List RecId) := {}
+  records : PersistentMap RecId (WorkRecord κ) := {}
+  live : PersistentMap κ (List RecId) := {}
   joins : Std.HashMap JoinId (Join κ) := {}
-  kept : Std.HashMap Nat (List (Target κ σ)) := {}
-  keptLinks : Std.HashMap Nat (List Nat) := {}
-  holders : Std.HashMap Nat (List (Nat × RecId)) := {}
+  kept : PersistentMap Nat (List (Target κ σ)) := {}
+  keptLinks : PersistentMap Nat (List Nat) := {}
+  holders : PersistentMap Nat (List (Nat × RecId)) := {}
   nextRecord : Nat := 1
   nextJoin : Nat := 0
 

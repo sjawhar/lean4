@@ -164,9 +164,9 @@ public structure StoreReservationState where
   table : ReservationTable.Table BuildKey StoreSnap := {}
   promises : Std.DHashMap BuildKey (fun key => IO.Promise (StoreCreationOutcome key)) := {}
   /-- The records in a life now. -/
-  records : Std.HashMap ReservationTable.RecId StoreWork := {}
-  joinScopes : Std.HashMap ReservationTable.JoinId JoinScope := {}
-  counts : Std.HashMap BuildKey (Nat × Nat) := {}
+  records : ReservationTable.PersistentMap ReservationTable.RecId StoreWork := {}
+  joinScopes : ReservationTable.PersistentMap ReservationTable.JoinId JoinScope := {}
+  counts : ReservationTable.PersistentMap BuildKey (Nat × Nat) := {}
 
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
 def registryShards : Nat := 64
@@ -180,7 +180,7 @@ public structure StoreReservations where
   /-- At least the joins that count, so a fetch that reads zero needs no check. -/
   liveJoins : IO.Ref Nat
   /-- This build's `.task` cells by id; foreign ids from earlier builds miss here. -/
-  registry : Array (Std.Mutex (Std.HashMap Nat TaskCell))
+  registry : Array (Std.Mutex (ReservationTable.PersistentMap Nat TaskCell))
   work? : Option StoreWork := none
   scope : StoreScope := .creation
 
