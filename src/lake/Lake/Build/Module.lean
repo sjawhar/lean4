@@ -2148,8 +2148,9 @@ def buildFindModule? (n : Name) : JobM (Option Module) := do
   return m?
 
 /-- The import `n`'s row in a module's request (`rewriteImportArt`) for its artifacts `a` and its service record
-`record?`, made once per build. A build selects a module's service record once (`Module.serviceFor`), and the record's
-action names its outputs. -/
+`record?`, made once per build and kept under the import's name, since records of different modules can share an
+action. Comparing only the action suffices because a build selects each module's service record once
+(`Module.serviceFor`), so an import's record does not change within a build. -/
 def importRowFor (n : Name) (a : ImportArtifacts) (record? : Option RemoteExec.Record) : JobM ImportRowEntry := do
   let build ← moduleBuildState
   let action? := record?.map (·.action)
