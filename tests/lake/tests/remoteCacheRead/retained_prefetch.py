@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 
+# CI fails a test run that leaves files in the checked-in tree, such as remoteExec/__pycache__ from these imports.
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'remoteExec'))
 import promo_check
 import restore_check as restore
