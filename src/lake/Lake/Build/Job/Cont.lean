@@ -66,16 +66,26 @@ public instance (priority := high) : MonadStateOf JobState (JobK ρ) where
   modifyGet f := lift (modifyGetThe JobState f)
 
 /--
-Waits for `t` holding no thread: once `t` ends, `ok` runs as a task at the job's priority
-(`JobState.slotPrio`) with the job's whole state, and this run ends with an empty one; the job's
-result merges the two (`JobResult.after`). A finished `t` continues at once. As a blocking wait,
-it does not check the build's cancellation token.
+The priority of the code after a wait of `JobK`: one above its job's, up to 7, the highest priority
+of a module job (`Lake.compilePrio`). `JobK` waits only for the build service's answers and for
+build slots, and the code after them finishes an action whose answer has come. At the job's own
+priority it would queue behind the request builds of the modules that became ready before it, with
+its request data live meanwhile. A job at `Task.Priority.max` (Lake's other jobs) keeps it.
+-/
+def resumePrio (prio : Task.Priority) : Task.Priority :=
+  if prio < 7 then prio + 1 else prio
+
+/--
+Waits for `t` holding no thread: once `t` ends, `ok` runs as a task at `resumePrio` of the job's
+priority (`JobState.slotPrio`) with the job's whole state, and this run ends with an empty one; the
+job's result merges the two (`JobResult.after`). A finished `t` continues at once. As a blocking
+wait, it does not check the build's cancellation token.
 -/
 def await (t : Task α) : JobK ρ α :=
   ⟨fun _ ok _ => JobM.ofFn fun fetch pkg? stack store ctx s => do
     if ← IO.hasFinished t then
       return ← (ok t.get).toFn fetch pkg? stack store ctx s
-    let task ← BaseIO.bindTask t (prio := s.slotPrio) fun a => do
+    let task ← BaseIO.bindTask t (prio := resumePrio s.slotPrio) fun a => do
       match ← (withLoggedIO (ok a)).toFn fetch pkg? stack store ctx s with
       | .ok next sa =>
         return next.map (sync := true) (JobResult.after sa)
