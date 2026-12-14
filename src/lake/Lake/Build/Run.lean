@@ -528,6 +528,7 @@ def mkBuildContext
   digestLog := ← mkDigestLog ws
   kernelProviders := ← Std.Mutex.new {}
   remoteReadStatus := ← IO.mkRef {}
+  storeReservations := ← StoreReservations.new
   usageViews := ← Shards.new 1024 {}
   usageFacts := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
