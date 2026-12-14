@@ -163,6 +163,13 @@ where
     -- IR Extension (for constant evaluation)
     |>.insert ``IR.declMapExt
 
+/--
+Bump this when a definition that compiled lakefile code inlines, builds, reads or calls changes.
+Route archives keep Lean's hash; mixing this version into `configHash` also makes older Lakes
+reject incompatible configurations after a rollback.
+-/
+def lakefileInterfaceVersion : Nat := 1
+
 structure ConfigTrace where
   idx : Nat
   name : Name
@@ -228,7 +235,8 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
       h.unlock
       error <| s!"could not acquire an exclusive configuration lock; " ++
         "another process may already be reconfiguring the package"
-  let configHash ← computeTextFileHash cfg.configFile
+  let configHash := (← computeTextFileHash cfg.configFile).mix <|
+    Hash.ofNat lakefileInterfaceVersion
   let elabConfig h (lakeOpts : NameMap String) : LogIO Environment := id do
     /-
     Remark:
