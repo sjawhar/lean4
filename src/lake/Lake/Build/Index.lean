@@ -42,21 +42,25 @@ public builtin_initialize storeHook : IO.Ref (Option StoreHook) ← IO.mkRef non
 @[noinline] def noteMiss (key : BuildKey) : BaseIO Unit := do
   if let some hook ← storeHook.get then hook.miss key
 
-/-- `fetchOrCreate key create` on the build store, with `storeHook` at a hit and at a miss. -/
+/--
+The build-store fetch with the resident hook: a hit may evict the key before it is served, and a miss
+belongs only to the request that creates. Joiners run neither hook.
+-/
 @[inline] def fetchOrCreateHooked (key : BuildKey) (create : FetchM (Job (BuildData key))) :
     FetchM (Job (BuildData key)) :=
   .ofFn fun fetch pkg? stack store ctx log => do
     let hook? ← storeHook.get
-    if let some job := (← store.get).get? key then
-      let some hook := hook? | return .ok job log
+    let served? ← do
+      let some job := (← store.get).get? key | pure none
+      let some hook := hook? | pure (some job)
       hook.hit key ctx
-      if let some job := (← store.get).get? key then return .ok job log
-    if let some hook := hook? then hook.miss key
-    match ← create.toFn fetch pkg? stack store ctx log with
-    | .ok job log =>
-      store.modify (·.insert key job)
-      return .ok job log
-    | .error e log => return .error e log
+      pure <| (← store.get).get? key
+    let fetchIt : FetchM (Job (BuildData key)) := match served? with
+      | some job => do recordFetch key; return job
+      | none => fetchOrCreate key do
+        if let some hook := hook? then hook.miss key
+        create
+    fetchIt.toFnInline fetch pkg? stack store ctx log
 
 /-- Recursive build function for anything in the Lake build index. -/
 def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
