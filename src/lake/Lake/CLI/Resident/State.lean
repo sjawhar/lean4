@@ -396,7 +396,9 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.BuildContext.usageFacts, usageCache),
   (`Lake.BuildContext.keptChecker?, .start false "the kept-module checker, which each key that runs asks"),
   (`Lake.BuildContext.keptExclude, .start false "the modules that the kept-module checker leaves out"),
-  (`Lake.BuildContext.usageCutoffInFlight, .untouched "the count of the usage cutoff's reads in flight")
+  (`Lake.BuildContext.usageCutoffInFlight, .untouched "the count of the usage cutoff's reads in flight"),
+  (`Lake.BuildContext.storeReservations, .start false
+    "the build store's reservations, made again at each build's start; no kept result holds one")
 ]
 
 public inductive BackgroundClass where
