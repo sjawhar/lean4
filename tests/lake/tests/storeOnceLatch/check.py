@@ -338,6 +338,8 @@ elif name in edge_made:
                 "snapshotHeldDetached"}:
         state = "finished" if name == "snapshotFinished" else "unfinished"
         require(f"snapshot hit {state} J" in text, "wrong snapshot job completion state")
+    if name == "snapshotUnfinishedReordered":
+        require("D hit M during W's join" in text, "D's hit of M did not run during W's join")
     if name == "rawWorkEdge":
         require("J hit Z reservations=1 joins=0" in text, "raw work did not hit Z's stored job")
 elif base in {"forwardedStarted", "startedWorkEdge"} or name in started_cycles:
