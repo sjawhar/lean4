@@ -9,6 +9,8 @@ prelude
 public import Init.Data.Hashable
 public import Std.Data.HashMap.Basic
 public import Std.Data.HashSet.Basic
+public import Std.Data.TreeMap.Basic
+public import Lean.Data.PersistentHashMap
 
 /-!
 # Build-store reservations
@@ -90,19 +92,58 @@ public structure TokenView where
   deriving BEq, Repr, Inhabited
 
 /--
+The `Std.HashMap` operations that the table's maps on keys use, over a `Lean.PHashMap`. The runtime
+keeps the table in a mutex, whose value Lean marks as shared between threads and never updates in
+place: a `Std.HashMap` update there copies every bucket, where a `Lean.PHashMap` update copies one path.
+-/
+public structure PersistentMap (κ : Type u) (β : Type v) [BEq κ] [Hashable κ] where
+  trie : Lean.PersistentHashMap κ β
+
+namespace PersistentMap
+
+variable {κ : Type u} {β : Type v} {γ : Type w} [BEq κ] [Hashable κ]
+
+public instance : EmptyCollection (PersistentMap κ β) := ⟨⟨.empty⟩⟩
+
+public def getD (m : PersistentMap κ β) (k : κ) (fallback : β) : β :=
+  m.trie.findD k fallback
+
+public def insert (m : PersistentMap κ β) (k : κ) (v : β) : PersistentMap κ β :=
+  ⟨m.trie.insert k v⟩
+
+public def erase (m : PersistentMap κ β) (k : κ) : PersistentMap κ β :=
+  ⟨m.trie.erase k⟩
+
+public def fold (f : γ → κ → β → γ) (init : γ) (m : PersistentMap κ β) : γ :=
+  m.trie.foldl f init
+
+public def size (m : PersistentMap κ β) : Nat :=
+  m.fold (fun n _ _ => n + 1) 0
+
+public def toArray (m : PersistentMap κ β) : Array (κ × β) :=
+  m.trie.toArray
+
+public instance : GetElem? (PersistentMap κ β) κ β (fun m k => (m.trie.find? k).isSome) where
+  getElem m k h := (m.trie.find? k).get h
+  getElem? m k := m.trie.find? k
+
+end PersistentMap
+
+/--
 `kept` holds each task token's edges from finished lives: a done token can be held later, and its
 edges then count again from the holder's key. `keptLinks` likewise holds, by holding token, the
 `.task` ids that a finished record's tokens still hold, since a holder in another record can still
-reach them. `holders` maps a held `.task` id to its holding tokens and their records.
+reach them. `holders` maps a held `.task` id to its holding tokens and their records. A check visits
+`joins` in the order of their ids, oldest first.
 -/
 public structure Table (κ : Type u) (σ : Type v) [BEq κ] [Hashable κ] where
-  reservations : Std.HashMap κ RecId := {}
-  records : Std.HashMap RecId (WorkRecord κ) := {}
-  live : Std.HashMap κ (List RecId) := {}
-  joins : Std.HashMap JoinId (Join κ) := {}
-  kept : Std.HashMap Nat (List (Target κ σ)) := {}
-  keptLinks : Std.HashMap Nat (List Nat) := {}
-  holders : Std.HashMap Nat (List (Nat × RecId)) := {}
+  reservations : PersistentMap κ RecId := {}
+  records : Std.TreeMap RecId (WorkRecord κ) := {}
+  live : PersistentMap κ (List RecId) := {}
+  joins : Std.TreeMap JoinId (Join κ) := {}
+  kept : Std.TreeMap Nat (List (Target κ σ)) := {}
+  keptLinks : Std.TreeMap Nat (List Nat) := {}
+  holders : Std.TreeMap Nat (List (Nat × RecId)) := {}
   nextRecord : Nat := 1
   nextJoin : Nat := 0
 
