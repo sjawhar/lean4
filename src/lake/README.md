@@ -548,6 +548,8 @@ A package with `enableArtifactCache = false` takes no lock, nor does one whose c
 
 A build never deletes a lock file. Lock files are deleted only together with the whole cache, by `lake cache clean`.
 
+Restores share remote transfers without waiting for the whole import closure. Remote mapping and artifact reads that arrive within 50 ms share `curl` runs; each transfer completes independently, and each artifact's SHA-256 and content hash are checked before it is published in the local cache. Each module archive is then unpacked by its own `leantar` process, with that module's destinations and input hash.
+
 ## Writing and Running Scripts
 
 A configuration file can also contain a number of `scripts` declaration. A script is an arbitrary `(args : List String) → ScriptM UInt32` definition that can be run by `lake script run`. For example, given the following `lakefile.lean`:
@@ -727,7 +729,7 @@ With `LAKE_REMOTE_EXEC_LOG` set, the job of each module, and of each C object an
 | `kind` | `lean`, `c` or `shared` |
 | `target` | For `lean`, the module name, for example `Foo.Bar`. For `c`, `<module>:c.o.export` or `<module>:c.o.noexport`. For `shared`, `<module>:dynlib` or `<package>/<library>:shared`. |
 | `result` | One of the results below |
-| `action` | The digest of the service action that produced the outputs, which may be for an older input on a `local-cache` or `kept` row |
+| `action` | The digest of the service action that produced the outputs, which may be for an older input on a `local-cache`, `stamp` or `kept` row |
 | `outputs` | The digest of each output, by its extension: `olean`, `olean.server`, `olean.private`, `ilean`, `ir.sig`, `ir`, `c` and `bc` for `lean` (also `usage` and `resolved` for a service compile with the cutoff on), `o` for `c`, and `so` for `shared` |
 | `exitCode` | The exit code of the action, or `0` for a local build that succeeded |
 | `terminationSignal` | The signal that ended the action, as the service sends it, for example `KILL` |
@@ -745,6 +747,7 @@ With `LAKE_REMOTE_EXEC_LOG` set, the job of each module, and of each C object an
 | `disk-limit` | The service answered `DISK_LIMIT`, or the `limits` of a run result say that the action filled its disk. |
 | `timeout` | The service answered `TIMEOUT`: the action ran longer than `LAKE_REMOTE_EXEC_TIMEOUT`. |
 | `local-cache` | Lake replayed an up-to-date trace or restored outputs by input hash, including from a local archive. With `LAKE_REMOTE_CACHE` set, a mapping already in the Lake cache can download its artifacts from that service (see `bucket`). This result can follow an unanswered request under `local`. `action` and `outputs` describe the service compile that made the outputs if there is a record, or are `null` for outputs such as a local compile, an archive or a restore from the `LAKE_REMOTE_CACHE` service, with no record. |
+| `stamp` | The outputs stamp found the module's outputs up to date. Lake checks it before any other check of service mode (see [Local Cache in Build-Service Mode](#local-cache-in-build-service-mode)). `action` and `outputs` are as for `local-cache`, and `exitCode` is `null`. |
 | `kept` | Lake skipped the compile through a usage check, a usage-index restore, or a kept-module checker accept in the local fallback. `action` and `outputs` are as for `local-cache`, and `exitCode` is `null`. |
 | `local` | The fallback built the target on this machine. `exitCode` is `0`, or `null` when that build failed. |
 | `toolchain-mismatch` | The fallback built the target on this machine, and the service runs another Lean. `exitCode` is as for `local`. |
@@ -792,6 +795,8 @@ The second line repeats the Lean module counts and adds the number of `kept` mod
 ### Local Cache in Build-Service Mode
 
 With `LAKE_REMOTE_EXEC` set, Lake restores matching outputs from its local artifact cache before it sends a module to the build service. This includes read-only caches. A local restore sends no build request. Its line in `LAKE_REMOTE_EXEC_LOG` has the result `local-cache`, and the end-of-build line does not count it. In a build that uses the service, Lake restores no outputs that [Inputs of Service Actions](#inputs-of-service-actions) sends to the service instead: no archive, no outputs with the archive mark and no record, and with `LAKE_USAGE_CUTOFF` on, no outputs with no record. A checked entry of the `LAKE_REMOTE_CACHE` service, and a trace with the shared-cache mark, are the exceptions (below).
+
+If the package writes the artifact cache and restores every artifact (`LAKE_ARTIFACT_CACHE`, `LAKE_RESTORE_ARTIFACTS` or the package's settings), Lake first checks the outputs stamp of a module whose trace is current and that it would send to no service: the module has the service's record, or neither the archive mark nor the usage cutoff asks for one, or the build does not use the service. If the module's outputs are those that a build found to be the Lake cache's entries, and they are unchanged since, Lake takes them as they are. The stamp is in the package's `.lake/build/outputs.stamps`. In service mode it also records each output's `.hash` file, which must hold the hash that the trace gives, so the module's importers get the hashes that a replay gives them. The module's line has the result `stamp`, which the end-of-build line does not count. Lake records the stamp after it replays an up-to-date module, and after the service builds a module or answers from its cache. Before it records the stamp in service mode, Lake makes each output that is not the cache's entry a hard link to that entry when both hold the same bytes, as a restore does.
 
 If the package writes the artifact cache, Lake also saves successful service outputs there, with the service's record of the outputs. If artifact insertion is skipped, Lake keeps the build outputs without writing an input-to-output mapping. When Lake cannot write the service outputs of a module there, in its job or in its promotion, it warns and keeps the build outputs. For a C object or shared library, that error fails its job with the code `materialize`, and in its promotion it fails the job that needed the file, with the code `request`. Kept-output checks and lineage apply to these restores just as they do to a local build.
 

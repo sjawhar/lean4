@@ -589,7 +589,8 @@ Records a compile in the usage index (`usageIndexDir`): `out`, its outputs entry
 outputs (`remote?`), if any, and the cached build `log` (`cachedLog?`), which a restore replays. The entry's `name`
 is the hash of its dependency state (`Module.indexUsage`). It names no cache service, so it resolves only against
 this cache. `compact?`, if given, is its compact usage record (`usageIndexCompactFile`), written first so a lookup
-that finds the entry finds the record too. Each file is written under a temporary name and renamed onto its own.
+that finds the entry finds the record too. Each file is written under a temporary name, flushed (see
+`writeFileFlushed`) and renamed onto its own; a write or rename that fails removes its temporary file.
 A reader sees the old complete file or the new one, and two writers of one name write the outputs of compiles of the
 same dependency state, either of which is valid. A rewrite makes the file recent again. Then removes the files beyond
 the `usageIndexSize` most recently written with their records, temporary files an hour older than this one (left by
@@ -604,13 +605,17 @@ public def writeUsageIndex (cache : Cache) (scope : String) (localHash name : Ha
   let file := cache.usageIndexFile scope localHash name
   let tmp (ext : String) : IO FilePath :=
     return dir / s!"{name}.{ext}.tmp-{← IO.Process.getPID}-{← IO.monoNanosNow}"
+  let publish (t dst : FilePath) (write : FilePath → IO Unit) : IO Unit := do
+    try
+      write t
+      IO.FS.rename t dst
+    catch e =>
+      discard <| (removeFileIfExists t).toBaseIO
+      throw e
   if let some compact := compact? then
-    let t ← tmp "pre"
-    IO.FS.writeBinFile t compact
-    IO.FS.rename t (usageIndexCompactFile file)
-  let t ← tmp "json"
-  IO.FS.writeFile t (toJson {data := out, log? := cachedLog? log, remote? : CacheOutput}).pretty
-  IO.FS.rename t file
+    publish (← tmp "pre") (usageIndexCompactFile file) (writeBinFileFlushed · compact)
+  publish (← tmp "json") file
+    (writeFileFlushed · (toJson {data := out, log? := cachedLog? log, remote? : CacheOutput}).pretty)
   let files ← usageIndexFiles dir (·.endsWith ".json")
   for (old, _) in files.extract usageIndexSize files.size do
     removeFileIfExists old
@@ -1132,7 +1137,7 @@ build that inserts the same entry) sees the old file or the whole new one, never
 def writeArtifactCopy (path : FilePath) (contents : ByteArray) : IO Unit := do
   let tmp ← uniqueTmpPath path
   try
-    IO.FS.writeBinFile tmp contents
+    writeBinFileFlushed tmp contents
     IO.FS.rename tmp path
   finally
     discard <| (removeFileIfExists tmp).toBaseIO

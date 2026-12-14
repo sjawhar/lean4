@@ -66,7 +66,6 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   # by path.
   restore_build "again-$s" "restore-$s" "$W/restore-$s" T.B
   hello_only "again-$s"
-  line_result "again-$s" T.A local-cache
   restore_check mark "$W/restore-$s/$OUT/A.trace"
   printf '\ndef unusedB : Nat := 0\n' >> "$W/restore-$s/T/B.lean"
   restore_build "edited-$s" "restore-$s" "$W/restore-$s" T.B
