@@ -2573,7 +2573,7 @@ def checkKey (k : Kept) (ctx : BuildContext) (store : IO.Ref BuildStore)
     -- As a build fetches the key as a root (`recFetchAcyclic`): the key on the call stack, and each fetch of its
     -- function made with that stack. A function that names its target from the stack, as the artifact cache's lookup
     -- does (`currentRemoteCacheTarget`), reads it there
-    let result ← (runFacet info).toFn (fun i => withCallStack [key] (checkFetch k stop generation missing i)) none
+    let result ← (runFacet info).toFnInline (fun i => withCallStack [key] (checkFetch k stop generation missing i)) none
       [key] store ctx {}
     let .ok job _ := result | return false
     let result ← IO.wait job.task
@@ -2849,6 +2849,9 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
   let mut store := final
   for k in excludedKeys do
     store := store.erase k
+  -- Drop per-build reservation tokens on kept jobs; `job.task` stays identical for `sameTask`.
+  store := DPHashMap.foldl (fun s k job =>
+    if job.token?.isSome then s.insert k {job with token? := none} else s) store store
   -- The units
   let mut unitIdx := prev.unitIdx
   let mut units := prev.units
