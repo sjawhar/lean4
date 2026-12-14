@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead,
+# idleSecondBuild and idleWaitingClient. Without it, the full suite runs.
+if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
+  failed=()
+  for c in $RESIDENT_LIFE_CASES; do
+    rc=0
+    RESIDENT_LIFE_CASES=$c ./test.sh || rc=$?
+    echo "residentLife case $c: exit $rc"
+    if [ "$rc" != 0 ]; then failed+=("$c"); fi
+  done
+  [ "${#failed[@]}" = 0 ] || { echo "residentLife failed cases: ${failed[*]}"; exit 1; }
+  exit 0
+fi
+
 source ../common.sh
 source ../resident-lib.sh
 
@@ -52,10 +66,15 @@ test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-runc.txt")" = 50
 
 EXTRA_PIDS=()
 GATES=()
+declare -A LIFE_HELPERS=()
 life_cleanup() {
   local rc=$? p gate
   set +e
   for gate in "${GATES[@]}"; do touch "$gate"; done
+  if [ -n "${LIFE_OBSERVER_PID:-}" ]; then
+    resident_signal TERM "$LIFE_OBSERVER_PID" "$LIFE_OBSERVER_START"
+  fi
+  for p in "${!LIFE_HELPERS[@]}"; do resident_signal TERM "$p" "${LIFE_HELPERS[$p]}"; done
   for p in "${!CLIENT_OUTPUTS[@]}" "${EXTRA_PIDS[@]}"; do kill -KILL "$p" 2>/dev/null; done
   # Preserve the script's status for the shared trap, which stops every resident in our directory.
   (exit "$rc")
@@ -158,6 +177,338 @@ no_digest_until_gone() {
   fail "process $1 still runs 10 s after its Lake file $3 was replaced"
 }
 
+life_guard() (
+  cd "$WORK"
+  exec "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Guard.lean" "$@"
+)
+
+life_observer_ready() {
+  proc_alive "$LIFE_OBSERVER_PID" "$LIFE_OBSERVER_START" &&
+    [ -e "$LIFE_OBSERVER_GATE.ready" ]
+}
+start_life_observer() {
+  LIFE_OBSERVER_GATE=$PWD/${6:-observe}.go
+  LIFE_OBSERVER_OUT=$PWD/${6:-observe}.observations
+  local record client_start
+  record=$(resident_record "$1")
+  client_start=$(proc_start_time "$3")
+  (
+    cd "$WORK"
+    exec timeout 90 "$LAKE" env lean --run "$RESIDENT_TEST_DIR/Guard.lean" \
+      --observe "$1" "$2" "$record" "$LIFE_OBSERVER_GATE" "$LIFE_DECISIONS" "$3" "$client_start" "$4" "$5"
+  ) > "$LIFE_OBSERVER_OUT" 2>&1 &
+  LIFE_OBSERVER_PID=$!
+  LIFE_OBSERVER_START=$(proc_start_time "$LIFE_OBSERVER_PID")
+  poll 60 life_observer_ready ||
+    { cat "$LIFE_OBSERVER_OUT"; fail "the lifetime observer did not become ready"; }
+}
+open_life_observer() {
+  touch "$LIFE_OBSERVER_GATE"
+  test_cmd poll 5 test -s "$LIFE_OBSERVER_GATE.started"
+}
+capture_life_origin() {
+  poll 2 test -s "$LIFE_OBSERVER_GATE.origin" ||
+    { cat "$LIFE_OBSERVER_OUT"; fail "the completed build did not publish its origin during cleanup"; }
+  LIFE_ORIGIN=$(cat "$LIFE_OBSERVER_GATE.origin")
+  [[ $LIFE_ORIGIN =~ ^[0-9]+$ ]] || fail "the recorded origin is '$LIFE_ORIGIN'"
+}
+cancel_life_observer() {
+  resident_signal TERM "$LIFE_OBSERVER_PID" "$LIFE_OBSERVER_START"
+  wait "$LIFE_OBSERVER_PID" 2>/dev/null || true
+  LIFE_OBSERVER_PID=
+}
+schedule_life_release() {
+  (
+    sleeper=
+    trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null; fi; exit' TERM INT
+    sleep 20 & sleeper=$!
+    wait "$sleeper" || exit
+    touch "$@"
+  ) &
+  LIFE_HELPERS[$!]=$(proc_start_time "$!")
+}
+finish_life_observer() {
+  local rc=0
+  wait "$LIFE_OBSERVER_PID" || rc=$?
+  LIFE_OBSERVER_PID=
+  cat "$LIFE_OBSERVER_OUT"
+  [ "$rc" = 0 ] || fail "the lifetime observer exited $rc"
+}
+
+idle_setup() {
+  enter "$1"
+  printf 'MemTotal:        8388608 kB\nAnonPages:            0 kB\n' > meminfo
+  printf '8589934592\n' > memlimit
+  LIFE_DECISIONS=$PWD/idle-decisions.jsonl
+  IDLE_ENVS=("LAKE_RESIDENT_IDLE=$2" "LAKE_RESIDENT_IDLE_LOG=$LIFE_DECISIONS" "LAKE_RESIDENT_WATCH=$3"
+    "LAKE_RESIDENT_MEMINFO=$PWD/meminfo" "LAKE_RESIDENT_MEMLIMIT=$PWD/memlimit"
+    "LAKE_RESIDENT_MEMINFO_DELAY_MS=${4:-0}" LAKE_RESIDENT_START_TIMEOUT=35)
+}
+
+# With the watch on, another client's stop cannot release this keep.
+held_cleanup() {
+  idle_setup "$1" "$2" 1
+  GATES+=("$PWD/keep.go")
+  IDLE_ENVS+=("LAKE_RESIDENT_WATCH_HOLD_KEEP=modules:$PWD/keep.go")
+  touch keep.go
+  build "${IDLE_ENVS[@]}" -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  CLEANUP_PID=$(builder_of "$RB_PID")
+  CLEANUP_START=$(proc_start_time "$CLEANUP_PID")
+  wait_watch_on
+  test_exp "$(watch_value)" = on
+  test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
+  rm keep.go
+  start_build "${IDLE_ENVS[@]}" -- P hold
+  CLEANUP_CLIENT=$RB_PID
+  test_cmd poll 60 test -f started
+  test_exp "$(active_builder)" = "$CLEANUP_PID"
+  test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
+  CLEANUP_RECORD=$(resident_record "$CLEANUP_PID")
+}
+finish_cleanup_build() {
+  touch go
+  collect "$CLEANUP_CLIENT"
+  want_exit 0
+  expect_resident "$CLEANUP_CLIENT"
+  test_exp "$(builder_of "$CLEANUP_CLIENT")" = "$CLEANUP_PID"
+}
+
+case_idleOrigin() {
+  resident_on || return 0
+  held_cleanup idleOrigin 20
+  finish_cleanup_build
+  test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
+  test_cmd jq -e '.state == "building"' "$CLEANUP_RECORD"
+  before=$(life_guard --clock)
+  [[ $before =~ ^[0-9]+$ ]] || fail "the monotonic clock printed '$before'"
+  printf '%s\n' "$before" > before-release.ms
+  sleep 0.2
+  test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
+  touch keep.go
+  wait_idle "$CLEANUP_PID"
+  cp "$CLEANUP_RECORD" idle.record
+  jq -e --argjson before "$before" '.idleSince > 0 and .idleSince <= $before' idle.record >/dev/null ||
+    fail "idleSince was reset after cleanup: pre-release monoMs=$before record=$(cat idle.record)"
+}
+
+case_idleHeldKeep() {
+  resident_on || return 0
+  held_cleanup idleHeldKeep 3
+  start_life_observer "$CLEANUP_PID" "$CLEANUP_START" "$CLEANUP_CLIENT" 3000 4000
+  open_life_observer
+  finish_cleanup_build
+  schedule_life_release "$PWD/keep.go"
+  capture_life_origin
+  test_cmd jq -e --argjson origin "$LIFE_ORIGIN" \
+    '.state == "building" and .idleSince == $origin' "$LIFE_OBSERVER_GATE.record"
+  test_exp ! -e keep.go
+  finish_life_observer
+  life_guard --until "$LIFE_ORIGIN" 4001 > keep-held-through.ms
+  test_exp ! -e keep.go
+  touch keep.go
+  test_exp ! -e "$CLEANUP_RECORD"
+  if proc_alive "$CLEANUP_PID" "$CLEANUP_START"; then
+    fail "the completed build's held cleanup extended its idle lifetime"
+  fi
+}
+
+life_memory_status() {
+  local out line
+  out=$(timeout 5 "$LAKE" resident status) || fail "the held build's memory status did not answer"
+  line=${out##*$'\n'}
+  [[ $line =~ ^memoryReads=([0-9]+)\ memoryReadAtMs=([0-9]+)\ memoryReadMs=([0-9]+)$ ]] ||
+    fail "status lacks the memory read fields: $out"
+  LIFE_MEMORY_COUNT=${BASH_REMATCH[1]}
+  LIFE_MEMORY_AT=${BASH_REMATCH[2]}
+  LIFE_MEMORY_MS=${BASH_REMATCH[3]}
+}
+life_memory_advanced() {
+  life_memory_status
+  [ "$LIFE_MEMORY_COUNT" -gt "$1" ]
+}
+case_idleSlowRead() {
+  resident_on || return 0
+  local client pid start feeder payload_before earliest
+  idle_setup idleSlowRead 3 0 6000
+  start_build "${IDLE_ENVS[@]}" -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  start_life_observer "$pid" "$start" "$client" 3000 4000
+  life_memory_status
+  test_cmd poll 30 life_memory_advanced "$LIFE_MEMORY_COUNT"
+  test_exp "$LIFE_MEMORY_MS" -ge 6000
+  open_life_observer
+  mkfifo meminfo.fifo
+  mv meminfo.fifo meminfo
+  life_guard --feed-memory "$PWD/meminfo" "$PWD/memory.started" > memory.feed.log 2>&1 &
+  feeder=$!
+  LIFE_HELPERS[$feeder]=$(proc_start_time "$feeder")
+  poll 30 test -s memory.started ||
+    { cat memory.feed.log; fail "the timer did not start its FIFO memory read"; }
+  wait "$feeder" || { cat memory.feed.log; fail "the FIFO memory feed failed"; }
+  unset "LIFE_HELPERS[$feeder]"
+  printf 'MemTotal:        8388608 kB\nAnonPages:            0 kB\n' > meminfo.next
+  mv meminfo.next meminfo
+  payload_before=$(cat memory.started)
+  earliest=$((payload_before + 6000))
+  printf 'beforePayloadMs=%s earliestCompletionMs=%s\n' "$payload_before" "$earliest" > memory.pending
+  touch go
+  collect "$client"; want_exit 0; expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  capture_life_origin
+  test_exp "$((LIFE_ORIGIN + 4000))" -lt "$earliest"
+  finish_life_observer
+  test_cmd jq -e --argjson earliest "$earliest" \
+    '.firstGoneAfterMs + 1 < $earliest' "$LIFE_OBSERVER_OUT"
+  if proc_alive "$pid" "$start"; then fail "the pending memory read extended the idle lifetime"; fi
+}
+
+case_idleSecondBuild() {
+  resident_on || return 0
+  local first second second_start pid start old_origin
+  idle_setup idleSecondBuild 3 0
+  GATES+=("$PWD/turnstile.open")
+  start_build "${IDLE_ENVS[@]}" -- turnstile
+  first=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  start_life_observer "$pid" "$start" "$first" 3000 4000 first
+  open_life_observer
+  touch turnstile.open
+  collect "$first"; want_exit 0; expect_resident "$first"
+  test_exp "$(builder_of "$first")" = "$pid"
+  capture_life_origin
+  old_origin=$LIFE_ORIGIN
+  cancel_life_observer
+  start_build "${IDLE_ENVS[@]}" -- turnstile
+  second=$RB_PID
+  second_start=$(proc_start_time "$second")
+  test_cmd poll 60 test -f turnstile.waiting
+  test_exp "$(active_builder)" = "$pid"
+  schedule_life_release "$PWD/turnstile.open"
+  test_cmd life_guard --alive-until "$pid" "$start" "$old_origin" 4001
+  test_cmd proc_alive "$second" "$second_start"
+  test_exp ! -e turnstile.open
+  start_life_observer "$pid" "$start" "$second" 3000 4000 second
+  open_life_observer
+  touch turnstile.open
+  collect "$second"; want_exit 0; expect_resident "$second"
+  test_exp "$(builder_of "$second")" = "$pid"
+  test_exp "$(rfield "$second" newProcess)" = false
+  capture_life_origin
+  test_exp "$LIFE_ORIGIN" -gt "$old_origin"
+  finish_life_observer
+}
+
+life_client_started() {
+  jq -e --argjson client "$1" --argjson builder "$2" \
+    'select(.phase == "start" and .clientPid == $client and .builderPid == $builder)' "$RLOG" >/dev/null
+}
+case_idleWaitingClient() {
+  resident_on || return 0
+  local next next_start old_origin
+  held_cleanup idleWaitingClient 3
+  GATES+=("$PWD/turnstile.open")
+  start_life_observer "$CLEANUP_PID" "$CLEANUP_START" "$CLEANUP_CLIENT" 3000 4000 first
+  open_life_observer
+  finish_cleanup_build
+  schedule_life_release "$PWD/keep.go" "$PWD/turnstile.open"
+  capture_life_origin
+  old_origin=$LIFE_ORIGIN
+  cancel_life_observer
+  start_build "${IDLE_ENVS[@]}" -- turnstile
+  next=$RB_PID
+  next_start=$(proc_start_time "$next")
+  test_cmd poll 10 life_client_started "$next" "$CLEANUP_PID"
+  test_exp ! -e turnstile.waiting
+  test_cmd life_guard --alive-until "$CLEANUP_PID" "$CLEANUP_START" "$old_origin" 4001
+  test_cmd proc_alive "$next" "$next_start"
+  test_exp ! -e turnstile.waiting
+  test_exp ! -e keep.go
+  touch keep.go
+  test_cmd poll 60 test -f turnstile.waiting
+  test_exp "$(active_builder)" = "$CLEANUP_PID"
+  test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
+  test_exp ! -e turnstile.open
+  start_life_observer "$CLEANUP_PID" "$CLEANUP_START" "$next" 3000 4000 second
+  open_life_observer
+  touch turnstile.open
+  collect "$next"; want_exit 0; expect_resident "$next"
+  test_exp "$(builder_of "$next")" = "$CLEANUP_PID"
+  test_exp "$(rfield "$next" newProcess)" = false
+  capture_life_origin
+  test_exp "$LIFE_ORIGIN" -gt "$old_origin"
+  finish_life_observer
+}
+
+case_idleDefault() {
+  local line displayed actual
+  echo 'case idleDefault'
+  env -u LAKE_RESIDENT_IDLE -u LAKE_RESIDENT_POD_MAX timeout 30 "$LAKE" resident config > "$WORK/default.config"
+  line=$(grep '^LAKE_RESIDENT_IDLE=' "$WORK/default.config")
+  [[ $line =~ ^LAKE_RESIDENT_IDLE=([0-9]+)\ \(default\)$ ]] ||
+    fail "the idle default lacks a numeric value or default source: $line"
+  displayed=${BASH_REMATCH[1]}
+  test_exp "$displayed" = 1799
+  actual=$(unset LAKE_RESIDENT_IDLE LAKE_RESIDENT_POD_MAX; life_guard --default-idle)
+  [[ $actual =~ ^[0-9]+$ ]] || fail "Settings.read printed '$actual', not idle seconds"
+  test_exp "$displayed" = "$actual"
+  grep -Fx 'LAKE_RESIDENT_POD_MAX=1 (default)' "$WORK/default.config"
+  test_cmd life_guard --idle-decision
+}
+
+case_idleSetting() {
+  enter idleSetting
+  if ! resident_on; then
+    build LAKE_RESIDENT_IDLE=2 -- P
+    want_exit 0
+    expect_resident "$RB_PID"
+    return
+  fi
+  LIFE_DECISIONS=$PWD/idle-decisions.jsonl
+  LAKE_RESIDENT_IDLE=2 timeout 30 "$LAKE" resident config > idle.config
+  grep -Fx 'LAKE_RESIDENT_IDLE=2 (environment)' idle.config
+  GATES+=("$PWD/turnstile.open")
+  start_build LAKE_RESIDENT_IDLE=2 LAKE_RESIDENT_IDLE_LOG="$LIFE_DECISIONS" -- turnstile
+  first=$RB_PID
+  test_cmd poll 60 test -f turnstile.waiting
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  test_cmd_fails life_guard --alive "$pid" "$((start + 1))" 20
+  test_cmd life_guard --alive "$pid" "$start" 2200
+  start_build LAKE_RESIDENT_IDLE=2 LAKE_RESIDENT_IDLE_LOG="$LIFE_DECISIONS" -- turnstile
+  second=$RB_PID second_out=$RB_OUT
+  second_start=$(proc_start_time "$second")
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$second_out"
+  touch turnstile.open
+  collect "$first"; want_exit 0; expect_resident "$first"
+  test_exp "$(builder_of "$first")" = "$pid"
+  test_cmd poll 60 test -f turnstile.waiting
+  test_cmd life_guard --alive "$pid" "$start" 2200
+  test_cmd proc_alive "$second" "$second_start"
+  start_life_observer "$pid" "$start" "$second" 2000 6000
+  open_life_observer
+  touch turnstile.open
+  collect "$second"; want_exit 0; expect_resident "$second"
+  test_exp "$(builder_of "$second")" = "$pid"
+  finish_life_observer
+}
+
+if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
+  case $RESIDENT_LIFE_CASES in
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient)
+      "case_$RESIDENT_LIFE_CASES" ;;
+    *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
+  esac
+  resident_end
+  exit 0
+fi
+
 # none + a high inherited fd, with no shell capable of closing it: start-failed.
 enter noShellHighFd
 exec 12> inherited-file
@@ -174,38 +525,14 @@ want_exit 0
 expect_local "$RB_PID" start-failed
 for pid in $(resident_pids); do wait_gone "$pid" 5; done
 
-# The idle default is 30 minutes, and the pod maximum is 1, independently of harness settings.
-# Reading config tests the default without a thirty-minute sleep.
-echo 'case idleDefault'
-env -u LAKE_RESIDENT_IDLE -u LAKE_RESIDENT_POD_MAX timeout 30 "$LAKE" resident config > "$WORK/default.config"
-grep -Fx 'LAKE_RESIDENT_IDLE=1800 (default)' "$WORK/default.config"
-grep -Fx 'LAKE_RESIDENT_POD_MAX=1 (default)' "$WORK/default.config"
+case_idleDefault
 
-# Even in the process-off run the setting's ordinary build must succeed and log reason off.
-enter idleSetting
-if ! resident_on; then
-  build LAKE_RESIDENT_IDLE=2 -- P
-  want_exit 0
-  expect_resident "$RB_PID"
-else
-  LAKE_RESIDENT_IDLE=2 timeout 30 "$LAKE" resident config > idle.config
-  grep -Fx 'LAKE_RESIDENT_IDLE=2 (environment)' idle.config
-  start_build LAKE_RESIDENT_IDLE=2 -- hold
-  client=$RB_PID
-  test_cmd poll 60 test -f started
-  pid=$(active_builder)
-  # More than the idle setting passes during a build; it must not count as idle time.
-  sleep 2.2
-  test_cmd kill -0 "$pid"
-  touch go
-  collect "$client"
-  want_exit 0
-  expect_resident "$client"
-  test_exp "$(builder_of "$client")" = "$pid"
-  sleep 1
-  test_cmd kill -0 "$pid"
-  wait_gone "$pid" 5
-fi
+case_idleSetting
+case_idleOrigin
+case_idleHeldKeep
+case_idleSlowRead
+case_idleSecondBuild
+case_idleWaitingClient
 
 if resident_on; then
   # none/starting/building + a second client: one process, one waiting line, serialized builds.

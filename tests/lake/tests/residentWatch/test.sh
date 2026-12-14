@@ -33,12 +33,12 @@
 # that its builds run in one process also where the key holds them: LAKE_RESIDENT_WATCH_HOLD_WALK=<file>[:<directory>]
 # holds the walk while <file> does not exist, before its first `inotify_add_watch`, or once it has watched and listed
 # <directory> (relative to the workspace's root), so that a directory made in the hold reaches the walk by its event
-# alone; LAKE_RESIDENT_WATCH_HOLD_CHECK=<file> holds the background check before its end;
-# LAKE_RESIDENT_WATCH_HOLD_NOTIFY=<file> holds the background task after the walk's publish, before it writes the record
-# under the process's status; LAKE_RESIDENT_WATCH_HOLD_RETIRED=<file> holds the walk after its first read of the events
-# of the watches that it removed (a setup's old watches); and LAKE_RESIDENT_WATCH_HOLD_KEEP=<point>:<file> holds the
-# keep at `modules`, `fill`, `links` or `publish`. A stop ends each of these holds. Each file lies in the case's
-# directory, which no watch covers.
+# alone; LAKE_RESIDENT_WATCH_HOLD_CHECK=<file> holds the background check before its end, and `nostop:<file>` keeps it
+# held after a stop; LAKE_RESIDENT_WATCH_HOLD_NOTIFY=<file> holds the background task after the walk's publish, before
+# it writes the record under the process's status; LAKE_RESIDENT_WATCH_HOLD_RETIRED=<file> holds the walk after its
+# first read of the events of the watches that it removed (a setup's old watches); and
+# LAKE_RESIDENT_WATCH_HOLD_KEEP=<point>:<file> holds the keep at `modules`, `fill`, `links` or `publish`. A stop ends
+# each of these holds but `nostop:`. Each file lies in the case's directory, which no watch covers.
 #
 # The shapes these cases read, which the watch writes:
 # - The watch log, one JSON object to a line. At each build's start, `{"kind": "classes", "units": [{"key", "classes":
@@ -82,7 +82,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
   hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
   buildDirLater cacheDirLater reload ancestorRetarget firstOffPath buildDuringWalk walkLockFree retiredDrain gapWindow
-  gapWindowQ walkEvents checkHeld exitAtNotify checkFailedFetch keepStopped checkNewest keepWaitOn linkedQueued
+  gapWindowQ walkEvents checkHeld idleDuringCheck exitAtNotify checkFailedFetch keepStopped checkNewest keepWaitOn linkedQueued
   editDuringBuild
   ownWrites ownWritesCache ownWritesCacheNoRestore checkKeepsCompiled stampsWritten hashKeptNoLink outputsFile rehash
   verbosityChange
@@ -172,6 +172,14 @@ watch_cleanup() {
   set +e
   if [ "$rc" != 0 ] && resident_on; then show_failed_build; fi
   if [ -n "${STAMPS_HOLD:-}" ]; then touch "$STAMPS_HOLD.go"; fi
+  if [ -n "${IDLE_OBSERVER_PID:-}" ]; then
+    resident_signal TERM "$IDLE_OBSERVER_PID" "$IDLE_OBSERVER_START"
+    wait "$IDLE_OBSERVER_PID" 2>/dev/null || true
+  fi
+  if [ -n "${IDLE_RELEASE_PID:-}" ]; then
+    resident_signal TERM "$IDLE_RELEASE_PID" "$IDLE_RELEASE_START"
+    wait "$IDLE_RELEASE_PID" 2>/dev/null || true
+  fi
   for p in "${!BGS[@]}"; do resident_signal KILL "$p" "${BGS[$p]}"; done
   # A held walk, check, notify or keep goes on, so that the process ends on the trap's SIGTERM
   if [ -n "${CASE_DIR:-}" ]; then
@@ -1789,6 +1797,111 @@ case_checkHeld() {
   against_fresh --
   lw on - -
   wreused W.A W.B Warn
+}
+
+watch_idle_guard() (
+  cd "$WORK"
+  exec "$LAKE" env lean --run "$RESIDENT_TEST_DIR/../residentLife/Guard.lean" "$@"
+)
+watch_idle_observer_ready() {
+  proc_alive "$IDLE_OBSERVER_PID" "$IDLE_OBSERVER_START" && [ -e "$CASE_DIR/observe.go.ready" ]
+}
+idle_check_new() {
+  local pid start
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  pid=$(builder_of "$RB_PID")
+  start=$(proc_start_time "$pid")
+  test_exp "$pid:$start" != "$1:$2"
+  test_cmd proc_alive "$pid" "$start"
+  cp "$(resident_record "$pid")" "$CASE_DIR/next.record"
+}
+idle_check_running() {
+  proc_alive "$1" "$2" && [ "$(watch_value)" = checking ]
+}
+case_idleDuringCheck() {
+  local client client_start pid start record gate out origin rc=0
+  enter targets
+  # `nostop:` keeps the check held through the exit's stop request: an exit that joined the check misses the bound
+  export LAKE_RESIDENT_IDLE=3 LAKE_RESIDENT_WATCH_HOLD_CHECK=nostop:$CASE_DIR/check.go \
+    LAKE_RESIDENT_IDLE_LOG=$CASE_DIR/idle-decisions.jsonl
+  if ! resident_on; then
+    against_fresh --
+    return
+  fi
+  LAKE=$(realpath "$(command -v "$LAKE")")
+  local_build --
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build -- hold
+  client=$RB_PID
+  client_start=$(proc_start_time "$client")
+  test_cmd poll 120 test -f "$CASE_DIR/held.started"
+  pid=$(jq -sr --argjson client "$client" \
+    '[.[] | select(.phase == "start" and .clientPid == $client)] | last | .builderPid' "$RLOG")
+  [[ $pid =~ ^[0-9]+$ ]] || fail "$CASE: no resident start line for held client $client"
+  start=$(proc_start_time "$pid")
+  BUILDER=$pid
+  record=$(resident_record "$pid")
+  gate=$CASE_DIR/observe.go
+  out=$CASE_DIR/idle.observations
+  (
+    cd "$WORK"
+    exec timeout 90 "$LAKE" env lean --run "$RESIDENT_TEST_DIR/../residentLife/Guard.lean" \
+      --observe "$pid" "$start" "$record" "$gate" "$LAKE_RESIDENT_IDLE_LOG" "$client" "$client_start" 3000 4000
+  ) > "$out" 2>&1 &
+  IDLE_OBSERVER_PID=$!
+  IDLE_OBSERVER_START=$(proc_start_time "$IDLE_OBSERVER_PID")
+  poll 60 watch_idle_observer_ready || { cat "$out"; fail "$CASE: the idle observer did not become ready"; }
+  touch "$gate"
+  test_cmd poll 5 test -s "$gate.started"
+  touch "$CASE_DIR/go"
+  collect "$client"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  (
+    sleeper=
+    trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null; fi; exit' TERM INT
+    sleep 20 & sleeper=$!
+    wait "$sleeper" || exit
+    touch "$CASE_DIR/check.go"
+  ) &
+  IDLE_RELEASE_PID=$!
+  IDLE_RELEASE_START=$(proc_start_time "$IDLE_RELEASE_PID")
+  if [ "$(rfield "$client" watch)" = unavailable ]; then
+    echo "SKIP: residentWatch $CASE: the watch is unavailable"
+    return
+  fi
+  WB_FIRST=0
+  wtable
+  test_cmd poll 2 idle_check_running "$pid" "$start"
+  poll 2 test -s "$gate.origin" || { cat "$out"; fail "$CASE: the build did not publish its origin"; }
+  origin=$(cat "$gate.origin")
+  test_exp ! -e "$CASE_DIR/check.go"
+  wait "$IDLE_OBSERVER_PID" || rc=$?
+  IDLE_OBSERVER_PID=
+  cat "$out"
+  [ "$rc" = 0 ] || fail "$CASE: the idle observer exited $rc"
+  watch_idle_guard --until "$origin" 4001 > "$CASE_DIR/check-held-through.ms"
+  test_exp ! -e "$CASE_DIR/check.go"
+  if [ -e "$record" ]; then
+    echo "$CASE: record remains after the identified process exited: $record"
+    cat "$record"
+    fail "$CASE: the idle exit left its record"
+  fi
+  test_exp ! -e "${record%.json}.lock"
+  test_exp ! -e "${record%.json}.exit"
+  test_exp ! -e "$(resident_secret "$(jq -r '.id' "$gate.record")")"
+  if proc_alive "$pid" "$start"; then fail "$CASE: the background check delayed idle exit"; fi
+  test_cmd jq -e -s \
+    'any(.[]; .kind == "check" and .step == "start") and
+     all(.[]; .kind != "check" or (.step != "end" and .step != "stopped"))' \
+    "$LAKE_RESIDENT_WATCH_LOG"
+  touch "$CASE_DIR/check.go"
+  put T/M.lean 'def m : Nat := 5\n'
+  against_fresh --first "idle_check_new $pid $start" --
+  want_exit 0
 }
 
 # Rule 10's background task held after the walk's publish, before its `notify`, which writes the record under the

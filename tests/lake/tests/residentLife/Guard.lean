@@ -1,7 +1,7 @@
 module
 
 import Lean
-import Lake.CLI.Resident.Key
+import Lake.CLI.Resident.Dir
 
 /-!
 LINUX-2856, `residentLife`'s `hashIdentity`: the guard of the resident process's SHA-256 of its Lake
@@ -17,6 +17,26 @@ of one decides its result. The guard and `fileId?` are looked up by name in an e
 Lake's modules again with their code: this file's own imports carry no code of Lake's functions that
 `lean --run` can call, and the lookup lets this script run before the guard exists. It prints one
 `FAIL:` line for each failed check and exits 1 where there is one.
+
+The `--clock` and `--alive` modes use `IO.monoMsNow`, the clock of the record's `idleSince`.
+`--observe` brackets reads with `IO.monoNanosNow`, which shares that clock's epoch; its millisecond
+intervals round outwards. Process reads check `/proc/<pid>/stat`'s start time and count zombies as gone.
+`--observe` starts before a held build is released, then saves the first new recorded origin,
+including during held cleanup. Its saved record survives removal of the process's record.
+The JSON line retains bracketed origin and process reads and the original client's return bracket;
+the latter is diagnostic only. A late or straddling gone interval does not pass.
+The full period rests on the process's own decision, which it appends to `LAKE_RESIDENT_IDLE_LOG`:
+the observer requires that decision's origin to be the recorded one, its period the configured one,
+and its time at or after origin + period + 1 ms and before the gone read. A live sample at the rounded
+expiration is only a reading: a correct process may exit exactly then.
+`--idle-decision` checks `idleDelayMs` itself at the full-period boundary for the short, legacy
+explicit and default periods.
+
+`--feed-memory` supplies one FIFO read, recording a time before its contents can reach the reader.
+Together with the configured read delay, this gives an earliest completion for that actual read.
+
+`--default-idle` reads `Settings.read` from the imported executable environment, so the config
+assertion compares the displayed default with the setting a resident process actually uses.
 -/
 
 public section
@@ -59,11 +79,261 @@ private def recorded (identity : Identity) (path : FilePath) : IO LakeBuildFile 
   let some id ← identity path | throw <| IO.userError s!"no file {path}"
   return {path := path.toString, id}
 
+private abbrev ReadSettings := BaseIO Settings
+
+private unsafe def evalSettingsUnsafe (env : Environment) : IO ReadSettings :=
+  IO.ofExcept <| env.evalConst ReadSettings {} `Lake.Resident.Settings.read (checkMeta := false)
+
+@[implemented_by evalSettingsUnsafe]
+private opaque evalSettings (env : Environment) : IO ReadSettings
+
+private def defaultIdle : IO Nat := do
+  let env ← importModules #[{ module := `Lake.CLI.Resident.Server }] {}
+  let read ← evalSettings env
+  return (← read).idleSecs
+
+private abbrev IdleDelay := Nat → Nat → Nat → Nat
+
+private unsafe def evalIdleDelayUnsafe (env : Environment) : IO IdleDelay :=
+  IO.ofExcept <| env.evalConst IdleDelay {} `Lake.Resident.idleDelayMs (checkMeta := false)
+
+@[implemented_by evalIdleDelayUnsafe]
+private opaque evalIdleDelay (env : Environment) : IO IdleDelay
+
+private def idleDecision : IO UInt32 := do
+  let env ← importModules #[{ module := `Lake.CLI.Resident.Server }] {}
+  let delay ← evalIdleDelay env
+  let fails ← IO.mkRef 0
+  -- A return just above 1000 ms has not had its whole period at 1000 + period.
+  let cases : Array (Nat × Nat × Nat × Nat) := #[
+    (1000, 3000, 1000, 3001), (1000, 3000, 3999, 2), (1000, 3000, 4000, 1),
+    (1000, 3000, 4001, 0), (1000, 3000, 4002, 0),
+    (1000, 2000, 2999, 2), (1000, 2000, 3000, 1), (1000, 2000, 3001, 0),
+    (1000, 1799000, 1800000, 1), (1000, 1799000, 1800001, 0)]
+  for (origin, period, now, expected) in cases do
+    let got := delay origin period now
+    check fails (got == expected)
+      s!"idleDelayMs {origin} {period} {now}: expected {expected}, got {got}"
+  let n ← fails.get
+  IO.println s!"resident idle decision: {n} failures"
+  return if n == 0 then 0 else 1
+
+private def natArg (text : String) : IO Nat := do
+  let some n := text.toNat? | throw <| IO.userError s!"not a natural number: {text}"
+  return n
+
+private def processAlive (pid startTime : Nat) : IO Bool := do
+  let path : FilePath := s!"/proc/{pid}/stat"
+  let text? ← try some <$> IO.FS.readFile path catch e =>
+    if ← path.pathExists then throw e else pure none
+  let some text := text? | return false
+  let fields := ((text.splitOn ") ").getLast!).splitOn " " |>.filter (!·.isEmpty)
+  let some state := fields[0]? | throw <| IO.userError s!"no process state in {path}: {text}"
+  let some actualStart := fields[19]?.bind String.toNat?
+    | throw <| IO.userError s!"no process start time in {path}: {text}"
+  return state != "Z" && actualStart == startTime
+
+private def observation (pid startTime origin notBefore deadline : Nat)
+    (lastLive firstGone : Option (Nat × Nat)) (extra : List (String × Json) := []) : IO Unit :=
+  IO.println <| Json.compress <| Json.mkObj ([
+    ("pid", toJson pid), ("startTime", toJson startTime), ("originMs", toJson origin),
+    ("notBeforeMs", toJson notBefore), ("deadlineMs", toJson deadline),
+    ("lastLiveBeforeMs", toJson (lastLive.map Prod.fst)),
+    ("lastLiveAfterMs", toJson (lastLive.map Prod.snd)),
+    ("firstGoneBeforeMs", toJson (firstGone.map Prod.fst)),
+    ("firstGoneAfterMs", toJson (firstGone.map Prod.snd))] ++ extra)
+
+private def aliveUntil (pid startTime origin ms : Nat) : IO UInt32 := do
+  let deadline := origin + ms
+  let mut lastLive := none
+  repeat
+    let before ← IO.monoMsNow
+    let alive ← processAlive pid startTime
+    let after ← IO.monoMsNow
+    unless alive do
+      observation pid startTime origin deadline deadline lastLive (some (before, after))
+      IO.println s!"FAIL: process {pid}/{startTime} disappeared before the live interval ended"
+      return 1
+    lastLive := some (before, after)
+    if before ≥ deadline then
+      observation pid startTime origin deadline deadline lastLive none
+      return 0
+    IO.sleep 10
+
+private def aliveFor (pid startTime ms : Nat) : IO UInt32 := do
+  aliveUntil pid startTime (← IO.monoMsNow) ms
+
+private def waitUntil (origin ms : Nat) : IO Nat := do
+  let deadline := origin + ms
+  repeat
+    let now ← IO.monoMsNow
+    if now ≥ deadline then return now
+    IO.sleep (min (deadline - now) 100).toUInt32
+
+private def recordedOrigin (pid startTime : Nat) (record : FilePath) :
+    IO (Option (Json × Nat)) := do
+  let text? ← try some <$> IO.FS.readFile record catch e =>
+    if ← record.pathExists then throw e else pure none
+  let some text := text? | return none
+  let json ← IO.ofExcept <| Json.parse text
+  let actualPid ← IO.ofExcept <| json.getObjValAs? Nat "pid"
+  let actualStart ← IO.ofExcept <| json.getObjValAs? Nat "startTime"
+  unless actualPid == pid && actualStart == startTime do
+    throw <| IO.userError s!"record {record} no longer identifies {pid}/{startTime}"
+  return some (json, ← IO.ofExcept <| json.getObjValAs? Nat "idleSince")
+
+private def millisInterval (p : Nat × Nat) : Nat × Nat :=
+  (p.1 / 1000000, (p.2 + 999999) / 1000000)
+
+/-- The one idle decision of `pid`/`startTime` in `log`; `none` where the log has none. -/
+private def idleDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option Json) := do
+  let text? ← try some <$> IO.FS.readFile log catch e =>
+    if ← log.pathExists then throw e else pure none
+  let some text := text? | return none
+  let mut found := none
+  for line in text.splitOn "\n" do
+    if line.isEmpty then continue
+    let json ← IO.ofExcept <| Json.parse line
+    if (json.getObjValAs? Nat "pid").toOption == some pid &&
+        (json.getObjValAs? Nat "startTime").toOption == some startTime then
+      if found.isSome then throw <| IO.userError s!"two idle decisions of {pid}/{startTime} in {log}"
+      found := some json
+  return found
+
+private def observeExit (pid startTime : Nat) (record gate decisionLog : FilePath)
+    (client clientStart minimum maximum : Nat) : IO UInt32 := do
+  unless minimum < maximum do throw <| IO.userError "observation requires minimum < maximum"
+  unless ← processAlive pid startTime do
+    throw <| IO.userError s!"process {pid}/{startTime} is not alive before observation"
+  let initialClientBefore ← IO.monoNanosNow
+  unless ← processAlive client clientStart do
+    throw <| IO.userError s!"client {client}/{clientStart} is not alive before observation"
+  let initialClientAfter ← IO.monoNanosNow
+  let some (_, previousOrigin) ← recordedOrigin pid startTime record
+    | throw <| IO.userError s!"no initial record {record}"
+  IO.FS.writeFile (gate.toString ++ ".ready") (toString previousOrigin)
+  let gateDeadline := (← IO.monoMsNow) + 60000
+  repeat
+    if ← gate.pathExists then break
+    unless ← processAlive pid startTime do
+      throw <| IO.userError s!"process {pid}/{startTime} disappeared before the observation gate"
+    if (← IO.monoMsNow) ≥ gateDeadline then
+      throw <| IO.userError s!"observation gate {gate} did not open"
+    IO.sleep 10
+  let started ← IO.monoMsNow
+  IO.FS.writeFile (gate.toString ++ ".started") (toString started)
+  let mut captured : Option (Nat × Nat × Nat) := none
+  let mut lastLive := none
+  let mut clientLastLive := some (initialClientBefore, initialClientAfter)
+  let mut clientFirstGone := none
+  repeat
+    if captured.isNone then
+      let recordBefore ← IO.monoNanosNow
+      let current ← recordedOrigin pid startTime record
+      let recordAfter ← IO.monoNanosNow
+      if let some (json, origin) := current then
+        if origin > previousOrigin then
+          unless origin ≥ started do
+            throw <| IO.userError s!"new origin {origin} precedes observer start {started}"
+          captured := some (origin, recordBefore, recordAfter)
+          IO.FS.writeFile (gate.toString ++ ".record") (Json.compress json)
+          IO.FS.writeFile (gate.toString ++ ".origin") (toString origin)
+    if clientFirstGone.isNone then
+      let before ← IO.monoNanosNow
+      let alive ← processAlive client clientStart
+      let after ← IO.monoNanosNow
+      if alive then clientLastLive := some (before, after)
+      else clientFirstGone := some (before, after)
+    let before ← IO.monoNanosNow
+    let alive ← processAlive pid startTime
+    let after ← IO.monoNanosNow
+    if alive then lastLive := some (before, after)
+    if let some (origin, originBefore, originAfter) := captured then
+      -- A floor-millisecond origin represents a time strictly below origin + 1 ms.
+      let notBefore := origin + 1 + minimum
+      let deadline := origin + maximum
+      let report (gone : Option (Nat × Nat)) (decision : Json := .null) :=
+        observation pid startTime origin notBefore deadline
+        (lastLive.map millisInterval) (gone.map millisInterval) [
+          ("observerStartedMs", toJson started), ("previousOriginMs", toJson previousOrigin),
+          ("originQuantumMs", toJson (1 : Nat)),
+          ("expirationMs", toJson (origin + minimum)),
+          ("roundedExpirationMs", toJson notBefore),
+          ("lowerWitnessConfirmed", toJson (lastLive.any (·.1 ≥ notBefore * 1000000))),
+          ("lowerWitnessConclusion", Json.str <|
+            if lastLive.any (·.1 ≥ notBefore * 1000000) then "confirmed"
+            else "inconclusive: premature exit cannot be excluded by sampling"),
+          ("notBeforeNs", toJson (notBefore * 1000000)),
+          ("deadlineNs", toJson (deadline * 1000000)),
+          ("originObservedBeforeMs", toJson (originBefore / 1000000)),
+          ("originObservedAfterMs", toJson ((originAfter + 999999) / 1000000)),
+          ("originObservedBeforeNs", toJson originBefore),
+          ("originObservedAfterNs", toJson originAfter),
+          ("lastLiveBeforeNs", toJson (lastLive.map Prod.fst)),
+          ("lastLiveAfterNs", toJson (lastLive.map Prod.snd)),
+          ("firstGoneBeforeNs", toJson (gone.map Prod.fst)),
+          ("firstGoneAfterNs", toJson (gone.map Prod.snd)),
+          ("clientPid", toJson client), ("clientStartTime", toJson clientStart),
+          ("clientLastLiveBeforeMs", toJson (clientLastLive.map fun p => (millisInterval p).1)),
+          ("clientLastLiveAfterMs", toJson (clientLastLive.map fun p => (millisInterval p).2)),
+          ("clientFirstGoneBeforeMs", toJson (clientFirstGone.map fun p => (millisInterval p).1)),
+          ("clientFirstGoneAfterMs", toJson (clientFirstGone.map fun p => (millisInterval p).2)),
+          ("clientLastLiveBeforeNs", toJson (clientLastLive.map Prod.fst)),
+          ("clientLastLiveAfterNs", toJson (clientLastLive.map Prod.snd)),
+          ("clientFirstGoneBeforeNs", toJson (clientFirstGone.map Prod.fst)),
+          ("clientFirstGoneAfterNs", toJson (clientFirstGone.map Prod.snd)),
+          ("decision", decision)]
+      if alive then
+        if before ≥ deadline * 1000000 then
+          report none
+          IO.println s!"FAIL: process {pid}/{startTime} is alive at its recorded origin + {maximum} ms"
+          return 1
+      else
+        let decision ← idleDecisionOf decisionLog pid startTime
+        report (some (before, after)) (decision.getD .null)
+        if after < (origin + minimum) * 1000000 then
+          IO.println s!"FAIL: process {pid}/{startTime} is gone before the earliest full-period boundary"
+          return 1
+        if after > deadline * 1000000 then
+          IO.println s!"INCONCLUSIVE: gone read is not wholly before origin + {maximum} ms"
+          return 1
+        unless clientFirstGone.isSome do
+          IO.println s!"FAIL: original client {client}/{clientStart} has not returned"
+          return 1
+        let some decision := decision
+          | IO.println s!"FAIL: process {pid}/{startTime} recorded no idle decision in {decisionLog}"
+            return 1
+        let decidedOrigin ← IO.ofExcept <| decision.getObjValAs? Nat "originMs"
+        let period ← IO.ofExcept <| decision.getObjValAs? Nat "periodMs"
+        let decided ← IO.ofExcept <| decision.getObjValAs? Nat "decidedAtMs"
+        if decidedOrigin != origin || period != minimum then
+          IO.println s!"FAIL: the idle decision counted {period} ms from {decidedOrigin}, not {minimum} ms from {origin}"
+          return 1
+        if decided < notBefore then
+          IO.println s!"FAIL: the process decided to exit at {decided} ms, before origin + {minimum} + 1 ms"
+          return 1
+        if decided * 1000000 > after then
+          IO.println s!"FAIL: the idle decision at {decided} ms follows the gone read"
+          return 1
+        return 0
+    else if !alive || after ≥ (started + 60000) * 1000000 then
+      throw <| IO.userError
+        s!"no new driver-return origin published for {pid}/{startTime}; previous={previousOrigin}"
+    IO.sleep 10
+
+private def feedMemory (fifo marker : FilePath) : IO UInt32 := do
+  let before ← IO.FS.withFile fifo .write fun handle => do
+    let before ← IO.monoMsNow
+    handle.putStr "MemTotal:        8388608 kB\nAnonPages:            0 kB\n"
+    handle.flush
+    return before
+  IO.FS.writeFile marker (toString before)
+  return 0
+
 end ResidentGuard
 
 open ResidentGuard in
-def main (args : List String) : IO UInt32 := do
-  let [file, digest] := args | throw <| IO.userError "usage: lean --run Guard.lean <file> <digest>"
+private def hashMain (file digest : String) : IO UInt32 := do
   let path : FilePath := file
   let env ← importModules #[{ module := `Lake.CLI.Resident.Server }] {}
   unless env.contains guardName do
@@ -102,5 +372,33 @@ def main (args : List String) : IO UInt32 := do
   let n ← fails.get
   IO.println s!"residentLife guard: {n} failures"
   return if n == 0 then 0 else 1
+
+open ResidentGuard in
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["--default-idle"] =>
+    IO.println (← defaultIdle)
+    return 0
+  | ["--idle-decision"] => idleDecision
+  | ["--clock"] =>
+    IO.println (← IO.monoMsNow)
+    return 0
+  | ["--alive", pid, startTime, ms] =>
+    aliveFor (← natArg pid) (← natArg startTime) (← natArg ms)
+  | ["--alive-until", pid, startTime, origin, ms] =>
+    aliveUntil (← natArg pid) (← natArg startTime) (← natArg origin) (← natArg ms)
+  | ["--until", origin, ms] =>
+    IO.println (← waitUntil (← natArg origin) (← natArg ms))
+    return 0
+  | ["--observe", pid, startTime, record, gate, decisionLog, client, clientStart, minimum, maximum] =>
+    observeExit (← natArg pid) (← natArg startTime) record gate decisionLog
+      (← natArg client) (← natArg clientStart) (← natArg minimum) (← natArg maximum)
+  | ["--feed-memory", fifo, marker] => feedMemory fifo marker
+  | [file, digest] => hashMain file digest
+  | _ => throw (IO.userError "usage: Guard.lean <file> <digest> | --default-idle | --idle-decision | --clock | \
+      --until <origin> <ms> | \
+      --alive <pid> <start> <ms> | --alive-until <pid> <start> <origin> <ms> | \
+      --observe <pid> <start> <record> <gate> <decision-log> <client> <client-start> <minimum-ms> <maximum-ms> | \
+      --feed-memory <fifo> <marker>")
 
 end
