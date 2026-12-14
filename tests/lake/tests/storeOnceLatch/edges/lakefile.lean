@@ -543,8 +543,18 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
       waitFor "finish-d"
     return ← e.mapM pure
   Job.async (prio := .dedicated) do
-    if v == "snapshotUnfinishedReordered" then waitFor "m-join-returned"
-    discard <| (pkg.facet `m).fetch
+    if v == "snapshotUnfinishedReordered" then
+      -- W's creation waits for this fetch, so M's join of W and W's snapshot edge to J are live when the
+      -- hit adds `L → M`, and the later-fetch check walks from W through J's token to L's record.
+      discard <| waitCounts pkg `w 1 1
+      try
+        discard <| (pkg.facet `m).fetch
+      catch pos =>
+        signal "d-fetched-m"
+        throw pos
+      event "D hit M during W's join"
+    else
+      discard <| (pkg.facet `m).fetch
     signal "d-fetched-m"
     waitFor "finish-d"
 
@@ -794,6 +804,7 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
       event s!"snapshot hit {if finished then "finished" else "unfinished"} J"
       signal "w-hit-snapshot"
       discard <| waitCounts pkg `w 1 1
+      if v == "snapshotUnfinishedReordered" then waitFor "d-fetched-m"
       return .pure ()
     discard <| (pkg.facet `k).fetch
     let job ← (pkg.facet `l).fetch
