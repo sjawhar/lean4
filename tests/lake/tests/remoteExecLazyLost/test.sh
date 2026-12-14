@@ -30,6 +30,22 @@ test_exp -f "$FAKE_CAS.dropped-${a%/*}"
 lazy_check by-digest "$W/lost-input.requests" "$W/run-repair" T.B T.A olean
 held_only "$W/run-repair" T.B
 
+# L-2 where the outputs stamp takes A (the artifact cache written and every artifact restored, A's outputs here from an
+# eager build): no job of this build runs or replays A, yet when the service has lost the olean of A that B's request
+# names by digest, A's record must remake it.
+(
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/stamp-lost-cas"
+  new_chain stamp-lost
+  tree="$W/stamp-lost"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build stamp-lost-seed "$tree" T.A
+  a=$(remote_digest "$tree" T.A olean)
+  FAKE_DROP_ONCE="$a" status_is 0 remote_build stamp-lost-read "$tree" T.B
+  test_cmd_eq 'stamp T.A' remote_results stamp-lost-read stamp
+  test_cmd_eq $'T.B\nT.A!\nT.B' module_runs stamp-lost-read
+  test_exp -f "$FAKE_CAS.dropped-${a%/*}"
+  lazy_check by-digest "$W/stamp-lost-read.requests" "$tree" T.B T.A olean
+)
+
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 fresh_chain no-build
 FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/T/A.olean FAKE_MATERIALIZE_FAIL_ONCE=1 \
