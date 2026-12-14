@@ -3,7 +3,7 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# R1/R2, R10/R11: both builds use the same cache settings, but no state is shared.
+# Both builds use the same cache settings, but no state is shared.
 check_pair() (
   local label=$1 cache=$2 restore=$3 mode=$4
   local remote="$W/$label-remote" local_tree="$W/$label-local" local_cache="$W/$label-local-cache"
@@ -21,7 +21,7 @@ check_pair() (
 )
 check_pair cold true true index
 
-# R4: a real Lean error is reported even though the failed action produced no pack.
+# A real Lean error is reported even though the failed action produced no pack.
 (
   tree="$W/broken"
   export LAKE_CACHE_DIR="$W/broken-cache" FAKE_CAS="$W/broken-cas"
@@ -39,7 +39,7 @@ check_pair cold true true index
   assert_no_records "$tree/$OUT/Bad"
 )
 
-# R5: no record files on disk and no change to the existing remote summary.
+# With the cutoff off, no record files on disk and no change to the existing remote summary.
 (
   tree="$W/off"
   export LAKE_USAGE_CUTOFF=0 LAKE_CACHE_DIR="$W/off-cache" FAKE_CAS="$W/off-cas"
@@ -55,7 +55,7 @@ check_pair cold true true index
     grep -A 1 '^lake: remote: ' "$W/off.out"
 )
 
-# R8: the fake materializes the real bytes but reports a wrong digest, so neither arm may certify B.
+# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B.
 for ext in olean usage; do (
   label="mismatch-$ext"
   tree="$W/$label"
@@ -81,7 +81,7 @@ for ext in olean usage; do (
   fi
 ); done
 
-# R9: a directory at the old pack path fails unlink even when the test runs as root.
+# A directory at the old pack path fails unlink even when the test runs as root.
 for mode in remove blocked; do (
   label="oom-$mode"
   tree="$W/$label"

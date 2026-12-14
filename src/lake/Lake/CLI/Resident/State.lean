@@ -75,6 +75,7 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.remoteReadProbeTask, .reset),
   (`Lake.remoteInvocationId, .reset),
   (`Lake.remoteDecisionRef, .reset),
+  (`Lake.remoteInlineSourcePathRef, .reset),
   (`Lake.remoteMismatchWarned, .reset),
   (`Lake.remoteEpochRef, counter),
   (`Lake.remoteProbeTimer, .kept "`shutdownRemote` stops the timer at the end of each build"),
@@ -346,6 +347,7 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.remoteInvocationId, .start false "a new invocation id of each build; the reuse writes the kept records again \
     with this build's id"),
   (`Lake.remoteDecisionRef, .start false "the remote decision, which each key that runs reads again"),
+  (`Lake.remoteInlineSourcePathRef, remoteState),
   (`Lake.remoteMismatchWarned, remoteState),
   (`Lake.remoteProbeAbandonedRef, remoteState),
   (`Lake.remoteDecisionReported, remoteState),
