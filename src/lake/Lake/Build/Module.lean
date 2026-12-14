@@ -1948,7 +1948,6 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
   -- The files have the local build's bytes, which `restoreArtifact` would replace only with a warning; the `.ltar` and
   -- the usage sidecars go too, as in a promotion
   mod.clearOutputArtifacts
-  mod.clearOutputHashes
   let arts ← mod.restoreAllArtifacts arts
   let descrs := if localHash?.isSome then arts.descrs.withoutRecords else arts.descrs
   writeBuildTrace mod.traceFile depTrace (toJson descrs) log
@@ -2588,7 +2587,6 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
     -- The trace goes first, so that no outputs that are not the ones it describes are ever next to it
     removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
-    mod.clearOutputHashes
     let restored? : Option ModuleOutputArtifacts ← id do
       try
         return some (← mod.restoreAllArtifacts cached)
@@ -2596,7 +2594,6 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
         let log ← takeLogFrom e
         logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}") s!"usage index: could not restore {name}:"
         mod.clearOutputArtifacts
-        mod.clearOutputHashes
         return none
     let some arts := restored? | return none
     let mismatches ← mod.outputMismatches presetup.isModule presetup.postponeCompile arts.descrs (sidecars := true)
@@ -2606,7 +2603,6 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
         if let some descr := descr? then
           discard <| checkUsageIndexEntry {descr, path := cache.artifactDir / descr.relPath, mtime := 0}
       mod.clearOutputArtifacts
-      mod.clearOutputHashes
       return none
     ModuleLine.checkKeptSource line? mod presetup
     writeFetchTrace mod.traceFile depTrace.hash
@@ -3193,7 +3189,6 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   if usage && inputs?.isNone && result.exitCode == 0 then
     removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
-  mod.clearOutputHashes
   -- Replay the compile's output and fail on a bad exit, as a local compile does.
   let out : IO.Process.Output := {
     exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
@@ -3623,7 +3618,6 @@ where
       -- The archive's outputs, and its trace, replace the module's: the `.hash` files of the old
       -- outputs go too, or they would describe the new ones (`fetchFileHash` trusts them)
       mod.clearOutputArtifacts
-      mod.clearOutputHashes
       removeFileIfExists mod.traceFile
       -- A cached archive whose digests match but which does not unpack is a cache miss: the
       -- module compiles, and this process does not restore that archive again. A hard link made
@@ -3676,7 +3670,6 @@ where
       -- whether they are kept: a mapping that names the archive alone does not
       if (← isKeptExcluded) && savedTrace.keptFrom?.isSome then
         mod.clearOutputArtifacts
-        mod.clearOutputHashes
         removeFileIfExists mod.traceFile
         return .incomplete .missing none
       -- The unpacked outputs are the module's, whether they restore here or the caller replays the
@@ -3773,7 +3766,6 @@ where
       which could not be restored"
     -- Whatever the restore left is not this module's previous build
     mod.clearOutputArtifacts
-    mod.clearOutputHashes
     removeFileIfExists mod.traceFile
     removeFileIfExists mod.ltarFile
     clearFileHash mod.ltarFile
@@ -4104,7 +4096,6 @@ where
   setAside : JobM (SavedTrace × Bool) := do
     unless (← getNoBuild) do
       mod.clearOutputArtifacts
-      mod.clearOutputHashes
       removeFileIfExists mod.traceFile
     return (.missing, true)
   cachedOutputs? (inputHash : Hash) : JobM (Option Json) := do
@@ -4268,7 +4259,6 @@ where
       clearFileHash file
     try mod.unpackLtar mod.ltarFile inputHash catch e =>
       mod.clearOutputArtifacts
-      mod.clearOutputHashes
       removeFileIfExists mod.traceFile
       throw e
     return true
