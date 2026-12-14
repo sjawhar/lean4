@@ -20,7 +20,20 @@ def gatePath (name : String) : IO FilePath := do
 def signal (name : String) : IO Unit := do
   IO.FS.writeFile (← gatePath name) ""
 
-def waitGate (name : String) : IO Unit := do
+-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
+-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
+-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
+-- would lease a new cell.
+def onDedicated (loop : IO α) : IO α := do
+  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
+  | .ok a => return a
+  | .error e => throw e
+
+def onDedicatedFetch (loop : FetchM α) : FetchM α :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
+
+def waitGate (name : String) : IO Unit := onDedicated do
   let path ← gatePath name
   let start ← IO.monoMsNow
   while !(← path.pathExists) do
@@ -43,7 +56,7 @@ def nextEvent (event : String) : IO Nat := do
 
 def recordEvent (event : String) : IO Unit := do discard <| nextEvent event
 
-def waitCounts (key : BuildKey) (joins : Nat) (ended := "") : FetchM Unit := do
+def waitCounts (key : BuildKey) (joins : Nat) (ended := "") : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
     let (made, joined, live) ← reservationCounts key
@@ -95,12 +108,14 @@ def installHook (key : BuildKey) (evict := false)
         if missKey == key then
           hookEvent "miss" key
           if drained?.isSome then
-            let start ← IO.monoMsNow
-            while (← readCounts).2.1 < 2 do
-              if (← IO.monoMsNow) - start ≥ 60000 then
-                hookLine s!"{name}: hook join latch timed out: {key} counts={← readCounts}"
-                break
-              IO.sleep 10
+            let joined ← EIO.toBaseIO <| onDedicated do
+              let start ← IO.monoMsNow
+              while (← readCounts).2.1 < 2 do
+                if (← IO.monoMsNow) - start ≥ 60000 then return false
+                IO.sleep 10
+              return true
+            unless joined matches .ok true do
+              hookLine s!"{name}: hook join latch timed out: {key} counts={← readCounts}"
     }
     return .ok () log
 
@@ -202,7 +217,7 @@ def k1Promise (pkg : Package) : FetchM (IO.Promise Unit) := do
   let job : Job (IO.Promise Unit) ← (pkg.facet `releaseK1).fetch
   job.await
 
-def waitPromise (ready : IO.Promise Unit) : IO Unit := do
+def waitPromise (ready : IO.Promise Unit) : IO Unit := onDedicated do
   let start ← IO.monoMsNow
   while !(← IO.hasFinished ready.result!) do
     if (← IO.monoMsNow) - start ≥ 60000 then
