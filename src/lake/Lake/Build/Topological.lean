@@ -112,8 +112,9 @@ future fetches. This is what `recFetchMemoize` below does.
 -/
 
 /--
-`recFetchAcyclic` augmented with a `MonadDStore` to
-memoize fetch results and thus avoid computing the same result twice.
+`recFetchAcyclic` augmented with a `MonadDStore` to memoize fetch results. It is generic in its monad,
+so its store's lookup and creation are `fetchOrCreateSequential`: it avoids computing the same result
+twice only where one thread uses the store.
 -/
 @[specialize] public def recFetchMemoize
   [BEq κ] [Monad m] [MonadCycle κ m] [MonadDStore κ β m]
