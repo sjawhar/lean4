@@ -169,6 +169,27 @@ public abbrev JobTask α := BaseIOTask (JobResult α)
 
 /-! ## Job -/
 
+/--
+The work that made a job's task, for the reservations of memoized keys: a snapshot hit of the job
+reaches the fetches that this work and its inputs made, and a task holds the work of its inputs.
+-/
+public inductive WorkToken where
+  /--
+  A task that a job constructor made in memoized work. `id` is unique in the process: a closed token
+  term could be shared, so identity is not by pointer. The task's record, the tokens it holds and
+  its live state are in the build's own registry, so a job kept past its build keeps none of them,
+  and a later build, whose registry lacks the id, takes no tracking from it.
+  -/
+  | task (id : Nat)
+  /-- A combinator's job, which runs no work of its own: it passes on the work of its inputs. -/
+  | combine (inputs : List WorkToken)
+
+/-- The token of a combinator's job over jobs with these tokens, where one of them has one. -/
+public def WorkToken.combine? (tokens : List (Option WorkToken)) : Option WorkToken :=
+  match tokens.filterMap id with
+  | [] => none
+  | inputs => some (.combine inputs)
+
 /-- A Lake job. -/
 public structure Job (α : Type u) where
   /-- The Lean `Task` object for the job. -/
@@ -182,6 +203,8 @@ public structure Job (α : Type u) where
   caption : String
   /-- Whether this job failing should cause the build to fail. -/
   optional : Bool := false
+  /-- The work that made the task, if a job constructor made it in memoized work. -/
+  token? : Option WorkToken := none
 
 public instance : Inhabited (Job α) := ⟨{task := default, caption := default, kind := .anonymous}⟩
 
