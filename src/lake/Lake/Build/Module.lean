@@ -2625,7 +2625,8 @@ def Module.withSavedKeptFrom (mod : Module) (arts : ModuleOutputArtifacts) : Job
 
 /--
 Unpacks `ltar` with the archive's trace. In service mode a checked shared-cache restore marks the trace
-`fromRemoteCache`; another archive gets `fromArchive`. Outside service mode, leantar's trace is unchanged.
+`fromRemoteCache`; another archive gets `fromArchive`. Outside service mode, leantar's trace is unchanged, except that
+it loses a `fromRemoteCache` mark that an archive packed outside Lake carried: no read of this build checked it.
 -/
 def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) (fromRemoteCache := false) : JobM Unit := do
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
@@ -2640,13 +2641,16 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) (from
   ]
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
-  unless (← getLakeEnv).remoteExec?.isSome do return
+  let service := (← getLakeEnv).remoteExec?.isSome
   -- Keep leantar's trace shape: readers outside Lake use the absence of `inputs` and `synthetic`.
   -- A trace that is no JSON object is left for its reader to report.
   if let .ok contents ← (IO.FS.readFile self.traceFile).toBaseIO then
-    if let .ok trace@(.obj _) := Json.parse contents then
-      let key := if fromRemoteCache then "fromRemoteCache" else "fromArchive"
-      IO.FS.writeFile self.traceFile (trace.setObjVal! key true).pretty
+    if let .ok trace@(.obj kvs) := Json.parse contents then
+      if service then
+        let key := if fromRemoteCache then "fromRemoteCache" else "fromArchive"
+        IO.FS.writeFile self.traceFile (trace.setObjVal! key true).pretty
+      else if (trace.getObjVal? "fromRemoteCache").isOk then
+        IO.FS.writeFile self.traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
 
 /--
 The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build
@@ -4537,19 +4541,27 @@ where
     let some (hit : CacheHit ModuleOutputs) ←
       getArtifacts? inputHash savedTrace mod.pkg mod.name.toString (some presetup.srcHash) remoteRead
       | return .incomplete savedTrace none
-    if (← mod.recordRejected hit.remote?) then return .incomplete savedTrace none
+    let readShared := remoteRead && (← getLakeEnv).remoteCache?.isSome
+    -- This tree's rejection of a local mapping's record leaves the shared cache's entry of the input to try (L4).
+    let rejected ← mod.recordRejected hit.remote?
+    if rejected && (hit.fromRemoteCache || hit.fromRemoteRestore || !readShared) then
+      return .incomplete savedTrace none
     let archive := hit.arts matches .ltar ..
     let hit? : Option (CacheHit ModuleOutputs) ← do
       if hit.fromRemoteCache || hit.fromRemoteRestore then
         pure (some hit)
       else
         let usage ← usageCutoffEnabled
-        let refused ← needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive || usage)
-        let readShared := remoteRead && (← getLakeEnv).remoteCache?.isSome
+        let refused ← if rejected then pure true else
+          needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive || usage)
         if !refused then
           pure (some hit)
         else if readShared then
-          getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash) (localRead := false)
+          let shared? ← getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash)
+            (localRead := false)
+          match shared? with
+          | some shared => if (← mod.recordRejected shared.remote?) then pure none else pure (some shared)
+          | none => pure none
         else
           pure none
     let some hit := hit? | return .incomplete savedTrace none

@@ -19,6 +19,11 @@
   restore_check.py corrupt MAPPING FIELD             corrupts the shared cache's mapping file MAPPING in FIELD
                                                      (srcHash, target, inputHash or sha256)
   restore_check.py mark TRACE                        the trace has the shared-cache mark and no service record
+  restore_check.py unmarked TRACE                    the trace has neither mark and no service record
+  restore_check.py retire TRACE CACHE                rejects the service record of the trace TRACE, which the Lake
+                                                     cache CACHE's mapping of the trace's input also holds, as
+                                                     `Module.retireRecord` does: writes the rejection's marker
+                                                     beside TRACE and removes TRACE
   restore_check.py shared-reads LOG INPUT COUNT      exactly COUNT GETs of INPUT's mapping, or at most one when
                                                      COUNT is at-most-one
   restore_check.py natives TREE                      each native artifact in TREE (a `.c.o.export`, `.c.o.noexport`
@@ -178,6 +183,26 @@ def mark(trace):
     assert data.get('fromRemoteCache') is True, f'{trace}: no shared-cache mark'
     assert 'remote' not in data, f'{trace}: has a service record'
     assert 'fromArchive' not in data, f'{trace}: has the archive mark'
+
+
+def unmarked(trace):
+    data = json.loads(Path(trace).read_text())
+    assert 'fromRemoteCache' not in data, f'{trace}: has the shared-cache mark'
+    assert 'fromArchive' not in data, f'{trace}: has the archive mark'
+    assert 'remote' not in data, f'{trace}: has a service record'
+
+
+def retire(trace, cache):
+    data = json.loads(Path(trace).read_text())
+    record = data['remote']
+    mapping, = (Path(cache) / 'outputs').rglob(f'{data["depHash"]}.json')
+    assert json.loads(mapping.read_text()).get('remote') == record, f'{mapping}: holds another record than {trace}'
+    # `Module.rejectedRecordFile`: the SHA-256 of the record's JSON, compact with sorted keys as Lean writes it
+    key = hashlib.sha256(json.dumps(record, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+    marker = Path(f'{trace}.remote-rejected-{key}')
+    marker.touch()
+    Path(trace).unlink()
+    print(marker, 'rejects the record of', mapping)
 
 
 def file_digest(path):
@@ -368,6 +393,10 @@ def main():
         corrupt(*args)
     elif command == 'mark':
         mark(*args)
+    elif command == 'unmarked':
+        unmarked(*args)
+    elif command == 'retire':
+        retire(*args)
     elif command == 'shared-reads':
         shared_reads(*args)
     elif command == 'natives':

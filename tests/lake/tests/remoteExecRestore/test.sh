@@ -40,6 +40,8 @@ LEAN
     > "$1/T/B.lean"
 }
 
+lazy_check() { PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$HERE/../remoteExec/lazy_check.py" "$@"; }
+
 for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
@@ -215,4 +217,59 @@ assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromR
     test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/env-base-$s.jsonl" \
       --expect 'T.A:kind=lean,result=executed,exitCode=0' --expect 'T.B:kind=lean,result=executed,exitCode=1'
   fi
+
+  # (8) Case (1) with lazy outputs (`LAKE_REMOTE_EXEC_LAZY=1`, which pods set): the one module compile is B's (its
+  # held outputs' hashes are another `run`, `LakeHash`), which takes A's restored files by path, as A has no service
+  # record that could name them by digest, and B's outputs that nothing here reads stay on the service: all of them,
+  # or with the cutoff on all but the `.olean` (`lazy_check.py cutoff`).
+  make_chain "$W/lazy-$s"
+  : > "$SERVER_LOG"
+  LAKE_REMOTE_EXEC_LAZY=1 restore_build "lazy-$s" "lazy-$s" "$W/lazy-$s" T.B
+  line_result "lazy-$s" T.A bucket
+  test_cmd_eq T.B lazy_check runs "$W/lazy-$s.requests" LeanModule
+  restore_check untouched "$W/lazy-$s.requests" "$W/lazy-$s" T.A
+  restore_check by-path "$W/lazy-$s.requests" T.B "$W/lazy-$s" "$W/push-$s" T.A
+  restore_check mark "$W/lazy-$s/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
+  "$PYTHON" "$RESTORE_CHECK" messages "$W/lazy-$s.out" > "$W/lazy-$s.messages"
+  test_cmd diff "$W/restore-$s.messages" "$W/lazy-$s.messages"
+  if [ "$cutoff" = 1 ]; then fetched=olean; else fetched=; fi
+  test_cmd lazy_check held "$W/lazy-$s" T.B $fetched
+
+  # (9) A Lake cache mapping of A's input whose service record this tree rejected (`Module.retireRecord`: a marker
+  # beside the trace, which it removes) hides nothing: the shared cache's entry of the same input restores A, and the
+  # service gets no request for it.
+  tree="$W/rejected-$s"
+  make_chain "$tree"
+  LAKE_CACHE_DIR="$W/rejected-$s.cache" FAKE_CAS="$W/rejected-$s.cas" remote_build "rejected-fill-$s" "$tree" T.A
+  test_cmd_eq T.A run_targets "rejected-fill-$s"
+  test_exp "$(dep_hash "$tree/$OUT/A.trace")" = "$a_hash"
+  restore_check retire "$tree/$OUT/A.trace" "$W/rejected-$s.cache"
+  : > "$SERVER_LOG"
+  restore_build "rejected-$s" "rejected-$s" "$tree" T.B
+  line_result "rejected-$s" T.A bucket
+  test_cmd_eq T.B run_targets "rejected-$s"
+  restore_check untouched "$W/rejected-$s.requests" "$tree" T.A
+  restore_check mark "$tree/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
+
+  # (10) An unpack outside service mode of an archive whose trace has the shared-cache mark removes the mark, as no
+  # read of that build checked a restore. Lake's own pack drops the key, so the archive is the shared cache's of A with
+  # the mark added (`mark_archive.py`), the one mapping of a Lake cache under A's input. A service-mode build there,
+  # without LAKE_REMOTE_CACHE, then takes A as a module with neither mark nor record: with the cutoff off it promotes
+  # A for B's request, and with the cutoff on it sends A to the service.
+  cache="$W/marked-$s.cache"
+  mkdir -p "$cache/artifacts" "$cache/outputs/cutoff"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" "$(mapping_of "$W/push-$s" T.A)" "$W/marked-$s.ltar"
+  ltar_hash=$(LEAN_PATH="$LAKE_REMOTE_EXEC_SYSROOT/lib/lean" "$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" \
+    --run "$HERE/../remoteCachePush/HashFile.lean" "$W/marked-$s.ltar")
+  test_cmd mv "$W/marked-$s.ltar" "$cache/artifacts/$ltar_hash.ltar"
+  printf '"%s.ltar"\n' "$ltar_hash" > "$cache/outputs/cutoff/$a_hash.json"
+  tree="$W/marked-$s"
+  make_chain "$tree"
+  LAKE_CACHE_DIR="$cache" build_at "marked-unpack-$s" "$tree" T.A
+  match_text 'Unpacked T.A' "$W/marked-unpack-$s.out"
+  restore_check unmarked "$tree/$OUT/A.trace"
+  LAKE_CACHE_DIR="$cache" FAKE_CAS="$W/marked-$s.cas" remote_build "marked-$s" "$tree" T.B
+  test_cmd_eq $'T.A\nT.B' run_targets "marked-$s"
 done
