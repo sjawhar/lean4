@@ -546,7 +546,19 @@ def usesSnapshot (found : Found κ σ) : Bool :=
     | some (.snapshot _) => true
     | _ => false
 
-/-- Closing at the joined key can omit the owner's stack segment, but its live key still counts. -/
+/--
+A non-root join's cycle must pass one of its links, so its pinned joined key alone closes nothing; a
+root join has no link, and a cycle through it closes at its joined key.
+-/
+def closers (table : Table κ σ) (j : Join κ) (stack : List κ) : List κ :=
+  match j.owner?, table.records[j.target]? with
+  | some _, some joined => stack.filter (· != joined.key)
+  | _, _ => stack
+
+/--
+A non-root join's cycle closes past its joined key, through a stack link or through a holder key
+whose chain of holds ends at the joining task in the owner's work, so the owner's live key is on it.
+-/
 def cycleKeys (table : Table κ σ) (j : Join κ) (stack : List κ) (path : List RecId) (closing : κ) :
     List κ :=
   let forward := path.filterMap fun r => table.records[r]?.map (·.key)
@@ -561,7 +573,8 @@ partial def joinLoop [Monad m] (R : Readers m κ σ) (j : Join κ)
     (p : Progress κ σ) (blocked : Std.HashSet Nat) : m (Progress κ σ × Option (List κ)) := do
   let p ← pruneJoins R.joinLife p
   let (stack, pinned) ← joinStack R p.table j false
-  let some found ← findFrom R p.table blocked stack true none [{record := j.target}]
+  let closeAt := closers p.table j stack
+  let some found ← findFrom R p.table blocked closeAt true none [{record := j.target}]
     | return (p, none)
   let some closing := found.closing? | return (p, none)
   let (retiredProgress, retired) ← retireEnded R p (found.path ++ closingRecords p.table pinned closing)
@@ -587,6 +600,7 @@ def closingFrom [Monad m] (R : Readers m κ σ)
 def findCycle [Monad m] (R : Readers m κ σ)
     (table : Table κ σ) (blocked : Std.HashSet Nat) (j : Join κ) (stack : List κ) (life : JoinLife)
     (newEdge? : Option (RecId × Target κ σ)) : m (Option (Found κ σ)) := do
+  let stack := closers table j stack
   let allowSnapshots := life == .live
   match newEdge? with
   | none => findFrom R table blocked stack allowSnapshots none [{record := j.target}]
