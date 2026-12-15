@@ -209,7 +209,7 @@ def download_ci_artifact(sha: str, quiet: bool = False):
         # Note: Query parameters must be in the URL for GET requests
         result = subprocess.run(
             ['gh', 'api', f'repos/{LEAN4_REPO}/actions/runs?head_sha={sha}&per_page=100',
-             '--jq', r'.workflow_runs[] | select(.name == "CI") | "\(.id) \(.conclusion // "null")"'],
+             '--jq', r'.workflow_runs[] | select(.path == ".github/workflows/ci.yml") | "\(.id) \(.conclusion // "null")"'],
             capture_output=True,
             text=True,
             timeout=30
