@@ -1,4 +1,7 @@
 name: CI
+# `legion gh` finds a dispatch's run by the request_id in its title after a lost answer; every
+# other run keeps GitHub's own title.
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 on:
   push:
     branches:
@@ -24,6 +27,11 @@ on:
         required: false
         default: ""
         type: string
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
 
 concurrency:
   # A dispatch with `release_tag` has a group of its own, so that it and a nightly re-release dispatch on the same ref
