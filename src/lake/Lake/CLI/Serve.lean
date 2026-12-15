@@ -85,6 +85,19 @@ where
       panic! s!"Failed to print `setup-file` error: {e}\nOriginal error:\n{msg}"
 
 /--
+The environment of the Lean server that `lake serve` starts for `ws`. If the root package sets
+`serverLake`, the server's `LAKE` is that program and its `LEAN_PATH` holds none of the workspace's
+build directories.
+-/
+def serverEnvVars (ws : Workspace) : Array (String × Option String) :=
+  match ws.root.serverLake? with
+  | none => ws.augmentedEnvVars
+  | some lake => ws.augmentedEnvVars.map fun
+    | ("LAKE", _) => ("LAKE", some (ws.root.dir / lake).toString)
+    | ("LEAN_PATH", _) => ("LEAN_PATH", some ws.lakeEnv.leanPath.toString)
+    | var => var
+
+/--
 Start the Lean LSP for the `Workspace` loaded from `config`
 with the given additional `args`.
 -/
@@ -93,7 +106,7 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     let (ws?, log) ← (loadWorkspace config).captureLog
     log.replay (logger := MonadLog.stderr)
     if let some ws := ws? then
-      pure (ws.augmentedEnvVars, ws.root.moreGlobalServerArgs)
+      pure (serverEnvVars ws, ws.root.moreGlobalServerArgs)
     else
       IO.eprintln "warning: package configuration has errors, falling back to plain `lean --server`"
       pure (config.lakeEnv.baseVars.push (invalidConfigEnvVar, log.toString), #[])

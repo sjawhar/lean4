@@ -35,3 +35,31 @@ MSGS="$INIT_REQ$INITD_NOT$OPEN_REQ"
 grep -q "Failed to configure the Lake workspace" <(set +e; (echo -n "$MSGS" && $TAIL --pid=$$ -f /dev/null) | timeout 30s $LAKE serve | tee serve.log)
 
 echo "Test passed"
+
+# ---
+# Test that the root package's `serverLake` is the server's `LAKE`, and that
+# the server's `LEAN_PATH` then holds no build directory of the workspace
+# ---
+
+echo "# TEST serverLake"
+rm -f lakefile.lean
+cat > lakefile.toml <<'EOF'
+name = "test"
+serverLake = "fake-lake.sh"
+EOF
+cat > fake-lake.sh <<'EOF'
+#!/usr/bin/env bash
+echo "$* LEAN_PATH=$LEAN_PATH" > fake-lake.log
+echo "fake-lake ran" >&2
+exit 1
+EOF
+chmod +x fake-lake.sh
+grep -q "fake-lake ran" <(set +e; (echo -n "$MSGS" && $TAIL --pid=$$ -f /dev/null) | timeout 30s $LAKE serve | tee serve.log)
+grep -q '^setup-file .* LEAN_PATH=' fake-lake.log
+# The control: `lake env` (the server's environment without `serverLake`) has the build directory.
+$LAKE env printenv LEAN_PATH | grep -q '\.lake/build/lib/lean'
+if grep -q '\.lake/build/lib/lean' fake-lake.log; then
+  echo "The server's LEAN_PATH holds the workspace's build directory:"; cat fake-lake.log; exit 1
+fi
+
+echo "Test passed"
