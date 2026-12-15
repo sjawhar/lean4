@@ -49,6 +49,15 @@ public configuration PackageConfig (p : Name) (n : Name) extends WorkspaceConfig
   moreGlobalServerArgs, moreServerArgs : Array String := #[]
 
   /--
+  The program that the Lean language server launched by `lake serve` runs in place of Lake to
+  set up each file it opens (its `LAKE`, which it calls as `setup-file`), relative to the
+  package's directory. It lets another build system provide the artifacts of a file's imports.
+  The server's `LEAN_PATH` then holds no build directory of the workspace: that program provides
+  each import. Only the root package's setting applies. Defaults to `none` (Lake itself).
+  -/
+  serverLake, serverLake? : Option FilePath := none
+
+  /--
   The directory containing the package's Lean source files.
   Defaults to the package's directory.
 

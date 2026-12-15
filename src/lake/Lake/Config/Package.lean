@@ -284,6 +284,10 @@ public def id? (self : Package) : Option PkgId :=
 @[inline] public def moreGlobalServerArgs (self : Package) : Array String :=
   self.config.moreGlobalServerArgs
 
+/-- The package's `serverLake`/`serverLake?` configuration. -/
+@[inline] public def serverLake? (self : Package) : Option FilePath :=
+  self.config.serverLake
+
 /-- The package's `moreServerOptions` configuration appended to its `leanOptions` configuration. -/
 @[inline] public def moreServerOptions (self : Package) : LeanOptions :=
   LeanOptions.ofArray self.config.leanOptions ++ self.config.moreServerOptions
