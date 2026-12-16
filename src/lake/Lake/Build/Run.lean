@@ -629,6 +629,7 @@ def finalizeBuild
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
+    for l in ← phaseReport do print! mctx.out s!"{l}\n"
     flush mctx.out
   -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
   -- (e.g. `lake exe` runs).

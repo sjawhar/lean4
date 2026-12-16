@@ -96,6 +96,23 @@ def mkRemoteInvocationId : IO String := do
     i := i + 1
   return s
 
+/-- INFRA-898 measurement only: the count and summed wall nanoseconds of each timed phase (`timePhase`). -/
+builtin_initialize phaseTimes : Std.Mutex (Std.HashMap String (Nat × Nat)) ← Std.Mutex.new {}
+
+/-- INFRA-898 measurement only: runs `act`, adding its wall time to phase `name` (`phaseTimes`). -/
+public def timePhase (name : String) (act : JobM α) : JobM α := do
+  let t0 ← IO.monoNanosNow
+  try act finally
+    let dt := (← IO.monoNanosNow) - t0
+    phaseTimes.atomically (modify fun h => h.insert name (match h[name]? with
+      | some (n, t) => (n + 1, t + dt)
+      | none => (1, dt)))
+
+/-- INFRA-898 measurement only: one line for each phase of `phaseTimes`. -/
+public def phaseReport : BaseIO (Array String) :=
+  phaseTimes.atomically do
+    return (← get).toArray.qsort (·.1 < ·.1) |>.map fun (k, n, t) => s!"lake: phase {k}: {n} calls, {t / 1000000} ms"
+
 /-- A fresh invocation id for this Lake process (contract C5.1, `hello.invocationId`). -/
 builtin_initialize remoteInvocationId : String ← mkRemoteInvocationId
 

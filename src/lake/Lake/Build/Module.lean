@@ -3311,7 +3311,7 @@ def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     (requireRecord := false) (line? : Option ModuleLine := none)
     (replay? : Option (RemoteExec.Record → BlobReplay) := none) :
     JobM (SkipOrBuildResult α) := do
-  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile replay?
+  let result ← timePhase "decision" <| mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile replay?
   if ← mod.usageIndexApplies presetup then ModuleUsage.releaseThreadMemory
   return result
 
@@ -3675,7 +3675,7 @@ partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s 
     (byPath : Array RemoteExec.Digest := #[]) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent byPath
+  | .ok head => timePhase "req.total" <| mod.remoteRunRequest presetup head s usage source? setup? concurrent byPath
   | .error e => return .error e
 
 /--
@@ -3883,8 +3883,8 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     let byPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
     -- An exact replay needs no usage key for the retried outputs, and its inputs must start no build.
     let inputs? ← if ← getNoBuild then pure none else do
-      fetchImportOutputs serviceArts (readUsage := true) (digestOnly := true)
-      let (modsys, untrusted?) ← usekeyBefore serviceArts
+      timePhase "req.fetchImports" <| fetchImportOutputs serviceArts (readUsage := true) (digestOnly := true)
+      let (modsys, untrusted?) ← timePhase "req.usekeyBefore" <| usekeyBefore serviceArts
       pure (some {importArts := serviceArts, modsys, untrusted?})
     source.state.set (.inline (some byPath) inputs?)
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
@@ -4158,7 +4158,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           remoteUnavailable s outcome attempt pos (← remoteEpoch)
             s!"the build service did not answer while fetching cutoff inputs for {mod.name}"
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
-      match ← mod.heldOutputHashes s record usage inputHash savedTrace with
+      match ← timePhase "held.hashes" <| mod.heldOutputHashes s record usage inputHash savedTrace with
       | .ok held? => pure held?
       | .error e => e.leave s outcome attempt pos
     else pure none
@@ -4172,7 +4172,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     outcome.set (run.asError "source-changed")
     mod.checkSourceUnchanged presetup
     outcome.set (run.asError "materialize")
-    let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes (verifyBlobs := s.cfg.lazy)
+    let (arts, depTrace) ← timePhase "finish" <| mod.finishRemoteArtifacts presetup s record usage inputs? hashes (verifyBlobs := s.cfg.lazy)
     let arts ← if !(s.cfg.lazy && arts.untraced) then pure arts else do
       -- No saved trace will name the record, so a later command could not fetch the held outputs.
       unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
@@ -4319,7 +4319,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let localHash? := if usage then some presetup.localTrace.hash else none
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
     let some b ← retryWhileUnavailable s line.outcome fun attempt =>
-        buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace)
+        buildAction depTrace mod.traceFile (timePhase "buildRemote" <| mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (saveTrace := fun b => !b.arts.untraced)
       | do
@@ -4873,7 +4873,7 @@ where
         if let some record := savedTrace.remote? then
           mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
         return .done arts
-    if let some arts ← mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
+    if let some arts ← timePhase "fetchRemote" <| mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
         (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) then
       return .done arts
     let result ← fallbackResult
