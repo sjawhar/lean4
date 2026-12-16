@@ -557,10 +557,10 @@ public def Workspace.updateAndMaterialize
 : LoggerIO Workspace := do
   -- The update removes, copies again or renames package directories that a build uses, so it holds their build locks;
   -- the hooks run after, since one can build (`withBuildLock`)
-  let pkgLakeDirs ← try
-      (← ws.pkgsDir.readDir).filterMapM fun e => do
-        return if (← e.path.isDir) then some (e.path / defaultLakeDir) else none
-    catch _ => pure #[]
+  let pkgLakeDirs ← match ← ws.pkgsDir.readDir.toBaseIO with
+    | .ok entries => entries.filterMapM fun e => do
+      return if (← e.path.isDir) then some (e.path / defaultLakeDir) else none
+    | .error _ => pure #[]
   let ws ← withPackageLocks (#[ws.root.lakeDir] ++ pkgLakeDirs) do
     let (ws, entries) ← ws.updateAndMaterializeCore toUpdate leanOpts updateToolchain
     ws.writeManifest entries

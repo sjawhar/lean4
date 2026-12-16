@@ -134,6 +134,8 @@ def ancestorHolds (lockFile : FilePath) (pid : UInt32) : IO IO.Error := do
 for a moment, so this waits for it a little, and leaves the file as it is if a prober stays. -/
 def nameHolder (lockFile : FilePath) : IO (Option IO.FS.Handle) := do
   try
+    -- Created if missing, then opened without truncating it: a prober may be reading it
+    discard <| IO.FS.Handle.mk (holderFile lockFile) .append
     let hh ← IO.FS.Handle.mk (holderFile lockFile) .readWrite
     let mut locked := false
     for _ in [0:100] do
