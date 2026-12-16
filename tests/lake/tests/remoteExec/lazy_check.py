@@ -18,24 +18,8 @@ def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def plain_remote(remote):
-    """A service record without the outputs' usage-cutoff file digests, which a lazy build adds and an eager one does
-    not: the service's own record."""
-    if not remote:
-        return remote
-    outputs = {ext: {k: v for k, v in out.items() if k != 'fileDigest'} for ext, out in remote['outputs'].items()}
-    return dict(remote, outputs=outputs)
-
-
-def raw_trace(tree, module):
-    return read_json(stem(Path(tree), module).with_suffix('.trace'))
-
-
 def trace(tree, module):
-    saved = raw_trace(tree, module)
-    if 'remote' in saved:
-        saved['remote'] = plain_remote(saved['remote'])
-    return saved
+    return read_json(stem(Path(tree), module).with_suffix('.trace'))
 
 
 def local_path(tree, module, ext):
@@ -264,8 +248,7 @@ def mappings(seed, tree, seed_cache, cache, *modules):
         assert eager_trace['depHash'] == lazy_trace['depHash'], (mod, eager_trace, lazy_trace)
         name = f"{lazy_trace['depHash']}.json"
         ref, actual = (read_json(Path(d) / 'outputs/cutoff' / name) for d in (seed_cache, cache))
-        assert ref['data'] == actual['data'], (mod, ref, actual)
-        assert plain_remote(ref['remote']) == plain_remote(actual['remote']) == lazy_trace['remote'], (mod, ref, actual)
+        assert ref['data'] == actual['data'] and ref['remote'] == actual['remote'] == lazy_trace['remote'], (mod, ref, actual)
         for descr in actual['data'].values():
             if isinstance(descr, str) and not descr.endswith('.usepack'):
                 assert not (Path(cache) / 'artifacts' / descr).exists(), (mod, descr)
@@ -292,19 +275,17 @@ def saved_artifacts(cache, tree, *specs):
 
 def cutoff(tree, parts, *modules):
     """With the usage cutoff on, a lazy result holds every output but its `.usage` and `.resolved`, which Lake fetched and
-    packed, and its record holds each held output's usage-cutoff file digest, which a cutoff read takes for the file."""
+    packed; its trace keeps the service's record as an eager build writes it."""
     for mod in modules:
-        rec = raw_trace(tree, mod)['remote']['outputs']
+        rec = trace(tree, mod)['remote']['outputs']
         assert {'olean', 'usage', 'resolved'} <= rec.keys(), (mod, rec)
         for ext, out in rec.items():
+            assert set(out) == {'digest', 'executable'}, (mod, ext, out)
             path = local_path(tree, mod, ext)
             assert not path.exists() and not Path(f'{path}.hash').exists(), path
             if ext in ('usage', 'resolved'):
                 part = Path(parts) / f"{mod}.{dict(usage='u', resolved='v')[ext]}"
                 assert digest(part.read_bytes()) == out['digest'], part
-            else:
-                fd = out.get('fileDigest', '')
-                assert len(fd) == 32 and all(c in '0123456789abcdef' for c in fd), (mod, ext, out)
 
 
 def same_keys(seed_parts, parts, *modules):
@@ -317,7 +298,7 @@ def same_keys(seed_parts, parts, *modules):
 
 def same_record(before, after, log, target):
     old, new = map(read_json, map(Path, (before, after)))
-    assert plain_remote(old['remote']) == plain_remote(new['remote']) and old['remote']['outputs'], (old, new)
+    assert old['remote'] == new['remote'] and old['remote']['outputs'], (old, new)
     assert old['depHash'] != new['depHash'], (old, new)
     row, = (r for r in rows(log) if (r['kind'], r['target']) == ('lean', target))
     assert row['action'] == old['remote']['action'], row

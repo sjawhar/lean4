@@ -51,17 +51,17 @@ public structure RecordOutput where
   executable : Bool := false
   /-- The output's usage-cutoff file digest (`Lean.ModuleUsage.fileDigest`, the XXH3-128 of its bytes), when Lake took
   it from the service with the output's Lake hash instead of fetching the output (`hashHeldFiles`). A usage-cutoff read
-  takes it while the output is not on this machine. No action takes it. -/
+  takes it while the output is not on this machine. It lives in this process only: no action takes it, and a trace or a
+  Lake cache entry keeps the service's record as an eager build writes it (the JSON forms below leave it out). -/
   fileDigest? : Option Lean.ModuleUsage.Digest := none
   deriving Inhabited, Repr
 
-public instance : ToJson RecordOutput := ⟨fun o => Json.mkObj <|
-  [("digest", toJson o.digest), ("executable", toJson o.executable)] ++
-    (o.fileDigest?.map fun d => ("fileDigest", toJson d)).toList⟩
+public instance : ToJson RecordOutput :=
+  ⟨fun o => Json.mkObj [("digest", toJson o.digest), ("executable", o.executable)]⟩
 
 public instance : FromJson RecordOutput := ⟨fun j => do
   let o ← JsonObject.fromJson? j
-  return {digest := ← o.get "digest", executable := ← o.getD "executable" false, fileDigest? := ← o.get? "fileDigest"}⟩
+  return {digest := ← o.get "digest", executable := ← o.getD "executable" false}⟩
 
 /--
 The build service's record of a target's outputs, the `remote` field of its trace and of its Lake

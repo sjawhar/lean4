@@ -2792,6 +2792,26 @@ def importOutputExts (arts : ImportArtifacts) : Array String := Id.run do
       exts := exts.push importArtExts[i]![j]!
   return exts
 
+/--
+`record` with the usage-cutoff file digest of each of the module's held outputs (`RemoteExec.RecordOutput.fileDigest?`),
+which a record read from a trace or a Lake cache entry does not keep. Asks the service's hash action (`hashHeldFiles`)
+for the outputs that `Module.heldOutputHashes` asks for after a service action, in the same order, so the action's key
+and its cached answer are the same. `record` as it is when it holds every digest already, when there is no session, or
+when the service does not answer.
+-/
+def Module.withHeldFileDigests (mod : Module) (record : RemoteExec.Record) : JobM RemoteExec.Record := do
+  let files := (mod.remoteOutputFiles true).toArray.filterMap fun (rel, ext, file) =>
+    if (#["usage", "resolved"] : Array String).contains ext then none
+    else (record.outputs.get? ext).map fun o => (rel, ext, file, o)
+  if files.all (·.2.2.2.fileDigest?.isSome) then return record
+  let some s ← remoteSession? | return record
+  let .ok (some result) ← hashHeldFiles s mod.name.toString (files.map fun (rel, _, file, o) => (rel, file, o))
+    | return record
+  let mut record := record
+  for (_, ext, _, _) in files, (_, digest) in result do
+    record := record.withFileDigest ext (some digest)
+  return record
+
 mutual
 
 partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
@@ -2846,10 +2866,15 @@ partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage :=
     let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
     if missing then
       if let some record ← imp.serviceRecordOf? arts then
+        let mut record := record
+        let mut asked := false
         let mut exts := #[]
         for path in paths.toArrays.flatten, ext in importOutputExts paths do
           if ← path.pathExists then continue
           if digestOnly then
+            if !asked && (record.outputs.get? ext).any (·.fileDigest?.isNone) then
+              record ← imp.withHeldFileDigests record
+              asked := true
             if let some digest := (record.outputs.get? ext).bind (·.fileDigest?) then
               holdFileDigest path digest
               continue
@@ -3224,13 +3249,14 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   let remote? ← if requireRecord then mod.usableRecord? savedTrace else pure none
   unless (← mod.usageCutoffApplies presetup remote?) do return ← noVerdict "its outputs are missing"
   if let some record := remote? then
-    -- The decision only digests the `.olean`, so a digest that the record holds stands for it
-    let heldDigest? := (record.outputs.get? "olean").bind (·.fileDigest?)
-    if let some digest := heldDigest? then
-      unless ← mod.oleanFile.pathExists do holdFileDigest mod.oleanFile digest
-    else unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?
-        (replay? := replay?.map fun replay _ => replay record)) do
-      return ← noVerdict "the build service did not answer"
+    unless ← mod.oleanFile.pathExists do
+      -- The decision only digests the `.olean`, so the digest of the record's bytes stands for a held one
+      let held ← mod.withHeldFileDigests record
+      if let some digest := (held.outputs.get? "olean").bind (·.fileDigest?) then
+        holdFileDigest mod.oleanFile digest
+      else unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?
+          (replay? := replay?.map fun replay _ => replay record)) do
+        return ← noVerdict "the build service did not answer"
   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
   -- come from the mapping of the input the trace records, before the decision reads them
   if cacheWith? == some true then

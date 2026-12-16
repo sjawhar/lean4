@@ -103,9 +103,11 @@ def service_record(actions, cas, target, base, parts):
         prefix, ext = rel.split('/' + module_path(target) + '.', 1)
         assert prefix in (REMOTE_LIB.rstrip('/'), f'ir/{PACKAGE}.0'), (target, output)
         actual[ext] = {'digest': output['digest'], 'executable': output['executable']}
-    for ext, data in {'olean': base.with_suffix('.olean').read_bytes(),
-                      'usage': (parts / f'{target}.u').read_bytes(),
-                      'resolved': (parts / f'{target}.v').read_bytes()}.items():
+    files = {'usage': (parts / f'{target}.u').read_bytes(), 'resolved': (parts / f'{target}.v').read_bytes()}
+    # A lazy build leaves the `.olean` on the service; its digest is then the action's alone.
+    if base.with_suffix('.olean').exists():
+        files['olean'] = base.with_suffix('.olean').read_bytes()
+    for ext, data in files.items():
         assert actual[ext] == {'digest': digest(data), 'executable': False}, (target, ext, actual[ext])
     return {'action': result['action'], 'outputs': actual}
 

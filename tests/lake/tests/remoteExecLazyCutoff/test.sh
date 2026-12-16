@@ -70,7 +70,7 @@ test_cmd_eq "$(remote_results modsys-edit-0)" remote_results modsys-edit-1
 for spec in "${module_imports[@]}"; do
   no_match_text "lib/lean/M.${spec#*:}" <(materialized modsys-edit-1)
 done
-lazy_check records "$W/modsys-0" "$W/modsys-1" M
+lazy_check trace-payload "$W/modsys-0" "$W/modsys-1" M
 
 # K-5: share a cache containing the edited A. Remove only B's exact mapping to prove that
 # the third tree takes the usage-index branch, not the ordinary cache-hit branch.
