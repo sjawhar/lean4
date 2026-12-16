@@ -7,6 +7,8 @@ W="$HERE/work"
 printf 'name = "race"\n[[lean_lib]]\nname = "P"\n' > "$W/race/lakefile.toml"
 printf 'def p : Nat := 1\n' > "$W/race/P.lean"
 export LAKE_REMOTE_EXEC=grpc://fake:1
+# This test checks eager outputs (LAKE_REMOTE_EXEC_LAZY=0); the remoteExecLazy* tests check lazy ones.
+export LAKE_REMOTE_EXEC_LAZY=0
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"

@@ -11,6 +11,8 @@ printf 'def p : Nat := 7\n' > "$W/tree/P.lean"
 printf 'not a directory\n' > "$W/cache"
 export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 export LAKE_REMOTE_EXEC=grpc://fake:1
+# This test checks eager outputs (LAKE_REMOTE_EXEC_LAZY=0); the remoteExecLazy* tests check lazy ones.
+export LAKE_REMOTE_EXEC_LAZY=0
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"

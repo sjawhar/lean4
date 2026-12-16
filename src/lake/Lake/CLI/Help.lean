@@ -206,7 +206,7 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_SOCKET     daemon socket passed to the bridge
   LAKE_REMOTE_EXEC_REPO       repository name, sent as `repo` in the `hello` (default: none)
   LAKE_REMOTE_EXEC_SKIP_CACHE 1 sends `skipCache: true` in the `hello` (default: unset, false)
-  LAKE_REMOTE_EXEC_LAZY       fetch module outputs when Lake reads them (boolean, default: false)
+  LAKE_REMOTE_EXEC_LAZY       fetch module outputs when Lake reads them (boolean, default: true)
   LAKE_REMOTE_EXEC_FALLBACK   local (default), wait or fail: what to do when the service does not
                               answer (below)
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
@@ -229,7 +229,8 @@ with code 1. When the service does not answer (its `hello` finds it unreachable,
 answers UNAVAILABLE after the daemon's own retries), LAKE_REMOTE_EXEC_FALLBACK decides:
   local   build here, publish nothing; later targets too, until a probe finds the service usable
   wait    build nothing here; ask again after 1, 2, 4 … 30 s, saying so on standard error
-  fail    fail the target with the code UNAVAILABLE
+  fail    build nothing here; ask again after 1 s and, if the service answers, send the request once
+          more; else fail the target with the code UNAVAILABLE
 Once the service runs another Lean, each later target that needs a build builds here as
 toolchain-mismatch under `local`, and fails under `wait` and `fail`. Under `wait` and `fail`, the
 build exits with code 75 when all its failures are UNAVAILABLE or mismatches. When the first `hello`
@@ -251,6 +252,13 @@ answered, from its cache or by running it for this build, compiles that failed t
 is ok, unreachable, off: <reason>, or idle.
 The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
 <l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
+Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
+restarts of build-service actions after the service did not answer, Lean modules and other actions
+together (one job starting its action three times counts 2). Promotions and lost-input recovery
+within one attempt do not count as job restarts. A clean run prints `lake: retries: 0`. The retry
+line is separate from the `lake: remote:` line and adds no line between the report and that line.
+Read it from Lake's own output; -q omits both remote-statistics lines, and a missing retry line
+leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the

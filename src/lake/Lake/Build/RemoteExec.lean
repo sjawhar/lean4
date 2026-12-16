@@ -123,8 +123,8 @@ public def mkHelloParams (cfg : RemoteExecConfig) (sysroot : FilePath)
 
 /-- This process's verdict on the build service: made by the first `hello` (`ensureDecision`), then
 changed by a refusing `hello` (`admitHello`), a request that the service did not answer
-(`noteUnreachable`), a probe of the fallback `wait` (`awaitService`) or the re-probe timer of the
-fallback `local` (`endProbeTimer`). -/
+(`noteUnreachable`), a probe of the fallback `wait` (`awaitService`), the re-probe timer of the
+fallback `local` (`endProbeTimer`) or a new `hello` of the fallback `fail` (`recheckService`). -/
 public inductive SessionDecision
   /-- The service answered and its toolchain runs this Lake's Lean: in use. -/
   | active
@@ -152,12 +152,31 @@ def warnToolchainMismatch (message : String) : BaseIO Unit :=
 
 /--
 How many times this process found the build service answering again after it had not (fallback
-`wait`, `awaitService`; fallback `local`, the re-probe timer, `startProbeTimer`). A job reads it
-before it sends a request; when the request fails and the count has moved since, a probe has found
-the service after the request was sent, so this job only sends the request again. Under `wait`, jobs
-whose requests failed together therefore cause one probe, not one each.
+`wait`, `awaitService`; fallback `local`, the re-probe timer, `startProbeTimer`; fallback `fail`,
+`recheckService`). A job reads it before it sends a request; when the request fails and the count has
+moved since, a probe has found the service after the request was sent, and the failure is not noted
+(`noteUnreachable`), so that it does not undo the probe's newer verdict. Under `local` the moved count
+makes the job send the request again, and under `wait` it makes the job send it again without a probe
+of its own, so jobs whose requests failed together cause one probe, not one each
+(`retryWhileUnavailable`). Under `fail` it decides only what is noted: the job sends its request again
+when its attempt has its retry left and a new `hello` finds the service (`recheckService`).
 -/
 builtin_initialize remoteEpochRef : IO.Ref Nat ← IO.mkRef 0
+
+/--
+How many verdicts on the service this process made from a `hello` that a job under the fallback `fail`
+takes instead of one of its own, and the last of them: the first decision's (`ensureDecision`) and
+each new `hello`'s (`recheckService`). A job reads the count before it reads the decision
+(`useService`) and before each try of its request (`retryWhileUnavailable`); `recheckService` says
+`hello` only when the count has not moved since, and else takes the last verdict, so that the jobs
+that need a verdict at the same time share one. The last verdict is kept apart from the decision,
+which a request that the service did not answer can change after it (`noteUnreachable`).
+-/
+builtin_initialize remoteVerdictRef : IO.Ref (Nat × Option SessionDecision) ← IO.mkRef (0, none)
+
+/-- `remoteVerdictRef`'s count (see `remoteVerdictRef`). -/
+def remoteVerdicts : BaseIO Nat :=
+  return (← remoteVerdictRef.get).1
 
 /--
 The verdict of one `hello` answer (contract C5.1). No output is recorded unless the daemon answers
@@ -216,11 +235,14 @@ def noteUnusable (d : SessionDecision) : BaseIO Unit :=
 Whether requests may go on a connection whose `hello` answered `j` (`ClientConfig.admit`): only if
 it passes the decision's check. `lake build` decides before it waits for the workspace build lock
 and starts the bridge that carries its actions after the wait, so that bridge's own `hello` can find
-the service gone or another toolchain. Such a `hello` refuses every request; a refusal is recorded.
-An unreachable `hello` is recorded here only under `fail`: under `wait` and `local` the connection
-can be one that a probe (`awaitService`, the re-probe timer) has already replaced, and its stale
-answer must not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`, and
-`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule. With usage cutoff enabled, once the
+the service gone or another toolchain. Such a `hello` refuses every request. A refusal and a
+mismatch are recorded; an unreachable `hello` is not: the connection can be one that a probe
+(`awaitService`, the re-probe timer, `recheckService`) has already replaced, and its stale answer must
+not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`. `callService`
+(under `local` and `fail`) does not note it when the epoch moved since it was sent (`remoteEpochRef`).
+Whether the job sends it again is `retryWhileUnavailable`'s: under `local` when the epoch moved, under
+`wait` once `awaitService` finds the service (at once when the epoch moved), under `fail` when its
+retry is left and a new `hello` finds the service (`recheckService`). With usage cutoff enabled, once the
 service is in use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` without it is a refusal too.
 That client would ignore the `path` of the inline sources this process sends, and with it the module's
 `lean-remote.json` declarations. With the cutoff off, sources go by path and do not need this capability.
@@ -234,10 +256,7 @@ def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usag
       inlineSourcePath), which this build's requests need; refusing to send them"
     noteUnusable (.refused msg)
     return some msg
-  | .unreachable msg =>
-    if fallback == .fail then
-      noteUnusable (.unreachable msg)
-    return some msg
+  | .unreachable msg => return some msg
   | .toolchainMismatch msg =>
     noteUnusable (.toolchainMismatch msg)
     if fallback == .compileLocally then warnToolchainMismatch msg
@@ -451,7 +470,8 @@ public def exitProcess (rc : UInt8) : IO α := do
 The decision, made once per process while holding the lock: every worker waits for the one `hello`
 instead of starting a bridge of its own, and a failed decision is kept like a good one. A decision
 `.active` records that `hello`'s `inlineSourcePath` (`recordInlineSourcePath`). Under the fallback
-`local` a decision `.unreachable` starts the re-probe timer, which may change it later.
+`local` a decision `.unreachable` starts the re-probe timer, which may change it later; under `fail` a
+job that started before it was made takes it, and a later job asks again (`recheckService`).
 -/
 def ensureDecision (client : RemoteExec.ClientConfig) (endpoint leanGithash : String)
     (fallback : RemoteFallback) : BaseIO SessionDecision :=
@@ -460,6 +480,7 @@ def ensureDecision (client : RemoteExec.ClientConfig) (endpoint leanGithash : St
     let (d, hello) ← decide client endpoint leanGithash
     set (some d : Option SessionDecision)
     if d matches .active then recordInlineSourcePath hello
+    remoteVerdictRef.modify fun (n, _) => (n + 1, some d)
     if (d matches .unreachable _) && fallback == .compileLocally then
       startProbeTimer client endpoint leanGithash
     return d
@@ -525,6 +546,45 @@ def awaitService (client : RemoteExec.ClientConfig) (endpoint leanGithash : Stri
             printWaiting endpoint since
             waiting := some (since, now)
     return .ok ()
+
+/--
+The fallback `fail`'s new verdict on the service, for a job that read `verdicts` (`remoteVerdicts`)
+before it read the decision or sent its request: neither a decision `.unreachable` that the job finds
+nor its first attempt's request that the service did not answer fails the job before a `hello` that
+answered after that read finds the service not answering, so that one failed session does not fail the
+rest of the build. A request of the job's second attempt (`remoteFailAttempts`) that the service does
+not answer fails the job with no new `hello` (`remoteUnavailable` asks only while `ServiceAttempt.retry`).
+One job asks at a time, holding the decision's lock, which the others wait for; it waits
+`remoteProbeFirstDelayMs` (1 s) first, as the first probe of the fallback `wait` does, so that the new
+`hello` and the request sent again after it do not follow the failure at once. A job whose read came
+before another job's verdict takes that verdict (`remoteVerdictRef`) with no wait, so that the jobs
+that need one at the same time share one `hello`. A refused service and a confirmed mismatch are not
+asked again. The `hello` goes on a bridge of its own (`RemoteExec.probe`), so the requests in flight
+on this process's connection go on: a healthy connection is not stopped because one of its requests
+met a service that did not answer. When the `hello` finds the service, that connection is dropped only
+if its own `hello` would refuse requests (the next request then starts a new one, whose `hello` is
+checked, `admitHello`; a connection whose bridge exited is gone already), the decision becomes
+`.active` and `remoteEpochRef` moves on, so that an `UNAVAILABLE` answer to a request sent before is
+not noted (`noteUnreachable`). Otherwise the decision is the `hello`'s.
+-/
+def recheckService (s : RemoteSession) (verdicts : Nat) : BaseIO SessionDecision :=
+  remoteDecisionRef.atomically do
+    match ← getThe (Option SessionDecision) with
+    | some (.refused msg) => return .refused msg
+    | some (.toolchainMismatch msg) => return .toolchainMismatch msg
+    | _ => pure ()
+    let (n, last?) ← remoteVerdictRef.get
+    if n != verdicts then
+      if let some d := last? then return d
+    IO.sleep remoteProbeFirstDelayMs
+    let (d, hello) ← probeVerdict s.client s.cfg.endpoint s.leanGithash
+    remoteVerdictRef.set (n + 1, some d)
+    if d matches .active then
+      RemoteExec.dropUnless fun h => helloVerdict s.cfg.endpoint s.leanGithash h matches .active
+      recordInlineSourcePath hello
+      remoteEpochRef.modify (· + 1)
+    set (some d : Option SessionDecision)
+    return d
 
 /-- `remoteEpochRef`'s count, read by a job before each request it sends (see `remoteEpochRef`). -/
 public def remoteEpoch : BaseIO Nat :=
@@ -768,13 +828,16 @@ its request (contract C5.1): says `hello` once per process (`ensureDecision`) an
 `LAKE_REMOTE_EXEC_FALLBACK` when the service does not answer. `true`: send it. `false`: the fallback
 is `local` (the default), and the job builds on this machine; while the service does not answer,
 every later job does so at once without a request, until the re-probe timer (`startProbeTimer`)
-finds the service again. Under `fail` it errors with the decision's message, counted
+finds the service again. Under `fail` a decision made before the job started is not the job's: a new
+`hello` decides (`recheckService`, shared by the jobs that need it at the same time), and the job
+sends its request when it finds the service, else errors with its message, counted
 (`recordUnavailableFailure`); under `wait` it returns `true` once the service answers
 (`awaitService`). A refused service fails the job whatever the fallback. A confirmed toolchain
 mismatch falls back only under `local`; `wait` and `fail` fail with exit code 75. A failure puts its
 code in `outcome`.
 -/
 public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : JobM Bool := do
+  let verdicts ← remoteVerdicts
   match ← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback with
   | .active => return true
   | .toolchainMismatch msg =>
@@ -783,10 +846,15 @@ public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : Job
       return false
     failMismatch s outcome msg
   | .refused msg => failRefused s outcome msg
-  | .unreachable msg =>
+  | .unreachable _ =>
     match s.cfg.fallback with
     | .compileLocally => return false
-    | .fail => failUnavailable outcome msg
+    | .fail =>
+      match ← recheckService s verdicts with
+      | .active => return true
+      | .unreachable msg => failUnavailable outcome msg
+      | .toolchainMismatch msg => failMismatch s outcome msg
+      | .refused msg => failRefused s outcome msg
     | .wait =>
       if let .error msg ← awaitService s.client s.cfg.endpoint s.leanGithash none then
         failAwait s outcome msg
@@ -880,6 +948,10 @@ public def recordRemoteNative (cached : Bool) : JobM Unit := do
 public def recordRemoteNativeLocal : JobM Unit := do
   (← getRemoteStats).modify (·.addOtherLocal)
 
+/-- Records that a job starts its service action again after the service did not answer it. -/
+def recordRemoteRetry : JobM Unit := do
+  (← getRemoteStats).modify (·.addRetried)
+
 /-! ## Path rewriting (contract C2.1) -/
 
 /-- `lib/<pkg>/<Module/Path>.<ext>` in the action's input root (contract C2.1). -/
@@ -951,9 +1023,10 @@ public def rewriteImportArt (imp : Module) (a : ImportArtifacts) (record? : Opti
 /--
 Records that the service in use did not answer a request sent at `epoch` (`remoteEpoch`, read before
 the request was sent), so that the end-of-build line says `unreachable` and every later job takes
-the fallback; under `local` this starts the re-probe timer (`startProbeTimer`). A failure is not
-recorded when the timer found the service again after the request was sent (the epoch moved): the
-job sends the request again (`retryWhileUnavailable`).
+the fallback: under `local` this starts the re-probe timer (`startProbeTimer`), and under `fail` a
+later job first has a new `hello` decide (`useService`, `recheckService`). A failure is not recorded
+when a probe found the service again after the request was sent (the epoch moved). Whether the job
+sends the action again follows its fallback's rule (`retryWhileUnavailable`, `recheckService`).
 -/
 def noteUnreachable (s : RemoteSession) (epoch : Nat) (msg : String) : BaseIO Unit :=
   remoteDecisionRef.atomically do
@@ -965,12 +1038,12 @@ def noteUnreachable (s : RemoteSession) (epoch : Nat) (msg : String) : BaseIO Un
 
 /-- Sends one request on the session's connection; `epoch` is `remoteEpoch`, read before the request
 was sent. An `UNAVAILABLE` answer means the service did not answer (contract C5.1): see
-`noteUnreachable`. Under `wait` the decision is left alone, here and in `admitHello`: an answer that a
-request got before a probe (`awaitService`) found the service again must not undo that verdict; the
-job sends the request again or probes, by `retryWhileUnavailable`'s epoch rule. An `UNAVAILABLE`
-answer whose `missing` names one of `lost`, inputs that the caller can make again
-(`runRetryingLost`), came from a service that answered, and is not noted either. With `noteOutage`
-false no answer is noted: the caller does without the request (`hashHeldFiles`). -/
+`noteUnreachable`. Under `wait` the decision is left alone here (as in `admitHello` under every
+fallback): an answer that a request got before a probe (`awaitService`) found the service again must
+not undo that verdict; the job sends the request again or probes, by `retryWhileUnavailable`'s epoch
+rule. An `UNAVAILABLE` answer whose `missing` names one of `lost`, inputs that the caller can make
+again (`runRetryingLost`), came from a service that answered, and is not noted either. With
+`noteOutage` false no answer is noted: the caller does without the request (`hashHeldFiles`). -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) : BaseIO (Except RemoteExec.Error Json) := do
   let r ← RemoteExec.call s.client method params
@@ -1004,50 +1077,77 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
+/-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
+The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
+Lost-input recovery can send more than one `run` within an attempt (`runRetryingLost`). -/
+def remoteFailAttempts : Nat := 2
+
+/-- One attempt of the build action of a service action (`retryWhileUnavailable`), as `remoteUnavailable` reads it
+when a request of the attempt finds the service not answering. -/
+public structure ServiceAttempt where
+  /-- Under `fail`: whether the job may send its request once more (`remoteFailAttempts`). -/
+  retry : Bool
+  /-- `remoteVerdicts` when the attempt started (see `recheckService`). -/
+  verdicts : Nat
+  /-- Set when the attempt leaves through `remoteUnavailable` for the job to send its request again or take the
+  fallback: the message, and `remoteEpoch` when the request was sent. -/
+  why : IO.Ref (Option (String × Nat))
+
 /--
-Leaves the build action of a service action (`Module.buildRemote`, `NativeAction.buildRemote`) after a request
-answers `UNAVAILABLE`, either after the daemon's retries (contract C5.1) or because the bridge rejected its `hello`.
-`epoch` is `remoteEpoch`, read just before that request was sent. A failed bridge `hello` also rejects requests as
-`UNAVAILABLE`; its saved verdict distinguishes an unverified service (always fatal) from a confirmed toolchain
-mismatch (local fallback only under `local`, otherwise exit 75). An unavailable service under `fail` also errors with
-`msg`, counted for exit 75 (`recordUnavailableFailure`). These failures put their code in `outcome`. Otherwise it
-notes `msg` and `epoch` in `why` and fails without a log entry, from `pos`, where the action started;
-`retryWhileUnavailable` drops what the action logged and sends the request again or takes the fallback. Either way the
-action writes no trace.
+Leaves the build action of a service action (`Module.buildRemote`, `NativeAction.buildRemote`) after a request of
+`attempt` answers `UNAVAILABLE`, either after the daemon's retries (contract C5.1) or because the bridge rejected its
+`hello`. `epoch` is `remoteEpoch`, read just before that request was sent. Under `fail`, when the attempt has its retry
+left, a new `hello` decides first (`recheckService`). A failed bridge `hello` also rejects requests as `UNAVAILABLE`;
+the saved verdict distinguishes an unverified service (always fatal) from a confirmed toolchain mismatch (local
+fallback only under `local`, otherwise exit 75). An unavailable service under `fail` also errors with `msg`, counted
+for exit 75 (`recordUnavailableFailure`), unless the new `hello` found the service; before it fails under `fail`, it
+runs `count`. These failures put their code in `outcome`. Otherwise it notes `msg` and `epoch` in `attempt.why` and
+fails without a log entry, from `pos`, where the action started; `retryWhileUnavailable` drops what the action logged
+and sends the request again or takes the fallback. Either way the action writes no trace.
 -/
-public def remoteUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (epoch : Nat) (msg : String) : JobM α := do
-  match ← remoteDecision? with
+public def remoteUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
+    (pos : Log.Pos) (epoch : Nat) (msg : String) (count : JobM Unit := pure ()) : JobM α := do
+  let fail := s.cfg.fallback == .fail
+  let decision ← (if fail && attempt.retry then some <$> recheckService s attempt.verdicts else remoteDecision? :
+    BaseIO (Option SessionDecision))
+  let fails := fail && !(attempt.retry && decision matches some .active)
+  if fails then count
+  match decision with
   | some (.refused refusal) => failRefused s outcome refusal
   | some (.toolchainMismatch mismatch) =>
     if s.cfg.fallback != .compileLocally then
       failMismatch s outcome mismatch
   | _ => pure ()
-  if s.cfg.fallback == .fail then
+  if fails then
     failUnavailable outcome msg
-  why.set (some (msg, epoch))
+  attempt.why.set (some (msg, epoch))
   throw pos
 
 /--
 Runs `build`, the build action of a service action, until its result is the job's. When the action leaves through
-`remoteUnavailable`, which notes why in the reference that `build` gets, the job drops what the action logged and sends
-the request again: under `wait` once the service answers again (`awaitServiceAgain`), otherwise when a probe found the
-service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local` builds on
-this machine. Every other failure is the job's.
+`remoteUnavailable`, which notes why in the attempt that `build` gets, the job drops what the action logged and sends
+the request again: under `wait` once the service answers again (`awaitServiceAgain`); under `fail` once, after a new
+`hello` found the service answering (`remoteUnavailable` asked it; `remoteFailAttempts`); under `local` when a probe
+found the service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local`
+builds on this machine. Every other failure is the job's. Each time the job restarts its action, it counts one retry
+on the `lake: retries:` line (`recordRemoteRetry`).
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (build : IO.Ref (Option (String × Nat)) → JobM α) : JobM (Option α) := do
+    (build : ServiceAttempt → JobM α) : JobM (Option α) := do
+  let mut attempts := 1
   repeat
     let why ← IO.mkRef (none : Option (String × Nat))
+    let attempt : ServiceAttempt := {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why}
     try
-      return some (← build why)
+      return some (← build attempt)
     catch pos =>
       let some (_, epoch) ← why.get | throw pos
       dropLogFrom pos
-      if s.cfg.fallback == .wait then
-        awaitServiceAgain s outcome epoch
-      else if (← remoteEpoch) == epoch then
-        return none
+      match s.cfg.fallback with
+      | .wait => awaitServiceAgain s outcome epoch
+      | .fail => attempts := attempts + 1
+      | .compileLocally => if (← remoteEpoch) == epoch then return none
+      recordRemoteRetry
   return none
 
 /--
@@ -1055,11 +1155,11 @@ Leaves the build action of a service action for `target`, which started at the l
 request, sent at `epoch`, failed with `e`: through `remoteUnavailable` for `UNAVAILABLE`, else with `e` as the job's
 result, counted with `count` when the service ran the action and it failed there.
 -/
-public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat)))
+public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
     (pos : Log.Pos) (epoch : Nat) (target : String) (count : Bool → JobM Unit) (e : RemoteExec.Error) : JobM α := do
   let msg := s!"the build service's run of {target} failed: {e.message}"
   if e.code == .unavailable then
-    remoteUnavailable s outcome why pos epoch msg
+    remoteUnavailable s outcome attempt pos epoch msg
   -- These answers say the service ran the action and it failed there (contract C5.1).
   if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
     count false
@@ -1068,7 +1168,7 @@ public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (w
 
 /-- Materializes a service action's outputs or leaves through the service's fallback policy. -/
 public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (target : String)
+    (attempt : ServiceAttempt) (pos : Log.Pos) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
@@ -1076,7 +1176,7 @@ public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcom
   | .error e =>
     let msg := s!"materializing {target} from the build service failed: {e.message}"
     if e.code == .unavailable then
-      remoteUnavailable s outcome why pos epoch msg
+      remoteUnavailable s outcome attempt pos epoch msg
     error msg
 
 /-! ## Promotion of the inputs of service actions
@@ -1143,13 +1243,13 @@ public def checkInputRootNames (target : String) (names : Array String) : Except
 /--
 Leaves the build action of a service action, which started at the log position `pos`, because a promotion of one of
 its inputs failed, as its own request would: a service that did not answer through `remoteUnavailable` (the fallback
-`local` builds here, `fail` fails with `UNAVAILABLE`, `wait` waits and sends the request again), any other failure with
-its message.
+`local` builds here, `fail` sends the request once more after a new `hello` found the service and otherwise fails with
+`UNAVAILABLE`, `wait` waits and sends the request again), any other failure with its message.
 -/
 public def PromotionError.leave (e : PromotionError) (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) : JobM α :=
+    (attempt : ServiceAttempt) (pos : Log.Pos) : JobM α :=
   match e with
-  | .unavailable epoch msg => remoteUnavailable s outcome why pos epoch msg
+  | .unavailable epoch msg => remoteUnavailable s outcome attempt pos epoch msg
   | .failed msg => error msg
 
 /--
@@ -1746,7 +1846,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
   if files.isEmpty then return true
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let first ← IO.mkRef (lost?.filter fun e => files.any fun (digest, _, _) => isLostBlob e digest)
-  let fetched ← retryWhileUnavailable (α := Unit) s outcome fun why => do
+  let fetched ← retryWhileUnavailable (α := Unit) s outcome fun attempt => do
     let pos ← getLogPos
     let digests := files.map (·.1)
     let epoch ← remoteEpoch
@@ -1773,13 +1873,13 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
             | some replay => replay.replay digest
             | none => rerunLostBlob s digest file
           if let .error e := replayed then
-            e.leave s outcome why pos
+            e.leave s outcome attempt pos
         let epoch ← remoteEpoch
         pure (epoch, ← materializeFiles s epoch files digests)
     if let .error e := answer then
       let msg := s!"materializing {target} from the build service failed: {e.message}"
       if e.code == .unavailable && !digests.any (isLostBlob e) then
-        remoteUnavailable s outcome why pos epoch msg
+        remoteUnavailable s outcome attempt pos epoch msg
       error msg
   return fetched.isSome
 
@@ -2001,15 +2101,15 @@ when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step 
 there (`outcome`).
 -/
 def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Package) (depTrace : BuildTrace)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
+    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (act.serviceRequest s) with
     | .ok r => pure r
-    | .error e => e.leave s outcome why pos
+    | .error e => e.leave s outcome attempt pos
   let result ← match r with
     | .ok r => pure r
-    | .error e => leaveRunError s outcome why pos runEpoch act.target recordRemoteNative e
+    | .error e => leaveRunError s outcome attempt pos runEpoch act.target recordRemoteNative e
   let name := act.kind.outputName
   if let some o := result.outputs.find? (·.rel != act.rel) then
     outcome.set ((RemoteOutcome.ofRun result #[]).asError "undeclared-output")
@@ -2034,9 +2134,9 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
   removeFileIfExists act.file
   clearFileHash act.file
   try
-    materializeOrLeave s outcome why pos act.target #[(out.digest, act.file, out.executable)]
+    materializeOrLeave s outcome attempt pos act.target #[(out.digest, act.file, out.executable)]
   finally
-    if (← why.get).isNone then recordRemoteNative result.cached
+    if (← attempt.why.get).isNone then recordRemoteNative result.cached
   let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let (hashes, _) ← checkServiceOutputs s pkg act.target #[(name, act.file, output)]
   let some hash := hashes.get? name
@@ -2087,8 +2187,8 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
       pure true
     else useService s outcome
   if useIt then
-    let built? ← retryWhileUnavailable s outcome fun why =>
-      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome why) (remote? := (some ·.record))
+    let built? ← retryWhileUnavailable s outcome fun attempt =>
+      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome attempt) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
       let some out := b.record.outputs.get? name

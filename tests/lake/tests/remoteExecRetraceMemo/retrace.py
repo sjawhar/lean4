@@ -18,7 +18,9 @@ REMOTE = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail"
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
               LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip(),
-              LAKE_RETRACE_VERIFY="true", LAKE_RETRACE_TRACE="true", FAKE_CONCURRENT="1")
+              LAKE_RETRACE_VERIFY="true", LAKE_RETRACE_TRACE="true", FAKE_CONCURRENT="1",
+              # The promotions and retraces this test checks are those of eager outputs.
+              LAKE_REMOTE_EXEC_LAZY="0")
 
 
 def run(tree, env, *args, success=True):

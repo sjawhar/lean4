@@ -3690,8 +3690,8 @@ partial def settleImports (importArts : NameMap ImportArtifacts) (s : RemoteSess
 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
-platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
-by digest; otherwise they go by path. An import with no service record goes as `Module.serviceFor` gives it;
+platform property, and the plugins and dynlibs of `head`. Each import file whose output its service record holds goes
+by that output's digest, with or without lazy outputs; any other goes by path. An import with no service record goes as `Module.serviceFor` gives it;
 `settleImports` gets the imports' services first, concurrently when `concurrent`.
 The source goes inline, with its local path as `path` and, when it has one, its executable bit as
 `executable: true`, only while `source?` is inline and the client reads that `path` (`remoteInlineSourcePath`);
@@ -3728,7 +3728,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let mut importDigests : Array (FilePath × String × RemoteExec.RecordOutput) := #[]
   let mut importDigestJson : Array Json := #[]
   for (n, a) in serviceArts do
-    let e ← importRowFor n a (if s.cfg.lazy then (services.find? n).map (·.record) else none)
+    let e ← importRowFor n a ((services.find? n).map (·.record))
     importArts := importArts.insert n e.row.arts
     importFiles := importFiles ++ e.row.files
     importDigests := importDigests ++ e.row.digests
@@ -4011,7 +4011,7 @@ An outage handed off to `local` or `wait` does not count. Each step sets the lin
 it fails there (`outcome`).
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) (usage : Bool)
+    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (usage : Bool)
     (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) (savedTrace : SavedTrace) :
     JobM RemoteBuild := do
   let pos ← getLogPos
@@ -4019,13 +4019,13 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup? (concurrent := true))
       (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
-    | .error e => e.leave s outcome why pos
+    | .error e => e.leave s outcome attempt pos
   let result ← match r with
     | .ok r => pure r
     | .error e =>
       if usage && (e.code == .oom || e.code == .timeout || e.code == .diskLimit) then
         mod.discardFailedUsage
-      leaveRunError s outcome why pos runEpoch mod.name.toString recordRemoteModule e
+      leaveRunError s outcome attempt pos runEpoch mod.name.toString recordRemoteModule e
   try
     let locMap := mod.remoteOutputFiles usage
     let found ← result.outputs.mapM fun o =>
@@ -4059,15 +4059,15 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let hashes? : Option (Std.TreeMap String Hash) ← if s.cfg.lazy then do
       if usage then
         unless (← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]) do
-          remoteUnavailable s outcome why pos (← remoteEpoch)
+          remoteUnavailable s outcome attempt pos (← remoteEpoch)
             s!"the build service did not answer while fetching cutoff inputs for {mod.name}"
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
       match ← mod.heldOutputHashes s record usage inputHash savedTrace with
       | .ok hashes? => pure hashes?
-      | .error e => e.leave s outcome why pos
+      | .error e => e.leave s outcome attempt pos
     else pure none
     let hashes ← hashes?.getDM do
-      materializeOrLeave s outcome why pos mod.name.toString (found.map fun (_, d, p, x) => (d, p, x))
+      materializeOrLeave s outcome attempt pos mod.name.toString (found.map fun (_, d, p, x) => (d, p, x))
       pure {}
     outcome.set (run.asError "source-changed")
     mod.checkSourceUnchanged presetup
@@ -4077,14 +4077,14 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       -- No saved trace will name the record, so a later command could not fetch the held outputs.
       unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
           (some arts)) do
-        remoteUnavailable s outcome why pos (← remoteEpoch)
+        remoteUnavailable s outcome attempt pos (← remoteEpoch)
           s!"the build service did not answer while fetching the untraced outputs of {mod.name}"
       let fetched ← withBuildSlot do
         mod.computeArtifacts presetup.isModule presetup.postponeCompile (some arts.olean.hash) (some record)
       pure {fetched with untraced := true}
     return {arts, record, outcome := run, depTrace}
   finally
-    if (← why.get).isNone then recordRemoteModule result.cached
+    if (← attempt.why.get).isNone then recordRemoteModule result.cached
 
 /--
 Whether outputs go to the service, given the record of those that the caller would use and whether they come from an
@@ -4207,8 +4207,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let source? ← if usage && !noBuild then presetup.inlineSource? else pure none
     let localHash? := if usage then some presetup.localTrace.hash else none
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
-    let some b ← retryWhileUnavailable s line.outcome fun why =>
-        buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup? savedTrace)
+    let some b ← retryWhileUnavailable s line.outcome fun attempt =>
+        buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (saveTrace := fun b => !b.arts.untraced)
       | do

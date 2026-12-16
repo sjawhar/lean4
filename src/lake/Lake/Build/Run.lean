@@ -605,6 +605,12 @@ def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
   let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
+  let showRemote := bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet
+  let stats ← if showRemote then bctx.remoteStats.get else pure default
+  -- The retry line precedes the completion or failure report, so it adds no line between that report and the
+  -- remote summary.
+  if showRemote then
+    print! mctx.out s!"lake: retries: {stats.retried}\n"
   if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   if let some mt := bctx.moduleTimes? then
@@ -617,8 +623,7 @@ def finalizeBuild
         print! mctx.out s!"Recorded compile times of {n} modules in {mt.path}\n"
     | .error e =>
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
-  if bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet then
-    let stats ← bctx.remoteStats.get
+  if showRemote then
     -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"

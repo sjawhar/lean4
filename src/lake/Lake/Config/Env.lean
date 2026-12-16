@@ -36,8 +36,10 @@ public inductive RemoteFallback
   | compileLocally
   /-- Never compile on this machine: wait for the service, probing it again after 1, 2, 4 … 30 s. -/
   | wait
-  /-- Fail each module that needs the service; the build exits with code 75 when all its failures
-  are such modules. -/
+  /-- Never compile on this machine: fail each module that needs the service once a new `hello` finds
+  it not answering, or once its request, sent again after a new `hello` found the service, is not
+  answered either (`Lake.recheckService`); the build exits with code 75 when all its failures are such
+  modules. -/
   | fail
   deriving Inhabited, DecidableEq, Repr
 
@@ -61,8 +63,8 @@ public structure RemoteExecConfig where
   repo? : Option String := none
   log? : Option System.FilePath := none
   skipCache : Bool := false
-  /-- Leave service outputs on the service until a local reader needs them. -/
-  lazy : Bool := false
+  /-- Leave service outputs on the service until a local reader needs them (`LAKE_REMOTE_EXEC_LAZY`, on by default). -/
+  lazy : Bool := true
   /-- The longest a service action may run, in seconds (`LAKE_REMOTE_EXEC_TIMEOUT`). -/
   timeoutSecs : Nat := defaultRemoteTimeoutSecs
   deriving Inhabited, Repr
@@ -409,7 +411,7 @@ where
     let get (v : String) : BaseIO (Option String) :=
       return (← IO.getEnv v).map (·.trimAscii.copy) |>.filter (!·.isEmpty)
     let lazy ← match ← IO.getEnv "LAKE_REMOTE_EXEC_LAZY" with
-      | none => pure false
+      | none => pure true
       | some v =>
         let some lazy := envToBool? v.trimAscii.copy
           | throw s!"'LAKE_REMOTE_EXEC_LAZY' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{v}'"

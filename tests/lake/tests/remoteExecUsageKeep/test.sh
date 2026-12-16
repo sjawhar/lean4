@@ -69,7 +69,7 @@ match_text 'Replayed T.B' "$W/replay.out"
 test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results replay
 assert_record "$W/seed-B.trace" "$W/service/$OUT/B.trace" "$W/replay.jsonl"
 
-# The importer needs a compile, but it takes the kept .olean by path, without a promotion.
+# The importer needs a compile, but it takes the kept .olean by the digest of B's service record, without a promotion.
 cp -r "$W/service" "$W/importer"
 printf '\ndef cEdit : Nat := c + 1\n' >> "$W/importer/T/C.lean"
 remote_build importer "$W/importer" T.C
@@ -80,9 +80,11 @@ import json, sys
 from pathlib import Path
 
 log, tree, out = map(Path, sys.argv[1:])
-req, = (r['params'] for r in map(json.loads, log.read_text().splitlines()) if r.get('method') == 'run')
+req, = (r['params'] for r in map(json.loads, log.read_text().splitlines())
+        if r.get('method') == 'run' and r['params'].get('mnemonic') != 'LakeHash')
 imp, = (i for i in req['inputs'] if i['rel'] == 'lib/cutoff.0/T/B.olean')
-assert (tree / imp['path']).resolve() == (tree / out / 'B.olean').resolve(), imp
+record = json.loads((tree / out / 'B.trace').read_text())['remote']
+assert 'path' not in imp and imp['digest'] == record['outputs']['olean']['digest'], (imp, record)
 PY
 
 # A used edit runs B before C, and the unused/used/revert sequence agrees with local mode.
@@ -222,7 +224,8 @@ test_cmd_eq T.B run_targets mtime-edited
 test_cmd_eq 'executed T.B' remote_results mtime-edited executed
 
 # E has compiled against D, then Slow holds the request before M's decision.
-# The second workspace changes D before Lake checks whether to keep M's proof.
+# The second workspace changes D before Lake checks whether to keep M's proof. M's request takes D by the digest of
+# the service record of Lake's own view of D, so M compiles against the bytes that the build's traces describe.
 for edit in unused used; do (
   shared="$W/race-$edit"
   export FAKE_CAS="$shared-cas"
@@ -259,17 +262,21 @@ for edit in unused used; do (
     usepack_part "$shared/first/$OUT/M.usepack" k > "$W/race-unused-after.key"
     test_cmd cmp "$W/race-unused.key" "$W/race-unused-after.key"
   else
-    test_exp "$status" = 1
+    # The used edit stops the keep, and M compiles against the record's D, for which its proof holds.
+    test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
-    match_text 'T/M.lean' "$W/race-used.out"
+    test_cmd_eq 'executed T.M' remote_results race-used executed
     assert_no_keep race-used
-    test_exp ! -e "$shared/first/$OUT/M.olean"
-    assert_no_records "$shared/first/$OUT/M"
+    # The next build sees the changed D: M is compiled again, not kept, and its proof fails.
+    remote_status 1 race-used-after "$shared/first" T.M
+    match_text 'T/M.lean' "$W/race-used-after.out"
+    assert_no_keep race-used-after
   fi
 ); done
 
-# The request for M reads new bytes for D after Lake took its pre-compile closure.
-# The proof pins the bytes the compiler read; the resulting pack must omit the key.
+# The request for M is held while D is replaced after Lake took its pre-compile closure. The request takes D by the
+# digest of the record of Lake's own view of D, so the compiler reads the old bytes, and the proof of the new value
+# fails. The next build compiles M against the replacement.
 (
   shared="$W/race-key"
   make_shared "$shared"
@@ -287,14 +294,17 @@ for edit in unused used; do (
   printf 'module\n/-! The replacement shared input. -/\npublic def sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
   remote_build race-key-dep "$shared/second" D
   touch "$barrier.go"
-  wait "$pid"
+  status=0
+  wait "$pid" || status=$?
   trap - EXIT
-  test_cmd_eq 'executed T.M' remote_results race-key executed
+  test_exp "$status" = 1
+  match_text 'T/M.lean' "$W/race-key.out"
+  test_exp ! -e "$shared/first/$OUT/M.olean"
+  remote_build race-key-after "$shared/first" T.M
+  test_cmd_eq 'executed T.M' remote_results race-key-after executed
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
-  usepack_has "$pack" u
-  usepack_has "$pack" v
-  if usepack_has "$pack" k; then echo 'FAILURE: raced T.M has a key'; exit 1; fi
+  usepack_has "$pack" k
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage.

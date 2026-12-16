@@ -21,7 +21,9 @@ remote = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail"
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
               LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip(),
-              FAKE_CONCURRENT="1")
+              FAKE_CONCURRENT="1",
+              # The promotion and the cache restore this test checks are those of eager outputs.
+              LAKE_REMOTE_EXEC_LAZY="0")
 failures = []
 
 

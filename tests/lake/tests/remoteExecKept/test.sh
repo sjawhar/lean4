@@ -25,6 +25,8 @@ cp "$W/seed/lakefile.toml" "$W/compiled/"
 cp -r "$W/seed/P" "$W/compiled/"
 LAKE_ARTIFACT_CACHE=true test_run -d "$W/compiled" build P.B
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
+# This test checks eager outputs (LAKE_REMOTE_EXEC_LAZY=0); the remoteExecLazy* tests check lazy ones.
+export LAKE_REMOTE_EXEC_LAZY=0
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" FAKE_CAS="$W/cas"

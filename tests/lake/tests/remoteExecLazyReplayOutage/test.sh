@@ -29,7 +29,8 @@ for fallback in fail local; do
         remote_status 75 "$name-read" "$W/$name" T.B
         test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/$name-read.jsonl" --modules T.A,T.B \
           --expect 'T.A:result=local-cache' --expect 'T.B:result=error,code=UNAVAILABLE'
-        test_cmd_eq $'T.B\nT.A!' module_runs "$name-read"
+        # Under `fail` the job sends its request once more after a new hello found the service (`remoteFailAttempts`).
+        test_cmd_eq $'T.B\nT.A!\nT.B\nT.A!' module_runs "$name-read"
       else
         remote_status 0 "$name-read" "$W/$name" T.B
         test_cmd_eq $'local T.A\nlocal T.B' remote_results "$name-read"
