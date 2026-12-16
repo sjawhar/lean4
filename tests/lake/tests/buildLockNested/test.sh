@@ -23,19 +23,16 @@ for ws in a b; do
   printf 'import Dep\n' > "$ws/${ws^^}.lean"
 done
 
-# Recreates the lock file `$2`, and `$1` too on every other try, until `$2` comes after `$1` in the order Lake takes
-# build locks (device, then inode); fails if 50 tries do not get there.
+# Makes the lock file `$2` come after `$1` in the order Lake takes build locks (device, then inode): two new files in
+# this directory, compared, become the two lock files through hard links, the lower one `$1`. A file system that puts
+# the two on different devices still gives an order, which the comparison takes too.
 order_after() {
-  local d1 i1 d2 i2
-  for try in $(seq 50); do
-    read -r d1 i1 < <(stat -c '%d %i' "$1")
-    read -r d2 i2 < <(stat -c '%d %i' "$2")
-    if [ "$d2" -gt "$d1" ] || { [ "$d2" = "$d1" ] && [ "$i2" -gt "$i1" ]; }; then return 0; fi
-    rm -f "$2"; : > "$2"
-    if [ $((try % 2)) = 0 ]; then rm -f "$1"; : > "$1"; fi
-  done
-  echo "could not order $2 after $1" >&2
-  return 1
+  local a b da ia db ib
+  a=$(mktemp -p . lock.XXXXXX) b=$(mktemp -p . lock.XXXXXX)
+  read -r da ia < <(stat -c '%d %i' "$a")
+  read -r db ib < <(stat -c '%d %i' "$b")
+  if [ "$da" -gt "$db" ] || { [ "$da" = "$db" ] && [ "$ia" -gt "$ib" ]; }; then local t=$a; a=$b; b=$t; fi
+  ln -f "$a" "$1" && ln -f "$b" "$2" && rm -f "$a" "$b"
 }
 
 # Wait (up to 60 s) until `lean` has been started on `Dep.Slow`.

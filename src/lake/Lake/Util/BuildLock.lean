@@ -141,13 +141,14 @@ def outerLockIds : BaseIO (Array (UInt64 × UInt64)) := do
     | _ => none
   return inherited.toArray ++ (← heldBuildLockIds.get)
 
-/-- The error for a lock that `pid` holds, this process or an ancestor of it. -/
-def ancestorHolds (lockFile : FilePath) (pid : UInt32) : IO IO.Error := do
-  let self := pid == (← IO.Process.getPID)
-  return IO.userError s!"build lock '{lockFile}' is held by \
-    {if self then "this Lake process" else s!"Lake process {pid}, which this one runs under"}: a Lake build run \
-    from inside the build that holds the lock cannot wait for it to end. Run it after that build, or as a target \
-    of that build."
+/-- The error for a lock that this process or an ancestor of it holds: `pid` if known. -/
+def ancestorHolds (lockFile : FilePath) (pid? : Option UInt32) : IO IO.Error := do
+  let me ← IO.Process.getPID
+  let holder := match pid? with
+    | some pid => if pid == me then "this Lake process" else s!"Lake process {pid}, which this one runs under"
+    | none => "a Lake process this one runs under"
+  return IO.userError s!"build lock '{lockFile}' is held by {holder}: a Lake build run from inside the build that \
+    holds the lock cannot wait for it to end. Run it after that build, or as a target of that build."
 
 /-- Names this process in the holder file of the lock it now holds. A prober holds the holder file's lock shared only
 for a moment, so this waits for it a little, and leaves the file as it is if a prober stays. -/
@@ -184,9 +185,10 @@ def orderBlocks (lockFile : FilePath) : IO IO.Error := do
 Opens and takes each build lock of `locks` (lock files, each with the line `waiting` prints while it waits for it),
 exclusively, in the order of their devices and inodes (`lockIdLt`), and names this process in each one's holder file.
 Before it waits for any of them, it fails at once with an error naming the holder if one that it cannot take is held by
-this process or an ancestor of it, since that wait would never end. It also never waits for a lock that comes before
-one the processes it runs under hold (`outerLockIds`): the holder could be a build that waits for that later lock, which
-the build this one runs under holds while it waits for this one. On an error, releases what it took.
+this process or an ancestor of it, since that wait would never end. It also never waits for a lock that the processes
+it runs under hold (`outerLockIds`), or one that comes before one of theirs: the holder could be a build that waits for
+that later lock, which the build this one runs under holds while it waits for this one. On an error, releases what it
+took.
 -/
 public def acquireBuildLocks (locks : Array (FilePath × String)) : IO (Array BuildLockHold) := do
   let mut opened : Array ((UInt64 × UInt64) × FilePath × String × IO.FS.Handle) := #[]
@@ -200,16 +202,19 @@ public def acquireBuildLocks (locks : Array (FilePath × String)) : IO (Array Bu
   let sorted := opened.qsort fun (a, _) (b, _) => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
   -- No wait can end while this process or an ancestor holds a lock of the set
   for (id, lockFile, _, h) in sorted do
-    if (← heldBuildLockIds.get).contains id then throw (← ancestorHolds lockFile (← IO.Process.getPID))
+    if (← heldBuildLockIds.get).contains id then throw (← ancestorHolds lockFile (some (← IO.Process.getPID)))
     if ← h.tryLock then
       h.unlock
     else if let some pid ← ancestorHolder? lockFile then
-      throw (← ancestorHolds lockFile pid)
+      throw (← ancestorHolds lockFile (some pid))
   let outer ← outerLockIds
   let mut held : Array BuildLockHold := #[]
   try
     for (id, lockFile, waiting, h) in sorted do
       unless ← h.tryLock do
+        -- A busy lock that the processes this one runs under hold is theirs (their holder file may be unreadable: on
+        -- Windows, or from another PID namespace)
+        if outer.contains id then throw (← ancestorHolds lockFile none)
         if outer.any (lockIdLt id ·) then throw (← orderBlocks lockFile)
         IO.eprintln waiting
         h.lock

@@ -602,17 +602,19 @@ fi
 # Two local compiles in one build that import the same held module at different levels: `PubUser` imports `M` publicly,
 # which reads M's `.olean` but not its `.olean.private`, and `AllUser`, built after it, has `import all M`, which reads
 # both. The service does not answer for either, so each compiles on this machine and fetches the files of M that it
-# reads: that `PubUser`'s compile found M's public files readable says nothing of M's private one.
+# reads: that `PubUser`'s compile found M's public files readable says nothing of M's private one. A first build of
+# `Seed`, which imports `M`, leaves every output of `M` on the service.
 (
   tree="$W/levels"
   make_records "$tree"
-  printf '\n[[lean_lib]]\nname = "PubUser"\n\n[[lean_lib]]\nname = "AllUser"\n' >> "$tree/lakefile.toml"
+  printf '\n[[lean_lib]]\nname = "Seed"\n\n[[lean_lib]]\nname = "PubUser"\n\n[[lean_lib]]\nname = "AllUser"\n' >> "$tree/lakefile.toml"
+  printf 'module\npublic import M\n/-! A user of `M` that leaves it on the service. -/\npublic def seed : Nat := m\n' > "$tree/Seed.lean"
   printf 'module\npublic import M\n/-! A public user of `M`. -/\npublic def pub : Nat := m\n' > "$tree/PubUser.lean"
   printf 'module\npublic import PubUser\nimport all M\n/-! A user of the private part of `M`, built after `PubUser`. -/\npublic def all : Nat := pub + m\n' \
     > "$tree/AllUser.lean"
   export LAKE_CACHE_DIR="$W/levels-cache"
-  remote_build levels-seed "$tree" M
-  held_only "$tree" M olean olean.server olean.private ir.sig ir
+  remote_build levels-seed "$tree" Seed
+  held_only "$tree" M
   LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=PubUser,AllUser remote_build levels "$tree" AllUser
   match_text 'local PubUser' <(remote_results levels)
   match_text 'local AllUser' <(remote_results levels)
