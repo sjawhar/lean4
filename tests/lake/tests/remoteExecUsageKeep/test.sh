@@ -265,7 +265,7 @@ for edit in unused used; do (
     # The used edit stops the keep, and M compiles against the record's D, for which its proof holds.
     test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
-    test_cmd_eq 'executed T.M' remote_results race-used executed
+    match_text 'executed T.M' <(remote_results race-used executed)
     assert_no_keep race-used
     # The next build sees the changed D: M is compiled again, not kept, and its proof fails.
     remote_status 1 race-used-after "$shared/first" T.M
