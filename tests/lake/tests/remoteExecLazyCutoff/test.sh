@@ -4,7 +4,7 @@ source ../common.sh
 source ../remoteExec/lazy.sh
 export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1 LAKE_REMOTE_EXEC_LAZY=1
 
-# K-2: a remote result must finish its usage pack immediately without touching the other outputs.
+# K-2: a remote result must finish its usage pack immediately, fetching only its `.usage` and `.resolved`.
 cutoff_outputs() {
   local tree=$1
   shift
@@ -19,9 +19,9 @@ unused_edit "$W/removed"
 remote_build rebuilt-a "$W/removed" T.A
 match_text 'executed T.A' <(remote_results rebuilt-a)
 cutoff_outputs "$W/removed" T.A
-rm "$W/removed/$OUT/A.olean"
+# The decisions of B and C take A's file digest from A's record: no output of A is fetched.
 remote_build keep-after-fetch "$W/removed" -v T.C
-match_text lib/lean/T/A.olean <(materialized keep-after-fetch)
+no_match_pat 'lib/lean/T/A\.' <(materialized keep-after-fetch)
 no_match_pat '^T\.(A|B)!?$' <(module_runs keep-after-fetch)
 
 # K-1b: the job that rewrites A must publish the usepack before B checks it.
@@ -66,10 +66,11 @@ for mode in 0 1; do (
   match_text 'usage cutoff: decision T.B' "$W/modsys-edit-$mode.out"
 ); done
 test_cmd_eq "$(remote_results modsys-edit-0)" remote_results modsys-edit-1
-for spec in "${module_imports[@]:1}"; do
-  match_text "lib/lean/M.${spec#*:}" <(materialized modsys-edit-1)
+# The lazy decision takes the file digests of M's module-system files from M's record, without fetching them.
+for spec in "${module_imports[@]}"; do
+  no_match_text "lib/lean/M.${spec#*:}" <(materialized modsys-edit-1)
 done
-files_match "$W/modsys-0" "$W/modsys-1" "${module_imports[@]}"
+lazy_check records "$W/modsys-0" "$W/modsys-1" M
 
 # K-5: share a cache containing the edited A. Remove only B's exact mapping to prove that
 # the third tree takes the usage-index branch, not the ordinary cache-hit branch.
@@ -89,3 +90,24 @@ match_text 'kept T.B' <(remote_results index-hit)
 test_cmd_eq '' requests index-hit run
 cutoff_outputs "$W/index-fresh" T.A T.B
 no_match_text quarantine "$W/index-hit.out"
+
+# K-6: with the cutoff on, a lazy build fetches no `.olean`, and its usage keys equal an eager build's.
+(
+  unset LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
+  export FAKE_CAS="$W/keys-cas"
+  new_chain keys-eager
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build keys-eager "$W/keys-eager" T.C
+  collect_record_parts "$W/keys-eager" "$W/keys-eager-parts" "${chain[@]}"
+  new_chain keys-lazy
+  remote_build keys-lazy "$W/keys-lazy" T.C
+  no_match_pat '\.olean' <(materialized keys-lazy)
+  cutoff_outputs "$W/keys-lazy" "${chain[@]}"
+  collect_record_parts "$W/keys-lazy" "$W/keys-lazy-parts" "${chain[@]}"
+  lazy_check same-keys "$W/keys-eager-parts" "$W/keys-lazy-parts" "${chain[@]}"
+  # A later build of the lazy tree keeps B from the records, again without fetching an `.olean`.
+  unused_edit "$W/keys-lazy"
+  remote_build keys-lazy-edit "$W/keys-lazy" -v T.C
+  match_text 'executed T.A' <(remote_results keys-lazy-edit)
+  match_text 'kept T.B' <(remote_results keys-lazy-edit kept)
+  no_match_pat '\.olean' <(materialized keys-lazy-edit)
+)

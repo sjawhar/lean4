@@ -1063,6 +1063,8 @@ beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
   try
+    for file in #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.irSigFile, mod.irFile] do
+      dropHeldFileDigest file
     removeStamp mod.outputsStampFile mod.name.toString
     removeOutputFile mod.ltarFile
     removeOutputFile mod.oleanFile
@@ -2822,8 +2824,12 @@ partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
       unless (selected.find? ext).map (·.hash) == (arts.find? ext).map (·.hash) do
         error s!"{mod.name}: local compilation changed its .{ext}; run `lake build {mod.name}` again"
 
-/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. -/
-partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage := false) : JobM Unit := do
+/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. A reader
+that only digests the import files (`digestOnly`: a usage-cutoff decision or a request's usage evidence, not a compile on
+this machine) fetches no file whose usage-cutoff digest the import's service record holds: it records that digest for
+the file (`holdFileDigest`), which `contentHash` then takes. -/
+partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage := false) (digestOnly := false) :
+    JobM Unit := do
   unless (← getLakeEnv).remoteExec?.isSome do return
   for (n, paths) in imports do
     let missing ← paths.toArrays.anyM fun row => row.anyM fun path => return !(← path.pathExists)
@@ -2836,9 +2842,17 @@ partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage :=
     let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
     if missing then
       if let some record ← imp.serviceRecordOf? arts then
-        let exts := importOutputExts paths
-        unless (← imp.fetchRecordedOutputs? record exts (some arts.descrs) (some arts)) do
-          imp.buildHeldLocally exts (some arts.descrs)
+        let mut exts := #[]
+        for path in paths.toArrays.flatten, ext in importOutputExts paths do
+          if ← path.pathExists then continue
+          if digestOnly then
+            if let some digest := (record.outputs.get? ext).bind (·.fileDigest?) then
+              holdFileDigest path digest
+              continue
+          exts := exts.push ext
+        unless exts.isEmpty do
+          unless (← imp.fetchRecordedOutputs? record exts (some arts.descrs) (some arts)) do
+            imp.buildHeldLocally exts (some arts.descrs)
     -- The usage pack is made by Lake, not by the service. Look up the pack of the trace
     -- that describes this import, without putting a path-named file in the artifact cache.
     if missingPack && paths.olean? == some imp.oleanFile then
@@ -2946,7 +2960,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
     JobM (Option α) := do
   let candidates ← (← getLakeCache).usageCandidates mod.pkg.cacheScope presetup.localTrace.hash
   if candidates.isEmpty then return none
-  fetchImportOutputs importArts (readUsage := true)
+  fetchImportOutputs importArts (readUsage := true) (digestOnly := true)
   -- The views this lookup added, with wall and current-thread CPU nanoseconds spent reading them
   let views ← IO.mkRef ((0, 0, 0) : Nat × Nat × Nat)
   let memo ← IO.mkRef ({} : UsageMemo)
@@ -3206,7 +3220,11 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   let remote? ← if requireRecord then mod.usableRecord? savedTrace else pure none
   unless (← mod.usageCutoffApplies presetup remote?) do return ← noVerdict "its outputs are missing"
   if let some record := remote? then
-    unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?
+    -- The decision only digests the `.olean`, so a digest that the record holds stands for it
+    let heldDigest? := (record.outputs.get? "olean").bind (·.fileDigest?)
+    if let some digest := heldDigest? then
+      unless ← mod.oleanFile.pathExists do holdFileDigest mod.oleanFile digest
+    else unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?
         (replay? := replay?.map fun replay _ => replay record)) do
       return ← noVerdict "the build service did not answer"
   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
@@ -3215,7 +3233,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     if let some descrs := savedTrace.moduleOutputDescrs? then
       mod.restoreMissingSidecars data.depHash descrs.olean.hash
   let setup ← mkModuleSetup mod presetup
-  fetchImportOutputs setup.importArts (readUsage := true)
+  fetchImportOutputs setup.importArts (readUsage := true) (digestOnly := true)
   let verdict ← mod.usageVerdict presetup setup.importArts hashes
   -- The decision, and the importees whose records it took
   if ← logsUsageCutoffRecords then
@@ -3411,7 +3429,8 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
 outputs are checked as they are fetched and read), every output of `record` is in the build directory, and its hash is
 taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch reruns no producer of a lost blob
 `inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the bytes parsed for the usage key
-must match the same run's record. -/
+must match the same run's record; a lazy result's held `.olean` gives both its Lake hash (`hashes`) and its file digest
+(`RemoteExec.RecordOutput.fileDigest?`) from the service's hash action (`Module.heldOutputHashes`). -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
     (hashes : Std.TreeMap String Hash := {}) (verifyBlobs inPromotion := false) :
@@ -3431,6 +3450,13 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let matchesDigest (ext : String) (bytes : ByteArray) : Bool :=
     (record.outputs.get? ext).any fun (out : RemoteExec.RecordOutput) => out.matchesBytes bytes
   let made : ModuleOutputArtifacts × Option ModuleUsage.Digest ← withBuildSlot do
+    let heldDigest? : Option ModuleUsage.Digest := do
+      guard (verifyBlobs && hashes.contains "olean")
+      (record.outputs.get? "olean") >>= (·.fileDigest?)
+    if let some oleanDigest := heldDigest? then
+      let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
+        (hashes := hashes) (checked := checked)
+      return (arts, if inputs?.isSome then some oleanDigest else none)
     let olean ← match kept.get? "olean" with
       | some olean => pure olean
       | none =>
@@ -3822,7 +3848,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     let byPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
     -- An exact replay needs no usage key for the retried outputs, and its inputs must start no build.
     let inputs? ← if ← getNoBuild then pure none else do
-      fetchImportOutputs serviceArts (readUsage := true)
+      fetchImportOutputs serviceArts (readUsage := true) (digestOnly := true)
       let (modsys, untrusted?) ← usekeyBefore serviceArts
       pure (some {importArts := serviceArts, modsys, untrusted?})
     source.state.set (.inline (some byPath) inputs?)
@@ -3962,9 +3988,17 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
 public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
+/--
+The Lake hashes of the outputs of `record` that the module leaves on the build service, with `record` holding their
+usage-cutoff file digests (`RemoteExec.RecordOutput.fileDigest?`): from the module's Lake cache entry or saved trace when
+its record names the same digest, else from the service's hash action (`hashHeldFiles`). With the usage cutoff on
+(`usage`), the caller fetches the `.usage` and `.resolved`, and an output whose file digest no record holds is hashed on
+the service, since a cutoff read takes that digest in place of the file. `none` if the service does not answer the hash
+action.
+-/
 def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (usage : Bool) (inputHash : Hash) (savedTrace : SavedTrace) :
-    JobM (Except PromotionError (Option (Std.TreeMap String Hash))) := do
+    JobM (Except PromotionError (Option (Std.TreeMap String Hash × RemoteExec.Record))) := do
   let cached? ← if (← mod.pkg.isArtifactCacheReadable) then
       try (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash catch e => do
         dropLogFrom e
@@ -3975,20 +4009,23 @@ def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteE
   let cachedRecord? := cached?.bind (·.remote?)
   let tracedDescrs? := savedTrace.moduleOutputDescrs?
   let tracedRecord? := savedTrace.remote?
-  let matched (ds : Option ModuleOutputDescrs) (r : Option RemoteExec.Record) ext digest : Option Hash := do
+  let matched (ds : Option ModuleOutputDescrs) (r : Option RemoteExec.Record) ext digest :
+      Option (Hash × Option ModuleUsage.Digest) := do
     let o ← r >>= (·.outputs.get? ext)
-    guard (o.digest == digest)
+    guard (o.digest == digest && (!usage || o.fileDigest?.isSome))
     let d ← ds >>= (·.find? ext)
     guard (d.ext == ext)
-    return d.hash
+    return (d.hash, o.fileDigest?)
   let mut missing := #[]
   let mut hashes : Std.TreeMap String Hash := {}
+  let mut record := record
   for (rel, ext, file) in mod.remoteOutputFiles usage do
-    if usage && (#["olean", "usage", "resolved"] : Array String).contains ext then continue
+    if usage && (#["usage", "resolved"] : Array String).contains ext then continue
     let some o := record.outputs.get? ext | continue
-    if let some h := matched cachedDescrs? cachedRecord? ext o.digest <|>
+    if let some (h, digest?) := matched cachedDescrs? cachedRecord? ext o.digest <|>
         matched tracedDescrs? tracedRecord? ext o.digest then
       hashes := hashes.insert ext h
+      record := record.withFileDigest ext digest?
     else
       missing := missing.push (rel, ext, file, o)
   let result? ← match ← hashHeldFiles s mod.name.toString (missing.map fun (rel, _, file, o) => (rel, file, o)) with
@@ -3996,8 +4033,11 @@ def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteE
     | .error e => return .error e
   let some result := result? | return .ok none
   for i in [0:missing.size] do
-    hashes := hashes.insert missing[i]!.2.1 result[i]!
-  return .ok (some hashes)
+    let ext := missing[i]!.2.1
+    let (h, digest) := result[i]!
+    hashes := hashes.insert ext h
+    record := record.withFileDigest ext (some digest)
+  return .ok (some (hashes, record))
 
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
 service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
@@ -4067,20 +4107,22 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if record.action.isEmpty || record.outputs.size != found.size then
       error s!"{mod.name}: the build service returned an invalid output record"
     mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
-    let hashes? : Option (Std.TreeMap String Hash) ← if s.cfg.lazy then do
+    -- The cutoff reads the `.usage` and `.resolved` themselves, and only the digest of the `.olean`
+    let held? : Option (Std.TreeMap String Hash × RemoteExec.Record) ← if s.cfg.lazy then do
       if usage then
-        unless (← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]
+        unless (← mod.fetchRecordedOutputs? record #["usage", "resolved"]
             (inAction? := some (outcome, attempt, pos))) do
           remoteUnavailable s outcome attempt pos (← remoteEpoch)
             s!"the build service did not answer while fetching cutoff inputs for {mod.name}"
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
       match ← mod.heldOutputHashes s record usage inputHash savedTrace with
-      | .ok hashes? => pure hashes?
+      | .ok held? => pure held?
       | .error e => e.leave s outcome attempt pos
     else pure none
-    let hashes ← hashes?.getDM do
+    if held?.isNone then
       materializeOrLeave s outcome attempt pos mod.name.toString (found.map fun (_, d, p, x) => (d, p, x))
-      pure {}
+    let hashes : Std.TreeMap String Hash := (held?.map (·.1)).getD {}
+    let record := (held?.map (·.2)).getD record
     outcome.set (run.asError "source-changed")
     mod.checkSourceUnchanged presetup
     outcome.set (run.asError "materialize")

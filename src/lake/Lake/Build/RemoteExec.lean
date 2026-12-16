@@ -2049,19 +2049,24 @@ where
     for task in inFlight do answers := answers.push (← IO.wait task)
     return answers
 
-def lakeHashScript : String := r#"import Init
+/-- Prints, for each file it is given, its path, its Lake hash and its usage-cutoff file digest, the functions that Lake
+applies to a file on this machine (`computeBinFileHash`, `Lean.ModuleUsage.fileDigest`), taken from the toolchain that
+runs the script. -/
+def lakeHashScript : String := r#"import Lean.Util.ModuleUsage.Basic
 
 def main (args : List String) : IO Unit := do
   for rel in args do
     let bytes ← IO.FS.readBinFile (System.FilePath.mk rel)
-    IO.println s!"{rel}\t{hash bytes}"
+    IO.println s!"{rel}\t{hash bytes}\t{(Lean.ModuleUsage.fileDigestOfBytes bytes).hex}"
 "#
 
-/-- The hash action needs uploads that eager builds avoid. On `UNAVAILABLE` or `TIMEOUT`, `none` asks the caller to
-fetch and hash the outputs locally instead, without changing the session's verdict on other requests. -/
+/-- The Lake hash and usage-cutoff file digest of each of `files`, which the build service holds, from a cached action
+on the service (`lakeHashScript`). The hash action needs uploads that eager builds avoid. On `UNAVAILABLE` or `TIMEOUT`,
+`none` asks the caller to fetch and hash the outputs locally instead, without changing the session's verdict on other
+requests. -/
 public def hashHeldFiles (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) :
-    JobM (Except PromotionError (Option (Array Hash))) := do
+    JobM (Except PromotionError (Option (Array (Hash × ModuleUsage.Digest)))) := do
   if files.isEmpty then return .ok (some #[])
   let rels := files.map (·.1)
   let params := Json.mkObj [
@@ -2094,13 +2099,15 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     return .error (.failed (bad "expected one hash for each requested output"))
   let mut hashes := #[]
   for (rel, line) in rels.toList.zip lines do
-    let [actual, value] := line.split '\t' |>.toList
+    let [actual, value, digest] := line.split '\t' |>.toList
       | return .error (.failed (bad s!"malformed hash line for {rel}"))
     let some n := if value.all Char.isDigit then value.toNat? else none
       | return .error (.failed (bad s!"invalid hash for {rel}"))
+    let some d := ModuleUsage.Digest.ofHex? digest.copy
+      | return .error (.failed (bad s!"invalid file digest for {rel}"))
     unless actual == rel.toSlice && n < 2^64 do
       return .error (.failed (bad s!"unexpected hash line for {rel}"))
-    hashes := hashes.push (Hash.ofHashable n.toUInt64)
+    hashes := hashes.push (Hash.ofHashable n.toUInt64, d)
   return .ok (some hashes)
 
 /-- A native artifact that a service action made (`NativeAction.buildRemote`), with the service's record of it, the

@@ -791,6 +791,27 @@ def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsag
     if (← (do h.write (DigestLog.encode file stamp digest); h.flush : IO Unit).toBaseIO) matches .error _ then
       set (some (none : Option IO.FS.Handle))
 
+instance : Nonempty (Shards 256 (Std.HashMap FilePath ModuleUsage.Digest)) :=
+  ⟨⟨Vector.replicate 256 Classical.ofNonempty⟩⟩
+
+/-- The usage-cutoff file digest of each output path that this process left on the build service, taken from the
+service's record of it (`RemoteExec.RecordOutput.fileDigest?`) by the reader that would otherwise fetch the output
+(`holdFileDigest`). `stampedDigestStamped` takes it only while no file is at the path: a fetch writes there only bytes
+that the record names. -/
+builtin_initialize heldFileDigests : Shards 256 (Std.HashMap FilePath ModuleUsage.Digest) ← Shards.new 256 {}
+
+/-- Records `digest` as the usage-cutoff file digest of the held output at `file` (`heldFileDigests`). -/
+public def holdFileDigest (file : FilePath) (digest : ModuleUsage.Digest) : BaseIO Unit :=
+  (heldFileDigests.get (Hashable.hash file)).atomically (modify (·.insert file digest))
+
+/-- Forgets the held output at `file` (`heldFileDigests`), whose path a build is about to write. -/
+public def dropHeldFileDigest (file : FilePath) : BaseIO Unit :=
+  (heldFileDigests.get (Hashable.hash file)).atomically (modify (·.erase file))
+
+/-- The digest that `holdFileDigest` recorded for `file`, if any. -/
+public def heldFileDigest? (file : FilePath) : BaseIO (Option ModuleUsage.Digest) :=
+  (heldFileDigests.get (Hashable.hash file)).atomically (return (← get)[file]?)
+
 /--
 The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), never read from a
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
@@ -800,7 +821,8 @@ workspace's stamped digest log that earlier Lake processes wrote (`BuildContext.
 computed here under a settled stamp goes to the build's memo, and to the log only if the stamp's file system sets
 status-change times itself (`Lean.ModuleUsage.stampsFine`, with a nonzero nanosecond field): on others (NFS, FUSE such
 as sshfs, which copies the modification time) a stamp can stay while the bytes change, or look older than the server's
-file, across processes.
+file, across processes. With no file at the path, an output held on the build service gives the digest of the bytes the
+service's record names (`heldFileDigests`), which is what a fetch would write.
 -/
 def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option ModuleUsage.FileStamp) := do
   let ctx ← getBuildContext
@@ -812,6 +834,8 @@ def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option 
       if recorded == stamp then
         memo.atomically (modify (·.insert file (stamp, hash)))
         return (hash, some stamp)
+  else if !(← file.pathExists) then
+    if let some digest ← heldFileDigest? file then return (digest, none)
   let (hash, stamp?) ← ModuleUsage.fileDigestStamped file
   if let some stamp := stamp? then
     memo.atomically (modify (·.insert file (stamp, hash)))

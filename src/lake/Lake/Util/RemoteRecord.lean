@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lean.Data.Json
+public import Lean.Util.ModuleUsage.Basic
 public import Lake.Util.JsonObject
 import Lake.Util.String
 import Init.Data.String.Legacy
@@ -42,18 +43,25 @@ public instance : FromJson Digest := ⟨fun j => do
 public def empty : Digest := ⟨"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 0⟩
 end Digest
 
+instance : Repr Lean.ModuleUsage.Digest := ⟨fun d _ => repr d.hex⟩
+
 /-- One output of a service record (`Record`). -/
 public structure RecordOutput where
   digest : Digest
   executable : Bool := false
+  /-- The output's usage-cutoff file digest (`Lean.ModuleUsage.fileDigest`, the XXH3-128 of its bytes), when Lake took
+  it from the service with the output's Lake hash instead of fetching the output (`hashHeldFiles`). A usage-cutoff read
+  takes it while the output is not on this machine. No action takes it. -/
+  fileDigest? : Option Lean.ModuleUsage.Digest := none
   deriving Inhabited, Repr
 
-public instance : ToJson RecordOutput :=
-  ⟨fun o => Json.mkObj [("digest", toJson o.digest), ("executable", o.executable)]⟩
+public instance : ToJson RecordOutput := ⟨fun o => Json.mkObj <|
+  [("digest", toJson o.digest), ("executable", toJson o.executable)] ++
+    (o.fileDigest?.map fun d => ("fileDigest", toJson d)).toList⟩
 
 public instance : FromJson RecordOutput := ⟨fun j => do
   let o ← JsonObject.fromJson? j
-  return {digest := ← o.get "digest", executable := ← o.getD "executable" false}⟩
+  return {digest := ← o.get "digest", executable := ← o.getD "executable" false, fileDigest? := ← o.get? "fileDigest"}⟩
 
 /--
 The build service's record of a target's outputs, the `remote` field of its trace and of its Lake
@@ -80,5 +88,11 @@ public def Record.ofOutputs (action : String) (outputs : Array (String × Digest
 /-- Whether the record's output `name` is executable (`false` when the record has no such output). -/
 public def Record.executable (r : Record) (name : String) : Bool :=
   (r.outputs.get? name).any (·.executable)
+
+/-- The record with `digest?`, when given, as the usage-cutoff file digest of its output `name`, if it has that output. -/
+public def Record.withFileDigest (r : Record) (name : String) (digest? : Option Lean.ModuleUsage.Digest) : Record :=
+  match digest?, r.outputs.get? name with
+  | some digest, some o => {r with outputs := r.outputs.insert name {o with fileDigest? := some digest}}
+  | _, _ => r
 
 end Lake.RemoteExec

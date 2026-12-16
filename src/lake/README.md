@@ -627,6 +627,8 @@ By default (`LAKE_REMOTE_EXEC_LAZY` unset), Lake records the outputs of a servic
 
 When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. If fetching succeeds, the module keeps its cached or executed result without a local compile, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. A failed fetch follows the usual fallback policy. Other hash-action errors still fail the build.
 
+With `LAKE_USAGE_CUTOFF` on, Lake fetches each service result's `.usage` and `.resolved`, which the cutoff reads, and holds its other outputs as well. A usage key binds the file digests of the module's `.olean` and of its closure's module-system files; Lake takes them from the same hash action, keeps them in the service record (`fileDigest`), and a cutoff decision or a request's usage evidence takes them for a held file instead of fetching it.
+
 With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, or whose inputs Lake could not trace again, has no saved trace, so Lake writes all of its outputs, as with `LAKE_REMOTE_EXEC_LAZY=0`.
 
 These commands fetch held files they need:
