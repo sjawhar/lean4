@@ -21,6 +21,7 @@ import Lake.Util.Proc
 import Lean.Compiler.FFI
 import Std.Data.HashMap
 import Std.Time
+import Lake.Util.LockedBuild
 
 /-! # Build-service mode for Lake (client side, contract C5.1)
 
@@ -1065,13 +1066,18 @@ public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : A
         code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
 
 /-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
-before (see `callService`). -/
+before (see `callService`). The daemon writes over files that other checks of the build may have seen, so the paths
+are noted as rewritten before and after (`noteRewrites`). -/
 public def materializeFiles (s : RemoteSession) (epoch : Nat)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
     JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
   let arr := files.map fun (d, p, exe) =>
     Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
-  match ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost with
+  let paths := files.map (·.2.1)
+  noteRewrites paths
+  let answer ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost
+  noteRewrites paths
+  match answer with
   | .error e => return .error e
   | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
     | .ok r => return .ok r

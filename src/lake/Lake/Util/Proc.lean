@@ -16,15 +16,15 @@ namespace Lake
 builtin_initialize spawnMutex : Std.Mutex Unit ← Std.Mutex.new ()
 
 /--
-The handle of the workspace build lock this process holds (`Workspace.withBuildLock`), if any: the
-processes Lake spawns while it is held inherit it (see `spawnProc`).
+The handles of the build locks this process holds (`Workspace.withBuildLock`): the workspace's and each of its
+packages' it could open. The processes Lake spawns while they are held inherit them (see `spawnProc`).
 -/
-public builtin_initialize buildLockHandle : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
+public builtin_initialize buildLockHandles : IO.Ref (Array IO.FS.Handle) ← IO.mkRef #[]
 
 /--
 Spawns a process. Every process Lake's own code starts is spawned here, one spawn at a time (code
 that a package's configuration runs, such as a custom target, may start processes itself). The
-processes a build spawns inherit the workspace build lock (`buildLockHandle`), so that the compilers
+processes a build spawns inherit the build locks (`buildLockHandles`), so that the compilers
 of a killed Lake keep the workspace locked until they exit. A process that may outlive the build in
 a session of its own (the kept-module checker, the detached `lake cache push` of the shared remote
 cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
@@ -34,10 +34,10 @@ other spawn can overlap.
 public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
     IO (IO.Process.Child args.toStdioConfig) :=
   spawnMutex.atomically do
-    let lock? ← if inheritBuildLock then pure none else buildLockHandle.get
-    if let some h := lock? then h.setInheritable false
+    let locks ← if inheritBuildLock then pure #[] else buildLockHandles.get
+    for h in locks do h.setInheritable false
     try IO.Process.spawn args
-    finally if let some h := lock? then h.setInheritable true
+    finally for h in locks do h.setInheritable true
 
 /--
 Runs a process to completion, as `IO.Process.output` does, spawning it with `spawnProc`: its

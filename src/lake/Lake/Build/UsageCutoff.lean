@@ -12,6 +12,7 @@ public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Build.UsagePack
+import Lake.Util.LockedBuild
 
 /-!
 # Usage cutoff
@@ -822,6 +823,7 @@ def heldDigestStamped? (file : FilePath) : BaseIO (Option (ModuleUsage.Digest ×
   if ← file.pathExists then return none
   return (← heldFileDigest? file).map fun d => (d, heldStamp d)
 
+
 /--
 The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), never read from a
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
@@ -1045,7 +1047,10 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : J
   if cands.isEmpty then return 0
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  -- A record of files only this process writes stands from the build lock on, else from the decision's start
+  let ok ← parallelMap cands fun (_, f) => do
+    let since ← lockedSince? (f.files.flatMap fun o => #[o.path] ++ o.pack?.toArray)
+    observedSince f.observed f.files (since.getD hashes.t0) t
   let mut taken := #[]
   let mut took := #[]
   for c in cands, b in ok do
@@ -1279,7 +1284,10 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
   if cands.isEmpty then return (snap, 0)
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  -- A record of files only this process writes stands from the build lock on, else from the decision's start
+  let ok ← parallelMap cands fun (_, f) => do
+    let since ← lockedSince? (f.files.flatMap fun o => #[o.path] ++ o.pack?.toArray)
+    observedSince f.observed f.files (since.getD hashes.t0) t
   let mut took := #[]
   let mut taken := #[]
   for c in cands, b in ok do

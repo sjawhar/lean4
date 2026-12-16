@@ -28,6 +28,7 @@ import Std.Sync.Mutex
 import Init.Data.String.Search
 import Init.Data.Iterators.Consumers
 import Lake.Util.Sha256
+import Lake.Util.LockedBuild
 
 /-! # Module Build Definitions -/
 
@@ -1055,6 +1056,12 @@ def removeOutputFile (file : FilePath) : IO PUnit := do
   removeFileIfExists file
   clearFileHash file
 
+/-- The paths of the module's outputs and usage-cutoff records that a check can see (`ObservedFile`): those a write of
+its outputs must note first (`noteRewrites`). -/
+def Module.observedOutputFiles (mod : Module) : Array FilePath :=
+  #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.irSigFile, mod.irFile, mod.usepackFile,
+    mod.usageFile, mod.resolvedFile, mod.usekeyFile]
+
 /--
 Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files. Lake owns the
 usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
@@ -1063,6 +1070,7 @@ beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
   try
+    noteRewrites mod.observedOutputFiles
     for file in #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.irSigFile, mod.irFile] do
       dropHeldFileDigest file
     removeStamp mod.outputsStampFile mod.name.toString
@@ -1436,6 +1444,8 @@ where
   restore (file : FilePath) (descr? : Option ArtifactDescr) (writeHash := true) : JobM Unit := do
     let some descr := descr? | return
     if (← file.pathExists) then return
+    -- An importer's job writes an import's records, which other importers' checks may have seen absent
+    noteRewrites #[file]
     -- Only the local cache (`resolveArtifact` downloads nothing without a cache service), and only an entry with the
     -- bytes the mapping names: the file is then the record of the compile the mapping describes, and readable
     try
@@ -1449,6 +1459,7 @@ where
         createParentDirs file
         if let .error _ ← (IO.FS.hardLink art.path file).toBaseIO then
           unless (← file.pathExists) do writeBinFileReplacing file bytes
+      noteRewrites #[file]
     catch e =>
       dropLogFrom e
 
@@ -2299,6 +2310,8 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
   -- the usage sidecars go too, as in a promotion
   mod.clearOutputArtifacts
   let arts ← mod.restoreAllArtifacts arts
+  -- Other checks of the build may have seen the files this promotion replaced
+  noteRewrites mod.observedOutputFiles
   checkPromotionCanceled
   let descrs := if localHash?.isSome then arts.descrs.withoutRecords else arts.descrs
   writeBuildTrace mod.traceFile depTrace (toJson descrs) log
@@ -2812,6 +2825,26 @@ def Module.withHeldFileDigests (mod : Module) (record : RemoteExec.Record) : Job
     record := record.withFileDigest ext (some digest)
   return record
 
+/--
+The imports whose outputs `fetchImportOutputs` found readable in this build, by module: the reading taken before that
+check (`ModuleUsage.monoNow`), whether every file was on disk (else a digest-only reader found the others held, with
+their file digests registered), and whether the usage pack was there. Used only for an import whose files only this
+process writes (`lockedSince?`), and only while the entry is later than their last rewrite.
+-/
+builtin_initialize ensuredImports : Std.Mutex (Std.HashMap Lean.Name (UInt64 × Bool × Bool)) ← Std.Mutex.new {}
+
+/-- Whether `fetchImportOutputs` found import `n` readable after `since` for a reader that is `digestOnly` or not and
+reads its usage pack or not (`ensuredImports`). -/
+def ensuredImport? (n : Lean.Name) (since : UInt64) (digestOnly readUsage : Bool) : BaseIO Bool := do
+  let some (t, onDisk, pack) := (← ensuredImports.atomically get)[n]? | return false
+  return t > since && (onDisk || digestOnly) && (pack || !readUsage)
+
+/-- Records that `fetchImportOutputs` found import `n` readable in a check that started at `t` (`ensuredImports`). -/
+def ensureImport (n : Lean.Name) (t : UInt64) (onDisk pack : Bool) : BaseIO Unit :=
+  ensuredImports.atomically <| modify fun m => m.insert n <| match m[n]? with
+    | some (t', onDisk', pack') => if t' ≥ t then (t', onDisk', pack') else (t, onDisk, pack)
+    | none => (t, onDisk, pack)
+
 mutual
 
 partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
@@ -2852,15 +2885,24 @@ partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage :=
     JobM Unit := do
   unless (← getLakeEnv).remoteExec?.isSome do return
   for (n, paths) in imports do
+    let files := paths.toArrays.flatten
+    let pack? := if readUsage then paths.olean?.map UsagePack.packOf else none
+    -- An import this build already found readable, whose files only this process writes (`ensuredImports`)
+    let watched := files ++ pack?.toArray
+    if let some since ← lockedSince? watched then
+      if (← ensuredImport? n since digestOnly readUsage) then continue
+    let t ← ModuleUsage.monoNow
     -- A digest-only reader takes a file that the import's own job left held on the service (`holdHeldDigests`)
     let absent (path : FilePath) : JobM Bool := do
       if ← path.pathExists then return false
       return !(digestOnly && (← heldFileDigest? path).isSome)
     let missing ← paths.toArrays.anyM fun row => row.anyM absent
-    let missingPack ← match (if readUsage then paths.olean? else none) with
-      | some olean => do pure !(← (UsagePack.packOf olean).pathExists)
+    let missingPack ← match pack? with
+      | some pack => do pure !(← pack.pathExists)
       | none => pure false
-    unless missing || missingPack do continue
+    unless missing || missingPack do
+      ensureImport n t (onDisk := ← files.allM (·.pathExists)) readUsage
+      continue
     let some imp ← findModule? n | continue
     let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
     let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
@@ -2889,6 +2931,11 @@ partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage :=
       if let .ok data := trace then
         if trace.moduleOutputDescrs?.any (·.olean.hash == arts.olean.hash) then
           imp.restoreMissingSidecars data.depHash arts.olean.hash (packOnly := true)
+    let packReady ← match pack? with
+      | some pack => pack.pathExists
+      | none => pure true
+    if packReady then
+      ensureImport n t (onDisk := ← files.allM (·.pathExists)) readUsage
 
 /--
 Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
@@ -3655,6 +3702,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let inputs? ← inlineUsageInputs? source?
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let materializeEpoch ← remoteEpoch
+  -- The promotion writes over files that other checks of this build may have seen
+  noteRewrites mod.observedOutputFiles
   let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
   -- The files can hold other bytes now
   mod.clearOutputHashes
@@ -3668,6 +3717,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   removeFileIfExists mod.usekeyFile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? (inPromotion := true)
+  -- The promotion's records are written now; another check may have seen the files it replaced
+  noteRewrites mod.observedOutputFiles
   checkPromotionCanceled
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
@@ -4607,6 +4658,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
           if (← compiled) && ms > 0 then
             let imports := presetup.directImports.filterMap (·.module?.map (·.name))
             mt.record {name := mod.name, ms, imports}
+        -- Whatever the job wrote, it wrote before an importer's check sees its files
+        noteRewrites mod.observedOutputFiles
         return .done (← adjustMTime arts mod.traceFile)
       | .wait wait => return .wait wait
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
@@ -5392,8 +5445,10 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       mod.fetchOutputs #["olean", "olean.server", "olean.private"] (arts? := some elabArts)
       fetchImportOutputs irSetup.importArts
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
+      noteRewrites #[mod.irFile, mod.cFile]
       mod.clearIROutputArtifacts
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
+      noteRewrites #[mod.irFile, mod.cFile]
     let arts ← mod.computeIRArtifacts elabArts upToDate
     let arts ← adjustMTime arts mod.irTraceFile
     let arts ← trackOutputsIfEnabled jobHash arts

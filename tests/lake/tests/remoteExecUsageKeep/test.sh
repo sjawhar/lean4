@@ -194,6 +194,10 @@ make_shared() {
   printf 'name = "first"\n[[require]]\nname = "shared"\npath = "../dep"\n[[lean_lib]]\nname = "T"\n' > "$dir/first/lakefile.toml"
   printf 'name = "second"\n[[require]]\nname = "shared"\npath = "../dep"\n' > "$dir/second/lakefile.toml"
   printf '/-! The shared input. -/\ndef sharedValue : Nat := 1\n' > "$dir/dep/D.lean"
+  # No build can take the shared package's build lock (a directory stands where its file would be), so the second
+  # workspace's build of D runs while the first's is held: there the usage cutoff checks D's files again in each
+  # decision, which is what these rows test. (With the lock, the second build waits: buildLockNested's L-1.)
+  mkdir -p "$dir/dep/.lake/build.lock"
 }
 
 # Two workspaces use the same module; restore the exact times, not its old contents.
@@ -306,6 +310,39 @@ for edit in unused used; do (
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
   usepack_has "$pack" k
+)
+
+# An import file removed from a package directory that no build lock covers, after an earlier request of the build found
+# it, is looked for again: the request's import fetch keeps no memo of it there (`ensuredImports` only serves files
+# under a held build lock), so M's request takes D's digest from D's record instead of reading a missing file. E reads D
+# first; Slow, whose request waits, does not import D, so the removal touches no action in flight.
+(
+  shared="$W/memo"
+  export FAKE_CAS="$shared-cas"
+  make_shared "$shared"
+  printf 'import D\n/-! The first reader of the shared module. -/\ndef e : Nat := 0\n' > "$shared/first/T/E.lean"
+  printf '/-! This action waits before reading its inputs. -/\ndef pause : Nat := 0\n' > "$shared/first/T/Slow.lean"
+  printf 'import T.E\nimport T.Slow\nimport D\n/-! A reader of the shared module after the wait. -/\ndef m : Nat := sharedValue\n' \
+    > "$shared/first/T/M.lean"
+  remote_build memo-seed "$shared/first" T.M
+  printf 'def otherE : Nat := 1\n' >> "$shared/first/T/E.lean"
+  printf 'def otherPause : Nat := 1\n' >> "$shared/first/T/Slow.lean"
+  printf 'def otherM : Nat := 1\n' >> "$shared/first/T/M.lean"
+  barrier="$W/memo.input"
+  # The fake service answers E while it holds Slow
+  FAKE_CONCURRENT=1 FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.Slow remote_build memo "$shared/first" T.M &
+  pid=$!
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
+  await_marker "$pid" memo test -f "$barrier.ready"
+  # E's job has ended: its import fetch found D, and its result is written
+  await_marker "$pid" memo grep -q 'Built T.E' "$W/memo.out"
+  test_cmd rm "$shared/dep/.lake/build/lib/lean/D.olean"
+  touch "$barrier.go"
+  status=0
+  wait "$pid" || status=$?
+  trap - EXIT
+  test_exp "$status" = 0
+  match_text 'executed T.M' <(remote_results memo executed)
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage.
