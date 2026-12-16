@@ -622,6 +622,9 @@ XPACK=t62/w/.lake/build/lib/lean/W/X.usepack
 KPACK=t62/shared/.lake/build/lib/lean/Sh/K.usepack
 gate="$PWD/t62/w"
 mkrace t62
+# No build can take `shared`'s build lock (a directory stands where its file would be), so the `shared` tree rebuilds
+# `Sh.K` while `w`'s build waits at its gate. (With the lock, it waits for `w`'s build: buildLockNested's L-1.)
+mkdir -p t62/shared/.lake/build.lock
 # round 0: every module compiles under the cutoff, so each gets a key
 test_run -d t62/w build W
 test_cmd usepack_has "$XPACK" k

@@ -13,7 +13,6 @@ import Lake.Load.Package
 import Lake.Load.Lean.Eval
 import Lake.Load.Toml
 import Lake.Build.InitFacets
-import Lake.Util.BuildLock
 
 /-! # Workspace Loader
 
@@ -62,13 +61,12 @@ If `updateDeps` is true, updates the manifest before resolving dependencies.
 public def loadWorkspace (config : LoadConfig) : LoggerIO Workspace := do
   let {reconfigure, leanOpts, updateDeps, updateToolchain, packageOverrides, ..} := config
   let ws ← loadWorkspaceRoot config
-  -- A resolve removes, copies again or renames package directories that a build of the workspace uses
   if updateDeps then
-    withWorkspaceLock ws.root.lakeDir <| ws.updateAndMaterialize {} leanOpts updateToolchain
+    ws.updateAndMaterialize {} leanOpts updateToolchain
   else if let some manifest ← Manifest.load? ws.manifestFile then
     ws.materializeDeps manifest leanOpts reconfigure packageOverrides
   else
-    withWorkspaceLock ws.root.lakeDir <| ws.updateAndMaterialize {} leanOpts updateToolchain
+    ws.updateAndMaterialize {} leanOpts updateToolchain
 
 /-- Updates the manifest for the loaded Lake workspace (see `updateAndMaterialize`). -/
 public def updateManifest
@@ -76,4 +74,4 @@ public def updateManifest
 : LoggerIO Unit := do
   let {leanOpts, updateToolchain, ..} := config
   let ws ← loadWorkspaceRoot config
-  discard <| withWorkspaceLock ws.root.lakeDir <| ws.updateAndMaterialize toUpdate leanOpts updateToolchain
+  discard <| ws.updateAndMaterialize toUpdate leanOpts updateToolchain

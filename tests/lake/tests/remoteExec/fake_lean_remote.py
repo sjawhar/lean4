@@ -75,7 +75,7 @@ Knobs, all through the environment:
   FAKE_ENFORCE_TIMEOUT targets, comma-separated, or `*` for every target: their action is killed at
                       its `timeoutSecs` and answers TIMEOUT as above (`new`: with the digests of the
                       streams it wrote); any other action runs to its end
-  FAKE_UNAVAILABLE_TARGET a target name: its `run` answers UNAVAILABLE, as a service that did not answer
+  FAKE_UNAVAILABLE_TARGET target names, comma-separated: their `run` answers UNAVAILABLE, as a service that did not answer
   FAKE_UPLOAD_TIMEOUT_REPLY_ONCE `TARGET:SECONDS`: the first `run` of TARGET (once in any fake on this CAS:
                       `<FAKE_CAS>.timeout-reply-<TARGET>`) sleeps SECONDS, then returns a simulated UNAVAILABLE
                       upload-timeout reply using the live bridge's message. This tests Lake's reaction at the
@@ -215,9 +215,9 @@ def check_down():
 
 
 def named(var, target):
-    """Whether the knob `var` names `target`."""
+    """Whether the knob `var` names `target`, alone or in a comma-separated list."""
     v = os.environ.get(var)
-    return bool(v) and v == target
+    return bool(v) and target in v.split(",")
 
 
 def enforced(target):

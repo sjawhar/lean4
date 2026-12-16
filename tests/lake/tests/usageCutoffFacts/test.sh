@@ -19,8 +19,10 @@ export LAKE_USAGE_CUTOFF_TRACE=1
 
 # A check takes a closure module's records from an earlier read of the same build (`Lake.readImports`) only if each file
 # they were read from has the recorded stamp after the check started. Workspaces `a` and `b` require the same path
-# dependency `dep`; each build holds only its own workspace's lock, so `b` can rewrite `dep` during a build of `a`.
+# dependency `dep`. No build can take `dep`'s build lock (a directory stands where its file would be), so `b` can
+# rewrite `dep` during a build of `a`. (With the lock, `b` waits: buildLockNested's L-1.)
 mkdir -p dep a/T b
+mkdir -p dep/.lake/build.lock
 printf 'name = "shared"\n[[lean_lib]]\nname = "D"\n' > dep/lakefile.toml
 printf 'def sharedValue : Nat := 1\n' > dep/D.lean
 for ws in a b; do

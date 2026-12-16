@@ -43,25 +43,45 @@ under a hold ends with it: a later hold starts from a later reading. -/
 public def clearBuildDirs : BaseIO Unit :=
   lockedBuildDirs.set none
 
-/-- The reading (`ModuleUsage.monoNow`) at which this process last started rewriting each file under a locked build
-directory (`noteRewrites`): a write over a file that a check saw, such as a promotion's, which goes past
-`Module.clearOutputArtifacts`. -/
-public builtin_initialize buildRewrites : Std.Mutex (Std.HashMap FilePath UInt64) ← Std.Mutex.new {}
+/-- For each file under a locked build directory that this process wrote or writes (`beginRewrites`, `endRewrites`): the
+reading at which it last began or ended a write of it, and how many of its writes are under way. A check of the file
+stands for the build only after the latest such reading, and none stands while a write is under way (`lockedSince?`). -/
+public builtin_initialize buildRewrites : Std.Mutex (Std.HashMap FilePath (UInt64 × Nat)) ← Std.Mutex.new {}
 
-/-- Records that this process is about to rewrite or remove `files` (`buildRewrites`): an observation of one of them
-taken before this does not stand for its bytes after (`lockedSince?`). -/
-public def noteRewrites (files : Array FilePath) : BaseIO Unit := do
+/-- Records that this process begins to rewrite or remove `files`: until the matching `endRewrites`, no check of them
+stands for the build (`lockedSince?`). A write that fails before its end leaves them so, which costs only checks. -/
+public def beginRewrites (files : Array FilePath) : BaseIO Unit := do
   if (← lockedBuildDirs.get).isNone then return
   let t ← ModuleUsage.monoNow
-  buildRewrites.atomically (modify fun m => files.foldl (fun m f => m.insert f t) m)
+  buildRewrites.atomically <| modify fun m => files.foldl (init := m) fun m f =>
+    m.insert f (t, ((m.get? f).map (·.2)).getD 0 + 1)
+
+/-- Records that this process has written `files` (after `beginRewrites`, or alone after a write that no check can
+overlap): a check of them stands only after now. -/
+public def endRewrites (files : Array FilePath) : BaseIO Unit := do
+  if (← lockedBuildDirs.get).isNone then return
+  let t ← ModuleUsage.monoNow
+  buildRewrites.atomically <| modify fun m => files.foldl (init := m) fun m f =>
+    m.insert f (t, ((m.get? f).map (·.2)).getD 0 - 1)
+
+/-- Runs `act`, which rewrites or removes `files`, between `beginRewrites` and `endRewrites`. -/
+public def withRewrites [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (files : Array FilePath) (act : m α) : m α := do
+  liftM (beginRewrites files)
+  try act finally liftM (endRewrites files)
 
 /-- When every file of `paths` is under a build directory that this process holds the build lock over
-(`lockedBuildDirs`): the reading after which a check's observation of their stamps stands for the rest of the build,
-the lock's reading or the last rewrite of one of them (`buildRewrites`), whichever is later. `none` otherwise. -/
+(`lockedBuildDirs`) and none is being written (`buildRewrites`): the reading after which a check's observation of their
+stamps stands for the rest of the build, the lock's reading or the latest begin or end of a write of one of them,
+whichever is later. `none` otherwise. -/
 public def lockedSince? (paths : Array FilePath) : BaseIO (Option UInt64) := do
   let some (tLock, dirs) ← lockedBuildDirs.get | return none
   unless paths.all fun p => dirs.any fun d => p.toString.startsWith d do return none
   let rewrites ← buildRewrites.atomically get
-  return paths.foldl (fun t p => max t ((rewrites.get? p).getD 0)) tLock
+  let mut since := tLock
+  for p in paths do
+    if let some (t, n) := rewrites.get? p then
+      if n > 0 then return none
+      since := max since t
+  return some since
 
 end Lake

@@ -8,6 +8,7 @@ module
 prelude
 public import Lake.Config.Workspace
 public import Lake.Load.Manifest
+import Lake.Util.BuildLock
 import Lake.Util.IO
 import Lake.Util.Proc
 import Lake.Util.StoreInsts
@@ -554,9 +555,16 @@ public def Workspace.updateAndMaterialize
   (toUpdate : NameSet := {}) (leanOpts : Options := {})
   (updateToolchain := true)
 : LoggerIO Workspace := do
-  let (ws, entries) ←
-    ws.updateAndMaterializeCore toUpdate leanOpts updateToolchain
-  ws.writeManifest entries
+  -- The update removes, copies again or renames package directories that a build uses, so it holds their build locks;
+  -- the hooks run after, since one can build (`withBuildLock`)
+  let pkgLakeDirs ← try
+      (← ws.pkgsDir.readDir).filterMapM fun e => do
+        return if (← e.path.isDir) then some (e.path / defaultLakeDir) else none
+    catch _ => pure #[]
+  let ws ← withPackageLocks (#[ws.root.lakeDir] ++ pkgLakeDirs) do
+    let (ws, entries) ← ws.updateAndMaterializeCore toUpdate leanOpts updateToolchain
+    ws.writeManifest entries
+    return ws
   ws.runLakeT do ws.packages.forM (·.runPostUpdateHooks)
   return ws
 

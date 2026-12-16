@@ -31,6 +31,7 @@ A Lake configuration file defines the package's basic configuration. It also typ
   + [TOML `require`](#toml-require)
 * [GitHub Release Builds](#github-release-builds)
 * [Artifact Cache: One Build per Input](#artifact-cache-one-build-per-input)
+* [Build Locks](#build-locks)
 * [Writing and Running Scripts](#writing-and-running-scripts)
 * [Build-Service Mode](#build-service-mode)
   + [Native Code on the Service](#native-code-on-the-service)
@@ -549,6 +550,16 @@ A package with `enableArtifactCache = false` takes no lock, nor does one whose c
 A build never deletes a lock file. Lock files are deleted only together with the whole cache, by `lake cache clean`.
 
 Restores share remote transfers without waiting for the whole import closure. Remote reads of one kind that arrive within 50 ms share a `curl` run: mapping reads share runs with mapping reads, and artifact reads with artifact reads, but a mapping read and an artifact read never share one, because their size limits differ. Each transfer completes independently, and each artifact's SHA-256 and content hash are checked before it is published in the local cache. Each module archive is then unpacked by its own `leantar` process, with that module's destinations and input hash.
+
+## Build Locks
+
+A build holds an exclusive lock on the `.lake/build.lock` of the workspace's root package and of each other package of the workspace, from its start to its end. Two builds that share a package (a path dependency of two workspaces, or a dependency also built as a workspace of its own) thus never write its build directory at the same time: the second prints `waiting for another Lake process building package <name> to finish` and waits. Every build takes its locks in one order (by the device and inode of each lock file), so two builds never wait for each other.
+
+A build run from inside a build that holds a lock it needs (for example a `lake build` that a module's `#eval`, a custom target or a script runs) fails at once with `build lock '<file>' is held by Lake process <pid>, which this one runs under`, instead of waiting forever. While a process holds a lock, it names itself in the file `<lock>.holder` beside it.
+
+`lake clean` takes the same locks as a build. `lake update` and a first resolve take the locks of the root package and of each package in `.lake/packages` while they change those packages, and run the `post_update` hooks after they release them. `lake unpack` takes the root package's lock. A package whose lock file cannot be opened is built without its lock, and `LAKE_NO_BUILD_LOCK=1` turns every build lock off.
+
+With the usage cutoff on in build-service mode, a check of a file in the build directory of a package whose lock the build holds stands for the rest of the build, unless this process writes the file again. So no process that does not take the locks (one with `LAKE_NO_BUILD_LOCK=1`, an older Lake, or another program) may write those directories during a build.
 
 ## Writing and Running Scripts
 

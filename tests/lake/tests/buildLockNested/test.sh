@@ -11,8 +11,8 @@ cd work
 unset LAKE_NO_BUILD_LOCK
 export LAKE_ARTIFACT_CACHE=false
 
-# `dep` is a path dependency of the workspaces `a`, `b` and `n`. Its `Dep.Slow` keeps `lean` busy for 4 s.
-mkdir -p dep/Dep a b n s
+# `dep` is a path dependency of the workspaces `a`, `b`, `n`, `m` and `c`. Its `Dep.Slow` keeps `lean` busy for 4 s.
+mkdir -p dep/Dep a b n s m c
 printf 'name = "dep"\ndefaultTargets = ["Dep"]\n[[lean_lib]]\nname = "Dep"\n' > dep/lakefile.toml
 printf 'import Dep.Slow\n' > dep/Dep.lean
 printf '%s\n' '-- Keeps `lean` busy long enough for the test to act while the build is running.' \
@@ -42,10 +42,12 @@ match_pat "waiting for another Lake process building package dep" b.log
 test_cmd wait "$pid"
 test_exp -f dep/.lake/build.lock.holder
 
-# L-2: a Lake build run from inside a build that holds the lock it needs, by a program that is not Lake (here `lean`,
-# which elaborates `N.Nested`), fails at once and names the holder of the first lock it needs in real-path order: for a
-# build of the dependency, the dependency's; for a build of the same root, the dependency's too, before its root's.
-# Without that, the root build would wait for its ancestor forever, which `timeout` would end.
+# L-2: a Lake build run from inside a build that holds a lock it needs, by a program that is not Lake (here `lean`,
+# which elaborates `N.Nested`), fails at once and names the holder: for a build of the dependency, and for a build of the
+# same root. Without that, the nested build would wait for its ancestor forever, which `timeout` would end. `dep` is
+# built as a root once first, so that it has a manifest and its nested build goes through the build's locks, not a
+# first resolve's.
+test_run -d dep build
 printf 'name = "n"\ndefaultTargets = ["N"]\n[[require]]\nname = "dep"\npath = "../dep"\n[[lean_lib]]\nname = "N"\n' > n/lakefile.toml
 mkdir -p n/N
 printf 'import N.Nested\n' > n/N.lean
@@ -71,7 +73,8 @@ done
 printf 'name = "s"\ndefaultTargets = ["S"]\n[[lean_lib]]\nname = "S"\n' > s/lakefile.toml
 printf 'def s : Nat := 0\n' > s/S.lean
 mkdir -p s/.lake
-printf '%s \n' "$$" > s/.lake/build.lock.holder
+# This shell's PID and PID namespace (the device and inode of `/proc/self/ns/pid`), as a holder writes them
+printf '%s %s\n' "$$" "$(stat -L -c '%d:%i' /proc/self/ns/pid)" > s/.lake/build.lock.holder
 "$PYTHON" -c 'import fcntl, sys, time
 f = open(sys.argv[1], "a")
 fcntl.flock(f, fcntl.LOCK_EX)
@@ -84,3 +87,42 @@ test_cmd "$LAKE" -d s build > s.log 2>&1
 match_pat "waiting for another Lake process building this workspace" s.log
 no_match_pat "which this one runs under" s.log
 test_cmd wait "$holder"
+
+# L-4: a nested build fails at once when an ancestor holds any lock it needs, also when another lock of its set, which a
+# process that is not an ancestor holds, comes first in the order the locks are taken. `c` requires `dep`; a process
+# that is not Lake holds `c`'s lock until the outer build of `m` ends, as a build of `c` waiting for `dep` would. The
+# build of `m` holds `dep`'s lock and runs a nested build of `c` from `M.Nested`: if that build waited for `c`'s lock
+# before it looked at `dep`'s, each would wait for the other, which `timeout` would end.
+printf 'name = "c"\ndefaultTargets = ["C"]\n[[require]]\nname = "dep"\npath = "../dep"\n[[lean_lib]]\nname = "C"\n' > c/lakefile.toml
+printf 'import Dep\n' > c/C.lean
+test_run -d c build
+printf 'name = "m"\ndefaultTargets = ["M"]\n[[require]]\nname = "dep"\npath = "../dep"\n[[lean_lib]]\nname = "M"\n' > m/lakefile.toml
+mkdir -p m/M
+printf 'import M.Nested\n' > m/M.lean
+cat > m/M/Nested.lean <<'EOF'
+import Dep
+/-! Runs a nested Lake build of another workspace that requires `dep` from inside the build of this module. -/
+#eval show IO Unit from do
+  let env (v : String) : IO String := return (← IO.getEnv v).get!
+  let r ← IO.Process.output {cmd := ← env "NESTED_LAKE", args := #["-d", ← env "NESTED_C", "build"]}
+  IO.FS.writeFile s!"{← env "NESTED_OUT"}/nested-c.out" s!"{r.exitCode}\n{r.stdout}{r.stderr}"
+EOF
+rm -f outer.done c.ready
+"$PYTHON" -c 'import fcntl, os, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+for _ in range(2000):
+    if os.path.exists(sys.argv[3]): break
+    time.sleep(0.1)' c/.lake/build.lock c.ready outer.done &
+holder=$!
+for _ in $(seq 100); do test -f c.ready && break; sleep 0.1; done
+test_exp -f c.ready
+rc=0
+NESTED_LAKE="$LAKE" NESTED_C="$PWD/c" NESTED_OUT="$PWD" timeout 120 "$LAKE" -d m build > m.log 2>&1 || rc=$?
+touch outer.done
+test_cmd wait "$holder"
+cat m.log
+test_exp "$rc" = 0
+test_cmd_fails test "$(head -1 nested-c.out)" = 0
+match_pat "build lock '.*dep/.lake/build.lock' is held by Lake process [0-9]+, which this one runs under" nested-c.out

@@ -1067,16 +1067,14 @@ public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : A
 
 /-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
 before (see `callService`). The daemon writes over files that other checks of the build may have seen, so the paths
-are noted as rewritten before and after (`noteRewrites`). -/
+are marked while it writes them (`withRewrites`). -/
 public def materializeFiles (s : RemoteSession) (epoch : Nat)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
     JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
   let arr := files.map fun (d, p, exe) =>
     Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
   let paths := files.map (·.2.1)
-  noteRewrites paths
-  let answer ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost
-  noteRewrites paths
+  let answer ← withRewrites paths <| callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost
   match answer with
   | .error e => return .error e
   | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
@@ -2036,7 +2034,7 @@ where
     6 * entry.2.2.1.toString.utf8ByteSize + (toString entry.2.1.size).utf8ByteSize + 128
   sendAll (requestsInFlight bytesInFlight : Nat)
       (requests : Array (Array (Nat × RemoteExec.Digest × FilePath × Bool))) :
-      JobM (Array (Except RemoteExec.Error Json)) := do
+      JobM (Array (Except RemoteExec.Error Json)) := withRewrites (requests.flatten.map (·.2.2.1)) do
     let epoch ← remoteEpoch
     let mut answers : Array (Except RemoteExec.Error Json) := #[]
     let mut inFlight : Array (Task (Except RemoteExec.Error Json)) := #[]

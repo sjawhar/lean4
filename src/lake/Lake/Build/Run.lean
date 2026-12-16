@@ -674,10 +674,11 @@ processes never build the same workspace at once (they would delete, rewrite, an
 other's outputs mid-build), and on the `.lake/build.lock` of each other package of the workspace, so that a Lake
 process whose workspace is another one that contains the same package (a path dependency two workspaces share, or a
 dependency built as a workspace of its own) never writes that package's build directory at the same time. The locks
-are taken in the order of their files' real paths, which every Lake process follows, so two processes never wait for
-each other. A package whose lock file cannot be opened is built without it. A lock that this process or an ancestor of
-it holds is not waited for, which would never end: the build fails at once and names the holder (`acquireBuildLock`).
-The locks are released when `act` finishes, or by the OS when the process dies. On Unix-like systems, the processes spawned while they are held inherit
+are taken in the order of their files' devices and inodes, which every Lake process follows, so two processes never
+wait for each other. A package whose lock file cannot be opened is built without it. A lock of the set that this
+process or an ancestor of it holds is not waited for, which would never end: the build fails at once and names the
+holder (`acquireBuildLocks`). The locks are released when `act` finishes, or by the OS when the process dies. On
+Unix-like systems, the processes spawned while they are held inherit
 them (`spawnProc`, which registers them as `buildLockHandles`), so if Lake is killed, the locks are held until they exit
 too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
 A process that runs in a session of its own (the kept-module checker, the detached `lake cache push`,
@@ -694,37 +695,27 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
   if (← isBuildLockDisabled) then
     return ← act
   let rootLock := ws.root.lakeDir / "build.lock"
-  let mut locks : Array (String × FilePath × Package) := #[]
-  for pkg in ws.packages do
-    let lockFile := pkg.lakeDir / "build.lock"
-    let opened ← try
-      IO.FS.createDirAll pkg.lakeDir
-      discard <| IO.FS.Handle.mk lockFile .append
-      pure true
-    catch e =>
-      if lockFile == rootLock then
-        IO.eprintln s!"warning: could not open build lock '{lockFile}', building without it: {e}"
-      pure false
-    if opened then
-      let real := (← IO.FS.realPath lockFile).toString
-      unless locks.any (·.1 == real) do
-        locks := locks.push (real, lockFile, pkg)
-  let mut held : Array (BuildLockHold × String × Package) := #[]
   try
-    for (real, lockFile, pkg) in locks.qsort (·.1 < ·.1) do
-      let h ← acquireBuildLock lockFile s!"waiting for another Lake process building \
-        {if lockFile == rootLock then "this workspace" else s!"package {pkg.prettyName}"} to finish (lock: {lockFile})"
-      h.lock.setInheritable true
-      held := held.push (h, real, pkg)
+    IO.FS.createDirAll ws.root.lakeDir
+    discard <| IO.FS.Handle.mk rootLock .append
   catch e =>
-    for (h, _) in held do h.release
-    throw e
-  buildLockHandles.set (held.map (·.1.lock))
-  lockBuildDirs (held.map (·.2.2.buildDir))
+    IO.eprintln s!"warning: could not open build lock '{rootLock}', building without it: {e}"
+  let pkgs := ws.packages
+  let files ← openableLockFiles (pkgs.map (·.lakeDir))
+  let held ← acquireBuildLocks <| files.map fun lockFile =>
+    let what := if lockFile == rootLock then "this workspace" else
+      match pkgs.find? (·.lakeDir / "build.lock" == lockFile) with
+      | some pkg => s!"package {pkg.prettyName}"
+      | none => lockFile.toString
+    (lockFile, s!"waiting for another Lake process building {what} to finish (lock: {lockFile})")
+  for h in held do h.lock.setInheritable true
+  buildLockHandles.set (held.map (·.lock))
+  -- The packages whose lock files could be opened are those whose locks this process now holds
+  lockBuildDirs (pkgs.filter (files.contains <| ·.lakeDir / "build.lock") |>.map (·.buildDir))
   try act finally
     clearBuildDirs
     buildLockHandles.set #[]
-    for (h, _) in held do h.release
+    for h in held do h.release
 
 /-- Run a build function without acquiring the workspace lock. The caller must hold it. -/
 public def Workspace.runFetchMWithLockHeld

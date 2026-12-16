@@ -1154,7 +1154,7 @@ protected def unpack : CliM PUnit := do
   let ws ← loadWorkspace (← mkLoadConfig (← getThe LakeOptions))
   let file := (FilePath.mk <$> file?).getD ws.root.buildArchiveFile
   -- The archive's files go into the root package's build directory, which its build lock covers
-  withWorkspaceLock ws.root.lakeDir <| ws.root.unpack file
+  withPackageLocks #[ws.root.lakeDir] <| ws.root.unpack file
 
 protected def upload : CliM PUnit := do
   processOptions lakeOption
