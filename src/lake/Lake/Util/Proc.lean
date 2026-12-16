@@ -21,22 +21,40 @@ packages' it could open. The processes Lake spawns while they are held inherit t
 -/
 public builtin_initialize buildLockHandles : IO.Ref (Array IO.FS.Handle) ← IO.mkRef #[]
 
+/-- The device and inode of each build lock file that this process holds (`acquireBuildLocks`). -/
+public builtin_initialize heldBuildLockIds : IO.Ref (Array (UInt64 × UInt64)) ← IO.mkRef #[]
+
+/-- The variable in which `spawnProc` tells a process which build locks the processes it runs under hold: the device
+and inode of each, as `<device>:<inode>` entries separated by spaces (`heldBuildLockIds`, and the variable's value in
+this process). -/
+public def heldBuildLocksVar := "LAKE_HELD_BUILD_LOCKS"
+
 /--
 Spawns a process. Every process Lake's own code starts is spawned here, one spawn at a time (code
 that a package's configuration runs, such as a custom target, may start processes itself). The
 processes a build spawns inherit the build locks (`buildLockHandles`), so that the compilers
-of a killed Lake keep the workspace locked until they exit. A process that may outlive the build in
+of a killed Lake keep the workspace locked until they exit, and learn which locks the processes they run under hold
+(`heldBuildLocksVar`), which a nested Lake must not wait behind (`acquireBuildLocks`). A process that may outlive the build in
 a session of its own (the kept-module checker, the detached `lake cache push` of the shared remote
 cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
 with `inheritBuildLock := false`: the lock is made non-inheritable for that spawn only, which no
 other spawn can overlap.
 -/
 public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
-    IO (IO.Process.Child args.toStdioConfig) :=
+    IO (IO.Process.Child args.toStdioConfig) := do
+  let held ← heldBuildLockIds.get
+  let env ← if !inheritBuildLock then
+      pure (args.env.push (heldBuildLocksVar, none))
+    else if held.isEmpty then
+      pure args.env
+    else
+      let own := " ".intercalate (held.toList.map fun (dev, ino) => s!"{dev}:{ino}")
+      let outer := (← IO.getEnv heldBuildLocksVar).getD ""
+      pure (args.env.push (heldBuildLocksVar, some (if outer.isEmpty then own else s!"{outer} {own}")))
   spawnMutex.atomically do
     let locks ← if inheritBuildLock then pure #[] else buildLockHandles.get
     for h in locks do h.setInheritable false
-    try IO.Process.spawn args
+    try IO.Process.spawn {args with env}
     finally for h in locks do h.setInheritable true
 
 /--

@@ -8,6 +8,7 @@ prelude
 public import Init.System.IO
 public import Lean.Util.ModuleUsage.Basic
 import Lake.Config.InstallPath
+import Lake.Util.Proc
 import Init.Data.String
 import Init.Data.ToString.Macro
 import Init.While
@@ -32,8 +33,8 @@ and only a line that ends with its newline is read. PIDs are compared only withi
 device and inode of `/proc/self/ns/pid`), or where neither side can know one (without `/proc`). When no holder is named,
 the process waits, as it does for a holder that is not an ancestor.
 
-A lock that this same process already holds is known without its holder file (`heldInProcess`), which Windows cannot
-read under the lock.
+A lock that this same process already holds is known without its holder file (`heldBuildLockIds`), which Windows
+cannot read under the lock.
 
 Locks are taken in the order of their lock files' device and inode, which every process sees the same whatever path it
 reaches them by, so two processes never wait for each other.
@@ -46,9 +47,6 @@ namespace Lake
 /-- The file in which the holder of the build lock `lockFile` names itself: its PID and PID namespace. -/
 public def holderFile (lockFile : FilePath) : FilePath :=
   lockFile.withFileName (lockFile.fileName.getD "build.lock" ++ ".holder")
-
-/-- The device and inode of each lock file that this process holds (`acquireBuildLocks`). -/
-builtin_initialize heldInProcess : IO.Ref (Array (UInt64 × UInt64)) ← IO.mkRef #[]
 
 /-- The device and inode of `path`, or `none` where they cannot be read (on Windows). -/
 def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
@@ -114,13 +112,34 @@ inherit, the holder file's, which they never do, and the lock file's device and 
 public structure BuildLockHold where
   lock : IO.FS.Handle
   holder? : Option IO.FS.Handle
-  id? : Option (UInt64 × UInt64)
+  id : UInt64 × UInt64
+
+/-- The build locks this process holds (`acquireBuildLocks`). -/
+builtin_initialize heldBuildLocks : IO.Ref (Array BuildLockHold) ← IO.mkRef #[]
 
 /-- Releases the hold: the holder file's lock first, so that no process sees it named after it ended. -/
 public def BuildLockHold.release (hold : BuildLockHold) : IO Unit := do
   if let some h := hold.holder? then h.unlock
-  if let some id := hold.id? then heldInProcess.modify (·.erase id)
+  heldBuildLockIds.modify (·.erase hold.id)
+  heldBuildLocks.modify (·.filter (·.id != hold.id))
   hold.lock.unlock
+
+/-- Releases every build lock this process holds, before it hands its work to another Lake and exits (a restart after
+a toolchain update), which would otherwise find them held by its ancestor. -/
+public def releaseAllBuildLocks : IO Unit := do
+  for hold in ← heldBuildLocks.get do hold.release
+
+/-- The order in which every Lake process takes build locks: by the lock file's device, then its inode. -/
+def lockIdLt (a b : UInt64 × UInt64) : Bool :=
+  a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
+
+/-- The build locks that this process and the processes it runs under hold (`heldBuildLocksVar`). -/
+def outerLockIds : BaseIO (Array (UInt64 × UInt64)) := do
+  let inherited := ((← IO.getEnv heldBuildLocksVar).getD "").splitOn " " |>.filterMap fun entry =>
+    match entry.splitOn ":" with
+    | [dev, ino] => do pure ((← dev.toNat?).toUInt64, (← ino.toNat?).toUInt64)
+    | _ => none
+  return inherited.toArray ++ (← heldBuildLockIds.get)
 
 /-- The error for a lock that `pid` holds, this process or an ancestor of it. -/
 def ancestorHolds (lockFile : FilePath) (pid : UInt32) : IO IO.Error := do
@@ -151,11 +170,23 @@ def nameHolder (lockFile : FilePath) : IO (Option IO.FS.Handle) := do
     return some hh
   catch _ => return none
 
+/-- The error for a lock that another process holds and that comes before a lock the processes this one runs under
+hold, in the order `lockIdLt`. -/
+def orderBlocks (lockFile : FilePath) : IO IO.Error := do
+  let holder := match ← namedHolder? lockFile with
+    | some (pid, _) => s!"Lake process {pid}"
+    | none => "another process"
+  return IO.userError s!"build lock '{lockFile}' is held by {holder}, and this Lake runs inside a build that holds a \
+    build lock that comes after it in the order Lake takes them: that process could be waiting for the build, so this \
+    one cannot wait for it. Run it after that build, or as a target of that build."
+
 /--
 Opens and takes each build lock of `locks` (lock files, each with the line `waiting` prints while it waits for it),
-exclusively, in the order of their devices and inodes, and names this process in each one's holder file. Before it waits
-for any of them, it fails at once with an error naming the holder if one that it cannot take is held by this process or
-an ancestor of it, since that wait would never end. On an error, releases what it took.
+exclusively, in the order of their devices and inodes (`lockIdLt`), and names this process in each one's holder file.
+Before it waits for any of them, it fails at once with an error naming the holder if one that it cannot take is held by
+this process or an ancestor of it, since that wait would never end. It also never waits for a lock that comes before
+one the processes it runs under hold (`outerLockIds`): the holder could be a build that waits for that later lock, which
+the build this one runs under holds while it waits for this one. On an error, releases what it took.
 -/
 public def acquireBuildLocks (locks : Array (FilePath × String)) : IO (Array BuildLockHold) := do
   let mut opened : Array ((UInt64 × UInt64) × FilePath × String × IO.FS.Handle) := #[]
@@ -169,19 +200,23 @@ public def acquireBuildLocks (locks : Array (FilePath × String)) : IO (Array Bu
   let sorted := opened.qsort fun (a, _) (b, _) => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
   -- No wait can end while this process or an ancestor holds a lock of the set
   for (id, lockFile, _, h) in sorted do
-    if (← heldInProcess.get).contains id then throw (← ancestorHolds lockFile (← IO.Process.getPID))
+    if (← heldBuildLockIds.get).contains id then throw (← ancestorHolds lockFile (← IO.Process.getPID))
     if ← h.tryLock then
       h.unlock
     else if let some pid ← ancestorHolder? lockFile then
       throw (← ancestorHolds lockFile pid)
+  let outer ← outerLockIds
   let mut held : Array BuildLockHold := #[]
   try
     for (id, lockFile, waiting, h) in sorted do
       unless ← h.tryLock do
+        if outer.any (lockIdLt id ·) then throw (← orderBlocks lockFile)
         IO.eprintln waiting
         h.lock
-      heldInProcess.modify (·.push id)
-      held := held.push {lock := h, holder? := ← nameHolder lockFile, id? := some id}
+      heldBuildLockIds.modify (·.push id)
+      let hold := {lock := h, holder? := ← nameHolder lockFile, id}
+      heldBuildLocks.modify (·.push hold)
+      held := held.push hold
   catch e =>
     for hold in held do hold.release
     throw e
@@ -202,17 +237,20 @@ public def openableLockFiles (lakeDirs : Array FilePath) : IO (Array FilePath) :
     catch _ => return none
 
 /--
-Runs `act` holding the build locks of the packages whose `.lake` directories are `lakeDirs` (`acquireBuildLocks`), for a
-change to a workspace's packages outside a build (`lake update`, a first resolve, `lake unpack`), so that it never runs
-while a build uses them. With `LAKE_NO_BUILD_LOCK=1` it takes none; a lock file that cannot be opened is skipped.
+Runs `act` holding the build locks of the packages whose `.lake` directories are `lakeDirs`, the workspace root's first
+(`acquireBuildLocks`), for a change to a workspace's packages outside a build (`lake update`, a first resolve,
+`lake unpack`), so that it never runs while a build uses them. With `LAKE_NO_BUILD_LOCK=1` it takes none; a lock file
+that cannot be opened is skipped.
 -/
 public def withPackageLocks [Monad m] [MonadLiftT IO m] [MonadFinally m] (lakeDirs : Array FilePath) (act : m α) :
     m α := do
   let holds ← liftM (m := IO) do
     if ← isBuildLockDisabled then return #[]
     let files ← openableLockFiles lakeDirs
-    acquireBuildLocks <| files.map fun f =>
-      (f, s!"waiting for another Lake process building in {f.parent.bind (·.parent) |>.getD f} to finish (lock: {f})")
+    acquireBuildLocks <| files.map fun (f : FilePath) =>
+      let what := if lakeDirs[0]?.any (· / "build.lock" == f) then "this workspace"
+        else s!"the package in {(f.parent.bind (·.parent)).getD f}"
+      (f, s!"waiting for another Lake process building {what} to finish (lock: {f})")
   try act finally
     liftM (m := IO) <| holds.forM (·.release)
 
