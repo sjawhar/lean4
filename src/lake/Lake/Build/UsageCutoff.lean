@@ -812,6 +812,17 @@ public def dropHeldFileDigest (file : FilePath) : BaseIO Unit :=
 public def heldFileDigest? (file : FilePath) : BaseIO (Option ModuleUsage.Digest) :=
   (heldFileDigests.get (Hashable.hash file)).atomically (return (← get)[file]?)
 
+/-- The stamp that a held output with no file at its path stands under (`heldFileDigests`): device and inode 0, which
+no file has, and the digest in place of the times, so the build's later reads take a record of it (`stampIs`) only
+while the same bytes are held there. -/
+def heldStamp (digest : ModuleUsage.Digest) : ModuleUsage.FileStamp :=
+  {dev := 0, ino := 0, size := 0, mtimeSec := digest.hi, mtimeNsec := digest.lo, ctimeSec := 0, ctimeNsec := 0}
+
+/-- The digest and stamp of the held output at `file` when no file is there (`heldFileDigests`, `heldStamp`). -/
+def heldDigestStamped? (file : FilePath) : BaseIO (Option (ModuleUsage.Digest × ModuleUsage.FileStamp)) := do
+  if ← file.pathExists then return none
+  return (← heldFileDigest? file).map fun d => (d, heldStamp d)
+
 /--
 The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), never read from a
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
@@ -834,8 +845,8 @@ def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option 
       if recorded == stamp then
         memo.atomically (modify (·.insert file (stamp, hash)))
         return (hash, some stamp)
-  else if !(← file.pathExists) then
-    if let some digest ← heldFileDigest? file then return (digest, none)
+  else if let some (digest, stamp) ← heldDigestStamped? file then
+    return (digest, some stamp)
   let (hash, stamp?) ← ModuleUsage.fileDigestStamped file
   if let some stamp := stamp? then
     memo.atomically (modify (·.insert file (stamp, hash)))
@@ -987,11 +998,14 @@ public def publishFacts [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (b : Fact
   } : BaseIO Unit)
 
 /-- Whether the file has its recorded stamp now, comparing every field (`Lean.ModuleUsage.FileStamp`'s `BEq`).
-A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`). -/
+A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`); a held output with no file
+stands under its held stamp (`heldStamp`). -/
 def stampIs (file : ObservedFile) : BaseIO Bool := do
   match ← (UsagePack.stampVia file.path file.pack?).toBaseIO with
   | .ok (some s) => return s == file.stamp
-  | _ => return false
+  | _ =>
+    if file.pack?.isSome then return false
+    return (← heldDigestStamped? file.path).any (·.2 == file.stamp)
 
 /--
 Whether each file of `files`, a record's files with the stamps it was read under, was seen with its stamp after `t0`,

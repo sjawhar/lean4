@@ -2832,7 +2832,11 @@ partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage :=
     JobM Unit := do
   unless (← getLakeEnv).remoteExec?.isSome do return
   for (n, paths) in imports do
-    let missing ← paths.toArrays.anyM fun row => row.anyM fun path => return !(← path.pathExists)
+    -- A digest-only reader takes a file that the import's own job left held on the service (`holdHeldDigests`)
+    let absent (path : FilePath) : JobM Bool := do
+      if ← path.pathExists then return false
+      return !(digestOnly && (← heldFileDigest? path).isSome)
+    let missing ← paths.toArrays.anyM fun row => row.anyM absent
     let missingPack ← match (if readUsage then paths.olean? else none) with
       | some olean => do pure !(← (UsagePack.packOf olean).pathExists)
       | none => pure false
@@ -4039,6 +4043,15 @@ def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteE
     record := record.withFileDigest ext (some digest)
   return .ok (some (hashes, record))
 
+/-- Records the usage-cutoff file digest of each import file of `arts` that the build service holds (`holdFileDigest`),
+from the service's record (`Artifact.held?`), so that a digest-only reader of an importer (`fetchImportOutputs`) takes
+it without asking the module's job. -/
+def ModuleOutputArtifacts.holdHeldDigests (arts : ModuleOutputArtifacts) : BaseIO Unit := do
+  for art? in [some arts.olean, arts.oleanServer?, arts.oleanPrivate?, arts.irSig?, arts.ir?] do
+    if let some art := art? then
+      if let some digest := art.held?.bind (·.fileDigest?) then
+        holdFileDigest art.path digest
+
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
 service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
 (`Module.retrace`). -/
@@ -4136,6 +4149,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       let fetched ← withBuildSlot do
         mod.computeArtifacts presetup.isModule presetup.postponeCompile (some arts.olean.hash) (some record)
       pure {fetched with untraced := true}
+    arts.holdHeldDigests
     return {arts, record, outcome := run, depTrace}
   finally
     if (← attempt.why.get).isNone then recordRemoteModule result.cached
@@ -4247,6 +4261,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
                   same ds.oleanServer? descrs.oleanServer? && same ds.oleanPrivate? descrs.oleanPrivate? &&
                   same ds.irSig? descrs.irSig? && same ds.ir? descrs.ir? && same ds.c? descrs.c? && same ds.bc? descrs.bc?
                 -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
+                if describes then arts.holdHeldDigests
                 pure {arts with
                   remote? := if describes then arts.remote? else none
                   usepack? := saved.usepack?, usage? := saved.usage?
