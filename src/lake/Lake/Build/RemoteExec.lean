@@ -1839,15 +1839,20 @@ end
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
 `replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
 blobs of `files`, which a request for several targets got (`materializeTogether`): the first try takes it as the answer
-of its own request. Returns `false` only when the `local` fallback must supply the files. -/
+of its own request. Returns `false` only when the `local` fallback must supply the files. Inside a service action's
+build action, `inAction?` is that action's line, attempt and start in the log: the fetch then sends its request once, and a service that
+does not answer leaves through the action's own attempt (`remoteUnavailable`), whose loop (`retryWhileUnavailable`)
+sends the action again or takes the fallback, so a fetch adds no `hello` and no retry of its own. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none)
-    (lost? : Option RemoteExec.Error := none) : JobM Bool := do
+    (lost? : Option RemoteExec.Error := none)
+    (inAction? : Option (IO.Ref RemoteOutcome × ServiceAttempt × Log.Pos) := none) : JobM Bool := do
   if files.isEmpty then return true
-  let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let first ← IO.mkRef (lost?.filter fun e => files.any fun (digest, _, _) => isLostBlob e digest)
-  let fetched ← retryWhileUnavailable (α := Unit) s outcome fun attempt => do
-    let pos ← getLogPos
+  let fetch (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (pos? : Option Log.Pos) : JobM Unit := do
+    let pos ← match pos? with
+      | some pos => pure pos
+      | none => getLogPos
     let digests := files.map (·.1)
     let epoch ← remoteEpoch
     let answer : Except RemoteExec.Error RemoteExec.MaterializeResult ←
@@ -1881,6 +1886,11 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
       if e.code == .unavailable && !digests.any (isLostBlob e) then
         remoteUnavailable s outcome attempt pos epoch msg
       error msg
+  if let some (outcome, attempt, pos) := inAction? then
+    fetch outcome attempt (some pos)
+    return true
+  let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
+  let fetched ← retryWhileUnavailable (α := Unit) s outcome (fetch outcome · none)
   return fetched.isSome
 
 /--

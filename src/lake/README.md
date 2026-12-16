@@ -614,7 +614,7 @@ With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote 
 | `LAKE_REMOTE_EXEC_SOCKET` | The daemon socket that Lake passes to the bridge. |
 | `LAKE_REMOTE_EXEC_REPO` | A repository name. Lake sends it to the service as `repo` in its `hello`. Unset or empty, Lake sends none. |
 | `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1`, or unset (the default). With `1`, Lake sends `skipCache` as `true` in its `hello`; with any other value, as `false`. |
-| `LAKE_REMOTE_EXEC_LAZY` | A boolean, true by default. Keep module outputs on the service until a reader needs them; `0` writes every output of each service action, as Lake did before. |
+| `LAKE_REMOTE_EXEC_LAZY` | Unset (the default): keep module outputs on the service until a reader needs them, and fetch the outputs of each module that the command names as a target. `1`: fetch only what a reader needs. `0`: write every output of each service action, as Lake did before. Lake reads it only in service mode. |
 | `LAKE_REMOTE_EXEC_FALLBACK` | `local` (the default), `wait` or `fail`: what Lake does when the service does not answer. |
 | `LAKE_REMOTE_EXEC_LOG` | A file. Lake appends one JSON line to it for each module of the build, and for each C object and shared library of a native action (see [Native Code on the Service](#native-code-on-the-service)). A shared library that stays on this machine, and a C object or shared library whose input failed, write no line (see [The Log](#the-log)). |
 | `LEAN_REMOTE_CLIENT_LABEL` | The client label that Lake reports to the service. |
@@ -623,7 +623,7 @@ In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `
 
 ### Outputs the service holds
 
-By default (`LAKE_REMOTE_EXEC_LAZY` unset or true), Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads. The setting does not change trace hashes or action keys. Valid values have no effect outside service mode. Lake rejects invalid values even when no service is configured.
+By default (`LAKE_REMOTE_EXEC_LAZY` unset), Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads, and then fetches the outputs of each module that the command names as a target, as Bazel's `--remote_download_toplevel` does. With `LAKE_REMOTE_EXEC_LAZY=1`, it fetches only what a reader needs, as Bazel's `--remote_download_minimal` does. A library target fetches no module outputs. The setting does not change trace hashes or action keys. Lake reads it only in service mode, and outside service mode the commands below walk no traces for held files.
 
 When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. If fetching succeeds, the module keeps its cached or executed result without a local compile, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. A failed fetch follows the usual fallback policy. Other hash-action errors still fail the build.
 
@@ -631,7 +631,7 @@ With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, 
 
 These commands fetch held files they need:
 
-* `lake build` and `lake query` fetch explicitly named module output files (`:olean`, `:olean.server`, `:olean.private`, `:ilean`, `:ir`, `:ir.sig`, `:c`, `:bc`, and `:ltar`). The archive facet fetches the files it packs. A target that returns only build metadata does not fetch those files.
+* `lake build` and `lake query` fetch explicitly named module output files (`:olean`, `:olean.server`, `:olean.private`, `:ilean`, `:ir`, `:ir.sig`, `:c`, `:bc`, and `:ltar`), and, unless `LAKE_REMOTE_EXEC_LAZY=1`, every output of a module named as a target. The archive facet fetches the files it packs. A target that returns only build metadata does not fetch those files.
 * `lake setup-file` and `lake lean` fetch the file's transitive import artifacts. `lake setup-file` uses the editor's header when supplied. With `--no-build --no-cache`, it can still fetch a held file, but it cannot rebuild one the service lost.
 * `lake env` fetches the transitive import artifacts of arguments that name existing `.lean` files. It does not start a local compile if the service cannot supply a held file.
 * `lake serve` fetches held `.ilean` files before starting the language server. `lake shake` and builtin `lake lint` fetch the import artifacts they load.

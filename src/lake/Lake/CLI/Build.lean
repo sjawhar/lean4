@@ -47,30 +47,36 @@ public structure BuildSpec where
 @[inline] public protected def BuildSpec.fetch (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   maybeRegisterJob self.info.key.toSimpleString (← self.info.fetch)
 
-def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String × Bool)
+/-- The outputs that a command-line target of a module names: one file for a file facet, and with `allFiles`, every
+output of the module for its default target (`irArts`); each with whether it comes from the module's IR job. -/
+def BuildInfo.moduleOutputFiles? (allFiles : Bool) : BuildInfo → Option (Module × Array String × Bool)
   | .facet (.packageModule ..) Module.facetKind data facetName => do
-    let (ext, fromIR) ←
-      if facetName == Module.oleanFacet then some ("olean", false)
-      else if facetName == Module.oleanServerFacet then some ("olean.server", false)
-      else if facetName == Module.oleanPrivateFacet then some ("olean.private", false)
-      else if facetName == Module.ileanFacet then some ("ilean", false)
-      else if facetName == Module.irFacet then some ("ir", true)
-      else if facetName == Module.irSigFacet then some ("ir.sig", true)
-      else if facetName == Module.cFacet then some ("c", true)
-      else if facetName == Module.bcFacet then some ("bc", true)
+    let (exts, fromIR) ←
+      if facetName == Module.oleanFacet then some (#["olean"], false)
+      else if facetName == Module.oleanServerFacet then some (#["olean.server"], false)
+      else if facetName == Module.oleanPrivateFacet then some (#["olean.private"], false)
+      else if facetName == Module.ileanFacet then some (#["ilean"], false)
+      else if facetName == Module.irFacet then some (#["ir"], true)
+      else if facetName == Module.irSigFacet then some (#["ir.sig"], true)
+      else if facetName == Module.cFacet then some (#["c"], true)
+      else if facetName == Module.bcFacet then some (#["bc"], true)
+      else if allFiles && facetName == Module.irArtsFacet then
+        some (#["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc"], true)
       else none
-    return (ofFamily data, ext, fromIR)
+    return (ofFamily data, exts, fromIR)
   | _ => none
 
 def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   let job ← self.info.fetch
-  unless (← getLakeEnv).remoteExec?.any (·.lazy) do return job
-  -- The archive job supplies `.ltar` itself. For service files, fetch only at the CLI boundary.
-  let some (mod, ext, fromIR) := self.info.moduleOutputFile? | return job
+  let some cfg := (← getLakeEnv).remoteExec? | return job
+  unless cfg.lazy do return job
+  -- The archive job supplies `.ltar` itself. For service files, fetch only at the CLI boundary: a file facet's file,
+  -- and unless `LAKE_REMOTE_EXEC_LAZY=1`, every output of a module named as a target, as Bazel's top-level outputs.
+  let some (mod, exts, fromIR) := self.info.moduleOutputFiles? cfg.fetchTargets | return job
   let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
   have : OptDataKind (BuildData self.info.key) := job.kind
   let reader ← job.mapM fun data => do
-    mod.fetchOutputs #[ext] (arts? := some (← artsJob.await))
+    mod.fetchOutputs exts (arts? := some (← artsJob.await))
     return data
   -- The source job's registration does not report failures of this continuation.
   return {reader with caption := ""}

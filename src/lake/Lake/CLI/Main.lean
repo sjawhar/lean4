@@ -1128,7 +1128,9 @@ protected def update : CliM PUnit := do
 def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliStateM Unit := do
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let pack : LogIO Unit := do
-    let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
+    -- Only the build service can supply a held output, so outside service mode nothing is fetched.
+    let needsFetch ← if ws.lakeEnv.remoteExec?.isNone then pure false else
+      ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
     if needsFetch then
       ws.runFetchMWithLockHeld (cfg := cfg) (caption := "fetch archive outputs") do
         fetchAllOutputsOf (← ws.root.tracedModules)
@@ -1368,6 +1370,8 @@ def externalLeanPath (ws : Workspace) : IO SearchPath := do
 
 def fetchPathImportFiles (ws : Workspace) (opts : LakeOptions) (externalPath : SearchPath)
     (roots : Array Lean.Name) (context : OutputFetchContext) (caption : String) : IO Unit := do
+  -- Only the build service can supply a held output, so outside service mode nothing is walked or fetched.
+  if ws.lakeEnv.remoteExec?.isNone then return
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let readTrace (path : FilePath) : LogIO SavedTrace := do
     if context == .env then
@@ -1483,6 +1487,7 @@ protected def serve : CliM PUnit := do
   noArgsRem do exit <| ← serve config args
 
 def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array String) : IO Unit := do
+  if ws.lakeEnv.remoteExec?.isNone then return
   let mut imports := #[]
   for arg in args do
     let path := FilePath.mk arg

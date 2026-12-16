@@ -1840,14 +1840,14 @@ wait for no other lock. -/
 def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
     (descrs? : Option ModuleOutputDescrs := none) (arts? : Option ModuleOutputArtifacts := none)
     (replay? : Option (RemoteSession → BlobReplay) := none) (lost? : Option RemoteExec.Error := none)
-    (rerunLost := true) : JobM Bool := do
+    (rerunLost := true) (inAction? : Option (IO.Ref RemoteOutcome × ServiceAttempt × Log.Pos) := none) : JobM Bool := do
   let needed ← mod.missingRecordedOutputs record exts descrs? arts?
   if needed.isEmpty then return true
   let some s ← remoteSession?
     | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
   let files := needed.map fun (o, p, _) => (o.digest, p, o.executable)
   let fetched ← if rerunLost then
-      materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost?
+      materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost? inAction?
     else
       pure ((← materializeFiles s (← remoteEpoch) files) matches .ok _)
   unless fetched do return false
@@ -4058,7 +4058,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
     let hashes? : Option (Std.TreeMap String Hash) ← if s.cfg.lazy then do
       if usage then
-        unless (← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]) do
+        unless (← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]
+            (inAction? := some (outcome, attempt, pos))) do
           remoteUnavailable s outcome attempt pos (← remoteEpoch)
             s!"the build service did not answer while fetching cutoff inputs for {mod.name}"
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
@@ -4076,7 +4077,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let arts ← if !(s.cfg.lazy && arts.untraced) then pure arts else do
       -- No saved trace will name the record, so a later command could not fetch the held outputs.
       unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
-          (some arts)) do
+          (some arts) (inAction? := some (outcome, attempt, pos))) do
         remoteUnavailable s outcome attempt pos (← remoteEpoch)
           s!"the build service did not answer while fetching the untraced outputs of {mod.name}"
       let fetched ← withBuildSlot do
@@ -4184,8 +4185,17 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
                   unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
                 let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
                   (hashes := hashes)
+                -- A present output with other bytes than the trace describes does not hold the record's bytes, so the
+                -- record goes, as in eager mode: `serviceRecordOf?` then finds that the trace does not describe these
+                -- outputs, and an importer promotes the module rather than taking the record's digests.
+                let ds := arts.descrs
+                let same (a b : Option ArtifactDescr) := a.map (·.hash) == b.map (·.hash)
+                let describes := ds.olean.hash == descrs.olean.hash && ds.ilean.hash == descrs.ilean.hash &&
+                  same ds.oleanServer? descrs.oleanServer? && same ds.oleanPrivate? descrs.oleanPrivate? &&
+                  same ds.irSig? descrs.irSig? && same ds.ir? descrs.ir? && same ds.c? descrs.c? && same ds.bc? descrs.bc?
                 -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
                 pure {arts with
+                  remote? := if describes then arts.remote? else none
                   usepack? := saved.usepack?, usage? := saved.usage?
                   resolved? := saved.resolved?, usekey? := saved.usekey?
                   keptFrom? := savedTrace.keptFrom?}

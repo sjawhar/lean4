@@ -63,8 +63,11 @@ public structure RemoteExecConfig where
   repo? : Option String := none
   log? : Option System.FilePath := none
   skipCache : Bool := false
-  /-- Leave service outputs on the service until a local reader needs them (`LAKE_REMOTE_EXEC_LAZY`, on by default). -/
+  /-- Leave service outputs on the service until a local reader needs them (`LAKE_REMOTE_EXEC_LAZY` unset or true). -/
   lazy : Bool := true
+  /-- With `lazy`, also fetch the outputs of each module that the command names as a target (`LAKE_REMOTE_EXEC_LAZY`
+  unset, as Bazel's `--remote_download_toplevel`); `LAKE_REMOTE_EXEC_LAZY=1` fetches only what a reader needs. -/
+  fetchTargets : Bool := true
   /-- The longest a service action may run, in seconds (`LAKE_REMOTE_EXEC_TIMEOUT`). -/
   timeoutSecs : Nat := defaultRemoteTimeoutSecs
   deriving Inhabited, Repr
@@ -410,14 +413,15 @@ where
   computeRemoteExec : EIO String (Option RemoteExecConfig) := do
     let get (v : String) : BaseIO (Option String) :=
       return (← IO.getEnv v).map (·.trimAscii.copy) |>.filter (!·.isEmpty)
-    let lazy ← match ← IO.getEnv "LAKE_REMOTE_EXEC_LAZY" with
-      | none => pure true
+    let some endpoint ← get "LAKE_REMOTE_EXEC"
+      | return none
+    -- Unset: lazy, fetching the outputs of the command's own module targets; true: lazy only; false: every output.
+    let (lazy, fetchTargets) ← match ← IO.getEnv "LAKE_REMOTE_EXEC_LAZY" with
+      | none => pure (true, true)
       | some v =>
         let some lazy := envToBool? v.trimAscii.copy
           | throw s!"'LAKE_REMOTE_EXEC_LAZY' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{v}'"
-        pure lazy
-    let some endpoint ← get "LAKE_REMOTE_EXEC"
-      | return none
+        pure (lazy, false)
     unless endpoint.startsWith "grpc://" || endpoint.startsWith "grpcs://" do
       throw s!"'LAKE_REMOTE_EXEC' must be a grpc:// or grpcs:// URL, got '{endpoint}'"
     let fallback : RemoteFallback ← match ← get "LAKE_REMOTE_EXEC_FALLBACK" with
@@ -434,7 +438,7 @@ where
           throw s!"'LAKE_REMOTE_EXEC_TIMEOUT' must be a whole number of seconds from 1 to {maxRemoteTimeoutSecs}, \
             got '{v}'"
     return some {
-      endpoint, fallback, timeoutSecs, lazy
+      endpoint, fallback, timeoutSecs, lazy, fetchTargets
       toolchain? := ← get "LAKE_REMOTE_EXEC_TOOLCHAIN"
       sysroot? := (← get "LAKE_REMOTE_EXEC_SYSROOT").map FilePath.mk
       cc := (← get "LAKE_REMOTE_EXEC_CC").getD "/usr/bin/cc"

@@ -140,21 +140,23 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     let (ws?, log) ← (loadWorkspace config).captureLog
     log.replay (logger := MonadLog.stderr)
     if let some ws := ws? then
-      let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
-      let preflight : LogIO Bool := ws.packages.anyM fun pkg =>
-        pkg.anyTracedModuleM fun mod => do
-          if (← mod.ileanFile.pathExists) then return false
-          mod.hasMissingRecordedOutputs (· == "ilean")
-      let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
-        | throw <| IO.userError "build failed"
-      if needsFetch then
-        ws.runFetchM (cfg := cfg) (caption := "fetch server indexes") do
-          let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
-          for pkg in ws.packages do
-            for mod in ← pkg.tracedModules do
-              unless (← mod.ileanFile.pathExists) do
-                mods := mods.push (mod, #["ilean"], none)
-          fetchModuleOutputs mods
+      -- Only the build service can supply a held `.ilean`, so outside service mode nothing is walked.
+      if ws.lakeEnv.remoteExec?.isSome then
+        let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
+        let preflight : LogIO Bool := ws.packages.anyM fun pkg =>
+          pkg.anyTracedModuleM fun mod => do
+            if (← mod.ileanFile.pathExists) then return false
+            mod.hasMissingRecordedOutputs (· == "ilean")
+        let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
+          | throw <| IO.userError "build failed"
+        if needsFetch then
+          ws.runFetchM (cfg := cfg) (caption := "fetch server indexes") do
+            let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
+            for pkg in ws.packages do
+              for mod in ← pkg.tracedModules do
+                unless (← mod.ileanFile.pathExists) do
+                  mods := mods.push (mod, #["ilean"], none)
+            fetchModuleOutputs mods
       pure (ws.augmentedEnvVars, ws.root.moreGlobalServerArgs)
     else
       IO.eprintln "warning: package configuration has errors, falling back to plain `lean --server`"
