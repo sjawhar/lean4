@@ -204,9 +204,9 @@ def text(file, tree, sysroot):
     sys.stdout.write(normalize(Path(file).read_text(), tree, sysroot))
 
 
-def request_keys(log, tree, sysroot):
+def request_keys(log, tree, sysroot, methods='run,materialize'):
     params = sorted(normalize(json.dumps(r['params'], sort_keys=True), tree, sysroot)
-                    for r in rows(log) if r.get('method') in ('run', 'materialize'))
+                    for r in rows(log) if r.get('method') in methods.split(','))
     assert params, log
     print('REQUESTS', sha('\n'.join(params) + '\n'))
 

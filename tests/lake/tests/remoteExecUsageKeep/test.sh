@@ -267,10 +267,11 @@ for edit in unused used; do (
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
     match_text 'executed T.M' <(remote_results race-used executed)
     assert_no_keep race-used
-    # The next build sees the changed D: M is compiled again, not kept, and its proof fails.
+    # The next build sees the changed D: M is compiled again, not kept, and its proof fails. E and Slow, which use
+    # nothing D changed, are kept.
     remote_status 1 race-used-after "$shared/first" T.M
     match_text 'T/M.lean' "$W/race-used-after.out"
-    assert_no_keep race-used-after
+    no_match_text 'kept T.M' <(remote_results race-used-after kept)
   fi
 ); done
 

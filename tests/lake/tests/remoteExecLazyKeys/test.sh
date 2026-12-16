@@ -6,7 +6,8 @@ source ../remoteExec/lazy.sh
 mods=(T.A T.B)
 seed_chain T.B
 
-# O-1: explicit off must write exactly the old outputs; the default (lazy) must send the requests that explicit on sends.
+# O-1: explicit off must write exactly the old outputs; the default (lazy, which also fetches the named target's
+# outputs) must send the run requests that explicit on sends.
 new_chain off
 LAKE_REMOTE_EXEC_LAZY=0 remote_build off "$W/off" T.B
 lazy_check same-outputs "$W/seed" "$W/off" "${mods[@]}"
@@ -14,11 +15,11 @@ lazy_check request-keys "$W/off.requests" "$W/off" "$LAKE_REMOTE_EXEC_SYSROOT" >
 cat "$W/off.keys"
 new_chain default
 remote_build default "$W/default" T.B
-lazy_check request-keys "$W/default.requests" "$W/default" "$LAKE_REMOTE_EXEC_SYSROOT" > "$W/default.keys"
+lazy_check request-keys "$W/default.requests" "$W/default" "$LAKE_REMOTE_EXEC_SYSROOT" run > "$W/default.keys"
 
 # H-1 and H-2: compare the traces and action keys before and after a reader and another build.
 fresh_chain on T.B
-lazy_check request-keys "$W/on.requests" "$W/on" "$LAKE_REMOTE_EXEC_SYSROOT" > "$W/on.keys"
+lazy_check request-keys "$W/on.requests" "$W/on" "$LAKE_REMOTE_EXEC_SYSROOT" run > "$W/on.keys"
 test_cmd cmp "$W/default.keys" "$W/on.keys"
 lazy_check trace-keys "$W/off" "${mods[@]}" > "$W/eager.keys"
 lazy_check trace-keys "$W/on" "${mods[@]}" > "$W/lazy.keys"
