@@ -177,9 +177,15 @@ def compare_records(tree, parts, reference, reference_parts, modules):
                 for field in sorted(record.keys() | reference_record.keys())
                 if field not in record or field not in reference_record
                 or record[field] != reference_record[field]})
-        pairs = [(stem(tree, target).with_suffix('.olean'), stem(reference, target).with_suffix('.olean'))]
-        pairs += [(parts / f'{target}.{part}', reference_parts / f'{target}.{part}') for part in ('u', 'v')]
-        for produced, expected in pairs:
+        olean, reference_olean = stem(tree, target).with_suffix('.olean'), stem(reference, target).with_suffix('.olean')
+        if olean.exists():
+            assert olean.read_bytes() == reference_olean.read_bytes(), (olean, reference_olean)
+        else:
+            # A lazy build with the cutoff on leaves the `.olean` on the service: its record names the bytes
+            held = read_json(stem(tree, target).with_suffix('.trace'))['remote']['outputs']['olean']['digest']
+            assert held == digest(reference_olean.read_bytes()), (target, held, reference_olean)
+        for part in ('u', 'v'):
+            produced, expected = parts / f'{target}.{part}', reference_parts / f'{target}.{part}'
             assert produced.read_bytes() == expected.read_bytes(), (produced, expected)
 
 

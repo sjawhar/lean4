@@ -791,26 +791,23 @@ def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsag
     if (← (do h.write (DigestLog.encode file stamp digest); h.flush : IO Unit).toBaseIO) matches .error _ then
       set (some (none : Option IO.FS.Handle))
 
-instance : Nonempty (Shards 256 (Std.HashMap FilePath ModuleUsage.Digest)) :=
-  ⟨⟨Vector.replicate 256 Classical.ofNonempty⟩⟩
-
 /-- The usage-cutoff file digest of each output path that this process left on the build service, taken from the
 service's record of it (`RemoteExec.RecordOutput.fileDigest?`) by the reader that would otherwise fetch the output
 (`holdFileDigest`). `stampedDigestStamped` takes it only while no file is at the path: a fetch writes there only bytes
 that the record names. -/
-builtin_initialize heldFileDigests : Shards 256 (Std.HashMap FilePath ModuleUsage.Digest) ← Shards.new 256 {}
+builtin_initialize heldFileDigests : Std.Mutex (Std.HashMap FilePath ModuleUsage.Digest) ← Std.Mutex.new {}
 
 /-- Records `digest` as the usage-cutoff file digest of the held output at `file` (`heldFileDigests`). -/
 public def holdFileDigest (file : FilePath) (digest : ModuleUsage.Digest) : BaseIO Unit :=
-  (heldFileDigests.get (Hashable.hash file)).atomically (modify (·.insert file digest))
+  heldFileDigests.atomically (modify (·.insert file digest))
 
 /-- Forgets the held output at `file` (`heldFileDigests`), whose path a build is about to write. -/
 public def dropHeldFileDigest (file : FilePath) : BaseIO Unit :=
-  (heldFileDigests.get (Hashable.hash file)).atomically (modify (·.erase file))
+  heldFileDigests.atomically (modify (·.erase file))
 
 /-- The digest that `holdFileDigest` recorded for `file`, if any. -/
 public def heldFileDigest? (file : FilePath) : BaseIO (Option ModuleUsage.Digest) :=
-  (heldFileDigests.get (Hashable.hash file)).atomically (return (← get)[file]?)
+  heldFileDigests.atomically (return (← get)[file]?)
 
 /-- The stamp that a held output with no file at its path stands under (`heldFileDigests`): device and inode 0, which
 no file has, and the digest in place of the times, so the build's later reads take a record of it (`stampIs`) only

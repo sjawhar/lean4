@@ -204,12 +204,13 @@ new_keys=$(lazy_check trace-keys "$tree" T.A)
 test_exp "${old_keys##* }" != "${new_keys##* }"
 files_match "$W/seed" "$tree" T.A:c
 
-# Eager local fallback must compile B when the service still holds its required outputs.
+# Eager local fallback must compile B when the service still holds its required outputs. With the cutoff on, the
+# lazy build fetched only B's `.usage` and `.resolved`, so B's `.olean` is held too.
 (
   export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false
   fresh_chain eager-cutoff-outage T.B
   tree="$W/eager-cutoff-outage"
-  test_exp -f "$tree/$OUT/B.olean"
+  test_exp ! -e "$tree/$OUT/B.olean"
   test_exp ! -e "$tree/$OUT/B.ilean"
   test_exp ! -e "$tree/.lake/build/ir/T/B.c"
   unused_edit "$tree"

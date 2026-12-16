@@ -87,7 +87,8 @@ unused_edit "$W/index-fresh"
 remote_build index-hit "$W/index-fresh" -v T.B
 match_text 'usage index: restored' "$W/index-hit.out"
 match_text 'kept T.B' <(remote_results index-hit)
-test_cmd_eq '' requests index-hit run
+# The hit sends no module action; it may ask the cached hash action for the restored `.olean`'s file digest.
+test_cmd_eq '' lazy_check runs "$W/index-hit.requests" LeanModule
 cutoff_outputs "$W/index-fresh" T.A T.B
 no_match_text quarantine "$W/index-hit.out"
 
