@@ -2,10 +2,9 @@
 # rows D1-D18. A Lean action takes a plugin by the digest and executable bit of the service's output, so two machines
 # send the same actions (D1-D4); an input that this machine compiled is first compiled again on the service (its
 # promotion), so no local output is an input of a service action (D5-D13); a Lean action takes each file of an import
-# by the digest and executable bit that the import's service record holds for it, by path when the record lacks it,
-# and once the service lost that blob, after the import's recorded action runs again past the cache (D14-D16), and
-# only while the record describes the import's files (D17); a lost blob of a shared library that no job of the build
-# made fails the build (D18). D1-D6 build the package
+# by the digest and executable bit that the import's service record holds for it, and by path once the service lost
+# that blob or when the record lacks it (D14-D16), and only while the record describes the import's files (D17); a lost
+# blob of a shared library that no job of the build made fails the build (D18). D1-D6 build the package
 # `native/` (see cases/native.sh), D7-D17 the package Rx, D18 the package `ext/`. Each row builds in directories of its
 # own under $WORK/digests, and each build has a fake log and a LAKE_REMOTE_EXEC_LOG of its own. D4 builds on D2's
 # service: `build_D2` builds D2's tree once, so that each of them also runs alone.
@@ -491,9 +490,9 @@ row_D14() (
 )
 
 # D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
-# UNAVAILABLE naming it: Lake runs Rx.A's recorded action again past the action cache (`replayServiceRecord`), which
-# puts the same bytes back on the service, then sends Rx.B's request once more, by the same digest, and the run
-# succeeds. (With lazy outputs the import's file need not be on this machine, so it cannot go by path.)
+# UNAVAILABLE naming it: the file is on this machine, so Lake sends Rx.B's request once more with that file by path,
+# runs no action of Rx.A again, and the run succeeds. (A held file, which is not on this machine, is made again by
+# Rx.A's recorded action instead: remoteExecLazyLost.)
 row_D15() (
   local olean
   enter D15; logs D15-first
@@ -502,8 +501,8 @@ row_D15() (
   logs D15
   printf '\ndef b2 := b + 1\n' >> Rx/B.lean
   FAKE_DROP_ONCE="$olean" test_run build Rx.B
-  test_cmd_eq "LeanModule:Rx.B LeanModule:Rx.A! LeanModule:Rx.B" run_seq
-  test_cmd_eq "digest digest" sent Rx.B Rx/A.olean
+  test_cmd_eq "LeanModule:Rx.B LeanModule:Rx.B" run_seq
+  test_cmd_eq "digest path" sent Rx.B Rx/A.olean
   check_lines "$DW/D15.jsonl" --modules Rx.A,Rx.B --expect 'Rx.B:result=executed,exitCode=0'
 )
 

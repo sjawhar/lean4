@@ -1696,15 +1696,15 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
 /--
-Sends `build`'s prepared request. If the answer identifies an evicted input, remakes
-that blob and prepares and sends the request once more. The answer carries the epoch
+Sends the request that `build` prepares, given the digests of the inputs to send by path (none at first). If the answer
+identifies an evicted input, makes the request again (`remakeLost`) and sends it once more. The answer carries the epoch
 from before its request so the caller can distinguish an outage from a stale failure. `noteOutage` is `callService`'s.
 -/
 public partial def runRetryingLost (s : RemoteSession)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (retryInvalid? : Option (JobM (Option Json)) := none) (noteOutage := true) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
-  let (params, byDigest) ← match ← build with
+  let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
   let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid? noteOutage
@@ -1718,13 +1718,27 @@ public partial def runRetryingLost (s : RemoteSession)
     return .error (.failed "the build service still lacks a requested input after rebuilding it")
   return .ok (epoch, result)
 
-/-- Remakes the producers of the missing inputs, then prepares the request again. -/
+/--
+Prepares a request again with `build` once the service lost its inputs `lost`: an input whose file is on this machine,
+and that no native job of this process made, goes by path, as LINUX-2596's R16 sends it (the file holds the bytes that
+the trace describes, which `Module.serviceFor` checked when it chose the record); any other is made again by its
+producer past the action cache (`rerunLostBlob`): a native job of this process, or the import's recorded action, which
+must give the same bytes. An input that `build` still takes by digest is made again so too.
+-/
 partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × FilePath))
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+  let mut byPath : Array (RemoteExec.Digest × FilePath) := #[]
   for (digest, file) in lost do
-    if let .error pe ← rerunLostBlob s digest file then return .error pe
-  build
+    if (← nativeArtifact? file).isNone && (← file.pathExists) then
+      byPath := byPath.push (digest, file)
+    else if let .error pe ← rerunLostBlob s digest file then return .error pe
+  let r ← build (byPath.map (·.1))
+  let .ok (_, byDigest) := r | return r
+  for (digest, file) in byPath do
+    if byDigest.any (·.1 == digest) then
+      if let .error pe ← rerunLostBlob s digest file then return .error pe
+  return r
 
 /-- Runs the producer of a lost blob past the action cache, once per blob in this build. -/
 public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest) (file : FilePath) :
@@ -1749,13 +1763,13 @@ is taken after `build`, which promotes the request's inputs, and released while 
 (`remakeLost`), which can promote it; then it is taken again and `found?` looks again.
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
     (retryInvalid? : Option (JobM (Option Json)) := none) :
     JobM (Except PromotionError α) := do
   if (← getNoBuild) then
     return .error (.failed (msg "--no-build forbids running the service action"))
-  let (params, byDigest) ← match ← build with
+  let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
   let held ← IO.mkRef (none : Option InputLock)
@@ -1813,7 +1827,7 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let msg (what : String) := s!"promoting {act.target}: {what}"
   let found? : Option (JobM (Option RemoteExec.RecordOutput)) :=
     if skipCacheLookup then none else some do a.restorePromoted? (← act.retrace s a.depTrace)
-  promotionRun s msg a.pkg a.depTrace.hash (act.serviceRequest s skipCacheLookup) found? fun result => do
+  promotionRun s msg a.pkg a.depTrace.hash (fun _ => act.serviceRequest s skipCacheLookup) found? fun result => do
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
   let materializeEpoch ← remoteEpoch
@@ -2063,7 +2077,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     ("mnemonic", "LakeHash"),
     ("target", s!"{target}:hashes")]
   let byDigest := files.map fun (_, file, o) => (o.digest, file)
-  let (_, answer) ← match ← runRetryingLost s (pure (.ok (params, byDigest))) (noteOutage := false) with
+  let (_, answer) ← match ← runRetryingLost s (fun _ => pure (.ok (params, byDigest))) (noteOutage := false) with
     | .ok answer => pure answer
     | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
@@ -2114,7 +2128,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
-  let (runEpoch, r) ← match ← runRetryingLost s (act.serviceRequest s) with
+  let (runEpoch, r) ← match ← runRetryingLost s (fun _ => act.serviceRequest s) with
     | .ok r => pure r
     | .error e => e.leave s outcome attempt pos
   let result ← match r with

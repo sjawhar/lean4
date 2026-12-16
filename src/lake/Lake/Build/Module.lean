@@ -3567,7 +3567,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     else
       mod.restorePromoted? (← mod.retrace presetup s) localHash?
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s usage source? incompatibleSetup?) restore?
+    (fun byPath => mod.serviceRequest presetup s usage source? incompatibleSetup? (byPath := byPath)) restore?
     (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
   checkPromotionCanceled
   if let some changed ← mod.sourceChanged? presetup then
@@ -3610,10 +3610,11 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
 /-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
 that it takes by digest with its local path. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none) (concurrent := false) :
+    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none) (concurrent := false)
+    (byPath : Array RemoteExec.Digest := #[]) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent
+  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent byPath
   | .error e => return .error e
 
 /--
@@ -3704,7 +3705,7 @@ module's or a package's name can make.
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (concurrent : Bool) :
+    (concurrent : Bool) (byPath : Array RemoteExec.Digest := #[]) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let services ← match ← settleImports setup.importArts s concurrent with
@@ -3731,8 +3732,17 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     let e ← importRowFor n a ((services.find? n).map (·.record))
     importArts := importArts.insert n e.row.arts
     importFiles := importFiles ++ e.row.files
-    importDigests := importDigests ++ e.row.digests
-    importDigestJson := importDigestJson ++ e.digestJson
+    if byPath.isEmpty then
+      importDigests := importDigests ++ e.row.digests
+      importDigestJson := importDigestJson ++ e.digestJson
+    else
+      -- An input that the service lost goes by path (`remakeLost`); the names in the input root stay the same.
+      for (path, rel, o) in e.row.digests do
+        if byPath.contains o.digest then
+          importFiles := importFiles.push (path, rel)
+        else
+          importDigests := importDigests.push (path, rel, o)
+          importDigestJson := importDigestJson.push (remoteInputByDigest rel o)
   let newSetup : ModuleSetup := {setup with
     importArts
     dynlibs := head.dynlibs.map FilePath.mk
@@ -3835,8 +3845,8 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   let retry : JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
     let presetup ← setup
     let source? ← if usage && !byPath then presetup.inlineSource? else pure none
-    let request := do
-      return (← mod.serviceRequest presetup s usage source?).map fun (params, inputs) =>
+    let request (lost : Array RemoteExec.Digest) := do
+      return (← mod.serviceRequest presetup s usage source? (byPath := lost)).map fun (params, inputs) =>
         (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
     runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath)
   let attempt ← if context == .env then
@@ -4016,7 +4026,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     JobM RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
-  let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup? (concurrent := true))
+  let (runEpoch, r) ← match ← runRetryingLost s
+      (fun byPath => mod.serviceRequest presetup s usage source? setup? (concurrent := true) (byPath := byPath))
       (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
     | .error e => e.leave s outcome attempt pos

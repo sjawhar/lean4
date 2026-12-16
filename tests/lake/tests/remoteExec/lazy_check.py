@@ -125,6 +125,19 @@ def by_digest(log, tree, consumer, producer, *exts):
             assert len(got) == 1 and got[0] == dict(rec[ext], rel=got[0]['rel']), (consumer, ext, got, rec[ext])
 
 
+def lost_by_path(log, tree, consumer, producer, ext):
+    """The consumer's first request takes the producer's `ext` file by its record's digest, and its last request, made
+    once the service lost that blob, by path (the file is on this machine: `remakeLost`)."""
+    rec = trace(tree, producer)['remote']['outputs']
+    reqs = [r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['target'] == consumer]
+    assert len(reqs) >= 2, (log, consumer)
+    suffix = f'/{module_path(producer)}.{ext}'
+    first = [i for i in reqs[0]['inputs'] if i['rel'].endswith(suffix)]
+    last = [i for i in reqs[-1]['inputs'] if i['rel'].endswith(suffix)]
+    assert len(first) == 1 and first[0] == dict(rec[ext], rel=first[0]['rel']), (consumer, ext, first, rec[ext])
+    assert len(last) == 1 and last[0].get('path') and 'digest' not in last[0], (consumer, ext, last)
+
+
 def hash_runs(log, tree, state, *modules):
     reqs = [r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['mnemonic'] == 'LakeHash']
     answers = [r for r in rows(log) if r.get('answer') == 'run']
@@ -348,7 +361,7 @@ def remote_digest(tree, module, ext):
 
 
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
-    requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
+    requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest, lost_by_path,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
     saved_artifacts, cutoff, same_record, service_files, promotion, setup_paths, all_fetched, sandbox_result,
 )}
