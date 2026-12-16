@@ -3483,10 +3483,15 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let heldDigest? : Option ModuleUsage.Digest := do
       guard (verifyBlobs && hashes.contains "olean")
       (record.outputs.get? "olean") >>= (·.fileDigest?)
-    if let some oleanDigest := heldDigest? then
+    let held := verifyBlobs && hashes.contains "olean"
+    if held && (inputs?.isNone || heldDigest?.isSome) then
       let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
         (hashes := hashes) (checked := checked)
-      return (arts, if inputs?.isSome then some oleanDigest else none)
+      return (arts, if inputs?.isSome then heldDigest? else none)
+    -- The usage key needs the held `.olean`'s file digest, which the hash action did not give
+    if held then
+      unless (← mod.fetchRecordedOutputs? record #["olean"]) do
+        error s!"{mod.name}: the build service did not answer while fetching the .olean its usage key reads"
     let olean ← match kept.get? "olean" with
       | some olean => pure olean
       | none =>
@@ -4020,11 +4025,10 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
 
 /--
 The Lake hashes of the outputs of `record` that the module leaves on the build service, with `record` holding their
-usage-cutoff file digests (`RemoteExec.RecordOutput.fileDigest?`): from the module's Lake cache entry or saved trace when
-its record names the same digest, else from the service's hash action (`hashHeldFiles`). With the usage cutoff on
-(`usage`), the caller fetches the `.usage` and `.resolved`, and an output whose file digest no record holds is hashed on
-the service, since a cutoff read takes that digest in place of the file. `none` if the service does not answer the hash
-action.
+usage-cutoff file digests (`RemoteExec.RecordOutput.fileDigest?`) where the hash action gave them: a Lake hash comes from
+the module's Lake cache entry or saved trace when its record names the same digest, which keeps no file digest, else from
+the service's hash action (`hashHeldFiles`), which gives both. With the usage cutoff on (`usage`), the caller fetches the
+`.usage` and `.resolved`. `none` if the service does not answer the hash action.
 -/
 def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (usage : Bool) (inputHash : Hash) (savedTrace : SavedTrace) :
@@ -4042,7 +4046,7 @@ def Module.heldOutputHashes (mod : Module) (s : RemoteSession) (record : RemoteE
   let matched (ds : Option ModuleOutputDescrs) (r : Option RemoteExec.Record) ext digest :
       Option (Hash × Option ModuleUsage.Digest) := do
     let o ← r >>= (·.outputs.get? ext)
-    guard (o.digest == digest && (!usage || o.fileDigest?.isSome))
+    guard (o.digest == digest)
     let d ← ds >>= (·.find? ext)
     guard (d.ext == ext)
     return (d.hash, o.fileDigest?)
@@ -4162,6 +4166,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       materializeOrLeave s outcome attempt pos mod.name.toString (found.map fun (_, d, p, x) => (d, p, x))
     let hashes : Std.TreeMap String Hash := (held?.map (·.1)).getD {}
     let record := (held?.map (·.2)).getD record
+    -- The usage key binds the held `.olean`'s file digest, which a Lake hash from a trace or cache entry comes without
+    let record ← if s.cfg.lazy && usage && hashes.contains "olean" && inputs?.isSome &&
+        (record.outputs.get? "olean").any (·.fileDigest?.isNone) then mod.withHeldFileDigests record else pure record
     outcome.set (run.asError "source-changed")
     mod.checkSourceUnchanged presetup
     outcome.set (run.asError "materialize")
