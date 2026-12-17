@@ -53,7 +53,8 @@ builtin_initialize builtinHandlersRef : IO.Ref (NameMap Handler) ← IO.mkRef {}
 
 builtin_initialize missingDocsExt :
   PersistentEnvExtension (Name × Name) (Name × Name × Handler) (List (Name × Name) × NameMap Handler) ←
-  registerPersistentEnvExtension {
+  -- The exporter reads the separate local-entry list in the first component.
+  registerPersistentEnvExtension (exportStateImports := false) {
     mkInitial       := return ([], ← builtinHandlersRef.get)
     addImportedFn   := fun as => do
       ([], ·) <$> as.foldlM (init := ← builtinHandlersRef.get) fun s as =>

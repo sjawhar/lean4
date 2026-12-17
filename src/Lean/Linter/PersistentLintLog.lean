@@ -30,7 +30,7 @@ structure LintEntry where
 
 builtin_initialize lintLogExt :
     PersistentEnvExtension LintEntry LintEntry (Array LintEntry) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial     := pure #[]
     addImportedFn := fun _ => pure #[]
     addEntryFn    := Array.push
@@ -54,7 +54,7 @@ structure CodeQualityLogEntry where
 
 builtin_initialize codeQualityLogExt :
     PersistentEnvExtension CodeQualityLogEntry CodeQualityLogEntry (Array CodeQualityLogEntry) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial     := pure #[]
     addImportedFn := fun _ => pure #[]
     addEntryFn    := Array.push

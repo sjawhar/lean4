@@ -31,7 +31,9 @@ def State.switch : State → State
   | { map, thmNames } => { map := map.switch, thmNames := thmNames.switch }
 
 builtin_initialize ext : SimpleScopedEnvExtension Entry State ←
-  registerSimpleScopedEnvExtension {
+  -- tableDigestM includes the complete exported csimp table.
+  registerSimpleScopedEnvExtension
+      (usagePolicy := { «scoped» := true, stateImports := false, moduleEntries := false }) {
     initial        := {}
     addEntry       := fun { map, thmNames } e => { map := map.insert e.fromDeclName e, thmNames := thmNames.insert e.thmName }
     finalizeImport := fun s => s.switch

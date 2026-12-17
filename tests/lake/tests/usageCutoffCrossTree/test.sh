@@ -40,6 +40,8 @@ seta() { printf 'def a := %s\ntheorem ta : a = 1 := %s\ndef a3 := 7\n' "$2" "${3
 # edx DIR [V] -- "the unused edit": `X` gains `def x2 := V` (default 1), which no module uses, and which gives every
 # module above `X` a new input hash
 edx() { printf 'def x := 0\ndef x2 := %s\n' "${2:-1}" > "$1/Test/X.lean"; }
+# setb DIR -- `B` uses `a` without synthesizing an instance
+setb() { printf 'import Test.A\nimport Test.X\ndef b : Nat := a\n' > "$1/Test/B.lean"; }
 # setnum DIR -- `A` also defines a private constant and a macro whose expansion names a hygienic one, and `B` uses
 # both, so `B`'s `.usage` records names with numeric components (`_private.….0.Secret`, `…._hygCtx._hyg.3`)
 setnum() {
@@ -324,11 +326,15 @@ case6b() {
 # 7. A tree with a stale previous build of its own: T builds the filling sources with `a := 1`, then another tree
 # builds them with `a := 2`. In T, the lookup runs after the cutoff's same-tree check fails: on `a` (7a), on outputs
 # that are not what the trace describes (7b), and without outputs (7c). The lookup binds only the importees the
-# same-tree check did not: it stops at `A`'s `a`, before it binds `X`. 7d: B's own outputs pass the same-tree check.
+# same-tree check did not: it stops at `A`'s `a`, before it binds `X`. B is `setb`'s, which synthesizes no instance:
+# `a + 1` reads the `HAdd` instances of every closure module, so the check would bind `X` too. 7d: B's own outputs
+# pass the same-tree check.
 case7() {
   mkpkg T
+  setb T
   test_run -d T build Test.B
   mkpkg f 2
+  setb f
   test_run -d f build Test.B
   # 7a
   seta T 2

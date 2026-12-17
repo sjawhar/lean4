@@ -6,6 +6,8 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.ScopedEnvExtension
+import all Lean.Environment  -- for the raw readers of `getReducibilityStatusCore`
+import all Lean.ScopedEnvExtension  -- for the scoped raw state reader of `getReducibilityStatusCore`
 public section
 namespace Lean
 
@@ -49,7 +51,7 @@ def ReducibilityStatus.toAttrString : ReducibilityStatus → String
   | .instanceReducible => "[instance_reducible]"
 
 builtin_initialize reducibilityCoreExt : PersistentEnvExtension (Name × ReducibilityStatus) (Name × ReducibilityStatus) (NameMap ReducibilityStatus) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     name            := `reducibilityCore
     logWrites       := true
     mkInitial       := pure {}
@@ -70,7 +72,9 @@ builtin_initialize reducibilityCoreExt : PersistentEnvExtension (Name × Reducib
   }
 
 builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × ReducibilityStatus) (SMap Name ReducibilityStatus) ←
-  registerSimpleScopedEnvExtension {
+  -- Every exported entry is already in the cross-table closure digest.
+  registerSimpleScopedEnvExtension
+      (usagePolicy := { «scoped» := true, stateImports := false, moduleEntries := false }) {
     name := `reducibilityExtra
     logWrites := true
     entryDecl? := some (·.1)
@@ -80,15 +84,16 @@ builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × Redu
   }
 
 def getReducibilityStatusCore (env : Environment) (declName : Name) : ReducibilityStatus :=
-  let m := reducibilityExtraExt.getState env
+  let m := reducibilityExtraExt.getStateRaw env
   if let some status := m.find? declName then
     status
   else match env.getModuleIdxFor? declName with
   | some modIdx =>
-    match (reducibilityCoreExt.getModuleEntries env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
+    match noteFound declName <|
+        (reducibilityCoreExt.getModuleEntriesRaw env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, status) => status
     | none => .semireducible
-  | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
+  | none => (reducibilityCoreExt.getStateRaw (asyncDecl := declName) env).find? declName |>.getD .semireducible
 
 private def setReducibilityStatusCore (env : Environment) (declName : Name) (status : ReducibilityStatus) (attrKind : AttributeKind) (currNamespace : Name) : Environment :=
   if attrKind matches .global then

@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.FixedParams
 public import Lean.Compiler.LCNF.InferType
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
 
 public section
 
@@ -111,7 +113,7 @@ Extension for storing `SpecParamInfo` for declarations being compiled.
 Remark: we only store information for declarations that will be specialized.
 -/
 builtin_initialize specExtension : SimplePersistentEnvExtension SpecEntry SpecState ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addEntryFn    := SpecState.addEntry
     addImportedFn := fun _ => {}
     toArrayFn     := fun s => sortEntries s.toArray

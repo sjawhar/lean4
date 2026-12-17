@@ -21,7 +21,7 @@ want to provide suggestions. This is mostly equivalent to a {name}`MapDeclaratio
 extensions underlying {name}`ParametricAttribute` attributes, but it differs in allowing
 {name}`suggest_for` attributes to be assigned in files other than the ones where they were defined.
 -/
-def mkExistingToIncorrect : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) := registerPersistentEnvExtension {
+def mkExistingToIncorrect : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) := registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
   name := `Lean.identifierSuggestForAttr.existingToIncorrect
   mkInitial := pure {},
   addImportedFn := fun _ => pure {},
@@ -39,7 +39,7 @@ Create the extension mapping incorrect identifiers to the existing identifiers w
 replacements. This association is the opposite of the usual mapping for {name}`ParametricAttribute`
 attributes.
 -/
-def mkIncorrectToExisting : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) := registerPersistentEnvExtension {
+def mkIncorrectToExisting : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) := registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
   name := `Lean.identifierSuggestForAttr.incorrectToExisting
   mkInitial := pure {},
   addImportedFn := fun _ => pure {},
@@ -82,7 +82,7 @@ Given a name, find all the stored correct, existing identifiers that mention tha
 -/
 public def getSuggestions [Monad m] [MonadEnv m] (incorrectName : Name) : m NameSet := do
   let env ← getEnv
-  let { state, importedEntries } := identifierSuggestionsImpl.2.toEnvExtension.getState env
+  let { state, importedEntriesRaw := importedEntries } := identifierSuggestionsImpl.2.toEnvExtension.getState env
   let localEntries := state.find? incorrectName |>.getD {}
   return importedEntries.foldl (init := localEntries) fun results moduleEntry =>
     match moduleEntry.binSearch (incorrectName, default) (fun a b => Name.quickLt a.1 b.1) with
@@ -95,7 +95,7 @@ for that identifier.
 -/
 public def getStoredSuggestions [Monad m] [MonadEnv m] (trueName : Name) : m NameSet := do
   let env ← getEnv
-  let { state, importedEntries } := identifierSuggestionsImpl.1.toEnvExtension.getState env
+  let { state, importedEntriesRaw := importedEntries } := identifierSuggestionsImpl.1.toEnvExtension.getState env
   let localEntries := state.find? trueName |>.getD {}
   return importedEntries.foldl (init := localEntries) fun results moduleEntry =>
     match moduleEntry.binSearch (trueName, default) (fun a b => Name.quickLt a.1 b.1) with

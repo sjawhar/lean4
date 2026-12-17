@@ -67,7 +67,7 @@ information so they can be found by the linter.
 -/
 builtin_initialize deferredCheckExt :
     PersistentEnvExtension DeferredCheck DeferredCheck (Array DeferredCheck) ←
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtension (usagePolicy := { stateImports := false }) {
     mkInitial := pure #[]
     addImportedFn := fun _ => pure #[]
     addEntryFn := Array.push

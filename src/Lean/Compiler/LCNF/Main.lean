@@ -101,7 +101,7 @@ We use this state both in `lean` when doing post-hoc compilation of non-meta dec
 etc. as well as in `leanir` to do separate compilation of all defs.
 -/
 builtin_initialize postponedCompileDeclsExt : SimplePersistentEnvExtension PostponedCompileDecls (NameMap PostponedCompileDecls) ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
     addImportedFn := fun _ => {}
     addEntryFn    := fun s e => e.declNames.foldl (·.insert · e) s
     toArrayFn     := fun es => es.toArray

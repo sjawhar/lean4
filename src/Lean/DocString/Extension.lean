@@ -241,7 +241,7 @@ structure ModuleDoc where
   declarationRange : DeclarationRange
 
 private builtin_initialize moduleDocExt :
-    SimplePersistentEnvExtension ModuleDoc (PersistentArray ModuleDoc) ← registerSimplePersistentEnvExtension {
+    SimplePersistentEnvExtension ModuleDoc (PersistentArray ModuleDoc) ← registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
   addImportedFn := fun _ => {}
   addEntryFn    := fun s e => s.push e
   exportEntriesFnEx? := some fun _ _ es =>
@@ -432,7 +432,7 @@ def assemble (docs : VersoModuleDocs) : Except String VersoDocString := do
 end VersoModuleDocs
 
 private builtin_initialize versoModuleDocExt :
-    SimplePersistentEnvExtension VersoModuleDocs.Snippet VersoModuleDocs ← registerSimplePersistentEnvExtension {
+    SimplePersistentEnvExtension VersoModuleDocs.Snippet VersoModuleDocs ← registerSimplePersistentEnvExtension (usagePolicy := { stateImports := false }) {
   addImportedFn := fun _ => {}
   addEntryFn    := fun s e => s.add! e
   exportEntriesFnEx? := some fun _ _ es =>

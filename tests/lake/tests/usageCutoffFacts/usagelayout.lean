@@ -15,7 +15,10 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups
+    a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
+    a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
+    a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
+    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -100,18 +103,41 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   let (uc, _) := g.pairs 3
   let pair (acc : String) (nd : Name × Digest) : String :=
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
+  let two (acc : String) (row : Name × Digest) : String :=
+    let (n, d) := row
+    let acc := (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') n).push ','
+    (digestJsonInto acc d).push ']'
+  let three (acc : String) (row : Name × Digest) : String :=
+    let (n, d) := row
+    let acc := (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') n).push ','
+    (digestJsonInto ((nameJsonInto acc n).push ',') d).push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
+  out := arrayJsonInto (out ++ ",\"extDecls\":") own two
+  out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
+  out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
+  out := arrayJsonInto (out ++ ",\"extScopes\":") id two
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
+  out := arrayJsonInto (out ++ ",\"found\":") own two
+  out := out ++ ",\"foundAll\":"
+  out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
+  out := digestJsonInto (out ++ ",\"headerDigest\":") md
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
+  out := arrayJsonInto (out ++ ",\"ownTheorems\":") sk pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
+  out := arrayJsonInto (out ++ ",\"readDecls\":") own three
+  out := arrayJsonInto (out ++ ",\"readHeaders\":") ic pair
+  out := arrayJsonInto (out ++ ",\"readInstances\":") sk pair
+  out := arrayJsonInto (out ++ ",\"readModules\":") ic two
+  out := arrayJsonInto (out ++ ",\"readScopes\":") id two
+  out := arrayJsonInto (out ++ ",\"readStates\":") own pair
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
   out := arrayJsonInto (out ++ ",\"specKeys\":") sk fun acc (n, d) =>
