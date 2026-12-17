@@ -206,11 +206,21 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_SOCKET     daemon socket passed to the bridge
   LAKE_REMOTE_EXEC_REPO       repository name, sent as `repo` in the `hello` (default: none)
   LAKE_REMOTE_EXEC_SKIP_CACHE 1 sends `skipCache: true` in the `hello` (default: unset, false)
+  LAKE_REMOTE_EXEC_LAZY       unset: fetch module outputs when Lake reads them, and those of each module
+                              target the command names; 1: only when Lake reads them; 0: every output
   LAKE_REMOTE_EXEC_FALLBACK   local (default), wait or fail: what to do when the service does not
                               answer (below)
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
                               library of a native action whose inputs were built (results below)
   LEAN_REMOTE_CLIENT_LABEL    overrides the client label reported to the service
+  LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
+  LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores,
+                              aliases and kept-module checks (default: true)
+
+With lazy outputs, module targets (unless LAKE_REMOTE_EXEC_LAZY=1), explicit module file targets,
+setup-file, lean, env with Lean file arguments, serve, shake, builtin lint, pack and upload fetch the
+files they need. Set LAKE_REMOTE_EXEC_LAZY=0 for builds whose dependencies' outputs other programs read
+directly by path. Lake reads the setting only in service mode.
 
 Below, a target is a Lean module, or a C object or shared library of a native action. Lake refuses a
 service that does not verify that its toolchain runs this Lake's Lean, or that it cannot use
@@ -230,8 +240,10 @@ of `lake build` finds the refusal, or the mismatch under `wait` or `fail`, it ex
 target's result, never a reason to fall back. In service mode nothing is queued for
 LAKE_REMOTE_CACHE.
 
-The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed, local-cache, local,
-toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
+The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
+before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
+local-cache, stamp, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom,
+disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
 <e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
@@ -239,6 +251,8 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
 is ok, unreachable, off: <reason>, or idle.
+The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
+<l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
 Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
 restarts of build-service actions after the service did not answer, Lean modules and other actions
 together (one job starting its action three times counts 2). Promotions and lost-input recovery

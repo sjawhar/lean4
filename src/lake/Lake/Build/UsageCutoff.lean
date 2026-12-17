@@ -546,6 +546,15 @@ The local-input hash and the input hash (`input`, if it records one) of the comp
 public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
   return (← readUsageSidecar UsekeySidecar usekeyVersion path).map fun key => (key.localHash, key.input?)
 
+def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) :
+    JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
+  match UsageSidecar.parse? bytes with
+  | .ok (some usage) => return some (usage, digest)
+  | .ok none => return none
+  | .error e =>
+    logWarning s!"{path}: {e}"
+    return none
+
 /--
 Reads a module's own `.usage` as `readUsageSidecar` does, but parses it on every read and keeps no parse: only the
 module's own checks read all of it, and its importers read its `.usekey` instead (`importUsage?`). Returns it with
@@ -554,12 +563,7 @@ the digest of its bytes.
 def readOwnUsage (path : FilePath) (expected? : Option ModuleUsage.Digest := none) :
     JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
   let some (bytes, digest, _) ← readSidecarBytes? path expected? | return none
-  match UsageSidecar.parse? bytes with
-  | .ok (some usage) => return some (usage, digest)
-  | .ok none => return none
-  | .error e =>
-    logWarning s!"{path}: {e}"
-    return none
+  parseUsageBytes path bytes digest
 
 /-- A run of a `JobM` action on its own: the entries it logged, and its value or the position in those entries of the
 error it threw. -/
@@ -787,6 +791,37 @@ def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsag
     if (← (do h.write (DigestLog.encode file stamp digest); h.flush : IO Unit).toBaseIO) matches .error _ then
       set (some (none : Option IO.FS.Handle))
 
+/-- The usage-cutoff file digest of each output path that this process left on the build service, taken from the
+service's record of it (`RemoteExec.RecordOutput.fileDigest?`) by the reader that would otherwise fetch the output
+(`holdFileDigest`). `stampedDigestStamped` takes it only while no file is at the path: a fetch writes there only bytes
+that the record names. A plain `initialize`, unlike Lake's other globals: `lean` runs it when a program it interprets
+imports this module (`stampIs` reads it), which it never does for a `builtin_initialize` of a package it does not
+link. -/
+public initialize heldFileDigests : Std.Mutex (Std.HashMap FilePath ModuleUsage.Digest) ← Std.Mutex.new {}
+
+/-- Records `digest` as the usage-cutoff file digest of the held output at `file` (`heldFileDigests`). -/
+public def holdFileDigest (file : FilePath) (digest : ModuleUsage.Digest) : BaseIO Unit :=
+  heldFileDigests.atomically (modify (·.insert file digest))
+
+/-- Forgets the held output at `file` (`heldFileDigests`), whose path a build is about to write. -/
+public def dropHeldFileDigest (file : FilePath) : BaseIO Unit :=
+  heldFileDigests.atomically (modify (·.erase file))
+
+/-- The digest that `holdFileDigest` recorded for `file`, if any. -/
+public def heldFileDigest? (file : FilePath) : BaseIO (Option ModuleUsage.Digest) :=
+  heldFileDigests.atomically (return (← get)[file]?)
+
+/-- The stamp that a held output with no file at its path stands under (`heldFileDigests`): device and inode 0, which
+no file has, and the digest in place of the times, so the build's later reads take a record of it (`stampIs`) only
+while the same bytes are held there. -/
+def heldStamp (digest : ModuleUsage.Digest) : ModuleUsage.FileStamp :=
+  {dev := 0, ino := 0, size := 0, mtimeSec := digest.hi, mtimeNsec := digest.lo, ctimeSec := 0, ctimeNsec := 0}
+
+/-- The digest and stamp of the held output at `file` when no file is there (`heldFileDigests`, `heldStamp`). -/
+def heldDigestStamped? (file : FilePath) : BaseIO (Option (ModuleUsage.Digest × ModuleUsage.FileStamp)) := do
+  if ← file.pathExists then return none
+  return (← heldFileDigest? file).map fun d => (d, heldStamp d)
+
 /--
 The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), never read from a
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
@@ -796,7 +831,8 @@ workspace's stamped digest log that earlier Lake processes wrote (`BuildContext.
 computed here under a settled stamp goes to the build's memo, and to the log only if the stamp's file system sets
 status-change times itself (`Lean.ModuleUsage.stampsFine`, with a nonzero nanosecond field): on others (NFS, FUSE such
 as sshfs, which copies the modification time) a stamp can stay while the bytes change, or look older than the server's
-file, across processes.
+file, across processes. With no file at the path, an output held on the build service gives the digest of the bytes the
+service's record names (`heldFileDigests`), which is what a fetch would write.
 -/
 def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option ModuleUsage.FileStamp) := do
   let ctx ← getBuildContext
@@ -808,6 +844,8 @@ def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option 
       if recorded == stamp then
         memo.atomically (modify (·.insert file (stamp, hash)))
         return (hash, some stamp)
+  else if let some (digest, stamp) ← heldDigestStamped? file then
+    return (digest, some stamp)
   let (hash, stamp?) ← ModuleUsage.fileDigestStamped file
   if let some stamp := stamp? then
     memo.atomically (modify (·.insert file (stamp, hash)))
@@ -959,11 +997,14 @@ public def publishFacts [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (b : Fact
   } : BaseIO Unit)
 
 /-- Whether the file has its recorded stamp now, comparing every field (`Lean.ModuleUsage.FileStamp`'s `BEq`).
-A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`). -/
+A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`); a held output with no file
+stands under its held stamp (`heldStamp`). -/
 def stampIs (file : ObservedFile) : BaseIO Bool := do
   match ← (UsagePack.stampVia file.path file.pack?).toBaseIO with
   | .ok (some s) => return s == file.stamp
-  | _ => return false
+  | _ =>
+    if file.pack?.isSome then return false
+    return (← heldDigestStamped? file.path).any (·.2 == file.stamp)
 
 /--
 Whether each file of `files`, a record's files with the stamps it was read under, was seen with its stamp after `t0`,
@@ -1618,6 +1659,12 @@ def copyName : Name → Name
   for r in regions do unsafe CompactedRegion.free r
   return a
 
+/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+public def readOLeanImports (file : FilePath) : IO (Array Name) := do
+  let (data, region) ← Lean.readModuleData file
+  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
+  freeRegionsThen #[region] imports
+
 /--
 The kernel constant names of the module whose `.olean` parts `load` reads, as name hashes (`Name.hash` of
 `ModuleData.constNames` of the last part, the private level), and its direct imports, or `none`, with a warning, if
@@ -1962,13 +2009,23 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+`usageBytes?` supplies the exact bytes already checked against the service's digest. The key
+requires matching source stamps from before the source was hashed and after the compile
+(`sourceKeyMetadata?`), even if the old bytes were restored.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
-  let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    JobM (Option ByteArray) := countedInFlight do
+  let some stamp := presetup.srcStamp? | return none
+  let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
+  unless sourceStampIdentity mdata == stamp do return none
+  let read := match usageBytes? with
+    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage mod.usageFile
+  let some (usage, usageDigest) ← read | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts

@@ -4,7 +4,7 @@
 # promotion), so no local output is an input of a service action (D5-D13); a Lean action takes each file of an import
 # by the digest and executable bit that the import's service record holds for it, and by path once the service lost
 # that blob or when the record lacks it (D14-D16), and only while the record describes the import's files (D17); a lost
-# blob of a shared library that no native job of the build made fails the build (D18). D1-D6 build the package
+# blob of a shared library that no job of the build made fails the build (D18). D1-D6 build the package
 # `native/` (see cases/native.sh), D7-D17 the package Rx, D18 the package `ext/`. Each row builds in directories of its
 # own under $WORK/digests, and each build has a fake log and a LAKE_REMOTE_EXEC_LOG of its own. D4 builds on D2's
 # service: `build_D2` builds D2's tree once, so that each of them also runs alone.
@@ -385,8 +385,9 @@ row_D11() (
 # D12: the fallback builds the tree with the usage cutoff on, and its compiles fill a Lake cache (artifact cache on)
 # with no service record. A fresh tree on that cache, built through the service, restores none of them: with the cutoff
 # on, they are not what the service compiles (D11), so each module goes to the service in its own job, as on a cache
-# miss. The build leaves the tree up to date: `--no-build` builds nothing, each line has the service's record, and the
-# next build sends no request
+# miss. The build leaves the tree up to date: `--no-build` builds nothing and takes each module by its stamp (the
+# build left each output the cache's entry and stamped it), each line has the service's record, and the next build
+# sends no request
 row_D12() (
   export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D12-local; logs D12-local
@@ -398,7 +399,7 @@ row_D12() (
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
   check_lines "$DW/D12-no-build.jsonl" --modules "$RX_MODS" \
-    --expect '*:result=local-cache,action=digest,outputs=digests,code=null'
+    --expect '*:result=stamp,action=digest,outputs=digests,code=null'
   logs D12-again
   test_run build Rx
   test_cmd_eq 0 count_method run
@@ -409,7 +410,7 @@ row_D12() (
 # promotes Rx.A holding Rx.A's input lock, its run held at the fake's barrier until the second waits for that lock;
 # the second then restores the first's promotion from the Lake cache and sends no request for Rx.A. Rx.A's action runs
 # once, both builds succeed, both trees end with the service's bytes and Rx.A's trace has the service's record, and
-# each Rx.A keeps the line `local-cache` of its replay with no record
+# each Rx.A keeps the line `stamp` of its outputs-stamp check (its files are the cache's entries) with no record
 row_D13() (
   local dep lock pa pb rca rcb
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -458,9 +459,9 @@ row_D13() (
   test_cmd record_of "$DW/D13-b/.lake/build/lib/lean/Rx/A.trace" Rx.A
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$DW/D13-b.fake.log" "inputs=$FAKE_CAS"
   check_lines "$DW/D13-a.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
   check_lines "$DW/D13-b.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 )
 
 # D14: a tree built through the service (artifact cache on), then Rx.B changed: Rx.B's request takes each file of
@@ -489,8 +490,9 @@ row_D14() (
 )
 
 # D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
-# UNAVAILABLE naming it: Lake sends Rx.B's request once more with that file by path, runs no action of Rx.A again, and
-# the run succeeds
+# UNAVAILABLE naming it: the file is on this machine, so Lake sends Rx.B's request once more with that file by path,
+# runs no action of Rx.A again, and the run succeeds. (A held file, which is not on this machine, is made again by
+# Rx.A's recorded action instead: remoteExecLazyLost.)
 row_D15() (
   local olean
   enter D15; logs D15-first
@@ -566,7 +568,7 @@ t["remote"] = {"action": hashlib.sha256(b"a link on the service").hexdigest() + 
 json.dump(t, open(lib + ".trace", "w"))' "$lib"
   printf '\n-- a change of D18\n' >> UseExt.lean
   logs D18
-  test_status_out 1 "libleanext.so: no native job of this build made it" build UseExt
+  test_status_out 1 "libleanext.so: no job of this build made its service blob" build UseExt
   test_cmd_eq "LeanModule:UseExt" run_seq
   test_cmd_eq digest sent UseExt libleanext.so
   check_lines "$DW/D18.jsonl" --modules Ext0,UseExt --expect 'UseExt:result=error,code=request'
