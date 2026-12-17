@@ -70,7 +70,8 @@ def parentPid? (pid : UInt32) : BaseIO (Option UInt32) := do
     | _ :: ppid :: _ => pure (ppid.toNat?.map (·.toUInt32))
     | _ => pure none
   | .error _ =>
-    match ← (IO.Process.output {cmd := "ps", args := #["-o", "ppid=", "-p", toString pid]}).toBaseIO with
+    -- Through `spawnProc`, as every process Lake's own code starts (tests/lake/tests/spawnSites)
+    match ← (outputProc {cmd := "ps", args := #["-o", "ppid=", "-p", toString pid]}).toBaseIO with
     | .ok out => pure (if out.exitCode == 0 then out.stdout.trimAscii.copy.toNat?.map (·.toUInt32) else none)
     | .error _ => pure none
 
