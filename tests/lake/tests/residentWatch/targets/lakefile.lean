@@ -86,3 +86,9 @@ target redrainFallback pkg : Unit := do
   discard <| IO.Process.run {cmd := "ln", args := #["-s", "M.lean", (pkg.dir / "T" / "stray").toString]}
   discard <| (← (← needModule `T.Y).olean.fetch).wait?
   return (← (← needModule `T.M).elabArts.fetch).map fun _ => ()
+
+/-- `drainKeepsAbove`: writes `T.M`'s source again, then fetches `+T.Y:olean`, which imports neither `T.M` nor `T.X`:
+the drain at that hit reads the write's event before the build reaches `T.M` or `T.X`. -/
+target rewriteMThenY pkg : Unit := do
+  rewriteM pkg
+  return (← (← needModule `T.Y).olean.fetch).map fun _ => ()

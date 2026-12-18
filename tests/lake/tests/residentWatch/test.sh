@@ -90,7 +90,8 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
-  targetWritesAfterReach targetPartialReach drainRecreated drainRecreatedFallback walkRemovedUnit walkFailedUnit
+  targetWritesAfterReach targetPartialReach drainRecreated drainRecreatedFallback drainKeepsAbove walkRemovedUnit
+  walkFailedUnit
   walkFirstRun
   walkDroppedFill walkCacheProbe
   symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
@@ -3734,6 +3735,47 @@ drain_recreated() {
 wkeys_run() { wq "[.modules[]? | select(.module == \"$1\")] | .[0].keysRun // \"none\""; }
 # job_count OUTPUT: the number of jobs in the success line of the build output in the file OUTPUT
 job_count() { sed -n 's/^Build completed successfully (\([0-9]*\) jobs)\.$/\1/p' "$1"; }
+
+# The same build of `rewriteMThenY` (a write that names T.M, then a hit on +T.Y:olean, which imports neither T.M nor
+# T.X) in two processes: in `drained` the drain at that hit reads the write's event, before the build reaches T.M or T.X,
+# which imports T.M; in `held` the drain is held over the build (LAKE_RESIDENT_WATCH_DRAIN_HOLD), so that no drain
+# inside it reads the event and the next drain names T.M for the next build's start. The kept results must not depend on
+# which drain read the event: the status's counts after the build and the next build's classes line, unit by unit, are
+# the same in both, and in each that start finds T.X above T.M and runs its kept keys.
+case_drainKeepsAbove() {
+  local s
+  local -A counts=() classes=()
+  for s in drained held; do
+    [ "$s" = drained ] || restart_process
+    CASE_SUB=$s enter targets
+    export LAKE_RESIDENT_WATCH_DRAIN_HOLD=$CASE_DIR/hold
+    warm --
+    if [ "$s" = held ]; then touch "$CASE_DIR/hold"; fi
+    against_fresh -- rewriteMThenY
+    settle
+    rm -f "$CASE_DIR/hold"
+    if resident_on; then
+      rstatus
+      counts[$s]=$(status_counts)
+    fi
+    against_fresh -- T
+    wmod T.X dirty
+    if resident_on; then
+      classes[$s]=$(start_classes)
+      wexp "client $RB_PID ($s): T.X is above at the start" "$(jq -r \
+        'any(.[]?; (.key | endswith("/+T.X")) and (.classes | index("above") != null))' <<<"${classes[$s]}")" true
+      wexp "client $RB_PID ($s): T.X's keysRun is above 0" \
+        "$(test "$(wkeys_run T.X)" -gt 0 2>/dev/null && echo yes)" yes
+    fi
+  done
+  unset LAKE_RESIDENT_WATCH_DRAIN_HOLD
+  resident_on || return 0
+  test_exp -n "${counts[drained]}"
+  wexp "status's counts after the build, the drain inside it against the held drain" \
+    "${counts[drained]}" "${counts[held]}"
+  wexp "the next build's classes line, the drain inside the build against the held drain" \
+    "${classes[drained]}" "${classes[held]}"
+}
 
 # ============================================================================================================
 # How the keep walks the reach (walkA: WB precompiles its imports in a package with the extern library wext, WA
