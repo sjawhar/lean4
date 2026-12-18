@@ -287,7 +287,7 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
   (prio := Task.Priority.max) (sync := false)
 : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
   let res := ctx.storeReservations
-  let (inner, token?, cycle?) ← res.withToken self.token?.toList
+  let (inner, token?, cycle?) ← res.withToken self.token?.toList (enter := true)
   if let some cycle := cycle? then
     res.dropToken token?
     return ← (cycleJob cycle).toFnInline fetch pkg? stack store ctx trace
@@ -300,7 +300,6 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
       withLoggedIO (f a) |>.toFnInline fetch pkg? stack store ctx {s with trace, slotPrio := prio}
     | .error n s => return .error n s
   let job ← self.bindTask fun task => do
-    res.enterWork
     BaseIO.mapTask (t := task) (prio := prio) (sync := sync) fun result => do
       let r ← step result
       res.finishWork token?
@@ -318,13 +317,12 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
   (prio := Task.Priority.max) (sync := false)
 : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
   let res := ctx.storeReservations
-  let (inner, token?, cycle?) ← res.withToken self.token?.toList
+  let (inner, token?, cycle?) ← res.withToken self.token?.toList (enter := true)
   if let some cycle := cycle? then
     res.dropToken token?
     return ← (cycleJob cycle).toFnInline fetch pkg? stack store ctx trace
   let ctx := {ctx with storeReservations := inner}
   let job ← self.bindTask fun task => do
-    res.enterWork
     BaseIO.bindTask task (prio := prio) (sync := sync) fun
       | .ok a sa => do
         if let some tk := ctx.cancelTk? then
