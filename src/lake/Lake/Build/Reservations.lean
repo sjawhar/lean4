@@ -231,6 +231,61 @@ builtin_initialize storeIds : IO.Ref Nat ← IO.mkRef 0
 def nextId : BaseIO Nat :=
   storeIds.modifyGet fun n => (n, n + 1)
 
+builtin_initialize profOn : Bool ← return (← IO.getEnv "LAKE_STORE_PROF").isSome
+builtin_initialize profCounters : IO.Ref (Array Nat) ← IO.mkRef (Array.replicate 64 0)
+builtin_initialize profStart : IO.Ref Nat ← IO.mkRef 0
+builtin_initialize profLast : IO.Ref Nat ← IO.mkRef 0
+
+public def profBump (i : Nat) (n : Nat := 1) : BaseIO Unit := do
+  if profOn then profCounters.modify fun a => a.modify i (· + n)
+
+def profSites : Array String :=
+  #["reserveOrJoin", "endJoin", "failPath", "enter", "leave", "jobFinished", "publishJob", "withToken",
+    "releaseCell", "releaseDead", "resolveInner", "recordEdge", "counts", "s13", "s14", "s15"]
+
+def profNames : Array (Nat × String) :=
+  #[(32, "recordEdgeCalls"), (33, "recordEdgeChecked"), (34, "readEdges"), (35, "closureCells"),
+    (36, "checkLoopIter"), (37, "findCycle"), (38, "restartRetired"), (39, "restartInvalid"),
+    (40, "restartEnded"), (41, "restartFallbackSnap"), (42, "restartStack"), (43, "searchNodes"),
+    (44, "joinLoopIter"), (46, "joinLifeReads"), (47, "tokenReads"), (48, "holdLinks"),
+    (49, "unlinkLinks"), (50, "searchAll"), (51, "publishSearch"), (52, "registered"),
+    (53, "maxReservations"), (54, "maxPromises"), (55, "maxJoins"), (56, "takeHolds"),
+    (57, "heldDirect"), (58, "revived"), (59, "deadWalk"), (60, "markWalk"), (61, "lookups"),
+    (45, "closureSteps")]
+
+def profLine (tag : String) (s : StoreReservationState) (liveJoins : Nat) : BaseIO Unit := do
+  let a ← profCounters.get
+  let start ← profStart.get
+  let t := ((← IO.monoNanosNow) - start) / 1000000
+  let mut line := s!"storeprof {tag} ms={t} sections={a[63]!} records={s.table.records.size} \
+    live={s.table.live.size} holders={s.table.holders.size} keptLinks={s.table.keptLinks.size} \
+    kept={s.table.kept.size} joins={s.table.joins.size} reservations={s.table.reservations.size} \
+    rtRecords={s.records.size} promises={s.promises.size} counts={s.counts.size} \
+    joinScopes={s.joinScopes.size} liveJoins={liveJoins}"
+  for i in [0:16] do
+    if a[i]! != 0 then
+      line := line ++ s!" {profSites[i]!}={a[i]!}/{a[16 + i]! / 1000}us"
+  for (i, name) in profNames do
+    if a[i]! != 0 then
+      line := line ++ s!" {name}={a[i]!}"
+  discard <| (IO.eprintln line).toBaseIO
+
+public def profLocked (site : Nat) (liveJoins : IO.Ref Nat) (x : Std.AtomicT StoreReservationState BaseIO α) :
+    Std.AtomicT StoreReservationState BaseIO α := do
+  if !profOn then return ← x
+  let t0 ← IO.monoNanosNow
+  let a ← x
+  let t1 ← IO.monoNanosNow
+  profCounters.modify fun c => ((c.modify site (· + 1)).modify (16 + site) (· + (t1 - t0))).modify 63 (· + 1)
+  let s ← get
+  profCounters.modify fun c =>
+    ((c.modify 53 (max s.table.reservations.size)).modify 54 (max s.promises.size)).modify 55 (max s.table.joins.size)
+  let n := (← profCounters.get)[63]!
+  if n % 5000 == 0 || t1 - (← profLast.get) ≥ 5000000000 then
+    profLast.set t1
+    profLine "at" (← get) (← liveJoins.get)
+  return a
+
 namespace StoreScope
 
 public def tokenId? : StoreScope → Option Nat
@@ -257,15 +312,18 @@ end StoreScope
 namespace StoreReservations
 
 public def new : BaseIO StoreReservations := do
+  if profOn then profStart.set (← IO.monoNanosNow)
   let registry : TaskRegistry ← (Array.range registryShards).mapM fun _ => Std.Mutex.new {}
   let state ← Std.Mutex.new ({registry := registry} : StoreReservationState)
   return {state, liveJoins := ← IO.mkRef 0, registry}
 
 def register (self : StoreReservations) (id : Nat) (cell : TaskCell) : BaseIO Unit := do
+  profBump 52
   let some shard := self.registry[id % registryShards]? | return
   shard.atomically (modify (·.insert id cell))
 
-def lookup (self : StoreReservations) (id : Nat) : BaseIO (Option TaskCell) :=
+def lookup (self : StoreReservations) (id : Nat) : BaseIO (Option TaskCell) := do
+  profBump 61
   TaskRegistry.lookup self.registry id
 
 def ownCells (self : StoreReservations) (ids : List Nat) : BaseIO (List TaskCell) :=
@@ -287,6 +345,7 @@ partial def deadLoop (self : StoreReservations) (dead visited : Std.HashSet Nat)
     if visited.contains c.id || !(← c.reachesJoin.get) then
       return ← self.deadLoop dead visited acc rest
     let visited := visited.insert c.id
+    profBump 59
     let (live, dead) ← c.countsBy self.registry dead
     if live then return ← self.deadLoop dead visited acc rest
     let below ← self.ownCells (← c.heldIds)
@@ -298,6 +357,7 @@ partial def markLoop (self : StoreReservations) : List TaskCell → BaseIO Unit
   | c :: rest => do
     if ← c.reachesJoin.get then return ← self.markLoop rest
     c.reachesJoin.set true
+    profBump 60
     self.markLoop ((← self.ownCells (← c.holders.get)) ++ rest)
 
 partial def closureLoop (self : StoreReservations)
@@ -317,6 +377,7 @@ public def tokenClosure (self : StoreReservations) (token? : Option WorkToken) :
 
 /-- A reader for the table's cycle search: a `.task` token of this build by its id. -/
 public def token (self : StoreReservations) (id : Nat) : BaseIO (Option ReservationTable.TokenView) := do
+  profBump 47
   let some c ← self.lookup id | return none
   let innerTask ← c.inner.get
   let inner := if (← IO.hasFinished innerTask) then WorkToken.taskIds innerTask.get else []
@@ -326,6 +387,7 @@ public def token (self : StoreReservations) (id : Nat) : BaseIO (Option Reservat
 public def readEdges (self : StoreReservations) (s : StoreReservationState)
     (id : ReservationTable.RecId) :
     BaseIO (List (ReservationTable.Target BuildKey StoreSnap × Option Nat)) := do
+  profBump 34
   let some work := s.records[id]? | return []
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
   let own : BaseIO (Std.HashSet Nat) := do
@@ -333,6 +395,7 @@ public def readEdges (self : StoreReservations) (s : StoreReservationState)
     let ids ← match (← work.job?.get) with
       | some job => do
         let tokens ← self.tokenClosure job.token?
+        profBump 35 tokens.size
         pure (tokens.foldl (fun ids t => ids.insert t.id) {})
       | none => pure {}
     ownRef.set (some ids)
@@ -365,6 +428,7 @@ public def snapTokens (snap : StoreSnap) : List Nat :=
 /-- A reader for the table's cycle search; its callers hold the mutex. -/
 public def joinLife (s : StoreReservationState) (id : ReservationTable.JoinId) :
     BaseIO ReservationTable.JoinLife := do
+  profBump 46
   match s.joinScopes[id]? with
   | none | some .root => return .live
   | some (.creation work) => return if (← work.creationLive) then .live else .ended
@@ -407,7 +471,7 @@ def searchJoins (self : StoreReservations) (s : StoreReservationState)
     (table : ReservationTable.Table BuildKey StoreSnap) (only? : Option (List ReservationTable.JoinId)) :
     BaseIO (ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey))) :=
   ReservationTable.checkJoins (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s) snapEnded
-    snapId snapTokens (joinLife s) self.token table only?
+    snapId snapTokens (joinLife s) self.token table only? (fun k => profBump (35 + k))
 
 /--
 Installs a table update under the lock. A search can finish records itself, so the runtime half of
@@ -453,7 +517,7 @@ A share taken on a record whose count was zero brings it back among its key's li
 whose creation and job ended but whose finish map has not run yet is finished first.
 -/
 public def enter (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
-  self.state.atomically do
+  self.state.atomically <| profLocked 3 self.liveJoins do
     -- A second entrant must not run before the first has published a revived record.
     if (← work.count.modifyGet fun n => (n, n + 1)) == 0 then
       if (← get).records.contains work.id && !(← work.creationLive) then
@@ -463,11 +527,11 @@ public def enter (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
 
 public def leave (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
   if (← work.count.modifyGet fun n => (n - 1, n - 1)) == 0 then
-    self.state.atomically (self.retireIfIdle work)
+    self.state.atomically (profLocked 4 self.liveJoins (self.retireIfIdle work))
 
 /-- The job's finish map. -/
 public def jobFinished (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
-  self.state.atomically do
+  self.state.atomically <| profLocked 5 self.liveJoins do
     work.jobDone.set true
     self.retireIfIdle work
 
@@ -485,10 +549,13 @@ from a key, so that a search is due. Callers hold the table's lock.
 -/
 def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCell) :
     Std.AtomicT StoreReservationState BaseIO Bool := do
+  profBump 56
+  profBump 57 held.length
   let mut marked : List TaskCell := []
   for c in held do
     if ← c.reachesJoin.get then marked := c :: marked
   let revived ← self.deadLoop {} {} #[] marked
+  profBump 58 revived.size
   let mut joins : List Nat := []
   for c in revived do
     joins := (← c.joins.get) ++ joins
@@ -497,6 +564,7 @@ def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCe
   if !check && (← self.liveJoins.get) != 0 then
     for c in held do
       unless ← c.live self.registry do check := true
+  profBump 48 held.length
   let r ← self.install
     (ReservationTable.hold (← get).table holder.id holder.record (held.map fun c => (c.id, c.record)) joins)
   self.liveJoins.modify (· + r.resumed)
@@ -507,6 +575,7 @@ def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCe
 
 def searchAll (self : StoreReservations) :
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
+  profBump 50
   let s ← get
   self.install (← self.searchJoins s s.table none)
 
@@ -516,7 +585,7 @@ store hit or reservation waiter can observe a successful creation.
 -/
 public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreWork)
     (job : Job (BuildData key)) (store : IO.Ref BuildStore) : BaseIO (Option (List BuildKey)) :=
-  self.state.atomically do
+  self.state.atomically <| profLocked 6 self.liveJoins do
     let s ← get
     let some original := s.table.records[work.id]?
       | return panic! "a reserved key has no record"
@@ -524,7 +593,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
     let checked ← if (← self.liveJoins.get) == 0 then
         pure ({table := candidate, value := none} :
           ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey)))
-      else self.searchJoins s candidate none
+      else do profBump 51; self.searchJoins s candidate none
     if checked.value.isSome then
       -- Failure keeps its reservation until the normal error path publishes its outcome.
       discard <| self.install {checked with table := {checked.table with
@@ -550,7 +619,7 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
   let cell ← TaskCell.new (← nextId) work.id (held.map (·.id)) inner
   self.register cell.id cell
   let cycle? ← if held.isEmpty then pure none else
-    self.state.atomically do
+    self.state.atomically <| profLocked 7 self.liveJoins do
       let check ← self.takeHolds cell held
       -- With no join counting, no cycle through a join can close; a join made later searches itself.
       if check && (← self.liveJoins.get) != 0 then self.searchAll else return none
@@ -562,10 +631,11 @@ that only it kept counting stop counting, and their joins leave the counter.
 -/
 def releaseCell (self : StoreReservations) (cell : TaskCell) : BaseIO Unit := do
   if ← cell.reachesJoin.get then
-    self.state.atomically do
+    self.state.atomically <| profLocked 8 self.liveJoins do
       cell.done.set true
       self.suspendDeadLocked (← self.deadLoop {} {} #[] [cell])
   else
+    profBump 9
     cell.done.set true
 
 def release (self : StoreReservations) (token : WorkToken) : BaseIO Unit := do
@@ -603,13 +673,14 @@ public def resolveInner (self : StoreReservations) (token? : Option WorkToken)
   if innerIds.isEmpty then return none
   let fresh := innerCells.filter fun c => !holder.inputs.contains c.id
   let published := Task.pure (some (.combine (innerIds.map .task)))
-  self.state.atomically do
+  self.state.atomically <| profLocked 10 self.liveJoins do
     discard <| self.takeHolds holder fresh
     holder.inner.set published
     let cycle? ← if (← self.liveJoins.get) != 0 then self.searchAll else pure none
     if cycle?.isSome then
       -- A rejected inner job is never awaited; undo its hold and inner publication atomically.
       holder.inner.set (.pure none)
+      profBump 49 fresh.length
       modify fun s => {s with table := ReservationTable.unlink s.table holder.id (fresh.map (·.id))}
       for c in fresh do
         c.holders.modify fun ids => ids.filter (· != holder.id)
@@ -642,11 +713,18 @@ public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : St
     | .key k _ => .key k
     | .snapshot snap _ => .snapshot snap
   source.edges.modify (edge :: ·)
+  profBump 32
   if (← self.liveJoins.get) == 0 then return none
-  self.state.atomically do
+  profBump 33
+  self.state.atomically <| profLocked 11 self.liveJoins do
     let s ← get
     self.install (← ReservationTable.checkFetch (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s)
-      snapEnded snapId snapTokens (joinLife s) self.token s.table source.id target)
+      snapEnded snapId snapTokens (joinLife s) self.token s.table source.id target (fun k => profBump (35 + k)))
+
+/-- Prints the profile's totals and the table's sizes at the end of a build. -/
+public def profReport (self : StoreReservations) : BaseIO Unit := do
+  if !profOn then return
+  self.state.atomically do profLine "final" (← get) (← self.liveJoins.get)
 
 end StoreReservations
 end Lake
