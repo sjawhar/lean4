@@ -1634,6 +1634,23 @@ rf_found_reached_s0() {
 rf_found_reached_s1() { rf_found_a right left; printf 'theorem user : Nat → True := observed\n' >> T/A.lean; }
 rf_found_reached_c_check() { rf_failed_b; }
 
+# A cross-module table entry written without a read of the declaration it names: B adds a unification hint for A's
+# `h` with `unificationHintExtension.add` and never looks `h` up, so only B's table record (its `.olean`) holds `h`'s
+# digest. State 1 changes `h`'s value: a fresh compile of B stores another record, so B must compile. Control: the
+# same change to A's `other`, which B's record does not name, keeps B.
+rf_table_a() { printf 'def h : Nat := %s\ndef other : Nat := %s\n' "$1" "$2" > T/A.lean; }
+rf_table_files() {
+  rd_package
+  rf_table_a 1 0
+  printf 'import T.A\nimport Lean.Meta.UnificationHint\nopen Lean Meta\nrun_meta unificationHintExtension.add { keys := #[], val := `h }\n' > T/B.lean
+}
+rf_table_hint_s0() { rf_table_files; }
+rf_table_hint_s1() { rf_table_a 2 0; }
+rf_table_hint_c_check() { rd_built; }
+rf_table_hint_control_s0() { rf_table_files; }
+rf_table_hint_control_s1() { rf_table_a 1 1; }
+rf_table_hint_control_c_check() { rd_kept; }
+
 # An IO-unit initializer's attribute: A's `foo` gains `@[init]`, which B reads through `isIOUnitRegularInitFn`. B names
 # `foo` without resolving it (`` `foo ``), so only that read records it. A fresh compile of B then fails, so B must
 # compile again and fail.

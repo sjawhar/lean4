@@ -1438,7 +1438,9 @@ private def threeNameDigestJsonInto (acc : String) (row : Name × Name × Name �
   (digestJsonInto ((nameJsonInto acc c).push ',') d).push ']'
 
 /-- `own` is `localDigestsOf env nodes`, `provides` the module's `ownProvides` and `indirect` its `ownIndirect`, as
-`setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`);
+`setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`), to
+which the written `used` section adds each name the module's `TableRecord` asked about, since its `.olean` holds their
+digests;
 `lookups` the specialization-cache keys looked up (`lookedUpSpecKeys`). The extra module uses are the environment's
 and `extraModUsesByChecks` (those of commands whose environment was discarded); if a compile ran code or read state
 the used names do not cover (`compilerCodeSeen`, or a unification hint from an imported module with digests matched
@@ -1499,7 +1501,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let record := match tableExt.getStateRaw env with
     | some r => r
     | none => TableRecord.ofExports env own provides
-  let usedMods := moduleUsed env used nodes
+  -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
+  -- of its declaration would leave out of `used`.
+  let usedMods := moduleUsed env (record.digests.foldl (fun u (n, _) => u.insert n) used) nodes
   let reads ← readDigests env snapshot usedMods opts
   let ownExt? := extDigestsExt.getStateRaw env
   let ownExt := ownExt?.getD {}

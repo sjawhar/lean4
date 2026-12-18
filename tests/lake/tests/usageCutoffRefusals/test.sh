@@ -6,5 +6,6 @@
 # keeps its module after a similar edit, so each refusal is what makes its case compile.
 export CASES=${CASES:-"rf_control rf_no_usage rf_no_resolved rf_no_usekey rf_foreign_usage rf_foreign_resolved
   rf_foreign_usekey rf_foreign_olean rf_noskip rf_noskip_control rf_closure_loss rf_shadow rf_found_binder
-  rf_found_binder_control rf_found_reached rf_tag_direct rf_tag_direct_control rf_init_attr"}
+  rf_found_binder_control rf_found_reached rf_tag_direct rf_tag_direct_control rf_init_attr rf_table_hint
+  rf_table_hint_control"}
 source ../usageCutoffCompiled/harness.sh
