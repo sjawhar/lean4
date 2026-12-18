@@ -167,7 +167,7 @@ private def mkGrindAttr (attrName : Name) (minIndexable : Bool) (showInfo : Bool
       `grind` will add an instance of this theorem to the local context whenever it encounters the pattern `foo (foo x)`."
     applicationTime := .afterCompilation
     add := fun declName stx attrKind => MetaM.run' do
-      recordExtraModUseFromDecl (isMeta := false) declName
+      recordExtraModUseOfDeclData (isMeta := false) declName
       -- `[grind] def` should be allowed without `[expose]` so make body accessible unconditionally.
       -- When the body is not available (i.e. the def equations are private), the attribute will not
       -- be exported; see `ematchTheoremsExt.exportEntry?`.

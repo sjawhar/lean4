@@ -17,6 +17,7 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_suggestions rd_stored_suggestions rd_deprecated rd_init_modules
   rd_ref_alias rd_ref_unread rd_header rd_header_decls rd_modconsts rd_modconsts_other rd_modconsts_fold
   rd_importers rd_importers_other rd_importers_walk rd_constsunder rd_constsunder_other rd_constsunder_fold
+  rd_xdecl rd_xdecl_other rd_xdecl_macro rd_xdecl_attr
   rd_moddata rd_moddata_entries rd_moddata_other rd_trace rd_doc_other rd_range_other
   rd_tag_other rd_param_other rd_enum_other rd_find_other rd_moddoc_other rd_state_other
   rd_none_doc rd_none_range rd_none_proof rd_none_tag rd_none_use

@@ -54,7 +54,7 @@ partial def expandCoe (e : Expr) : MetaM (Expr × List Name) := StateT.run (s :=
           recording the declaration. We shouldn't need to record any other arguments because they
           should still appear after unfolding (unless there are unused variables in the instances).
           -/
-          recordExtraModUseFromDecl (isMeta := false) (← recProjTarget e)
+          recordExtraModUseOfDeclData (isMeta := false) (← recProjTarget e)
           if let some e' ← unfoldDefinition? e then
             /-
             If the unfolded coercion is an application of `Coe.coe` and its third argument is

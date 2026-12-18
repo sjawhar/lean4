@@ -1204,7 +1204,7 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 15
+def usageVersion : Nat := 16
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1470,12 +1470,35 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let importedHint := hints.any fun n =>
     let r? := env.getModuleIdxFor? n
     r?.any s.hasEntries || (env.getKernelDeclarersIfOther? n r?).any (·.any s.hasEntries)
-  let allExtra := if compilerCode || importedHint then
+  let catchAll := compilerCode || importedHint
+  let allExtra := if catchAll then
       env.header.moduleNames.foldl (·.insert { module := ·, isExported := false, isMeta := false }) allExtra
     else allExtra
   let extraMods := allExtra.toArray.filter (fun u => (env.getModuleIdx? u.module).any s.hasEntries)
     |>.qsort fun a b => let k (u : ExtraModUse) := 2 * u.isExported.toNat + u.isMeta.toNat
       Name.quickLt a.module b.module || (a.module == b.module && k a < k b)
+  -- An extra module used only for declarations' data (`recordExtraModUseOfDeclData`) is keyed on those declarations'
+  -- digests (`extraDecls`); one used otherwise too, or with any declaration without a digest in it, or after the
+  -- catch-all, stays a whole use (`extra`). A module of the environment's entries that no recorder of this process saw
+  -- has no declarations and stays whole. If the process recorded an extra use while usage recording was off
+  -- (`extraUseWhileOff`), that use is in no classification, so every extra module stays whole.
+  let declUses ← extraDeclUses
+  let wholeUses ← extraWholeModUses
+  let unclassified ← extraUseWhileOff
+  let byModule : NameMap (Array Name) := declUses.fold (fun m (mod, n) =>
+    m.insert mod (((m.find? mod).getD #[]).push n)) {}
+  let declRows? (mod : Name) : Option (Array (Name × Name × Digest)) := do
+    if catchAll || unclassified || wholeUses.contains mod then none
+    let ns ← byModule.find? mod
+    let i ← env.getModuleIdx? mod
+    ns.mapM fun n => do
+      let d ← s.findAt? i n
+      if d == unvouchedDigest then none
+      return (mod, n, d)
+  let (byDecl, extraMods) := extraMods.partition fun u => (declRows? u.module).isSome
+  let extraDecls := (byDecl.map (·.module)).qsort Name.quickLt |>.eraseReps |>.flatMap fun mod =>
+    (declRows? mod).getD #[]
+  let extraDecls := extraDecls.qsort twoNameDigestLt
   let imported (ms : Array Name) (digest? : ModuleIdx → Option Digest) : Array (Name × Digest) :=
     (ms.qsort Name.quickLt).eraseReps.filterMap fun m => do
       return (m, ← digest? (← env.getModuleIdx? m))
@@ -1520,6 +1543,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"extScopes\":") ownExt.extScopes twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"extra\":") extraMods fun acc u =>
     nameJsonInto (acc.push '[') u.module ++ (if u.isMeta then ",true]" else ",false]")
+  out := arrayJsonInto (out ++ ",\"extraDecls\":") extraDecls twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"found\":") reads.found twoNameDigestJsonInto
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)

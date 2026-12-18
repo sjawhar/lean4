@@ -1566,6 +1566,51 @@ rd_constsunder_fold_s0() { rd_package; rd_constsunder_a '' ''; rd_constsunder_b 
 rd_constsunder_fold_s1() { rd_constsunder_other_s1; }
 rd_constsunder_fold_c_check() { rd_built && rd_message 'members of NS: 2'; }
 
+# Machinery used for a declaration's data alone (`recordExtraModUseOfDeclData`): B's `simp` uses A's simp lemma `foo`,
+# so A is keyed on `foo`'s digest (`extraDecls`), not on A's whole digest. `rd_xdecl`: `foo`'s proof changes, so B
+# compiles again. `rd_xdecl_other`: A gains an unrelated declaration, so B is kept (a toolchain that keys A whole
+# compiles B again). `rd_xdecl_macro`, the control: B uses A's macro, whose code runs, so A stays a whole use and the
+# same unrelated edit compiles B again.
+rd_xdecl_a() { printf 'def f (n : Nat) : Nat := n + 1\n@[simp] theorem foo : f 1 = 2 := %s\n%s' "$1" "$2" > T/A.lean; }
+rd_xdecl_s0() {
+  rd_package; rd_xdecl_a rfl ''
+  printf 'import T.A\ntheorem b : f 1 = 2 := by simp\n#eval (7 : Nat)\n' > T/B.lean
+}
+rd_xdecl_s1() { rd_xdecl_a '(by decide)' ''; }
+rd_xdecl_c_check() { rd_built && rd_message 7; }
+rd_xdecl_other_s0() { rd_xdecl_s0; }
+rd_xdecl_other_s1() { rd_xdecl_a rfl $'def g2 : Nat := 0\n'; }
+rd_xdecl_other_c_check() { rd_kept && rd_message 7; }
+rd_xdecl_macro_a() { printf 'macro "mkseven" : term => `((7 : Nat))\n%s' "$1" > T/A.lean; }
+rd_xdecl_macro_s0() { rd_package; rd_xdecl_macro_a ''; printf 'import T.A\n#eval mkseven\n' > T/B.lean; }
+rd_xdecl_macro_s1() { rd_xdecl_macro_a $'def g2 : Nat := 0\n'; }
+rd_xdecl_macro_c_check() { rd_built && rd_message 7; }
+# The target of an `attribute` command stays a whole extra use: an attribute handler may read what a declaration's
+# digest leaves out. `rd_xdecl_attr`: B applies `binder_name`, whose handler logs the first binder of the theorem `p`'s
+# proof, and B also uses `p` in a term, so `found` does not check `p`'s exact digest. Only `p`'s proof binder changes
+# (`a` to `b`), which `p`'s semantic digest leaves out: B must compile again and log `b`. A toolchain that keys A on
+# `p`'s digest keeps B with `a`.
+rd_xdecl_attr_a() { printf 'theorem p : ∀ x : Nat, x = x := fun %s => rfl\n' "$1" > T/A.lean; }
+rd_xdecl_attr_s0() {
+  rd_package; rd_xdecl_attr_a a
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize registerBuiltinAttribute {
+  name := `binder_name
+  descr := "logs the first binder name of a theorem's proof"
+  add := fun decl _ _ => do
+    let some (.thmInfo t) := (← getEnv).find? decl | throwError "binder_name: not a theorem"
+    match t.value.consumeMData with
+    | .lam n .. => logInfo m!"proof binder: {n}"
+    | _ => logInfo "proof binder: none"
+}
+EOF
+  printf 'import T.Attr\nimport T.A\ntheorem q : ∀ x : Nat, x = x := p\nattribute [binder_name] p\n' > T/B.lean
+}
+rd_xdecl_attr_s1() { rd_xdecl_attr_a b; }
+rd_xdecl_attr_c_check() { rd_compiled && rd_message 'proof binder: a' 0 && rd_message 'proof binder: b'; }
+
 ## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the cutoff never keeps a module whose records cannot
 ## vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a name for.
 

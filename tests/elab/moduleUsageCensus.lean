@@ -586,6 +586,9 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
   (`Lean.extraModUsesByChecksRef, .recording, "Private (src/Lean/ExtraModUses.lean)."),
+  (`Lean.extraDeclUsesRef, .recording, "Private (src/Lean/ExtraModUses.lean); only ever added to."),
+  (`Lean.extraWholeModUsesRef, .recording, "Private (src/Lean/ExtraModUses.lean); only ever added to."),
+  (`Lean.extraUseWhileOffRef, .recording, "Private (src/Lean/ExtraModUses.lean); only ever set to `true`."),
   (`Lean.Compiler.LCNF.baseTransparentDeclsExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:26): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.monoTransparentDeclsExt, .moduleLocal,
@@ -1437,7 +1440,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
-    `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
+    `Lean.recordExtraModUseFromDecl, `Lean.recordExtraModUseOfDeclData, `Lean.ModuleUsage.state,
+    `Lean.ModuleUsage.ownIndirect,
     `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
     `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
     `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.specLookups,
