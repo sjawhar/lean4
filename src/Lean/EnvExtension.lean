@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Environment
+import all Lean.Environment  -- for the raw extension readers of the precise readers below
 
 public section
 
@@ -43,8 +44,16 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
     let newEntries := newEntries.filter (p s)
     (newEntries, newEntries.foldl (init := s) addEntryFn)
 
-def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtension {
+/-- Registers a simple extension; `usagePolicy`, `entryKey?` and `exportStateImports` are as in
+`registerPersistentEnvExtensionWithPolicy`. The default exporter reads only the local-entry list, so
+`exportStateImports` has an effect only with a custom `exportEntriesFnEx?`, which must prove the
+same before setting it to false. -/
+def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
+    (descr : SimplePersistentEnvExtensionDescr α σ) (usagePolicy : ImportReadPolicy := {})
+    (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
+    IO (SimplePersistentEnvExtension α σ) :=
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := usagePolicy) (entryKey? := entryKey?)
+      (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
     mkInitial       := pure ([], descr.addImportedFn #[]),
     addImportedFn   := fun as => pure ([], descr.addImportedFn as),
@@ -62,6 +71,11 @@ def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : 
       (newEntries ++ entries, s)
   }
 
+/-- `registerSimplePersistentEnvExtensionWithPolicy` with the default read policy. Its signature is upstream's, so that
+a caller's term does not change with this fork. -/
+def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
+  registerSimplePersistentEnvExtensionWithPolicy descr
+
 namespace SimplePersistentEnvExtension
 
 instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension α σ) :=
@@ -71,12 +85,19 @@ instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension
 `SimplePersistentEnvExtension` in the current file. -/
 def getEntries {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
     (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode) : List α :=
-  (PersistentEnvExtension.getState (asyncMode := asyncMode) ext env).1
+  (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) ext env).1
 
 /-- Get the current state of the given `SimplePersistentEnvExtension`. -/
 def getState {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : σ :=
   (PersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) ext env).2
+
+/-- `getState` under another name. Despite its name, the read records what
+`getState` records. -/
+def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
+    (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode)
+    (asyncDecl : Name := .anonymous) : σ :=
+  ext.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) env
 
 /-- Set the current state of the given `SimplePersistentEnvExtension`. This change is *not* persisted across files. -/
 def setState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (s : σ) : Environment :=
@@ -95,7 +116,8 @@ end SimplePersistentEnvExtension
 def mkTagDeclarationExtension (name : Name := by exact decl_name%)
   (asyncMode : EnvExtension.AsyncMode := .mainOnly)
   (logWrites : Bool := false) : IO TagDeclarationExtension :=
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtensionWithPolicy
+      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some id) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
@@ -120,7 +142,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
     assert! env.getModuleIdxFor? declName |>.isNone -- See comment at `TagDeclarationExtension`
     -- Only the state visible on this branch, as in `MapDeclarationExtension.insert`: a tag added on
     -- the still-running branch of `declName` is missed, which only costs a superfluous log entry.
-    if ext.getState (asyncMode := .local) env |>.contains declName then
+    if (PersistentEnvExtension.getStateRaw (asyncMode := .local) ext env).2.contains declName then
       env
     else
       ext.addEntry (asyncDecl := declName) (log := .decl declName) env declName
@@ -128,8 +150,10 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
-  | some modIdx => (ext.getModuleEntries env modIdx).binSearchContains declName Name.quickLt
-  | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  | some modIdx => noteUsageDecl ext.name declName <|
+    (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
+  | none        =>
+    (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
 end TagDeclarationExtension
 
@@ -150,7 +174,8 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
           (env.setExporting true).contains (skipRealize := false) n
         { exported, server := exported, «private» := all }) :
     IO (MapDeclarationExtension α) :=
-  .mk <$> registerPersistentEnvExtension {
+  .mk <$> registerPersistentEnvExtensionWithPolicy
+      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
     name            := name,
     logWrites       := logWrites,
     mkInitial       := pure {}
@@ -182,7 +207,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
   -- write. This still catches every double write whose first write is visible here, in particular
   -- all sequential ones; it misses only a first write made on that still-running branch.
   else if !allowOverwrite &&
-      (ext.toPersistentEnvExtension.getState (asyncMode := .local) env).contains declName then
+      (ext.toPersistentEnvExtension.getStateRaw (asyncMode := .local) env).contains declName then
     panic! s!"cannot insert `{declName}` into `{ext.name}`, it is already present; \
       declaration-keyed extension entries are write-once (pass `allowOverwrite := true` if this \
       update is intended)"
@@ -193,15 +218,17 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    match (ext.getModuleEntries (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
+    match noteUsageDecl ext.name declName <|
+        (ext.getModuleEntriesRaw (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
-  | none => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
+  | none => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
-  | some modIdx => (ext.getModuleEntries env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
-  | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  | some modIdx => noteUsageDecl ext.name declName <|
+    (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
+  | none        => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end MapDeclarationExtension

@@ -508,9 +508,28 @@ static __attribute__((noinline)) lean_obj_res find_cached(b_lean_obj_arg root, b
     return find_cached_in<false>(g_global_cache, root, n, e_out);
 }
 
+extern "C" void lean_usage_record_found(b_lean_obj_arg n);
+extern "C" lean_obj_res lean_usage_note_resolved(b_lean_obj_arg n, lean_obj_arg x);
+
 extern "C" LEAN_EXPORT lean_obj_res lean_imported_consts_find_entry_cached(b_lean_obj_arg root, b_lean_obj_arg n) {
+    lean_usage_record_found(n);
     entry * e;
     return find_cached(root, n, &e);
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_imported_consts_find_entry_cached_raw(
+        b_lean_obj_arg root, b_lean_obj_arg n) {
+    entry * e;
+    return find_cached(root, n, &e);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_imported_consts_contains(b_lean_obj_arg root, b_lean_obj_arg n) {
+    lean_usage_note_resolved(n, lean_box(0));
+    entry * e;
+    lean_object * val = find_cached(root, n, &e);
+    bool found = !lean_is_scalar(val);
+    lean_dec(val);
+    return found;
 }
 
 /* ImportedConsts.modIdxCached? (consts : @& ImportedConsts ConstantInfo)

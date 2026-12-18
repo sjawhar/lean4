@@ -14,8 +14,15 @@ def refImport (j : Json) : Except String UsageImport := do
   let own ← j.getObjValAs? (Array (SidecarName × Digest)) "own"
   let specKeys ← j.getObjValAs? (Array (Digest × SidecarName)) "specKeys"
   let provides ← providesOfJson (← j.getObjVal? "provides")
+  let extDecls ← twoNameDigestRows (← j.getObjVal? "extDecls")
+  let extInsts ← nameDigestRows (← j.getObjVal? "extInsts")
+  let extMods ← nameDigestRows (← j.getObjVal? "extMods")
+  let extScopes ← twoNameDigestRows (← j.getObjVal? "extScopes")
+  let ownTheorems ← nameDigestRows (← j.getObjVal? "ownTheorems")
+  let headerDigest ← j.getObjValAs? Digest "headerDigest"
   let indirect ← namesOfJson (← j.getObjVal? "indirect")
   return {
+    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest
     moduleDigest := ← j.getObjValAs? Digest "moduleDigest"
     closure := ← j.getObjValAs? Digest "closure"
     importedClosures := (← j.getObjValAs? (Array (SidecarName × Digest)) "importedClosures").map
@@ -33,7 +40,7 @@ def refImport (j : Json) : Except String UsageImport := do
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
     a.own.toList == b.own.toList && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys
+    a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests
 
 def sameResult : Except String UsageImport → Except String UsageImport → Bool
   | .ok a, .ok b => sameImport a b
@@ -43,7 +50,9 @@ def sameResult : Except String UsageImport → Except String UsageImport → Boo
 /-- Every name of `u`, and each of its prefixes. -/
 def allNames (u : UsageImport) : Array Name := Id.run do
   let top := u.provides.1 ++ u.provides.2 ++ (u.own.toList.map (·.1)).toArray ++ u.indirect ++
-    u.specKeys.map (·.2) ++ u.importedClosures.map (·.1)
+    u.specKeys.map (·.2) ++ u.importedClosures.map (·.1) ++
+    u.extDecls.flatMap (fun (e, n, _) => #[e, n]) ++ u.extInsts.map (·.1) ++
+    u.extMods.map (·.1) ++ u.extScopes.flatMap (fun (e, n, _) => #[e, n]) ++ u.ownTheorems.map (·.1)
   let mut out := #[]
   for n in top do
     let mut m := n
@@ -125,10 +134,16 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
   let (d4, _) := g3.digest
   return [
     ("closure", toJson d1),
+    ("extDecls", .arr (own.map fun n => .arr #[nameToJson n, nameToJson n, toJson d1])),
+    ("extInsts", .arr (other.map fun n => .arr #[nameToJson n, toJson d2])),
+    ("extMods", .arr (mods.map fun n => .arr #[nameToJson n, toJson d3])),
+    ("extScopes", .arr (other.map fun n => .arr #[nameToJson n, nameToJson n, toJson d4])),
+    ("headerDigest", toJson d4),
     ("importedClosures", .arr (mods.map fun m => .arr #[nameToJson m, toJson d2])),
     ("indirect", names (other.extract 0 10)),
     ("moduleDigest", toJson d3),
     ("own", .arr ownJ),
+    ("ownTheorems", .arr (other.map fun n => .arr #[nameToJson n, toJson d2])),
     ("provides", .arr #[names (own.extract 0 30 ++ other.extract 10 12), names (own.extract 30 40)]),
     ("providesDigest", toJson d4),
     ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n]))]
