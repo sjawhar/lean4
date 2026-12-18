@@ -296,7 +296,14 @@ inductive MDataMode where
   | eqv
 
 /-- `s` encoded so that two syntax trees encode alike exactly when `Syntax.structEq` holds: source information
-is left out, and an identifier's raw text is the bytes `Substring.Raw.beq` compares. -/
+is left out, and an identifier's raw text is the bytes `Substring.Raw.beq` compares.
+
+This is one of the cutoff's two stated exceptions to "a kept module elaborates as a fresh compile would" (the other is
+the compiled-code tables, `ModuleUsage.compiledCodeTables`): anything a module derives from source positions inside
+imported values (such as `getPos?` of syntax in an imported declaration's `mdata`, or a value copied with that syntax)
+may be the positions of the compile it was kept from. Positions move whenever lines move, and no kernel check depends
+on them. The test `rf_pos_only` keeps a module across such a change, and `rf_pos_content` rebuilds it when the same
+value's content changes. -/
 private partial def syntaxEnc (e : Enc) : Syntax → Enc
   | .missing => e.u8 0
   | .node _ k args => args.foldl syntaxEnc (e.u8 1 |>.name k |>.nat args.size)

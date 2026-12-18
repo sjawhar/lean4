@@ -1679,6 +1679,32 @@ rf_table_hint_control_s0() { rf_table_files; }
 rf_table_hint_control_s1() { rf_table_a 1 1; }
 rf_table_hint_control_c_check() { rd_kept; }
 
+# The contract's boundary (`syntaxEnc`): source positions inside an imported value are not observed. A's `val` holds
+# its defining command's syntax in an `mdata`. State 1 moves the command one line down, which changes only those
+# positions: B is kept. A change of the value's content instead makes a fresh compile of B fail, so B must compile
+# again and fail.
+rf_pos_a() {
+  cat > T/A.lean <<EOF
+import Lean
+open Lean Meta Elab Command
+$1
+run_meta do
+  let v := Expr.mdata (KVMap.empty.insert \`pos (.ofSyntax (← getRef))) (mkNatLit $2)
+  addDecl (.defnDecl (mkDefinitionValEx \`val [] (mkConst \`\`Nat) v .abbrev .safe []))
+EOF
+}
+rf_pos_files() {
+  rd_package
+  rf_pos_a '' 1
+  printf 'import T.A\ntheorem b : val = 1 := rfl\n' > T/B.lean
+}
+rf_pos_only_s0() { rf_pos_files; }
+rf_pos_only_s1() { rf_pos_a $'\n' 1; }
+rf_pos_only_c_check() { rd_kept; }
+rf_pos_content_s0() { rf_pos_files; }
+rf_pos_content_s1() { rf_pos_a '' 2; }
+rf_pos_content_c_check() { rf_failed_b; }
+
 # An IO-unit initializer's attribute: A's `foo` gains `@[init]`, which B reads through `isIOUnitRegularInitFn`. B names
 # `foo` without resolving it (`` `foo ``), so only that read records it. A fresh compile of B then fails, so B must
 # compile again and fail.
