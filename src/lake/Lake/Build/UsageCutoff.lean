@@ -75,6 +75,12 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   readStates : Array (Name × ModuleUsage.Digest)
   readInstances : Array (Name × ModuleUsage.Digest)
   readHeaders : Array (Name × ModuleUsage.Digest)
+  /-- Each indexed extension the module read by key (`Lean.noteTreeKeyed`): its kind, the closure digest a whole read
+  would record, the digest of the entries the module's queries select (`Lean.ModuleUsage.treeSelectionDigest`), and the
+  visited nodes the toolchain's own entries fix (`Lean.ModuleUsage.treeCoreFixed`). -/
+  readTrees : Array (Name × ModuleUsage.TreeKind × ModuleUsage.Digest × ModuleUsage.Digest × Array UInt64)
+  /-- The module's queries of the indexed extensions (`Lean.ModuleUsage.TreeQueries`). -/
+  treeQueries : ModuleUsage.TreeQueries
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -142,14 +148,32 @@ def threeNameDigestRows (j : Json) : Except String (Array (Name × Name × Name 
 def nameDigestRows (j : Json) : Except String (Array (Name × ModuleUsage.Digest)) :=
   return (← fromJson? (α := Array (SidecarName × ModuleUsage.Digest)) j).map fun (n, d) => (n.name, d)
 
+/-- Reads `extTrees`: per indexed extension, `[extension, kind, entries]` (`Lean.ModuleUsage.treeExportJsonInto`). -/
+def treeExportsOfJson (j : Json) : Except String (Array ModuleUsage.TreeExport) := do
+  (← j.getArr?).mapM fun row => do
+    let #[e, k, es] ← row.getArr? | throw s!"expected an extension's index entries, got {row.compress}"
+    let some kind := ModuleUsage.TreeKind.ofNat? (← k.getNat?) | throw s!"unknown index kind {k.compress}"
+    return { ext := (← fromJson? (α := SidecarName) e).name, kind
+             entries := ← (← es.getArr?).mapM ModuleUsage.TreeEntry.ofJson? }
+
+/-- Reads `readTrees`: `[extension, kind, whole digest, selection digest, fixed nodes]` rows. -/
+def readTreesOfJson (j : Json) : Except String
+    (Array (Name × ModuleUsage.TreeKind × ModuleUsage.Digest × ModuleUsage.Digest × Array UInt64)) := do
+  (← j.getArr?).mapM fun row => do
+    let #[e, k, w, s, f] ← row.getArr? | throw s!"expected an index read, got {row.compress}"
+    let some kind := ModuleUsage.TreeKind.ofNat? (← k.getNat?) | throw s!"unknown index kind {k.compress}"
+    let some fixed := ModuleUsage.hexWords? (← f.getStr?) | throw s!"expected hex words, got {f.compress}"
+    return ((← fromJson? (α := SidecarName) e).name, kind, ← fromJson? w, ← fromJson? s, fixed)
+
 def readDigestsOfJson (j : Json) : Except String ModuleUsage.OwnReadDigests := do
   let extDecls ← twoNameDigestRows (← j.getObjVal? "extDecls")
   let extInsts ← nameDigestRows (← j.getObjVal? "extInsts")
   let extMods ← nameDigestRows (← j.getObjVal? "extMods")
   let extScopes ← twoNameDigestRows (← j.getObjVal? "extScopes")
+  let extTrees ← treeExportsOfJson (← j.getObjVal? "extTrees")
   let ownTheorems ← nameDigestRows (← j.getObjVal? "ownTheorems")
   let headerDigest ← j.getObjValAs? ModuleUsage.Digest "headerDigest"
-  return { extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest }
+  return { extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest }
 
 def internReadDigests (d : ModuleUsage.OwnReadDigests) : NameIntern ModuleUsage.OwnReadDigests := do
   return {
@@ -158,6 +182,7 @@ def internReadDigests (d : ModuleUsage.OwnReadDigests) : NameIntern ModuleUsage.
     extInsts := ← d.extInsts.mapM fun (n, d) => return (← intern n, d)
     extMods := ← d.extMods.mapM fun (e, d) => return (← intern e, d)
     extScopes := ← d.extScopes.mapM fun (e, n, d) => return (← intern e, ← intern n, d)
+    extTrees := ← d.extTrees.mapM fun x => return { x with ext := ← intern x.ext }
     ownTheorems := ← d.ownTheorems.mapM fun (n, d) => return (← intern n, d)
   }
 
@@ -183,6 +208,8 @@ instance : FromJson UsageSidecar where
       readScopes := ← twoNameDigestRows (← j.getObjVal? "readScopes")
       readStates := ← nameDigestRows (← j.getObjVal? "readStates")
       readInstances := ← nameDigestRows (← j.getObjVal? "readInstances")
+      readTrees := ← readTreesOfJson (← j.getObjVal? "readTrees")
+      treeQueries := ← ModuleUsage.TreeQueries.ofJson? (← j.getObjVal? "treeQueries")
       noskip := ← j.getObjValAs? Bool "noskip"
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
@@ -358,6 +385,82 @@ def nullableDigest? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.Diges
   | some i => some (none, i)
   | none => (fun (d, i) => (some d, i)) <$> digest? b i
 
+/-- A string of hex words at `i` (`ModuleUsage.hexWordsJsonInto`) and the position after it. -/
+def hexWords? (b : ByteArray) (i : Nat) : Option (Array UInt64 × Nat) := do
+  guard (byteAt b i == 34)
+  let e ← strEnd b (i + 1)
+  let n := e - (i + 1)
+  guard (n % 16 == 0)
+  let ws ← (Array.range (n / 16)).mapM fun k => hex16 b (i + 1 + 16 * k)
+  return (ws, e + 1)
+
+/-- An index entry at `i` (`ModuleUsage.treeEntryJsonInto`) and the position after it. -/
+def treeEntry? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeEntry × Nat) := do
+  guard (byteAt b i == 91)
+  let (bucket, i) ← hexWords? b (i + 1)
+  let #[bucket, tree] := bucket | none
+  guard (byteAt b i == 44)
+  let (path, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 44)
+  let (names, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 44)
+  let (digest, i) ← digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ bucket, tree, path, names, digest }, i + 1)
+
+def treeKind? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeKind × Nat) := do
+  let (k, i) ← nat? b i
+  return (← ModuleUsage.TreeKind.ofNat? k, i)
+
+/-- A module's entries of one indexed extension (`ModuleUsage.treeExportJsonInto`). -/
+def treeExport? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeExport × Nat) := do
+  guard (byteAt b i == 91)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (kind, i) ← treeKind? b (i + 1)
+  guard (byteAt b i == 44)
+  let (entries, i) ← arr? treeEntry? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ ext, kind, entries }, i + 1)
+
+/-- A `readTrees` row: extension, kind, whole digest, selection digest, fixed nodes. -/
+def readTree? (b : ByteArray) (i : Nat) : Option
+    ((Name × ModuleUsage.TreeKind × ModuleUsage.Digest × ModuleUsage.Digest × Array UInt64) × Nat) := do
+  guard (byteAt b i == 91)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (kind, i) ← treeKind? b (i + 1)
+  guard (byteAt b i == 44)
+  let (whole, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (sel, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (fixed, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((ext, kind, whole, sel, fixed), i + 1)
+
+/-- The queries at `i` (`ModuleUsage.treeQueriesJsonInto`) and the position after them. -/
+def treeQueries? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeQueries × Nat) := do
+  let i ← lit? b i "{\"keys\":".toUTF8
+  let (keys, i) ← hexWords? b i
+  let code (b : ByteArray) (i : Nat) : Option (UInt64 × Nat) := do
+    let (k, j) ← nat? b i
+    return (← keys[k]?, j)
+  let i ← lit? b i ",\"liberal\":".toUTF8
+  let (liberal, i) ← arr? code b i
+  let i ← lit? b i ",\"names\":".toUTF8
+  let (names, i) ← hexWords? b i
+  let i ← lit? b i ",\"strict\":".toUTF8
+  let (strict, i) ← arr? (arr? code) b i
+  let i ← lit? b i ",\"strictIn\":".toUTF8
+  let (strictIn, i) ← arr? (arr? (arr? code)) b i
+  let i ← lit? b i ",\"symbols\":".toUTF8
+  let (symbols, i) ← hexWords? b i
+  let i ← lit? b i ",\"unify\":".toUTF8
+  let (unify, i) ← arr? (arr? code) b i
+  guard (byteAt b i == 125)
+  return ({ strict, strictIn, liberal, unify, names, symbols }, i + 1)
+
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
@@ -377,6 +480,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (extMods, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"extScopes\":".toUTF8
   let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extTrees\":".toUTF8
+  let (extTrees, i) ← arr? treeExport? b i
   let i ← lit? b i ",\"extra\":".toUTF8
   let (extra, i) ← arr? (pair? name? bool?) b i
   let i ← lit? b i ",\"extraDecls\":".toUTF8
@@ -417,6 +522,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (readScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"readStates\":".toUTF8
   let (readStates, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"readTrees\":".toUTF8
+  let (readTrees, i) ← arr? readTree? b i
   let i ← lit? b i ",\"resolvedAll\":".toUTF8
   let (resolvedAll, i) ← bool? b i
   let i ← lit? b i ",\"resolvedDigest\":".toUTF8
@@ -425,6 +532,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (specKeys, i) ← arr? (pair? digest? name?) b i
   let i ← lit? b i ",\"specLookups\":".toUTF8
   let (specLookups, i) ← arr? (pair? digest? digest?) b i
+  let i ← lit? b i ",\"treeQueries\":".toUTF8
+  let (treeQueries, i) ← treeQueries? b i
   let i ← lit? b i ",\"used\":".toUTF8
   let (used, i) ← arr? (pair? name? (arr? nameDigest?)) b i
   let i ← lit? b i ",\"version\":".toUTF8
@@ -432,8 +541,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   guard (byteAt b i == 125 && i + 1 == b.size)
   if version != ModuleUsage.usageVersion then return none
   return some {
-    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
-    readDecls, readHeaders, readInstances, readModules, readScopes, readStates
+    extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest, found, foundAll
+    readDecls, readHeaders, readInstances, readModules, readScopes, readStates, readTrees, treeQueries
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1), extraDecls
     resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
@@ -507,6 +616,8 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("extInsts", nameDigestJson u.extInsts),
     ("extMods", nameDigestJson u.extMods),
     ("extScopes", twoNameDigestJson u.extScopes),
+    ("extTrees", Json.arr <| u.extTrees.map fun x =>
+      Json.arr #[ModuleUsage.nameToJson x.ext, toJson x.kind.toNat, Json.arr (x.entries.map (·.toJson))]),
     ("headerDigest", toJson u.headerDigest),
     ("importedClosures", Json.arr <| u.importedClosures.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
@@ -520,7 +631,7 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. -/
-def usekeyVersion : Nat := 17
+def usekeyVersion : Nat := 18
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
@@ -2187,9 +2298,10 @@ the same providers (`UsageSidecar.specProvidersUnchanged`), and no workspace mod
 file.
 
 Recorded reads of kernel data and extension entries must also agree: by declaration, by module,
-by namespace, over an extension's closure, or by instance class. These changes give `compile`,
-not a proof-only recheck. Missing v15/v17 fields or unavailable provider records cannot keep a
-module. Names already in `used` retain the existing recheck rule.
+by namespace, over an extension's closure, by instance class, or, for an indexed extension read by key, over the
+entries its recorded queries select (`ModuleUsage.treeSelectionDigest`). These changes give `compile`, not a proof-only
+recheck. Missing v17/v18 fields or unavailable provider records cannot keep a module. Names already in `used` retain
+the existing recheck rule.
 By-name theorem observations outside `used` and all-constant observations also compare the
 provider's exact, non-Merkle `ownTheorems`, preserving proof binder names, infos and metadata
 beside semantic own. Names also in `used` intentionally keep only the semantic theorem check.
@@ -2295,7 +2407,7 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     unless current.vouchedEq recorded do
       return .compile s!"the {ext} entries of {m} that it read changed"
   if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
-      !usage.readInstances.isEmpty then
+      !usage.readInstances.isEmpty || !usage.readTrees.isEmpty then
     -- This facet is the same first-discovery, dependencies-before-importer order as Lean's
     -- importModulesCore, restricted to workspace modules. NameMap order is not import order.
     let ordered ← (← mod.transImports.fetch).await
@@ -2333,6 +2445,17 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       let now := digest (instRows.getD cls #[])
       unless now.vouchedEq recorded do
         return .compile s!"the instances of {cls} in its closure changed"
+    -- Index keys (LINUX-2693 Key 2): an indexed extension read by key compiles the module only when the entries its
+    -- recorded queries select changed. An unchanged closure digest of the whole extension shows that at once.
+    unless usage.readTrees.isEmpty do
+      let treeRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
+        usage.readTrees.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
+      let idx := ModuleUsage.TreeQueryIndex.ofQueries usage.treeQueries
+      let closure := current.map fun (m, imp) => (m, imp.toOwnReadDigests.toImportReadDigests)
+      for (ext, kind, whole, recorded, fixed) in usage.readTrees do
+        if (digest (treeRows.getD ext #[])).vouchedEq whole then continue
+        unless (ModuleUsage.treeSelectionDigest idx ext kind closure fixed).vouchedEq recorded do
+          return .compile s!"the {ext} entries that its index queries select changed"
   readImports hashes importArts <| ← usage.used.filterMapM fun (m, _) => do
     return if ← inWorkspace m then some m else none
   for (m, consts) in usage.used do

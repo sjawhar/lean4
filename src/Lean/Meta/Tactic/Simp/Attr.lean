@@ -94,6 +94,11 @@ def getSimpTheorems : CoreM SimpTheorems :=
 def getSEvalTheorems : CoreM SimpTheorems :=
   sevalSimpExtension.getTheorems
 
+/-- `getSimpTheorems`, read by key (`SimpExtension.getTheoremsByKey`): for the simp tactics' own context only
+(`Lean.Elab.Tactic.mkSimpContextByKey`). A constant, like `getSimpTheorems`, so passing it allocates nothing. -/
+def getSimpTheoremsByKey : CoreM SimpTheorems :=
+  simpExtension.getTheoremsByKey
+
 def Simp.Context.mkDefault : MetaM Context := do
   mkContext
     (config := {})

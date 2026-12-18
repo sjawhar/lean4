@@ -11,6 +11,7 @@ public import Lean.Util.UsedByChecks
 public import Lean.Util.ModuleUsage.Basic
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest` and `objDigests`
 public import Lean.Util.ModuleUsage.Compiled
+public import Lean.Util.ModuleUsage.TreeRegistry
 import Lean.ExtraModUses
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.CSimpAttr
@@ -62,10 +63,12 @@ namespace Lean.ModuleUsage
 @[extern "lean_usage_register_digested"]
 private def registerDigestedTables (names : @& Array Name) : BaseIO Unit := pure ()
 
-/-- Installs only the existing own-digest inventory for precise extension lookups. -/
+/-- Installs only the existing own-digest inventory for precise extension lookups, and seals the toolchain's
+registrations (`sealToolchainCode`) before the compile's imports run their initializers. -/
 def prepareReadRecording : BaseIO Unit :=
   unless Internal.isStage0 () do
     registerDigestedTables (digestedOwnTables.toArray ++ #[`Lean.exportedAxiomsExt])
+    sealToolchainCode
 
 /-- Everything of `c`'s kernel data except its own name and the meaning of the constants it refers to; its mutual
 block (`all`), which the import compares between two copies of a theorem (`subsumesInfo`), tags `c` instead of naming
@@ -754,6 +757,9 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
   let mut modRows : Array (Name × Nat) := #[]
   let mut declRows : Array (Name × Name × Nat) := #[]
   let mut scopeRows : Array (Name × Name × Nat) := #[]
+  -- Per indexed extension, each exported global entry's keys with the index of the entry's digest.
+  let mut treeRows : Array (Name × TreeKind × Array (TreeEntryKeys × Nat)) := #[]
+  let indexed ← indexedExtensions
   for ext in (← persistentEnvExtensionsRef.get) do
     let policy := ext.usagePolicy
     unless policy.moduleEntries do continue
@@ -777,6 +783,13 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
         for (ns, es) in scopeGroups entries do
           scopeRows := scopeRows.push (ext.name, ns, values.size)
           values := values.push es
+      if let some (some ix) := indexed[ext.name]? then
+        let mut rows : Array (TreeEntryKeys × Nat) := #[]
+        for e in entries do
+          if let some k := ix.keys e then
+            rows := rows.push (k, values.size)
+            values := values.push (nonScalar e)
+        treeRows := treeRows.push (ext.name, ix.kind, rows)
   let (vs, theoremRows) := env.checked.get.constants.foldStage2
     (fun (acc : Array NonScalar × Array (Name × Nat)) n ci =>
       match ci with
@@ -819,6 +832,9 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
     extDecls := (declRows.map fun (e, n, i) => (e, n, digestAt i)).qsort twoNameDigestLt
     extScopes := (scopeRows.map fun (e, ns, i) => (e, ns, digestAt i)).qsort twoNameDigestLt
     extInsts := insts.map fun (cls, i) => (cls, digestAt i)
+    extTrees := (treeRows.map fun (e, kind, rows) => { ext := e, kind, entries := rows.map fun (k, i) =>
+      { bucket := k.bucket, path := k.path, names := k.names, tree := k.tree, digest := digestAt i }
+      : TreeExport }).qsort (Name.quickLt ·.ext ·.ext)
     ownTheorems := (theoremRows.map fun (n, i) => (n, digestAt i)).qsort nameDigestLt }
 
 /-- Stores `own` (`localDigests env`), the module's `ownProvides` and the digest of those with its `ownIndirect` for
@@ -1204,7 +1220,7 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 16
+def usageVersion : Nat := 17
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1218,6 +1234,20 @@ private structure ReadSnapshot where
   scopes : Array (Name × Name)
   instances : Array Name
   headers : Array Name
+  /-- The discrimination-tree queries (`Lean.usageTreeQueries`): strict (not tagged), unification, root buckets, and
+  strict on each trie (`treeStrictIn`, element `t` for trie `t`). -/
+  treeStrict : Array (Array UInt64)
+  treeUnify : Array (Array UInt64)
+  treeBuckets : Array (Array UInt64)
+  treeStrictIn : Array (Array (Array UInt64))
+  /-- Whether the recorder kept every distinct query (`Lean.usageTreeComplete`). -/
+  treeComplete : Bool
+  /-- The indexed extensions read by key, and the simprocs that ran (`Lean.usageTreeKeyed`). -/
+  treeKeyed : Array Name
+  treeSimprocs : Array Name
+  /-- The hashes of the names asked about and of the grind symbols found (`Lean.usageTreeNames`). -/
+  treeNames : Array UInt64
+  treeSymbols : Array UInt64
 
 private def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
@@ -1228,7 +1258,16 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     states := (← usageReadStates)
     scopes := (← usageReadScopes)
     instances := (← usageReadInstances)
-    headers := (← usageReadHeaders) }
+    headers := (← usageReadHeaders)
+    treeStrict := (← usageTreeQueries 0)
+    treeUnify := (← usageTreeQueries 1)
+    treeBuckets := (← usageTreeQueries 2)
+    treeStrictIn := #[← usageTreeQueries 3, ← usageTreeQueries 4]
+    treeComplete := (← usageTreeComplete)
+    treeKeyed := (← usageTreeKeyed 0)
+    treeSimprocs := (← usageTreeKeyed 1)
+    treeNames := (← usageTreeNames 0)
+    treeSymbols := (← usageTreeNames 1) }
 
 private structure ReadDigests where
   found : Array (Name × Name × Digest) := #[]
@@ -1239,6 +1278,11 @@ private structure ReadDigests where
   readStates : Array (Name × Digest) := #[]
   readInstances : Array (Name × Digest) := #[]
   readHeaders : Array (Name × Digest) := #[]
+  /-- Per indexed extension read by key: its kind, the closure digest a whole read would record, the digest of the
+  entries its queries select (`treeSelectionDigest`), and the visited nodes the toolchain's own entries fix
+  (`treeCoreFixed`), which that digest leaves out. -/
+  readTrees : Array (Name × TreeKind × Digest × Digest × Array UInt64) := #[]
+  treeQueries : TreeQueries := {}
   complete : Bool := true
 
 private def threeNameDigestLt (a b : Name × Name × Name × Digest) : Bool :=
@@ -1375,10 +1419,77 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     let some d := importedAt? i | out := { out with complete := false }; continue
     let digest := (d.extMods.find? (·.1 == extName)).map (·.2) |>.getD absentEntryDigest
     out := { out with readModules := out.readModules.push (extName, m, digest) }
-  let stateRows := addKeyedRows imported (·.extMods) id <| reads.states.foldl (fun rows k => rows.insert k #[]) {}
-  for extName in reads.states do
+  -- Index keys (LINUX-2693 Key 2).
+  let indexed ← indexedExtensions
+  let whole := reads.states.foldl (·.insert ·) ({} : NameHashSet)
+  -- A read by key stands for a whole read only if no code outside the toolchain ran where it can see the keyed state (a
+  -- simproc that is not builtin, a library's grind callback, a builtin table written after the seal) and the recorder
+  -- kept every query, and the extension is registered once (`indexedExtensions`); otherwise it is read whole.
+  let librarySimproc ← reads.treeSimprocs.anyM fun n => return !(← isToolchainSimproc n)
+  let keyedOk := reads.treeComplete && !librarySimproc && !(← libraryObserver)
+  let (keyed, states) := reads.treeKeyed.foldl (init := ((#[] : Array (Name × TreeKind)), reads.states))
+    fun (ks, ss) e =>
+      if whole.contains e then (ks, ss)
+      else match indexed[e]? with
+        | some (some ix) => if keyedOk then (ks.push (e, ix.kind), ss) else (ks, ss.push e)
+        | _ => (ks, ss.push e)
+  let stateRows := addKeyedRows imported (·.extMods) id <|
+    (states ++ keyed.map (·.1)).foldl (fun rows k => rows.insert k #[]) {}
+  for extName in states do
     out := { out with readStates := out.readStates.push (extName,
       readClosureDigest (stateRows.getD extName #[])) }
+  unless keyed.isEmpty do
+    let base : TreeQueries := {
+      strict := reads.treeStrict.qsort treeQueryLt
+      strictIn := reads.treeStrictIn.map (·.qsort treeQueryLt)
+      liberal := (reads.treeBuckets.filterMap (·[0]?)).qsort (· < ·) |>.eraseReps
+      unify := reads.treeUnify.qsort treeQueryLt
+      symbols := reads.treeSymbols.qsort (· < ·) }
+    let idx0 := TreeQueryIndex.ofQueries base
+    -- The closure's entries of the extensions read by key, with their kinds.
+    let entries : Array (TreeKind × TreeEntry) := imported.foldl (init := #[]) fun acc (_, d) =>
+      keyed.foldl (init := acc) fun acc (e, kind) =>
+        match d.extTrees.find? (·.ext == e) with
+        | some x => x.entries.foldl (init := acc) fun acc x => acc.push (kind, x)
+        | none => acc
+    -- The names asked about, those of every entry a query selects, and, to a fixpoint, those of every entry sharing
+    -- one of them: so the selection holds every entry that can erase, unerase or relabel an entry the reader saw
+    -- (a converse orientation, an equation list, a grind origin).
+    let mut names : Std.HashSet UInt64 := reads.treeNames.foldl (·.insert ·) {}
+    let mut byName : Std.HashMap UInt64 (Array Nat) := {}
+    for h : i in [0:entries.size] do
+      let (kind, x) := entries[i]
+      for n in x.names do
+        byName := byName.alter n fun o => some ((o.getD #[]).push i)
+      if treeSelectedByQueries idx0 kind x then
+        names := x.names.foldl (·.insert ·) names
+    let mut todo := names.toArray
+    while h : 0 < todo.size do
+      let n := todo[todo.size - 1]
+      todo := todo.pop
+      for i in byName.getD n #[] do
+        for m in (entries[i]!).2.names do
+          unless names.contains m do
+            names := names.insert m
+            todo := todo.push m
+    let queries := { base with names := names.toArray.qsort (· < ·) }
+    let idx := TreeQueryIndex.ofQueries queries
+    -- The toolchain's own entries of each extension read by key: those of the modules without usage digests, which
+    -- `imported` leaves out. Read raw, so the writer records no read of them.
+    let toolchainModules := env.header.moduleNames.zipIdx.filter fun (_, i) => !s.hasEntries i
+    let fixedOf (e : Name) : Array UInt64 := Id.run do
+      let some (some ix) := indexed[e]? | return #[]
+      let some pext := exts.find? (·.name == e) | return #[]
+      let core := toolchainModules.foldl (init := #[]) fun acc (_, i) =>
+        (pext.getModuleEntriesRaw env i).foldl (init := acc) fun acc x =>
+          match ix.keys x with
+          | some k => acc.push
+            { bucket := k.bucket, path := k.path, names := k.names, tree := k.tree, digest := unvouchedDigest }
+          | none => acc
+      return treeCoreFixed idx core
+    out := { out with treeQueries := queries, readTrees := keyed.map fun (e, kind) =>
+      let fixed := fixedOf e
+      (e, kind, readClosureDigest (stateRows.getD e #[]), treeSelectionDigest idx e kind imported fixed, fixed) }
   let readScopes := reads.scopes
   let scopeRows := addKeyedRows imported (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
     readScopes.foldl (fun rows k => rows.insert k #[]) {}
@@ -1403,14 +1514,16 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       out.readScopes.all (·.2.2 != unvouchedDigest) &&
       out.readStates.all (·.2 != unvouchedDigest) &&
       out.readInstances.all (·.2 != unvouchedDigest) &&
-      out.readHeaders.all (·.2 != unvouchedDigest)
+      out.readHeaders.all (·.2 != unvouchedDigest) &&
+      out.readTrees.all (·.2.2.2.1 != unvouchedDigest)
     found := out.found.qsort twoNameDigestLt
     readDecls := out.readDecls.qsort threeNameDigestLt
     readModules := out.readModules.qsort twoNameDigestLt
     readScopes := out.readScopes.qsort twoNameDigestLt
     readStates := out.readStates.qsort nameDigestLt
     readInstances := out.readInstances.qsort nameDigestLt
-    readHeaders := out.readHeaders.qsort nameDigestLt }
+    readHeaders := out.readHeaders.qsort nameDigestLt
+    readTrees := out.readTrees.qsort (Name.quickLt ·.1 ·.1) }
 
 private def twoNameDigestJsonInto (acc : String) (row : Name × Name × Digest) : String :=
   let (a, b, d) := row
@@ -1454,7 +1567,9 @@ the exact kernel data in `ownTheorems`, including proof binders and metadata. `f
 table without changing moduleDigest. Proof annotations of a theorem held in `used` or reached from it intentionally
 remain semantic. The remaining
 K1-K8 fields compare declaration entries, module entries, namespaces, whole states and instance
-classes read. `noskip` is also set when metadata is unavailable, and for every run that loaded an
+classes read. `readTrees` and `treeQueries` record each indexed extension read by key (simp sets, simprocs) by the
+queries made of it (`TreeQueries`), and `extTrees` the module's own entries of them with their keys (LINUX-2693 Key 2).
+`noskip` is also set when metadata is unavailable, and for every run that loaded an
 `--incr-load` snapshot (`incrLoaded`), even one that reused no command: this process cannot
 reconstruct the reads of reused commands, and `incrLoaded` does not say whether it reused any. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
@@ -1539,6 +1654,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"extInsts\":") ownExt.extInsts pair
   out := arrayJsonInto (out ++ ",\"extMods\":") ownExt.extMods pair
   out := arrayJsonInto (out ++ ",\"extScopes\":") ownExt.extScopes twoNameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"extTrees\":") ownExt.extTrees treeExportJsonInto
   out := arrayJsonInto (out ++ ",\"extra\":") extraMods fun acc u =>
     nameJsonInto (acc.push '[') u.module ++ (if u.isMeta then ",true]" else ",false]")
   out := arrayJsonInto (out ++ ",\"extraDecls\":") extraDecls twoNameDigestJsonInto
@@ -1565,12 +1681,16 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"readModules\":") reads.readModules twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readScopes\":") reads.readScopes twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readStates\":") reads.readStates pair
+  out := arrayJsonInto (out ++ ",\"readTrees\":") reads.readTrees fun acc (e, kind, w, sel, fixed) =>
+    let acc := ((nameJsonInto (acc.push '[') e).push ',' ++ toString kind.toNat).push ','
+    (hexWordsJsonInto ((digestJsonInto ((digestJsonInto acc w).push ',') sel).push ',') fixed).push ']'
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') k).push ',') p).push ']'
+  out := treeQueriesJsonInto (out ++ ",\"treeQueries\":") reads.treeQueries
   out := arrayJsonInto (out ++ ",\"used\":") usedMods fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   out := (out ++ ",\"version\":" ++ toString usageVersion).push '}'

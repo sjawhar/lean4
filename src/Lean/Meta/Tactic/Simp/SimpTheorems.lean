@@ -13,6 +13,9 @@ import Lean.Meta.Eqns
 import Lean.Meta.WHNF
 public import Init.Data.Format.Macro
 import Lean.ExtraModUses
+public import Lean.Util.ModuleUsage.TreeRegistry
+import Lean.Util.UsedByChecks
+import all Lean.ScopedEnvExtension  -- for the raw state reader of `SimpExtension.getTheorems`, which reads by key
 public section
 
 /-!
@@ -660,13 +663,13 @@ def SimpTheorems.addLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : SimpT
 
 /-- Return `true` if `declName` is tagged to be unfolded using `unfoldDefinition?` (i.e., without using equational theorems). -/
 def SimpTheorems.isDeclToUnfold (d : SimpTheorems) (declName : Name) : Bool :=
-  d.toUnfold.contains declName
+  noteTreeName declName (d.toUnfold.contains declName)
 
 def SimpTheorems.isLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : Bool :=
   d.toUnfold.contains fvarId.name -- See comment at `addLetDeclToUnfold`
 
 def SimpTheorems.isLemma (d : SimpTheorems) (thmId : Origin) : Bool :=
-  d.lemmaNames.contains thmId
+  noteTreeName thmId.key (d.lemmaNames.contains thmId)
 
 /-- Register the equational theorems for the given definition. -/
 def SimpTheorems.registerDeclToUnfoldThms (d : SimpTheorems) (declName : Name) (eqThms : Array Name) : SimpTheorems :=
@@ -676,7 +679,7 @@ def SimpTheorems.erase [Monad m] [MonadLog m] [AddMessageContext m] [MonadOption
     (d : SimpTheorems) (thmId : Origin) : m SimpTheorems := do
   if d.isLemma thmId ||
     match thmId with
-    | .decl declName .. => d.isDeclToUnfold declName || d.toUnfoldThms.contains declName
+    | .decl declName .. => d.isDeclToUnfold declName || noteTreeName declName (d.toUnfoldThms.contains declName)
     | _ => false
   then
     return d.eraseCore thmId
@@ -721,6 +724,17 @@ def SimpExtension.getTheorems (ext : SimpExtension) : CoreM SimpTheorems :=
   return ext.getState (← getEnv)
 
 /--
+The theorems of `ext` in effect, read by key (`noteTreeKeyed`) rather than as a read of the whole state: the
+discrimination-tree queries made of them (`DiscrTree.getMatch`, `getMatchWithExtra`, `getMatchLiberal`), the names they
+are asked about (`isDeclToUnfold`, `isLemma`, `erase`, the erased set while rewriting) record what a compile saw of
+them. For the simp tactic's own context only (`Lean.Elab.Tactic.mkSimpContextByKey`): any other look at the result's
+fields (`lemmaNames`, `toUnfold`, `erased`, `pre`, `post`), or a listing of its trees, would go unrecorded, so other
+readers use `getTheorems`.
+-/
+def SimpExtension.getTheoremsByKey (ext : SimpExtension) : CoreM SimpTheorems :=
+  return noteTreeKeyed ext.ext.name (ext.getStateRaw (← getEnv))
+
+/--
 Adds a simp theorem to a simp extension
 -/
 def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : Bool) (attrKind : AttributeKind) (prio : Nat) : MetaM Unit := do
@@ -729,7 +743,25 @@ def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : 
     ext.add (SimpEntry.thm simpThm) attrKind
 
 
-def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
+/-- The keys of an exported simp entry (`ModuleUsage.IndexedExtension`): a theorem by the codes of its key path and its
+origin's declaration, a definition to unfold by its name, an equation list by the definition and its equations. -/
+private unsafe def simpEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
+  | .global (.thm t) => some {
+      bucket := (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
+      path := t.keys.map (·.usageCode)
+      names := #[hash t.origin.key]
+      tree := if t.post then 1 else 0 }
+  | .global (.toUnfold n) => some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
+  | .global (.toUnfoldThms n thms) =>
+    some { bucket := ModuleUsage.treeNoBucket, path := #[], names := (#[n] ++ thms).map hash }
+  | .scoped .. => none
+
+@[implemented_by simpEntryKeysUnsafe]
+private opaque simpEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
+
+def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
+  ModuleUsage.registerIndexedExtension { name, kind := .strict, keys := simpEntryKeys }
   registerSimpleScopedEnvExtension {
     name     := name
     initial  := {}
@@ -786,7 +818,7 @@ def SimpTheoremsArray.eraseTheorem (thmsArray : SimpTheoremsArray) (thmId : Orig
   thmsArray.map fun thms => thms.eraseCore thmId
 
 def SimpTheoremsArray.isErased (thmsArray : SimpTheoremsArray) (thmId : Origin) : Bool :=
-  thmsArray.any fun thms => thms.erased.contains thmId
+  noteTreeName thmId.key (thmsArray.any fun thms => thms.erased.contains thmId)
 
 def SimpTheoremsArray.isDeclToUnfold (thmsArray : SimpTheoremsArray) (declName : Name) : Bool :=
   thmsArray.any fun thms => thms.isDeclToUnfold declName

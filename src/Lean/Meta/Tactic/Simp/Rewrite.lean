@@ -12,6 +12,7 @@ public import Lean.Meta.Tactic.Simp.Arith
 public import Lean.Meta.Tactic.Simp.Attr
 public import Lean.Meta.BinderNameHint
 import Lean.Meta.WHNF
+import Lean.Util.UsedByChecks
 public import Lean.Meta.HasAssignableMVar
 public section
 namespace Lean.Meta.Simp
@@ -202,7 +203,9 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
         return none
 
 /--
-Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
+Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise, except that the usage data
+tags the index queries of a `pre` or `post` rewrite (`"pre"`, `"dpre"`, `"post"`, `"dpost"`) with the trie they run on
+(`DiscrTree.getMatchWithExtraIn`).
 -/
 def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
   if (← getConfig).index then
@@ -210,9 +213,14 @@ def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : 
   else
     rewriteNoIndex?
 where
+  /-- The candidates of `e` in `s`, the queries tagged with the trie `tag` names (`SimpEntry`'s `post`). -/
+  getMatchIn : MetaM (Array (SimpTheorem × Nat)) :=
+    if tag == "post" || tag == "dpost" then s.getMatchWithExtraIn e 1
+    else if tag == "pre" || tag == "dpre" then s.getMatchWithExtraIn e 0
+    else s.getMatchWithExtra e
   /-- For `(← getConfig).index := true`, use discrimination tree structure when collecting `simp` theorem candidates. -/
   rewriteUsingIndex? : SimpM (Option Result) := do
-    let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+    let candidates ← withSimpIndexConfig <| getMatchIn
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
@@ -280,8 +288,9 @@ where
       -- `thm` would not have been applied if `index := true`
       recordTheoremWithBadKeys thm
 
+  -- An imported converse orientation can erase `thm`, so the name is recorded (`noteTreeName`).
   inErasedSet (thm : SimpTheorem) : Bool :=
-    erased.contains thm.origin
+    noteTreeName thm.origin.key (erased.contains thm.origin)
 
 @[inline] def simpUsingDecide : Simproc := fun e => do
   unless (← getConfig).decide do
