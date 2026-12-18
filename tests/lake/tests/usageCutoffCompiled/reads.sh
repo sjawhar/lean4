@@ -1575,6 +1575,31 @@ rf_noskip_control_s0() { rd_package; rd_ref_attr; rf_ref_a ''; rf_ref_b f; }
 rf_noskip_control_s1() { rf_noskip_s1; }
 rf_noskip_control_c_check() { rd_kept && rf_noskip false; }
 
+# `noskip` alone: B's `.usage` holds only vouched reads; after the state-0 build its `"noskip":false` is rewritten to
+# `"noskip": true` (the case) or to `"noskip": false` (the control), and B's `.usekey` is rebound to the rewritten
+# bytes, so that every other check of B's records holds. With the same edit of A as `rf_control`, B must compile in
+# the case and be kept in the control: the only difference between the two records is the flag.
+rf_digest=$PWD/usagedigest.lean
+rf_flip() {
+  [ -d "$rf_lib" ] || return 0
+  local t d
+  t=$(mktemp -d)
+  rf_get B u "$t/u"
+  rf_get B k "$t/k"
+  sed 's/"noskip":false/"noskip": '"$1"'/' "$t/u" > "$t/u2"
+  d=$("$LAKE" env lean --run "$rf_digest" "$t/u2")
+  sed 's/"usage":"[0-9a-f]\{32\}"/"usage":"'"$d"'"/' "$t/k" > "$t/k2"
+  rf_set u "$t/u2"
+  rf_set k "$t/k2"
+  rm -rf -- "$t"
+}
+rf_noskip_only_s0() { rf_files; }
+rf_noskip_only_s1() { rf_add; rf_flip true; }
+rf_noskip_only_c_check() { rd_built; }
+rf_noskip_only_control_s0() { rf_files; }
+rf_noskip_only_control_s1() { rf_add; rf_flip false; }
+rf_noskip_only_control_c_check() { rd_kept; }
+
 # Closure loss: A stops importing Q, and B names `Q.q`, which no module of its closure then provides. A fresh build
 # fails at B; B must compile again and fail too.
 rf_closure_loss_s0() {
