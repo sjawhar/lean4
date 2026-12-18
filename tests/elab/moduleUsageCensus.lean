@@ -1434,15 +1434,14 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]),
   (.outputCallbacks, "Instances.lean default exporter and Match/MatcherInfo.lean exporter use only the separate local-entry list", [
     `Lean.Meta.defaultInstanceExtension, `Lean.Meta.Match.Extension.extension]),
-  (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
-    `Lean.Meta.SynthInstance.getInstances]),
   (.recordsTree, "an indexed extension read by key (noteTreeKeyed, LINUX-2693 Key 2), only by toolchain code that \
       never lists a tree or hands the state on: the discrimination-tree queries made of its state (noteTreeKey, \
       noteTreeEnd, noteTreeBucket in DiscrTree/Main.lean), the names it is asked about (noteTreeName), the grind \
       symbols found (noteTreeSymbol) and the simprocs run (noteTreeSimproc) stand for the read", [
     `Lean.Meta.SimpExtension.getTheoremsByKey,
     `Lean.Meta.Simp.getSimprocsByKey,
-    `Lean.Meta.Grind.Extension.getStateByKey]),
+    `Lean.Meta.Grind.Extension.getStateByKey,
+    `Lean.Meta.SynthInstance.getInstances]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [

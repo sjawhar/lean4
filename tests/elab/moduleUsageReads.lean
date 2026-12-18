@@ -495,7 +495,8 @@ run_cmd do
   unless value.get == 19 do throwError "wrong deserialized thunk value"
 "##
 
-  -- K8: class-specific synthesis must not record a whole-state instance/class/matcher read.
+  -- K8: synthesis must not record a whole-state instance/class/matcher read; since LINUX-2693 Key 2 it reads the
+  -- instance table by key (`readTrees`) instead of by class (`readInstances`).
   let classSource := importer r##"example : FixtureClass.token = 73 := rfl
 run_cmd Elab.Command.liftTermElabM do
   let value ← Meta.synthInstance (mkConst `FixtureClass)
@@ -506,10 +507,16 @@ run_cmd Elab.Command.liftTermElabM do
   let _ ← compile dir "B" classSource
   require (firstUsage == (← IO.FS.readFile (dir / "B.usage")))
     "identical independent compiles wrote different usage bytes"
+  let trees ← IO.ofExcept <| (← field byClass "readTrees").getArr?
+  require (trees.any fun r => match r.getArr? with
+      | .ok #[e, k, _, _, _] => e == name `Lean.Meta.instanceExtension && k == toJson (1 : Nat)
+      | _ => false)
+    "K8 instance lookup is not read by key"
   let ri ← rows byClass "readInstances" 2
-  checkEqual (← lookup ri #[name `FixtureClass])
-    (← pairDigest #[(`A, ← lookup insts #[name `FixtureClass])]) "K8 instance-class digest"
+  absent ri #[name `FixtureClass]
   absent ri #[name `OtherClass]
+  -- A still exports its instances by class, for the readers that read them so.
+  discard <| lookup insts #[name `FixtureClass]
   noCoarse byClass
 
   -- A's entry is deserialized data, not a call to a definition that recreates it in B.
