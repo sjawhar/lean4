@@ -379,9 +379,12 @@ def noCoarse (j : Json) : IO Unit := do
   let miss ← lookup rd #[name `declExt, name `A, name `g]
   checkEqual miss (← lookup rd #[name `declExt, name `A, name `matcher]) "K4 fixed absent digest"
   require (miss != (← lookup decls #[name `declExt, name `f])) "absent digest equals present entry"
+  -- `Shape`'s structure information, an own-table entry, gives it an exact row: its by-name row combines that with its
+  -- semantic own (`kernelReadDigest`).
   let structReads ← rows byDecl "found" 3
   checkEqual (← lookup structReads #[name `A, name `Shape])
-    (← lookup own #[name `Shape]) "digested per-declaration K1"
+    (← theoremObservation (← lookup own #[name `Shape]) (← lookup (← rows a "ownTheorems" 2) #[name `Shape]))
+    "digested per-declaration K1"
   noCoarse byDecl
   checkEqual (← field byDecl "noskip") (.bool false) "unread reference-bearing exports do not disable cutoff"
 

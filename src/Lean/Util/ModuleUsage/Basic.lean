@@ -37,6 +37,9 @@ structure ImportReadDigests where
   extMods : Array (Name × Digest) := #[]
   extScopes : Array (Name × Name × Digest) := #[]
   extInsts : Array (Name × Digest) := #[]
+  /-- Each own declaration's exact digest for by-name observation: a theorem's whole kernel data, with the
+  declaration's own-table entries (`digestedOwnTables`, but not its compiled code: `compiledCodeTables`) when it has
+  any, exactly as importers load them. Named for its first use. -/
   ownTheorems : Array (Name × Digest) := #[]
   headerDigest : Digest := unvouchedDigest
   deriving Inhabited, BEq
@@ -246,8 +249,9 @@ def opt {α : Type} (e : Enc) (o : Option α) (f : Enc → α → Enc) : Enc :=
 def finish (e : Enc) : Digest := Digest.ofBytes e.buf
 end Enc
 
-/-- By-name theorem observations retain both the semantic interface and exact kernel data.
-Other declarations retain their existing semantic digest. -/
+/-- A by-name observation of a declaration retains its semantic interface and, when it has one, its exact row
+(`ImportReadDigests.ownTheorems`): a theorem's kernel data and the declaration's own-table entries but its compiled
+code. -/
 def kernelReadDigest (semantic : Digest) (theorem? : Option Digest) : Digest :=
   theorem?.elim semantic fun exact =>
     if exact == unvouchedDigest then unvouchedDigest else

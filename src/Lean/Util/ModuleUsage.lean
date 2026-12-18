@@ -47,10 +47,11 @@ Code run during compilation also records imported kernel and extension reads. Ex
 are separate from declaration and closure digests: an unread docstring or attribute does not
 invalidate a module. Public state callbacks and deferred values remain recorded during output.
 
-Exact, non-Merkle theorem kernel digests (`ownTheorems`) preserve proof binders and metadata
-for by-name and all-constant observations, without changing semantic own or moduleDigest.
-A by-name observation of a name `used` holds or a `used` node refers to keeps its exact row alone: `used` covers the
-semantic digest, which leaves out what the observer sees.
+Exact, non-Merkle digests (`ownTheorems`) of each theorem's kernel data, with proof binders and metadata, and of each
+declaration's entries in the own tables but its compiled code (`compiledCodeTables`), which public readers return whole
+while the own digest encodes only what the compiler reads, serve by-name and all-constant observations without changing
+semantic own or moduleDigest. A by-name observation of a name `used` holds or a `used` node refers to keeps its exact
+row alone: `used` covers the semantic digest, which leaves out what the observer sees.
 
 Every digest the `.olean` carries is a function of the module's own outputs and of the imported data its compile read
 (the digests of its `used` nodes): a build that keeps a module whose reads are unchanged then holds the `.olean` a
@@ -749,16 +750,32 @@ private opaque scopeGroups (entries : Array EnvExtensionEntry) : Array (Name × 
 /-- Private-level exports, exactly as ordinary importers load them. Hashing forces thunks/tasks
 before writeModule, while their user code can still record imported reads. All values, those of every extension, the
 theorems and the instance groups, share one memo. -/
-private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
+private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : IO OwnReadDigests := do
+  -- the module's nodes: its kernel constants and the compiler-only names that fold into none (`ownNodes`)
+  let nodes : NameHashSet := own.foldl (·.insert ·.1) {}
   let mut values : Array NonScalar := #[]
   -- Each row holds the index in `values` of the value whose digest it takes.
   let mut modRows : Array (Name × Nat) := #[]
   let mut declRows : Array (Name × Name × Nat) := #[]
   let mut scopeRows : Array (Name × Name × Nat) := #[]
+  -- Each own node's entries in the own tables (`digestedOwnTables`) but those of its compiled code
+  -- (`compiledCodeTables`), exactly as importers load them, those of the compiler-only names it covers included
+  -- (`ownerOf`): a public reader of such a table returns the whole entry, while the own digest that covers the read
+  -- (`compiledEnc`) encodes only what the compiler reads of it.
+  let mut ownEntries : NameMap (Array (Name × Name × NonScalar)) := {}
   for ext in (← persistentEnvExtensionsRef.get) do
     let policy := ext.usagePolicy
-    unless policy.moduleEntries do continue
+    let ownKey? := if digestedOwnTables.contains ext.name && !compiledCodeTables.contains ext.name then
+        (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name
+      else none
+    unless policy.moduleEntries || ownKey?.isSome do continue
     let entries := (ext.exportedEntriesForOutput env).private
+    if let some key := ownKey? then
+      let (indices, groups) := keyedGroups entries key
+      for (n, i) in indices do
+        ownEntries := ownEntries.alter (ownerOf nodes.contains n) fun es? =>
+          some ((es?.getD #[]).push (ext.name, n, keyedEntriesValue groups[i]!))
+    unless policy.moduleEntries do continue
     unless entries.isEmpty do
       modRows := modRows.push (ext.name, values.size)
       values := values.push (nonScalar entries)
@@ -788,6 +805,18 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
         (vs.push (nonScalar ci), rows)
       | _ => acc) (values, #[])
   values := vs
+  -- A declaration's exact row: its kernel data if it is a theorem, with its own-table entries if it has any.
+  let mut exactRows : Array (Name × Nat) := #[]
+  for (n, i) in theoremRows do
+    match ownEntries.find? n with
+    | none => exactRows := exactRows.push (n, i)
+    | some es =>
+      exactRows := exactRows.push (n, values.size)
+      values := values.push (nonScalar (values[i]!, es))
+      ownEntries := ownEntries.erase n
+  for (n, es) in ownEntries.toArray do
+    exactRows := exactRows.push (n, values.size)
+    values := values.push (nonScalar es)
   let entries := (Meta.instanceExtension.ext.exportedEntriesRaw env).private
   let (instances, groups) := keyedGroups entries fun
     | .global a | .scoped _ a =>
@@ -804,7 +833,7 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
     extDecls := (declRows.map fun (e, n, i) => (e, n, digestAt i)).qsort twoNameDigestLt
     extScopes := (scopeRows.map fun (e, ns, i) => (e, ns, digestAt i)).qsort twoNameDigestLt
     extInsts := insts.map fun (cls, i) => (cls, digestAt i)
-    ownTheorems := (theoremRows.map fun (n, i) => (n, digestAt i)).qsort nameDigestLt }
+    ownTheorems := (exactRows.map fun (n, i) => (n, digestAt i)).qsort nameDigestLt }
 
 /-- Stores `own` (`localDigests env`), the module's `ownProvides` and the digest of those with its `ownIndirect` for
 the extensions to export, and its `TableRecord` for `tableExt`. Without it, the `.olean` carries no digests. `env` is
@@ -813,7 +842,7 @@ value is a function of the module's own outputs and of digests its compile read;
 not among them (`writeUsage`). -/
 def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name)
     (indirect : Array Name) : IO Environment := do
-  let extensionDigests ← ownReadDigests env
+  let extensionDigests ← ownReadDigests env own
   let record := TableRecord.ofExports env own provides
   let env := tableExt.setState env (some record)
   let env := ext.modifyState (asyncMode := .mainOnly) env

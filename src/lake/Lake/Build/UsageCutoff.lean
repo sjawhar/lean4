@@ -2183,10 +2183,11 @@ Recorded reads of kernel data and extension entries must also agree: by declarat
 by namespace, over an extension's closure, or by instance class. These changes give `compile`,
 not a proof-only recheck. Missing v15/v17 fields or unavailable provider records cannot keep a
 module. Names already in `used` retain the existing recheck rule.
-By-name theorem observations and all-constant observations also compare the provider's exact, non-Merkle
-`ownTheorems`, preserving proof binder names, infos and metadata beside semantic own. A by-name observation of a name
-the module's `used` digests cover holds its exact row alone (`ModuleUsage.exactReadDigest`), which this check accepts
-beside the whole row; the two never agree.
+By-name observations and all-constant observations also compare the provider's exact, non-Merkle `ownTheorems`
+rows beside semantic own: a theorem's kernel data with proof binder names, infos and metadata, and each declaration's
+own-table entries but its compiled code, as importers load them. A by-name observation of a name the module's `used`
+digests cover holds its exact row alone (`ModuleUsage.exactReadDigest`), which this check accepts beside the whole
+row; the two never agree.
 A header observation compares ordered direct imports and flags and the constant/extra-name array
 order, independently of ordinary constant folds. A selected unvouched provider (including a
 reference-bearing entry) cannot justify a cutoff keep; ordinary unchanged-trace/cache reuse remains.

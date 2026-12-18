@@ -485,4 +485,41 @@ def digestedOwnTables : List Name := [
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt,
   mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt]
 
+/-- The own tables (`digestedOwnTables`) that hold a declaration's compiled code. They stay out of its exact row
+(`ImportReadDigests.ownTheorems`): their entries change with every change of the declaration's value, so an exact row
+of them would make every by-name read of a compiled declaration (any unfolding, for one) compile its reader again
+where its `used` digest gives the recheck decision.
+
+This is one of the cutoff's two stated exceptions to "a kept module elaborates as a fresh compile would" (the other is
+source positions, at `syntaxEnc`): a module that reads an imported declaration's entry in one of these tables, beyond
+what the compiler reads of it (`entriesEnc`: for example a binder name or an annotation in a cached type, or the code
+of an LCNF or IR declaration), may hold what the compile it was kept from read. The compiler's own reads, and every
+change of a declaration's value, type or compiled interface, are covered by the declaration's digests. -/
+def compiledCodeTables : List Name := [
+  `Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt, `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt,
+  `Lean.Compiler.LCNF.specExtension, `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.MonoTypes `Lean.Compiler.LCNF.trivialStructureInfoExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt,
+  `Lean.Compiler.LCNF.monoTypeExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt]
+
+/-- The declaration that an entry of the own table `ext` (`digestedOwnTables`, but not `compiledCodeTables`) belongs
+to, for the own tables registered without an entry key (`entryKey?`); `none` for any other extension. Each case casts
+to the entry type its registration declares; an entry whose first field is its declaration name is read as a pair. -/
+private unsafe def ownTableKeyUnsafe (ext : Name) : Option (EnvExtensionEntry → Option Name) :=
+  let first : EnvExtensionEntry → Option Name := fun e => some (unsafeCast e : Name × Unit).1
+  if ext == `reducibilityCore then some first
+  else if ext == `Lean.classExtension then some fun e => some (unsafeCast e : ClassEntry).name
+  else if ext == mkPrivateNameCore `Lean.Compiler.MetaAttr `Lean.declMetaExt then
+    some fun e => some (unsafeCast e : Name)
+  else if ext == mkPrivateNameCore `Lean.Structure `Lean.structureExt then
+    some fun e => some (unsafeCast e : StructureInfo).structName
+  else if ext == `Lean.Meta.Match.Extension.extension then
+    some fun e => some (unsafeCast e : Meta.Match.Extension.Entry).name
+  else none
+
+@[implemented_by ownTableKeyUnsafe]
+opaque ownTableKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
+
 end Lean.ModuleUsage

@@ -1634,3 +1634,35 @@ rf_found_reached_s0() {
 rf_found_reached_s1() { rf_found_a right left; printf 'theorem user : Nat → True := observed\n' >> T/A.lean; }
 rf_found_reached_c_check() { rf_failed_b; }
 
+# An IO-unit initializer's attribute: A's `foo` gains `@[init]`, which B reads through `isIOUnitRegularInitFn`. B names
+# `foo` without resolving it (`` `foo ``), so only that read records it. A fresh compile of B then fails, so B must
+# compile again and fail.
+rf_init_attr_a() { printf '%sdef foo : IO Unit := pure ()\n' "$1" > T/A.lean; }
+rf_init_attr_s0() {
+  rd_package
+  rf_init_attr_a ''
+  printf 'import T.A\nimport Lean\nopen Lean\nrun_meta do\n  if isIOUnitRegularInitFn (← getEnv) `foo then throwError "foo is an initializer"\n' > T/B.lean
+}
+rf_init_attr_s1() { rf_init_attr_a $'@[init]\n'; }
+rf_init_attr_c_check() { rf_failed_b; }
+
+# A declaration's own entry in a redirected own table: B reads `neverExtractAttr.hasTag` of A's `root._child`, whose
+# inherited answer (`hasNeverExtractAttribute`) is true either way, through `root`'s tag. State 1 tags the child itself,
+# so a fresh compile of B fails and B must compile again and fail. Control: the same tag on `other`, which B does not
+# read, keeps B.
+rf_tag_a() {
+  printf '@[never_extract] def root : Nat := 0\n%sdef root.«_child» : Nat := 1\n%sdef other : Nat := 2\n' "$1" "$2" \
+    > T/A.lean
+}
+rf_tag_files() {
+  rd_package
+  rf_tag_a '' ''
+  printf 'import T.A\nimport Lean\nopen Lean\nrun_meta do\n  if neverExtractAttr.hasTag (← getEnv) (Name.mkStr `root "_child") then\n    throwError "the child is tagged"\n' > T/B.lean
+}
+rf_tag_direct_s0() { rf_tag_files; }
+rf_tag_direct_s1() { rf_tag_a $'@[never_extract]\n' ''; }
+rf_tag_direct_c_check() { rf_failed_b; }
+rf_tag_direct_control_s0() { rf_tag_files; }
+rf_tag_direct_control_s1() { rf_tag_a '' $'@[never_extract]\n'; }
+rf_tag_direct_control_c_check() { rd_kept; }
+
