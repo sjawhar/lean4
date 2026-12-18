@@ -6,6 +6,8 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.Meta.Tactic.Grind.Theorems
+public import Lean.Util.ModuleUsage.TreeRegistry
+import Lean.Util.UsedByChecks
 public section
 namespace Lean.Meta.Grind
 
@@ -189,7 +191,31 @@ def ExtensionState.addEntry (s : ExtensionState) (e : Entry) : ExtensionState :=
   | .ematch thm => { s with ematch := s.ematch.insert thm }
   | .inj thm => { s with inj := s.inj.insert thm }
 
-def mkExtension (name : Name := by exact decl_name%) : IO Extension :=
+/-- The keys of a list of grind symbols: the hashes of its constants. Grind activates a theorem only once each of its
+symbols is found; other symbols are left out, which only selects more. -/
+private def symbolKeys (syms : List HeadIndex) : Array UInt64 :=
+  syms.foldl (init := #[]) fun acc s => match s with | .const n => acc.push (hash n) | _ => acc
+
+/-- The keys of an exported grind entry (`ModuleUsage.IndexedExtension`): an E-matching or injectivity theorem by its
+first symbol (the bucket `Theorems.insert` files it under), all its constant symbols and its origin; a cases type,
+`funCC` function or extensionality theorem by its name. -/
+private unsafe def entryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
+  let thmKeys (syms : List HeadIndex) (origin : Origin) : ModuleUsage.TreeEntryKeys :=
+    let path := symbolKeys syms
+    { bucket := (match syms with | .const n :: _ => hash n | _ => ModuleUsage.treeNoBucket), path
+      names := #[hash origin.key] }
+  match (unsafeCast e : ScopedEnvExtension.Entry Entry) with
+  | .global (.ematch thm) => some (thmKeys thm.symbols thm.origin)
+  | .global (.inj thm) => some (thmKeys thm.symbols thm.origin)
+  | .global (.ext n) | .global (.funCC n) | .global (.cases n _) =>
+    some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
+  | .scoped .. => none
+
+@[implemented_by entryKeysUnsafe]
+private opaque entryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
+
+def mkExtension (name : Name := by exact decl_name%) : IO Extension := do
+  ModuleUsage.registerIndexedExtension { name, kind := .symbols, keys := entryKeys }
   registerSimpleScopedEnvExtension {
     name     := name
     initial  := {}

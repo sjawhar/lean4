@@ -21,6 +21,10 @@ structure P where
   x : Nat
 @[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl
 theorem myH_eq2 (n : Nat) : myH n = n := rfl
+@[irreducible] def gP (n : Nat) : Nat := n
+@[irreducible] def gR (n : Nat) : Nat := n
+inductive Col where
+  | red | blue
 EOF
 }
 tk_z() { printf 'import T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
@@ -199,3 +203,25 @@ EOF
 }
 tk_simp_listed_s1() { tk_simp_other_s1; }
 tk_simp_listed_c_check() { rd_built && rd_message 1 && rd_message 'listed true'; }
+
+# Grind (commit 2). `gP` and `gR` are opaque, so B's `grind` proves `gP 3 = 3` only with an E-matching theorem about
+# `gP`. A new theorem whose symbols B's grind found reruns B (`tk_grind_hit`); one about `gR`, which B never meets, keeps
+# it (`tk_grind_other`), as does a new structure (`tk_grind_struct`); on the port, which records a read of the whole
+# grind set, both compile B again. A cases type B's grind asks about reruns it (`tk_grind_cases`); a grind erasure in Z
+# is Z's own, so B is kept, on the port too (`tk_grind_erase`).
+tk_grind_a() { tk_a; printf '@[grind =] theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl\n' >> T/A.lean; }
+tk_grind_hit_s0() { tk_files grind 'gP 3 = 3'; }
+tk_grind_hit_s1() { tk_z '@[grind =] theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl'; }
+tk_grind_hit_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_grind_other_s0() { tk_files grind 'gP 3 = 3'; }
+tk_grind_other_s1() { tk_z '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'; }
+tk_grind_other_c_check() { rd_kept && rd_message 2; }
+tk_grind_struct_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
+tk_grind_struct_s1() { tk_z $'structure NewS where\n  a : Nat\n  b : Nat'; }
+tk_grind_struct_c_check() { rd_kept && rd_message 1; }
+tk_grind_cases_s0() { tk_files grind '∀ c : Col, c = .red ∨ c = .blue'; }
+tk_grind_cases_s1() { tk_z 'attribute [grind cases eager] Col'; }
+tk_grind_cases_c_check() { rd_built; }
+tk_grind_erase_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
+tk_grind_erase_s1() { tk_z 'attribute [-grind] gP_eq'; }
+tk_grind_erase_c_check() { rd_kept && rd_message 1; }

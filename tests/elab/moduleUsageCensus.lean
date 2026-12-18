@@ -1442,7 +1442,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
       noteTreeEnd, noteTreeBucket in DiscrTree/Main.lean), the names it is asked about (noteTreeName), the grind \
       symbols found (noteTreeSymbol) and the simprocs run (noteTreeSimproc) stand for the read", [
     `Lean.Meta.SimpExtension.getTheoremsByKey,
-    `Lean.Meta.Simp.getSimprocsByKey]),
+    `Lean.Meta.Simp.getSimprocsByKey,
+    `Lean.Meta.Grind.Extension.getStateByKey]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
