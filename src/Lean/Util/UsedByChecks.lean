@@ -108,7 +108,8 @@ def usageReadsEnabled (_ : Unit) : Bool :=
 @[extern "lean_usage_enable_reads"]
 private def enableUsageReadsNative : BaseIO Unit := pure ()
 
-/-- Starts imported-read recording after header initialization. Never switches it off. -/
+/-- Starts imported-read recording, before the imports load (`Elab.processHeaderCore`), so that the reads import-time
+hooks make are recorded. Never switches it off. -/
 @[inline] def enableUsageReads : BaseIO Unit :=
   unless Internal.isStage0 () do enableUsageReadsNative
 

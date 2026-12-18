@@ -1762,6 +1762,94 @@ rf_tag_direct_control_s0() { rf_tag_files; }
 rf_tag_direct_control_s1() { rf_tag_a '' $'@[never_extract]\n'; }
 rf_tag_direct_control_c_check() { rd_kept; }
 
+# A value an imported initializer leaves in a global: A sets `counter` to 5 in an anonymous initializer, which runs
+# while B's imports load. State 1 sets it to 6, so a fresh compile of B fails and B must compile again and fail.
+rf_init_state_a() {
+  printf 'initialize counter : IO.Ref Nat ← IO.mkRef 0\ninitialize do counter.set %s\n' "$1" > T/A.lean
+}
+rf_init_state_s0() {
+  rd_package
+  rf_init_state_a 5
+  printf 'import T.A\n#eval show IO Unit from do\n  unless (← counter.get) == 5 do throw (IO.userError "counter changed")\n' > T/B.lean
+}
+rf_init_state_s1() { rf_init_state_a 6; }
+rf_init_state_c_check() { rf_failed_b; }
+
+# A read an extension makes while imports load: `seenExt`'s `addImportedFn` reads A's `f` by name into its state,
+# which B reads through `seenValue`. State 1 changes `f` to 2, so a fresh compile of B fails and B must compile again
+# and fail. Control: a new declaration in A, which the hook does not read, keeps B.
+rf_import_read_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize seenExt : PersistentEnvExtension Unit Unit (Option Expr) ←
+  registerPersistentEnvExtension {
+    mkInitial := pure none
+    addImportedFn := fun _ => return ((← read).env.find? (Name.mkSimple "f")).bind (·.value?)
+    addEntryFn := fun s _ => s
+    exportEntriesFn := fun _ => #[]
+  }
+def seenValue (env : Environment) : Option Expr := seenExt.getState env
+EOF
+}
+rf_import_read_files() {
+  rd_package
+  rf_import_read_attr
+  printf 'def f : Nat := 1\n' > T/A.lean
+  printf 'import T.Attr\nimport T.A\nopen Lean\nrun_cmd do\n  unless seenValue (← getEnv) == some (mkNatLit 1) do throwError "seen value changed"\n' > T/B.lean
+}
+rf_import_read_s0() { rf_import_read_files; }
+rf_import_read_s1() { printf 'def f : Nat := 2\n' > T/A.lean; }
+rf_import_read_c_check() { rf_failed_b; }
+rf_import_read_control_s0() { rf_import_read_files; }
+rf_import_read_control_s1() { printf 'def f : Nat := 1\ndef g : Nat := 0\n' > T/A.lean; }
+rf_import_read_control_c_check() { rd_kept; }
+
+# A hook's read reaches an importer that reads nothing of its extension: `checkExt`'s `addImportedFn` throws once A's
+# `f` is 2, which fails the import of every module that imports both T.Attr and A. B is such a module and reads nothing
+# of `checkExt`; state 1 changes `f` to 2, so a fresh compile of B fails and B must compile again and fail. Control: a
+# new declaration in A, which the hook does not read, keeps B.
+rf_import_throw_files() {
+  rd_package
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize checkExt : PersistentEnvExtension Unit Unit Unit ←
+  registerPersistentEnvExtension {
+    mkInitial := pure ()
+    addImportedFn := fun _ => do
+      if ((← read).env.find? (Name.mkSimple "f")).bind (·.value?) == some (mkNatLit 2) then
+        throw (IO.userError "f is 2")
+    addEntryFn := fun s _ => s
+    exportEntriesFn := fun _ => #[]
+  }
+EOF
+  printf 'def f : Nat := 1\n' > T/A.lean
+  printf 'import T.Attr\nimport T.A\ntheorem b : True := trivial\n' > T/B.lean
+}
+rf_import_throw_s0() { rf_import_throw_files; }
+rf_import_throw_s1() { printf 'def f : Nat := 2\n' > T/A.lean; }
+rf_import_throw_c_check() { rf_failed_b; }
+rf_import_throw_control_s0() { rf_import_throw_files; }
+rf_import_throw_control_s1() { printf 'def f : Nat := 1\ndef g : Nat := 0\n' > T/A.lean; }
+rf_import_throw_control_c_check() { rd_kept; }
+
+# The initializers an import runs: the init runner picks them from each imported module's `[init]` entries. State 1
+# gives A a new initializer that sets `counter` to 5, which runs while B's imports load, so a fresh compile of B fails
+# and B must compile again and fail. Control: a new declaration in A, which adds no initializer, keeps B.
+rf_init_new_a() { printf 'initialize counter : IO.Ref Nat ← IO.mkRef 0\n%s' "$1" > T/A.lean; }
+rf_init_new_files() {
+  rd_package
+  rf_init_new_a ''
+  printf 'import T.A\n#eval show IO Unit from do\n  unless (← counter.get) == 0 do throw (IO.userError "counter changed")\n' > T/B.lean
+}
+rf_init_new_s0() { rf_init_new_files; }
+rf_init_new_s1() { rf_init_new_a $'initialize do counter.set 5\n'; }
+rf_init_new_c_check() { rf_failed_b; }
+rf_init_new_control_s0() { rf_init_new_files; }
+rf_init_new_control_s1() { rf_init_new_a $'def unrelated : Nat := 0\n'; }
+rf_init_new_control_c_check() { rd_kept; }
+
 # A read inside a theorem's proof, which the elaborator may run in a task of its own: B's proof checks A's docstring of
 # `f`. State 1 changes the docstring, so a fresh compile of B fails and B must compile again and fail.
 rf_async_proof_a() { printf '/-- %s -/\ndef f : Nat := 1\n' "$1" > T/A.lean; }

@@ -1245,7 +1245,9 @@ struct cached_names {
 the names it has seen behind a `ptr_cache` of the name objects it saw, so a repeated lookup costs one pointer compare,
 or one probe of a set only that thread touches; a name's first sighting in a thread goes to the process-wide set, which
 keeps it marked multi-threaded. */
-static atomic<bool> g_resolved_on(false);
+/* Switched on with usage recording (`Lean.enableUsageRecording`) and never off. Not static: the IR interpreter reads it
+to tell whether a declaration it resolves can still be recorded as used (`ir_interpreter.cpp`, `usage_recording_on`). */
+atomic<bool> g_resolved_on(false);
 static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.

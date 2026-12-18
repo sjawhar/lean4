@@ -1458,7 +1458,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
-  (.importMachinery, "header import/setup runs before imported-read recording is enabled", [
+  (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
+      is on from before the imports load, so the hooks it runs record their reads, and finalizePersistentExtensions \
+      records runInitAttrs' choice of initializers as a read of the init attribute's whole state", [
     `Lean.finalizeImport, `Lean.importModulesCore, `Lean.importModulesCore.go, `Lean.checkImportConflicts,
     `Lean.finalizePersistentExtensions, `Lean.finalizePersistentExtensions.loop,
     `Lean.setImportedEntries, `Lean.setImportedIREntries,
@@ -1467,7 +1469,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.mkConst2ModIdx, `Lean.const2ModIdxMemo, `Lean.const2ModIdxMemoUnsafe,
     `Lean.runInitAttrsForModules, `Lean.runInitAttrForMod, `Lean.runInitAttrs]),
   (.importMachinery, "ModPkgExt.lean getModulePackageByIdxRaw? is private to that file; only the initializer \
-      dispatch (runInitAttrForMod), at import before recording starts, opens it", [
+      dispatch (runInitAttrForMod) opens it, at import, where the package only names a module's native initializer", [
     `Lean.Environment.getModulePackageByIdxRaw?]),
   (.noImportedData, "raw trie implementation; its outer lookup/fold records the read", [
     `Lean.ImportedConsts.findValAux, `Lean.ImportedConsts.findEntryAux,
@@ -1478,7 +1480,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.mkMerged, `Lean.ImportedConsts.mergeModuleTreesLazy,
     `Lean.ImportedConsts.node, `Lean.ImportedConsts.ofNode]),
   (.noImportedData, "Environment.lean modifyStateImpl only applies f, as the state writers' row says. \
-      Import setup may also call this raw transformer before recording starts", [
+      Import setup also calls this raw transformer, to install imported entries and states", [
     `Lean.EnvExtension.modifyStateImpl]),
   (.noImportedData, "Environment.lean EnvExtension.setState replaces the entire state with a supplied value", [
     `Lean.EnvExtension.setState]),

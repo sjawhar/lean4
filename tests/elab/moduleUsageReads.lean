@@ -300,9 +300,12 @@ def noCoarse (j : Json) : IO Unit := do
   for key in ["readDecls", "readHeaders", "readScopes", "readInstances"] do
     checkEqual (← field trivial key) (.arr #[]) s!"trivial importer {key}"
   -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
-  -- it runs read the linter sets and the missing-docs table: no other state, so import and `writeUsage` record none.
+  -- it runs read the linter sets and the missing-docs table; loading the imports reads every module's `[init]` entries,
+  -- which pick the initializers that run (`finalizePersistentExtensions`): no other state, so import and `writeUsage`
+  -- record none.
   let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
-    `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt]
+    `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
+    `Lean.regularInitAttr]
   for row in (← rows trivial "readStates" 2) do
     require (eoiStates.any (name · == row[0]!)) s!"trivial importer reads state {row[0]!.compress}"
   let deprecatedDigest ← lookup (← rows trivialProvider "extMods" 2) #[name `Lean.deprecatedModuleExt]

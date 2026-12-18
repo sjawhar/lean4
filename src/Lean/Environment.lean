@@ -2824,7 +2824,12 @@ where
         -- Run `[init]` attributes now. We do this after `setState` so `runInitAttrs` can access
         -- `getModule(IR)Entries` but we should also do it before attempting to run user-defined
         -- extensions further down in `pExtDescrs` so they can access initialized declarations.
-        runInitAttrs env opts
+        -- `runInitAttrs` picks the initializers to run from every imported module's entries of this extension, read
+        -- unrecorded, and what they do reaches every importer: so the module records a read of all those entries, as
+        -- of this extension's whole state (imported-read recording is on, `Elab.processHeaderCore`).
+        let initEnv := if usageReadsEnabled () then
+          noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper env else env
+        runInitAttrs initEnv opts
       env ← ensureExtensionsArraySize env
       if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
         -- This branch is executed when `pExtDescrs[i]` is the extension associated with the `init` attribute, and

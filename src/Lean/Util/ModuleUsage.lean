@@ -1461,7 +1461,7 @@ provides changed. Call it after every other output, including module serializati
 and force deferred values. Its first action takes the snapshot of the recorded reads (`ReadSnapshot`), so that no read
 of its own bookkeeping reaches the usage data; `resolvedNames` and `allResolved` it reads after that bookkeeping, as
 `.resolved` must keep the writer's own lookups (see below).
-Recording starts after import initialization, before header diagnostics inspect imported data.
+Recording starts before the imports load (`Elab.processHeaderCore`): what import-time hooks read counts as read.
 Selected entries containing references set `noskip`; merely exporting an unread reference does not.
 Ordered imported headers have separate provider digests and `readHeaders` observations; ordinary
 constant folds do not acquire those observations.

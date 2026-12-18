@@ -538,8 +538,8 @@ public opaque resetCache : IO Unit
 `find?` without its record of a by-name read (`noteFound`).
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
-readers, which `import all` this file, may call it: `find?`, and `finalizeImport`, which resolves the entries of
-duplicate imported names before recording starts.
+readers, which `import all` this file, may call it: `find?`, and `finalizeImport`, whose view resolves the entries of a
+name several imported modules declare inside the lookup of that name, which records its own read.
 -/
 def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
   let path := prefixesOf n
