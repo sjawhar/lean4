@@ -47,6 +47,9 @@ def getOnlyExtensionState : MetaM ExtensionState := do
     casesTypes, funCC, extThms
   }
 
+private def onlyExtensionState (s : ExtensionState) : ExtensionState :=
+  { casesTypes := s.casesTypes, funCC := s.funCC, extThms := s.extThms }
+
 /--
 Returns the extensions used by the `lia` tactic.
 
@@ -57,6 +60,11 @@ of instantiation (e.g. `Nat.max_def`) without pulling in everything tagged `@[gr
 -/
 def getLiaExtensions : MetaM ExtensionStateArray := do
   return #[← getOnlyExtensionState, liaExt.getState (← getEnv)]
+
+/-- `getLiaExtensions`, read by key (`Extension.getStateByKey`): for the `lia` tactic's own run only, where grind's
+code is the only reader of the states. -/
+def getLiaExtensionsByKey : MetaM ExtensionStateArray := do
+  return #[onlyExtensionState (grindExt.getStateByKey (← getEnv)), liaExt.getStateByKey (← getEnv)]
 
 structure Params where
   config      : Grind.Config
@@ -81,6 +89,12 @@ def mkDefaultParams (config : Grind.Config) : MetaM Params := do
 
 def mkOnlyParams (config : Grind.Config) : MetaM Params := do
   mkParams config #[← getOnlyExtensionState]
+
+/-- `mkDefaultParams` (`only := false`) or `mkOnlyParams`, with the default `grind` attribute read by key
+(`Extension.getStateByKey`): for a `grind` run in which grind's own code is the only reader of the states. -/
+def mkParamsByKey (config : Grind.Config) (only : Bool) : MetaM Params := do
+  let s := grindExt.getStateByKey (← getEnv)
+  mkParams config #[if only then onlyExtensionState s else s]
 
 def mkMethods (evalTactic? : Option EvalTactic := none) : CoreM Methods := do
   let builtinPropagators ← builtinPropagatorsRef.get
