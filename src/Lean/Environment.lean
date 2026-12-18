@@ -2487,6 +2487,10 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
     IO (PersistentEnvExtension α β σ) := do
   let pExts ← persistentEnvExtensionsRef.get
   if pExts.any (fun ext => ext.name == descr.name) then throw (IO.userError s!"invalid environment extension, '{descr.name}' has already been used")
+  -- Both policies key a row by namespace (`extScopes`), and a row is read once per key: one extension cannot have both.
+  if usagePolicy.namespaceKeyed && usagePolicy.scoped then
+    throw (IO.userError s!"invalid environment extension '{descr.name}': its usage policy cannot be both \
+      namespace-keyed and scoped")
   let replay? := descr.replay?.map fun replay =>
     fun oldState newState newConsts s => { s with state := replay oldState.state newState.state newConsts s.state }
   let ext ← registerEnvExtension (asyncMode := descr.asyncMode) (replay? := replay?)
