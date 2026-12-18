@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Index keys (LINUX-2693 Key 2), selected by usageCutoffTreeKeys rather than all_cases. A module that reads the simp set
+# by key compiles again only when an entry one of its queries could return changed (or a name it asked about), and is
+# kept when the entries that changed are ones its queries could not return. `B` computes `v` with the simp set and
+# prints it; `Z`, which `B` imports, changes in state 1. Every case is also built from scratch and compared, and the
+# kept outputs must be byte for byte those of a clean build (`run_case`).
+
+# `A`: the functions and the simp lemma `B` uses. `Z $1`: `A`'s importer with the state-1 change. `B $1 $2 $3`: `v` is 1
+# when the tactic `$1` proves `$2`, else 2, with `$3` before it (`open`). The tactic runs in the alternative's own goal
+# (`suffices`), and `done` makes it fail there when goals remain, so `first` sees the failure: a nested `by` would run
+# after `first` and log its unsolved goals instead.
+tk_a() {
+  cat > T/A.lean <<'EOF'
+def myF (n : Nat) : Nat := n
+def myG (n : Nat) : Nat := n
+def myQ (n : Nat) : Nat := n
+def myH (n : Nat) : Nat := n
+def myK (a _b : Nat) : Nat := a
+abbrev myAl (n : Nat) : Nat := myF n
+structure P where
+  x : Nat
+@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl
+theorem myH_eq2 (n : Nat) : myH n = n := rfl
+EOF
+}
+tk_z() { printf 'import T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
+tk_b() {
+  printf 'import T.A\nimport T.Z\n%s\ndef v : Nat := by\n  first | (suffices _h : %s from 1; (%s); done) | exact 2\n#eval v\n' \
+    "${3:-}" "$2" "$1" > T/B.lean
+}
+tk_files() { rd_package; tk_a; tk_z "${3:-}"; tk_b "$1" "$2"; }
+
+# A new simp lemma that B's query `myF (myG 3)` returns, of higher priority, rewrites to `myQ 3`: B compiles again and
+# no longer closes its goal (`tk_simp_hit`). A new structure (`mk.injEq`, `mk.sizeOf_spec`, a `SizeOf` instance) or a
+# simp lemma about a constant B never queries: B is kept (`tk_struct_other`, `tk_simp_other`); on the port, which
+# records a read of the whole simp set, B compiles again.
+tk_simp_hit_s0() { tk_files simp 'myF (myG 3) = 3'; }
+tk_simp_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
+tk_simp_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_simp_other_s0() { tk_files simp 'myF (myG 3) = 3'; }
+tk_simp_other_s1() { tk_z $'def zNew (n : Nat) : Nat := n\n@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl'; }
+tk_simp_other_c_check() { rd_kept && rd_message 1; }
+tk_struct_other_s0() { tk_files simp 'myF (myG 3) = 3'; }
+tk_struct_other_s1() { tk_z $'structure NewS where\n  a : Nat\n  b : Nat'; }
+tk_struct_other_c_check() { rd_kept && rd_message 1; }
+
+# Review findings on 5036f1f2 (UsageCutoff.TreeKeys.TreeKeysReview1), each a B the first version kept stale.
+# A reader that looks at a field of the simp set itself reads it whole (`tk_simp_direct`, finding 1).
+tk_simp_direct_s0() {
+  tk_files simp 'myF (myG 3) = 3'
+  sed -i '1i import Lean' T/B.lean
+  printf 'theorem myQ_eq2 (n : Nat) : myQ n = n := rfl\n' >> T/A.lean
+  cat >> T/B.lean <<'EOF'
+open Lean Meta in
+#eval show CoreM Unit from do
+  logInfo m!"lemma {(← getSimpTheorems).lemmaNames.toList.any (·.key == `myQ_eq2)}"
+EOF
+}
+tk_simp_direct_s1() { tk_z 'attribute [simp] myQ_eq2'; }
+tk_simp_direct_c_check() { rd_compiled && rd_message 'lemma false' 0 && rd_message 'lemma true'; }
+# A converse orientation that an import adds erases B's own local entry, which B indexes under other keys (`left`
+# where the import has `L`): B's rewrite asked whether it is erased (`tk_simp_local_erase`, finding 2).
+tk_local_erase_a() {
+  tk_a
+  printf 'opaque left : Nat → Nat\nopaque right : Nat → Nat\ndef L (n : Nat) : Nat := left n\n' >> T/A.lean
+  printf 'def R (n : Nat) : Nat := right n\n@[simp] axiom h (n : Nat) : L n = R n\n' >> T/A.lean
+}
+tk_simp_local_erase_s0() {
+  rd_package; tk_local_erase_a; tk_z ''
+  tk_b simp 'left 0 = right 0' \
+    $'set_option allowUnsafeReducibility true\nattribute [local reducible] L R\nattribute [local simp] h'
+}
+tk_simp_local_erase_s1() { tk_z 'attribute [simp ←] h'; }
+tk_simp_local_erase_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+# A scoped simp lemma in a namespace whose name was one of the first version's recorder markers (finding 3).
+tk_scope_marker_s0() { rd_package; tk_a; tk_z $'namespace _treeKeyed\ndef nDummy : Nat := 0\nend _treeKeyed'
+  tk_b simp 'myQ 3 = 3' 'open _treeKeyed'; }
+tk_scope_marker_s1() {
+  tk_z $'namespace _treeKeyed\ndef nDummy : Nat := 0\n@[scoped simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl\nend _treeKeyed'
+}
+tk_scope_marker_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+# A lemma B's query `myK (myG 1) 5` cannot return, `myK _ 9`, gives the retrieval a star branch to walk, which changes
+# its work and so its heartbeats: B compiles again (`tk_simp_shape`, finding 5).
+tk_simp_shape_s0() {
+  tk_files simp 'myK (myG 1) 5 = 1'
+  printf '@[simp] theorem myK_c : myK (myG 1) 7 = myG 1 := rfl\n' >> T/A.lean
+}
+tk_simp_shape_s1() { tk_z '@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl'; }
+tk_simp_shape_c_check() { rd_built && rd_message 2; }
+
+# Ledger entry 11 (a known gap, shared with the port): B's `simp [myH_eq2]` inserts under the root `myH`, which no query
+# of B's reaches. Z adding `@[simp] myH_eq` there keeps B (`tk_simp_insert_other`), although the insertion then
+# allocates a little differently (`hbins/hbins.sh` measures by how much); its control, a lemma B's query returns,
+# compiles B again (`tk_simp_insert_hit`).
+tk_simp_insert_other_s0() { tk_files 'simp [myH_eq2]' 'myF (myG 3) = 3'; }
+tk_simp_insert_other_s1() { tk_z '@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'; }
+tk_simp_insert_other_c_check() { rd_kept && rd_message 1; }
+tk_simp_insert_hit_s0() { tk_files 'simp [myH_eq2]' 'myF (myG 3) = 3'; }
+tk_simp_insert_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
+tk_simp_insert_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+
+# The same lemma under a constant B queries at the root but not at the first argument: `myF 0` against `myF (myG 3)`.
+# The strict query sees `myG` there, not the literal, so it cannot return the lemma; but the lemma gives `myF`'s node a
+# second child, which changes the walk, so B compiles again with the same result (`tk_simp_lit`). With
+# `index := false` simp reads the root's whole bucket, so B compiles again (`tk_simp_noindex`).
+tk_simp_lit_s0() { tk_files simp 'myF (myG 3) = 3'; }
+tk_simp_lit_s1() { tk_z '@[simp] theorem myF_zero : myF 0 = 0 := rfl'; }
+tk_simp_lit_c_check() { rd_built && rd_message 1; }
+tk_simp_noindex_s0() { tk_files 'simp (config := { index := false })' 'myF (myG 3) = 3'; }
+tk_simp_noindex_s1() { tk_simp_lit_s1; }
+tk_simp_noindex_c_check() { rd_built && rd_message 1; }
+
+# Priority alone: `Z`'s lemma rewrites to `myQ n` at low priority, below `A`'s, and B closes its goal; state 1 raises
+# it above `A`'s (`tk_simp_prio`).
+tk_simp_prio_s0() {
+  tk_files simp 'myF (myG 3) = 3' '@[simp low] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'
+}
+tk_simp_prio_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
+tk_simp_prio_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+
+# Reverse orientation: `Z` gives `A`'s `fh` the attribute `simp ←`, which erases the forward lemma (`tk_simp_rev`), and
+# the reverse (`tk_simp_unrev`). B closes `myF 3 = 3` with `fh` and `myH`'s unfolding.
+tk_rev_a() { tk_a; printf '@[simp] theorem fh (n : Nat) : myF n = myH n := rfl\n' >> T/A.lean; }
+tk_simp_rev_s0() { rd_package; tk_rev_a; tk_z ''; tk_b 'simp [myH]' 'myF 3 = 3'; }
+tk_simp_rev_s1() { tk_z 'attribute [simp ←] fh'; }
+tk_simp_rev_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_simp_unrev_s0() { rd_package; tk_rev_a; tk_z 'attribute [simp ←] fh'; tk_b 'simp [myH]' 'myF 3 = 3'; }
+tk_simp_unrev_s1() { tk_z ''; }
+tk_simp_unrev_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+
+# An empty bucket gains a deep match: no simp lemma has root `myQ` in state 0, so B's query of `myQ (myG (myF 3))`
+# reached no position below the root (`tk_simp_deep`).
+tk_simp_deep_s0() { tk_files simp 'myQ (myG (myF 3)) = 3'; }
+tk_simp_deep_s1() { tk_z '@[simp] theorem myQ_deep (n : Nat) : myQ (myG (myF n)) = n := rfl'; }
+tk_simp_deep_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+
+# The query's keys are the retrieval's, after reducible unfolding: B's `myAl 3` is queried as `myF 3`
+# (`tk_simp_alias`). Eta: B's `fun x => myF x` is queried as `myF`, and simp also queries the application inside it; a
+# new lemma about `myF` reruns B (`tk_simp_eta`). A projection: B's `p.x` is
+# queried as the projection of `P` (`tk_simp_proj`).
+tk_simp_alias_s0() { tk_files simp 'myAl 3 = 3'; }
+tk_simp_alias_s1() { tk_z '@[simp] theorem myF_eq (n : Nat) : myF n = n := rfl'; }
+tk_simp_alias_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_simp_eta_s0() { tk_files simp '(fun x => myF x) = myG'; }
+tk_simp_eta_s1() { tk_z '@[simp] theorem myF_eq : myF = myG := rfl'; }
+tk_simp_eta_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_simp_proj_s0() { tk_files 'intro p; simp' '∀ p : P, p.x = 7'; }
+tk_simp_proj_s1() { tk_z '@[simp] axiom px_seven (p : P) : p.x = 7'; }
+tk_simp_proj_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+
+# A lemma for a partial application: B's `myK 1 2` is an over-application of `myK 1`, which `getMatchWithExtra` tries
+# only if the root bucket of `myK` with one argument is not empty (`tk_simp_prefix`).
+tk_simp_prefix_s0() { tk_files simp 'myK 1 2 = 1'; }
+tk_simp_prefix_s1() { tk_z '@[simp] theorem myK_one (a : Nat) : myK a = fun _ => a := rfl'; }
+tk_simp_prefix_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+
+# Scoped simp lemmas: `Z` adds one in namespace `N`, which B opens (`tk_scope_active`, a namespace with no scoped simp
+# entry in state 0) or does not open (`tk_scope_inactive`).
+tk_scope_z() { tk_z $'namespace N\ndef nDummy : Nat := 0\n'"$1"$'\nend N'; }
+tk_scope_active_s0() { rd_package; tk_a; tk_scope_z ''; tk_b simp 'myQ 3 = 3' 'open N'; }
+tk_scope_active_s1() { tk_scope_z '@[scoped simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; }
+tk_scope_active_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_scope_inactive_s0() { rd_package; tk_a; tk_scope_z ''; tk_b simp 'myF (myG 3) = 3'; }
+tk_scope_inactive_s1() { tk_scope_active_s1; }
+tk_scope_inactive_c_check() { rd_kept && rd_message 1; }
+
+# A definition marked `@[simp]` unfolds by its equations (`tk_simp_unfold`); a theorem used by `dsimp` stops being
+# rfl (`tk_simp_rfl`).
+tk_simp_unfold_s0() { tk_files simp 'myQ 3 = 3'; }
+tk_simp_unfold_s1() { tk_z 'attribute [simp] myQ'; }
+tk_simp_unfold_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_simp_rfl_s0() { tk_files dsimp 'myQ 3 = 3' '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; }
+tk_simp_rfl_s1() { tk_z '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := (Eq.refl n).trans (Eq.refl n)'; }
+tk_simp_rfl_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+
+# A simproc that declines in state 0 and rewrites in state 1, with the same keys: B tried it both times
+# (`tk_simproc_code`). The port records the simproc set's entries, which do not change, so it keeps a stale B.
+tk_simproc_z() {
+  printf 'import T.A\nimport Lean\nopen Lean Meta Simp\ndef z0 : Nat := 0\nsimproc myDecl (myQ _) := fun e => do\n  %s\n' \
+    "$1" > T/Z.lean
+}
+tk_simproc_code_s0() { rd_package; tk_a; tk_simproc_z 'return .continue'; tk_b simp 'myQ 3 = 3'; }
+tk_simproc_code_s1() {
+  tk_simproc_z $'let_expr myQ n ← e | return .continue\n  return .visit { expr := n }'
+}
+tk_simproc_code_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+
+# A reader that lists the simp set gets it from `getSimpTheorems`, a whole read: B compiles again for an entry no query
+# of it returns (`tk_simp_listed`).
+tk_simp_listed_s0() {
+  tk_files simp 'myF (myG 3) = 3'
+  sed -i '1i import Lean' T/B.lean
+  cat >> T/B.lean <<'EOF'
+open Lean in
+#eval show CoreM Unit from do
+  let n := (← Meta.getSimpTheorems).post.size
+  logInfo m!"listed {decide (n > 0)}"
+EOF
+}
+tk_simp_listed_s1() { tk_simp_other_s1; }
+tk_simp_listed_c_check() { rd_built && rd_message 1 && rd_message 'listed true'; }

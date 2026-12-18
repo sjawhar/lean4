@@ -71,7 +71,7 @@ private def evalSimpaCore (useReducible : Bool) : Tactic := fun stx => do
         `(tactic| simp?! $cfg:optConfig $(disch)? $[only%$only]? $[[$args,*]]? $[$loc]?)
     let stx ← `(tactic| simp $cfg:optConfig $(disch)? $[only%$only]? $[[$args,*]]?)
     let stats ← do
-      let { ctx, simprocs, dischargeWrapper, .. } ← withMainContext <| mkSimpContext stx (eraseLocal := false)
+      let { ctx, simprocs, dischargeWrapper, .. } ← withMainContext <| mkSimpContextByKey stx (eraseLocal := false)
       let ctx := if unfold.isSome then ctx.setAutoUnfold else ctx
       -- TODO: have `simpa` fail if it doesn't use `simp`.
       let ctx := ctx.setFailIfUnchanged false

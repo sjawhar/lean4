@@ -17,7 +17,12 @@ def formats : List (Nat × List String) := [
   (15, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
     "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
-    "specKeys", "specLookups", "used", "version"])]
+    "specKeys", "specLookups", "used", "version"]),
+  (16, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extTrees", "extra", "found",
+    "foundAll", "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own",
+    "ownTheorems", "provides", "providesDigest", "readDecls", "readHeaders", "readInstances", "readModules",
+    "readScopes", "readStates", "readTrees", "resolvedAll", "resolvedDigest", "specKeys", "specLookups",
+    "treeQueries", "used", "version"])]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") "def a := 1\n"
