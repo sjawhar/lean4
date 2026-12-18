@@ -8,6 +8,7 @@ prelude
 public import Lean.Meta.Basic
 public import Lean.Meta.DiscrTree.Util
 import Lean.Meta.WHNF
+import Lean.Util.UsedByChecks
 public section
 namespace Lean.Meta.DiscrTree
 /-!
@@ -65,6 +66,23 @@ def Key.arity : Key → Nat
   | .arrow      => 1
   | .proj _ _ a => 1 + a
   | _           => 0
+
+/--
+The code of `k` in the usage data's index keys (`Lean.ModuleUsage.TreeQueries`, `Lean.ModuleUsage.treeSelected`): `*`
+is `0` (`Lean.ModuleUsage.treeStar`), `.other` is `0x100` and `.arrow` `0x201`; any other key is its hash with its
+arity in the low byte (`0xff` for 255 or more), moved off those three values and off the markers from
+`0xfffffffffffffc00` up. Equal keys have equal codes; unequal keys with equal codes only make the usage data select more
+entries. It allocates nothing, so a retrieval that records its keys counts the heartbeats it counted before.
+-/
+def Key.usageCode (k : Key) : UInt64 :=
+  match k with
+  | .star => 0
+  | .other => 0x100
+  | .arrow => 0x201
+  | _ =>
+    let a := k.arity
+    let c := (k.hash &&& 0xffffffffffffff00) ||| (if a < 0xff then a.toUInt64 else 0xff)
+    if c ≤ 0x2ff || c ≥ 0xfffffffffffffc00 then c ^^^ 0x8000000000000000 else c
 
 /-- The discrimination tree ignores implicit arguments and proofs.
    We use the following auxiliary id as a "mark". -/
@@ -423,6 +441,14 @@ private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Ex
 private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
   getKeyArgs e (isMatch := true) (root := root)
 
+/-- `getMatchKeyArgs`, reporting the key it computes and the children it returns to the usage recorder
+(`noteTreeKey` with `flags`). Called, not inlined, and it returns the pair `getKeyArgs` returned: a retrieval that calls
+it in place of `getMatchKeyArgs` compiles to the stock code with another callee, so it reuses the cells the stock code
+reuses, and allocates and counts the heartbeats the stock code does. -/
+@[noinline] private def getMatchKeyArgsNoted (e : Expr) (root : Bool) (flags : UInt8) : MetaM (Key × Array Expr) := do
+  let r ← getKeyArgs e (isMatch := true) (root := root)
+  return noteTreeKey e r.1.usageCode r.2 flags r
+
 private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
   getKeyArgs e (isMatch := false) (root := root)
 
@@ -443,7 +469,7 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
     else
       let e     := todo.back!
       let todo  := todo.pop
-      let (k, args) ← getMatchKeyArgs e (root := false)
+      let (k, args) ← getMatchKeyArgsNoted e (root := false) 0
       if key == .star then
         getMatchLoop todo child result
       else
@@ -461,7 +487,7 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
       let e     := todo.back!
       let todo  := todo.pop
       let first := cs[0]! /- Recall that `Key.star` is the minimal key -/
-      let (k, args) ← getMatchKeyArgs e (root := false)
+      let (k, args) ← getMatchKeyArgsNoted e (root := false) 0
       /- We must always visit `Key.star` edges since they are wildcards.
          Thus, `todo` is not used linearly when there is `Key.star` edge
          and there is an edge for `k` and `k != Key.star`. -/
@@ -484,25 +510,27 @@ private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (resul
   | none   => return result
   | some c => getMatchLoop args c result
 
-private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
+/-- The retrieval of `getMatch`, which the usage recorder sees as one strict query rooted at `e`: each key it computes
+(`getMatchKeyArgsNoted`) until the query ends (`noteTreeEnd`). `tree` tags the query with the trie it runs on (`0`: not
+known; `t + 1`: an index's trie `t`, `Lean.ModuleUsage.TreeEntry.tree`), so the usage data tests it against that trie's
+entries only. -/
+private def getMatchCore (d : DiscrTree α) (e : Expr) (tree : UInt8) : MetaM (Key × Array α) :=
   withReducible do
     let result := getStarResult d
-    let (k, args) ← getMatchKeyArgs e (root := true)
+    let (k, args) ← getMatchKeyArgsNoted e (root := true) ((1 : UInt8) ||| (tree <<< 2))
     match k with
-    | .star  => return (k, result)
-    | _      => return (k, (← getMatchRoot d k args result))
+    | .star  => return (k, noteTreeEnd e result)
+    | _      => return (k, noteTreeEnd e (← getMatchRoot d k args result))
 
 /--
   Find values that match `e` in `d`.
 -/
 def getMatch (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
-  return (← getMatchCore d e).2
+  return (← getMatchCore d e 0).2
 
-/--
-  Similar to `getMatch`, but returns solutions that are prefixes of `e`.
-  We store the number of ignored arguments in the result.-/
-partial def getMatchWithExtra (d : DiscrTree α) (e : Expr) : MetaM (Array (α × Nat)) := do
-  let (k, result) ← getMatchCore d e
+/-- `getMatchWithExtra`, with the queries tagged with the trie they run on (`getMatchCore`). -/
+private partial def getMatchWithExtraCore (d : DiscrTree α) (e : Expr) (tree : UInt8) : MetaM (Array (α × Nat)) := do
+  let (k, result) ← getMatchCore d e tree
   let result := result.map (·, 0)
   if !e.isApp then
     return result
@@ -512,7 +540,9 @@ partial def getMatchWithExtra (d : DiscrTree α) (e : Expr) : MetaM (Array (α �
     go e.appFn! 1 result
 where
   mayMatchPrefix (k : Key) : MetaM Bool :=
+    -- The recorder passes `k` on, so `find?`'s `some` cell stays the one the stock code reuses for its result.
     let cont (k : Key) : MetaM Bool :=
+      let k := noteTreeBucket k.usageCode k
       if d.root.find? k |>.isSome then
         return true
       else
@@ -524,11 +554,23 @@ where
     | _               => return false
 
   go (e : Expr) (numExtra : Nat) (result : Array (α × Nat)) : MetaM (Array (α × Nat)) := do
-    let result := result ++ (← getMatchCore d e).2.map (., numExtra)
+    let result := result ++ (← getMatchCore d e tree).2.map (., numExtra)
     if e.isApp then
       go e.appFn! (numExtra + 1) result
     else
       return result
+
+/--
+  Similar to `getMatch`, but returns solutions that are prefixes of `e`.
+  We store the number of ignored arguments in the result.-/
+partial def getMatchWithExtra (d : DiscrTree α) (e : Expr) : MetaM (Array (α × Nat)) :=
+  getMatchWithExtraCore d e 0
+
+/-- `getMatchWithExtra` on the trie `tree` of an indexed extension (a simp set's or simproc set's `pre` trie is `0`,
+its `post` trie `1`, `Lean.ModuleUsage.TreeEntry.tree`): the usage data tests its queries against that trie's entries
+only. -/
+def getMatchWithExtraIn (d : DiscrTree α) (e : Expr) (tree : UInt8) : MetaM (Array (α × Nat)) :=
+  getMatchWithExtraCore d e (tree + 1)
 
 /--
 Return the root symbol for `e`, and the number of arguments after `reduceDT`.
@@ -576,6 +618,7 @@ def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := d
   withReducible do
     let result := getStarResult d
     let (k, numArgs) ← getMatchKeyRootFor e
+    let numArgs := noteTreeBucket k.usageCode numArgs
     match k with
     | .star  => return (result, numArgs)
     | _      => return (getAllValuesForKey d k result, numArgs)

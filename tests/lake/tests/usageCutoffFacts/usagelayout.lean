@@ -19,7 +19,10 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
-    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders
+    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
+    a.readTrees.map (fun (e, k, w, s, f) => (e, k.toNat, w, s, f)) ==
+      b.readTrees.map (fun (e, k, w, s, f) => (e, k.toNat, w, s, f)) &&
+    a.treeQueries == b.treeQueries
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -101,7 +104,15 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   let (sk, g) := g.pairs 2
   let (sl, g) := g.pairs 2
   let (um, g) := g.names 2
-  let (uc, _) := g.pairs 3
+  let (uc, g) := g.pairs 3
+  let (w1, g) := g.digest
+  let (w2, _) := g.digest
+  let entry : TreeEntry := { bucket := w1.hi, path := #[w1.hi, treeStar, w1.lo], names := #[w2.hi], digest := w2 }
+  let trees : Array TreeExport := own.map fun (n, _) => { ext := n, kind := .strict, entries := #[entry, entry] }
+  let queries : TreeQueries := {
+    strict := #[#[w1.hi, treeUnknown, w1.lo], #[w1.hi, treeTruncated]], liberal := #[w2.lo]
+    strictIn := #[#[#[w2.hi, treeStar]], #[], #[#[w1.lo]]]
+    unify := #[#[treeStar]], names := #[w2.hi, w2.lo], symbols := #[w1.lo] }
   let pair (acc : String) (nd : Name × Digest) : String :=
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
   let two (acc : String) (row : Name × Digest) : String :=
@@ -118,6 +129,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
   out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
   out := arrayJsonInto (out ++ ",\"extScopes\":") id two
+  out := arrayJsonInto (out ++ ",\"extTrees\":") trees treeExportJsonInto
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
   out := arrayJsonInto (out ++ ",\"extraDecls\":") ic two
@@ -140,12 +152,16 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"readModules\":") ic two
   out := arrayJsonInto (out ++ ",\"readScopes\":") id two
   out := arrayJsonInto (out ++ ",\"readStates\":") own pair
+  out := arrayJsonInto (out ++ ",\"readTrees\":") own fun acc (n, d) =>
+    let acc := (digestJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') n) ++ ",1,") d).push ',') d).push ','
+    (hexWordsJsonInto acc #[d.hi, d.lo]).push ']'
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
   out := arrayJsonInto (out ++ ",\"specKeys\":") sk fun acc (n, d) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') d).push ',') d).push ']'
+  out := treeQueriesJsonInto (out ++ ",\"treeQueries\":") queries
   out := arrayJsonInto (out ++ ",\"used\":") (um.zip #[uc, uc.extract 0 1]) fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   out := (out ++ ",\"version\":" ++ toString version).push '}'

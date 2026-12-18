@@ -13,6 +13,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <fcntl.h>
 #include <memory>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 #include <sys/stat.h>
 #if defined(LEAN_WINDOWS)
@@ -1490,5 +1491,320 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_scopes() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_headers->to_array();
+}
+
+/* Index keys (LINUX-2693 Key 2): the queries a reader makes of discrimination trees (`Lean.noteTreeKey`). A retrieval
+reports each key it computes with the node's address and its children's; the recorder keeps a reference to each node
+until the query ends, so an address names one node, and then writes the query's key tree in preorder, the children
+in the order the retrieval pops them (the last element of `args` first): a node whose key the retrieval never computed
+is `tree_unknown`; after `tree_known_max` known nodes, or `tree_length_max` codes, `tree_truncated` ends the query.
+Distinct queries are kept once (`Lean.ModuleUsage.TreeQueries`).
+
+A query an exception ends (an `isDefEqStuck` during instance synthesis, an interrupt) leaves its frame on its thread's
+stack. It is still a query the reader made, of the keys computed until then: the next end on the thread below it,
+the thread's exit, or the usage writer (`lean_usage_tree_queries`, through the registry of every thread's stack)
+writes it like any other, its unreached positions unknown. An event of one mode never lands in a frame of the other.
+
+Nothing here allocates a Lean object while a compile elaborates: heartbeats count small-object allocations.
+
+Bounds: a frame holds at most `tree_frame_nodes_max` nodes (later ones stay unknown, which only selects more), a stack at
+most `tree_frames_max` frames, and the process at most `tree_queries_max` distinct queries; past the last two the
+recorder overflows and the usage writer turns every read by key into a whole-state read. */
+namespace {
+constexpr uint64_t tree_unknown = 0xffffffffffffffffull;
+constexpr uint64_t tree_truncated = 0xfffffffffffffffeull;
+constexpr size_t tree_known_max = 12;
+constexpr size_t tree_length_max = 48;
+constexpr size_t tree_queries_max = 100000;
+constexpr size_t tree_frame_nodes_max = 512;
+constexpr size_t tree_frames_max = 256;
+// `Lean.noteTreeKey` flags: bit 0 root, bit 1 unification, bits 2-3 a strict root's trie tag (0 not known, `t + 1`
+// trie `t`, `Lean.Meta.DiscrTree.getMatchWithExtraIn`)
+constexpr uint8 tree_flag_root = 1;
+constexpr uint8 tree_flag_unify = 2;
+// query sets: 0 strict, not tagged; 1 unification; 2 strict on trie 0; 3 strict on trie 1
+constexpr size_t tree_sets = 4;
+struct tree_node {
+    uint64_t code;
+    std::vector<object *> children;
+};
+struct tree_frame {
+    object * root = nullptr;
+    uint8 mode = 0;  // 0 strict (`getMatch`), 1 unification (`getUnify`)
+    uint8 set = 0;   // the query set it goes to (`tree_sets`)
+    uint64_t code = 0;
+    std::vector<object *> children;
+    std::unordered_map<object *, tree_node> nodes;
+    // every node and child the frame refers to, each with one reference the frame owns
+    std::vector<object *> held;
+};
+struct tree_words_hash {
+    size_t operator()(std::vector<uint64_t> const & v) const {
+        uint64_t h = 1469598103934665603ull;
+        for (uint64_t w : v) { h ^= w; h *= 1099511628211ull; h ^= h >> 29; }
+        return static_cast<size_t>(h);
+    }
+};
+using tree_query_set = std::unordered_set<std::vector<uint64_t>, tree_words_hash>;
+// queries by set; root buckets apart. Guarded by `g_tree_mutex`; like the mutexes below, never freed, so a thread that
+// exits while the process ends never locks a destroyed mutex.
+static mutex * g_tree_mutex = new mutex();
+static tree_query_set * g_tree_queries[tree_sets] = {
+    new tree_query_set(), new tree_query_set(), new tree_query_set(), new tree_query_set() };
+static std::unordered_set<uint64_t> * g_tree_buckets = new std::unordered_set<uint64_t>();
+static atomic<bool> g_tree_overflow(false);
+struct tree_seen {
+    tree_query_set queries[tree_sets];
+    std::unordered_set<uint64_t> buckets;
+};
+MK_THREAD_LOCAL_GET_DEF(tree_seen, get_tree_seen);
+
+size_t tree_count(tree_query_set const * const * sets) {
+    size_t n = 0;
+    for (size_t i = 0; i < tree_sets; ++i) n += sets[i]->size();
+    return n;
+}
+
+// Adds query `q` to set `set`. `local`: deduplicate on this thread first (`get_tree_seen`); a thread's exit, whose
+// thread-local state may already be finalized, adds without it.
+void tree_add_query(uint8 set, std::vector<uint64_t> && q, bool local) {
+    if (set >= tree_sets || g_tree_overflow.load(memory_order_relaxed)) return;
+    if (local) {
+        tree_seen & s = get_tree_seen();
+        size_t n = 0;
+        for (size_t i = 0; i < tree_sets; ++i) n += s.queries[i].size();
+        if (n >= tree_queries_max) {
+            g_tree_overflow.store(true);
+            return;
+        }
+        if (!s.queries[set].insert(q).second) return;
+    }
+    lock_guard<mutex> lock(*g_tree_mutex);
+    if (tree_count(g_tree_queries) >= tree_queries_max) {
+        g_tree_overflow.store(true);
+        return;
+    }
+    g_tree_queries[set]->insert(std::move(q));
+}
+struct tree_writer {
+    tree_frame const & f;
+    std::vector<uint64_t> out;
+    size_t known = 0;
+    bool done = false;
+    explicit tree_writer(tree_frame const & frame) : f(frame) {}
+    void children(std::vector<object *> const & cs) {
+        for (size_t k = cs.size(); k-- > 0 && !done;) node(cs[k]);
+    }
+    void node(object * p) {
+        if (out.size() >= tree_length_max) { out.push_back(tree_truncated); done = true; return; }
+        auto it = f.nodes.find(p);
+        if (it == f.nodes.end()) { out.push_back(tree_unknown); return; }
+        if (known >= tree_known_max) { out.push_back(tree_truncated); done = true; return; }
+        out.push_back(it->second.code);
+        known++;
+        children(it->second.children);
+    }
+};
+// Records the query of `f`. Reads only addresses and codes, so another thread may do it while `f`'s is idle.
+void tree_record(tree_frame const & f, bool local) {
+    tree_writer w(f);
+    w.out.push_back(f.code);
+    w.known = 1;
+    w.children(f.children);
+    tree_add_query(f.set, std::move(w.out), local);
+}
+void tree_hold(tree_frame & f, object * o) {
+    lean_inc(o);
+    f.held.push_back(o);
+}
+std::vector<object *> tree_children(tree_frame & f, b_obj_arg args) {
+    size_t n = lean_array_size(args);
+    std::vector<object *> cs(n);
+    for (size_t i = 0; i < n; ++i) {
+        object * c = lean_array_get_core(args, i);
+        tree_hold(f, c);
+        cs[i] = c;
+    }
+    return cs;
+}
+// On the frame's own thread only: the references are that thread's to give back.
+void tree_release(tree_frame & f) {
+    for (object * o : f.held) lean_dec(o);
+    f.held.clear();
+}
+struct tree_stack {
+    mutex m;
+    std::vector<tree_frame> frames;
+};
+// Lock order: `g_tree_stacks_mutex`, then a stack's `m`, then `g_tree_mutex`.
+static mutex * g_tree_stacks_mutex = new mutex();
+static std::vector<tree_stack *> * g_tree_stacks = new std::vector<tree_stack *>();
+// A thread's stack, in the registry while the thread lives. At its exit (a thread finalizer, which may run after the
+// thread's other thread-local state is finalized: it touches none) it records the frames left on it while the stack
+// is still registered, so a snapshot (`lean_usage_tree_queries`) sees them either on the stack or recorded.
+struct tree_stack_holder {
+    tree_stack * s;
+    tree_stack_holder() : s(new tree_stack()) {
+        lock_guard<mutex> lock(*g_tree_stacks_mutex);
+        g_tree_stacks->push_back(s);
+    }
+    ~tree_stack_holder() {
+        {
+            lock_guard<mutex> lock(*g_tree_stacks_mutex);
+            {
+                lock_guard<mutex> lock2(s->m);
+                for (tree_frame const & f : s->frames) tree_record(f, false);
+            }
+            g_tree_stacks->erase(std::remove(g_tree_stacks->begin(), g_tree_stacks->end(), s), g_tree_stacks->end());
+        }
+        for (tree_frame & f : s->frames) tree_release(f);
+        delete s;
+    }
+};
+MK_THREAD_LOCAL_GET_DEF(tree_stack_holder, get_tree_stack);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b_obj_arg args, uint8 flags, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    tree_stack & st = *get_tree_stack().s;
+    lock_guard<mutex> lock(st.m);
+    auto & fs = st.frames;
+    uint8 mode = (flags & tree_flag_unify) ? 1 : 0;
+    if (flags & tree_flag_root) {
+        if (fs.size() >= tree_frames_max) {
+            g_tree_overflow.store(true);
+            return x;
+        }
+        fs.emplace_back();
+        tree_frame & f = fs.back();
+        tree_hold(f, e);
+        f.root = e;
+        f.mode = mode;
+        uint8 tag = (flags >> 2) & 3;
+        // a tag outside the tries (3) is treated as not known: such a query is tested against every trie
+        f.set = mode == 1 ? 1 : (tag == 1 ? 2 : (tag == 2 ? 3 : 0));
+        f.code = code;
+        f.children = tree_children(f, args);
+        return x;
+    }
+    if (fs.empty() || fs.back().mode != mode) return x;
+    tree_frame & f = fs.back();
+    if (f.nodes.size() >= tree_frame_nodes_max || f.nodes.find(e) != f.nodes.end()) return x;
+    tree_hold(f, e);
+    tree_node n;
+    n.code = code;
+    n.children = tree_children(f, args);
+    f.nodes.emplace(e, std::move(n));
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    tree_stack & st = *get_tree_stack().s;
+    lock_guard<mutex> lock(st.m);
+    auto & fs = st.frames;
+    // A frame above the query's own belongs to a query an exception ended: it is recorded too.
+    while (!fs.empty()) {
+        bool mine = fs.back().root == e;
+        tree_record(fs.back(), true);
+        tree_release(fs.back());
+        fs.pop_back();
+        if (mine) break;
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_bucket(uint64_t code, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    if (!get_tree_seen().buckets.insert(code).second) return x;
+    lock_guard<mutex> lock(*g_tree_mutex);
+    g_tree_buckets->insert(code);
+    return x;
+}
+// The distinct queries of kind `mode`: 0 strict, not tagged with a trie; 1 unification; 2 root buckets (one-element
+// arrays); 3 strict on trie 0; 4 strict on trie 1.
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_queries(uint8 mode) {
+    // The frames queries left on every thread's stack, which an exception ended, recorded once and kept: their
+    // references stay with their threads.
+    {
+        lock_guard<mutex> lock(*g_tree_stacks_mutex);
+        for (tree_stack * s : *g_tree_stacks) {
+            lock_guard<mutex> lock2(s->m);
+            for (tree_frame const & f : s->frames) tree_record(f, true);
+        }
+    }
+    lock_guard<mutex> lock(*g_tree_mutex);
+    std::vector<std::vector<uint64_t>> qs;
+    if (mode == 2) {
+        for (uint64_t c : *g_tree_buckets) qs.push_back({c});
+    } else {
+        size_t set = mode <= 1 ? mode : mode - 1;
+        if (set < tree_sets)
+            for (auto const & q : *g_tree_queries[set]) qs.push_back(q);
+    }
+    object * a = lean_alloc_array(qs.size(), qs.size());
+    for (size_t i = 0; i < qs.size(); ++i) {
+        object * q = lean_alloc_array(qs[i].size(), qs[i].size());
+        for (size_t k = 0; k < qs[i].size(); ++k) lean_array_set_core(q, k, lean_box_uint64(qs[i][k]));
+        lean_array_set_core(a, i, q);
+    }
+    return a;
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_tree_complete() {
+    return !g_tree_overflow.load();
+}
+
+/* The rest of what a reader observes of an indexed extension it reads by key: the extensions it read so
+(`Lean.noteTreeKeyed`), the hashes of the names it asked an index about (`Lean.noteTreeName`), of the grind symbols it
+found (`Lean.noteTreeSymbol`), and the simprocs that ran (`Lean.noteTreeSimproc`): each in a set of its own, so no
+namespace or extension name can be mistaken for one of them. */
+static resolved_set * g_tree_keyed = new resolved_set();
+// the simprocs that ran (`Lean.noteTreeSimproc`): the usage writer reads keyed simp state whole if one is not builtin
+static resolved_set * g_tree_simprocs = new resolved_set();
+static std::unordered_set<uint64_t> * g_tree_names = new std::unordered_set<uint64_t>();
+static std::unordered_set<uint64_t> * g_tree_symbols = new std::unordered_set<uint64_t>();
+namespace {
+struct tree_seen_names {
+    resolved_set keyed, simprocs;
+    std::unordered_set<uint64_t> names, symbols;
+};
+MK_THREAD_LOCAL_GET_DEF(tree_seen_names, get_tree_seen_names);
+void tree_note_hash(std::unordered_set<uint64_t> & seen, std::unordered_set<uint64_t> & all, uint64_t h) {
+    if (!seen.insert(h).second) return;
+    lock_guard<mutex> lock(g_reads_mutex);
+    all.insert(h);
+}
+object * tree_hash_array(std::unordered_set<uint64_t> const & hs) {
+    object * a = lean_alloc_array(hs.size(), hs.size());
+    size_t i = 0;
+    for (uint64_t h : hs) lean_array_set_core(a, i++, lean_box_uint64(h));
+    return a;
+}
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_single(get_tree_seen_names().keyed, *g_tree_keyed, ext);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_simproc(b_obj_arg decl, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_single(get_tree_seen_names().simprocs, *g_tree_simprocs, decl);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_name(uint64_t h, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        tree_note_hash(get_tree_seen_names().names, *g_tree_names, h);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_symbol(uint64_t h, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        tree_note_hash(get_tree_seen_names().symbols, *g_tree_symbols, h);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed(uint8 simprocs) {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return (simprocs ? g_tree_simprocs : g_tree_keyed)->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
 }
 }

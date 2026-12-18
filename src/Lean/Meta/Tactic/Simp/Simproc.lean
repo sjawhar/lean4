@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.InitAttr
 public import Lean.Meta.Tactic.Simp.Types
+import Lean.Util.UsedByChecks
+import Lean.Util.ModuleUsage.TreeRegistry
 
 public section
 
@@ -88,6 +90,7 @@ def registerBuiltinSimprocCore (declName : Name) (key : Array SimpTheoremKey) (p
     throw (IO.userError s!"Invalid builtin simproc declaration `{privateToUserName declName}`: This builtin simproc has already been declared")
   builtinSimprocDeclsRef.modify fun { keys, procs } =>
     { keys := keys.insert declName key, procs := procs.insert declName proc }
+  ModuleUsage.registerToolchainSimproc declName
 
 def registerBuiltinSimproc (declName : Name) (key : Array SimpTheoremKey) (proc : Simproc) : IO Unit := do
   registerBuiltinSimprocCore declName key (.inl proc)
@@ -117,6 +120,14 @@ builtin_initialize builtinSimprocsRef : IO.Ref Simprocs ← IO.mkRef {}
 
 /-- Builtin symbolic evaluation procedures. -/
 builtin_initialize builtinSEvalprocsRef : IO.Ref Simprocs ← IO.mkRef {}
+
+-- A plugin or an imported module that writes these tables after the toolchain's registrations are sealed (for
+-- instance replacing a builtin simproc's code through `addSimprocBuiltinAttr`) makes the usage writer read every keyed
+-- extension whole (`Lean.registerSealedRef`, `ModuleUsage.libraryObserver`).
+builtin_initialize
+  registerSealedRef builtinSimprocDeclsRef
+  registerSealedRef builtinSimprocsRef
+  registerSealedRef builtinSEvalprocsRef
 
 abbrev SimprocExtension := ScopedEnvExtension SimprocOLeanEntry SimprocEntry Simprocs
 
@@ -163,6 +174,9 @@ Implements attributes `builtin_simproc` and `builtin_sevalproc`.
 def addSimprocBuiltinAttrCore (ref : IO.Ref Simprocs) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit := do
   let some keys := (← builtinSimprocDeclsRef.get).keys[declName]? |
     throw (IO.userError s!"Invalid `[builtin_simproc]` attribute: `{privateToUserName declName}` is not a builtin simproc")
+  -- After the toolchain's registrations are sealed, this installs a plugin's or a library's code under a builtin name,
+  -- which the simp tactic runs where it reads the simp set by key (`ModuleUsage.noteLibraryObserver`).
+  ModuleUsage.noteLibraryObserver
   ref.modify fun s => s.addCore keys declName post proc
 
 def addSimprocBuiltinAttr (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit :=
@@ -221,6 +235,21 @@ def SimprocEntry.tryD (s : SimprocEntry) (numExtraArgs : Nat) (e : Expr) : SimpM
   | .inr proc => return (← proc e).addExtraArgs extraArgs
 
 /--
+Records each candidate in `cs` from position `i` that `erased` does not hold as a simproc that runs
+(`noteSimprocTried`): its code decides the step even when it declines, and may read the simp context. The candidates
+after the one that rewrites are recorded too, which only makes the usage data select more. Called once per retrieval
+(`simprocCore`, `dsimprocCore`), so their loops stay the stock code with the stock cell reuse; it allocates nothing.
+-/
+@[noinline] private partial def noteSimprocsTried (erased : @& PHashSet Name) (i : Nat)
+    (cs : Array (SimprocEntry × Nat)) : Array (SimprocEntry × Nat) :=
+  if h : i < cs.size then
+    let n := cs[i].1.declName
+    let cs := if erased.contains n then cs else noteSimprocTried n cs
+    noteSimprocsTried erased (i + 1) cs
+  else
+    cs
+
+/--
 Runs the applicable simprocs in `s` on `e`, and returns as soon as one of them rewrites `e`.
 
 We must not keep going with the remaining candidates: they were selected for `e`, and the number of
@@ -228,7 +257,8 @@ extra arguments recorded for each of them only makes sense for `e`. The simplifi
 candidates afresh when it revisits the rewritten expression.
 -/
 def simprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Expr) : SimpM Step := do
-  let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+  let candidates ← withSimpIndexConfig <| s.getMatchWithExtraIn e (if post then 1 else 0)
+  let candidates := noteSimprocsTried erased 0 candidates
   if candidates.isEmpty then
     let tag := if post then "post" else "pre"
     trace[Debug.Meta.Tactic.simp] "no {tag}-simprocs found for {e}"
@@ -248,7 +278,8 @@ def simprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Ex
 
 /-- Similar to `simprocCore`, but for `DSimproc`s. -/
 def dsimprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Expr) : SimpM DStep := do
-  let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+  let candidates ← withSimpIndexConfig <| s.getMatchWithExtraIn e (if post then 1 else 0)
+  let candidates := noteSimprocsTried erased 0 candidates
   if candidates.isEmpty then
     let tag := if post then "post" else "pre"
     trace[Debug.Meta.Tactic.simp] "no {tag}-simprocs found for {e}"
@@ -279,7 +310,7 @@ def SimprocsArray.erase (ss : SimprocsArray) (declName : Name) : SimprocsArray :
   ss.map fun s => s.erase declName
 
 def SimprocsArray.isErased (ss : SimprocsArray) (declName : Name) : Bool :=
-  ss.any fun s => s.erased.contains declName
+  noteTreeName declName (ss.any fun s => s.erased.contains declName)
 
 def simprocArrayCore (post : Bool) (ss : SimprocsArray) (e : Expr) : SimpM Step := do
   let mut found := false
@@ -338,7 +369,22 @@ def userPostDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
   unless simprocs.get (← getOptions) do return .continue
   dsimprocArrayCore (post := true) s e
 
-def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension :=
+/-- The keys of an exported simproc entry (`ModuleUsage.IndexedExtension`): the codes of its key path and its
+declaration. -/
+private unsafe def simprocEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimprocOLeanEntry) with
+  | .global s => some {
+      bucket := (s.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
+      path := s.keys.map (·.usageCode)
+      names := #[hash s.declName]
+      tree := if s.post then 1 else 0 }
+  | .scoped .. => none
+
+@[implemented_by simprocEntryKeysUnsafe]
+private opaque simprocEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
+
+def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension := do
+  ModuleUsage.registerIndexedExtension { name, kind := .strict, keys := simprocEntryKeys }
   registerScopedEnvExtension {
     name          := name
     mkInitial     :=

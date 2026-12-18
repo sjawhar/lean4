@@ -4,6 +4,7 @@
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/treekeys.sh"
 
 rm -rf work
 mkdir -p work/cut work/fresh
