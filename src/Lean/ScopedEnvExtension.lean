@@ -7,7 +7,7 @@ module
 
 prelude
 public import Lean.Attributes
-import all Lean.Environment  -- for the raw state reader of the scope-stack operations below
+import all Lean.Environment  -- for the raw state reader and writer of the scope-stack operations below
 
 public section
 
@@ -208,7 +208,8 @@ Applies a scope-stack operation `f`. `changed` must be set exactly when `f` chan
 effect (see `State.scopeChanged`), with `changedDecls` the declarations of the entries it adds or
 removes. For extensions with `Descr.tracksScopes` this is recorded like a content change: the
 generation of a generation-tracked extension is bumped, and one with `logWrites` logs
-`changedDecls`.
+`changedDecls`. `f` moves the scope stack, or adds entries through the extension's own `addEntry`, and hands no
+caller the state, so this records no read of it (`PersistentEnvExtension.modifyStateRaw`).
 -/
 private def ScopedEnvExtension.modifyScopes (ext : ScopedEnvExtension α β σ) (env : Environment)
     (changed : Bool) (f : StateStack α β σ → StateStack α β σ) (changedDecls : Array Name := #[]) :
@@ -218,7 +219,7 @@ private def ScopedEnvExtension.modifyScopes (ext : ScopedEnvExtension α β σ) 
     changedDecls.foldl Environment.logDeclChange env
   else env
   -- unlogged: logged above if the state in effect changes
-  ext.ext.modifyState (asyncMode := .local) (bumpGen := record) (log := .unlogged) env f
+  ext.ext.modifyStateRaw (asyncMode := .local) (bumpGen := record) (log := .unlogged) env f
 
 def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
   -- the new scope starts as a copy of the current state
@@ -277,7 +278,8 @@ def stateStackModify (ext : ScopedEnvExtension α β σ) (states : List (State �
     top :: bot
 
 def ScopedEnvExtension.addLocalEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) (log := ext.writeLog b) env fun s =>
+  -- adds `b` through the extension's own `addEntry` and hands no caller the state: no read to record
+  ext.ext.modifyStateRaw (asyncMode := .local) (log := ext.writeLog b) env fun s =>
     {s with stateStack := stateStackModify ext s.stateStack b}
 
 def ScopedEnvExtension.addCore (env : Environment) (ext : ScopedEnvExtension α β σ) (b : β) (kind : AttributeKind) (namespaceName : Name) : Environment :=
@@ -333,6 +335,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
   ext.modifyScopes env (changed := bs?.isSome) (changedDecls := decls) fun s =>
     { s with stateStack := top :: stack }
 
+/-- Applies `f` to the state in effect. `f` receives that state, imported entries included, so this records a read of
+the extension's imported state (`PersistentEnvExtension.modifyState`). -/
 def ScopedEnvExtension.modifyState (ext : ScopedEnvExtension α β σ) (env : Environment) (f : σ → σ) : Environment :=
   ext.ext.modifyState env fun s =>
     match s.stateStack with

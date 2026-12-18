@@ -1291,8 +1291,10 @@ static resolved_set * g_instances = new resolved_set();
 static resolved_set * g_headers = new resolved_set();
 static resolved_set * g_digested = new resolved_set();
 static atomic<bool> g_digested_ready(false);
+// The extensions whose imported state `lean_usage_note_entries` records (`Lean.usageEntriesMember`).
 static resolved_set * g_entry_extensions = new resolved_set();
-// `noteUsageState` kinds each persistent extension records, by extension index; set at registration.
+// `noteUsageState` kinds each persistent extension records, by extension index, with `Lean.usageEntriesMember`;
+// set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
 struct digested_answers {
@@ -1393,8 +1395,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
     size_t i = lean_unbox(idx);
     if (i >= g_state_policies->size()) g_state_policies->resize(i + 1, 0);
     (*g_state_policies)[i] = policy;
-    // bit 1 is `Lean.usageStateWrapper`, which also selects the extension for the all-extension-entries accessor
-    if ((policy & 1) && g_entry_extensions->insert(n)) lean_mark_mt(n);
+    // bit 8 is `Lean.usageEntriesMember`, which selects the extension for the all-extension-entries accessor
+    // (`Lean.ModuleData.entries`); the `noteUsageState` kinds are bits 1, 2 and 4
+    if ((policy & 8) && g_entry_extensions->insert(n)) lean_mark_mt(n);
     return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {

@@ -99,11 +99,14 @@ def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtensio
     (asyncDecl : Name := .anonymous) : σ :=
   ext.getState (asyncMode := asyncMode) (asyncDecl := asyncDecl) env
 
-/-- Set the current state of the given `SimplePersistentEnvExtension`. This change is *not* persisted across files. -/
+/-- Set the current state of the given `SimplePersistentEnvExtension`. This change is *not* persisted across files.
+It replaces the state, keeping only the local-entry list, so it records no read. -/
 def setState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (s : σ) : Environment :=
-  PersistentEnvExtension.modifyState ext env (fun ⟨entries, _⟩ => (entries, s))
+  PersistentEnvExtension.modifyStateRaw ext env (fun ⟨entries, _⟩ => (entries, s))
 
-/-- Modify the state of the given extension in the given environment by applying the given function. This change is *not* persisted across files. -/
+/-- Modify the state of the given extension in the given environment by applying the given function. This change is
+*not* persisted across files. `f` receives the current state, so this records a read of the extension's imported state
+(`PersistentEnvExtension.modifyState`). -/
 def modifyState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (f : σ → σ) : Environment :=
   PersistentEnvExtension.modifyState ext env (fun ⟨entries, s⟩ => (entries, f s))
 

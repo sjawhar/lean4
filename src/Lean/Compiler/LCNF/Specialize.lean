@@ -40,8 +40,10 @@ def Cache.find? (cache : Cache) (key : Expr) : Option Name :=
   (cache.current.find? key).orElse fun _ => cache.imported.get[key]?
 
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
-  -- The cache's private readers record expression keys, not whole imported state.
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false }) {
+  -- The default policy: the state holds the imported cache, and a public read of the state or of a module's entries
+  -- (`ModuleData.entries`, `getModuleEntries`) records the extension. The cache's private reader records the expression
+  -- key it looks up instead (`findSpecCache?`). The exporter returns the local entries alone.
+  registerSimplePersistentEnvExtensionWithPolicy (exportStateImports := false) {
     addEntryFn    := addEntry
     addImportedFn := fun es => {
       imported := Thunk.mk fun _ => mkStateFromImportedEntries (fun m e => m.insert e.key e.declName) {} es

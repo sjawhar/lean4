@@ -1385,16 +1385,21 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     let entries := entryIndexes[(extName, i)]?.bind fun (indices, groups) => (indices.find? n).map (groups[·]!)
     let d := entries.elim absentEntryDigest (fun es => entryDigest (keyedEntriesValue es))
     out := { out with readDecls := out.readDecls.push (extName, env.header.moduleNames[i]!, n, d) }
+  -- No module row describes the usage writer's own tables, which it fills after `ownReadDigests`; `ModuleData.entries`
+  -- does not record them, as the module data `EnvironmentHeader.moduleData` records covers them. A read of one through a
+  -- generic accessor (`getModuleEntries`, `EnvExtension.getState`) records the table alone, so it is unvouched.
+  let ownTables := #[ext.name, providesExt.name, tableExt.name, extDigestsExt.name]
   for (extName, m) in reads.modules do
     let some i := env.getModuleIdx? m | continue
     unless s.hasEntries i do continue
     let some d := importedAt? i | out := { out with complete := false }; continue
-    let digest := (d.extMods.find? (·.1 == extName)).map (·.2) |>.getD absentEntryDigest
+    let digest := if ownTables.contains extName then unvouchedDigest else
+      (d.extMods.find? (·.1 == extName)).map (·.2) |>.getD absentEntryDigest
     out := { out with readModules := out.readModules.push (extName, m, digest) }
   let stateRows := addKeyedRows imported (·.extMods) id <| reads.states.foldl (fun rows k => rows.insert k #[]) {}
   for extName in reads.states do
     out := { out with readStates := out.readStates.push (extName,
-      readClosureDigest (stateRows.getD extName #[])) }
+      if ownTables.contains extName then unvouchedDigest else readClosureDigest (stateRows.getD extName #[])) }
   let readScopes := reads.scopes
   let scopeRows := addKeyedRows imported (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
     readScopes.foldl (fun rows k => rows.insert k #[]) {}

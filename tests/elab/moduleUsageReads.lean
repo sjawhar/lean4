@@ -132,6 +132,18 @@ initialize callbackExt : PersistentEnvExtension Nat Nat Nat ← registerPersiste
   addEntryFn := (· + ·)
   exportEntriesFn := fun n => if n == 0 then #[] else #[n]
 }
+-- The callback tests' extensions: their states hold the sum of the imported entries, but their exporters return the
+-- local entries alone and record nothing, so only the callback that receives the state can record its read.
+initialize sumExt : SimplePersistentEnvExtension Nat Nat ← registerSimplePersistentEnvExtension {
+  name := `sumExt
+  addEntryFn := (· + ·)
+  addImportedFn := fun ess => ess.foldl (fun n xs => xs.foldl (· + ·) n) 0
+}
+initialize sumScopeExt : SimpleScopedEnvExtension Nat Nat ← registerSimpleScopedEnvExtension {
+  name := `sumScopeExt
+  initial := 0
+  addEntry := (· + ·)
+}
 structure Scalars where
   text : String
   byte : UInt8
@@ -247,6 +259,8 @@ run_cmd do
   modifyEnv fun env => refScopeExt.addScopedEntry env `ReferenceScope (some reference)
   modifyEnv fun env => refScopeExt.addScopedEntry env `PlainScope none
   modifyEnv fun env => callbackExt.addEntry env 13
+  modifyEnv fun env => sumExt.addEntry env 13
+  modifyEnv fun env => sumScopeExt.addEntry env 13
   let p ← makePayload
   let independent ← makePayload
   unless payloadDigests p == payloadDigests independent do
@@ -448,33 +462,54 @@ run_cmd do
       wrapperDigest s!"K6 full wrapper {label}"
     absent (← rows usage "readDecls" 4) #[name `declExt, name `A, name `f]
 
-  -- K6 also covers a public callback's input, even when B never calls a state getter.
-  let callbackDigest ← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]
-  let callbacks : List (String × String × Nat) := [
-    ("addEntry", "run_cmd modifyEnv fun env => callbackExt.addEntry env 1\n", 14),
-    ("modifyState", "run_cmd modifyEnv fun env => callbackExt.modifyState env (· + 1)\n", 14),
-    ("EnvExtension.modifyState", r##"run_cmd modifyEnv fun env =>
-  callbackExt.toEnvExtension.modifyState env fun s => { s with state := s.state + 1 }
-"##, 14),
-    ("exportedEntries", r##"run_cmd do
-  unless (callbackExt.exportedEntries (← getEnv)).private == #[13] do
+  -- K6 also covers a public callback's input, even when B never calls a state getter. `sumExt` and `sumScopeExt`
+  -- export only their local entries and record nothing on output, so each row below comes from the callback alone:
+  -- a state writer that hands a caller's callback the current state records it, as `getState` does.
+  let callbacks : List (String × Name × String × String) := [
+    ("PersistentEnvExtension.modifyState", `sumExt,
+      "run_cmd modifyEnv fun env => PersistentEnvExtension.modifyState sumExt env fun (es, s) => ((s + 1) :: es, s)\n",
+      "sumExt.getModuleEntries env i == #[14]"),
+    ("SimplePersistentEnvExtension.modifyState", `sumExt,
+      "run_cmd modifyEnv fun env => sumExt.modifyState env (· + 1)\n",
+      "sumExt.getModuleEntries env i == #[]"),
+    ("ScopedEnvExtension.modifyState", `sumScopeExt,
+      "run_cmd modifyEnv fun env => sumScopeExt.modifyState env (· + 1)\n",
+      "(sumScopeExt.ext.getModuleEntries env i).isEmpty"),
+    ("EnvExtension.modifyState", `sumExt, r##"run_cmd modifyEnv fun env =>
+  sumExt.toEnvExtension.modifyState env fun s => { s with state := ((s.state.2 + 1) :: s.state.1, s.state.2) }
+"##, "sumExt.getModuleEntries env i == #[14]"),
+    ("exportedEntries", `sumExt, r##"run_cmd do
+  unless (sumExt.exportedEntries (← getEnv)).private == #[] do
     throwError "wrong public export callback value"
-"##, 13)]
-  for (label, body, expected) in callbacks do
+"##, "sumExt.getModuleEntries env i == #[]")]
+  -- Every case runs, so that a failure names each callback whose input went unrecorded.
+  let mut unrecorded : Array String := #[]
+  for (label, ext, body, exported) in callbacks do
     let usage ← compile dir "B" <| importer body
-    checkEqual (← lookup (← rows usage "readStates" 2) #[name `callbackExt])
-      callbackDigest s!"K6 {label} callback input"
+    try
+      checkEqual (← lookup (← rows usage "readStates" 2) #[name ext])
+        (← pairDigest #[(`A, ← lookup mods #[name ext])]) s!"K6 {label} callback input"
+    catch e => unrecorded := unrecorded.push s!"K6 {label} callback input: {e}"
     let _ ← compile dir "C" s!"import B\nopen Lean\nrun_cmd do
   let env ← getEnv
   let some i := env.getModuleIdx? `B | throwError \"missing B module\"
-  unless callbackExt.getModuleEntries env i == #[{expected}] do
+  unless {exported} do
     throwError \"wrong callback result exported by B\"
 "
+  require unrecorded.isEmpty ("\n".intercalate unrecorded.toList)
+  -- `addEntry` hands the state to the registration's own `addEntryFn` alone, and a simple extension exports its local
+  -- entries, not the state: no record.
+  let added ← compile dir "B" <| importer "run_cmd modifyEnv fun env => sumExt.addEntry env 1\n"
+  absent (← rows added "readStates" 2) #[name `sumExt]
+  -- Nor do the scope-stack operations and a local entry, which hand no caller the state.
+  let scopeOps ← compile dir "B" <| importer
+    "section\nnamespace FixtureScope\nend FixtureScope\nend\nrun_cmd modifyEnv (scopeExt.addLocalEntry · 5)\n"
+  absent (← rows scopeOps "readStates" 2) #[name `scopeExt]
 
   -- No command reads callbackExt in B. Its automatic exporter still consumes imported sigma.
   let automatic ← compile dir "B" "import A\n"
   checkEqual (← lookup (← rows automatic "readStates" 2) #[name `callbackExt])
-    callbackDigest "K6 automatic export callback input"
+    (← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]) "K6 automatic export callback input"
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do

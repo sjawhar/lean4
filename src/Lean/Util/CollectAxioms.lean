@@ -188,7 +188,8 @@ importers walk its body instead. -/
 public def storeExportedAxioms (env : Environment) : Environment :=
   let s := exportedAxiomsState env
   let entries := (exportedAxiomsExt.exportEntriesFn env { s with localEntries? := none }).private
-  exportedAxiomsExt.modifyState (asyncMode := .mainOnly) env ({ · with localEntries? := some entries })
+  -- `setState`, not `modifyState`: the write hands no callback the imported entries, so it records no read of them
+  exportedAxiomsExt.setState env { s with localEntries? := some entries }
 
 /-- The entries `storeExportedAxioms` stored, sorted by name, which the `.olean` carries: an importer computes its
 axioms for a declaration that uses one of these names from them, so the usage digests cover them

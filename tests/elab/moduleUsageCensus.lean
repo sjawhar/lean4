@@ -580,8 +580,6 @@ def globals : List (Name × GlobalClass × String) := [
     "The documentation URL root (src/Lean/DocString/Links.lean:35), read to build links in messages."),
   (`Lean.usedByChecksRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
   (`Lean.usageRecordingRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
-  (`Lean.importReadMetadataRef, .recording,
-    "Private registration-time policies and typed entry-key extractors, indexed by the existing environment extension index; immutable after each extension is published (src/Lean/Environment.lean)."),
   (`Lean.specLookupsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
   (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
@@ -990,7 +988,7 @@ raw accessors, and the final snapshot follows own digests and module serializati
 namespace ModuleUsageReadInventory
 
 inductive ReadClass where
-  | crossWhole | digested | coveredOtherwise | declKeyed | scoped | module | localOnly | usageInternal
+  | crossWhole | digested | declKeyed | scoped | module | localOnly | usageInternal
   deriving BEq, Repr
 
 def userName (n : Name) : Name := (privateToUserName? n).getD n
@@ -1015,9 +1013,12 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
     `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt,
     `Lean.modPkgExt, `Lean.exportedAxiomsExt]),
-  (.coveredOtherwise, "specialization lookups are recorded per expression key", [
+  (.module, "specialization cache: its state holds the imported cache; findSpecCache? records the expression key it \
+      looks up, and a public read of the state or of module entries records the extension", [
     `Lean.Compiler.LCNF.Specialize.specCacheExt]),
-  (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input", [
+  (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input: a function of the module \
+      data EnvironmentHeader.moduleData records, so ModuleData.entries needs no record of it, and a generic read of it \
+      is unvouched (ModuleUsage.readDigests)", [
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
     `Lean.ModuleUsage.extDigestsExt]),
   (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
@@ -1122,7 +1123,7 @@ def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
     [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
   stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n
-  moduleEntries := cls != .crossWhole && cls != .coveredOtherwise && cls != .usageInternal
+  moduleEntries := cls != .crossWhole && cls != .usageInternal
 }
 
 deriving instance BEq for Lean.ImportReadPolicy
@@ -1255,6 +1256,10 @@ def rawAccessors : List (Name × String) := [
   (`Lean.EnvExtension.modifyStateRaw, "EnvExtension.modifyState without its wrapper record (kind 1), private to \
     Environment.lean; each caller gives the transformer no imported entries: a persistent extension's writers pass \
     their callback σ alone, and setState reads nothing"),
+  (`Lean.PersistentEnvExtension.modifyStateRaw, "PersistentEnvExtension.modifyState without its record of the \
+    extension's state (recordStateRead), private to Environment.lean; its callers' callbacks are no caller's code: \
+    SimplePersistentEnvExtension.setState replaces the state, ScopedEnvExtension.modifyScopes moves the scope stack \
+    and addLocalEntry adds an entry through the extension's own addEntry"),
   (`Lean.EnvExtension.getStateUnsafe, "unsafe state lookup implementing the public accessor"),
   (`Lean.EnvExtension.getStateRaw, "non-recording state lookup, private to Environment.lean"),
   (`Lean.EnvExtension.getStateRawUnsafe, "raw state lookup with async/dependency checks preserved"),
@@ -1320,7 +1325,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.EnvExtension.getStateRaw,
     `Lean.PersistentEnvExtension.getState, `Lean.PersistentEnvExtension.getStateRaw,
     `Lean.EnvExtension.getStateRawUnsafe, `Lean.PersistentEnvExtension.exportedEntriesRaw,
-    `Lean.EnvExtension.modifyState,
+    `Lean.EnvExtension.modifyState, `Lean.PersistentEnvExtension.modifyState,
+    `Lean.PersistentEnvExtension.modifyStateRaw,
     `Lean.SimplePersistentEnvExtension.getStateRaw, `Lean.ScopedEnvExtension.getStateRaw,
     `Lean.ImportedConsts.findRaw?, `Lean.ImportedConsts.findEntryCachedRaw?,
     `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
@@ -1403,13 +1409,17 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Elab.Tactic.Doc.firstTacticTokens, `Lean.Elab.Tactic.Doc.allTacticDocs,
     `Lean.getSuggestions, `Lean.getStoredSuggestions,
     `Lake.OrderedTagAttribute.getAllEntries]),
-  (.noImportedData, "a state writer's callback has the extension's next state as its only result, and no \
-      `.olean` holds that state: getState, synthesis per class and the exporter record each later \
-      observation of it (dispatch://LINUX-2693/comment/91be954b-8eec-4244-b0fc-30911fe1a0d6)", [
+  (.noImportedData, "a state writer that hands no caller's code the current state: addEntry gives it to the \
+      registration's own addEntryFn, the setStates replace it, and modifyStateCore applies the transformer of its \
+      callers; getState, synthesis per class and the exporter record each later observation of the next state \
+      (dispatch://LINUX-2693/comment/91be954b-8eec-4244-b0fc-30911fe1a0d6)", [
     `Lean.EnvExtension.modifyStateCore,
-    `Lean.PersistentEnvExtension.addEntry, `Lean.PersistentEnvExtension.modifyState,
-    `Lean.PersistentEnvExtension.setState, `Lean.SimplePersistentEnvExtension.modifyState,
-    `Lean.SimplePersistentEnvExtension.setState, `Lean.ScopedEnvExtension.modifyState]),
+    `Lean.PersistentEnvExtension.addEntry, `Lean.PersistentEnvExtension.setState,
+    `Lean.SimplePersistentEnvExtension.setState]),
+  (.recordsK6, "hands the caller's callback the current state, imported data included, which it can copy into the \
+      local entries the extension exports, so it records the extension's state through \
+      PersistentEnvExtension.modifyState (recordStateRead), as getState does", [
+    `Lean.SimplePersistentEnvExtension.modifyState, `Lean.ScopedEnvExtension.modifyState]),
   (.recordsK6, "Environment.lean:2363-2368 gives the imported state to exportEntriesFn; this is \
       public metaprogramming API, not an output-writer exemption", [
     `Lean.PersistentEnvExtension.exportedEntries]),
@@ -1489,10 +1499,12 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.TagDeclarationExtension.tag, `Lean.MapDeclarationExtension.insert]),
   (.noImportedData, "ScopedEnvExtension.lean pushScope/popScope only copy/restore the scope stack or change \
       delimiting flags; Classical.lean brackets a local instance in those scopes, and adds it through \
-      addLocalEntry, a state writer. Later consumers record the state they actually read", [
+      addLocalEntry, which applies the extension's own addEntry. Both write through \
+      PersistentEnvExtension.modifyStateRaw, handing no caller the state. Later consumers record the state they \
+      actually read", [
     `Lean.ScopedEnvExtension.pushScope, `Lean.ScopedEnvExtension.popScope,
     `Lean.ScopedEnvExtension.modifyScopes, `Lean.ScopedEnvExtension.setDelimitsLocal,
-    `Lean.Elab.Tactic.classical]),
+    `Lean.ScopedEnvExtension.addLocalEntry, `Lean.Elab.Tactic.classical]),
   (.noImportedData, "EnvExtension.lean:50-55,72-74 keeps/exports a separate list of local entries. \
       ExtraModUses.lean:26-35 ignores addEntry's imported-state input; :66-74 drops imported state", [
     `Lean.SimplePersistentEnvExtension.getEntries, `Lean.recordIndirectModUse,
@@ -1923,7 +1935,8 @@ def checkReadSites : CoreM Unit := do
   let aliasMap := aliases.foldl (fun m (n, holder) => m.insert (userName n) (userName holder))
     ({} : NameMap Name)
   let sensitiveExtensions := extensionTable.foldl (fun s (n, cls, _) =>
-    if cls == .digested || cls == .coveredOtherwise || cls == .usageInternal || n == `Lean.indirectModUseExt then
+    if cls == .digested || cls == .usageInternal || n == `Lean.indirectModUseExt ||
+        n == `Lean.Compiler.LCNF.Specialize.specCacheExt then
       s.insert ((aliasMap.find? n).getD n)
     else s) ({} : NameSet)
   let raw : NameSet := rawAccessors.foldl (fun s (n, _) => s.insert n) {}

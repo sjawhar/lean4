@@ -130,8 +130,8 @@ def noteFoundAll {α : Type u} (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundAllNative x
 
 /-- The `noteUsageState` kind of public access to a persistent extension's `EnvExtension` wrapper
-(`EnvExtension.getState`, `modifyState`). It also selects the extension for the all-extension-entries
-accessor. -/
+(`EnvExtension.getState`, `modifyState`), which hands out every module's entries: every persistent extension
+records it. -/
 def usageStateWrapper : UInt8 := 1
 
 /-- The `noteUsageState` kind of a public read of a persistent extension's state (`getState`). -/
@@ -139,6 +139,11 @@ def usageStatePublic : UInt8 := 2
 
 /-- The `noteUsageState` kind of the extension's exporter reading its state. -/
 def usageStateExporter : UInt8 := 4
+
+/-- Not a `noteUsageState` kind: the registration bit that selects a persistent extension for the
+all-extension-entries accessor (`ModuleData.entries`), set for an extension whose module arrays need a record of
+their own there (`ImportReadPolicy.moduleEntries`). -/
+def usageEntriesMember : UInt8 := 8
 
 @[never_extract, extern "lean_usage_note_decl"]
 def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x

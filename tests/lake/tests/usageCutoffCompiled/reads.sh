@@ -1730,6 +1730,142 @@ rf_pos_content_s0() { rf_pos_files; }
 rf_pos_content_s1() { rf_pos_a '' 2; }
 rf_pos_content_c_check() { rf_failed_b; }
 
+# `findModuleEntries` with a key that A does not declare. B reads A's `nsEntries` entries for `Foo`; state 1 changes
+# their value, so a fresh compile of B fails and B must compile again and fail. In `rf_nskey`, `Foo` is no declaration
+# (a namespace); in `rf_nskey_owned`, Q declares it, so a record of the entries of `Foo` in their declaring module
+# would look at Q's. Control: a new declaration in A, which leaves A's entries alone, keeps B.
+rf_nskey_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize nsEntries : SimplePersistentEnvExtension (Name × Nat) Unit ←
+  registerSimplePersistentEnvExtensionWithPolicy
+    (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      addEntryFn := fun _ _ => ()
+      addImportedFn := fun _ => ()
+    }
+EOF
+}
+rf_nskey_a() {
+  printf 'import T.Attr\n%sopen Lean\nrun_cmd modifyEnv (nsEntries.addEntry · (`Foo, %s))\n%s' "${2:-}" "$1" "${3:-}" > T/A.lean
+}
+rf_nskey_files() {
+  rd_package
+  rf_nskey_attr
+  rf_nskey_a 11 "$1"
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "no T.A"
+  unless (nsEntries.findModuleEntries env i `Foo Prod.fst).map (·.2) == #[11] do throwError "entries changed"
+EOF
+}
+rf_nskey_s0() { rf_nskey_files ''; }
+rf_nskey_s1() { rf_nskey_a 12 ''; }
+rf_nskey_c_check() { rf_failed_b; }
+rf_nskey_owned_s0() { rf_nskey_files $'import T.Q\n'; printf 'def Foo : Nat := 0\n' > T/Q.lean; }
+rf_nskey_owned_s1() { rf_nskey_a 12 $'import T.Q\n'; }
+rf_nskey_owned_c_check() { rf_failed_b; }
+rf_nskey_control_s0() { rf_nskey_files ''; }
+rf_nskey_control_s1() { rf_nskey_a 11 '' $'def unrelated : Nat := 0\n'; }
+rf_nskey_control_c_check() { rd_kept; }
+
+# `PersistentEnvExtension.modifyState` hands its callback the state that imports made: B copies the sum of the
+# imported entries of `sumExt` into its own exported entries. State 1 changes A's entry from 11 to 12, so a fresh
+# compile of B exports another entry and B must compile. Control: a new declaration in A keeps B.
+rf_modstate_attr() {
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize sumExt : SimplePersistentEnvExtension Nat Nat ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := (· + ·)
+    addImportedFn := fun ess => ess.foldl (fun s es => es.foldl (· + ·) s) 0
+  }
+EOF
+}
+rf_modstate_a() { printf 'import T.Attr\nopen Lean\nrun_cmd modifyEnv (sumExt.addEntry · %s)\n%s' "$1" "$2" > T/A.lean; }
+rf_modstate_files() {
+  rd_package
+  rf_modstate_attr
+  rf_modstate_a 11 ''
+  printf 'import T.A\nopen Lean\nrun_cmd modifyEnv fun env => PersistentEnvExtension.modifyState sumExt env fun (es, s) => (s :: es, s)\n' > T/B.lean
+}
+rf_modstate_s0() { rf_modstate_files; }
+rf_modstate_s1() { rf_modstate_a 12 ''; }
+rf_modstate_c_check() { rd_built; }
+rf_modstate_control_s0() { rf_modstate_files; }
+rf_modstate_control_s1() { rf_modstate_a 11 $'def unrelated : Nat := 0\n'; }
+rf_modstate_control_c_check() { rd_kept; }
+
+# The specialization cache's entries, which the cache's own reader (`findSpecCache?`) never hands out whole. B checks
+# that A's cache holds one entry, through `ModuleData.entries` (`rf_allentries`) or `getModuleEntries`
+# (`rf_specentries`). State 1 caches A's key a second time, so a fresh compile of B fails and B must compile again and
+# fail. Controls: B reads A's module data but not its entries, after the same edit (`rf_allentries_control`), or the
+# same entries after a new declaration in A (`rf_specentries_control`), and is kept.
+rf_spec_a() {
+  { printf 'import Lean\nrun_meta do\n'
+    for _ in $(seq "$1"); do printf '  Lean.Compiler.LCNF.Specialize.cacheSpec (Lean.mkNatLit 7) ``Nat.succ\n'; done
+    printf '%s' "$2"; } > T/A.lean
+}
+rf_spec_files() {
+  rd_package
+  rf_spec_a 1 ''
+  {
+    printf 'import T.A\nopen Lean\nrun_cmd do\n  let env ← getEnv\n'
+    printf '  let some i := env.getModuleIdx? `T.A | throwError "no T.A"\n'
+    printf '  let isSpec (n : Name) := (privateToUserName? n).getD n == `Lean.Compiler.LCNF.Specialize.specCacheExt\n'
+    printf '%s\n' "$1"
+  } > T/B.lean
+}
+rf_spec_entries='  let spec := env.header.moduleData[i.toNat]!.entries.filter (isSpec ·.1)
+  unless spec.map (·.2.size) == #[1] do throwError "specialization cache changed"'
+rf_spec_generic='  let some e := (← persistentEnvExtensionsRef.get).find? (isSpec ·.name) | throwError "no cache"
+  unless (e.getModuleEntries env i).size == 1 do throwError "specialization cache changed"'
+rf_allentries_s0() { rf_spec_files "$rf_spec_entries"; }
+rf_allentries_s1() { rf_spec_a 2 ''; }
+rf_allentries_c_check() { rf_failed_b; }
+rf_allentries_control_s0() {
+  rf_spec_files '  logInfo m!"constants: {env.header.moduleData[i.toNat]!.constNames.size} {isSpec `x}"'
+}
+rf_allentries_control_s1() { rf_spec_a 2 ''; }
+rf_allentries_control_c_check() { rd_kept; }
+rf_specentries_s0() { rf_spec_files "$rf_spec_generic"; }
+rf_specentries_s1() { rf_spec_a 2 ''; }
+rf_specentries_c_check() { rf_failed_b; }
+rf_specentries_control_s0() { rf_spec_files "$rf_spec_generic"; }
+rf_specentries_control_s1() { rf_spec_a 1 $'def unrelated : Nat := 0\n'; }
+rf_specentries_control_c_check() { rd_kept; }
+
+# A usage writer's own table, which no module row describes, read through a generic accessor: B reads how many entries
+# A's `Lean.ModuleUsage.ext` (its digests) holds. State 1 adds a declaration to A, which changes that count, so B must
+# compile. B's message does not depend on the count: a build without the cutoff writes no such table. Control: the
+# same read of A's `Lean.deprecatedModuleExt` entries, which the new declaration leaves alone, keeps B.
+rf_owntable_files() {
+  rd_package
+  printf 'def f : Nat := 1\n' > T/A.lean
+  cat > T/B.lean <<EOF
+import Lean
+import T.A
+open Lean
+run_cmd do
+  let env ← getEnv
+  let some i := env.getModuleIdx? \`T.A | throwError "no T.A"
+  let some e := (← persistentEnvExtensionsRef.get).find? (fun e => (privateToUserName? e.name).getD e.name == \`$1)
+    | throwError "no table"
+  let n := (e.getModuleEntries env i).size
+  logInfo m!"read: {decide (n + 1 > 0)}"
+EOF
+}
+rf_owntable_s0() { rf_owntable_files Lean.ModuleUsage.ext; }
+rf_owntable_s1() { printf 'def f : Nat := 1\ndef g : Nat := 2\n' > T/A.lean; }
+rf_owntable_c_check() { rd_built; }
+rf_owntable_control_s0() { rf_owntable_files Lean.deprecatedModuleExt; }
+rf_owntable_control_s1() { rf_owntable_s1; }
+rf_owntable_control_c_check() { rd_kept; }
+
 # An IO-unit initializer's attribute: A's `foo` gains `@[init]`, which B reads through `isIOUnitRegularInitFn`. B names
 # `foo` without resolving it (`` `foo ``), so only that read records it. A fresh compile of B then fails, so B must
 # compile again and fail.
