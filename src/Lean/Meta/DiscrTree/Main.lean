@@ -452,6 +452,11 @@ reuses, and allocates and counts the heartbeats the stock code does. -/
 private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
   getKeyArgs e (isMatch := false) (root := root)
 
+/-- `getUnifyKeyArgs`, reporting the key and children to the usage recorder as `getMatchKeyArgsNoted` does. -/
+@[noinline] private def getUnifyKeyArgsNoted (e : Expr) (root : Bool) (flags : UInt8) : MetaM (Key × Array Expr) := do
+  let r ← getKeyArgs e (isMatch := false) (root := root)
+  return noteTreeKey e r.1.usageCode r.2 flags r
+
 private def getStarResult (d : DiscrTree α) : Array α :=
   let result : Array α := .mkEmpty initCapacity
   match d.root.find? .star with
@@ -623,16 +628,18 @@ def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := d
     | .star  => return (result, numArgs)
     | _      => return (getAllValuesForKey d k result, numArgs)
 
+/-- Find values that may unify with `e` in `d`. The usage recorder sees one unification query rooted at `e`: each key
+the retrieval computes (`getUnifyKeyArgsNoted`) until it ends (`noteTreeEnd`). -/
 partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   withReducible do
-    let (k, args) ← getUnifyKeyArgs e (root := true)
+    let (k, args) ← getUnifyKeyArgsNoted e (root := true) 3
     match k with
-    | .star => d.root.foldlM (init := #[]) fun result k c => process k.arity #[] c result
+    | .star => return noteTreeEnd e (← d.root.foldlM (init := #[]) fun result k c => process k.arity #[] c result)
     | _ =>
       let result := getStarResult d
       match d.root.find? k with
-      | none   => return result
-      | some c => process 0 args c result
+      | none   => return noteTreeEnd e result
+      | some c => return noteTreeEnd e (← process 0 args c result)
 where
   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
     match skip, c with
@@ -652,7 +659,7 @@ where
       else
         let e     := todo.back!
         let todo  := todo.pop
-        let (k, args) ← getUnifyKeyArgs e (root := false)
+        let (k, args) ← getUnifyKeyArgsNoted e (root := false) 2
         let visitStar (result : Array α) : MetaM (Array α) :=
           let first := cs[0]!
           if first.1 == .star then

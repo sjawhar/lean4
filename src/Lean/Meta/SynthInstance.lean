@@ -205,7 +205,9 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-/-- Return globals and locals instances that may unify with `type` -/
+/-- Return globals and locals instances that may unify with `type`. The instance table is read by key
+(`noteTreeKeyed`): the unification query `getUnify` records stands for the read, so an instance it could not return
+changes nothing here. -/
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
   let localInstances ← getLocalInstances
@@ -214,7 +216,7 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
-      let env := noteUsageInstance className (← getEnv)
+      let env := noteTreeKeyed instanceExtension.ext.name (← getEnv)
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type

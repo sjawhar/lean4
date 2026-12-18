@@ -225,3 +225,48 @@ tk_grind_cases_c_check() { rd_built; }
 tk_grind_erase_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
 tk_grind_erase_s1() { tk_z 'attribute [-grind] gP_eq'; }
 tk_grind_erase_c_check() { rd_kept && rd_message 1; }
+
+# Instances (commit 3). B prints `MyC.v` at the type `$1` names, which instance synthesis decides. A new instance its
+# query `MyC Nat` unifies with reruns B: a higher-priority one (`tk_inst_hit`), one for every type
+# (`tk_inst_star`), a priority change alone (`tk_inst_prio`), and the same with the lookup made twice, the second served
+# from the cache (`tk_inst_cache`). An instance of the same class for another type keeps B (`tk_inst_other`; the port
+# reads the whole class and compiles B again), and so does `MyC (Fin 3)` for B's query `MyC (Fin n)`, `n` a variable,
+# which unification cannot return (`tk_inst_fvar`). A new default instance reruns a B that elaborates a numeral: default
+# instances stay a whole read (`tk_inst_default`).
+tk_inst_a() {
+  cat > T/A.lean <<'EOF'
+class MyC (α : Type) where
+  v : Nat
+instance : MyC Nat := ⟨1⟩
+instance (n : Nat) : MyC (Fin n) := ⟨4⟩
+class MyD (α : Type) where
+  d : α
+EOF
+}
+tk_inst_files() {
+  rd_package; tk_inst_a; tk_z "${2:-}"
+  printf 'import T.A\nimport T.Z\n%s\ndef v : Nat := %s\n#eval v\n' "${3:-}" "$1" > T/B.lean
+}
+tk_inst_hit_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_hit_s1() { tk_z 'instance (priority := high) : MyC Nat := ⟨2⟩'; }
+tk_inst_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_inst_star_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_star_s1() { tk_z 'instance (priority := high) (α : Type) : MyC α := ⟨3⟩'; }
+tk_inst_star_c_check() { rd_compiled && rd_message 1 0 && rd_message 3; }
+tk_inst_prio_s0() { tk_inst_files 'MyC.v (α := Nat)' 'instance (priority := low) zi : MyC Nat := ⟨2⟩'; }
+tk_inst_prio_s1() { tk_z 'instance (priority := high) zi : MyC Nat := ⟨2⟩'; }
+tk_inst_prio_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_inst_cache_s0() { tk_inst_files 'MyC.v (α := Nat) + MyC.v (α := Nat)'; }
+tk_inst_cache_s1() { tk_inst_hit_s1; }
+tk_inst_cache_c_check() { rd_compiled && rd_message 2 0 && rd_message 4; }
+tk_inst_other_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_other_s1() { tk_z 'instance : MyC String := ⟨5⟩'; }
+tk_inst_other_c_check() { rd_kept && rd_message 1; }
+tk_inst_fvar_s0() { tk_inst_files 'w 3' '' 'def w (n : Nat) : Nat := MyC.v (α := Fin n)'; }
+tk_inst_fvar_s1() { tk_z 'instance (priority := high) : MyC (Fin 3) := ⟨5⟩'; }
+# `MyC (Fin 3)` gives the `Fin` node a second child next to the `*` of `MyC (Fin n)`, which changes the walk: B
+# compiles again with the same result.
+tk_inst_fvar_c_check() { rd_built && rd_message 4; }
+tk_inst_default_s0() { tk_inst_files 'MyC.v (α := Nat)' '' '#eval 2 + 3'; }
+tk_inst_default_s1() { tk_z '@[default_instance] instance zd : MyD Nat := ⟨1⟩'; }
+tk_inst_default_c_check() { rd_built && rd_message 5; }
