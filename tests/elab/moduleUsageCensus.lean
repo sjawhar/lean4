@@ -1338,6 +1338,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.contains, `Lean.ImportedConsts.instGetElem?NameTrueOfInhabited,
     `Lean.ConstMap.find?, `Lean.ConstMap.find?', `Lean.ConstMap.contains,
     `Lean.Kernel.Environment.getModuleIdxFor?, `Lean.Environment.const2ModIdx,
+    `Lean.Environment.importedModuleConstNames, `Lean.Environment.importersOf, `Lean.Environment.constNamesUnder,
     `Lean.ImportedConsts.foldlM, `Lean.ImportedConsts.foldlEntriesM,
     `Lean.ImportedConsts.foldl, `Lean.ImportedConsts.fold, `Lean.ImportedConsts.foldM,
     `Lean.ImportedConsts.forM, `Lean.ImportedConsts.toList, `Lean.ImportedConsts.toArray,

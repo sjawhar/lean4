@@ -787,6 +787,22 @@ private def ownReadDigests (env : Environment) : IO OwnReadDigests := do
         (vs.push (nonScalar ci), rows)
       | _ => acc) (values, #[])
   values := vs
+  -- Each direct import `x`, once: the row of `x` under `importersOfReadKey` (`Environment.importersOf`). The row's
+  -- module carries the fact; its value is `x` itself.
+  let mut imported : NameSet := {}
+  for imp in env.header.imports do
+    unless imported.contains imp.module do
+      imported := imported.insert imp.module
+      scopeRows := scopeRows.push (Environment.importersOfReadKey, imp.module, values.size)
+      values := values.push (nonScalar imp.module)
+  -- Each prefix of the module's constants, in the enumeration of `ownHeaderDigest`: the row of the prefix under
+  -- `constNamesUnderReadKey`, the digest of the sorted names with that prefix (`Environment.constNamesUnder`).
+  let byPrefix : Std.HashMap Name (Array Name) := env.checked.get.constants.foldStage2
+    (fun (m : Std.HashMap Name (Array Name)) n _ =>
+      m.alter n.getPrefix fun | some ns => some (ns.push n) | none => some #[n]) {}
+  for (p, ns) in byPrefix do
+    scopeRows := scopeRows.push (Environment.constNamesUnderReadKey, p, values.size)
+    values := values.push (nonScalar (ns.qsort Name.quickLt))
   let entries := (Meta.instanceExtension.ext.exportedEntriesRaw env).private
   let (instances, groups) := keyedGroups entries fun
     | .global a | .scoped _ a =>
