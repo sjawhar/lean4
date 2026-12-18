@@ -167,7 +167,7 @@ edges then count again from the holder's key. `keptLinks` likewise holds, by hol
 `.task` ids that a finished record's tokens hold, since a holder in another record can still reach
 them. `holders` maps a held `.task` id to its holding tokens and their records. A link stays after
 its holder ends, because a later hold of the holder makes it count again; the readers say which
-tokens count. A check visits `joins` in the order of their ids, oldest first. `keyHolders` lists, by
+tokens count. A check visits `joins` in the order of their ids, oldest first. `keyHolders` holds, by
 the key of the holder's record, every token that has held a task: a held join counts from that key
 while it has live work, also through a token of a finished life, which no live record's links reach.
 -/
@@ -182,7 +182,7 @@ public structure Table (κ : Type u) (σ : Type v) [BEq κ] [Hashable κ] where
   nextRecord : Nat := 1
   nextJoin : Nat := 0
   index : JoinIndex κ := {}
-  keyHolders : PersistentMap κ (List Nat) := {}
+  keyHolders : PersistentMap κ (Std.TreeSet Nat) := {}
 
 /--
 The runtime subtracts `endedJoins` from its lock-free counter. It also ends the runtime life of each
@@ -225,6 +225,7 @@ def indexJoin (table : Table κ σ) (id : JoinId) (j : Join κ) : Table κ σ :=
 /-- Lists the joins that the table gained without `join`, as a decoded table's. -/
 def Table.indexed (table : Table κ σ) : Table κ σ := Id.run do
   let start := table.index.through
+  if table.nextJoin ≤ start then return table
   let mut table := table
   for i in List.range (table.nextJoin - start) do
     if let some j := table.joins[start + i]? then table := indexJoin table (start + i) j
@@ -266,6 +267,22 @@ public def complete (table : Table κ σ) (key : κ) (r : RecId) (job : List Nat
 public def fail (table : Table κ σ) (key : κ) (r : RecId) : Table κ σ :=
   release table key r
 
+/--
+Prepends each entry's value to its key's list, as one `insert` per entry in order would, with one
+`insert` per run of entries on one key.
+-/
+def prependRuns {α : Type} (m : Std.TreeMap Nat (List α) compare) :
+    List (Nat × α) → Std.TreeMap Nat (List α) compare
+  | [] => m
+  | (k, v) :: rest => go m k [v] rest
+where
+  /-- `vs` are the values of the run on `k` so far, newest first. -/
+  go (m : Std.TreeMap Nat (List α) compare) (k : Nat) (vs : List α) :
+      List (Nat × α) → Std.TreeMap Nat (List α) compare
+    | [] => m.insert k (vs ++ m.getD k [])
+    | (k', v) :: rest =>
+      if k' == k then go m k (v :: vs) rest else go (m.insert k (vs ++ m.getD k [])) k' [v] rest
+
 /-- Only the first finish of a life debits exact-scope joins; joins that can outlive it stay marked. -/
 public def finishRecord (table : Table κ σ) (r : RecId) : Update κ σ Unit := Id.run do
   let table := table.indexed
@@ -283,8 +300,7 @@ public def finishRecord (table : Table κ σ) (r : RecId) : Update κ σ Unit :=
       untasked := untasked.erase id
       if j.counted then ended := ended + 1
   -- `hold` records each link once, in a live record's links or in `keptLinks`, never in both.
-  let keptLinks := record.links.foldl (init := table.keptLinks) fun kept (holder, held) =>
-    kept.insert holder (held :: kept.getD holder [])
+  let keptLinks := prependRuns table.keptLinks record.links
   let table := {table with
     records := table.records.insert r {record with finished := true, links := []}
     live := table.live.insert record.key ((table.live.getD record.key []).filter (· != r))
@@ -298,8 +314,7 @@ Called after every finish of `r`, with that life's edges that carry a task token
 life starts with none of them, but a later hold of a token makes its edges count again.
 -/
 public def keepEdges (table : Table κ σ) (_r : RecId) (edges : List (Nat × Target κ σ)) : Table κ σ :=
-  {table with kept := edges.foldl (fun kept (token, target) =>
-    kept.insert token (target :: kept.getD token [])) table.kept}
+  {table with kept := prependRuns table.kept edges}
 
 /-- A dormant join whose owner life ended leaves the counter until a first hold resumes it. -/
 public def suspendDormant [Monad m] (joinLife : JoinId → m JoinLife) (table : Table κ σ)
@@ -368,9 +383,9 @@ public def hold (table : Table κ σ) (holder : Nat) (holderRecord : RecId) (hel
       else
         table := {table with
           records := table.records.insert holderRecord {record with links := fresh.map (holder, ·) ++ record.links}}
-      let keyed := table.keyHolders.getD record.key []
+      let keyed := table.keyHolders.getD record.key {}
       unless keyed.contains holder do
-        table := {table with keyHolders := table.keyHolders.insert record.key (holder :: keyed)}
+        table := {table with keyHolders := table.keyHolders.insert record.key (keyed.insert holder)}
   let u := resumeJoins table revived
   return {table := u.table, value := {resumed := u.value, check := !revived.isEmpty || held.any (·.2 != holderRecord)}}
 
@@ -516,8 +531,11 @@ def joinStack [Monad m] (R : Readers m κ σ) (table : Table κ σ) (j : Join κ
   let pinned := (joined.key :: ownerKey?.toList).eraseDups
   let holderKeys := holders.toList.filterMap fun r => table.records[r]?.map (·.key)
   let liveKey := fun (key : κ) => (table.live.getD key []).any (active table)
-  let rest := (holderKeys ++ j.stack).eraseDups.filter fun key => !pinned.contains key && liveKey key
-  return (pinned ++ rest, pinned)
+  let (rest, _) := (holderKeys ++ j.stack).foldl (init := (#[], ({} : Std.HashSet κ)))
+    fun (rest, seen) key =>
+      if seen.contains key || pinned.contains key || !liveKey key then (rest, seen)
+      else (rest.push key, seen.insert key)
+  return (pinned ++ rest.toList, pinned)
 
 def closingRecords (table : Table κ σ) (pinned : List κ) (key : κ) : List RecId :=
   if pinned.contains key then [] else table.live.getD key []
@@ -727,7 +745,7 @@ partial def reaches [Monad m] (R : Readers m κ σ) (table : Table κ σ) (block
       for (witness, target) in es do
         if let .key k := target then
           if (table.live.getD k []).any (active table) then
-            for holder in table.keyHolders.getD k [] do
+            for holder in table.keyHolders.getD k {} do
               if let some view ← liveToken R holder then
                 state := enqueue state node {record := view.record, token? := some holder} witness
     let (queue, _, seen) := state
@@ -765,7 +783,7 @@ partial def reach [Monad m] (R : Readers m κ σ) (table : Table κ σ) (blocked
   | .key k :: rest =>
     if out.keys.contains k then return ← reach R table blocked rest out
     let records := (table.live.getD k []).filter (active table)
-    let holders := if records.isEmpty then [] else table.keyHolders.getD k []
+    let holders := if records.isEmpty then [] else (table.keyHolders.getD k {}).toList
     reach R table blocked (records.map Reach.record ++ holders.map Reach.token ++ rest)
       {out with keys := out.keys.insert k}
   | .record r :: rest =>
