@@ -1016,6 +1016,9 @@ public structure Build where
   walkLock : Std.Mutex Unit
   /-- The kept keys that an in-build drain took out of the store. -/
   dropped : IO.Ref (PersistentHashSet BuildKey)
+  /-- The kept keys that a drain inside the build took out of the store for the units that it named (`dropUnits`), which
+  the keep puts back; none once a drain found a fallback (`dropUnreached`). -/
+  namedDrops : IO.Ref (PersistentHashSet BuildKey)
   /-- The units of `prev?` that a drain inside the build named, by index. -/
   drainNamed : IO.Ref (Std.HashSet Nat)
   /-- The cache paths of the module units of `prev?` in `keptStore`, once computed (`Kept.cacheOwnersIn`). -/
@@ -1307,13 +1310,14 @@ public def eraseStartJobs (start current : BuildStore) (keys : Array BuildKey) :
     | _, _ => (s, erased)
 
 /-- Takes the kept keys `drop` out of the build's store (`eraseStartJobs`), in the one update of the store that a fetch
-inserts its job into, and records the keys that it took out as dropped. -/
-def Build.dropKeys (b : Build) (drop : Array BuildKey) : BaseIO Unit := do
-  unless drop.isEmpty do
-    let erased ← b.storeRef.modifyGet fun s =>
-      let (s, erased) := eraseStartJobs b.start s drop
-      (erased, s)
-    b.dropped.modify fun s => erased.foldl (·.insert ·) s
+inserts its job into, records the keys that it took out as dropped, and gives them. -/
+def Build.dropKeys (b : Build) (drop : Array BuildKey) : BaseIO (Array BuildKey) := do
+  if drop.isEmpty then return #[]
+  let erased ← b.storeRef.modifyGet fun s =>
+    let (s, erased) := eraseStartJobs b.start s drop
+    (erased, s)
+  b.dropped.modify fun s => erased.foldl (·.insert ·) s
+  return erased
 
 /-- Takes out of the build's store the kept keys that it has not reached of the units `units` and of each unit above
 them, under the walk's lock (rule 6, "A write that the build itself makes"); gives the units of `units` that lost a
@@ -1340,16 +1344,20 @@ def Build.dropUnits (b : Build) (units : Array Nat) : BaseIO (Array Nat) := do
         if ← b.isReached key then reached := true else drop := drop.push key
     -- A named unit that the build had reached keeps what it reached, and the next build checks it
     if drop.size > before && seeds[i]! && !reached then lost := lost.push i
-  b.dropKeys drop
+  let erased ← b.dropKeys drop
+  b.namedDrops.modify fun s => erased.foldl (·.insert ·) s
   return lost
 
-/-- Takes every kept key that the build has not reached out of its store: a drain inside the build found a fallback. -/
+/-- Takes every kept key that the build has not reached out of its store: a drain inside the build found a fallback,
+which every later drain of the build finds too (`Watch.drain`), and which drops the kept results at the next build's
+start. -/
 def Build.dropUnreached (b : Build) : BaseIO Unit := do
   let keys := DPHashMap.foldl (fun ks k _ => ks.push k) #[] b.start
   let mut drop : Array BuildKey := #[]
   for key in keys do
     unless ← b.isReached key do drop := drop.push key
-  b.dropKeys drop
+  discard <| b.dropKeys drop
+  b.namedDrops.set {}
 
 /-- A drain of the watch `w` inside build `b`, which holds the walk's lock: takes out of the build's store the keys that
 it has not reached of each unit that the drain names and of each unit above it, or of every unit where the watch holds a
@@ -1679,7 +1687,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     return {
       fallback?, ws, storeRef, start, keptStore, prev?, named, recs := ← BuildRecs.new,
       reached := ← Shards.new 64 {}, walkLock := ← Std.Mutex.new (), dropped := ← IO.mkRef {},
-      drainNamed := ← IO.mkRef {}, moduleOwners, context := ctx, stop := r.stop,
+      namedDrops := ← IO.mkRef {}, drainNamed := ← IO.mkRef {}, moduleOwners, context := ctx, stop := r.stop,
       stopAt := ← IO.mkRef 0, stopMono := ← IO.mkRef 0, stopRequestAt := ← IO.mkRef 0,
       generation := ← r.generation.get, stopPoint := ← IO.mkRef none, holdKeep? := ← do
         let some text ← IO.getEnv "LAKE_RESIDENT_WATCH_HOLD_KEEP" | pure none
@@ -2684,7 +2692,15 @@ public def Reuse.startBackground (r : Reuse) (reset release notify : BaseIO Unit
 def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) := do
   unless ← b.keepGoing "snapshot" do return none
   let recsSnap ← b.recs.snap
-  let final ← b.storeRef.get
+  -- A drain inside the build takes the kept keys of the units that it names out of the store for the rest of the build
+  -- only: their names stay for the next build's start (`Watch.drain`), which classes those units as it does where no
+  -- drain inside the build read the event. So the keep puts back each such key that the build did not create again
+  let built ← b.storeRef.get
+  let final := (← b.namedDrops.get).fold (init := built) fun s key =>
+    if held s key then s
+    else match b.start.get? key with
+      | some job => s.insert key job
+      | none => s
   let service := (← serviceModules b.context.moduleBuildState?).foldl (fun (s : NameSet) n => s.insert n) {}
   -- One pass over the build's store, by chunk of its root's branches, on Lake's thread pool
   let roots := match final.root with
