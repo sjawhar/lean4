@@ -7,7 +7,8 @@ cases=(shape1-ab shape1-ba shape2-ab shape2-ba shape3-ab shape3-ba
        shape4-ab shape4-ba shape5-ab shape5-ba shape6-ab shape6-ba
        shape2-ba-snapshot shape3-ab-snapshot shape3-ba-snapshot
        shape4-ab-snapshot shape4-ba-snapshot shape5-ab-snapshot shape5-ba-snapshot
-       inline-ab inline-ba guardCycle acyclic mutual mutual-liveJoin finishedJoin aliasedJob)
+       inline-ab inline-ba guardCycle acyclic mutual mutual-liveJoin finishedJoin aliasedJob
+       doubleFinish-ab doubleFinish-ba)
 failed=0
 for name in "${cases[@]}"; do
   if [ "${STORE_ONCE_CASES+x}" = x ]; then

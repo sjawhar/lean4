@@ -1,8 +1,9 @@
 import Lake
 
 /-!
-LINUX-3839: six cross-request cycle shapes, snapshot hits, an inline facet, and non-cycle controls.
-The creation and body gates separate a key's reservation lifetime from its job's lifetime.
+LINUX-3839: six cross-request cycle shapes, snapshot hits, an inline facet, non-cycle controls, and
+two orders of the model's `doubleFinish` system. The creation and body gates separate a key's
+reservation lifetime from its job's lifetime.
 -/
 
 open System Lake DSL
@@ -155,6 +156,21 @@ def runNode (pkg : Package) (i : Nat) : FetchM (Job Unit) := do
     else
       waitFor creationGo 1
       return .pure ()
+  if shape == "doubleFinish" then
+    if i == 0 then
+      waitFor creationGo 0
+      dependency pkg 0 1 (awaitJob := false)
+      return ← spawn do waitFor bodyGo 0
+    else if i == 1 then
+      waitFor creationGo 1
+      return ← spawn do
+        waitFor bodyGo 1
+        dependency pkg 1 0 (awaitJob := false)
+        dependency pkg 1 2
+    else
+      return ← spawn do
+        waitFor bodyGo 2
+        dependency pkg 2 1
   error s!"unknown cycle shape: {shape}"
 
 package_data a : Unit
@@ -195,6 +211,33 @@ target run pkg : Unit := do
     discard job.await
     signal bodyGo 0
     return .pure ()
+  if shape == "doubleFinish" then
+    -- C's body joins B during B's creation. In order ab, A's creation joins B after C; in order
+    -- ba, it hits B's stored job. A's returned job keeps A's edge to B live while B's body hits A.
+    let ja ← root pkg 0
+    waitFor created 0
+    let jc ← root pkg 2
+    waitFor created 2
+    let jb ← root pkg 1
+    waitFor created 1
+    waitFor returned 2
+    signal bodyGo 2
+    letFetchStart 2
+    if reverse then
+      signal creationGo 1
+      waitFor returned 1
+      signal creationGo 0
+      waitFor returned 0
+    else
+      signal creationGo 0
+      letFetchStart 0
+      signal creationGo 1
+      waitFor returned 0
+      waitFor returned 1
+    signal bodyGo 1
+    letFetchStart 1
+    signal bodyGo 0
+    return (Job.collectArray #[ja, jb, jc]).map fun _ => ()
   let (first, second) := if reverse then (1, 0) else (0, 1)
   let jFirst ← root pkg first
   waitFor created first
