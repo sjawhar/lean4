@@ -386,6 +386,7 @@ def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CE
   let s := { s with e := insts.foldl (scopedEnc instanceEntryEnc) (reducibilityEnc s.e red |>.nat insts.size) }
   s.opt (getSpecializationArgs? env x) CEnc.nats
     |>.opt (getOutParamPositions? env x) CEnc.nats
+    |>.opt (getOutLevelParamPositions? env x) CEnc.nats
     |>.bool (hasNospecializeAttribute env x)
     |>.bool (hasWeakSpecializeAttribute env x)
     |>.bool (isMarkedMeta env x)

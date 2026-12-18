@@ -1634,6 +1634,34 @@ rf_found_reached_s0() {
 rf_found_reached_s1() { rf_found_a right left; printf 'theorem user : Nat → True := observed\n' >> T/A.lean; }
 rf_found_reached_c_check() { rf_failed_b; }
 
+# A class's universe output parameters (`@[univ_out_params]`): B reads those of A's class `C`. State 1 changes them; a
+# fresh compile of B fails, so B must compile again and fail. (B's `run_meta` makes A a module whose machinery it used,
+# so no change to A can keep B: the case has no kept control.)
+rf_outlevel_a() {
+  cat > T/A.lean <<EOF
+@[univ_out_params $1]
+class C.{u, v} : Type where
+  dummy : ∀ (_ : Sort u) (_ : Sort v), True := fun _ _ => trivial
+@[univ_out_params $2]
+class D.{u, v} : Type where
+  dummy : ∀ (_ : Sort u) (_ : Sort v), True := fun _ _ => trivial
+EOF
+}
+rf_outlevel_files() {
+  rd_package
+  rf_outlevel_a v v
+  cat > T/B.lean <<'EOF'
+import T.A
+import Lean
+open Lean
+run_meta do
+  unless Lean.getOutLevelParamPositions? (← getEnv) ``C == some #[1] do throwError "out level params changed"
+EOF
+}
+rf_outlevel_s0() { rf_outlevel_files; }
+rf_outlevel_s1() { rf_outlevel_a u v; }
+rf_outlevel_c_check() { rf_failed_b; }
+
 # A cross-module table entry written without a read of the declaration it names: B adds a unification hint for A's
 # `h` with `unificationHintExtension.add` and never looks `h` up, so only B's table record (its `.olean`) holds `h`'s
 # digest. State 1 changes `h`'s value: a fresh compile of B stores another record, so B must compile. Control: the
