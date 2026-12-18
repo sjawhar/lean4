@@ -641,7 +641,20 @@ register_builtin_option debug.moduleNameAtTimeout : Bool := {
   descr    := "include module name in deterministic timeout error messages.\nRemark: we set this option to false to increase the stability of our test suite"
 }
 
+@[extern "lean_note_heartbeat_exhausted"]
+private def noteHeartbeatExhaustedNative : BaseIO Unit := pure ()
+
+@[extern "lean_heartbeat_exhausted"]
+private def heartbeatExhaustedNative : BaseIO Bool := pure false
+
+/-- Whether a heartbeat limit was exceeded in this process, in the kernel or the elaborator, caught or not
+(`src/runtime/interrupt.cpp`). A compile after that may differ from one that stayed within the limits, so the usage
+writer marks the module `noskip` (`ModuleUsage.writeUsage`). In stage0 it is always `true`. -/
+@[inline] def heartbeatExhausted : BaseIO Bool :=
+  if Internal.isStage0 () then pure true else heartbeatExhaustedNative
+
 def throwMaxHeartbeat (moduleName : Name) (optionName : Name) (max : Nat) : CoreM Unit := do
+  unless Internal.isStage0 () do noteHeartbeatExhaustedNative
   -- unrestricted: message rendering only
   let includeModuleName := debug.moduleNameAtTimeout.get (← getOptionsUnrestricted)
   let atModuleName := if includeModuleName then s!" at `{moduleName}`" else ""

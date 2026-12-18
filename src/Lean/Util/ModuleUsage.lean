@@ -1479,7 +1479,10 @@ table without changing moduleDigest. The remaining
 K1-K8 fields compare declaration entries, module entries, namespaces, whole states and instance
 classes read. `noskip` is also set when metadata is unavailable, and for every run that loaded an
 `--incr-load` snapshot (`incrLoaded`), even one that reused no command: this process cannot
-reconstruct the reads of reused commands, and `incrLoaded` does not say whether it reused any. -/
+reconstruct the reads of reused commands, and `incrLoaded` does not say whether it reused any. It is also set when a
+heartbeat limit was exceeded in this process (`Core.heartbeatExhausted`), even where the exception was caught and the
+compile succeeded: heartbeats count allocations, so a compile of the same inputs need not reach the limit at the same
+point, and what was elaborated after a caught exhaustion is not a function of the reads recorded. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
     (incrLoaded : Bool) (path : System.FilePath) (opts : Options) : IO Unit := do
@@ -1556,7 +1559,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
-  out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone)
+  let exhausted ← Core.heartbeatExhausted
+  out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone || exhausted)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") ownExt.ownTheorems pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") provides.1 nameJsonInto).push ',') provides.2

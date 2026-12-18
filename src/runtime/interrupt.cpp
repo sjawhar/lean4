@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
+#include <atomic>
 #include <limits>
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
@@ -40,8 +41,25 @@ size_t get_max_heartbeat() { return g_max_heartbeat; }
 
 LEAN_EXPORT scope_max_heartbeat::scope_max_heartbeat(size_t max):flet<size_t>(g_max_heartbeat, max) {}
 
+// Set at every heartbeat exhaustion of this process, in the kernel (`throw_heartbeat_exception`) or the elaborator
+// (`Lean.Core.throwMaxHeartbeat`), whether or not the exception is caught. The usage writer then marks the module
+// `noskip`.
+static std::atomic<bool> g_heartbeat_exhausted(false);
+
+/* noteHeartbeatExhausted : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_note_heartbeat_exhausted() {
+    g_heartbeat_exhausted.store(true, std::memory_order_relaxed);
+    return lean_box(0);
+}
+
+/* heartbeatExhausted : BaseIO Bool */
+extern "C" LEAN_EXPORT uint8 lean_heartbeat_exhausted() {
+    return g_heartbeat_exhausted.load(std::memory_order_relaxed);
+}
+
 // separate definition to allow breakpoint in debugger
 void throw_heartbeat_exception() {
+    g_heartbeat_exhausted.store(true, std::memory_order_relaxed);
     throw heartbeat_exception();
 }
 

@@ -11,5 +11,5 @@ export CASES=${CASES:-"rf_control rf_no_usage rf_no_resolved rf_no_usekey rf_for
   rf_async_proof rf_worker_read rf_closure_order rf_closure_order_control rf_init_state rf_import_read
   rf_import_read_control rf_import_throw rf_import_throw_control rf_init_new rf_init_new_control rf_nskey
   rf_nskey_owned rf_nskey_control rf_modstate rf_modstate_control rf_allentries rf_allentries_control rf_specentries
-  rf_specentries_control rf_owntable rf_owntable_control"}
+  rf_specentries_control rf_owntable rf_owntable_control rf_hb_caught rf_hb_caught_control"}
 source ../usageCutoffCompiled/harness.sh

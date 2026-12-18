@@ -1600,6 +1600,35 @@ rf_noskip_only_control_s0() { rf_files; }
 rf_noskip_only_control_s1() { rf_add; rf_flip false; }
 rf_noskip_only_control_c_check() { rd_kept; }
 
+# A heartbeat limit exceeded during B's compile, the exception caught, and B compiling anyway: B synthesizes `ToString`
+# of 200 nested products with `synthInstance.maxHeartbeats` set to 1 around that call alone, catches the timeout and
+# checks that it did. B's `.usage` then says `noskip`, so after an edit of A that B does not read (`rf_add`, which
+# `rf_control` keeps) B must compile again. Control: the same B with a limit the synthesis stays within, which must stay
+# keepable.
+rf_hb_b() {
+  cat > T/B.lean <<EOF
+import T.A
+import Lean
+open Lean Meta
+run_meta do
+  let ty := (List.range 200).foldl (fun acc _ => mkApp2 (mkConst \`\`Prod [0, 0]) (mkConst \`\`Nat) acc) (mkConst \`\`Nat)
+  let caught ← try
+      withOptions (synthInstance.maxHeartbeats.set · $1) do
+        discard <| synthInstance (mkApp (mkConst \`\`ToString [0]) ty)
+      pure false
+    catch e => pure (((← e.toMessageData.toString).splitOn "heartbeats").length > 1)
+  unless caught == $2 do throwError "heartbeat timeout caught: {caught}"
+theorem b : f = 1 := rfl
+EOF
+}
+rf_hb_files() { rd_package; printf 'def f : Nat := 1\n' > T/A.lean; rf_hb_b "$@"; }
+rf_hb_caught_s0() { rf_hb_files 1 true; }
+rf_hb_caught_s1() { rf_add; }
+rf_hb_caught_c_check() { rd_built && rf_noskip true; }
+rf_hb_caught_control_s0() { rf_hb_files 200000 false; }
+rf_hb_caught_control_s1() { rf_add; }
+rf_hb_caught_control_c_check() { rd_kept && rf_noskip false; }
+
 # Closure loss: A stops importing Q, and B names `Q.q`, which no module of its closure then provides. A fresh build
 # fails at B; B must compile again and fail too.
 rf_closure_loss_s0() {
