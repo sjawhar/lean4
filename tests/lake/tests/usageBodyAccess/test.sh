@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# LINUX-2265's condition on LINUX-2683's row F (form F1): no reader can read a body field that F1 did not parse
+# LINUX-2265's condition on LINUX-2683's binding of a usage record: no reader can read a body field without the accessor
 # (`access.lean`, six cases).
 ./clean.sh
 mkdir work

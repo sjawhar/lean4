@@ -15,7 +15,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
     closure := default
     importedClosures := #[]
     providesDigest := default
-    deferred := .pure (.ok {
+    deferred := .kept (.pure (.ok {
       own := {}
       provides := (#[], #[])
       indirect := #[]
@@ -23,7 +23,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
       indirectIds := .mk fun _ => #[]
       kernelLows := .mk fun _ => #[]
       specKeys := #[]
-    })
+    }))
   }
   let oleanStamp : FileStamp := { (default : FileStamp) with ino := 2 }
   let f ← ImportFact.make "kept.olean" false "kept.usekey" default (some (some default, imp, true))

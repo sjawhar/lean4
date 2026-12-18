@@ -9,15 +9,17 @@ import Lean.Setup
 -- `lean --run` interprets only code whose IR it loaded: that of the rest of Lake, which the probe calls
 meta import Lake
 /-!
-A check's binding of an importee (`importUsage?`) gives the body of the record it was bound to, whatever happens to that
-record's file after the binding (LINUX-2683, row F, form F1: a binding may keep its body as the record's bytes until a
-check reads it). In each of 16 cases (the record is a standalone `.usekey`, a `.usekey` in a `.usepack`, a
-module-system `.usage`, or a module-system `.usage` in a `.usepack`; it is replaced by a valid record of other body
-values, or removed; the binding is made with `kept` or without), one `JobM` action in a production build context binds
-`A` once, replaces or removes the record with synchronous IO, checks that the file really changed, and only then reads
-the held binding's body (`bodyOf`, the one read of a body field in this file), which must be the reference:
-`fromJson?` of the record's bytes read before the change. Nothing may be logged: removing the record gives no error and
-no read warning.
+A check's binding of an importee (`importUsage?`) gives the body of the record it was bound to, or no body if that
+record changed after the binding, and never another record's body (LINUX-2683: a binding of a `.usekey` keeps the
+key's path and digest in place of its bytes). In each of 20 cases (the record is a standalone `.usekey`, a `.usekey` in
+a `.usepack`, a module-system `.usage`, or a module-system `.usage` in a `.usepack`; it is replaced by a valid record of
+other body values, removed, or, for a key, left alone; the binding is made with `kept` or without), one `JobM` action
+in a production build context outside service mode binds `A` once, replaces or removes the record with synchronous IO,
+checks that the file really changed, and only then reads the held binding's body (`bodyOf`, the one read of a body field
+in this file). A module-system `.usage` keeps its parse, so its binding gives the reference, `fromJson?` of the
+record's bytes read before the change; so does a key left alone. A key replaced or removed gives no body; with its
+first record put back, the same binding reads it again and gives the reference. Nothing may be logged: removing the
+record gives no error and no read warning.
 -/
 open Lean Lake System ModuleUsage
 
@@ -31,11 +33,11 @@ structure Body where
   indirectIds : Thunk (Array ModuleUsage.Digest)
   kernelLows : Thunk (Array UInt32)
 
-/-- The body of the binding `imp` as `UsageImport.body` gives it, the only read of a body field of a binding in this
-file. -/
-def bodyOf (imp : UsageImport) : JobM Body := do
-  let body ← imp.body
-  return {
+/-- The body of the binding `imp` as `UsageImport.body` gives it, if it gives one: the only read of a body field of a
+binding in this file. -/
+def bodyOf (imp : UsageImport) : JobM (Option Body) := do
+  let some body ← imp.body | return none
+  return some {
     own := body.own, provides := body.provides, indirect := body.indirect, specKeys := body.specKeys
     providedIds := body.providedIds, indirectIds := body.indirectIds, kernelLows := body.kernelLows
   }
@@ -109,28 +111,45 @@ def parsesAsRecord (modsys : Bool) (olean : ModuleUsage.Digest) (bytes : ByteArr
     | .ok (some key) => key.olean == olean
     | _ => false
 
+/-- What happens to the record after the binding. -/
+inductive Change
+  | replace
+  | remove
+  | untouched
+  deriving BEq
+
 /-- A case of the table: where the record is, what happens to it after the binding, and the binding's kind. -/
 structure CaseSpec where
   packed : Bool
   modsys : Bool
-  replace : Bool
+  change : Change
   kept : Bool
 
 def CaseSpec.name (c : CaseSpec) : String :=
   let source := if c.packed then "packed" else "standalone"
   let record := if c.modsys then "modsys" else "key"
-  let change := if c.replace then "replace" else "remove"
+  let change := match c.change with
+    | .replace => "replace"
+    | .remove => "remove"
+    | .untouched => "untouched"
   let kind := if c.kept then "kept" else "plain"
   s!"{source}_{record}_{change}_{kind}"
 
-/-- The 16 cases, in the table's order. -/
+/-- Whether the binding of case `c` gives the body it bound after the change: a module-system file's binding keeps its
+parse, and a key's binding reads the key again. -/
+def CaseSpec.givesBody (c : CaseSpec) : Bool :=
+  c.modsys || c.change == .untouched
+
+/-- The 20 cases, in the table's order. -/
 def cases : Array CaseSpec := Id.run do
   let mut out := #[]
   for modsys in [false, true] do
     for packed in [false, true] do
-      for replace in [true, false] do
+      let changes :=
+        if modsys then [Change.replace, Change.remove] else [Change.replace, Change.remove, Change.untouched]
+      for change in changes do
         for kept in [false, true] do
-          out := out.push { packed, modsys, replace, kept }
+          out := out.push { packed, modsys, change, kept }
   return out
 
 def logText (log : Lake.Log) : String :=
@@ -147,30 +166,42 @@ def expectNoLog (msg : String) : JobM Unit := do
 
 /--
 The case's one action. `ref` and `other` are `fromJson?` of the record and of its replacement; the record's file is
-`sidecar` (in its pack if `c.packed`), and `mutate` replaces it by `second` or removes it.
+`sidecar` (in its pack if `c.packed`), `first` its bytes, and `mutate` replaces it by `second` or removes it, and
+`restore` writes `first` back.
 -/
-def probe (c : CaseSpec) (sidecar olean : FilePath) (importArts : NameMap ImportArtifacts) (second : ByteArray)
-    (ref other : UsageImport) (mutate : IO Unit) : JobM Unit := do
-  let refBody ← bodyOf ref
-  expect (distinctBodies refBody (← bodyOf other))
+def probe (c : CaseSpec) (sidecar olean : FilePath) (importArts : NameMap ImportArtifacts) (first second : ByteArray)
+    (ref other : UsageImport) (mutate restore : IO Unit) : JobM Unit := do
+  let some refBody ← bodyOf ref | error "failed: the record's reference has no body"
+  let some otherBody ← bodyOf other | error "failed: the replacement's reference has no body"
+  expect (distinctBodies refBody otherBody)
     "the record and its replacement do not have distinct nonempty body fields"
   let hashes ← ContentHashes.new
   let some (bound, imp) ← importUsage? hashes importArts `A (kept := c.kept) | error "failed: A was not bound"
   expect (bound == olean) s!"A was bound to {bound}, not to {olean}"
   expectNoLog "the binding logged"
   mutate
-  -- the record's file really changed or is gone, and a packed record has no standalone file to fall back on
+  -- the record's file really changed, is gone or holds the first record, and a packed record has no standalone file to
+  -- fall back on
   let pack := UsagePack.packOf sidecar
   if c.packed then expect (!(← sidecar.pathExists)) "a packed record has a standalone file beside its pack"
   let now ← UsagePack.readSidecarBytes? sidecar
-  if c.replace then
-    expect (now.map (·.data) == some second.data) "the record was not replaced"
-  else
-    expect (now.isNone && !(← sidecar.pathExists) && !(← pack.pathExists)) "the record was not removed"
+  match c.change with
+  | .replace => expect (now.map (·.data) == some second.data) "the record was not replaced"
+  | .remove => expect (now.isNone && !(← sidecar.pathExists) && !(← pack.pathExists)) "the record was not removed"
+  | .untouched => expect (now.map (·.data) == some first.data) "the record changed"
   -- the first read of the held binding's body, its tables forced only now
-  let body ← bodyOf imp
+  let body? ← bodyOf imp
   expect (sameHead imp ref) "the binding's head is not the record's"
-  expect (sameBody body refBody) "the held binding's body is not the one read before the change"
+  if c.givesBody then
+    let some body := body? | error "failed: the held binding gives no body"
+    expect (sameBody body refBody) "the held binding's body is not the one read before the change"
+  else
+    expect body?.isNone "the held binding gives a body of a record that changed after the binding"
+    -- a read that gave no body kept nothing: with the first record back, the binding reads it again
+    restore
+    let some body ← bodyOf imp | error "failed: the held binding gives no body of its record put back"
+    expect (sameBody body refBody)
+      "the held binding's body of its record put back is not the one read before the change"
   expectNoLog "the change or the read of the held body logged"
 
 /-- Runs the case `c` in its own directory under `root` and its own build context of `ws`: `none` if it passes, else
@@ -191,10 +222,14 @@ def runCase (ws : Workspace) (root : FilePath) (c : CaseSpec) : IO (Option Strin
     return some "a fixture record is not one that a read of A would take"
   let sidecar := dir / (if c.modsys then "A.usage" else "A.usekey")
   let pack := UsagePack.packOf sidecar
-  if c.packed then
-    if c.modsys then UsagePack.write pack none (some first) none else UsagePack.write pack (some first) none none
-  else
-    IO.FS.writeBinFile sidecar first
+  let put (bytes : ByteArray) : IO Unit :=
+    if c.packed then
+      if c.modsys then UsagePack.write pack none (some bytes) none else UsagePack.write pack (some bytes) none none
+    else do
+      let tmp := dir / "A.replacement"
+      IO.FS.writeBinFile tmp bytes
+      IO.FS.rename tmp sidecar
+  put first
   -- a module-system file's artifacts name its `.olean.server`, which selects the `.usage` reader
   let mut arts := #[olean]
   if c.modsys then
@@ -205,24 +240,19 @@ def runCase (ws : Workspace) (root : FilePath) (c : CaseSpec) : IO (Option Strin
   let some bytes ← UsagePack.readSidecarBytes? sidecar | return some "the record does not read back"
   let .ok ref := referenceOf c.modsys bytes | return some "the record has no importer"
   let .ok other := referenceOf c.modsys second | return some "the replacement has no importer"
-  let mutate : IO Unit :=
-    if c.replace then
-      if c.packed then
-        if c.modsys then UsagePack.write pack none (some second) none else UsagePack.write pack (some second) none none
-      else do
-        let tmp := dir / "A.replacement"
-        IO.FS.writeBinFile tmp second
-        IO.FS.rename tmp sidecar
-    else
-      IO.FS.removeFile (if c.packed then pack else sidecar)
+  let mutate : IO Unit := match c.change with
+    | .replace => put second
+    | .remove => IO.FS.removeFile (if c.packed then pack else sidecar)
+    | .untouched => pure ()
   let ctx ← mkBuildContext ws {} (← mkJobQueue)
-  let action := probe c sidecar olean importArts second ref other mutate
+  let action := probe c sidecar olean importArts first second ref other mutate (put first)
   let run : BaseIO (Lake.EResult Lake.Log.Pos JobState Unit) := action.run.run'.run ctx |>.run {}
   match ← run with
   | .ok _ s => return if s.log.entries.isEmpty then none else some (logText s.log)
   | .error _ s => return some (logText s.log)
 
-/-- A minimal workspace in `dir`, loaded as Lake loads a workspace's root (`loadWorkspaceRoot`). -/
+/-- A minimal workspace in `dir`, loaded as Lake loads a workspace's root (`loadWorkspaceRoot`), outside service mode,
+where no promotion rewrites a record. -/
 def loadProbeWorkspace (dir : FilePath) : IO Workspace := do
   IO.FS.createDirAll dir
   IO.FS.writeFile (dir / "lakefile.toml") "name = \"probe\"\n"
@@ -232,7 +262,7 @@ def loadProbeWorkspace (dir : FilePath) : IO Workspace := do
   let env ← match ← (Lake.Env.compute lake lean elan?).toBaseIO with
     | .ok env => pure env
     | .error e => throw <| IO.userError s!"failed: {e}"
-  let some ws ← (loadWorkspaceRoot { lakeEnv := env, wsDir := dir }).toBaseIO
+  let some ws ← (loadWorkspaceRoot { lakeEnv := { env with remoteExec? := none }, wsDir := dir }).toBaseIO
     | throw <| IO.userError "failed: the probe workspace did not load"
   return ws
 
@@ -242,7 +272,7 @@ public def main : IO UInt32 := do
   let mut failed := 0
   for c in cases do
     match ← runCase ws root c with
-    | none => IO.println s!"samebinding: case {c.name}: the held binding gives the body read before the change"
+    | none => IO.println s!"samebinding: case {c.name}: the held binding gives the body of the record it bound or none"
     | some why =>
       IO.eprintln s!"failed: case {c.name}: {why}"
       failed := failed + 1

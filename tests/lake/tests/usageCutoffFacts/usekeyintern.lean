@@ -22,7 +22,7 @@ def refImport (j : Json) : Except String UsageImport := do
     importedClosures := (← j.getObjValAs? (Array (SidecarName × Digest)) "importedClosures").map
       fun (n, d) => (n.name, d)
     providesDigest := ← j.getObjValAs? Digest "providesDigest"
-    deferred := .pure <| .ok {
+    deferred := .kept <| .pure <| .ok {
       own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
       provides
       indirect
@@ -33,10 +33,16 @@ def refImport (j : Json) : Except String UsageImport := do
     }
   }
 
+/-- The body that `u` holds parsed (`UsageImportDeferred.kept`), as `fromJson?` gives it. -/
+def parsedBody (u : UsageImport) : Except String UsageImportBody :=
+  match u.deferred with
+  | .kept body => body.get
+  | .record .. => .error "no parsed body"
+
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
     a.providesDigest == b.providesDigest &&
-    match a.deferred.get, b.deferred.get with
+    match parsedBody a, parsedBody b with
     | .ok x, .ok y =>
       x.own.toList == y.own.toList && x.provides == y.provides && x.indirect == y.indirect && x.specKeys == y.specKeys
     | _, _ => false
@@ -170,7 +176,7 @@ public def main (args : List String) : IO UInt32 := do
   for (what, fields) in objects do
     match fromJson? (α := UsageImport) (Json.mkObj fields) with
     | .ok u =>
-      let .ok b := u.deferred.get | IO.eprintln s!"failed: the importer read from {what} has no body"; return 1
+      let .ok b := parsedBody u | IO.eprintln s!"failed: the importer read from {what} has no body"; return 1
       let ns := allNames u b
       unless shared ns do
         IO.eprintln s!"failed: equal names of {what} are not one object"

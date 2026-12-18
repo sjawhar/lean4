@@ -17,9 +17,10 @@ import Lean.ImportingFlag
 -- `lean --run` interprets only code whose IR it loaded: that of the rest of Lake, which cases 5 and 6 call
 meta import Lake
 /-!
-LINUX-2265's condition on LINUX-2683's row F (form F1): no reader can read a body field that F1 did not parse. A binding
-(`UsageImport`) holds its head and `deferred`, from which only `UsageImport.body` gives the body (`UsageImportBody`),
-in `JobM`, failing if the body did not parse. Each case below holds with F1:
+LINUX-2265's condition on LINUX-2683's binding of a usage record: no reader can read a body field without the
+accessor. A binding (`UsageImport`) holds its head and `deferred`, where it finds its body (`UsageImportDeferred`: the
+body itself, or the key's path and digest), from which only `UsageImport.body` gives the body (`UsageImportBody`), in
+`JobM`, failing if the body does not parse. Each case below holds:
 
 1. No body field elaborates on a binding: `fun (imp : Lake.UsageImport) => imp.<field>` for each field of
    `UsageImportBody`, read from the environment, which holds at least `own`, `provides`, `indirect`, `specKeys`,
@@ -32,11 +33,13 @@ in `JobM`, failing if the body did not parse. Each case below holds with F1:
    declarations under them, and those that Lean generates for `UsageImport` (its projections, constructor, recursors,
    no-confusion declarations, `noConfusionType` and `SizeOf` functions) read `UsageImport.deferred` or take a
    `UsageImport` apart. The scan prints every other one, and it finds a scratch definition in `Lake.UsageImport` that
-   reads `imp.deferred.get`, which this file adds to the same environment.
-5. A binding whose `deferred` is `UsekeySidecar.bodyOfBytes` of bytes that are not a key makes `UsageImport.body` fail
-   in `JobM` with the parse's message, and gives no body.
-6. For a valid key's bytes, the body that `UsageImport.body` gives through `SidecarKept.keep` is the body of `fromJson?`
-   of the same bytes, field by field and for each forced table.
+   returns `imp.deferred`, which this file adds to the same environment.
+5. A binding whose body is `UsekeySidecar.bodyOfBytes` of bytes that are not a key makes `UsageImport.body` fail in
+   `JobM` with the parse's message, and gives no body: whether it holds those bytes, or the path of a file of those
+   bytes with their digest.
+6. For a valid key's bytes, written to a file, the body that `UsageImport.body` gives through `SidecarKept.keep`, with
+   the key's path and digest and with its bytes, is the body of `fromJson?` of the same bytes, field by field and for
+   each forced table.
 
 Cases 1 to 4 elaborate and scan in the environment of `import Lake`, which `importModules` reads with every module's
 private part and its environment extensions, so that instances and structure instances elaborate there as in a file
@@ -44,10 +47,10 @@ that imports Lake (controls show that they do); cases 5 and 6 run in a productio
 -/
 open Lean Elab Lake System
 
-/-- The fields that a binding keeps beside `deferred` (F1's "The types"). -/
+/-- The fields that a binding keeps beside `deferred`. -/
 def headFields : Array Name := #[`moduleDigest, `closure, `importedClosures, `providesDigest]
 
-/-- The fields that leave a binding for `UsageImportBody` (F1's "The types"): a body holds at least these. -/
+/-- The fields that leave a binding for `UsageImportBody`: a body holds at least these. -/
 def bodyFieldsAtLeast : Array Name :=
   #[`own, `provides, `indirect, `specKeys, `providedIds, `indirectIds, `kernelLows]
 
@@ -133,7 +136,7 @@ def readsDeferred (idx : Nat) (ci : ConstantInfo) : Bool :=
       | .proj s i _ => declUserName s == `Lake.UsageImport && i == idx
       | _ => false).isSome
 
-/-- Whether `n` may read `deferred` (F1's "The types"): `UsageImport.body`, `UsekeySidecar.bodyOfBytes` and the
+/-- Whether `n` may read `deferred`: `UsageImport.body`, `UsekeySidecar.bodyOfBytes` and the
 declarations under them, or one that Lean generates for `UsageImport`. A declaration that only sits in the namespace
 `Lake.UsageImport` may not. -/
 def mayRead (env : Environment) (n : Name) : Bool :=
@@ -158,10 +161,10 @@ def deferredReaders (env : Environment) (idx : Nat) : Array Name :=
 /-- The scratch definition of case 4. -/
 def scratchName : Name := `Lake.UsageImport.scratchReadsDeferred
 
-/-- Adds `scratchName`, which reads `imp.deferred.get`, to the environment. -/
+/-- Adds `scratchName`, which returns `imp.deferred`, to the environment. -/
 def addScratch : TermElabM Unit := do
   let value ← instantiateMVars
-    (← Term.elabTermAndSynthesize (← parseTerm "fun (imp : Lake.UsageImport) => imp.deferred.get") none)
+    (← Term.elabTermAndSynthesize (← parseTerm "fun (imp : Lake.UsageImport) => imp.deferred") none)
   let type ← instantiateMVars (← Meta.inferType value)
   addDecl <| .defnDecl { name := scratchName, levelParams := [], type, value, hints := .opaque, safety := .safe }
 
@@ -172,7 +175,7 @@ def case4 : TermElabM (Array String) := do
   let readers := deferredReaders (← getEnv) idx
   let mut errs := #[]
   unless readers.contains scratchName do
-    errs := errs.push s!"case 4: the scan does not find {scratchName}, which reads imp.deferred.get"
+    errs := errs.push s!"case 4: the scan does not find {scratchName}, which reads imp.deferred"
   for n in readers do
     unless n == scratchName do errs := errs.push s!"case 4: {n} reads deferred"
   return errs
@@ -219,26 +222,32 @@ def badKeys : Array (String × ByteArray) := #[
     keyBytes (Json.mkObj (importerFields 0 (own? := some (.str "wrong"))))),
   ("a key of another format version", keyBytes (Json.mkObj (importerFields 0)) (version := usekeyVersion + 1))]
 
-def case5 (ws : Workspace) : IO (Array String) := do
+def case5 (ws : Workspace) (dir : FilePath) : IO (Array String) := do
   let .ok (some key) :=
       parseUsageSidecar.parse UsekeySidecar usekeyVersion (keyBytes (Json.mkObj (importerFields 1)))
     | return #["case 5: the valid key does not parse"]
   let mut errs := #[]
-  for (what, bytes) in badKeys do
+  for (what, bytes) in badKeys, i in [0:badKeys.size] do
     let msg? := match UsekeySidecar.bodyOfBytes bytes with
       | Except.ok _ => none
       | Except.error msg => some msg
     if msg?.isNone then errs := errs.push s!"case 5: UsekeySidecar.bodyOfBytes gives a body of {what}"
     let msg := msg?.getD ""
-    let imp : UsageImport := { key.importer with deferred := .mk fun _ => UsekeySidecar.bodyOfBytes bytes }
-    let read : JobM Unit := discard imp.body
-    match ← runJob ws read with
-    | .ok _ _ => errs := errs.push s!"case 5: UsageImport.body gives a body of {what}"
-    | .error _ s =>
-      let logged := s.log.entries.any fun e =>
-        e.level == .error && (msg.isEmpty || (e.message.splitOn msg).length > 1)
-      unless logged do
-        errs := errs.push s!"case 5: UsageImport.body fails on {what} without the message {msg}"
+    let path := dir / s!"bad{i}.usekey"
+    IO.FS.writeBinFile path bytes
+    let forms : Array (String × UsageImportDeferred) := #[
+      ("its bytes", .kept (.mk fun _ => UsekeySidecar.bodyOfBytes bytes)),
+      ("its path and digest", .record path (ModuleUsage.Digest.ofBytes bytes) (← Std.Mutex.new none))]
+    for (form, deferred) in forms do
+      let imp : UsageImport := { key.importer with deferred }
+      let read : JobM Unit := discard imp.body
+      match ← runJob ws read with
+      | .ok _ _ => errs := errs.push s!"case 5: UsageImport.body of {form} gives a body of {what}"
+      | .error _ s =>
+        let logged := s.log.entries.any fun e =>
+          e.level == .error && (msg.isEmpty || (e.message.splitOn msg).length > 1)
+        unless logged do
+          errs := errs.push s!"case 5: UsageImport.body of {form} fails on {what} without the message {msg}"
   return errs
 
 /-- Whether `a` and `b` are the same body, their tables forced. -/
@@ -247,23 +256,29 @@ def sameBody (a b : Lake.UsageImportBody) : Bool :=
     a.specKeys == b.specKeys && a.providedIds.get == b.providedIds.get &&
     a.indirectIds.get == b.indirectIds.get && a.kernelLows.get == b.kernelLows.get
 
-def case6 (ws : Workspace) : IO (Array String) := do
+def case6 (ws : Workspace) (dir : FilePath) : IO (Array String) := do
   let mut errs := #[]
   for v in [0:6] do
     let bytes := keyBytes (Json.mkObj (importerFields v))
+    let path := dir / s!"key{v}.usekey"
+    IO.FS.writeBinFile path bytes
     match parseUsageSidecar.parse UsekeySidecar usekeyVersion bytes with
     | .ok (some key) =>
-      let kept : UsekeySidecar := SidecarKept.keep key bytes
-      let same : JobM Bool := do
-        let head := kept.importer.moduleDigest == key.importer.moduleDigest &&
-          kept.importer.closure == key.importer.closure &&
-          kept.importer.importedClosures == key.importer.importedClosures &&
-          kept.importer.providesDigest == key.importer.providesDigest
-        return head && sameBody (← kept.importer.body) (← key.importer.body)
-      match ← runJob ws same with
-      | .ok true _ => pure ()
-      | .ok false _ => errs := errs.push s!"case 6: key {v}: the kept binding is not fromJson?'s"
-      | .error _ s => errs := errs.push s!"case 6: key {v}: {logText s.log}"
+      for keepBytes in [false, true] do
+        let kept : UsekeySidecar ← SidecarKept.keep key path bytes (ModuleUsage.Digest.ofBytes bytes) keepBytes
+        let same : JobM Bool := do
+          let head := kept.importer.moduleDigest == key.importer.moduleDigest &&
+            kept.importer.closure == key.importer.closure &&
+            kept.importer.importedClosures == key.importer.importedClosures &&
+            kept.importer.providesDigest == key.importer.providesDigest
+          let some keptBody ← kept.importer.body | return false
+          let some keyBody ← key.importer.body | return false
+          return head && sameBody keptBody keyBody
+        match ← runJob ws same with
+        | .ok true _ => pure ()
+        | .ok false _ =>
+          errs := errs.push s!"case 6: key {v}, keepBytes {keepBytes}: the kept binding is not fromJson?'s"
+        | .error _ s => errs := errs.push s!"case 6: key {v}, keepBytes {keepBytes}: {logText s.log}"
     | _ => errs := errs.push s!"case 6: key {v} does not parse"
   return errs
 
@@ -288,8 +303,9 @@ public def main : IO UInt32 := do
   let env ← importModules #[{ module := `Lake }] {} (loadExts := true)
   let elaborated ← runIn env do
     return #[← case1, ← case2, ← case3, ← case4]
-  let ws ← loadProbeWorkspace ((← IO.currentDir) / "access" / "ws")
-  let results := elaborated ++ #[← case5 ws, ← case6 ws]
+  let dir := (← IO.currentDir) / "access"
+  let ws ← loadProbeWorkspace (dir / "ws")
+  let results := elaborated ++ #[← case5 ws dir, ← case6 ws dir]
   for r in results, i in [1:results.size + 1] do
     if r.isEmpty then IO.println s!"access: case {i} holds"
     for e in r do IO.eprintln s!"failed: {e}"

@@ -2897,9 +2897,11 @@ mutual
 The module's service outputs, selected once across its importers (`promoteOnce`). A saved record
 describes the module's outputs, not the imports against which its job reused them. Settle those
 imports before deciding whether to reuse the record. A service compile in this build already did so.
+Once a result is kept for later calls, no promotion of this process rewrites the module's usage records
+(`noteUnpromotable`); a result of a service that did not answer is not kept.
 -/
-partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) :=
-  promoteOnce modulePromotions mod.name do
+partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
+  let r ← promoteOnce modulePromotions mod.name do
     let some arts ← (← mod.elabArts.fetch).wait?
       | return .error (.failed s!"{mod.name}: its build failed")
     if arts.untraced then
@@ -2926,6 +2928,8 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
         | .error _ => pure ()
       return ← mod.promote s (some setup)
     mod.promote s
+  unless r matches .error (.unavailable ..) do noteUnpromotable mod.name
+  return r
 
 /--
 Runs the module's service action with its imports and plugins promoted first, then materializes its outputs over
@@ -3286,6 +3290,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
     serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+    -- `Module.serviceFor` reuses the record of a module in `serviceInputHashes`: it promotes this one no more
+    noteUnpromotable mod.name
     return some (← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage)
   unless usage && !traced && (← getLakeEnv).usageCutoffKeep do return ← compile none
   if s.cfg.fallback == .compileLocally && !(← getNoBuild) then
