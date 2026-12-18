@@ -1459,6 +1459,113 @@ EOF
 rd_header_decls_s1() { rd_header_s1; }
 rd_header_decls_c_check() { rd_kept && rd_message 'declarations: 1'; }
 
+# The names of one imported module (`Environment.importedModuleConstNames`), as `open private … from M` reads them:
+# a read of module A's names records A's ordered header, whose digest covers every name A declares, not the defining
+# module of every imported name. `rd_modconsts`: A gains a private name, so B compiles again and counts 2.
+# `rd_modconsts_other`: only Z, a closure module B reads nothing of, gains names, so B is kept. `rd_modconsts_fold`, the
+# control for `_other`: the same edit with A's names read as Batteries' `declsInModuleIdx` reads them, a fold over
+# `const2ModIdx` that records every imported name's defining module, compiles B again.
+rd_modconsts_a() { printf 'private def p1 : Nat := 1\n%sdef pub : Nat := 0\n' "$1" > T/A.lean; }
+rd_modconsts_z() { printf 'def z1 : Nat := 1\n%s' "$1" > T/Z.lean; }
+rd_modconsts_b() {
+  cat > T/B.lean <<EOF
+import Lean
+import T.A
+import T.Z
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? \`T.A | throwError "missing T.A"
+  let n := $1
+  logInfo m!"private names: {n}"
+EOF
+}
+rd_modconsts_query='((env.importedModuleConstNames idx).filter isPrivateName).size'
+rd_modconsts_foldq='env.const2ModIdx.fold (fun (k : Nat) c i => if i.toNat == idx.toNat && isPrivateName c then k + 1 else k) 0'
+rd_modconsts_s0() { rd_package; rd_modconsts_a ''; rd_modconsts_z ''; rd_modconsts_b "$rd_modconsts_query"; }
+rd_modconsts_s1() { rd_modconsts_a $'private def p2 : Nat := 2\n'; }
+rd_modconsts_c_check() { rd_compiled && rd_message 'private names: 1' 0 && rd_message 'private names: 2'; }
+rd_modconsts_other_s0() { rd_modconsts_s0; }
+rd_modconsts_other_s1() { rd_modconsts_z $'def z2 : Nat := 2\nprivate def z3 : Nat := 3\n'; }
+rd_modconsts_other_c_check() { rd_kept && rd_message 'private names: 1'; }
+rd_modconsts_fold_s0() { rd_package; rd_modconsts_a ''; rd_modconsts_z ''; rd_modconsts_b "$rd_modconsts_foldq"; }
+rd_modconsts_fold_s1() { rd_modconsts_other_s1; }
+rd_modconsts_fold_c_check() { rd_built && rd_message 'private names: 1'; }
+
+# The importers of a module (`Environment.importersOf`), as the Ledger's `path_inventory%` reads them: the read records,
+# for T.R and each importer found, the closure modules that import it directly, not every module's header.
+# `rd_importers`: Q starts importing R, so B compiles again and finds Q (the closure digest also changes here: an
+# import edge is in it). `rd_importers_other`: Q gains a declaration and imports nothing new, so B is kept.
+# `rd_importers_walk`, the control for `_other`: the same edit with the importers found by a walk over
+# `env.header.moduleData`, as the tree's code did, which records every module's header, so B compiles again.
+rd_importers_files() {
+  printf 'def r1 : Nat := 1\n' > T/R.lean
+  printf 'import T.R\ndef p1 : Nat := r1\n' > T/P.lean
+  printf 'def q1 : Nat := 1\n' > T/Q.lean
+  cat > T/B.lean <<EOF
+import Lean
+import T.P
+import T.Q
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let s : NameSet := $1
+  logInfo m!"importers of T.R: P={s.contains \`T.P} Q={s.contains \`T.Q} R={s.contains \`T.R}"
+EOF
+}
+rd_importers_query='env.importersOf #[`T.R]'
+rd_importers_walkq='Id.run do
+    let mut s : NameSet := ({} : NameSet).insert `T.R
+    let mut changed := true
+    while changed do
+      changed := false
+      for name in env.header.moduleNames, data in env.header.moduleData do
+        if !s.contains name && data.imports.any (fun imp => s.contains imp.module) then
+          s := s.insert name
+          changed := true
+    return s'
+rd_importers_s0() { rd_package; rd_importers_files "$rd_importers_query"; }
+rd_importers_s1() { printf 'import T.R\ndef q1 : Nat := r1\n' > T/Q.lean; }
+rd_importers_c_check() {
+  rd_compiled && rd_message 'importers of T.R: P=true Q=false R=true' 0 &&
+    rd_message 'importers of T.R: P=true Q=true R=true'
+}
+rd_importers_other_s0() { rd_importers_s0; }
+rd_importers_other_s1() { printf 'def q1 : Nat := 1\ndef q2 : Nat := 2\n' > T/Q.lean; }
+rd_importers_other_c_check() { rd_kept && rd_message 'importers of T.R: P=true Q=false R=true'; }
+rd_importers_walk_s0() { rd_package; rd_importers_files "$rd_importers_walkq"; }
+rd_importers_walk_s1() { rd_importers_other_s1; }
+rd_importers_walk_c_check() { rd_built && rd_message 'importers of T.R: P=true Q=false R=true'; }
+
+# A namespace's direct members (`Environment.constNamesUnder`), as `ExecCtxInstMeta.baseConsts` reads them: the read
+# records the namespace, not all imported kernel data. `rd_constsunder`: A gains `NS.c`, so B compiles again and counts
+# 3. `rd_constsunder_other`: A gains `Other.x` only, so B is kept. `rd_constsunder_fold`, the control for `_other`: the
+# same edit with the members found by a fold over `env.constants`, which records all imported kernel data, so B
+# compiles again.
+rd_constsunder_a() { printf 'namespace NS\ndef a : Nat := 1\ndef b : Nat := 2\n%send NS\n%s' "$1" "$2" > T/A.lean; }
+rd_constsunder_b() {
+  cat > T/B.lean <<EOF
+import Lean
+import T.A
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let n : Nat := $1
+  logInfo m!"members of NS: {n}"
+EOF
+}
+rd_constsunder_query='(env.constNamesUnder `NS).size'
+rd_constsunder_foldq='env.constants.fold (fun (k : Nat) c _ => if c.getPrefix == `NS then k + 1 else k) 0'
+rd_constsunder_s0() { rd_package; rd_constsunder_a '' ''; rd_constsunder_b "$rd_constsunder_query"; }
+rd_constsunder_s1() { rd_constsunder_a $'def c : Nat := 3\n' ''; }
+rd_constsunder_c_check() { rd_compiled && rd_message 'members of NS: 2' 0 && rd_message 'members of NS: 3'; }
+rd_constsunder_other_s0() { rd_constsunder_s0; }
+rd_constsunder_other_s1() { rd_constsunder_a '' $'def Other.x : Nat := 4\n'; }
+rd_constsunder_other_c_check() { rd_kept && rd_message 'members of NS: 2'; }
+rd_constsunder_fold_s0() { rd_package; rd_constsunder_a '' ''; rd_constsunder_b "$rd_constsunder_foldq"; }
+rd_constsunder_fold_s1() { rd_constsunder_other_s1; }
+rd_constsunder_fold_c_check() { rd_built && rd_message 'members of NS: 2'; }
+
 ## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the cutoff never keeps a module whose records cannot
 ## vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a name for.
 

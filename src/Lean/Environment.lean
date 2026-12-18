@@ -1130,6 +1130,96 @@ def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
   noteAllResolved <| const2ModIdxMemo base.allImportedConstsRaw
     ⟨fun _ => mkConst2ModIdx base.allImportedConstsRaw base.importedExtraConsts⟩
 
+/--
+The names of the constants that imported module `idx` declares, in its `.olean`'s order (`ModuleData.constNames`), then
+with `withExtra` its auxiliary code-generator constants (`ModuleData.extraConstNames`); `#[]` for an index of no module.
+For a module's own names this replaces a fold over `const2ModIdx`, which records the defining module of every imported
+name (`noteAllResolved`), or a read of `env.header.moduleData`, which records every module's header and all imported
+kernel data; either makes a reader compile again when any module of its closure gains or loses a name.
+
+A read records module `idx`'s ordered header (`noteUsageHeaders`): its digest covers the name of every constant and
+auxiliary constant the module declares (`ModuleUsage.ownHeaderDigest`), so the result is a function of that digest. A
+`module` file's importers see only its exported names, which that digest does not decide by itself, so for one the read
+records what `const2ModIdx` records.
+-/
+def importedModuleConstNames (env : Environment) (idx : ModuleIdx) (withExtra := true) : Array Name :=
+  match env.header.moduleDataSealed.get[idx.toNat]?, env.header.moduleNames[idx.toNat]? with
+  | some data, some m =>
+    let names := if withExtra then data.constNames ++ data.extraConstNames else data.constNames
+    if data.isModule then noteAllResolved names else noteUsageHeaders #[m] names
+  | _, _ => #[]
+
+/-- The key of the usage rows that list a module's direct imports (`ModuleUsage.ownReadDigests`), and of the reads
+`importersOf` records: module `m`'s row `(importersOfReadKey, x)` says that `m` imports `x`. Not an extension's name. -/
+def importersOfReadKey : Name := `Lean.Environment.importersOf
+
+/-- The key of the usage rows that list a module's constants by namespace (`ModuleUsage.ownReadDigests`), and of the
+reads `constNamesUnder` records: module `m`'s row `(constNamesUnderReadKey, ns)` digests the sorted names of `m`'s
+constants whose prefix is `ns`. Not an extension's name. -/
+def constNamesUnderReadKey : Name := `Lean.Environment.constNamesUnder
+
+/--
+The imported modules that are in `roots` or import a module of `roots`, directly or not, by the imports each module's
+`.olean` lists (`ModuleData.imports`). For the importers of some modules this replaces a walk over
+`env.header.moduleData`, which records a read of every imported module's header and of all imported kernel data.
+
+A read records, for each module `x` of `roots` and of the answer, the closure modules that import `x` directly
+(`noteUsageScope importersOfReadKey x`): each module's usage rows list its direct imports under that key, and the record
+is the digest of the rows of `x` over the closure. The answer is the least set of closure modules that holds the
+closure modules of `roots` and every closure module importing one of its members, so it is a function of those
+direct-importer lists: a module that starts or stops importing a member or a root, or that enters or leaves the
+closure while importing one, changes a recorded list. Any other module's imports cannot change the answer.
+-/
+def importersOf (env : Environment) (roots : Array Name) : NameSet := Id.run do
+  -- The closure modules that import each module directly.
+  let mut importers : Std.HashMap Name (Array Name) := {}
+  for m in env.header.moduleNames, d in env.header.moduleDataSealed.get do
+    for imp in d.imports do
+      importers := importers.alter imp.module fun
+        | some ms => some (ms.push m)
+        | none => some #[m]
+  let mut answer : NameSet := {}
+  let mut queue : Array Name := #[]
+  for r in roots do
+    if env.header.moduleName2Idx.contains r && !answer.contains r then
+      answer := answer.insert r
+      queue := queue.push r
+  let mut next := 0
+  while next < queue.size do
+    let x := queue[next]!
+    next := next + 1
+    for m in importers.getD x #[] do
+      unless answer.contains m do
+        answer := answer.insert m
+        queue := queue.push m
+  return (roots ++ queue).foldl (fun a x => noteUsageScope importersOfReadKey x a) answer
+
+/--
+The imported constants whose name has the prefix `ns` (`n.getPrefix == ns`): each imported module's in sorted order
+(`Name.quickLt`), the modules in import order, each name once (in its first module). For a namespace's direct members
+this replaces a fold over `env.constants`, which records a read of all imported kernel data (`noteFoundAll`).
+
+A read records the namespace `ns` (`noteUsageScope constNamesUnderReadKey ns`): each module's usage rows digest, under
+that key and for each prefix, the sorted names of the module's constants with that prefix, at the private level, which
+is what a non-`module` importer's `ModuleData.constNames` holds; the record is the digest of the rows of `ns` over the
+closure in import order (`ModuleUsage.readDigests`), so the answer is a function of it. A `module` file's importers see
+only its exported names, so when one of `ns`'s members is in a `module` file, the read records what a fold over
+`env.constants` records.
+-/
+def constNamesUnder (env : Environment) (ns : Name) : Array Name := Id.run do
+  let mut out : Array Name := #[]
+  let mut seen : NameSet := {}
+  let mut inModuleFile := false
+  for d in env.header.moduleDataSealed.get do
+    let mine := (d.constNames.filter (·.getPrefix == ns)).qsort (lt := fun a b => a.quickCmp b == .lt)
+    if d.isModule && !mine.isEmpty then inModuleFile := true
+    for n in mine do
+      unless seen.contains n do
+        seen := seen.insert n
+        out := out.push n
+  if inModuleFile then return noteFoundAll out
+  return noteUsageScope constNamesUnderReadKey ns out
+
 def isImportedConst (env : Environment) (declName : Name) : Bool :=
   env.getModuleIdxFor? declName |>.isSome
 
