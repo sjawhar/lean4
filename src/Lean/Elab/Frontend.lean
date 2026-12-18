@@ -269,6 +269,59 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
+/-- The syntax of the command an info tree records, when its root is a command's. -/
+private partial def commandStx? : InfoTree → Option Syntax
+  | .context _ t => commandStx? t
+  | .node (.ofCommandInfo ci) _ => some ci.stx
+  | _ => none
+
+/-- A command's name in the heartbeat report: the name of its `declId`, else its syntax kind. -/
+private def heartbeatCommandName (stx : Syntax) : String :=
+  match stx.find? (·.isOfKind ``Lean.Parser.Command.declId) with
+  | some d => d[0].getId.toString
+  | none => stx.getKind.toString
+
+/-- With `LEAN_HEARTBEAT_REPORT=1` (`Core.heartbeatReportOn`), the heartbeat report written next to the `.olean` (with
+the extension `hbreport`). It decides nothing. Line 1 is `# heartbeat-report v1 module=M thrown=N kernel_thrown=K`, the
+heartbeat exceptions of the elaborator and of the kernel, caught or not. Then one tab-separated row per command, by
+position: `line:column`, the command's name (`heartbeatCommandName`), the heartbeats used and the budget at its
+tightest check (the largest used/budget among all of the command's checks, `maxHeartbeats`, `synthInstance` and any
+other scope, on any thread; `0 0` when it made none), and the exceptions thrown in it. The end of input is a command
+too (`Lean.Parser.Command.eoi`). Checks at a position outside every command go to a row whose position is `-` and name
+`<outside>`. Kernel exceptions have no position. -/
+private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileMap : FileMap)
+    (trees : Array InfoTree) : IO Unit := do
+  let flat ← Core.heartbeatReportRows
+  let cmds := trees.filterMap fun t => do
+    let stx ← commandStx? t
+    return ((← stx.getPos?).byteIdx, (← stx.getTailPos?).byteIdx, heartbeatCommandName stx)
+  let cmds := (cmds.qsort (·.1 < ·.1)).foldl (init := #[]) fun acc c =>
+    if acc.back?.any (·.1 == c.1) then acc else acc.push c
+  -- per command, and a last entry for positions outside every command: used, budget, thrown
+  let mut rows := Array.replicate (cmds.size + 1) ((0 : Nat), (0 : Nat), (0 : Nat))
+  for i in [0:(flat.size - 2) / 4] do
+    let (pos, used, max, thrown) := (flat[4 * i]!, flat[4 * i + 1]!, flat[4 * i + 2]!, flat[4 * i + 3]!)
+    -- the last command that starts at or before `pos`, if `pos` is within it
+    let mut lo := 0
+    let mut hi := cmds.size
+    while lo < hi do
+      let mid := (lo + hi) / 2
+      if cmds[mid]!.1 ≤ pos then lo := mid + 1 else hi := mid
+    let j := if lo > 0 && pos ≤ cmds[lo - 1]!.2.1 then lo - 1 else cmds.size
+    let (u, m, t) := rows[j]!
+    let (u, m) := if max > 0 && (m == 0 || used * m > u * max) then (used, max) else (u, m)
+    rows := rows.set! j (u, m, t + thrown)
+  let mut out := s!"# heartbeat-report v1 module={module} thrown={flat[flat.size - 2]!} \
+    kernel_thrown={flat[flat.size - 1]!}\n"
+  for j in [0:cmds.size] do
+    let (start, _, name) := cmds[j]!
+    let p := fileMap.toPosition ⟨start⟩
+    let (u, m, t) := rows[j]!
+    out := out ++ s!"{p.line}:{p.column}\t{name}\t{u}\t{m}\t{t}\n"
+  let (u, m, t) := rows[cmds.size]!
+  if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
+  IO.FS.writeFile path out
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -444,6 +497,10 @@ def runFrontend
     let traceStates := snaps.getAll.map (·.traces)
     let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
     Firefox.Profile.serve <| Json.compress <| toJson profile
+
+  if Core.heartbeatReportOn then
+    if let some oleanFileName := oleanFileName? then
+      writeHeartbeatReport (oleanFileName.withExtension "hbreport") mainModuleName inputCtx.fileMap trees
 
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then

@@ -653,8 +653,31 @@ writer marks the module `noskip` (`ModuleUsage.writeUsage`). In stage0 it is alw
 @[inline] def heartbeatExhausted : BaseIO Bool :=
   if Internal.isStage0 () then pure true else heartbeatExhaustedNative
 
+@[extern "lean_heartbeat_report_on"]
+private opaque heartbeatReportOnNative : Unit → Bool
+
+/-- Whether `LEAN_HEARTBEAT_REPORT=1` was set when this process started. Then every heartbeat check and exhaustion is
+also recorded by the position of its syntax (`src/runtime/interrupt.cpp`), and the frontend writes a `.hbreport` next
+to the `.olean`. Recording allocates no Lean object, so heartbeat counts stay those of a run without it. -/
+def heartbeatReportOn : Bool := if Internal.isStage0 () then false else heartbeatReportOnNative ()
+
+@[extern "lean_heartbeat_note_check"]
+private def noteHeartbeatCheckNative (used max : @& Nat) (ref : @& Syntax) : BaseIO Unit := pure ()
+
+@[extern "lean_heartbeat_note_throw"]
+private def noteHeartbeatThrowNative (ref : @& Syntax) : BaseIO Unit := pure ()
+
+@[extern "lean_heartbeat_report_rows"]
+private def heartbeatReportRowsNative : BaseIO (Array Nat) := pure #[]
+
+/-- What `heartbeatReportOn` recorded, flattened: `pos, used, max, thrown` per syntax position (the check with the
+largest `used / max` there, and the exceptions thrown there; `pos` is `2^64 - 1` for none), then this process's
+elaborator and kernel exhaustion counts. -/
+def heartbeatReportRows : BaseIO (Array Nat) := heartbeatReportRowsNative
+
 def throwMaxHeartbeat (moduleName : Name) (optionName : Name) (max : Nat) : CoreM Unit := do
   unless Internal.isStage0 () do noteHeartbeatExhaustedNative
+  if heartbeatReportOn then noteHeartbeatThrowNative (← getRef)
   -- unrestricted: message rendering only
   let includeModuleName := debug.moduleNameAtTimeout.get (← getOptionsUnrestricted)
   let atModuleName := if includeModuleName then s!" at `{moduleName}`" else ""
@@ -666,7 +689,9 @@ def throwMaxHeartbeat (moduleName : Name) (optionName : Name) (max : Nat) : Core
 def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat) : CoreM Unit := do
   unless max == 0 do
     let numHeartbeats ← IO.getNumHeartbeats
-    if numHeartbeats - (← read).initHeartbeats > max then
+    let used := numHeartbeats - (← read).initHeartbeats
+    if heartbeatReportOn then noteHeartbeatCheckNative used max (← getRef)
+    if used > max then
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do

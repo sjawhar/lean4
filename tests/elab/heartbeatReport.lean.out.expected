@@ -1,0 +1,3 @@
+caught: header [thrown=1], rows thrown once: 1, over their budget: true
+ample: header [thrown=0], rows: 4, checked: true, all under a tenth of their budget: true, a row named x: true
+off: report written: false
