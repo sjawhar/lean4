@@ -13,6 +13,9 @@ if name != "guardCycle":
     expected += ["@storeOnceCycle:b"]
 if name.startswith("shape5-"):
     expected += ["@storeOnceCycle:c"]
+if name == "doubleFinish-ba":
+    # A's creation hit B's stored job, so B's hit of A closes no join edge; B's await of C closes C's.
+    expected = ["@storeOnceCycle:b", "@storeOnceCycle:c"]
 if status == 124:
     verdict = "timeout"
 elif "PANIC" in text:
