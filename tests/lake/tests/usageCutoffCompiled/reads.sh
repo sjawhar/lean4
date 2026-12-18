@@ -1737,3 +1737,57 @@ rf_tag_direct_control_s0() { rf_tag_files; }
 rf_tag_direct_control_s1() { rf_tag_a '' $'@[never_extract]\n'; }
 rf_tag_direct_control_c_check() { rd_kept; }
 
+# A read inside a theorem's proof, which the elaborator may run in a task of its own: B's proof checks A's docstring of
+# `f`. State 1 changes the docstring, so a fresh compile of B fails and B must compile again and fail.
+rf_async_proof_a() { printf '/-- %s -/\ndef f : Nat := 1\n' "$1" > T/A.lean; }
+rf_async_proof_s0() {
+  rd_package
+  rf_async_proof_a doc1
+  cat > T/B.lean <<'EOF'
+import T.A
+import Lean
+open Lean Elab Tactic
+theorem t : True := by
+  run_tac do
+    unless ((← findDocString? (← getEnv) ``f).map (·.trimAscii.copy)) == some "doc1" do throwError "docstring changed"
+  trivial
+EOF
+}
+rf_async_proof_s1() { rf_async_proof_a doc2; }
+rf_async_proof_c_check() { rf_failed_b; }
+
+# A read on a worker thread: B reads A's `f` by name inside `Task.spawn`. State 1 changes `f`'s value, so a fresh
+# compile of B fails and B must compile again and fail.
+rf_worker_read_s0() {
+  rd_package
+  printf 'def f : Nat := 1\n' > T/A.lean
+  cat > T/B.lean <<'EOF'
+import T.A
+import Lean
+open Lean
+run_cmd do
+  let env ← getEnv
+  let t := Task.spawn fun _ => (env.find? `f).bind (·.value?)
+  unless t.get == some (mkNatLit 1) do throwError "value changed"
+EOF
+}
+rf_worker_read_s1() { printf 'def f : Nat := 2\n' > T/A.lean; }
+rf_worker_read_c_check() { rf_failed_b; }
+
+# The closure digest's import order: two `@[csimp]` replacements of `f` in Q1 and Q2, of which the last one A imports
+# wins, and B compiles a call of `f`. State 1 swaps A's imports, so a fresh compile of B calls the other replacement
+# and B must compile. Control: a new declaration in A keeps B.
+rf_closure_order_files() {
+  rd_package
+  printf 'def f (n : Nat) : Nat := n\ndef g (n : Nat) : Nat := n\ndef h (n : Nat) : Nat := n\n' > T/Q0.lean
+  printf 'import T.Q0\n@[csimp] theorem f_eq_g : @f = @g := rfl\n' > T/Q1.lean
+  printf 'import T.Q0\n@[csimp] theorem f_eq_h : @f = @h := rfl\n' > T/Q2.lean
+  printf 'import T.Q1\nimport T.Q2\n' > T/A.lean
+  printf 'import T.A\ndef k (n : Nat) : Nat := f n\n' > T/B.lean
+}
+rf_closure_order_s0() { rf_closure_order_files; }
+rf_closure_order_s1() { printf 'import T.Q2\nimport T.Q1\n' > T/A.lean; }
+rf_closure_order_c_check() { rd_built; }
+rf_closure_order_control_s0() { rf_closure_order_files; }
+rf_closure_order_control_s1() { printf 'import T.Q1\nimport T.Q2\ndef unrelated : Nat := 0\n' > T/A.lean; }
+rf_closure_order_control_c_check() { rd_kept; }
