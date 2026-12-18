@@ -2183,9 +2183,10 @@ Recorded reads of kernel data and extension entries must also agree: by declarat
 by namespace, over an extension's closure, or by instance class. These changes give `compile`,
 not a proof-only recheck. Missing v15/v17 fields or unavailable provider records cannot keep a
 module. Names already in `used` retain the existing recheck rule.
-By-name theorem observations outside `used` and all-constant observations also compare the
-provider's exact, non-Merkle `ownTheorems`, preserving proof binder names, infos and metadata
-beside semantic own. Names also in `used` intentionally keep only the semantic theorem check.
+By-name theorem observations and all-constant observations also compare the provider's exact, non-Merkle
+`ownTheorems`, preserving proof binder names, infos and metadata beside semantic own. A by-name observation of a name
+the module's `used` digests cover holds its exact row alone (`ModuleUsage.exactReadDigest`), which this check accepts
+beside the whole row; the two never agree.
 A header observation compares ordered direct imports and flags and the constant/extra-name array
 order, independently of ordinary constant folds. A selected unvouched provider (including a
 reference-bearing entry) cannot justify a cutoff keep; ordinary unchanged-trace/cache reuse remains.
@@ -2256,7 +2257,8 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     let some (_, imp) ← readUsage? m
       | return .compile s!"{m}, whose declaration {n} it read by name, has no current usage record"
     let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
-    unless ((imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)).any (·.vouchedEq recorded) do
+    let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
+    unless (whole.any (·.vouchedEq recorded)) || (exact.map ModuleUsage.exactReadDigest).any (·.vouchedEq recorded) do
       return .compile s!"a declaration it read by name, {n}, changed"
   for (m, recorded) in usage.readHeaders do
     unless ← inWorkspace m do continue

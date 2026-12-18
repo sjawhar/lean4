@@ -77,6 +77,10 @@ def decodeDigest (j : Json) : IO Digest := do
 def theoremObservation (semantic exact : Json) : IO Json := do
   return toJson <| (({} : Enc).digest (← decodeDigest semantic) |>.digest (← decodeDigest exact)).finish.hex
 
+/-- `Lean.ModuleUsage.exactReadDigest`: the row of a by-name read whose semantic digest a `used` digest covers. -/
+def exactObservation (exact : Json) : IO Json := do
+  return toJson <| (({} : Enc).str "exact" |>.digest (← decodeDigest exact)).finish.hex
+
 def moduleObservation (j : Json) : IO Json := do
   let semantic ← field j "moduleDigest"
   let exact ← rows j "ownTheorems" 2
@@ -602,8 +606,16 @@ run_cmd do
 "##
     checkEqual (← field folded "foundAll")
       (← pairDigest #[(`ProofA, ← moduleObservation a)]) "K3 exact theorem observation"
-  -- Spec v8 intentionally leaves proof annotations semantic for names also held by terms.
+  -- A name the module also uses as a term keeps its exact row alone: `used` compares the semantic digest, which a
+  -- proof annotation the reader sees does not change.
   let used ← compile dir "ProofB" ("import ProofA\nexample : Nat → True := observed\n" ++ theoremReader)
-  absent (← rows used "found" 3) #[name `ProofA, name `observed]
+  checkEqual (← lookup (← rows used "found" 3) #[name `ProofA, name `observed])
+    (← exactObservation previous) "exact row of a name also used as a term"
+  -- So does a name that a used node's proof refers to.
+  let a1 ← compile dir "ProofA" (theoremProvider "right" "implicit" 1 ++ "\ntheorem user : Nat → True := observed\n")
+  let exact1 ← lookup (← rows a1 "ownTheorems" 2) #[name `observed]
+  let reached ← compile dir "ProofB" ("import ProofA\nexample : Nat → True := user\n" ++ theoremReader)
+  checkEqual (← lookup (← rows reached "found" 3) #[name `ProofA, name `observed])
+    (← exactObservation exact1) "exact row of a name a used node reaches"
 
 end ModuleUsageReads

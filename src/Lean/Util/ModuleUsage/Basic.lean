@@ -253,7 +253,15 @@ def kernelReadDigest (semantic : Digest) (theorem? : Option Digest) : Digest :=
     if exact == unvouchedDigest then unvouchedDigest else
       (({} : Enc).digest semantic |>.digest exact).finish
 
-/-- All-constant observations include exact own theorems without changing moduleDigest. -/
+/-- A by-name observation of a declaration whose semantic digest a `used` digest already covers: its exact row
+alone. Tagged, so that it never equals a `kernelReadDigest`, and a reader that does not know which of the two a row
+holds may accept either. -/
+def exactReadDigest (exact : Digest) : Digest :=
+  if exact == unvouchedDigest then unvouchedDigest else
+    (({} : Enc).str "exact" |>.digest exact).finish
+
+/-- All-constant observations include the exact rows (`ImportReadDigests.ownTheorems`) without changing
+moduleDigest. -/
 def kernelModuleReadDigest (semantic : Digest) (theorems : Array (Name × Digest)) : Digest :=
   if theorems.any (·.2 == unvouchedDigest) then unvouchedDigest else
   if theorems.isEmpty then semantic else

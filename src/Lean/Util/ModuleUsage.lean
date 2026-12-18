@@ -49,7 +49,8 @@ invalidate a module. Public state callbacks and deferred values remain recorded 
 
 Exact, non-Merkle theorem kernel digests (`ownTheorems`) preserve proof binders and metadata
 for by-name and all-constant observations, without changing semantic own or moduleDigest.
-Names also held in used intentionally retain the semantic theorem comparison.
+A by-name observation of a name `used` holds or a `used` node refers to keeps its exact row alone: `used` covers the
+semantic digest, which leaves out what the observer sees.
 
 Every digest the `.olean` carries is a function of the module's own outputs and of the imported data its compile read
 (the digests of its `used` nodes): a build that keeps a module whose reads are unchanged then holds the `.olean` a
@@ -1314,11 +1315,10 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     | none => out := { out with complete := false }
   let usedNames := used.foldl (fun ns (_, cs) => cs.foldl (fun ns (n, _) => ns.insert n) ns)
     ({} : NameSet)
-  let mut found : NameMap (NameMap Digest) := {}
+  let mut found : NameMap (NameMap (Digest × Option Digest)) := {}
   let mut targets : NameHashSet := {}
   for n in reads.found do
     for owner in s.usedNodes env n do
-      if usedNames.contains owner then continue
       let r? := env.getModuleIdxFor? owner
       let indices := r?.toArray ++ (env.getKernelDeclarersIfOther? owner r?).getD #[]
       for i in indices do
@@ -1328,13 +1328,16 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
           let exact := (importedAt? i).bind fun ds =>
             (ds.ownTheorems.binSearch (owner, default) nameDigestLt).map (·.2)
           let cs := (found.find? m).getD {}
-          found := found.insert m (cs.insert owner (kernelReadDigest d exact))
-          targets := targets.insert owner
-  -- A name the kernel references of a `used` node reach changes that node's digest, which `used` checks.
+          found := found.insert m (cs.insert owner (d, exact))
+          unless usedNames.contains owner do targets := targets.insert owner
+  -- A name `used` holds, or one the kernel references of a `used` node reach, changes that node's digest, which `used`
+  -- checks; its row keeps only what that semantic digest leaves out, its exact row (`exactReadDigest`), if it has one.
   let covered ← profileitIO "usage reference closure" opts
     (reachedByRefs env s usedNames targets (usage.referenceWalkBudget.get opts) : IO NameHashSet)
-  out := { out with found := found.toArray.flatMap fun (m, cs) =>
-    cs.toArray.filterMap fun (n, d) => if covered.contains n then none else some (m, n, d) }
+  let row (m n : Name) (d : Digest) (exact : Option Digest) : Option (Name × Name × Digest) :=
+    if usedNames.contains n || covered.contains n then exact.map fun e => (m, n, exactReadDigest e)
+    else some (m, n, kernelReadDigest d exact)
+  out := { out with found := found.toArray.flatMap fun (m, cs) => cs.toArray.filterMap fun (n, d, e) => row m n d e }
   if reads.foundAll then
     out := { out with foundAll := some <| readClosureDigest <| imported.filterMap fun (m, ds) => do
       let i ← env.getModuleIdx? m
@@ -1431,12 +1434,12 @@ Recording starts after import initialization, before header diagnostics inspect 
 Selected entries containing references set `noskip`; merely exporting an unread reference does not.
 Ordered imported headers have separate provider digests and `readHeaders` observations; ordinary
 constant folds do not acquire those observations.
-`found` excludes names already in `used` and names their kernel references reach within `usage.referenceWalkBudget`
-visited subterms (`reachedByRefs`), whose changes change a `used` digest, preserving the existing recheck decision; a
-name the walk has not reached by then stays in `found`. For other theorems it combines semantic own with
-the exact kernel data in `ownTheorems`, including proof binders and metadata. `foundAll` likewise includes that exact
-table without changing moduleDigest. Proof annotations of a theorem held in `used` or reached from it intentionally
-remain semantic. The remaining
+A `found` row of a name already in `used`, or of one their kernel references reach within `usage.referenceWalkBudget`
+visited subterms (`reachedByRefs`), holds only the name's exact row (`exactReadDigest` of its `ownTheorems` entry), or
+is left out when it has none: a change of its semantic digest changes a `used` digest, preserving the existing recheck
+decision. A name the walk has not reached by then keeps its whole row: for a theorem, semantic own combined with the
+exact kernel data in `ownTheorems`, including proof binders and metadata. `foundAll` likewise includes that exact
+table without changing moduleDigest. The remaining
 K1-K8 fields compare declaration entries, module entries, namespaces, whole states and instance
 classes read. `noskip` is also set when metadata is unavailable, and for every run that loaded an
 `--incr-load` snapshot (`incrLoaded`), even one that reused no command: this process cannot

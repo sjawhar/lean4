@@ -1596,3 +1596,41 @@ rf_shadow_s0() {
 }
 rf_shadow_s1() { printf 'namespace Foo\ndef other : Nat := 0\ndef bar : Nat := 2\nend Foo\n' > T/A.lean; }
 rf_shadow_c_check() { rf_failed_b; }
+
+# A by-name read of a theorem that the module also uses as a term: B uses `observed` and reads its proof's binder
+# name through `find?`, which a semantic digest leaves out. State 1 renames the binder: a fresh compile of B fails, so
+# B must compile again and fail. Control: the same rename in `other`, which B neither uses nor reads, keeps B.
+rf_found_a() {
+  printf 'theorem observed : Nat → True := fun %s => True.intro\ntheorem other : Nat → True := fun %s => True.intro\n' \
+    "$1" "$2" > T/A.lean
+}
+rf_found_files() {
+  rd_package
+  rf_found_a left left
+  cat > T/B.lean <<'EOF'
+import T.A
+import Lean
+open Lean
+example : Nat → True := observed
+run_cmd do
+  let some (.thmInfo v) := (← getEnv).find? `observed | throwError "no theorem"
+  let .lam n .. := v.value | throwError "not a lambda"
+  unless n == `left do throwError "binder {n}"
+EOF
+}
+rf_found_binder_s0() { rf_found_files; }
+rf_found_binder_s1() { rf_found_a right left; }
+rf_found_binder_c_check() { rf_failed_b; }
+rf_found_binder_control_s0() { rf_found_files; }
+rf_found_binder_control_s1() { rf_found_a left right; }
+rf_found_binder_control_c_check() { rd_kept; }
+# The same read where B uses only `user`, whose proof refers to `observed`: the reference reaches `observed`, whose
+# semantic digest `user`'s digest covers, but not its binder names. B must compile again and fail.
+rf_found_reached_s0() {
+  rf_found_files
+  printf 'theorem user : Nat → True := observed\n' >> T/A.lean
+  sed -i 's/^example : Nat → True := observed$/example : Nat → True := user/' T/B.lean
+}
+rf_found_reached_s1() { rf_found_a right left; printf 'theorem user : Nat → True := observed\n' >> T/A.lean; }
+rf_found_reached_c_check() { rf_failed_b; }
+
