@@ -1310,6 +1310,9 @@ struct state_bits {
 };
 MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
 MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
+// Constants whose value the kernel unfolded (`lean_usage_note_body_read`).
+static resolved_set * g_body_reads = new resolved_set();
+MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
 struct header_reads {
     resolved_set names;
     // Owning the immutable array prevents both in-place changes and reused-address hits.
@@ -1465,6 +1468,19 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x
 extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_found->to_array();
+}
+/* Called by the kernel each time it unfolds the value of constant `n` (`type_checker::unfold_definition_core`), on
+whichever thread runs the check, including kernel calls made during elaboration. Like `lean_usage_note_found`: one
+pointer compare or one thread-local probe for a repeated name, and a name's first sighting in a thread goes to the
+process-wide set. */
+extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
+    if (!get_seen_body_reads().insert(n)) return;
+    note_all(*g_body_reads, n);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_body_reads->to_array();
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
