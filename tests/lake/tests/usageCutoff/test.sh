@@ -66,7 +66,7 @@ test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
 # a name component that is neither a string nor a number is corrupt input: warned, then not replayed
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 3\n' > Test/H.lean
-printf '{"version":16,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
+printf '{"version":17,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 test_out "expected a name component" build -v Test.HU
 built_or_restored Test.HU
@@ -138,8 +138,11 @@ built_or_restored Test.B
 printf 'def a := 2\ntheorem ta : a = 2 := rfl\ndef unrelated := 4\n' > Test/A.lean
 LAKE_USAGE_CUTOFF=0 test_out "Built Test.B" build Test.B
 for ext in usepack usage resolved usekey; do test_exp ! -e .lake/build/lib/lean/Test/B.$ext; done
-printf '%s\n' 'import Lean' 'import Test.B' 'open Lean Elab Command' '#eval show CommandElabM Unit from do' \
-  '  logInfo m!"{((← getEnv).getModuleIdx? `Test.B).map (ModuleUsage.state (← getEnv)).hasEntries}"' \
+printf '%s\n' 'import Lean' 'import Test.B' 'open Lean Elab Command' 'open Term in' \
+  'elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)' \
+  '#eval show CommandElabM Unit from do' \
+  '  let state := private% Lean.Util.ModuleUsage Lean.ModuleUsage.state' \
+  '  logInfo m!"{((← getEnv).getModuleIdx? `Test.B).map (state (← getEnv)).hasEntries}"' \
   > Test/Inspect.lean
 test_cmd_out "some (false)" "$LAKE" env lean Test/Inspect.lean
 # the next cutoff-on build compiles B (or restores a cutoff-on compile of it from the cache's usage index) instead of

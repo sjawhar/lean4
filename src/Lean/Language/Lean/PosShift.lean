@@ -297,7 +297,13 @@ private def mapCompletionInfoM (s : PosShift) : CompletionInfo → MoveM Complet
 private def mapCustomInfoM (s : PosShift) (i : CustomInfo) : MoveM CustomInfo := do
   let value := match i.value.get? TryThisInfo with
     | some t => Dynamic.mk { t with edit.range := s.mapLspRange t.edit.range }
-    | none => i.value
+    | none =>
+      match i.value.get? LazyTryThisInfo with
+      | some info => Dynamic.mk ({
+          get := do
+            return (← info.get).map fun t => { t with edit.range := s.mapLspRange t.edit.range }
+        } : LazyTryThisInfo)
+      | none => i.value
   return { stx := ← s.mapSyntaxM i.stx, value }
 
 /-- Moves the positions of an info node. -/
@@ -384,10 +390,14 @@ partial def snapshotTreeFinished (t : SnapshotTree) : BaseIO Bool :=
       return false
     snapshotTreeFinished c.task.get
 
-/-- Whether a message holds a widget. -/
+/--
+Whether a message holds a widget, or a deferred hint (`deferredHintTag`), whose content can hold
+widgets.
+-/
 partial def MessageData.hasWidget : MessageData → Bool
   | .ofWidget .. => true
-  | .withContext _ m | .withNamingContext _ m | .nest _ m | .group m | .tagged _ m
+  | .tagged n m => n == deferredHintTag || hasWidget m
+  | .withContext _ m | .withNamingContext _ m | .nest _ m | .group m
   | .ofOriginatingSyntax _ m => hasWidget m
   | .compose a b => hasWidget a || hasWidget b
   | .trace _ m cs => hasWidget m || cs.any hasWidget
@@ -404,7 +414,11 @@ partial def MessageData.isFixedText : MessageData → Bool
   | .compose a b => isFixedText a && isFixedText b
   | _ => false
 
-/-- Moves the editor ranges in the props of a message's widgets and its originating syntax. -/
+/--
+Moves the editor ranges in the props of a message's widgets, including those that the content of a
+deferred hint (`deferredHintTag`) holds, and its originating syntax. Other lazy messages keep their
+content.
+-/
 partial def PosShift.mapMessageData (s : PosShift) : MessageData → MessageData
   | .ofWidget wi alt =>
     .ofWidget { wi with props := return s.mapJsonRanges (← wi.props) } (s.mapMessageData alt)
@@ -412,6 +426,14 @@ partial def PosShift.mapMessageData (s : PosShift) : MessageData → MessageData
   | .withNamingContext c m => .withNamingContext c (s.mapMessageData m)
   | .nest n m => .nest n (s.mapMessageData m)
   | .group m => .group (s.mapMessageData m)
+  | .tagged n m@(.ofLazy f hasSyntheticSorry) =>
+    if n == deferredHintTag then
+      .tagged n <| .ofLazy (hasSyntheticSorry := hasSyntheticSorry) fun ctx? => do
+        let value ← f ctx?
+        let some msg := value.get? MessageData | return value
+        return Dynamic.mk (s.mapMessageData msg)
+    else
+      .tagged n m
   | .tagged n m => .tagged n (s.mapMessageData m)
   | .ofOriginatingSyntax stx m => .ofOriginatingSyntax (s.mapSyntax stx) (s.mapMessageData m)
   | .compose a b => .compose (s.mapMessageData a) (s.mapMessageData b)
