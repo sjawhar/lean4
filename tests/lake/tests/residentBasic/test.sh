@@ -5,9 +5,10 @@ source ../resident-lib.sh
 ./clean.sh
 
 # The resident Lake process: its start, its later builds, the descriptors it does not inherit, the exits a build calls,
-# and the client's directory. The cases: `first` (the client reserves and admits the process under the pod directory's
-# `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod entry locates its record), `second`, `noWaitAfterExit`,
-# `pipes`, `lowFds`, `exitCodes`, and `subdirTarget`.
+# the client's directory, and what a build writes to the process's descriptors 1 and 2. The cases: `first` (the client
+# reserves and admits the process under the pod directory's `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod
+# entry locates its record), `second`, `noWaitAfterExit`, `pipes`, `lowFds`, `exitCodes`, `subdirTarget`, `fdWrites`
+# and `fdExit`.
 
 # The process, its record and its descriptors are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -87,6 +88,23 @@ norm() {
 # seta N: `Basic/A.lean` defines `a` as N, so the next build compiles it again
 seta() {
   printf 'module\n\n/-! A module that `residentBasic` edits, so that a build must compile it again. -/\n\npublic section\n\ndef a : Nat := %s\n' "$1" > Basic/A.lean
+}
+
+# fd_lines: the last build (`sbuild`) printed the line OUT-LINE once, on stdout alone, and ERR-LINE once, on stderr
+# alone, as the targets of the package `fdout` write them
+fd_lines() {
+  test_cmd_eq 1 grep -cx OUT-LINE "$RB_STDOUT"
+  test_cmd_eq 1 grep -cx ERR-LINE "$RB_STDERR"
+  no_match_text ERR-LINE "$RB_STDOUT"
+  no_match_text OUT-LINE "$RB_STDERR"
+}
+
+# fd_null: with the process on, descriptors 1 and 2 of the process that ran client RB_PID's build are null again
+fd_null() {
+  local p n
+  resident_on || return 0
+  p=$(builder_of "$RB_PID")
+  for n in 1 2; do test_exp "$(readlink "/proc/$p/fd/$n")" = /dev/null; done
 }
 
 # --- The fixtures: the helpers above parse what Linux gives, before they check this test's own setup. Each fixture is
@@ -344,6 +362,45 @@ match_text "fake elan: run --install lean-resident-test lake build" "$RB_STDOUT"
 match_text "fake elan on stderr" "$RB_STDERR"
 expect_resident "$RB_PID"
 test_exp "$(rfield "$RB_PID" exit)" = 7
+
+# --- fdWrites, fdExit ---
+
+case "$(uname -m)" in
+  x86_64 | aarch64 | riscv64) fd_relay=1 ;;
+  *) fd_relay=0 ;;
+esac
+if [ "$fd_relay" = 1 ]; then
+  echo "# fdWrites: the lines that a build's child writes to the process's descriptors 1 and 2 reach the client's stdout and stderr, as those of a fresh Lake's child do; then the process's descriptors are null again"
+  cp -r "$RESIDENT_TEST_DIR/fdout" "$WORK/fdout"
+  chmod -R u+w "$WORK/fdout"
+  cd "$WORK/fdout"
+  # The reference: a fresh Lake, whose child writes to the client's own descriptors
+  sbuild LAKE_RESIDENT=0 -- fdWrites
+  test_exp "$RB_EXIT" = 0
+  expect_local "$RB_PID" off
+  fd_lines
+  # With LAKE_RESIDENT_POD_MAX high the client starts the workspace's process in a free slot: no busy process of the
+  # pod can make it build here (`pod-busy`)
+  sbuild LAKE_RESIDENT_POD_MAX=24 -- fdWrites
+  test_exp "$RB_EXIT" = 0
+  expect_resident "$RB_PID"
+  fd_lines
+  fd_null
+
+  echo "# fdExit: the lines that a build's child writes to descriptors 1 and 2 before the build calls an exit reach the client, with the exit's code, as those of a fresh Lake's child do"
+  sbuild LAKE_RESIDENT=0 -- fdExit
+  test_exp "$RB_EXIT" = 5
+  expect_local "$RB_PID" off
+  fd_lines
+  sbuild LAKE_RESIDENT_POD_MAX=24 -- fdExit
+  test_exp "$RB_EXIT" = 5
+  expect_resident "$RB_PID"
+  test_exp "$(rfield "$RB_PID" exit)" = 5
+  fd_lines
+  fd_null
+else
+  echo "# fdWrites, fdExit: not run on $(uname -m): the resident process relays descriptors 1 and 2 on Linux on x86-64, AArch64 and RISC-V alone"
+fi
 
 # --- pipes ---
 
