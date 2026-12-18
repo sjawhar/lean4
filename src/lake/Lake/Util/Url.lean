@@ -359,7 +359,9 @@ a retry, so that the body of a failed try (e.g., an HTTP 503) is not part of the
 public def getUrl?
   (url : String) (headers : Array String := #[]) (cacheToken := false)
   (maxFileSize? : Option Nat := none) (limits : TransferLimits := {})
-: LogIO (Option String) := withLogErrorPos <| IO.FS.withTempFile fun _ bodyFile => do
+: LogIO (Option String) := withLogErrorPos do
+  if ← getCheckOnly then error "check-only mode cannot request a URL"
+  IO.FS.withTempFile fun _ bodyFile => do
   let (code, _, _) ← withCacheTokenRequest url cacheToken fun _ args => do
     let args := args ++ #["-s", "-w", "%{stderr}%{json}\n", "-o", bodyFile.toString] ++
       limits.args maxFileSize?

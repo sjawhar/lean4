@@ -1,0 +1,24 @@
+Name:	omp
+State:	S (sleeping)
+Tgid:	22
+Pid:	22
+PPid:	9
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	1024
+Groups:	1000 
+VmSize:	7809668 kB
+VmRSS:	1147964 kB
+VmData:	6611644 kB
+Threads:	47
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+Seccomp:	0
+Mems_allowed:	1
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	9035
+nonvoluntary_ctxt_switches:	0

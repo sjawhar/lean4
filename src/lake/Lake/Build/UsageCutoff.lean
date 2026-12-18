@@ -763,6 +763,7 @@ public def ContentHashes.record (hashes : ContentHashes) (file : FilePath) (hash
 `write` per record; after a failure to open it, the build appends nothing more. -/
 def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsage.FileStamp)
     (digest : ModuleUsage.Digest) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let some path := log.file? | return
   -- after the read, which can write the log again (`loadDigestLog`)
   discard <| IO.wait log.loaded
@@ -1922,6 +1923,10 @@ their bytes, by their artifact hash (`Artifact.hash`): the usage index's compact
 -/
 builtin_initialize parsedUsages : Std.Mutex (Std.HashMap Hash (UsageSidecar × ModuleUsage.Digest)) ←
   Std.Mutex.new {}
+
+/-- Forgets the parsed usage records, which a new process reads again. -/
+public def resetParsedUsages : BaseIO Unit :=
+  parsedUsages.atomically (set ({} : Std.HashMap Hash (UsageSidecar × ModuleUsage.Digest)))
 
 /-- How many entries `parsedUsages` holds at most. -/
 def maxParsedUsages : Nat := 64

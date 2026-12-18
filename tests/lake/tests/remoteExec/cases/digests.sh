@@ -384,7 +384,7 @@ row_D12() (
 # once, both builds succeed, both trees end with the service's bytes and Rx.A's trace has the service's record, and
 # each Rx.A keeps the line `stamp` of its outputs-stamp check (its files are the cache's entries) with no record
 row_D13() (
-  local dep lock pa pb rca rcb
+  local dep lock pa pb lb rca rcb
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   # Both trees build on D13-a's Lake cache and service, which `enter D13-a` sets
   enter D13-b; enter D13-a; logs D13-a-local
@@ -408,9 +408,12 @@ row_D13() (
   logs D13-b
   (cd "$DW/D13-b" && exec "$LAKE" -v build Rx.B > "$DW/D13-b.out" 2>&1) &
   pb=$!
-  # Until the second waits for the lock (it has the lock file open), has sent its own run of Rx.A, or has ended
+  # The second's Lake: the resident Lake process that runs its build, else its `lake` (`../resident-pid.sh`)
+  lb=$("$TEST_DIR/../resident-pid.sh" "$pb")
+  # Until the second's Lake waits for the lock (it has the lock file open), the second has sent its own run of Rx.A,
+  # or has ended
   for _ in $(seq 1 1200); do
-    [ "$(fds_on "$pb" "$lock" 2> /dev/null || echo 0)" = 0 ] || break
+    [ "$(fds_on "$lb" "$lock" 2> /dev/null || echo 0)" = 0 ] || break
     [ -z "$(run_seq Rx.A)" ] || break
     ! dead "$pb" || break
     sleep 0.1

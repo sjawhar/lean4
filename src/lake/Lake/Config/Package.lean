@@ -368,6 +368,18 @@ public def id? (self : Package) : Option PkgId :=
 @[inline] public def bootstrapIncludeDir (self : Package) : FilePath :=
   self.buildDir / "include"
 
+/-- The stamp file (`Lake.Build.StampStore`) of the package's sources (`Module.sourceStampFile`). -/
+@[inline] public def sourceStampFile (self : Package) : FilePath :=
+  self.buildDir / "source.stamps"
+
+/-- The stamp file (`Lake.Build.StampStore`) of the package's module outputs (`Module.outputsStampFile`). -/
+@[inline] public def outputsStampFile (self : Package) : FilePath :=
+  self.buildDir / "outputs.stamps"
+
+/-- The package's two stamp files, `sourceStampFile` then `outputsStampFile`. -/
+@[inline] public def stampFiles (self : Package) : Array FilePath :=
+  #[self.sourceStampFile, self.outputsStampFile]
+
 /--
 Where static libraries for the package are located.
 The package's `buildDir` joined with its `nativeLibDir` configuration.

@@ -6,7 +6,10 @@ package p
 input_file src where
   path := "input.txt"
 
-/-- A text output (`text := true`), copied from `input.txt`; its cache entry is written, never linked. -/
+/--
+A text output (`text := true`), copied from `input.txt`: a new cache entry is written, while an
+existing entry with the same raw bytes may be linked.
+-/
 @[default_target]
 target out (pkg) : FilePath := do
   withCurrPackage pkg do

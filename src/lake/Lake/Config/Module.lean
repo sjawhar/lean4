@@ -157,7 +157,7 @@ name, its source's hash and import header, with the source's device, inode, size
 and status change times when Lake last read it.
 -/
 @[inline] public def sourceStampFile (self : Module) : FilePath :=
-  self.pkg.buildDir / "source.stamps"
+  self.pkg.sourceStampFile
 
 @[inline] public def irTraceFile (self : Module) : FilePath :=
   self.leanLibPath "ir.trace"
@@ -168,7 +168,7 @@ its name, each output's artifact, with its file's device, inode, size and modifi
 build last found the file to be the artifact cache's entry.
 -/
 @[inline] public def outputsStampFile (self : Module) : FilePath :=
-  self.pkg.buildDir / "outputs.stamps"
+  self.pkg.outputsStampFile
 
 @[inline] public def irPath (ext : String) (self : Module) : FilePath :=
   self.filePath self.pkg.irDir ext

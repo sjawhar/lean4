@@ -168,6 +168,7 @@ Entries already in the file but not in the map will not be removed.
 public def updateFile
   (file : FilePath) (cache : CacheMap)
 : LogIO Unit := do
+  if ← getCheckOnly then return
   createParentDirs file
   discard <| IO.FS.Handle.mk file .append -- ensure file exists
   match (← IO.FS.Handle.mk file .readWrite |>.toBaseIO) with
@@ -189,6 +190,7 @@ will not be written to the file.
 public def writeFile
   (file : FilePath) (cache : CacheMap) (platformIndependent := false)
 : LogIO Unit := do
+  if ← getCheckOnly then return
   createParentDirs file
   match (← IO.FS.Handle.mk file .write |>.toBaseIO) with
   | .ok h =>
@@ -476,6 +478,7 @@ def writeOutputsCore
   (log : Log) (sha256? : Option Sha256Map) (overwrite : Bool) (remote? : Option RemoteExec.Record := none)
   (fromArchive := false)
 : IO Unit := do
+  if ← getCheckOnly then return
   let file := cache.outputsFile scope inputHash
   createParentDirs file
   let out : CacheOutput :=
@@ -590,6 +593,7 @@ removes them: a file whose artifacts were pruned from the cache no longer resolv
 -/
 public def writeUsageIndex (cache : Cache) (scope : String) (localHash name : Hash) (out : Json)
     (log : Log := {}) (compact? : Option ByteArray := none) (remote? : Option RemoteExec.Record := none) : IO Unit := do
+  if ← getCheckOnly then return
   let dir := cache.usageIndexDir scope localHash
   IO.FS.createDirAll dir
   let file := cache.usageIndexFile scope localHash name
@@ -992,6 +996,7 @@ says so (at most three sends), and once with a renewed token after a 401 (see
 def requestRemoteObject
   (service : CacheService) (url : String) (args : Array String) (read : Bool)
 : LogIO RemoteObjectResponse := do
+  if ← getCheckOnly then error "check-only mode cannot request a remote object"
   unless service.sendsCacheToken url do
     error s!"a request for {url} needs the token of `{CacheToken.cmdVar}` for its host"
   IO.FS.withTempFile fun _ headerFile => IO.FS.withTempFile fun _ bodyFile => do
@@ -1125,6 +1130,7 @@ Writes `contents` as the cache artifact `path`: to a new temporary file next to 
 build that inserts the same entry) sees the old file or the whole new one, never a part.
 -/
 def writeArtifactCopy (path : FilePath) (contents : ByteArray) : IO Unit := do
+  if ← getCheckOnly then return
   let tmp ← uniqueTmpPath path
   try
     writeBinFileFlushed tmp contents
@@ -1296,6 +1302,7 @@ where
     | .ok i => cfg.infos[i]?
     | _ => none
   handleTransfer info code out line : StateT TransferState LoggerIO Unit := do
+    if ← getCheckOnly then error "check-only mode cannot persist a transfer"
     let {url, hash, path, extraPaths} := info
     match cfg.kind with
     | .get =>
@@ -1410,6 +1417,9 @@ transfer running, which no `curl` option bounds.
 def runTransfer
   (cfg : TransferConfig) (token? : Option String) (retryUnauthorized retryTransient : Bool)
 : LoggerIO TransferState := do
+  if ← getCheckOnly then error "check-only mode cannot transfer cache artifacts"
+  -- A download's temporary file, and its rename into place, change names in the cache's artifacts
+  linkCarryCheck "CacheService.runTransfer"
   -- Each download goes to a temporary file of this run next to its path
   let tmpSuffix ← uniqueTmpSuffix
   let tmpOf (path : FilePath) : FilePath := path.toString ++ tmpSuffix
@@ -1568,9 +1578,11 @@ public def downloadArtifacts
    (descrs : Array ArtifactDescr) (cache : Cache)
    (service : CacheService) (scope : CacheServiceScope) (force := false)
 : LoggerIO Unit := do
+  if ← getCheckOnly then error "check-only mode cannot download artifacts"
   if descrs.isEmpty then
     logWarning "no artifacts to download"
     return
+  linkCarryCheck "CacheService.downloadArtifacts"
   let {infos, ..} ← descrs.foldlM (init := TransferDict.empty) fun s {descr} => do
     let hash := descr.hash
     let url := service.artifactUrl hash scope
@@ -1761,6 +1773,7 @@ public def downloadRevisionOutputs?
   (localScope : String) (remoteScope : CacheServiceScope)
   (platform := CachePlatform.none) (toolchain := CacheToolchain.none) (force := false)
 : LoggerIO (Option CacheMap) := do
+  if ← getCheckOnly then return none
   -- TODO: toolchain-scoped revision paths for system cache?
   let path := cache.revisionPath localScope rev
   if (← path.pathExists) && !force then

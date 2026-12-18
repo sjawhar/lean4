@@ -1,0 +1,76 @@
+46ddcc00000-46e1cc00000 rw-p 00000000 00:00 0 
+58721bf93000-58721fa5a000 r--p 00000000 08:10 918141                     /scratch/static/bin/lake
+58721fa5a000-587227422000 r-xp 03ac6000 08:10 918141                     /scratch/static/bin/lake
+587227422000-587227760000 r--p 0b48e000 08:10 918141                     /scratch/static/bin/lake
+587227760000-587227770000 rw-p 0b7cb000 08:10 918141                     /scratch/static/bin/lake
+587227770000-587227a37000 rw-p 00000000 00:00 0 
+58724688a000-5872468c0000 rw-p 00000000 00:00 0                          [heap]
+7be664000000-7be664023000 rw-p 00000000 00:00 0 
+7be664023000-7be668000000 ---p 00000000 00:00 0 
+7be66bfff000-7be6ac000000 rw-p 00000000 00:00 0 
+7be6ac000000-7be6ac023000 rw-p 00000000 00:00 0 
+7be6ac023000-7be6b0000000 ---p 00000000 00:00 0 
+7be6b345e000-7be6f345f000 rw-p 00000000 00:00 0 
+7be6f345f000-7be6f36af000 rw-p 00000000 00:00 0 
+7be6f36af000-7be6f36b6000 rw-p 00000000 00:00 0 
+7be6f36b6000-7be6f36ba000 r--p 00000000 00:175 947331                    /usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7
+7be6f36ba000-7be6f3760000 r-xp 00004000 00:175 947331                    /usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7
+7be6f3760000-7be6f376d000 r--p 000aa000 00:175 947331                    /usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7
+7be6f376d000-7be6f376e000 r--p 000b6000 00:175 947331                    /usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7
+7be6f376e000-7be6f376f000 rw-p 000b7000 00:175 947331                    /usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7
+7be6f376f000-7be6f3772000 r--p 00000000 00:175 947330                    /usr/lib/x86_64-linux-gnu/libz.so.1.3.1
+7be6f3772000-7be6f3785000 r-xp 00003000 00:175 947330                    /usr/lib/x86_64-linux-gnu/libz.so.1.3.1
+7be6f3785000-7be6f378b000 r--p 00016000 00:175 947330                    /usr/lib/x86_64-linux-gnu/libz.so.1.3.1
+7be6f378b000-7be6f378c000 r--p 0001c000 00:175 947330                    /usr/lib/x86_64-linux-gnu/libz.so.1.3.1
+7be6f378c000-7be6f378d000 rw-p 0001d000 00:175 947330                    /usr/lib/x86_64-linux-gnu/libz.so.1.3.1
+7be6f378d000-7be6f37b5000 r--p 00000000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7be6f37b5000-7be6f3952000 r-xp 00028000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7be6f3952000-7be6f39a0000 r--p 001c5000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7be6f39a0000-7be6f39a4000 r--p 00212000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7be6f39a4000-7be6f39a6000 rw-p 00216000 00:175 947143                    /usr/lib/x86_64-linux-gnu/libc.so.6
+7be6f39a6000-7be6f39b3000 rw-p 00000000 00:00 0 
+7be6f39b3000-7be6f39b7000 r--p 00000000 00:175 947179                    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+7be6f39b7000-7be6f39da000 r-xp 00004000 00:175 947179                    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+7be6f39da000-7be6f39de000 r--p 00027000 00:175 947179                    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+7be6f39de000-7be6f39df000 r--p 0002b000 00:175 947179                    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+7be6f39df000-7be6f39e0000 rw-p 0002c000 00:175 947179                    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+7be6f39e0000-7be6f39e2000 rw-p 00000000 00:00 0 
+7be6f39e2000-7be6f3ac6000 r--p 00000000 00:175 947157                    /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+7be6f3ac6000-7be6f3e5a000 r-xp 000e4000 00:175 947157                    /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+7be6f3e5a000-7be6f3f79000 r--p 00478000 00:175 947157                    /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+7be6f3f79000-7be6f3ff6000 r--p 00597000 00:175 947157                    /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+7be6f3ff6000-7be6f3ff9000 rw-p 00614000 00:175 947157                    /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+7be6f3ff9000-7be6f3ffc000 rw-p 00000000 00:00 0 
+7be6f3ffc000-7be6f400e000 r--p 00000000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7be6f400e000-7be6f408f000 r-xp 00012000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7be6f408f000-7be6f40dc000 r--p 00093000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7be6f40dc000-7be6f40dd000 r--p 000df000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7be6f40dd000-7be6f40de000 rw-p 000e0000 00:175 947233                    /usr/lib/x86_64-linux-gnu/libm.so.6
+7be6f40de000-7be6f40e6000 r--p 00000000 00:175 947325                    /usr/lib/x86_64-linux-gnu/libuv.so.1.0.0
+7be6f40e6000-7be6f410a000 r-xp 00008000 00:175 947325                    /usr/lib/x86_64-linux-gnu/libuv.so.1.0.0
+7be6f410a000-7be6f4114000 r--p 0002c000 00:175 947325                    /usr/lib/x86_64-linux-gnu/libuv.so.1.0.0
+7be6f4114000-7be6f4115000 r--p 00035000 00:175 947325                    /usr/lib/x86_64-linux-gnu/libuv.so.1.0.0
+7be6f4115000-7be6f4116000 rw-p 00036000 00:175 947325                    /usr/lib/x86_64-linux-gnu/libuv.so.1.0.0
+7be6f4116000-7be6f4120000 r--p 00000000 00:175 947187                    /usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0
+7be6f4120000-7be6f419d000 r-xp 0000a000 00:175 947187                    /usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0
+7be6f419d000-7be6f41b2000 r--p 00087000 00:175 947187                    /usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0
+7be6f41b2000-7be6f41b3000 r--p 0009c000 00:175 947187                    /usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0
+7be6f41b3000-7be6f41b4000 rw-p 0009d000 00:175 947187                    /usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0
+7be6f41b4000-7be6f4257000 r--p 00000000 00:175 947302                    /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35
+7be6f4257000-7be6f43b9000 r-xp 000a3000 00:175 947302                    /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35
+7be6f43b9000-7be6f4445000 r--p 00205000 00:175 947302                    /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35
+7be6f4445000-7be6f4454000 r--p 00291000 00:175 947302                    /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35
+7be6f4454000-7be6f4457000 rw-p 002a0000 00:175 947302                    /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35
+7be6f4457000-7be6f445b000 rw-p 00000000 00:00 0 
+7be6f4460000-7be6f4462000 rw-p 00000000 00:00 0 
+7be6f4462000-7be6f4466000 r--p 00000000 00:00 0                          [vvar]
+7be6f4466000-7be6f4468000 r--p 00000000 00:00 0                          [vvar_vclock]
+7be6f4468000-7be6f446a000 r-xp 00000000 00:00 0                          [vdso]
+7be6f446a000-7be6f446b000 r--p 00000000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7be6f446b000-7be6f4499000 r-xp 00001000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7be6f4499000-7be6f44a4000 r--p 0002f000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7be6f44a4000-7be6f44a6000 r--p 0003a000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7be6f44a6000-7be6f44a7000 rw-p 0003c000 00:175 947112                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+7be6f44a7000-7be6f44a8000 rw-p 00000000 00:00 0 
+7ffcb40f4000-7ffcb4115000 rw-p 00000000 00:00 0                          [stack]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]

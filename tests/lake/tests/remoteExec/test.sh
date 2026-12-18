@@ -157,14 +157,24 @@ print(" ".join(sorted("%s=%s" % (l.get("target"), l.get("result")) for l in ls i
 # plugin wherever it loads a plugin of the workspace, and a request names that library only under the sysroot:
 # the test's Lake has it in tests/lake/.lake/build, so it sends no request that loads a plugin (`plugin … has no
 # path in the action's input root`). Beside Lean, Lake's library is the sysroot's lib/lean/libLake_shared.so.
+# `bin/lake` is a copy, never a hard link: a link, and its removal, moves the change time of $LAKE's file, and each
+# resident Lake process that runs that file then ends, its Lake build changed; where $LAKE is the test runner's own
+# `lake`, those are the processes of every test that runs at the same time. So `toolchain` reads that file's device,
+# inode, link count and change time before it changes anything, and fails where they are not the same after the copy.
 toolchain() {
-  local sysroot f
+  local sysroot f lake id='device %d, inode %i, links %h, changed %z' before after
+  lake=$(command -v "$LAKE")
+  before=$(stat -L -c "$id" -- "$lake")
   sysroot=$(lean --print-prefix)
   rm -rf "$1"; mkdir -p "$1/bin"
   for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
   for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
-  f=$(command -v "$LAKE")
-  ln "$f" "$1/bin/lake" 2> /dev/null || cp "$f" "$1/bin/lake"
+  cp "$lake" "$1/bin/lake"
+  after=$(stat -L -c "$id" -- "$lake")
+  if [ "$after" != "$before" ]; then
+    echo "FAILURE: toolchain changed $lake, the file of \$LAKE: before: $before; after: $after"
+    return 1
+  fi
 }
 
 group_base() {
@@ -533,7 +543,8 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
 
 # The same SIGTERM during a write of the bridge into the workspace: the bridge finishes that write
 # before it exits, so the workspace build lock stays held until the file has landed whole. The write
-# lasts until Lake is gone and the test lets it finish (`FAKE_SLOW_WRITE_GO`).
+# lasts until Lake is gone and the test lets it finish (`FAKE_SLOW_WRITE_GO`). Lake's process group is
+# also that of the resident Lake process that runs the build, which is its own (`../resident-pid.sh`).
 (
   cd "$WORK/termed-write"
   trap 'touch "$WORK/termedw.go"' EXIT
@@ -560,13 +571,16 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   fi
   pgid=$(ps -o pgid= -p "$lake_pid" | tr -d ' ')
   test_exp "$pgid" = "$lake_pid" -a "$pgid" != "$(ps -o pgid= -p $$ | tr -d ' ')"
-  rc=0; kill -TERM -- "-$pgid"; wait "$lake_pid" || rc=$?
+  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid")
+  bgid=$(ps -o pgid= -p "$builder" | tr -d ' ')
+  rc=0; kill -TERM -- "-$pgid" $([ "$bgid" = "$pgid" ] || echo "-$bgid"); wait "$lake_pid" || rc=$?
   test_exp "$rc" = 143
   test_cmd write_started
   test_cmd_fails lock_free .lake/build.lock
   touch "$WORK/termedw.go"
   bridge=$(cat "$WORK/termedw.pid")
   test_cmd wait_dead "$bridge"
+  test_cmd wait_dead "$builder"
   test_cmd lock_free .lake/build.lock
   # The build's bridge, which the pid file names, not the decision's (see `remote2`)
   test_cmd_eq 1 grep -cxF "\"end of input $bridge\"" "$WORK/termedw.exits"
@@ -608,7 +622,8 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
 # A write that the bridge of a killed Lake has started lands before the next Lake takes the workspace
 # build lock, so the next build hashes no file that changes afterwards. The bridge's write of
 # `Rx/A.olean` lasts until the next build waits for the lock (`FAKE_SLOW_WRITE_GO`); Lake is killed
-# during it, and `Rx/A.lean` changes before the next build.
+# during it, and `Rx/A.lean` changes before the next build. Lake is the resident Lake process that
+# runs the build, else `lake` (`../resident-pid.sh`).
 (
   cd "$WORK/late"
   trap 'touch "$WORK/late.go"' EXIT
@@ -630,7 +645,8 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
     kill -9 "$lake_pid"; wait "$lake_pid" || true
     exit 0
   fi
-  kill -9 "$lake_pid"; wait "$lake_pid" || true
+  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid")
+  kill -9 "$builder"; wait "$lake_pid" || true
   test_cmd_fails lock_free .lake/build.lock
   new_a='/-! A leaf module, changed again. -/\n\ndef a := 3\n'
   printf "$new_a" > Rx/A.lean

@@ -65,11 +65,20 @@ public def InputLock.release (lock : InputLock) : BaseIO Unit :=
 
 builtin_initialize inputLockWarned : IO.Ref Bool ← IO.mkRef false
 
-/-- The process's standard error. Within a job, `IO.getStderr` is the job's log (`withLoggedIO`). -/
-builtin_initialize processStderr : IO.FS.Stream ← IO.getStderr
+/--
+The build's standard error: the process's, or in the resident Lake process that of the client whose
+build runs (`resetInputLockState`). Within a job, `IO.getStderr` is the job's log (`withLoggedIO`).
+-/
+builtin_initialize processStderr : IO.Ref IO.FS.Stream ← do IO.mkRef (← IO.getStderr)
+
+/-- Gives the input locks' state the values of a new process whose standard error is `stderr`. -/
+public def resetInputLockState (stderr : IO.FS.Stream) : BaseIO Unit := do
+  inputLockWarned.set false
+  processStderr.set stderr
 
 /-- Opens and locks `file`, returning the handle and the milliseconds spent waiting, if any. -/
 def lockInputFile (file : FilePath) : IO (IO.FS.Handle × Option Nat) := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot create an input lock"
   createParentDirs file
   let h ← IO.FS.Handle.mk file .append
   if (← h.tryLock) then
@@ -84,6 +93,7 @@ Returns `none` if the lock is off or could not be taken; the job should then bui
 If the build was canceled while the job waited, releases the lock and cancels the job.
 -/
 public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option InputLock) := do
+  if ← getCheckOnly then return none
   if (← isBuildLockDisabled) || (← getNoBuild) then
     return none
   let file := (← getLakeCache).inputLockFile scope inputHash
@@ -93,7 +103,8 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
     let msg := s!"could not lock '{file}': {err}; building without the input lock"
     logVerbose msg
     unless (← inputLockWarned.swap true) do
-      discard <| (processStderr.putStrLn s!"warning: {msg}" *> processStderr.flush).toBaseIO
+      let stderr ← processStderr.get
+      discard <| (stderr.putStrLn s!"warning: {msg}" *> stderr.flush).toBaseIO
     return none
   | .ok (handle, waited?) =>
     let lock : InputLock := {handle}
