@@ -44,6 +44,10 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   own : NameMap ModuleUsage.Digest
   used : Array (Name × Array (Name × ModuleUsage.Digest))
   extra : Array Name
+  /-- The declarations of imported modules whose data alone the compile used as machinery
+  (`Lean.recordExtraModUseOfDeclData`), each with its module and its digest as the compile imported it: such a module
+  is in `extra` only if the compile used it otherwise too. -/
+  extraDecls : Array (Name × Name × ModuleUsage.Digest)
   /-- The digest of the bytes of the module's `.resolved` sidecar (`Lean.ModuleUsage.encodeResolved`), which records
   every name whose defining module the compile looked up, used or referred to, grouped by the module the resolver
   mapped it to, each with the kinds under which that module provided it (`readResolvedSidecar`). -/
@@ -190,6 +194,7 @@ instance : FromJson UsageSidecar where
       own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
       used := used.map fun (m, cs) => (m.name, cs.map fun (c, d) => (c.name, d))
       extra := extra.map (·.1.name)
+      extraDecls := ← twoNameDigestRows (← j.getObjVal? "extraDecls")
       resolvedDigest := ← j.getObjValAs? ModuleUsage.Digest "resolvedDigest"
       resolvedAll := ← j.getObjValAs? Bool "resolvedAll"
       providesDigest := ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
@@ -374,6 +379,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (extScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"extra\":".toUTF8
   let (extra, i) ← arr? (pair? name? bool?) b i
+  let i ← lit? b i ",\"extraDecls\":".toUTF8
+  let (extraDecls, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"found\":".toUTF8
   let (found, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"foundAll\":".toUTF8
@@ -428,7 +435,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
     readDecls, readHeaders, readInstances, readModules, readScopes, readStates
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
-    extra := extra.map (·.1)
+    extra := extra.map (·.1), extraDecls
     resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
   }
 
@@ -2251,6 +2258,14 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   -- A kept import's record describes the `.olean` this module reads (`kept := true`); the kept module itself then
   -- makes the verdict `recheck` below (`untrustedClosureModule?`).
   let readUsage? (m : Name) := importUsage? hashes importArts m (kept := true)
+  -- A declaration whose data alone the compile used as machinery: a change of its digest gives `compile`, as a change
+  -- of an `extra` module does; the module's other declarations do not matter.
+  for (m, n, recorded) in usage.extraDecls do
+    unless ← inWorkspace m do continue
+    let some (_, imp) ← readUsage? m
+      | return .compile s!"{m}, whose declaration {n} it used as machinery, has no current usage record"
+    unless (imp.own.find? n).any (·.vouchedEq recorded) do
+      return .compile s!"the declaration {n} of {m}, which it used as machinery, changed"
   for (m, n, recorded) in usage.found do
     unless ← inWorkspace m do continue
     let some (_, imp) ← readUsage? m

@@ -13,7 +13,8 @@ open Lean Lake ModuleUsage
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
-    a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
+    a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.extraDecls == b.extraDecls &&
+    a.resolvedDigest == b.resolvedDigest &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
@@ -119,6 +120,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"extScopes\":") id two
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
+  out := arrayJsonInto (out ++ ",\"extraDecls\":") ic two
   out := arrayJsonInto (out ++ ",\"found\":") own two
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md

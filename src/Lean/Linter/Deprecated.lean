@@ -84,7 +84,7 @@ builtin_initialize deprecatedAttr : ParametricAttribute DeprecationEntry ←
       if newName? == some declName then
         throwError "Invalid `[deprecated]` attribute: `{.ofConstName declName true}` cannot be deprecated in favor of itself"
       if let some newName := newName? then
-        recordExtraModUseFromDecl (isMeta := false) newName
+        recordExtraModUseOfDeclData (isMeta := false) newName
         if getLinterValue linter.deprecated (← getLinterOptions) then
           let env ← getEnv
           if linter.deprecated.deprecatedTarget.get (← getOptions) then

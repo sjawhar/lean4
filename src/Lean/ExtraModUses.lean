@@ -105,9 +105,33 @@ builtin_initialize extraModUsesByChecksRef : IO.Ref (Std.HashSet ExtraModUse) �
 public def extraModUsesByChecks : BaseIO (Std.HashSet ExtraModUse) :=
   extraModUsesByChecksRef.get
 
-def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) :
-    m Unit := do
+/-- The extra module uses of a declaration's data alone (`recordExtraModUseOfDeclData`) recorded in this process while
+usage recording is on, as `(module, declaration)`: the usage data keys such a module on those declarations' digests
+(`ModuleUsage.writeUsage`, `extraDecls`) unless it was also used otherwise (`extraWholeModUsesRef`). Private: it only
+grows, through `recordExtraModUseCore`. -/
+builtin_initialize extraDeclUsesRef : IO.Ref (Std.HashSet (Name × Name)) ← IO.mkRef {}
+
+/-- The modules recorded in this process, while usage recording is on, as extra uses other than of a declaration's
+data: by name (`recordExtraModUse`), for a declaration whose code may run (`recordExtraModUseFromDecl`), or as a module
+that gave a used declaration a non-local attribute. Private: it only grows, through `recordExtraModUseCore`. -/
+builtin_initialize extraWholeModUsesRef : IO.Ref (Std.HashSet Name) ← IO.mkRef {}
+
+/-- The uses `extraDeclUsesRef` holds. -/
+public def extraDeclUses : BaseIO (Std.HashSet (Name × Name)) :=
+  extraDeclUsesRef.get
+
+/-- The modules `extraWholeModUsesRef` holds. -/
+public def extraWholeModUses : BaseIO (Std.HashSet Name) :=
+  extraWholeModUsesRef.get
+
+/-- Records an extra use of module `mod`; `decl?` is the declaration whose data alone the use reads, if it is one. -/
+def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous)
+    (decl? : Option Name := none) : m Unit := do
   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
+  if (← (usageRecordingEnabled : IO Bool)) then
+    match decl? with
+    | some declName => (extraDeclUsesRef.modify (·.insert (mod, declName)) : IO Unit)
+    | none => (extraWholeModUsesRef.modify (·.insert mod) : IO Unit)
   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
@@ -138,6 +162,22 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
+    for modIdx in indirectModUseIdxs env declName do
+      recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
+
+/--
+`recordExtraModUseFromDecl` for a use of the declaration's data alone, its statement and value, with no run of its
+code: a simp lemma a simp call used, a coercion unfolded, the target of an `attribute` command, a `@[csimp]` theorem, a
+`grind` lemma, a deprecated alias's replacement. The usage data then keys the declaration's module on the declaration's
+digest, which covers its statement and value and those of what it refers to, rather than on the module's whole
+digest, unless the module was used otherwise too. A module that gave the declaration a non-local attribute stays a
+whole use: what it added is not in the declaration's digest.
+-/
+public def recordExtraModUseOfDeclData [MonadLiftT IO m] (declName : Name) (isMeta : Bool) : m Unit := do
+  let env ← getEnv
+  if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
+    let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
+    recordExtraModUseCore mod.module isMeta (hint := declName) (decl? := some declName)
     for modIdx in indirectModUseIdxs env declName do
       recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
 

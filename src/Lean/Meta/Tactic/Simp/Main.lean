@@ -739,7 +739,11 @@ private def recordSimpUses (s : State) : MetaM Unit := do
   for (thm, _) in s.usedTheorems.map do
     if let .decl declName .. := thm then
       if !(← isBuiltinSimproc declName) then
-        recordExtraModUseFromDecl (isMeta := false) declName
+        -- A simproc's code runs; a simp lemma or unfolded definition is used for its statement and value alone.
+        if ← isSimproc declName then
+          recordExtraModUseFromDecl (isMeta := false) declName
+        else
+          recordExtraModUseOfDeclData (isMeta := false) declName
 
 def mainCore (e : Expr) (ctx : Context) (s : State := {}) (methods : Methods := {}) : MetaM (Result × State) := do
   let (r, s) ← SimpM.run ctx s methods <| withCatchingRuntimeEx <| simp e
