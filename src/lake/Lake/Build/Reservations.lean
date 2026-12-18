@@ -523,15 +523,21 @@ public def jobFinished (self : StoreReservations) (work : StoreWork) : BaseIO Un
     self.retireIfIdle work
 
 /--
-The creation's `leave` after `publishJob` published the job `task`, then the job's finish map. The
-leave takes no lock: its retire step would find the job published and its finish map not yet run,
-and change nothing. The finish map of a job that has already finished runs here, at once.
+The creation's `leave` after `publishJob` published the job `task`, then the job's finish map. A job
+that has already finished runs its finish map at once, in the leave's locked section when the leave
+takes one.
 -/
 public def leavePublished (self : StoreReservations) (work : StoreWork) (task : Task α) :
     BaseIO Unit := do
-  discard <| work.count.modifyGet fun n => (n - 1, n - 1)
-  if ← IO.hasFinished task then self.jobFinished work
-  else BaseIO.chainTask task fun _ => self.jobFinished work
+  let last := (← work.count.modifyGet fun n => (n - 1, n - 1)) == 0
+  if ← IO.hasFinished task then
+    self.state.atomically do
+      if last then self.retireIfIdle work
+      work.jobDone.set true
+      self.retireIfIdle work
+  else
+    if last then self.state.atomically (self.retireIfIdle work)
+    BaseIO.chainTask task fun _ => self.jobFinished work
 
 /-- A last hold may end a join whose record already finished, so it leaves the counter here. -/
 def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
