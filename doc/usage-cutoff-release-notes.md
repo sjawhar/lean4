@@ -1,0 +1,9 @@
+Usage cutoff (LINUX-2693): what a kept module may differ in
+
+A module the usage cutoff keeps holds the outputs a fresh compile would write, with two stated exceptions.
+
+1. Source positions inside imported values (`Lean.ModuleUsage.syntaxEnc`). A digest of syntax leaves source positions out, so anything a module derives from positions of syntax inside an imported value (for example `getPos?` of syntax in an imported declaration's `mdata`) may be the positions of the compile it was kept from. Positions move whenever lines move, and no kernel check depends on them. Tests: `rf_pos_only`, `rf_pos_content`.
+
+2. Compiled-code entries of imported declarations (`Lean.ModuleUsage.compiledCodeTables`). Reads of an imported declaration's entries in these extensions beyond what the compiler itself reads of them are not tracked: `Lean.Compiler.LCNF.baseExt`, `monoExt`, `impureSigExt`, `specExtension`, `UnreachableBranches.functionSummariesExt`, `trivialStructureInfoExt`, `impureTrivialStructureInfoExt`, `impureTypeExt`, `monoTypeExt`, `ctorLayoutExt`, and `Lean.IR.declMapExt`. A module that inspects such an entry (for example a binder name or an annotation in a cached type, or the code of an LCNF or IR declaration) may hold what the compile it was kept from read. The compiler's own reads, and every change of a declaration's value, type or compiled interface, are covered.
+
+Release check: at every cut that carries the usage cutoff, run `script/usage-cutoff-compiled-readers.py <fork>/src <consumer sources> <each lake-manifest package at its pinned rev>`. It must exit 0 with both halves of its control holding (the planted reader `tests/usage-cutoff-compiled-readers/PlantedReader.lean` reported; the compiler's own `monoTypeExt` read counted as the compiler's), and print the files, lines and declarations it read for every root. A reported reader turns exception 2 off for that reader's extensions: they go back into exact rows before the release.
