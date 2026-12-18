@@ -2388,7 +2388,8 @@ def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExten
     match ext.entryKey? with
     | some k =>
       let found := entries.filter (k · == key)
-      if ext.usagePolicy.declKeyed && env.getModuleIdxFor? key == some m then
+      -- `Option.any`, not `== some m`, which would allocate the `some` on every recorded read
+      if ext.usagePolicy.declKeyed && (env.getModuleIdxFor? key).any (· == m) then
         noteUsageDecl ext.name key found
       else
         noteUsageModule ext.name env.header.moduleNames[m]! found

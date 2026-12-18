@@ -5,12 +5,12 @@ public meta import Lean.Elab.Tactic.Try
 
 /-!
 Error hints made with `MessageData.deferredHint` keep their text and structured suggestions whether
-usage recording is on or off. This run has recording off: the hint is made at once, in the caller's
-state, and reading it never runs its producer again. `deferredHints.lean.init.sh` also compiles this
-file with `-o` and `--usage`, which switches recording on: then the producer runs only when the
-hint's text or suggestions are read, and again on each read. In both modes, moving positions
-(`PosShift`) moves the editor ranges of the hint's suggestions without running its producer, and
-keeps the content of an ordinary lazy message as it is.
+usage recording is on or off. In both modes the producer runs only when the hint's text or
+suggestions are read, and again on each read, so that recording does not change what elaboration
+allocates. This run has recording off; `deferredHints.lean.init.sh` also compiles this file with
+`-o` and `--usage`, which switches recording on. In both modes, moving positions (`PosShift`) moves
+the editor ranges of the hint's suggestions without running its producer, and keeps the content of
+an ordinary lazy message as it is.
 -/
 
 open Lean Elab Term Meta Hint Meta.Tactic.TryThis
@@ -76,12 +76,12 @@ run_elab do
 
   let initialSize := (← getInfoState).trees.size
   let hint ← MessageData.deferredHint mkHint
-  expectRuns runs (if recording then 0 else 1) "making the hint"
+  expectRuns runs 0 "making the hint"
   let trees := (← getInfoState).trees.toArray
   let values := treeValues (trees.extract initialSize trees.size)
-  -- With recording off, consumers that read `TryThisInfo` values directly see the suggestions too.
-  unless recording || (values.filterMap (·.get? TryThisInfo)).size == 2 do
-    throwError "the suggestions of the hint are no `TryThisInfo` values"
+  -- The suggestions are deferred: consumers read them with `tryThisInfos`.
+  unless (values.filterMap (·.get? TryThisInfo)).isEmpty do
+    throwError "the suggestions of the hint were made at once"
   let infos ← getInfos values
   expectRuns runs 1 "reading the suggestions"
   unless infos.map (·.codeActionTitle) == #["Change to HintData.first", "Change to HintData.second"] do
@@ -92,22 +92,21 @@ run_elab do
     throwError "suggestion edits changed"
   unless (← hint.toString) == (← eager.toString) do
     throwError "hint text changed"
-  expectRuns runs (if recording then 2 else 1) "rendering the hint"
+  expectRuns runs 2 "rendering the hint"
   discard <| getInfos values
-  expectRuns runs (if recording then 3 else 1) "reading the suggestions again"
+  expectRuns runs 3 "reading the suggestions again"
   -- Logging an error with the hint, as `throwError` callers do, does not read the hint.
   let messages := (← getThe Core.State).messages
   logError (m!"Unknown constant" ++ hint)
   modifyThe Core.State ({ · with messages := messages })
-  expectRuns runs (if recording then 3 else 1) "logging the hint"
+  expectRuns runs 3 "logging the hint"
 
   let initialSize := (← getInfoState).trees.size
   let runsBefore ← runs.get
   let noRange ← MessageData.deferredHint mkHint (ref? := some .missing)
   unless (← getInfoState).trees.size == initialSize do
     throwError "a hint without a source range added a suggestion leaf"
-  expectRuns runs (if recording then runsBefore else runsBefore + 1)
-    "making a hint without a source range"
+  expectRuns runs runsBefore "making a hint without a source range"
   unless (← noRange.toString) == (← eagerNoRange.toString) do
     throwError "the text of a hint without a source range changed"
   expectRuns runs (runsBefore + 1) "rendering a hint without a source range"
@@ -145,7 +144,7 @@ run_elab do
     throwError "moving changed the widget ranges of an ordinary lazy message"
   unless shiftedProps.extract 2 shiftedProps.size == movedProps do
     throwError "the hint's widget ranges did not move like those of the hint made directly"
-  expectRuns runs (if recording then runsBefore + 1 else runsBefore) "reading the moved hint"
+  expectRuns runs (runsBefore + 1) "reading the moved hint"
 
 public def DeferredHintsData.deferredHintsField (n : Nat) : Nat := n
 
@@ -171,7 +170,7 @@ meta def deferredSolver (_goal : MVarId) (_info : Lean.Meta.Try.Info) :
   return #[← `(tactic| deferredSuggestion)]
 
 -- `deferredSuggestion` leaves the goal open, so `try?` can only succeed through its suggestion,
--- which the hint makes at once with recording off and when `try?` reads it with recording on.
+-- which the hint makes when `try?` reads it.
 #guard_msgs (drop info) in
 set_option debug.tactic.try.onlyUserSuggestions true in
 example : True := by try?

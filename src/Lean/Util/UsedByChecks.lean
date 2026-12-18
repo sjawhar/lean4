@@ -47,6 +47,19 @@ def usageRecordingEnabled : BaseIO Bool :=
   usageRecordingRef.get
 
 /--
+Runs `record a`, a recorder's update of the state that usage recording keeps, without counting what it allocates in
+this thread's heartbeats (`IO.getNumHeartbeats`), as the imported-constant lookup caches do
+(`src/library/const_cache.cpp`): a compile counts heartbeats against `maxHeartbeats`, and recording must not change
+what it elaborates. Not inlined, with the record's work in the function `record`: inlined, the compiler hoisted the pure
+part of a record (`declConstVals` in `recordDeclConsts`) above the counter read, where its allocations counted. Pass a
+closed `record`, which the compiler allocates once, and its data as `a`.
+-/
+@[noinline] def recordUncounted {α : Type} (record : α → BaseIO Unit) (a : α) : BaseIO Unit := do
+  let heartbeats ← IO.getNumHeartbeats
+  record a
+  IO.setNumHeartbeats heartbeats
+
+/--
 Records `n` as used when recording is on: names that reach the current module's compiled code or elaboration
 without occurring in any of its terms, namely a specialization the specialization cache returns (possibly another
 module's), the replacement of a `@[csimp]` theorem, and every declaration the IR interpreter resolves (called from
@@ -54,7 +67,7 @@ module's), the replacement of a `@[csimp]` theorem, and every declaration the IR
 -/
 @[export lean_usage_record_used]
 def recordUsedName (n : Name) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then usedByChecksRef.modify (·.insert n)
+  if (← usageRecordingRef.get) then recordUncounted (fun n => usedByChecksRef.modify (·.insert n)) n
 
 /-- The names recorded as used so far. -/
 def usedNames : BaseIO NameSet :=
@@ -66,7 +79,7 @@ the key, and which one, decides whether the module's compile reuses another modu
 own, so the module's usage data records the key (`ModuleUsage.writeUsage`).
 -/
 def recordSpecLookup (key : Expr) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then specLookupsRef.modify (key :: ·)
+  if (← usageRecordingRef.get) then recordUncounted (fun key => specLookupsRef.modify (key :: ·)) key
 
 /-- The specialization-cache keys looked up so far (`recordSpecLookup`), in the order looked up. -/
 def lookedUpSpecKeys : BaseIO (Array Expr) := do
@@ -310,10 +323,8 @@ nodes), collected natively (`src/library/usage_digest.cpp`): each name object on
 @[extern "lean_usage_expr_consts"]
 opaque exprConsts (e : @& Expr) : Array Name
 
-/-- When recording is on, records the constants of `decl` as used and, per constant it adds as given, its
-`DeclConsts`, computed here from `decl` itself. -/
-def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
-  unless (← usageRecordingRef.get) do return
+/-- `recordDeclConsts`' record, run uncounted (`recordUncounted`). -/
+private def recordDeclConstsCore (decl : Declaration) : BaseIO Unit := do
   let some vals := declConstVals decl | do
     let used := decl.foldExprM (m := Id) (fun s e => (exprConsts e).foldl (·.insert ·) s) ({} : NameSet)
     usedByChecksRef.modify fun acc => used.foldl (·.insert ·) acc
@@ -323,6 +334,11 @@ def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
     (n, ({ type, value?, consts } : DeclConsts))
   usedByChecksRef.modify fun acc => recs.foldl (fun acc (_, r) => r.consts.foldl (·.insert ·) acc) acc
   declConstsRef.modify fun m => recs.foldl (fun m (n, r) => m.insert n r) m
+
+/-- When recording is on, records the constants of `decl` as used and, per constant it adds as given, its
+`DeclConsts`, computed here from `decl` itself, uncounted (`recordUncounted`). -/
+def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
+  if (← usageRecordingRef.get) then recordUncounted recordDeclConstsCore decl
 
 /-- The `DeclConsts` recorded so far. -/
 def recordedDeclConsts : BaseIO (NameMap DeclConsts) :=

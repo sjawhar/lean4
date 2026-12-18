@@ -11,7 +11,6 @@ prelude
 public import Lean.Meta.TryThis
 public import Lean.Util.Diff
 import Init.Data.String.Csimp
-import Lean.Util.UsedByChecks
 
 public section
 
@@ -552,18 +551,15 @@ private def mkDeferredHintMessage (produce : Unit → BaseIO MessageData) : Mess
 Makes an error hint with `mk`, which should return a hint made with `MessageData.hint` (or `.nil`),
 with all suggestions at `ref?` or the current reference and without suggestion-specific spans.
 
-While usage recording is off (`usageRecordingEnabled`), `mk` runs at once in the caller's state.
-While it is on, `mk` runs each time the hint's text or suggestions are read, in the caller's context
-with fresh heartbeats and a state that is then discarded, so that an error that elaboration discards
-records no reads of the environment for its hint. Custom info consumers must use
-`Meta.Tactic.TryThis.tryThisInfos` to read the deferred suggestions.
+`mk` runs each time the hint's text or suggestions are read, in the caller's context with fresh
+heartbeats and a state that is then discarded, so that an error that elaboration discards records no
+reads of the environment for its hint. It runs so whether or not usage recording is on: what the
+caller allocates, which its heartbeats count, must not depend on recording. Custom info consumers
+must use `Meta.Tactic.TryThis.tryThisInfos` to read the deferred suggestions.
 -/
 def _root_.Lean.MessageData.deferredHint (mk : CoreM MessageData)
     (ref? : Option Syntax := none) : CoreM MessageData := do
   let ref := ref?.getD (← getRef)
-  unless ← usageRecordingEnabled do
-    -- not `withRef`, which keeps the current reference when `ref` has no position
-    return ← withReader ({ · with ref := ref }) mk
   -- The producer's Core state is discarded, so it must not record type class cache dependencies
   -- (`Core.State.recordedDeps`); native imported-read recording stays active.
   let ctx := { (← read) with ref, cancelTk? := none, isRecordingDeps := false }
@@ -584,10 +580,8 @@ def _root_.Lean.MessageData.deferredHint (mk : CoreM MessageData)
   return mkDeferredHintMessage fun _ => do return (← run).1
 
 /--
-Makes an error hint without suggestions with `mk` (`MessageData.hint'`): at once while usage
-recording is off, and otherwise each time the message is read, as `MessageData.deferredHint` does.
+Makes an error hint without suggestions with `mk` (`MessageData.hint'`), each time the message is
+read, as `MessageData.deferredHint` does.
 -/
-def _root_.Lean.MessageData.deferredHint' (mk : Unit → MessageData) : BaseIO MessageData := do
-  if ← usageRecordingEnabled then
-    return mkDeferredHintMessage fun _ => return mk ()
-  return mk ()
+def _root_.Lean.MessageData.deferredHint' (mk : Unit → MessageData) : BaseIO MessageData :=
+  return mkDeferredHintMessage fun _ => return mk ()

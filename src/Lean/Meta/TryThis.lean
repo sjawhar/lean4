@@ -182,9 +182,8 @@ structure TryThisInfo : Type where
   deriving TypeName
 
 /--
-Deferred suggestions from an error hint that `MessageData.deferredHint` makes while usage recording
-is on. The producer runs when a consumer reads the suggestions, not when elaboration constructs an
-error that it may discard.
+Deferred suggestions from an error hint that `MessageData.deferredHint` makes. The producer runs when
+a consumer reads the suggestions, not when elaboration constructs an error that it may discard.
 
 Use `tryThisInfos` to read custom info values containing either eager or deferred suggestions.
 -/
@@ -201,8 +200,8 @@ def tryThisInfos (value : Dynamic) : BaseIO (Array TryThisInfo) := do
   return #[]
 
 /--
-The tag of a hint that `MessageData.deferredHint` or `MessageData.deferredHint'` makes while usage
-recording is on: a lazy message that makes the hint each time it is read. The hint can hold
+The tag of a hint that `MessageData.deferredHint` or `MessageData.deferredHint'` makes: a lazy
+message that makes the hint each time it is read. The hint can hold
 suggestion widgets, whose editor ranges `Language.Lean.PosShift.mapMessageData` moves; it leaves
 the content of other lazy messages as it is.
 -/

@@ -113,7 +113,7 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
     if (← (usageRecordingEnabled : IO Bool)) then
-      (extraModUsesByChecksRef.modify (·.insert entry) : IO Unit)
+      (recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry : IO Unit)
     modifyEnv (extraModUses.addEntry · entry)
 
 /--
