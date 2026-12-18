@@ -110,27 +110,26 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   restore_check shared-reads "$SERVER_LOG" "$stale_hash" 1
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
-  # With the cutoff on, another worktree sharing the local cache must not let an unmarked local mapping hide the
-  # checked shared-cache entry. Its own next build replays the marked trace, without even reading the shared cache.
-  if [ "$cutoff" = 1 ]; then
-    tree="$W/shared-local-$s"
-    make_chain "$tree"
-    printf '\ndef secondWorktree : Nat := 0\n' >> "$tree/T/B.lean"
-    restore_build "shared-local-$s" "restore-$s" "$tree" T.B
-    line_result "shared-local-$s" T.A bucket
-    test_cmd_eq T.B run_targets "shared-local-$s"
-    restore_check untouched "$W/shared-local-$s.requests" "$tree" T.A
-    restore_check mark "$tree/$OUT/A.trace"
-    mappings_before=$(count_path /in/ "$SERVER_LOG")
-    artifacts_before=$(count_path /a/ "$SERVER_LOG")
-    restore_build "shared-again-$s" "restore-$s" "$tree" T.B
-    hello_only "shared-again-$s"
-    line_result "shared-again-$s" T.A local-cache
-    restore_check mark "$tree/$OUT/A.trace"
-    test_exp "$(count_path /in/ "$SERVER_LOG")" = "$mappings_before"
-    test_exp "$(count_path /a/ "$SERVER_LOG")" = "$artifacts_before"
-    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
-  fi
+  # Another worktree sharing the local cache must not let the unmarked local mapping that the restore wrote hide the
+  # checked shared-cache entry, with the cutoff on or off. Its own next build takes the marked trace without even
+  # reading the shared cache: with the cutoff off by the outputs stamp, which needs no record.
+  tree="$W/shared-local-$s"
+  make_chain "$tree"
+  printf '\ndef secondWorktree : Nat := 0\n' >> "$tree/T/B.lean"
+  restore_build "shared-local-$s" "restore-$s" "$tree" T.B
+  line_result "shared-local-$s" T.A bucket
+  test_cmd_eq T.B run_targets "shared-local-$s"
+  restore_check untouched "$W/shared-local-$s.requests" "$tree" T.A
+  restore_check mark "$tree/$OUT/A.trace"
+  mappings_before=$(count_path /in/ "$SERVER_LOG")
+  artifacts_before=$(count_path /a/ "$SERVER_LOG")
+  restore_build "shared-again-$s" "restore-$s" "$tree" T.B
+  hello_only "shared-again-$s"
+  line_result "shared-again-$s" T.A "$([ "$cutoff" = 1 ] && echo local-cache || echo stamp)"
+  restore_check mark "$tree/$OUT/A.trace"
+  test_exp "$(count_path /in/ "$SERVER_LOG")" = "$mappings_before"
+  test_exp "$(count_path /a/ "$SERVER_LOG")" = "$artifacts_before"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
 
   # (4) Without LAKE_REMOTE_CACHE, the requests and results are those of the base Lake.
   make_chain "$W/unset-$s"
@@ -165,16 +164,22 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
     test_cmd diff "$W/restore-$s.messages" <("$PYTHON" "$RESTORE_CHECK" messages "$W/base-$s.out")
   fi
 
+  # A current trace with no service record, here a plain-route compile's, proves no checked shared read: with the
+  # cutoff on, the service build restores A from the shared entry instead of sending it to the service. Without
+  # LAKE_REMOTE_CACHE the build reads nothing.
   : > "$SERVER_LOG"
   if [ "$cutoff" = 1 ]; then
     restore_build "cutoff-on-current-$s" "plain-$s" "$W/plain-$s" T.A
-    test_cmd_eq T.A run_targets "cutoff-on-current-$s"
+    hello_only "cutoff-on-current-$s"
+    line_result "cutoff-on-current-$s" T.A bucket
+    restore_check mark "$W/plain-$s/$OUT/A.trace"
+    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   else
     LAKE_CACHE_DIR="$W/plain-$s.cache" FAKE_CAS="$W/plain-current-$s.cas" \
       remote_build "cache-unset-current-$s" "$W/plain-$s" T.A
     hello_only "cache-unset-current-$s"
+    restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
   fi
-  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
   if [ "$cutoff" = 0 ]; then
     LAKE_CACHE_DIR="$W/push-$s.cache" build_at "archive-pack-$s" "$W/push-$s" T.A -o "$W/archive-$s.jsonl"
@@ -188,11 +193,14 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
 t = json.load(open(sys.argv[1]))
 assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromRemoteCache"), t' \
       "$W/archive-$s/$OUT/A.trace"
+    # The archive mark proves no checked shared read either: the shared entry restores A.
     : > "$SERVER_LOG"
     LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" LAKE_REMOTE_CACHE=ok \
       remote_build "archive-current-$s" "$W/archive-$s" T.A
-    test_cmd_eq T.A run_targets "archive-current-$s"
-    restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
+    hello_only "archive-current-$s"
+    line_result "archive-current-$s" T.A bucket
+    restore_check mark "$W/archive-$s/$OUT/A.trace"
+    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   fi
 
   # (7) A whose compile reads the client's environment: the plain route pushes A with the value 1. The restore and the

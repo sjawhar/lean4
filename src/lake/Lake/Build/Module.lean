@@ -4107,11 +4107,12 @@ def needServiceRecord (s : RemoteSession) (usage : Bool) (remote? : Option Remot
   if remote?.isSome then return false
   if fromArchive || usage then buildUsesService s else pure false
 
-/-- Replay alone cannot distinguish a plain shared-cache prefetch from other recordless local outputs. -/
-def needsSharedCacheCheck (usage : Bool) (savedTrace : SavedTrace) (inputHash : Hash) : JobM Bool := do
-  if usage || (← getLakeEnv).remoteCache?.isNone then return false
+/-- Replay alone cannot distinguish a plain shared-cache prefetch from other recordless local outputs, an archive's
+included, nor, with the usage cutoff on, from outputs that the cutoff kept for another input (L4). -/
+def needsSharedCacheCheck (savedTrace : SavedTrace) (inputHash : Hash) : JobM Bool := do
+  if (← getLakeEnv).remoteCache?.isNone then return false
   let .ok data := savedTrace | return false
-  return data.depHash == inputHash && data.remote?.isNone && !data.fromArchive && !data.fromRemoteCache
+  return data.depHash == inputHash && data.remote?.isNone && !data.fromRemoteCache
 
 /--
 Replays a current trace or restores a Lake cache hit, including a checked shared-cache entry. The cutoff may then keep
@@ -4131,7 +4132,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- A replay or a restore that fails did not bring the outputs into the tree
   line.outcome.set (.error "materialize")
   let usage ← usageCutoffEnabled
-  let shared ← needsSharedCacheCheck usage savedTrace inputHash
+  let shared ← needsSharedCacheCheck savedTrace inputHash
   if shared then
     line.found.set none
     -- A local trace or mapping cannot vouch for the shared entry, even when its input hash is current.
@@ -4524,9 +4525,10 @@ where
   /- Restores a checked shared-cache hit, or a trace of one, without requiring a service record. For other hits,
   `needRecord` takes the hit's service record and whether an archive, its mark or the usage cutoff requires a record.
   An archive has no record. Local mappings never carry the shared-cache mark; an unpack's trace records its origin
-  (`Module.unpackLtar`). -/
+  (`Module.unpackLtar`). With `sharedFirst`, a Lake cache mapping with no record and neither mark is checked against
+  the shared cache's entry of the input first, as `needsSharedCacheCheck` does for a current trace. -/
   fetchFromCache? presetup savedTrace restoreAll (line? : Option ModuleLine) (inputHash? : Option Hash := none)
-      (remoteRead := true) (allowHeld := true)
+      (remoteRead := true) (allowHeld := true) (sharedFirst := false)
       (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
@@ -4555,7 +4557,19 @@ where
         let usage ← usageCutoffEnabled
         let refused ← if rejected then pure true else
           needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive || usage)
-        if !refused then
+        -- A mapping that an earlier shared restore wrote proves no checked read of this build (L4). A trace hit is
+        -- left out: `Module.fetchRemote` already checked the shared entry for a current unmarked trace.
+        let fromTrace := match savedTrace with
+          | .ok data => data.depHash == inputHash && data.outputs?.isSome
+          | _ => false
+        if !refused && sharedFirst && readShared && !fromTrace && hit.remote?.isNone && !archive &&
+            !hit.fromArchive then
+          let shared? ← getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash)
+            (localRead := false)
+          match shared? with
+          | some shared => if (← mod.recordRejected shared.remote?) then pure (some hit) else pure (some shared)
+          | none => pure (some hit)
+        else if !refused then
           pure (some hit)
         else if readShared then
           let shared? ← getArtifactsUsingCache? inputHash mod.pkg mod.name.toString (some presetup.srcHash)
@@ -4760,7 +4774,7 @@ where
       else pure none
     let some restore := restore? | return none
     match ← fetchFromCache? presetup savedTrace restore (some line)
-        (remoteRead := (← getLakeEnv).remoteCache?.isSome)
+        (remoteRead := (← getLakeEnv).remoteCache?.isSome) (sharedFirst := true)
         (needRecord := needRecord) with
     | .complete arts => return some arts
     | .incomplete savedTrace (some ltar) =>
@@ -4848,7 +4862,7 @@ where
     if savedTrace.remote?.isSome && (← mod.usableRecord? savedTrace).isNone then return none
     let admit : JobM Bool := do
       let usage ← usageCutoffEnabled
-      if ← needsSharedCacheCheck usage savedTrace (← getTrace).hash then return false
+      if ← needsSharedCacheCheck savedTrace (← getTrace).hash then return false
       return !(← needServiceRecord s usage savedTrace.remote? savedTrace.fromArchive)
     mod.unchangedOutputs? savedTrace (← getTrace).hash (hashFiles := true) (admit := admit)
   fetchLocal (presetup : ModulePreSetup) (sawDone : Bool) (line? : Option ModuleLine) :
