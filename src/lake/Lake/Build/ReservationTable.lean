@@ -455,6 +455,7 @@ structure Readers (m : Type → Type) (κ σ : Type) where
   tokenNow : Nat → m (Option TokenView)
   /-- Drops what the check has read, once a recheck saw it change. -/
   forget : m Unit
+  note : Nat → m Unit
 
 /-- What one check has read of the runtime's edges and tokens. -/
 structure Reads (κ σ : Type) where
@@ -463,7 +464,8 @@ structure Reads (κ σ : Type) where
 
 def checkReaders [Monad m] (readEdges : RecId → m (List (Target κ σ × Option Nat)))
     (ended jobEnded : RecId → m Bool) (snapEnded : σ → m Bool) (snapId : σ → Nat)
-    (snapTokens : σ → List Nat) (joinLife : JoinId → m JoinLife) (readToken : Nat → m (Option TokenView)) :
+    (snapTokens : σ → List Nat) (joinLife : JoinId → m JoinLife) (readToken : Nat → m (Option TokenView))
+    (note : Nat → m Unit) :
     Readers (StateT (Reads κ σ) m) κ σ where
   edges r := do
     if let some es := (← get).edges[r]? then return es
@@ -484,6 +486,7 @@ def checkReaders [Monad m] (readEdges : RecId → m (List (Target κ σ × Optio
   edgesNow r := StateT.lift (readEdges r)
   tokenNow id := StateT.lift (readToken id)
   forget := set ({} : Reads κ σ)
+  note k := StateT.lift (note k)
 
 def liveToken [Monad m] (R : Readers m κ σ) (id : Nat) : m (Option TokenView) := do
   match ← R.token id with
@@ -498,6 +501,7 @@ partial def closure [Monad m] (R : Readers m κ σ) (todo : List Nat) (seen : St
   | id :: rest =>
     if seen.contains id then return ← closure R rest seen out
     let seen := seen.insert id
+    R.note 10
     match ← liveToken R id with
     | none => closure R rest seen out
     | some view => closure R (view.inputs ++ view.inner ++ rest) seen (out.push (id, view))
@@ -652,6 +656,7 @@ partial def closureFrom [Monad m] (R : Readers m κ σ) (reached : Std.HashSet N
   | id :: rest =>
     if seen.contains id then return ← closureFrom R reached rest seen out
     let seen := seen.insert id
+    R.note 10
     match ← liveToken R id with
     | none => closureFrom R reached rest seen out
     | some view =>
@@ -701,6 +706,7 @@ partial def search [Monad m] (R : Readers m κ σ)
     (parents : Std.HashMap Node (Node × Witness κ σ)) (seen : Std.HashSet Node) :
     m (Option (Found κ σ)) := do
   let some node := queue[i]? | return none
+  R.note 8
   let es ← nodeEdges R table node
   if let some (source, goal) := goal? then
     if source == node.record then
@@ -735,6 +741,7 @@ partial def reaches [Monad m] (R : Readers m κ σ) (table : Table κ σ) (block
     (allowSnapshots viaHolders : Bool) (goal : Node → List (Witness κ σ × Target κ σ) → Bool)
     (queue : Array Node) (i : Nat) (seen : Std.HashSet Node) : m (Bool × Std.HashSet Node) := do
   let some node := queue[i]? | return (false, seen)
+  R.note 15
   let es ← nodeEdges R table node
   if goal node es then return (true, seen)
   match ← expand R table blocked [] none allowSnapshots node es (queue, {}, seen) with
@@ -782,12 +789,14 @@ partial def reach [Monad m] (R : Readers m κ σ) (table : Table κ σ) (blocked
   | [] => return out
   | .key k :: rest =>
     if out.keys.contains k then return ← reach R table blocked rest out
+    R.note 12
     let records := (table.live.getD k []).filter (active table)
     let holders := if records.isEmpty then [] else (table.keyHolders.getD k {}).toList
     reach R table blocked (records.map Reach.record ++ holders.map Reach.token ++ rest)
       {out with keys := out.keys.insert k}
   | .record r :: rest =>
     if out.records.contains r || !active table r then return ← reach R table blocked rest out
+    R.note 12
     let mut next := rest
     for (target, _) in ← R.edges r do
       next ← reachTarget R blocked next target
@@ -799,6 +808,7 @@ partial def reach [Monad m] (R : Readers m κ σ) (table : Table κ σ) (blocked
   | .token t :: rest =>
     if out.tokens.contains t then return ← reach R table blocked rest out
     let out := {out with tokens := out.tokens.insert t}
+    R.note 12
     let some view ← liveToken R t | return ← reach R table blocked rest out
     let creation := active table view.record
     let mut next := (view.inputs ++ view.inner).map Reach.token ++ rest
@@ -921,8 +931,12 @@ def cycleKeys (table : Table κ σ) (j : Join κ) (stack : List κ) (path : List
 
 partial def joinLoop [Monad m] (R : Readers m κ σ) (j : Join κ)
     (p : Progress κ σ) (blocked : Std.HashSet Nat) : m (Progress κ σ × Option (List κ)) := do
+  R.note 9
+  R.note 20
   let p ← pruneJoins R.joinLife p
+  R.note 25
   if !(← mayClose R p.table blocked j) then return (p, none)
+  R.note 26
   let (stack, pinned) ← joinStack R p.table j false
   let (closeAt, own?) := closers p.table j stack
   let some found ← findFrom R p.table blocked closeAt own? true none [{record := j.target}]
@@ -1033,33 +1047,47 @@ nodes to the later joins' searches, since none of them meets the same goal eithe
 partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
     (only? : Option (List JoinId)) (p : Progress κ σ) (blocked : Std.HashSet Nat) (start : JoinId := 0) :
     m (Progress κ σ × Option (List κ)) := do
+  R.note 20
   let p ← pruneJoins R.joinLife p
+  R.note 1
+  for _ in p.table.index.untasked do R.note 17
+  R.note 21
   let ids ← candidates R p.table blocked origin
   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+  for _ in ids do R.note 13
   let (records, tokens) := origin.named
   let mut missed : Std.HashSet Node := {}
   let mut missedFallback : Std.HashSet Node := {}
   for id in ids do
+    R.note 24
     let some j := p.table.joins[id]? | continue
     if !j.counted then continue
     let life ← R.joinLife id
     if life == .dormant then continue
-    if life == .ended then return ← checkLoop R origin only? (p.apply (endJoin p.table id)) blocked id
+    if life == .ended then
+      R.note 5
+      return ← checkLoop R origin only? (p.apply (endJoin p.table id)) blocked id
     if !origin.forces id then
       let first : Node := {record := j.target}
       let live := life == .live
       let seen := if live then missed else missedFallback
       if !active p.table j.target || seen.contains first then continue
+      R.note 14
+      R.note 22
       let (met, seen) ← reaches R p.table blocked live origin.viaHolders
         (origin.goal R.snapId records tokens live) #[first] 0 (seen.insert first)
       if !met then
         if live then missed := seen else missedFallback := seen
         continue
+    R.note 23
     let (stack, pinned) ← joinStack R p.table j (life == .fallback)
+    R.note 2
     let some found ← findCycle R p.table blocked j stack life origin.newEdge? | continue
     let some closing := found.closing? | continue
     let (retiredProgress, retired) ← retireEnded R p (found.path ++ closingRecords p.table pinned closing)
-    if retired then return ← checkLoop R origin only? retiredProgress blocked id
+    if retired then
+      R.note 3
+      return ← checkLoop R origin only? retiredProgress blocked id
     let (blocked, valid) ← revalidate R p.table blocked found.edges
     if !valid then return ← checkLoop R origin only? p blocked id
     let currentLife ← R.joinLife id
@@ -1076,10 +1104,13 @@ public def checkFetch [Monad m]
     (edges : RecId → m (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → m Bool)
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
-    (table : Table κ σ) (source : RecId) (target : Target κ σ) : m (Update κ σ (Option (List κ))) := do
+    (table : Table κ σ) (source : RecId) (target : Target κ σ) (note : Nat → m Unit := fun _ => pure ()) :
+    m (Update κ σ (Option (List κ))) := do
   if !active table source then return {table := table, value := none}
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
+  note 11
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token note
   let (p, cycle?) ← (checkLoop R (.edge source target) none {table := table} {}).run' {}
+  note 27
   return {table := p.table, value := cycle?, endedJoins := p.debit, finished := p.finished}
 
 /--
@@ -1091,11 +1122,14 @@ public def checkJoins [Monad m]
     (edges : RecId → m (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → m Bool)
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
-    (table : Table κ σ) (only? : Option (List JoinId) := none) (fresh? : Option Fresh := none) :
+    (table : Table κ σ) (only? : Option (List JoinId) := none) (fresh? : Option Fresh := none)
+    (note : Nat → m Unit := fun _ => pure ()) :
     m (Update κ σ (Option (List κ))) := do
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
+  note 11
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token note
   let origin : Origin κ σ := match fresh? with | some f => .fresh f | none => .all
   let (p, cycle?) ← (checkLoop R origin only? {table := table} {}).run' {}
+  note 27
   return {table := p.table, value := cycle?, endedJoins := p.debit, finished := p.finished}
 
 /--
@@ -1108,17 +1142,20 @@ public def join [Monad m]
     (snapEnded : σ → m Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → m JoinLife) (token : Nat → m (Option TokenView))
     (table : Table κ σ) (target : RecId) (stack : List κ) (owner? : Option RecId)
-    (scope? : Option Nat := none) (outlivesOwner : Bool := false) :
+    (scope? : Option Nat := none) (outlivesOwner : Bool := false) (note : Nat → m Unit := fun _ => pure ()) :
     m (Update κ σ (Except (List κ) JoinId)) := do
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token note
   let j : Join κ := {stack, target, owner?, scope?, outlivesOwner}
   let (p, cycle?) ← (joinLoop R j {table := table} {}).run' {}
+  note 27
   if let some keys := cycle? then
     return {table := p.table, value := .error keys, endedJoins := p.debit + 1, finished := p.finished}
   let mut p := p
   if let some owner := owner? then
     if let some targetRecord := p.table.records[target]? then
+      note 11
       let (c, keys?) ← (checkLoop R (.edge owner (.key targetRecord.key)) none p {}).run' {}
+      note 27
       if let some keys := keys? then
         return {table := c.table, value := .error keys, endedJoins := c.debit + 1, finished := c.finished}
       p := c

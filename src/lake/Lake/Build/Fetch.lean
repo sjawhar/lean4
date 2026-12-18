@@ -159,23 +159,23 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     return ← run do recordFetch key; return job
   let owner? := res.work?
   -- Made before the lock; a request that joins or finds the job stored drops them.
-  let fresh ← StoreWork.new 0 key
-  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
-  let decision : Reserve key ← res.state.atomically do
+  let fresh ← profTimeAny 8 (StoreWork.new 0 key)
+  let promise : IO.Promise (StoreCreationOutcome key) ← profTimeAny 8 IO.Promise.new
+  let decision : Reserve key ← profAtomically 0 res.state do
     let s ← get
-    let stored? := (← store.get).get? key
-    let u := ReservationTable.reserve s.table key stored?.isSome (owner?.map (·.id))
+    let stored? ← profTimeIO 7 do return (← store.get).get? key
+    let u ← profTime 1 fun _ => ReservationTable.reserve s.table key stored?.isSome (owner?.map (·.id))
     match stored?, u.value with
     | some job, _ =>
       set {s with table := u.table}
       return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
-      let (made, joined) := s.counts.getD key (0, 0)
-      set {s with
-        table := u.table, promises := s.promises.insert key promise,
-        records := s.records.insert id work,
-        counts := s.counts.insert key (made + 1, joined)}
+      let (made, joined) ← profTime 6 fun _ => s.counts.getD key (0, 0)
+      let promises ← profTime 5 fun _ => s.promises.insert key promise
+      let records ← profTime 4 fun _ => s.records.insert id work
+      let counts ← profTime 6 fun _ => s.counts.insert key (made + 1, joined)
+      set {s with table := u.table, promises, records, counts}
       return .reserved work promise
     | none, .mustJoin target =>
       let some promise := s.promises.get? key
@@ -192,6 +192,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
         (StoreReservations.hasEnded s) (StoreReservations.jobEnded s) StoreReservations.snapEnded
         StoreReservations.snapId StoreReservations.snapTokens (StoreReservations.joinLife s) res.token
         u.table target stack (owner?.map (·.id)) (scopeTask?.map (·.id)) scope.outlivesOwner
+        profNote
       match ← res.install j with
       | .error cycle => return .cycle cycle
       | .ok id =>
@@ -211,7 +212,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.state.atomically do
+      profAtomically 1 res.state do
         res.install (ReservationTable.endJoin (← get).table id)
     match outcome with
     | .ok job => return .ok job log
@@ -236,7 +237,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.leavePublished work job.task
       return .ok job log
     | .error e log =>
-      res.state.atomically do
+      profAtomically 2 res.state do
         let s ← get
         work.creating.set false
         set {s with
