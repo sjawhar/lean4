@@ -158,6 +158,9 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   if let some job := (← store.get).get? key then
     return ← run do recordFetch key; return job
   let owner? := res.work?
+  -- Made before the lock; a request that joins or finds the job stored drops them.
+  let fresh ← StoreWork.new 0 key
+  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
   let decision : Reserve key ← res.state.atomically do
     let s ← get
     let stored? := (← store.get).get? key
@@ -167,8 +170,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       set {s with table := u.table}
       return .stored job
     | none, .reserved id =>
-      let promise ← IO.Promise.new
-      let work ← StoreWork.new id key
+      let work := {fresh with id}
       let (made, joined) := s.counts.getD key (0, 0)
       set {s with
         table := u.table, promises := s.promises.insert key promise,
@@ -231,8 +233,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | .ok job log =>
       -- Resolving runs the promise's sync continuations on this thread, and one may take the lock.
       promise.resolve (.ok job)
-      res.leave work
-      BaseIO.chainTask job.task fun _ => res.jobFinished work
+      res.leavePublished work job.task
       return .ok job log
     | .error e log =>
       res.state.atomically do
