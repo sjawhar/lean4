@@ -55,6 +55,8 @@ public structure TaskCell where
   marked too, so a hold or a release walks below a cell only when it is marked.
   -/
   reachesJoin : IO.Ref Bool
+  /-- The hold epoch in which a walk found this cell not counting; `0` for none. -/
+  deadIn : IO.Ref Nat
 
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
 def registryShards : Nat := 64
@@ -66,26 +68,46 @@ def TaskRegistry.lookup (registry : TaskRegistry) (id : Nat) : BaseIO (Option Ta
   let some shard := registry[id % registryShards]? | return none
   shard.atomically (return (← get)[id]?)
 
-/-- Whether a cell in `todo`, or a cell above it through a chain of holds, still runs. -/
-partial def TaskRegistry.countsLoop (registry : TaskRegistry) (seen : Std.HashSet Nat) :
-    List Nat → BaseIO (Bool × Std.HashSet Nat)
-  | [] => return (false, seen)
+/--
+The epoch of holds. Only a new hold link can make a finished cell count again, since `done` is never
+cleared, so a cell found not counting stays so until `takeHolds` adds a link and raises the epoch.
+Shared by every build: a cell belongs to one build, and the epoch only rises.
+-/
+builtin_initialize holdEpoch : IO.Ref Nat ← IO.mkRef 1
+
+/--
+Whether a cell in `todo`, or a cell above it through a chain of holds, still runs. A cell found not
+counting in `epoch` is not walked again. A negative answer also returns every cell it walked: the
+walk visited all their holders, so none of them counts.
+-/
+partial def TaskRegistry.countsLoop (registry : TaskRegistry) (epoch : Nat) (seen : Std.HashSet Nat)
+    (walked : Array TaskCell) : List Nat → BaseIO (Bool × Std.HashSet Nat × Array TaskCell)
+  | [] => return (false, seen, walked)
   | id :: rest => do
-    if seen.contains id then return ← TaskRegistry.countsLoop registry seen rest
-    let some c ← TaskRegistry.lookup registry id | return ← TaskRegistry.countsLoop registry (seen.insert id) rest
-    if !(← c.done.get) then return (true, seen)
-    TaskRegistry.countsLoop registry (seen.insert id) ((← c.holders.get) ++ rest)
+    if seen.contains id then return ← TaskRegistry.countsLoop registry epoch seen walked rest
+    let some c ← TaskRegistry.lookup registry id
+      | return ← TaskRegistry.countsLoop registry epoch (seen.insert id) walked rest
+    if (← c.deadIn.get) == epoch then
+      return ← TaskRegistry.countsLoop registry epoch (seen.insert id) walked rest
+    if !(← c.done.get) then return (true, seen, walked)
+    TaskRegistry.countsLoop registry epoch (seen.insert id) (walked.push c) ((← c.holders.get) ++ rest)
 
 /--
 The hold rule: a task's work counts while its task runs or a cell that counts holds it. `dead` are
-cells known not to count; a negative answer returns them with every cell that it walked.
+cells known not to count; a negative answer returns them with every cell that it walked, and marks
+those cells with the current epoch.
 -/
 def TaskCell.countsBy (c : TaskCell) (registry : TaskRegistry) (dead : Std.HashSet Nat := {}) :
     BaseIO (Bool × Std.HashSet Nat) := do
   if dead.contains c.id then return (false, dead)
   if !(← c.done.get) then return (true, dead)
-  let (live, seen) ← TaskRegistry.countsLoop registry (dead.insert c.id) (← c.holders.get)
-  return (live, if live then dead else seen)
+  let epoch ← holdEpoch.get
+  if (← c.deadIn.get) == epoch then return (false, dead.insert c.id)
+  let (live, seen, walked) ←
+    TaskRegistry.countsLoop registry epoch (dead.insert c.id) #[c] (← c.holders.get)
+  if live then return (true, dead)
+  for w in walked do w.deadIn.set epoch
+  return (false, seen)
 
 /-- A task's work is unfinished while its task runs or a living token holds it. -/
 public def TaskCell.live (c : TaskCell) (registry : TaskRegistry) : BaseIO Bool := do
@@ -96,7 +118,7 @@ public def TaskCell.new (id record : Nat) (inputs : List Nat := [])
     (inner : Task (Option WorkToken) := .pure none) : BaseIO TaskCell := do
   return {
     id, record, inputs, inner := ← IO.mkRef inner, done := ← IO.mkRef false, joins := ← IO.mkRef [],
-    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false}
+    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false, deadIn := ← IO.mkRef 0}
 
 /--
 The innermost work of a context in a record: the creation, a task that a job constructor started,
@@ -439,7 +461,7 @@ def finishLife (self : StoreReservations) (work : StoreWork) :
   let s ← get
   unless s.records.contains work.id do return
   let u := ReservationTable.finishRecord s.table work.id
-  self.install {u with finished := work.id :: u.finished}
+  self.install {u with finished := work.id :: u.finished.erase work.id}
 
 /-- Callers hold the table's lock: a share taken or the job's end recorded meanwhile decides. -/
 def retireIfIdle (self : StoreReservations) (work : StoreWork) :
@@ -502,6 +524,8 @@ def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCe
   self.liveJoins.modify (· + r.resumed)
   for c in held do
     c.holders.modify (holder.id :: ·)
+  -- After the links, so that the walks above, which read the cells without them, go stale.
+  unless held.isEmpty do holdEpoch.modify (· + 1)
   unless marked.isEmpty do self.markLoop [holder]
   return (check, {
     tokens := held.map (·.id) ++ dead.toList.map (·.id)
