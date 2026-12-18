@@ -5,10 +5,10 @@ source ../resident-lib.sh
 ./clean.sh
 
 # The resident Lake process: its start, its later builds, the descriptors it does not inherit, the exits a build calls,
-# the client's directory, and what a build writes to the process's descriptors 1 and 2. The cases: `first` (the client
-# reserves and admits the process under the pod directory's `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod
-# entry locates its record), `second`, `noWaitAfterExit`, `pipes`, `lowFds`, `exitCodes`, `subdirTarget`, `fdWrites`
-# and `fdExit`.
+# the client's directory, and what a build and a workspace load write to the process's descriptors 1 and 2. The cases:
+# `first` (the client reserves and admits the process under the pod directory's `pod.lock`,
+# `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod entry locates its record), `second`, `noWaitAfterExit`, `pipes`,
+# `lowFds`, `exitCodes`, `subdirTarget`, `fdLoad`, `fdWrites` and `fdExit`.
 
 # The process, its record and its descriptors are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -363,13 +363,39 @@ match_text "fake elan on stderr" "$RB_STDERR"
 expect_resident "$RB_PID"
 test_exp "$(rfield "$RB_PID" exit)" = 7
 
-# --- fdWrites, fdExit ---
+# --- fdLoad, fdWrites, fdExit ---
 
 case "$(uname -m)" in
   x86_64 | aarch64 | riscv64) fd_relay=1 ;;
   *) fd_relay=0 ;;
 esac
 if [ "$fd_relay" = 1 ]; then
+  echo "# fdLoad: what a child of the lakefile's elaboration writes to descriptor 2 reaches the client once, on the build that loads the workspace, as a fresh Lake's load writes it; the next build, which loads nothing, writes none of it"
+  for d in fdload-fresh fdload-resident; do
+    cp -r "$RESIDENT_TEST_DIR/fdload" "$WORK/$d"
+    chmod -R u+w "$WORK/$d"
+  done
+  # The reference: a fresh Lake's load writes the line; its next build reads the lakefile's olean and does not
+  cd "$WORK/fdload-fresh"
+  sbuild LAKE_RESIDENT=0 -- noop
+  test_exp "$RB_EXIT" = 0
+  expect_local "$RB_PID" off
+  test_cmd_eq 1 grep -cx LOAD-LINE "$RB_STDERR"
+  sbuild LAKE_RESIDENT=0 -- noop
+  test_exp "$RB_EXIT" = 0
+  no_match_text LOAD-LINE "$RB_STDERR"
+  cd "$WORK/fdload-resident"
+  sbuild LAKE_RESIDENT_POD_MAX=24 -- noop
+  test_exp "$RB_EXIT" = 0
+  expect_resident "$RB_PID"
+  if resident_on; then test_exp "$(rfield "$RB_PID" reloaded)" = true; fi
+  test_cmd_eq 1 grep -cx LOAD-LINE "$RB_STDERR"
+  sbuild LAKE_RESIDENT_POD_MAX=24 -- noop
+  test_exp "$RB_EXIT" = 0
+  expect_resident "$RB_PID"
+  if resident_on; then test_exp "$(rfield "$RB_PID" reloaded)" = false; fi
+  no_match_text LOAD-LINE "$RB_STDERR"
+
   echo "# fdWrites: the lines that a build's child writes to the process's descriptors 1 and 2 reach the client's stdout and stderr, as those of a fresh Lake's child do; then the process's descriptors are null again"
   cp -r "$RESIDENT_TEST_DIR/fdout" "$WORK/fdout"
   chmod -R u+w "$WORK/fdout"
@@ -399,7 +425,7 @@ if [ "$fd_relay" = 1 ]; then
   fd_lines
   fd_null
 else
-  echo "# fdWrites, fdExit: not run on $(uname -m): the resident process relays descriptors 1 and 2 on Linux on x86-64, AArch64 and RISC-V alone"
+  echo "# fdLoad, fdWrites, fdExit: not run on $(uname -m): the resident process relays descriptors 1 and 2 on Linux on x86-64, AArch64 and RISC-V alone"
 fi
 
 # --- pipes ---
