@@ -38,8 +38,11 @@ compiles at their own priority (as with the module-times record), this is the or
 task pool would have started them.
 
 In service mode, a module's job waits for a slot to hash its outputs or to copy them into the cache
-holding no worker of the task pool: in `Lake.JobK` the wait (`MonadWaitTask`) runs the job's code
-after it as a task once the job has its slot. Every other wait blocks its thread (`takeBuildSlot`).
+holding no worker of the task pool (`Lake.JobK`, `MonadWaitTask.waitHolding`): once the job has its
+slot, the code that holds the slot runs on a thread of its own, and the job's code after it as a
+task of the pool. No slot waits for a worker: a slot that went to code waiting for one would not
+come back once every worker waits for a slot (below). Every other wait blocks its thread
+(`takeBuildSlot`).
 Once the build reads the shared remote cache or sends a request to the build service
 (`Lake.lendingWorkers`), neither such a wait nor a job whose command holds a slot keeps a worker of
 the task pool from other jobs: the wait and the command (`Lake.outputLending`) each lend their
@@ -77,9 +80,11 @@ builtin_initialize buildSlots : Std.Mutex (Option BuildSlotState) ← Std.Mutex.
 
 /--
 How many jobs wait for a slot with their worker lent to the task pool at once (see
-`takeBuildSlot`): as many as the read broker lends for reads (`Lake.ReadBroker.send`).
+`takeBuildSlot`): `LAKE_MAX_LENT_SLOT_WAITS` if it names a number, and otherwise as many as the
+read broker lends for reads (`Lake.ReadBroker.send`).
 -/
-def maxLentSlotWaits : Nat := 1024
+builtin_initialize maxLentSlotWaits : Nat ←
+  return ((← IO.getEnv "LAKE_MAX_LENT_SLOT_WAITS").bind (·.trimAscii.toNat?)).getD 1024
 
 /-- How many jobs wait for a slot with their worker lent (see `takeBuildSlot`). -/
 builtin_initialize lentSlotWaits : IO.Ref Nat ← IO.mkRef 0
@@ -160,25 +165,31 @@ code can continue on the task (`Lake.JobK`) waits for it holding no thread.
 -/
 public class MonadWaitTask (m : Type → Type u) where
   waitTask {α : Type} (start : BaseIO (Task α)) (blocking : BaseIO α) : m α
+  /--
+  Waits as `waitTask` does, then runs `hold` on the task's value: code that holds what the wait got
+  (a build slot) until it gives it back. In `Lake.JobK`, `hold` never waits for a worker of the
+  task pool (`Lake.JobK.waitHolding`).
+  -/
+  waitHolding {α β : Type} (start : BaseIO (Task α)) (blocking : BaseIO α) (hold : α → m β) : m β
 
 export MonadWaitTask (waitTask)
 
-public instance (priority := low) [MonadLiftT BaseIO m] : MonadWaitTask m :=
-  ⟨fun _ blocking => liftM blocking⟩
+public instance (priority := low) [Bind m] [MonadLiftT BaseIO m] : MonadWaitTask m :=
+  ⟨fun _ blocking => liftM blocking, fun _ blocking hold => liftM blocking >>= hold⟩
 
 /--
 Runs `act`, a command of the build, in a slot of this build (see `buildSlotCount`): it waits
-until one is free (`MonadWaitTask`), and gives it back when `act` ends, also when it fails. A
-waiting command gets the next slot before those of lower `prio`. `waited` receives how long it
-waited (in milliseconds) before `act` runs.
+until one is free (`MonadWaitTask.waitHolding`), and gives it back when `act` ends, also when it
+fails. A waiting command gets the next slot before those of lower `prio`. `waited` receives how
+long it waited (in milliseconds) before `act` runs.
 -/
 @[inline] public def withBuildSlot [Monad m] [MonadFinally m] [MonadLiftT BaseIO m] [MonadWaitTask m]
-    (act : m α) (prio := Task.Priority.max) (waited : Nat → m PUnit := fun _ => pure ()) : m α := do
-  let ms ← waitTask (takeBuildSlotTask prio) (takeBuildSlot prio)
-  try
-    waited ms
-    act
-  finally
-    liftM giveBuildSlot
+    (act : m α) (prio := Task.Priority.max) (waited : Nat → m PUnit := fun _ => pure ()) : m α :=
+  MonadWaitTask.waitHolding (takeBuildSlotTask prio) (takeBuildSlot prio) fun ms => do
+    try
+      waited ms
+      act
+    finally
+      liftM giveBuildSlot
 
 end Lake

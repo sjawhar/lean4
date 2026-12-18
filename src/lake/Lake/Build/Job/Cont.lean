@@ -13,7 +13,9 @@ public import Lake.Util.BuildSlots
 
 `JobK`, the code of a job that waits for a task holding no worker of Lean's task pool: a
 continuation-passing form of `JobM`. The code after a wait runs as a task once the waited task ends
-(`JobK.await`), so the pool starts no thread for a job that waits.
+(`JobK.await`), so the pool starts no thread for a job that waits. The code that holds what a wait
+got, a build slot, runs on a thread of its own instead (`JobK.waitHolding`), so that it never waits
+for a worker.
 
 Code written in `JobK` also runs in `JobM` (`JobK.block`), each of its waits in its blocking form:
 a function generic in `MonadJobK` has one body for both.
@@ -66,31 +68,44 @@ public instance (priority := high) : MonadStateOf JobState (JobK ρ) where
   modifyGet f := lift (modifyGetThe JobState f)
 
 /--
-The priority of the code after a wait of `JobK`: one above its job's, up to 7, the highest priority
-of a module job (`Lake.compilePrio`). `JobK` waits only for the build service's answers and for
-build slots, and the code after them finishes an action whose answer has come. At the job's own
-priority it would queue behind the request builds of the modules that became ready before it, with
-its request data live meanwhile. A job at `Task.Priority.max` (Lake's other jobs) keeps it.
+The priority of the code after a wait of `JobK`: one above its job's, up to `maxCompilePrio`, the
+highest priority of a module job. `JobK` waits only for the build service's answers and for build
+slots, and the code after them finishes an action whose answer has come. At the job's own priority
+it would queue behind the request builds of the modules that became ready before it, with its
+request data live meanwhile. A job at `Task.Priority.max` (Lake's other jobs) keeps it.
 -/
 def resumePrio (prio : Task.Priority) : Task.Priority :=
-  if prio < 7 then prio + 1 else prio
+  if prio < maxCompilePrio then prio + 1 else prio
 
 /--
-Waits for `t` holding no thread: once `t` ends, `ok` runs as a task at `resumePrio` of the job's
-priority (`JobState.slotPrio`) with the job's whole state, and this run ends with an empty one; the
-job's result merges the two (`JobResult.after`). A finished `t` continues at once. As a blocking
-wait, it does not check the build's cancellation token.
+Runs `k` on `t`'s value as a new task once `t` ends, also when it has ended, with the job's whole
+state, and ends this run with an empty one; the job's result merges the two (`JobResult.after`).
+The task runs in the task pool at `resumePrio` of the job's priority (`JobState.slotPrio`), or with
+`dedicated` on a thread of its own. The thread that ends `k`'s result passes it on (`Task.bind` with
+`sync`): with `BaseIO.bindTask`, a `dedicated` task would start another thread at the job's end
+only to pass the result on.
+-/
+def continueAfter (t : Task α) (dedicated : Bool) (k : α → JobM (JobTask ρ)) :
+    JobM (JobTask ρ) :=
+  JobM.ofFn fun fetch pkg? stack store ctx s => do
+    let prio := if dedicated then Task.Priority.dedicated else resumePrio s.slotPrio
+    let next ← BaseIO.mapTask (t := t) (prio := prio) fun a => do
+      match ← (withLoggedIO (k a)).toFn fetch pkg? stack store ctx s with
+      | .ok next sa => return next.map (sync := true) (JobResult.after sa)
+      | .error e sa => return Task.pure (.error e sa)
+    return .ok (next.bind id (sync := true)) {slotPrio := s.slotPrio}
+
+/--
+Waits for `t` holding no thread: once `t` ends, `ok` runs as a task of the pool (`continueAfter`).
+A finished `t` continues at once. As a blocking wait, it does not check the build's cancellation
+token.
 -/
 def await (t : Task α) : JobK ρ α :=
-  ⟨fun _ ok _ => JobM.ofFn fun fetch pkg? stack store ctx s => do
-    if ← IO.hasFinished t then
-      return ← (ok t.get).toFn fetch pkg? stack store ctx s
-    let task ← BaseIO.bindTask t (prio := resumePrio s.slotPrio) fun a => do
-      match ← (withLoggedIO (ok a)).toFn fetch pkg? stack store ctx s with
-      | .ok next sa =>
-        return next.map (sync := true) (JobResult.after sa)
-      | .error e sa => return Task.pure (.error e sa)
-    return .ok task {slotPrio := s.slotPrio}⟩
+  ⟨fun _ ok _ => do if ← IO.hasFinished t then ok t.get else continueAfter t false ok⟩
+
+/-- Runs `k` as a new task of the pool (`continueAfter`). -/
+def resume (k : JobM (JobTask ρ)) : JobM (JobTask ρ) :=
+  continueAfter (Task.pure ()) false fun _ => k
 
 /--
 `MonadWaitTask.waitTask` in `JobK`: `blocking` in a run with `block`, else `JobK.await` of the task
@@ -101,6 +116,30 @@ that `start` makes.
     if block then ok (← blocking) else (await (← start)).run block ok err⟩
 
 /--
+`MonadWaitTask.waitHolding` in `JobK`: `hold` runs with each of its waits in its blocking form, and
+never waits for a worker of the task pool. A build slot that went to code waiting for a worker would
+not come back while every worker waits for a slot (`Lake.takeBuildSlot` holds its worker beyond
+`maxLentSlotWaits`).
+
+In a run with `block`, the wait is `blocking`. Otherwise it holds no thread: once the task that
+`start` makes ends, `hold` runs on a thread of its own, which ends with `hold` (so at most one such
+thread holds each slot), and the code after it as a new task of the pool, as after `JobK.await`.
+When that task has ended at once, `hold` and the code after it run on this thread.
+-/
+@[inline] public def waitHolding (start : BaseIO (Task α)) (blocking : BaseIO α)
+    (hold : α → JobK ρ β) : JobK ρ β :=
+  ⟨fun block ok err => do
+    if block then
+      (hold (← blocking)).run true ok err
+    else
+      let t ← start
+      if ← IO.hasFinished t then
+        (hold t.get).run true ok err
+      else
+        continueAfter t true fun a =>
+          (hold a).run true (fun b => resume (ok b)) (fun e => resume (err e))⟩
+
+/--
 Runs `x` in `JobM` with each of its waits in its blocking form (`MonadWaitTask.waitTask`'s
 `blocking`), so that it holds its thread as code written in `JobM` does.
 -/
@@ -109,9 +148,17 @@ public def block (x : JobK α α) : JobM α := do
   | .ok a _ => return a
   | .error e _ => throw e
 
+/--
+The end of a job's code that `Job.bindM` runs (`Job.mapK`, `Lake.runWithClaimWaits`), with the
+job's result `a`. `Job.bindM` keeps this run's state and takes the trace from the job it returns, so
+the result carries the current trace.
+-/
+public def finish (a : ρ) : JobM (JobTask ρ) := do
+  return Task.pure (.ok a {trace := ← getTrace})
+
 end JobK
 
-public instance : MonadWaitTask (JobK ρ) := ⟨JobK.waitTask⟩
+public instance : MonadWaitTask (JobK ρ) := ⟨JobK.waitTask, JobK.waitHolding⟩
 
 /--
 The monads that run code written in `JobK`: `JobK`, and `JobM`, which runs it with each wait in its
@@ -144,8 +191,6 @@ code after it runs as a task once the wait ends.
 public def Job.mapK [OptDataKind β] (self : Job α) (f : α → JobK β β)
     (prio := Task.Priority.max) (sync := false) : SpawnM (Job β) :=
   self.bindM (prio := prio) (sync := sync) fun a => do
-    -- `Job.bindM` keeps this run's state and takes the trace from the job it returns
-    let done (b : β) : JobM (JobTask β) := do return Task.pure (.ok b {trace := ← Lake.getTrace})
-    return .ofTask (← (f a).run false done fun e => throw e)
+    return .ofTask (← (f a).run false JobK.finish fun e => throw e)
 
 end Lake

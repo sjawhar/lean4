@@ -752,9 +752,7 @@ public partial def runWithClaimWaits
 : JobM (Job α) := do
   let trace ← getTrace
   let done : ClaimLoop α → JobM (JobTask α) := fun
-    | .done a => do
-      -- `Job.bindM` keeps this run's state and takes the trace from the job it returns
-      return Task.pure (.ok a {trace := ← getTrace})
+    | .done a => JobK.finish a
     | .wait wait => do
       let waited : Job Unit := .ofTask (wait.promise.result?.map (sync := true) fun _ => .ok () {})
       -- The run after the wait keeps the job's priority, which its compile asks for a slot with
