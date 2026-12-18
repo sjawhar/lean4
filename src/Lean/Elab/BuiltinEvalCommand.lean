@@ -105,12 +105,18 @@ private def addAndCompileExprForEval (declName : Name) (value : Expr) (allowSorr
     Term.elabMutualDef #[] { header := "" } #[defView]
   assert! (← getEnv).contains declName
   unless allowSorry do
-    let axioms ← collectAxioms declName
+    let (axioms, pending) ← collectAxiomsAndPending declName
     if axioms.contains ``sorryAx then
       throwError "\
         Aborting evaluation since the expression depends on the 'sorry' axiom, \
         which can lead to runtime instability and crashes.\n\n\
         To attempt to evaluate anyway despite the risks, use the '#eval!' command."
+    unless pending.isEmpty do
+      throwError "\
+        Aborting evaluation since the expression depends on {pending.toList}, \
+        whose proofs live in the private file of a split module that is not loaded here, so it is \
+        unknown whether they depend on the 'sorry' axiom.\n\n\
+        Use `import all` for their modules, or '#eval!' to evaluate anyway despite the risks."
   return declName
 
 /--

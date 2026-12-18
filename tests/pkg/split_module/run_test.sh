@@ -1,0 +1,105 @@
+# Work on a copy as the test edits its sources.
+rm -rf produced.work .lake
+mkdir produced.work
+cp -r lakefile.toml lean-toolchain SplitMod Errors produced.work/
+chmod -R u+w produced.work
+cd produced.work
+
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Use SplitMod.UseAll
+# Axiom reporting: a plain importer holds no proof of a deferred declaration, an `import all` one does,
+# and `Lean.collectAxioms` keeps naming what it cannot see.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Axioms SplitMod.AxiomsAll SplitMod.AxiomsApi
+
+# A private deferred declaration proved by `sorry` stays visible downstream: `PrivAudit` checks it
+# with `collectAxioms` at the private level. The same build is the control for a scheduling fault: a
+# non-module importer needs the export info with IR of a module whose complete import info nothing
+# else awaits, which must not block inside a `sync` task (`LEAN_ABORT_ON_PANIC` makes that an abort).
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.PrivUse SplitMod.PrivAudit
+
+# A plain import of a split module is widened when a `meta import` reaches it again, transitively
+# (`MetaUser`) or directly (`MetaDirect`): the setups list its IR. `MetaUser2` reaches it only through
+# the `meta import`.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaUser SplitMod.MetaUser2 SplitMod.MetaDirect
+jq -e '.importArts["SplitMod.Basic"] | tostring | test("\\.ir")' .lake/build/ir/SplitMod/MetaUser2.setup.json
+jq -e '.importArts["SplitMod.Basic"] | tostring | test("\\.ir")' .lake/build/ir/SplitMod/MetaUser.setup.json
+jq -e '.importArts["SplitMod.Basic"] | tostring | test("\\.ir")' .lake/build/ir/SplitMod/MetaDirect.setup.json
+
+# A recursive `partial def` is added as an `opaque`, so it supplies a deferred `partial def`, whose
+# placeholder records that kind. The private run installs its parts only if it wrote the same `.olean`
+# as the public run.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.PartialUse SplitMod.PartialAll
+test -e .lake/build/lib/lean/SplitMod/Partial.olean
+test -e .lake/build/lib/lean/SplitMod/Partial.olean.server
+test -e .lake/build/lib/lean/SplitMod/Partial.olean.private
+
+# The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
+# not reach the placeholder through the public file.
+capture_fail lake build Errors.Cycle
+check_out_contains "which depends on 'cycA' itself"
+capture_fail lake build Errors.AxiomSupply
+check_out_contains "'axThm' is declared in the public file but has no implementation"
+capture_fail lake build Errors.UnsafeSupply
+check_out_contains "implementation of 'unsafeD' must not be \`unsafe\`"
+# A `private inductive` named like a deferred `def` reaches the supply check, which refuses its form.
+# The end-of-file error below also appears when the supply check accepts the form: only a `def` or
+# `theorem` marks a deferred declaration as supplied.
+capture_fail lake build Errors.InductiveSupply
+check_out_contains "'indT' is declared in the public file without a value, so the private file must implement it"
+check_out_contains "not by this declaration"
+check_out_contains "'indT' is declared in the public file but has no implementation"
+# A `private structure` named like a deferred `def` does not reach the supply check: its constructor
+# and fields are public declarations, which the private file refuses.
+capture_fail lake build Errors.StructureSupply
+check_out_contains "private files cannot declare public declarations"
+check_out_contains "'strT' is declared in the public file but has no implementation"
+# Both refused: the private run installs none of the module's parts beyond the public `.olean`.
+for mod in InductiveSupply StructureSupply; do
+  test -e ".lake/build/lib/lean/Errors/$mod.olean"
+  test ! -e ".lake/build/lib/lean/Errors/$mod.olean.server"
+  test ! -e ".lake/build/lib/lean/Errors/$mod.olean.private"
+done
+# The supply must have the declared kind: an `opaque` from a `partial def` does not supply a `def`,
+# and a `def` does not supply a `partial def`.
+capture_fail lake build Errors.PartialForDef
+check_out_contains "implementation of 'pfd' does not match its declaration in the public file"
+check_out_contains "expected Lean.ConstantKind.defn"
+check_out_contains "but got Lean.ConstantKind.opaque"
+capture_fail lake build Errors.DefForPartial
+check_out_contains "implementation of 'dfp' does not match its declaration in the public file"
+check_out_contains "expected Lean.ConstantKind.opaque"
+check_out_contains "but got Lean.ConstantKind.defn"
+
+# The private file is not a module of its own.
+capture_fail lake build SplitMod.Basic.private
+
+# Changing only the private file leaves plain importers up to date, but not `import all` ones.
+perl -p -i -e 's/n \+ implOffset/implOffset + n/' SplitMod/Basic.private.lean
+lake build SplitMod.Basic
+lake build --no-build SplitMod.Use
+capture_fail lake build --no-build SplitMod.UseAll
+lake build SplitMod.UseAll
+
+# Bodiless declarations need a private file.
+capture_fail lake build Errors.NoPrivate
+check_out_contains "may only be omitted if the module has a private file"
+
+capture_fail lake build Errors.Missing
+check_out_contains "'y₂' is declared in the public file but has no implementation"
+
+capture_fail lake build Errors.Mismatch
+check_out_contains "type mismatch"
+
+capture_fail lake build Errors.PublicInPrivate
+check_out_contains "private files cannot declare public declarations"
+
+# The private file must not change how the public file elaborates.
+capture_fail lake build Errors.Diverge
+check_out_contains "elaborates differently"
+
+# Plain importers only wait for the public file: they are elaborated even if the private file fails.
+capture_fail lake build Errors.UsePrivateFails
+check_out_contains "Built Errors.UsePrivateFails"
+check_out_contains "Building Errors.PrivateFails"
+
+capture_fail lake build Errors.BinderName
+check_out_contains "binder \`m\` must be named \`n\` as in the public file"

@@ -506,6 +506,7 @@ def mkBuildContext
       some <$> CacheRef.mk
     else
       return none
+  publicOLeanPromises? := some (← IO.mkRef {})
   registeredJobs := jobs
   moduleTimes?
   sidecarCache := ← Shards.new 1024 {}

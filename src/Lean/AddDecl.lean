@@ -107,7 +107,69 @@ information available on the current branch early.
 -/
 def recordOriginalConstKind (env : Environment) (declName : Name) (kind : ConstantKind) :
     Environment :=
-  privateConstKindsExt.insert env declName kind
+  -- already recorded for the placeholder of a declaration of a split module
+  if (privateConstKindsExt.find? (asyncMode := .local) env declName).isSome then env
+  else privateConstKindsExt.insert env declName kind
+
+/--
+The first constant used by `value` from which `name` is reachable through the types and values of
+constants of the current module, if any.
+-/
+private def reachesDeclName (name : Name) (value : Expr) : CoreM (Option Name) := do
+  let env := (← getEnv).setExporting false
+  let mut visited : NameSet := {}
+  -- Each entry pairs a constant with the constant of `value` whose dependency it is
+  let mut stack : Array (Name × Name) := value.getUsedConstants.map fun c => (c, c)
+  while !stack.isEmpty do
+    let (c, via) := stack.back!
+    stack := stack.pop
+    if c == name then
+      return some via
+    if visited.contains c || (env.getModuleIdxFor? c).isSome then
+      continue
+    visited := visited.insert c
+    let some info := env.find? c | continue
+    for d in info.type.getUsedConstants do
+      stack := stack.push (d, via)
+    if let some v := info.value? (allowOpaque := true) then
+      for d in v.getUsedConstants do
+        stack := stack.push (d, via)
+  return none
+
+/--
+Checks `decl`, which the private file of a split module adds for `name`, declared in the public
+file without a value as `deferred`. Declarations of the public file were checked against the safe
+placeholder axiom, so `decl` must be a safe `def` or `theorem` of the declared kind, universe
+parameters and type, and its value must not use any declaration of the module that depends on
+`name`, which would close a cycle the kernel never sees. An `axiom` is accepted only because a
+recursive declaration is added as one while it is elaborated; one that stays an axiom is reported
+by `SplitModule.unfilledDecls`.
+-/
+private def checkSplitSupply (decl : Declaration) (name : Name) (deferred : DeferredDecl) :
+    CoreM Unit := do
+  let (kind, info, isSafe) ← match decl with
+    | .thmDecl thm => pure (ConstantKind.thm, ConstantInfo.thmInfo thm, true)
+    | .defnDecl defn | .mutualDefnDecl [defn] =>
+      pure (ConstantKind.defn, ConstantInfo.defnInfo defn, defn.safety == .safe)
+    | .opaqueDecl op => pure (ConstantKind.opaque, ConstantInfo.opaqueInfo op, !op.isUnsafe)
+    | .axiomDecl ax => pure (ConstantKind.axiom, ConstantInfo.axiomInfo ax, !ax.isUnsafe)
+    | _ =>
+      throwError "'{name}' is declared in the public file without a value, so the private file \
+        must implement it by a single `def` or `theorem`, not by this declaration"
+  unless (kind == deferred.kind || kind == .axiom) && info.levelParams == deferred.levelParams &&
+      info.type == deferred.type do
+    throwError "implementation of '{name}' does not match its declaration in the public file: \
+      expected {repr deferred.kind} with universe parameters {deferred.levelParams} and \
+      type{indentExpr deferred.type}\nbut got {repr kind} with universe parameters \
+      {info.levelParams} and type{indentExpr info.type}"
+  unless isSafe do
+    throwError "implementation of '{name}' must not be `unsafe`: declarations of the public file \
+      were checked against a safe placeholder"
+  if let some value := info.value? (allowOpaque := true) then
+    if let some via ← reachesDeclName name value then
+      throwError "implementation of '{name}' uses '{via}', which depends on '{name}' itself: \
+        declarations of the public file were checked with '{name}' as a placeholder, so its \
+        value must not depend on them"
 
 private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :=
   withTraceNode `addDecl (fun _ => return m!"adding declarations {decl.getNames}") do
@@ -116,6 +178,11 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
   -- NOTE: we do not use `getTopLevelNames` here so that inductive types are registered as
   -- namespaces
   modifyEnv (decl.getNames.foldl registerNamePrefixes)
+
+  -- Before the kinds below: any declaration may name a deferred declaration of a split module
+  for n in decl.getNames do
+    if let some deferred := SplitModule.findSupplied? (← getEnv) n then
+      checkSplitSupply decl n deferred
 
   -- convert `Declaration` to `ConstantInfo` to use as a preliminary value in the environment until
   -- kernel checking has finished; not all cases are supported yet
