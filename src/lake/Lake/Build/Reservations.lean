@@ -145,6 +145,8 @@ job constructors start in its work, and one for each `toFn` lease; the created j
 public structure StoreWork where
   id : ReservationTable.RecId
   key : BuildKey
+  /-- Resolved when the creation ends; every request that joins the record waits on it. -/
+  promise : IO.Promise (StoreCreationOutcome key)
   edges : IO.Ref (List StoreEdge)
   job? : IO.Ref (Option OpaqueJob)
   count : IO.Ref Nat
@@ -154,14 +156,24 @@ public structure StoreWork where
   jobDone : IO.Ref Bool
   /-- Raised at each end of the record's life, so a later revival is a life of its own. -/
   life : IO.Ref Nat
+  /-- Whether the record is in a life now; set and cleared under the table's lock. -/
+  inLife : IO.Ref Bool
 
 namespace StoreWork
 
 /-- The new record holds its creation's share. -/
-public def new (id : ReservationTable.RecId) (key : BuildKey) : BaseIO StoreWork := do
+public def new (id : ReservationTable.RecId) (key : BuildKey)
+    (promise : IO.Promise (StoreCreationOutcome key)) : BaseIO StoreWork := do
   return {
-    id, key, edges := ← IO.mkRef [], job? := ← IO.mkRef none, count := ← IO.mkRef 1,
-    creating := ← IO.mkRef true, jobDone := ← IO.mkRef false, life := ← IO.mkRef 0}
+    id, key, promise, edges := ← IO.mkRef [], job? := ← IO.mkRef none, count := ← IO.mkRef 1,
+    creating := ← IO.mkRef true, jobDone := ← IO.mkRef false, life := ← IO.mkRef 0,
+    inLife := ← IO.mkRef true}
+
+/-- The creation's promise, as a creation of `key`. -/
+public def promiseOf? (work : StoreWork) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
+  if h : work.key = key then
+    some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) work.promise)
+  else none
 
 /-- The job's finish map can run after continuations attached later, so the job's own end counts. -/
 def jobLive (work : StoreWork) : BaseIO Bool := do
@@ -222,42 +234,24 @@ public def JoinScope.outlivesOwner : JoinScope → Bool
   | .task _ | .lease .. => true
   | _ => false
 
-/-- The promises of the reserved keys' creations, by key. -/
-public structure PromiseMap where
-  map : ReservationTable.PersistentMap BuildKey ((key : BuildKey) × IO.Promise (StoreCreationOutcome key)) := {}
-
-namespace PromiseMap
-
-public def insert (m : PromiseMap) (key : BuildKey) (promise : IO.Promise (StoreCreationOutcome key)) :
-    PromiseMap :=
-  ⟨m.map.insert key ⟨key, promise⟩⟩
-
-public def get? (m : PromiseMap) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
-  match m.map[key]? with
-  | some ⟨k, promise⟩ =>
-    if h : k = key then some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) promise)
-    else none
-  | none => none
-
-public def erase (m : PromiseMap) (key : BuildKey) : PromiseMap :=
-  ⟨m.map.erase key⟩
-
-end PromiseMap
-
 /--
-The reservation table and the promises of its reserved keys change together under the mutex. Its maps
-are persistent, as the table's are, so that an update under the mutex copies one path, not the whole
-map; those by build key are hash tries, since nothing iterates them.
+The reservation table and the records of this build change together under the mutex. The table keeps
+each key, record and token in cells, and a record's runtime state is in its `StoreWork`, so that an
+update under the mutex copies one cell's value, not a map.
 -/
 public structure StoreReservationState where
-  table : ReservationTable.Table BuildKey StoreSnap := {}
-  promises : PromiseMap := {}
-  /-- The records in a life now. -/
-  records : Std.TreeMap ReservationTable.RecId StoreWork := {}
+  table : ReservationTable.CellTable BuildKey StoreSnap := {}
+  /-- Every record of this build from its reservation on; `StoreWork.inLife` says which are in a life. -/
+  works : Std.TreeMap ReservationTable.RecId StoreWork := {}
   joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
-  counts : ReservationTable.PersistentMap BuildKey (Nat × Nat) := {}
   /-- `StoreReservations.registry`, for the readers that get only this state. -/
   registry : TaskRegistry := #[]
+
+/-- The record `id` if it is in a life now. -/
+public def StoreReservationState.inLife? (s : StoreReservationState) (id : ReservationTable.RecId) :
+    BaseIO (Option StoreWork) := do
+  let some work := s.works[id]? | return none
+  return if ← work.inLife.get then some work else none
 
 /--
 The table is shared by a build's tasks. A creation runs with its own record as `work?`, so the jobs
@@ -372,7 +366,7 @@ public def token (self : StoreReservations) (id : Nat) : BaseIO (Option Reservat
 public def readEdges (self : StoreReservations) (s : StoreReservationState)
     (id : ReservationTable.RecId) :
     BaseIO (List (ReservationTable.Target BuildKey StoreSnap × Option Nat)) := do
-  let some work := s.records[id]? | return []
+  let some work ← s.inLife? id | return []
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
   let own : BaseIO (Std.HashSet Nat) := do
     if let some ids := (← ownRef.get) then return ids
@@ -391,12 +385,12 @@ public def readEdges (self : StoreReservations) (s : StoreReservationState)
 
 /-- A reader for the table's cycle search; its callers hold the mutex. -/
 public def hasEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.records[id]? | return true
+  let some work ← s.inLife? id | return true
   work.hasEnded
 
 /-- A reader for the table's cycle search: whether the record's creation and created job ended. -/
 public def jobEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.records[id]? | return true
+  let some work ← s.inLife? id | return true
   return !(← work.creationLive)
 
 public def snapEnded (snap : StoreSnap) : BaseIO Bool :=
@@ -440,34 +434,41 @@ public def newSnap (self : StoreReservations) (job : OpaqueJob) : BaseIO StoreSn
 public def subtractEnded (self : StoreReservations) (n : Nat) : BaseIO Unit := do
   if n != 0 then self.liveJoins.modify (· - n)
 
+/-- Runs `x` on the table; callers hold the table's lock. -/
+public def onTable (x : StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO α) :
+    Std.AtomicT StoreReservationState BaseIO α := do
+  let s ← get
+  let (a, table) ← x.run s.table
+  set {s with table}
+  return a
+
 /-- The end of a record's life takes its dormant task joins out of the counter; they stay for revival. -/
 def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   let s ← get
   if s.table.index.through ≥ s.table.nextJoin && (s.table.index.byOwner.getD id {}).isEmpty then return
-  let u ← ReservationTable.suspendDormant (m := BaseIO) (joinLife s) s.table id
-  set {s with table := u.table}
+  let u ← onTable (ReservationTable.suspendDormantM (fun j => joinLife s j) id)
   self.subtractEnded u.endedJoins
 
 /-- The search for cycles through what `fresh` made count, with this build's readers. -/
-def searchJoins (self : StoreReservations) (s : StoreReservationState)
-    (table : ReservationTable.Table BuildKey StoreSnap) (fresh : ReservationTable.Fresh) :
-    BaseIO (ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey))) :=
-  ReservationTable.checkJoins (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s) snapEnded
-    snapId snapTokens (joinLife s) self.token table (fresh? := some fresh)
+def searchJoins (self : StoreReservations) (s : StoreReservationState) (fresh : ReservationTable.Fresh) :
+    StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO
+      (ReservationTable.Outcome (Option (List BuildKey))) :=
+  ReservationTable.checkJoinsM (fun r => self.readEdges s r) (fun r => hasEnded s r)
+    (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens (fun j => joinLife s j)
+    (fun id => self.token id) (fresh? := some fresh)
 
 /--
-Installs a table update under the lock. A search can finish records itself, so the runtime half of
-each record the update finished ends here too: its life ends, once per life, and its edges go, those
-that carry a token into the table's kept edges, where a later hold of the token still reaches them.
+Installs a transition's outcome under the lock. A search can finish records itself, so the runtime
+half of each record the transition finished ends here too: its life ends, once per life, and its
+edges go, those that carry a token into the table's kept edges, where a later hold of the token still
+reaches them.
 -/
-public def install (self : StoreReservations) (u : ReservationTable.Update BuildKey StoreSnap α) :
+public def install (self : StoreReservations) (u : ReservationTable.Outcome α) :
     Std.AtomicT StoreReservationState BaseIO α := do
-  modify fun s => {s with table := u.table}
   self.subtractEnded u.endedJoins
   for id in u.finished do
-    let s ← get
-    if let some work := s.records[id]? then
+    if let some work ← (← get).inLife? id then
       let edges ← work.edges.get
       work.edges.set []
       work.life.modify (· + 1)
@@ -475,17 +476,16 @@ public def install (self : StoreReservations) (u : ReservationTable.Update Build
         | .key k (.task c) => some (c.id, .key k)
         | .snapshot snap (.task c) => some (c.id, .snapshot snap)
         | _ => none
-      set {s with
-        table := ReservationTable.keepEdges s.table id kept, records := s.records.erase id}
+      onTable (ReservationTable.keepEdgesM id kept)
+      work.inLife.set false
     self.suspendRecordJoins id
   return u.value
 
 /-- Ends the record's present life; callers hold the table's lock. -/
 def finishLife (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
-  let s ← get
-  unless s.records.contains work.id do return
-  let u := ReservationTable.finishRecord s.table work.id
+  unless ← work.inLife.get do return
+  let u ← onTable (ReservationTable.finishRecordM work.id)
   self.install {u with finished := work.id :: u.finished.erase work.id}
 
 /-- Callers hold the table's lock: a share taken or the job's end recorded meanwhile decides. -/
@@ -504,10 +504,10 @@ def enterLocked (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   -- A second entrant must not run before the first has published a revived record.
   if (← work.count.modifyGet fun n => (n, n + 1)) == 0 then
-    if (← get).records.contains work.id && !(← work.creationLive) then
+    if (← work.inLife.get) && !(← work.creationLive) then
       self.finishLife work
-    let s ← get
-    set {s with table := ReservationTable.revive s.table work.id, records := s.records.insert work.id work}
+    onTable (ReservationTable.reviveM work.id)
+    work.inLife.set true
 
 public def enter (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
   self.state.atomically (self.enterLocked work)
@@ -567,7 +567,7 @@ def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCe
   let changed : Std.HashSet Nat :=
     if revived.isEmpty && dead.isEmpty then {} else (revived ++ dead).foldl (·.insert ·.id) {}
   let check := held.any fun c => c.record != holder.record || changed.contains c.id
-  let r ← self.install (ReservationTable.hold (← get).table holder.id holder.record links joins)
+  let r ← self.install (← onTable (ReservationTable.holdM holder.id holder.record links joins))
   self.liveJoins.modify (· + r.resumed)
   for c in held do
     c.holders.modify (holder.id :: ·)
@@ -584,7 +584,7 @@ def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCe
 def searchFresh (self : StoreReservations) (fresh : ReservationTable.Fresh) :
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
   let s ← get
-  self.install (← self.searchJoins s s.table fresh)
+  self.install (← onTable (self.searchJoins s fresh))
 
 /--
 The returned job can come from another key without a fetch. Check its new token path before a
@@ -597,24 +597,25 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
   let opaqueJob := job.toOpaque
   self.state.atomically do
     let s ← get
-    let some original := s.table.records[work.id]?
+    let some original ← onTable (ReservationTable.TableStore.record? work.id)
       | return panic! "a reserved key has no record"
-    let candidate := ReservationTable.complete s.table key work.id jobIds
+    onTable (ReservationTable.completeM key work.id jobIds)
     let checked ← if (← self.liveJoins.get) == 0 then
-        pure ({table := candidate, value := none} :
-          ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey)))
-      else self.searchJoins s candidate {tokens := jobIds}
+        pure ({value := none} : ReservationTable.Outcome (Option (List BuildKey)))
+      else onTable (self.searchJoins s {tokens := jobIds})
     if checked.value.isSome then
       -- Failure keeps its reservation until the normal error path publishes its outcome.
-      discard <| self.install {checked with table := {checked.table with
-        records := checked.table.records.insert work.id original,
-        reservations := checked.table.reservations.insert key work.id}}
+      onTable do
+        ReservationTable.TableStore.setFinished work.id original.finished
+        ReservationTable.TableStore.setJob work.id original.job
+        ReservationTable.TableStore.setLinks work.id original.links
+        ReservationTable.TableStore.setReservation key (some work.id)
+      discard <| self.install checked
       return checked.value
     work.job?.set (some opaqueJob)
     store.modify (·.insert key job)
     work.creating.set false
     discard <| self.install checked
-    modify fun s => {s with promises := s.promises.erase key}
     return none
 
 /--
@@ -701,7 +702,7 @@ public def resolveInner (self : StoreReservations) (token? : Option WorkToken)
     if cycle?.isSome then
       -- A rejected inner job is never awaited; undo its hold and inner publication atomically.
       holder.inner.set (.pure none)
-      modify fun s => {s with table := ReservationTable.unlink s.table holder.id (fresh.map (·.id))}
+      onTable (ReservationTable.unlinkM holder.id (fresh.map (·.id)))
       for c in fresh do
         c.holders.modify fun ids => ids.filter (· != holder.id)
       self.suspendDeadLocked (← self.deadLoop false {} {} #[] fresh)
@@ -736,8 +737,9 @@ public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : St
   if (← self.liveJoins.get) == 0 then return none
   self.state.atomically do
     let s ← get
-    self.install (← ReservationTable.checkFetch (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s)
-      snapEnded snapId snapTokens (joinLife s) self.token s.table source.id target)
+    self.install (← onTable (ReservationTable.checkFetchM (fun r => self.readEdges s r)
+      (fun r => hasEnded s r) (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens
+      (fun j => joinLife s j) (fun id => self.token id) source.id target))
 
 end StoreReservations
 end Lake
