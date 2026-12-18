@@ -39,6 +39,18 @@ source ../common.sh
 # module it takes from the build's earlier reads (`bindFacts`), and a build keeps its log to its end, so the case's
 # peaks, its (b) and its wall times include those lines. It checks neither (a) nor (c): D1 is in place, and no module
 # waits.
+#
+# LINUX-2683, repair A: with D1, the code after a module's waits runs as a task once the wait ends. At its job's
+# priority that task queued behind the request builds of every module that became ready before its answer came (Lean's
+# pool runs the tasks of one priority first in, first out), so modules that had their answer piled up unfinished, each
+# holding its request's data. The code after a wait now runs one priority above its job (`JobK.resumePrio`). The `fan`
+# case builds, through the fake answering each `run` at once, a package whose modules all import its first one
+# (`gen.py --fan`), so that all but one become ready together, and checks (f), the most modules that had their `run`
+# answer and no row at once (ahead.py, from FAKE_LOG and LAKE_REMOTE_EXEC_LOG), and (e). `fan-cache` does the same with
+# a writable artifact cache, whose copy of a module's outputs into the cache waits for a build slot.
+#
+# REMOTE_EXEC_MEMORY_CASES, if set, names the groups of cases to run, of `d1` (`run`, `materialize` and `slot`),
+# `native`, `failfast`, `views` and `fan`; unset, every group runs.
 
 if [ "$UNAME" != Linux ]; then
   echo "SKIP: remoteExecMemory reads /proc"
@@ -123,13 +135,20 @@ VIEWS_EDITED=$((N2 / 2))
 # binding that its compile in this build wrote, with a digest of its own, and no other body of a decided module's
 # closure.
 VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
+# (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs without repair A
+# (median 510, in each reading of both cases; lbp-l22-laketests-full-20261218t161308z-d64bc2) and six with it (median
+# 62, from 58 to 65; lbp-l22-laketests-full-20261218t161254z-de018e)
+FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-177}
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
     {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 \
-    VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES}; do
+    VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES} FAN_AHEAD_BOUND; do
   echo "remoteExecMemory: $v=${!v}"
 done
 echo "remoteExecMemory: REMOTE_EXEC_MEMORY_WALL=${REMOTE_EXEC_MEMORY_WALL:-} ((d) is checked only if it is 1)"
+echo "remoteExecMemory: REMOTE_EXEC_MEMORY_CASES=${REMOTE_EXEC_MEMORY_CASES:-} (unset: every group)"
+# want GROUP: whether REMOTE_EXEC_MEMORY_CASES selects GROUP
+want() { [ -z "${REMOTE_EXEC_MEMORY_CASES:-}" ] || [[ " $REMOTE_EXEC_MEMORY_CASES " == *" $1 "* ]]; }
 
 # A module that the service fails fails the build; none is compiled on this machine
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
@@ -170,13 +189,14 @@ check_wall() {
     wall_line "$@"
   fi
 }
-# field FILE KEY: KEY's value in peak_rss.py's JSON line in FILE
+# field FILE KEY: KEY's value in the JSON object in FILE (peak_rss.py's line, or ahead.py's)
 field() { "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
-# variant_env VARIANT: the settings of VARIANT (base, cutoff, cache, or views, the `views` case's), as VAR=VALUE words
+# variant_env VARIANT: the settings of VARIANT (base, cutoff, cache, views, the `views` case's, or fan-cache, the
+# `fan-cache` case's seed), as VAR=VALUE words
 variant_env() {
   case $1 in
     cutoff | views) echo LAKE_USAGE_CUTOFF=1 ;;
-    cache) echo LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
+    cache | fan-cache) echo LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
   esac
 }
 
@@ -477,28 +497,63 @@ fail_fast() {
     || failures=$((failures + 1))
 }
 
-seed base
-seed cutoff
-seed cache
-for name in run materialize slot; do
-  if build_case "$name" base "$N1" && build_case "$name" base "$N2"; then slope "$name"; fi
-  build_case "$name" cutoff "$N2" || true
-  build_case "$name" cache "$N2" || true
-done
-native_seed
-for method in run materialize; do native_case "$method" || true; done
-fail_fast
-# The chain's seed, whose package is the largest of the test: once its outputs are in the fake's CAS, which is all that
-# a case reads of a seed, the package goes
-views_start=$SECONDS
-seed views --chain --decls "$VIEWS_DECLS"
-echo "remoteExecMemory: case=views seed n=$N2 wall_s=$((SECONDS - views_start))" \
-  "package_kib=$(du -sk "$WORK/seed-views" | cut -f1)"
-views_disk seed "$WORK/seed-views"
-rm -rf "$WORK/seed-views" "$WORK/seed-views.cache"
-if views_cold "$N1" && views_cold "$N2"; then
-  echo "remoteExecMemory: case=views (b) slope_kib_per_module=$(slope_kib views): printed only"
-  views_warm || true
+# fan_case VARIANT: builds a new fan package of N2 modules (`gen.py --fan`) in VARIANT (base, or cache: a writable
+# artifact cache) through the fake, which answers each `run` at once; prints its figures and the reading of ahead.py,
+# and checks that every module has its answer and its row, (e) and (f). A build that fails counts a failure and returns
+# 1.
+fan_case() {
+  local variant=$1 label=fan n=$N2 dir anon threads wall reading
+  [ "$variant" = base ] || label="fan-$variant"
+  dir="$WORK/$label-$n"
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --fan
+  echo "\$ lake -d work/$label-$n build Mx"
+  start_build "$dir" $(variant_env "$variant") FAKE_LOG="$dir.fake.jsonl" LAKE_REMOTE_EXEC_LOG="$dir.remote.jsonl"
+  finish_build "$label" "$n" "$dir" || return 1
+  if ! "$PYTHON" "$TEST_DIR/ahead.py" "$dir.fake.jsonl" "$dir.remote.jsonl" > "$dir.ahead.json"; then
+    echo "remoteExecMemory: case=$label n=$n: its logs could not be read: FAIL"
+    failures=$((failures + 1)); return 1
+  fi
+  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
+    "ahead.py=$(cat "$dir.ahead.json")"
+  check "case=$label n=$n answered_and_rowed" "$(field "$dir.ahead.json" both)" "=" "$n" "every module"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  check "case=$label n=$n (f) ahead" "$(field "$dir.ahead.json" ahead)" "<=" "$FAN_AHEAD_BOUND" "FAN_AHEAD_BOUND"
+}
+
+if want d1; then
+  seed base
+  seed cutoff
+  seed cache
+  for name in run materialize slot; do
+    if build_case "$name" base "$N1" && build_case "$name" base "$N2"; then slope "$name"; fi
+    build_case "$name" cutoff "$N2" || true
+    build_case "$name" cache "$N2" || true
+  done
 fi
-echo "remoteExecMemory: case=views disk peak_kib=$views_peak_kib peak_bytes=$((views_peak_kib * 1024))"
+if want native; then
+  native_seed
+  for method in run materialize; do native_case "$method" || true; done
+fi
+if want failfast; then fail_fast; fi
+if want fan; then
+  seed fan --fan
+  seed fan-cache --fan
+  fan_case base || true
+  fan_case cache || true
+fi
+if want views; then
+  # The chain's seed, whose package is the largest of the test: once its outputs are in the fake's CAS, which is all
+  # that a case reads of a seed, the package goes
+  views_start=$SECONDS
+  seed views --chain --decls "$VIEWS_DECLS"
+  echo "remoteExecMemory: case=views seed n=$N2 wall_s=$((SECONDS - views_start))" \
+    "package_kib=$(du -sk "$WORK/seed-views" | cut -f1)"
+  views_disk seed "$WORK/seed-views"
+  rm -rf "$WORK/seed-views" "$WORK/seed-views.cache"
+  if views_cold "$N1" && views_cold "$N2"; then
+    echo "remoteExecMemory: case=views (b) slope_kib_per_module=$(slope_kib views): printed only"
+    views_warm || true
+  fi
+  echo "remoteExecMemory: case=views disk peak_kib=$views_peak_kib peak_bytes=$((views_peak_kib * 1024))"
+fi
 test_exp "$failures" = 0
