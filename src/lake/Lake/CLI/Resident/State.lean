@@ -168,7 +168,8 @@ public def processState : Array (Name × StateClass) := #[
 
 /-- Each definition of Lake that calls an exit of the process, with what it does in a resident build. -/
 public def exitSites : Array (Name × String) := #[
-  (`Lake.exitBuild, "ends the build alone: its code becomes the build's exit status (`BuildExit.resident`)"),
+  (`Lake.exitBuild, "gives the client what the build wrote to descriptors 1 and 2 until then (`BuildExit.resident`'s \
+    `beforeExit`), then ends the build alone: its code becomes the build's exit status"),
   (`Lake.exitProcess, "calls `exitBuild`; the `forceExit` path is taken only where an exit ends the process"),
   (`Lake.finalizeBuild, "`--no-build` with a build needed (3) and a service-only failure (75) call \
     `exitProcess`, which ends the build"),

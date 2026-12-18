@@ -644,6 +644,248 @@ def OutBuffer.stream (b : OutBuffer) (fd : UInt8) (tty : Bool) : IO.FS.Stream :=
   getLine := pure "", putStr := fun s => b.write fd tty s.toUTF8, isTty := pure tty
 }
 
+/-! ## The relay of descriptors 1 and 2
+
+A build's thread writes to the client's streams (`IO.setStdout` and `IO.setStderr` are per thread), but native code, a
+preload and a child that inherits the process's descriptors write to descriptors 1 and 2, which the client made null
+(`spawnProcess`). During each build's driver they are pipes whose bytes go to the client's streams (`FdRelays`). The
+request's checks before it (`serveBuild`) and the keep and the freeing after it are the process's own work, which a
+fresh Lake does not do: a kept build skips its load and what the load writes, as a cached target skips its job. A
+pipe's bytes keep their order and reach the client after each write to the build's Lean streams that comes before them,
+but a reader adds them, so they can also come after writes that follow them; the two pipes keep no order between them.
+No other thread of the process writes to descriptors 1 and 2 during a build, or the build's client would get it: the
+timer, the accept loop, the status replies, the hash and the idle deadline write to files and connections alone, and
+rule 10's background check, the keep and the freeing run outside builds (`Reuse.stopBackground`, `endBuild`). Only the
+runtime's message of a panic on such a thread would reach the client. An exit that the build calls first gives the
+client what the pipes hold then (`FdRelays.deliver`), as an ended process keeps what it wrote. Where `pipeFd` makes no
+pipe (off Linux, and on Linux on an architecture other than x86-64, AArch64 and RISC-V), a build runs with descriptors
+1 and 2 as they are.
+-/
+
+/-- `fflush` of C's `stdout` and `stderr`. Not `fflush(NULL)`: it takes the lock of every `FILE`, which a Lean handle's
+read (`fread`) holds while it waits for bytes. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int fflush(void *); extern void *stdout; extern void *stderr;
+  fflush(stdout); fflush(stderr);
+%:endif
+  lean_box(0);
+})"]
+opaque flushCStdio : BaseIO Unit
+
+/-- Points descriptor `fd` at a new pipe, whose write end it is alone, so that a spawned child inherits it: gives
+`copy <<< 32 ||| readEnd`, where `copy` is a copy of the descriptor as it was and `readEnd` the pipe's read end,
+non-blocking, both close-on-exec; else `1 <<< 63 ||| errno`, with the descriptor unchanged. `ENOSYS` (38) off Linux and
+on an architecture other than x86-64, AArch64 and RISC-V, whose `O_CLOEXEC` and `O_NONBLOCK` values it uses.
+-/
+@[extern c inline "({
+%:if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
+  extern int pipe2(int *, int); extern int fcntl(int, int, ...); extern int dup2(int, int); extern int close(int);
+  extern int *__errno_location(void);
+  int p_[2]; int c_ = -1; uint64_t r_;
+  if (pipe2(p_, 0x80000) < 0) {
+    r_ = ((uint64_t)1 << 63) | (uint32_t)*__errno_location();
+  } else if ((c_ = fcntl((int)#1, 1030, 3)) < 0 || fcntl(p_[0], 4, 0x800) < 0 || dup2(p_[1], (int)#1) < 0) {
+    r_ = ((uint64_t)1 << 63) | (uint32_t)*__errno_location();
+    if (c_ >= 0) close(c_);
+    close(p_[0]);
+    close(p_[1]);
+  } else {
+    close(p_[1]);
+    r_ = ((uint64_t)(uint32_t)c_ << 32) | (uint32_t)p_[0];
+  }
+  r_;
+%:else
+  ((uint64_t)1 << 63) | 38;
+%:endif
+})"]
+opaque pipeFd (fd : UInt32) : BaseIO UInt64
+
+/-- Points descriptor `fd` at the target of `copy` (`dup2`) and closes `copy`. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int dup2(int, int); extern int close(int); extern int *__errno_location(void);
+  while (dup2((int)#2, (int)#1) < 0 && (*__errno_location() == 4 || *__errno_location() == 16)) {}
+  close((int)#2);
+%:endif
+  lean_box(0);
+})"]
+opaque restoreFd (fd copy : UInt32) : BaseIO Unit
+
+/-- Waits until `fd` has bytes to read or no write end is left (`poll`). -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int poll(void *, unsigned long, int); extern int *__errno_location(void);
+  struct { int fd; short events; short revents; } q_ = {(int)#1, 1, 0};
+  while (poll(&q_, 1, -1) < 0 && *__errno_location() == 4) {}
+%:endif
+  lean_box(0);
+})"]
+opaque pollFd (fd : UInt32) : BaseIO Unit
+
+/-- `read(fd, buf, min cap 65536)`, again where a signal interrupts it: `errno` (0 where the read succeeded) and the
+bytes read, in an array of their size; none where no write end is left. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern long read(int, void *, unsigned long); extern int *__errno_location(void);
+  unsigned char s_[65536];
+  unsigned long n_ = #2 < sizeof s_ ? #2 : sizeof s_;
+  long r_;
+  while ((r_ = read((int)#1, s_, n_)) < 0 && *__errno_location() == 4) {}
+  uint32_t e_ = 0;
+  if (r_ < 0) { e_ = (uint32_t)*__errno_location(); r_ = 0; }
+  lean_object * b_ = lean_alloc_sarray(1, (size_t)r_, (size_t)r_);
+  for (long i_ = 0; i_ < r_; i_++) lean_sarray_cptr(b_)[i_] = s_[i_];
+%:else
+  lean_object * b_ = lean_alloc_sarray(1, 0, 0);
+  uint32_t e_ = 38;
+%:endif
+  lean_object * p_ = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p_, 0, lean_box_uint32(e_));
+  lean_ctor_set(p_, 1, b_);
+  p_;
+})"]
+opaque readFd (fd : UInt32) (cap : USize) : BaseIO (UInt32 × ByteArray)
+
+/-- The bytes that `fd` holds to read (`ioctl` `FIONREAD`, 0x541B), 0 where that fails; 0 off Linux and on an
+architecture other than x86-64, AArch64 and RISC-V. -/
+@[extern c inline "({
+%:if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
+  extern int ioctl(int, unsigned long, ...);
+  int n_ = 0;
+  if (ioctl((int)#1, 0x541B, &n_) < 0) n_ = 0;
+  (uint32_t)n_;
+%:else
+  (uint32_t)0;
+%:endif
+})"]
+opaque pendingFd (fd : UInt32) : BaseIO UInt32
+
+/-- `close(fd)`. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int close(int);
+  close((int)#1);
+%:endif
+  lean_box(0);
+})"]
+opaque closeFd (fd : UInt32) : BaseIO Unit
+
+/-- The relay of descriptor `fd` (1 or 2) through a pipe, for one build. -/
+structure FdRelay where
+  fd : UInt32
+  /-- A copy of the descriptor as it was before the build. -/
+  copy : UInt32
+  readEnd : UInt32
+  /-- Where the pipe's bytes go while the relay copies. -/
+  out : ByteArray → BaseIO Unit
+  /-- Held over each read and the copy of its bytes: whether the read end is open, and whether the relay copies. -/
+  state : Std.Mutex (Bool × Bool)
+  /-- The callers of `ahead` that wait for `state`'s lock. -/
+  waiting : IO.Ref Nat
+
+/-- Runs `k` under `state`'s lock before the reader's next read: the lock is not fair, and the reader takes it again at
+once while a child writes. -/
+def FdRelay.ahead (r : FdRelay) (k : Std.AtomicT (Bool × Bool) BaseIO α) : BaseIO α := do
+  r.waiting.modify (· + 1)
+  let a ← r.state.atomically k
+  r.waiting.modify (· - 1)
+  return a
+
+/-- Gives `out`, while the relay copies, the bytes that the pipe holds now (`FIONREAD`) and none that a child writes
+later, which could come without end; the caller holds `state`'s lock. -/
+def FdRelay.deliver (r : FdRelay) : Std.AtomicT (Bool × Bool) BaseIO Unit := do
+  let (isOpen, copying) ← get
+  unless isOpen && copying do return
+  let mut left := (← pendingFd r.readEnd).toNat
+  while left > 0 do
+    let (err, bytes) ← readFd r.readEnd (min left 65536).toUSize
+    if err != 0 || bytes.isEmpty then break
+    r.out bytes
+    left := left - bytes.size
+
+/-- The relay's reader, on a thread of its own, until no write end is left: once the build has restored the
+descriptor, at once, or once each child that inherited it has exited. It takes `state`'s lock for one read and its copy
+at a time, and not while an `ahead` waits, so that `finish` and an exit's `deliver` wait for one read at most, however
+fast a child writes. What arrives once the relay no longer copies it drops, so that such a child neither blocks on a
+full pipe nor gets `SIGPIPE`, and the next build does not wait for it. Only the reader closes the read end: a close by
+another thread could free the number while the reader's `poll` waits on it, for a new descriptor to take. -/
+partial def FdRelay.reader (r : FdRelay) : BaseIO Unit := do
+  pollFd r.readEnd
+  while (← r.waiting.get) > 0 do IO.sleep 1
+  let isOpen ← r.state.atomically do
+    let (err, bytes) ← readFd r.readEnd 65536
+    -- `EAGAIN`: `deliver` took the bytes that `poll` saw
+    if err != 0 then return true
+    if bytes.isEmpty then
+      closeFd r.readEnd
+      modify fun (_, copying) => (false, copying)
+      return false
+    if (← get).2 then r.out bytes
+    return true
+  if isOpen then r.reader
+
+/-- The relay of descriptor `fd`, which `pipeFd fd` pointed at a pipe with the answer `v`, to `buf` as the build's
+writes to its stream `fd`, a terminal's where `tty` holds; fails where `v` is an error. -/
+def FdRelay.start (buf : OutBuffer) (fd : UInt32) (tty : Bool) (v : UInt64) : IO FdRelay := do
+  if v >>> 63 == 1 then
+    throw <| IO.userError s!"could not point descriptor {fd} at a pipe (errno {v &&& 0xffffffff})"
+  let r : FdRelay := {
+    fd, copy := (v >>> 32).toUInt32, readEnd := v.toUInt32, state := ← Std.Mutex.new (true, true)
+    waiting := ← IO.mkRef 0
+    out := fun bytes => discard <| (buf.write fd.toUInt8 tty bytes).toBaseIO
+  }
+  discard <| BaseIO.asTask (prio := .dedicated) r.reader
+  return r
+
+/-- Gives the descriptor its target from before the build again. -/
+def FdRelay.restore (r : FdRelay) : BaseIO Unit :=
+  restoreFd r.fd r.copy
+
+/-- After `restore`: gives `out` what the pipe holds, which holds each byte written before the restore, and has the
+reader drop what arrives later. -/
+def FdRelay.finish (r : FdRelay) : BaseIO Unit :=
+  r.ahead do
+    r.deliver
+    modify fun (isOpen, _) => (isOpen, false)
+
+/-- The relays of descriptors 1 and 2 of a build. -/
+structure FdRelays where
+  out : FdRelay
+  err : FdRelay
+
+/-- Points descriptors 1 and 2 at relays to `buf`, once what C's streams hold has gone to their targets from before:
+`none`, with both unchanged, where `pipeFd` makes no pipe (`ENOSYS`); fails, with both unchanged, where it cannot make
+one. -/
+def FdRelays.start (buf : OutBuffer) (outTty errTty : Bool) : IO (Option FdRelays) := do
+  flushCStdio
+  let v ← pipeFd 1
+  if v == (1 : UInt64) <<< 63 ||| 38 then return none
+  let out ← FdRelay.start buf 1 outTty v
+  let v ← pipeFd 2
+  match ← (FdRelay.start buf 2 errTty v).toBaseIO with
+  | .ok err => return some {out, err}
+  | .error e =>
+    out.restore
+    out.finish
+    throw e
+
+/-- Ends both relays: what C's streams hold goes to the pipes before descriptors 1 and 2 are restored, and each byte
+written before the restore goes to `buf` before this returns. -/
+def FdRelays.stop (rs : FdRelays) : BaseIO Unit := do
+  flushCStdio
+  rs.out.restore
+  rs.err.restore
+  rs.out.finish
+  rs.err.finish
+
+/-- Runs at an exit that the build calls (`BuildExit.resident`), before the exit drops the build's writes: gives `buf`
+what C's streams and the pipes hold then. -/
+def FdRelays.deliver (rs : FdRelays) : BaseIO Unit := do
+  flushCStdio
+  rs.out.ahead rs.out.deliver
+  rs.err.ahead rs.err.deliver
+
 /-- A build that `handling` set up. -/
 structure Handled where
   req : BuildRequest
@@ -775,7 +1017,9 @@ def Server.endLoad (st : Server) : BaseIO Unit := do
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
 it. Returns the exit code of `lake` and whether the build loaded the workspace. A load drops the kept
 results, which hold the old workspace's objects, and gives the watch the new workspace's directories
-(`Reuse.onLoad`) before the build's first module check. -/
+(`Reuse.onLoad`) before the build's first module check. The build's streams are the client's: this thread's Lean
+streams, and descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before
+the `exit` frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
   let loaded ← IO.mkRef false
   let hooks : BuildHooks := {
@@ -792,7 +1036,8 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
       if let some opts := check.opts? then st.keep ws opts
       return ws
   }
-  buildExit.set (.resident h.err)
+  let relays? ← FdRelays.start h.buf h.req.stdoutTty h.req.stderrTty
+  buildExit.set (.resident h.err (relays?.elim (pure ()) (·.deliver)))
   let prevOut ← IO.setStdout h.out
   let prevErr ← IO.setStderr h.err
   let rc ← try
@@ -805,6 +1050,7 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
   finally
     discard <| IO.setStdout prevOut
     discard <| IO.setStderr prevErr
+    if let some relays := relays? then relays.stop
   return (rc, ← loaded.get)
 
 /-- Moves the process to `freeing` at the end of a build, before its `exit` frame: takes the identities of the

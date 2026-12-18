@@ -50,8 +50,10 @@ public inductive BuildExit where
   | client (beforeExit : UInt8 → BaseIO Unit)
   /-- A build of the resident Lake process (`lake resident serve`) runs: it ends that build alone.
   `stderr` is the client's standard error, which the children Lake starts with Lake's own standard
-  error reach through a pipe (`childStderr`). -/
-  | resident (stderr : IO.FS.Stream)
+  error reach through a pipe (`childStderr`). An exit call runs `beforeExit` first, which gives the
+  client what the build has written to the process's descriptors 1 and 2, as an ended process keeps
+  what it wrote. -/
+  | resident (stderr : IO.FS.Stream) (beforeExit : BaseIO Unit)
   /-- That build called an exit with this code; the process drops what the build writes after it. -/
   | exited (rc : UInt8)
   deriving Nonempty
@@ -66,20 +68,22 @@ public def beforeProcessExit (rc : UInt8) : BaseIO Unit := do
 /-- Whether an exit call ends the running build of the resident process instead of the process. -/
 public def exitRaises : BaseIO Bool := do
   return match ← buildExit.get with
-    | .resident _ | .exited _ => true
+    | .resident .. | .exited _ => true
     | _ => false
 
 /--
 Ends the process with exit code `rc`. In the resident Lake process it ends the running build
-instead: it records `rc` as the build's exit code (`BuildExit.exited`) and throws, and the process
-drops what the build writes from then on, as a process that ended would write nothing more.
+instead: it runs the build's `beforeExit`, records `rc` as the build's exit code (`BuildExit.exited`)
+and throws, and the process drops what the build writes from then on, as a process that ended would
+write nothing more.
 -/
 public def exitBuild (rc : UInt8) : IO α := do
+  if let .resident _ beforeExit ← buildExit.get then beforeExit
   let prev ← buildExit.modifyGet fun mode => match mode with
-    | .resident _ => (mode, .exited rc)
+    | .resident .. => (mode, .exited rc)
     | mode => (mode, mode)
   match prev with
-  | .resident _ | .exited _ => throw <| IO.userError s!"the build exited with code {rc}"
+  | .resident .. | .exited _ => throw <| IO.userError s!"the build exited with code {rc}"
   | _ =>
     beforeProcessExit rc
     IO.Process.exit rc
@@ -98,7 +102,7 @@ Lake process, whose own standard error is null, `.piped`, which `forwardChildStd
 client's.
 -/
 def childStderr : BaseIO IO.Process.Stdio := do
-  return if (← buildExit.get) matches .resident _ then .piped else .inherit
+  return if (← buildExit.get) matches .resident .. then .piped else .inherit
 
 /-- The handle of a piped standard stream. -/
 def handle? : (stdio : IO.Process.Stdio) → stdio.toHandleType → Option IO.FS.Handle
@@ -110,7 +114,7 @@ def handle? : (stdio : IO.Process.Stdio) → stdio.toHandleType → Option IO.FS
 piped it. -/
 def forwardChildStderr (stderr : IO.Process.Stdio) (h : stderr.toHandleType) : BaseIO Unit := do
   let some handle := handle? stderr h | return
-  let .resident client ← buildExit.get | return
+  let .resident client _ ← buildExit.get | return
   discard <| IO.asTask (prio := .dedicated) (copyToStream handle client)
 
 /-- A child whose standard error `childStderr` chose at its spawn. -/
