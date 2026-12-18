@@ -45,7 +45,9 @@ module (`ownerOf`), whose digest covers them.
 
 Code run during compilation also records imported kernel and extension reads. Extension digests
 are separate from declaration and closure digests: an unread docstring or attribute does not
-invalidate a module. Public state callbacks and deferred values remain recorded during output.
+invalidate a module. Public state callbacks and deferred values remain recorded during output. The kernel records each
+constant whose value it unfolds; `writeUsage` lists the imported ones in the `.bodyreads` sidecar, whose layout its
+docstring gives.
 
 Exact, non-Merkle digests (`ownTheorems`) of each theorem's kernel data, with proof binders and metadata, and of each
 declaration's entries in the own tables but its compiled code (`compiledCodeTables`), which public readers return whole
@@ -1442,6 +1444,36 @@ private def threeNameDigestJsonInto (acc : String) (row : Name × Name × Name �
   let acc := (nameJsonInto ((nameJsonInto (acc.push '[') a).push ',') b).push ','
   (digestJsonInto ((nameJsonInto acc c).push ',') d).push ']'
 
+/-- The version of the `.bodyreads` layout (`writeUsage`). -/
+def bodyReadsVersion : Nat := 1
+
+@[extern "lean_usage_body_reads"]
+private opaque kernelBodyReadsNative : BaseIO (Array Name)
+
+/-- The constants whose value the kernel unfolded while this process recorded reads, in no particular order: the
+recorder `lean_usage_note_body_read` in `src/library/usage_digest.cpp`, which `type_checker::unfold_definition_core`
+calls for every delta unfold, for definitions and theorems alike, in every kernel check and every kernel call made
+during elaboration. None in stage0, whose kernel has no such hook. -/
+private def kernelBodyReads : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else kernelBodyReadsNative
+
+/-- Per imported module, sorted: each constant of `names` with its digest in that module, under the resolver's module
+and, when `Environment.getKernelDeclarersIfOther?` lists declarers, under each of them, as `moduleUsed` lists a node.
+A local constant is left out, and so is a constant without a digest in a module (its `.olean` carries none). -/
+private def bodyReadDigests (env : Environment) (names : Array Name) : Array (Name × Array (Name × Digest)) :=
+  let s := state env
+  let push (m : Array (Array (Name × Digest))) (i : ModuleIdx) (c : Name) :=
+    match s.findAt? i c with
+    | some d => m.modify i.toNat (·.push (c, d))
+    | none => m
+  let byMod := names.foldl (init := Array.replicate env.header.modules.size #[]) fun m c =>
+    let r? := env.getModuleIdxFor? c
+    let m := r?.elim m (push m · c)
+    (env.getKernelDeclarersIfOther? c r?).elim m (·.foldl (fun m k => if r? == some k then m else push m k c) m)
+  byMod.zipIdx.filterMap (fun (v, i) =>
+      if v.isEmpty then none else some (env.header.modules[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
+    |>.qsort fun a b => Name.quickLt a.1 b.1
+
 /-- `own` is `localDigestsOf env nodes`, `provides` the module's `ownProvides` and `indirect` its `ownIndirect`, as
 `setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`), to
 which the written `used` section adds each name the module's `TableRecord` asked about, since its `.olean` holds their
@@ -1482,12 +1514,24 @@ classes read. `noskip` is also set when metadata is unavailable, and for every r
 reconstruct the reads of reused commands, and `incrLoaded` does not say whether it reused any. It is also set when a
 heartbeat limit was exceeded in this process (`Core.heartbeatExhausted`), even where the exception was caught and the
 compile succeeded: heartbeats count allocations, so a compile of the same inputs need not reach the limit at the same
-point, and what was elaborated after a caught exhaustion is not a function of the reads recorded. -/
+point, and what was elaborated after a caught exhaustion is not a function of the reads recorded.
+
+The `.bodyreads` sidecar written next to `path` (`path` with the extension `bodyreads`, before the `.usage`, which is the
+last output) lists, per imported module, each imported constant whose value the kernel unfolded during this compile
+(`kernelBodyReads`), with its digest in that module (`bodyReadDigests`): the JSON object
+`{"bodyReads":[[module,[[constant,digest],...]],...],"complete":bool,"version":n}`, keys in sorted order, no
+whitespace, modules and each module's constants sorted by `Name.quickLt`, names as `nameToJson` writes them and
+digests as `toJson` does. `complete` is false when the list cannot be relied on: in stage0 or with imported-read
+recording off (`usageReadsEnabled`), or after an `--incr-load` snapshot, whose reused commands' kernel checks did not
+run here; a reader must then treat every body as read. The digest is the one `own` records for the constant in its
+module's `.usage`, which today covers its value. Lake reads nothing of it yet: it is the record for the
+definition-body rule (LINUX-2693, step 6b), whose own digests will cover statements alone. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
     (incrLoaded : Bool) (path : System.FilePath) (opts : Options) : IO Unit := do
   -- Before any bookkeeping: none of the writer's own reads may reach the usage data.
   let snapshot ← ReadSnapshot.take
+  let bodyReads ← kernelBodyReads
   let byChecks ← extraModUsesByChecks
   let hints ← compileHints
   let compilerCode ← compilerCodeSeen
@@ -1512,6 +1556,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedMods := moduleUsed env (record.digests.foldl (fun u (n, _) => u.insert n) used) nodes
+  -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
+  let bodyReadMods := bodyReadDigests env bodyReads
   let reads ← readDigests env snapshot usedMods opts
   let ownExt? := extDigestsExt.getStateRaw env
   let ownExt := ownExt?.getD {}
@@ -1581,6 +1627,11 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"used\":") usedMods fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   out := (out ++ ",\"version\":" ++ toString usageVersion).push '}'
+  let bodyComplete := !incrLoaded && usageReadsEnabled ()
+  let body := arrayJsonInto "{\"bodyReads\":" bodyReadMods fun acc (m, cs) =>
+    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
+  let body := (body ++ ",\"complete\":" ++ toString bodyComplete ++ ",\"version\":" ++ toString bodyReadsVersion).push '}'
+  writeFileReplacing (path.withExtension "bodyreads") body.toUTF8
   writeFileReplacing path out.toUTF8
 
 end Lean.ModuleUsage
