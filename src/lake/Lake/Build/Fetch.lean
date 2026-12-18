@@ -158,7 +158,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   if let some job := (← store.get).get? key then
     return ← run do recordFetch key; return job
   let owner? := res.work?
-  let decision : Reserve key ← res.state.atomically do
+  let decision : Reserve key ← res.state.atomically <| profLocked 0 res.liveJoins do
     let s ← get
     let stored? := (← store.get).get? key
     let u := ReservationTable.reserve s.table key stored?.isSome (owner?.map (·.id))
@@ -190,6 +190,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
         (StoreReservations.hasEnded s) (StoreReservations.jobEnded s) StoreReservations.snapEnded
         StoreReservations.snapId StoreReservations.snapTokens (StoreReservations.joinLife s) res.token
         u.table target stack (owner?.map (·.id)) (scopeTask?.map (·.id)) scope.outlivesOwner
+        profNote
       match ← res.install j with
       | .error cycle => return .cycle cycle
       | .ok id =>
@@ -209,7 +210,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.state.atomically do
+      res.state.atomically <| profLocked 1 res.liveJoins do
         res.install (ReservationTable.endJoin (← get).table id)
     match outcome with
     | .ok job => return .ok job log
@@ -235,7 +236,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       BaseIO.chainTask job.task fun _ => res.jobFinished work
       return .ok job log
     | .error e log =>
-      res.state.atomically do
+      res.state.atomically <| profLocked 2 res.liveJoins do
         let s ← get
         work.creating.set false
         set {s with
