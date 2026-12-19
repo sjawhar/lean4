@@ -43,6 +43,94 @@ It is opt-in via `compiler.postponeCompile` and only meaningful under the module
 @[inline] def ModulePreSetup.postponeCompile (self : ModulePreSetup) : Bool :=
   Compiler.compiler.postponeCompile.get self.leanOptions.toOptions
 
+/-- The short options of `lean` that take an argument (`g_opt_str` in `src/util/shell.cpp`). -/
+def leanShortOptsWithArg : List Char :=
+  ['D', 'o', 'i', 'U', 'b', 'c', 'C', 't', 'j', 'R', 'M', 'T', 'p', 'E', 'Y', 'Z', 'H', 's']
+
+/--
+The long options of `lean` (`g_long_options` in `src/util/shell.cpp`), each with whether it requires an argument, which
+is the next argument unless `=` attaches it. The others take none, or an optional one that only `=` attaches. It holds
+`debug`, which only a debug build (`LEAN_DEBUG`) has: a release build rejects it before it elaborates.
+-/
+def leanLongOpts : Array (String × Bool) := #[
+  ("version", false), ("help", false), ("githash", false), ("short-version", false), ("run", false), ("o", false),
+  ("i", false), ("usage", true), ("stdin", false), ("root", true), ("memory", true), ("trust", true),
+  ("profile", false), ("stats", false), ("quiet", false), ("deps", false), ("src-deps", false), ("deps-json", false),
+  ("timeout", false), ("c", false), ("bc", false), ("features", false), ("exitOnPanic", false), ("threads", true),
+  ("tstack", true), ("server", false), ("worker", false), ("plugin", true), ("load-dynlib", true), ("setup", true),
+  ("error", true), ("json", false), ("print-prefix", false), ("print-libdir", false), ("incr-save", true),
+  ("incr-load", true), ("incr-header-save", true), ("debug", true)]
+
+/--
+The short options grouped in one argument of `lean` (`-` and then the characters given), with `next?` the argument
+after it: the argument of the `-D` among them, if any; whether an option among them takes `next?` as its argument;
+and whether one is `-r` (`--run`), after which `lean` reads no more options.
+-/
+def leanShortGroup (next? : Option String) : List Char → Option String × Bool × Bool
+  | [] => (none, false, false)
+  | 'r' :: _ => (none, false, true)
+  | c :: rest =>
+    if leanShortOptsWithArg.contains c then
+      let arg? := if rest.isEmpty then next? else some (String.ofList rest)
+      (if c == 'D' then arg? else none, rest.isEmpty, false)
+    else
+      leanShortGroup next? rest
+
+/--
+The arguments of the `-D` options in `args`, in order, as `lean` reads them with `getopt_long` (`lean_main` in
+`src/util/shell.cpp`): short options grouped in one argument (`-qDname=value`), an option's argument attached or the
+next argument, long options (`--name`, `--name=value`) and their unambiguous prefixes, the arguments that are not
+options skipped, and no options after `--` or `--run`.
+-/
+def leanDefines (args : Array String) : Array String := Id.run do
+  let mut defines := #[]
+  let mut i := 0
+  while i < args.size do
+    let arg := args[i]!
+    i := i + 1
+    match arg.foldr (· :: ·) [] with
+    | ['-', '-'] => break
+    | '-' :: '-' :: body =>
+      let name := String.ofList (body.takeWhile (· != '='))
+      let prefixed := leanLongOpts.filter (·.1.startsWith name)
+      let opt? := leanLongOpts.find? (·.1 == name) <|> if prefixed.size == 1 then prefixed[0]? else none
+      if let some (long, required) := opt? then
+        if long == "run" then break
+        if required && !body.contains '=' then i := i + 1
+    | '-' :: c :: cs =>
+      let (define?, takesNext, run) := leanShortGroup args[i]? (c :: cs)
+      if let some d := define? then defines := defines.push d
+      if run then break
+      if takesNext then i := i + 1
+    | _ => pure ()
+  return defines
+
+/--
+Whether `lean` imports at the `.server` level (`Lean.Elab.processHeaderCore`), as the language server does, for a
+module whose header `isModule` says, compiled with its setup's options `opts` (`ModulePreSetup.leanOptions`) and the
+arguments `args` (`Module.weakLeanArgs`, then `Module.leanArgs`): a `module` file with `Elab.inServer` set. The setup's
+options override the arguments' `-D` (`Lean.Elab.runFrontend`), which `lean` reads in order (`leanDefines`).
+-/
+def importsAtServerLevel (isModule : Bool) (opts : LeanOptions) (args : Array String) : Bool := Id.run do
+  unless isModule do return false
+  if let some v := opts.values.find? `Elab.inServer then
+    return v matches .ofBool true
+  let mut inServer := false
+  for d in leanDefines args do
+    if d == "Elab.inServer=true" then
+      inServer := true
+    else if d == "Elab.inServer=false" then
+      inServer := false
+  return inServer
+
+/-- `importsAtServerLevel` for the module `mod` with its setup `presetup`. -/
+@[inline] def Module.importsAtServer (mod : Module) (presetup : ModulePreSetup) : Bool :=
+  importsAtServerLevel presetup.isModule presetup.leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
+
+/-- The trace of what an importer loads of the imports of `info`: at the `.server` level or not. -/
+@[inline] def ModuleImportInfo.importsTrace (info : ModuleImportInfo) (atServer : Bool) : BuildTrace :=
+  if atServer then info.serverTrace else info.trace
+
 /--
 Fetches the information importers of the module need, including its IR.
 
@@ -415,18 +503,22 @@ structure TransImportEntry where
   mod : Module
   /-- Whether to include all module artifacts and traverse the module's direct imports. -/
   importAll : Bool
-  /-- Whether this module has been transitively imported by a `meta import`. -/
+  /--
+  Whether this module has been transitively imported by a `meta import`, or by an importer at the `.server` level
+  (`importsAtServerLevel`), which loads the IR of every module it reaches, as through a `meta import`.
+  -/
   needsMeta : Bool
 
 partial def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
+  (atServer := false)
 : FetchM (NameMap ImportArtifacts) := do
   let snap ← getBuildStoreSnapshot
   let q ← directImports.foldrM (init := #[]) fun imp q => do
     let some mod := imp.module? | return q
     let input ← (← fetchFrom snap mod.input).await
     let importAll := strictOr nonModule imp.importAll
-    return enqueue importAll imp.isMeta input q
+    return enqueue importAll (atServer || imp.isMeta) input q
   walk snap directArts {} {} q
 where
   walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
@@ -534,6 +626,10 @@ def ModuleImportInfo.nil (modName : Name) : ModuleImportInfo where
   legacyTransTrace := .nil s!"{modName} transitive imports (legacy)"
   irSigTrace := .nil s!"imports (leanir)"
   irSigTransTrace := .nil s!"{modName} transitive imports (leanir)"
+  serverTrace := .nil s!"imports (server)"
+  serverTransTrace := .nil s!"{modName} transitive imports (server)"
+  serverAllTransTrace := .nil s!"{modName} transitive imports (server, all)"
+  irTransTrace := .nil s!"{modName} transitive imports (IR)"
 
 def ModuleMetaExportInfo.disambiguationHash
   (self : ModuleMetaExportInfo) (nonModule : Bool) (imp : Import)
@@ -614,6 +710,44 @@ def ModuleImportInfo.addImport
         info.irSigTrace
         |>.mix expInfo.irSigTransTrace
         |>.mix expInfo.irSigArtsTrace.withoutInputs
+  }
+  /-
+  At the `.server` level (`importModulesCore` with `globalLevel := .server`), the IR of every module the import walk
+  reaches is loaded, and its `.olean` and `.olean.server` through `public` imports and `import all`; `meta` changes
+  neither.
+  -/
+  let info := {info with
+    serverTrace :=
+      if imp.importAll then
+        info.serverTrace.mix expInfo.serverAllTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+      else
+        info.serverTrace.mix expInfo.serverTransTrace |>.mix expInfo.serverArtsTrace.withoutInputs
+    serverTransTrace :=
+      if imp.isExported then
+        info.serverTransTrace
+        |>.mix expInfo.serverTransTrace
+        |>.mix expInfo.serverArtsTrace.withoutInputs
+        |>.withoutInputs
+      else
+        info.serverTransTrace
+        |>.mix expInfo.irTransTrace
+        |>.mix expInfo.irArtsTrace.withoutInputs
+        |>.withoutInputs
+    serverAllTransTrace :=
+      if imp.importAll then
+        info.serverAllTransTrace
+        |>.mix expInfo.serverAllTransTrace
+        |>.mix expInfo.allArtsTrace.withoutInputs
+        |>.withoutInputs
+      else
+        info.serverAllTransTrace
+        |>.mix expInfo.serverTransTrace
+        |>.mix expInfo.serverArtsTrace.withoutInputs
+        |>.withoutInputs
+    irTransTrace := info.irTransTrace
+      |>.mix expInfo.irTransTrace
+      |>.mix expInfo.irArtsTrace.withoutInputs
+      |>.withoutInputs
   }
   if imp.isExported then
     {info with
@@ -799,6 +933,8 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
   let metaArtsTrace := BuildTrace.nil s!"{modName}:importArts (meta)"
   let irSigArtsTrace := BuildTrace.nil s!"{modName}:importArts (leanir)"
   let allArtsTrace := BuildTrace.nil s!"{modName}:importAllArts"
+  let serverArtsTrace := BuildTrace.nil s!"{modName}:importArts (server)"
+  let irArtsTrace := BuildTrace.nil s!"{modName}:importArts (IR)"
   if arts.isModule then
     let some oleanServer := arts.oleanServer?
       | throw noServerOLeanError
@@ -809,8 +945,11 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
     let some ir := arts.ir?
       | throw noIRError
     return {info with
-      -- NOTE: always includes `.server` and full `.ir` as this data is used by the server and we
-      -- do not distinguish between it and cmdline build here (TODO: this is too dangerous!)
+      -- The language server (`setupServerModule`) takes these `arts` too, and loads the `.olean.server` and IR of
+      -- every import. A command-line build loads `.olean.server` only with `.olean.private` (`import all`, or an
+      -- importer outside the module system) or at the `.server` level (`Elab.inServer`), and IR only through `meta`,
+      -- `import all` or the `.server` level (`ImportArtifacts.oleanParts`, `importModulesCore`). Each importer's trace
+      -- has what it loads of them (`metaArtsTrace`, `allArtsTrace`, `serverArtsTrace`, `irArtsTrace`).
       arts := .ofArrays #[#[arts.olean.path, oleanServer.path], #[irSig.path, ir.path]]
       metaArtsTrace := metaArtsTrace.mix arts.olean.trace |>.mix irSig.trace |>.mix ir.trace
       irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace |>.mix irSig.trace
@@ -818,11 +957,17 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
       allArtsTrace := allArtsTrace.mix
         arts.olean.trace |>.mix oleanServer.trace |>.mix oleanPrivate.trace
         |>.mix irSig.trace |>.mix ir.trace
+      serverArtsTrace := serverArtsTrace.mix
+        arts.olean.trace |>.mix oleanServer.trace |>.mix irSig.trace |>.mix ir.trace
+      irArtsTrace := irArtsTrace.mix irSig.trace |>.mix ir.trace
       transTrace := importInfo.transTrace
       metaTransTrace := importInfo.metaTransTrace
       allTransTrace := importInfo.allTransTrace
       legacyTransTrace := importInfo.legacyTransTrace
       irSigTransTrace := importInfo.irSigTransTrace
+      serverTransTrace := importInfo.serverTransTrace
+      serverAllTransTrace := importInfo.serverAllTransTrace
+      irTransTrace := importInfo.irTransTrace
     }
   else
     return {info with
@@ -830,11 +975,16 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
       irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace
       allArts := ⟨#[#[arts.olean.path]]⟩
       allArtsTrace:= allArtsTrace.mix arts.olean.trace
+      serverArtsTrace := serverArtsTrace.mix arts.olean.trace
+      irArtsTrace := irArtsTrace.mix arts.olean.trace
       transTrace := importInfo.transTrace
       metaTransTrace := importInfo.metaTransTrace
       allTransTrace := importInfo.allTransTrace
       legacyTransTrace := importInfo.legacyTransTrace
       irSigTransTrace := importInfo.irSigTransTrace
+      serverTransTrace := importInfo.serverTransTrace
+      serverAllTransTrace := importInfo.serverAllTransTrace
+      irTransTrace := importInfo.irTransTrace
     }
 
 /-- Like `computeExportInfo`, but includes IR produced by a postponed code generation. -/
@@ -957,8 +1107,11 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   dynlibsJob.bindM (sync := true) fun dynlibs => do
   pluginsJob.mapM fun plugins => do
     let libTrace ← takeTrace
+    let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
+    let leanOptions := mod.leanOptions ++ extra
+    let atServer := importsAtServerLevel input.header.isModule leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
     let trace := BuildTrace.nil "deps"
-    let depTrace := trace.mix extraDepJob.getTrace |>.mix info.trace
+    let depTrace := trace.mix extraDepJob.getTrace |>.mix (info.importsTrace atServer)
     setTraceCaption s!"{mod.name.toString}"
     let libTrace := libTrace.withCaption "libs"
     let nilLibTrace :=
@@ -972,9 +1125,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       | some false => #[libTrace, platformTrace]
       | some true => #[nilLibTrace]
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
-    let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
-    let leanOptions := mod.leanOptions ++ extra
-    -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
+    -- Every input of the module's trace except `depTrace` (the imports' `info.importsTrace` and `extraDepJob`'s trace,
     -- which `localTrace` mixes in separately), the usage-cutoff setting last (`ModulePreSetup.localHashWithCutoff`
     -- swaps it).
     let localInputs := libTraces ++ #[
@@ -1021,12 +1172,13 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
 public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
-def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
+def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (atServer := mod.importsAtServer presetup) :
+    FetchM ModuleSetup := do
   -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
   let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
       fetchNonModuleImportArts presetup.directImports presetup.directImportArts
     else
-      fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
+      fetchTransImportArts presetup.directImports presetup.directImportArts (!presetup.isModule) atServer
   return {
     name := mod.name
     isModule := presetup.isModule
@@ -2062,10 +2214,11 @@ def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession
     let mut inputs := presetup.trace.inputs
     if let some info := info? then
       let some deps := inputs[0]? | throwThe String malformed
+      let atServer := mod.importsAtServer presetup
       let (built, _) ← (mixImportInfo mod.name presetup.isModule presetup.directImports fun _ => pure none).run' {}
-      unless deps.inputs[1]?.map (·.hash) == some built.trace.hash do
+      unless deps.inputs[1]?.map (·.hash) == some (built.importsTrace atServer).hash do
         throwThe String "its imports' trace is not the one that its setup made"
-      let some deps := deps.withInput? 1 info.trace | throwThe String malformed
+      let some deps := deps.withInput? 1 (info.importsTrace atServer) | throwThe String malformed
       inputs := inputs.set! 0 deps
     if let some libTrace := libTrace? then
       inputs := inputs.set! 1 libTrace
@@ -3642,7 +3795,8 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
       createParentDirs mod.irSetupFile
-      let irSetup ← mkModuleSetup mod presetup
+      -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
+      let irSetup ← mkModuleSetup mod presetup (atServer := false)
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
       mod.clearIROutputArtifacts
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
