@@ -868,11 +868,29 @@ def nameKeysIn {n : Type → Type} [Monad n] (rename : α → α) (step : n (Out
   return {o with value := rename o.value}
 
 /--
-`current?` is the request at its join scan, whose join already counts. A join's stack links each live
-stack key to the next one inward, ending at the joined key; a root join has only its joined key, so
-a cycle through it can show only by closing there.
+What a check checked: a fetch its own edge, from the fetching work's key to the fetched key; a join
+scan its join. A join's stack links each live stack key to the next one inward, ending with the owner's
+edge to the joined key; a root join has only its joined key, so a cycle through it can show only by
+closing there.
 -/
-def checkVerdict (impl : Impl) (s : State) (current? : Option RequestRow) (expected : Bool)
+inductive CheckedItem where
+  | edge (source target : Nat)
+  | join (stack : List Nat)
+  | rootJoin (key : Nat)
+
+/-- A scanned join is not a fact yet, but it counts at its own scan. -/
+def CheckedItem.joins : CheckedItem → List (List Nat × Bool)
+  | .edge .. => []
+  | .join stack => [(stack, false)]
+  | .rootJoin key => [([key], true)]
+
+def checkedFetch (s : State) (q : RequestRow) : CheckedItem := .edge s.records[q.owner - 1]!.key q.key
+
+/--
+`s` is the view in which the oracle decided the verdict, so a named fetch edge counts only where that
+verdict counts it. A cycle error answers the check that raised it, so its keys must pass `checked`.
+-/
+def checkVerdict (impl : Impl) (s : State) (checked : CheckedItem) (expected : Bool)
     (keys? : Option (List Nat)) : Except Violation Unit := do
   if !checking impl 3 then return
   match keys? with
@@ -883,14 +901,23 @@ def checkVerdict (impl : Impl) (s : State) (current? : Option RequestRow) (expec
         (keys.dropLast).eraseDups.length + 1 == keys.length do
       broken 3 s!"cycle keys are not a closed cycle without inner duplicates: {keys}"
     let joins := (s.facts.filter (factLive s)).toList.map (fun f =>
-        (oracleStack s {key := f.key, stack := f.stack}, f.owner == 0)) ++
-      current?.toList.map fun q => (oracleStack s q, q.owner == 0)
+        (oracleStack s {key := f.key, stack := f.stack}, f.owner == 0)) ++ checked.joins
     let joinEdges := joins.flatMap fun (stack, _) => stack.tail.zip stack
     let pairs := keys.zip keys.tail
     if let some (a, b) := pairs.find? (fun (a, b) => !joinEdges.contains (a, b) && !oracleFetchEdge s a b) then
       broken 3 s!"named keys {keys}: {a} -> {b} is neither a live fetch edge nor a counted join's stack link"
     unless pairs.any joinEdges.contains || joins.any (fun (stack, root) => root && stack.head? == keys.head?) do
       broken 3 s!"named keys {keys} pass through no counted join"
+    match checked with
+    | .edge source target =>
+      unless pairs.contains (source, target) do
+        broken 3 s!"named keys {keys} leave out the checked fetch edge {source} -> {target}"
+    | .join stack =>
+      unless pairs.any (stack.tail.zip stack).contains do
+        broken 3 s!"named keys {keys} pass through no stack link of the checked join {stack}"
+    | .rootJoin key =>
+      unless keys.head? == some key do
+        broken 3 s!"named keys {keys} do not start at the checked root join's key {key}"
 
 def setRequest (s : State) (id : Nat) (q : RequestRow) : State :=
   {s with requests := s.requests.set! id q}
@@ -1046,8 +1073,9 @@ def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : Sta
   let (s, u, t) := s.apply "checkFetch" (makeTable impl s) encodeCycle
     (nameKeysIn (Option.map (nameKeys impl s))
       ((modelReaders impl view (fetch := true)).checkFetch (q.owner - 1) target))
-  let found := oracleFetch (fetchView s q) q
-  checkVerdict impl s none found u.value
+  let verdictView := fetchView s q
+  let found := oracleFetch verdictView q
+  checkVerdict impl verdictView (checkedFetch s q) found u.value
   let s := if found then stopTrail s q else s
   let s := suspendFinished impl (flagVisited (claimRetired (applyTable impl s t u.endedJoins) u.finished) visited) u.finished
   if u.value.isSome then
@@ -1103,8 +1131,9 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     -- The owner's clear is a compare-and-set 1 → 0: a mark that a skipping check flagged sends it to its own check.
     if s.edges.any (fun e => ownsEdge q e && e.mark == 2) then
       return emit (setRequest s id {q with pc := .check})
-    let found := oracleFetch (fetchView (lockFreeView s) q) q
-    checkVerdict impl s none found none
+    let verdictView := fetchView (lockFreeView s) q
+    let found := oracleFetch verdictView q
+    checkVerdict impl verdictView (checkedFetch s q) found none
     let s := if found then stopTrail s q else s
     return emit (returnJob impl (setRequest (settleEdge s q) id {q with edgeAdded := false}) id)
   | .check =>
@@ -1120,7 +1149,7 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
           (if q.owner == 0 then none else some (q.owner - 1))
           (if q.owner == 0 then none else taskToken (q.owner - 1) q.kind) (q.owner != 0 && q.kind >= 2)))
     let found := oracleJoin s q
-    checkVerdict impl s (some q) found
+    checkVerdict impl s (if q.owner == 0 then .rootJoin q.key else .join (oracleStack s q)) found
       (match u.value with | .error keys => some keys | .ok _ => none)
     let s := if found then stopTrail s q else s
     let s := suspendFinished impl (claimRetired (applyTable impl s t u.endedJoins id) u.finished) u.finished
