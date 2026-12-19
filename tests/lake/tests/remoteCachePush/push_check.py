@@ -13,6 +13,8 @@ import fcntl
 import json
 import os
 import re
+import resource
+import subprocess
 import sys
 import time
 from urllib.parse import unquote
@@ -254,6 +256,19 @@ def flip(args):
         f.write(bytes([byte ^ 0xFF]))
 
 
+def cpu(args):
+    """Runs a command, its standard error on its standard output, and appends to a file the CPU
+    seconds (user and system) that it and the children it waited for used (`getrusage` before and
+    after it). Exits with the command's status."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    status = subprocess.run(args.cmd, stderr=subprocess.STDOUT).returncode
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    used = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    with open(args.file, "a") as f:
+        f.write(f"{used!r}\n")
+    sys.exit(status)
+
+
 def mappings(args):
     """Checks that every mapping of a cache parses as JSON, and prints how many there are."""
     n = 0
@@ -348,6 +363,10 @@ def main():
     p = sub.add_parser("flip")
     p.add_argument("file")
     p.set_defaults(run=flip)
+    p = sub.add_parser("cpu")
+    p.add_argument("file")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(run=cpu)
     args = parser.parse_args()
     args.run(args)
 

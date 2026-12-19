@@ -349,20 +349,19 @@ case_push_scale() {
   # under 50 ms, the ratio is noise, and 32,000 lines must instead add less than 10 s.
   push_fresh
   test_cmd mkdir -p "$PUSH_CACHE"
-  local n cpu="$WORK_DIR/push-cpu" TIMEFORMAT='%3U %3S'
+  local n cpu="$WORK_DIR/push-cpu"
   : > "$cpu"
   for n in 0 16000 32000; do
     rm -f "$PUSH_QUEUE" "$PUSH_DROPPED"
     : > "$PUSH_QUEUE"
     [ "$n" = 0 ] || seq -f 'not json %.0f' 1 "$n" > "$PUSH_QUEUE"
-    { time on_a test_run cache push; } 2>> "$cpu"
+    on_a test_cmd push_check cpu "$cpu" "$LAKE" cache push
     test_cmd_eq 0 queued
     [ "$n" = 0 ] || test_cmd_eq "$n" push_check dropped "$PUSH_DROPPED" invalid
   done
   "$PYTHON" -c '
 import sys
-# `time` prints the decimal point of the locale
-cpu = [sum(float(t.replace(",", ".")) for t in line.split()) for line in open(sys.argv[1])]
+cpu = [float(line) for line in open(sys.argv[1])]
 assert len(cpu) == 3, cpu
 empty, half, full = cpu
 print("push CPU seconds: %.3f (empty), %.3f (16,000 lines), %.3f (32,000 lines)" % tuple(cpu))
