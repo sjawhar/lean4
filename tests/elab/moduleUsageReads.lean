@@ -315,13 +315,21 @@ def noCoarse (j : Json) : IO Unit := do
     checkEqual (← field trivial key) (.arr #[]) s!"trivial importer {key}"
   -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
   -- it runs read the linter sets and the missing-docs table; loading the imports reads every module's `[init]` entries,
-  -- which pick the initializers that run (`finalizePersistentExtensions`): no other state, so import and `writeUsage`
-  -- record none.
+  -- which pick the initializers that run, and the imported entries of each extension whose import callback is not
+  -- declared pure (`ImportReadPolicy.pureImport`, pinned by the census), which sees them all
+  -- (`finalizePersistentExtensions`): no other state, so import and `writeUsage` record none.
   let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
     `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
     `Lean.regularInitAttr]
-  for row in (← rows trivial "readStates" 2) do
-    require (eoiStates.any (name · == row[0]!)) s!"trivial importer reads state {row[0]!.compress}"
+  let importStates := (← persistentEnvExtensionsRef.get).filterMap fun e =>
+    if !e.usagePolicy.pureImport && e.usagePolicy.moduleEntries then some e.name else none
+  require (!importStates.isEmpty) "no extension is recorded at import"
+  let trivialStates ← rows trivial "readStates" 2
+  for row in trivialStates do
+    require ((eoiStates ++ importStates.toList).any (name · == row[0]!))
+      s!"trivial importer reads state {row[0]!.compress}"
+  for n in importStates do
+    require (trivialStates.any (·[0]! == name n)) s!"the import does not record the import callback of {n}"
   let deprecatedDigest ← lookup (← rows trivialProvider "extMods" 2) #[name `Lean.deprecatedModuleExt]
   checkEqual (← field trivial "readModules")
     (.arr #[.arr #[name `Lean.deprecatedModuleExt, name `Trivial, deprecatedDigest]])
