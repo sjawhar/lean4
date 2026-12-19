@@ -184,6 +184,10 @@ run_case() {
     echo "-- the cutoff build of state 1 (cut/$n.1.log):"
     grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|usage cutoff: decision [^ ]+: ' "cut/$n.1.log" |
       grep -v 'c\.o' || true
+    # a module without a key compiles: why each module of every state got none (`usage cutoff: key M: none`)
+    for log in cut/$n.*.log; do
+      grep -H 'usage cutoff: key [^ ]*: none: ' "$log" || true
+    done
     return 1
   fi
 }
