@@ -526,42 +526,53 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
     buffer<char *> penv;
     build_child_env(env, inherit_env, penv);
 
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (stdin_pipe) posix_spawn_file_actions_adddup2(&fa, stdin_pipe->m_read_fd, STDIN_FILENO);
-    else if (stdin_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (stdout_pipe) posix_spawn_file_actions_adddup2(&fa, stdout_pipe->m_write_fd, STDOUT_FILENO);
-    else if (stdout_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    if (stderr_pipe) posix_spawn_file_actions_adddup2(&fa, stderr_pipe->m_write_fd, STDERR_FILENO);
-    else if (stderr_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    // the pipe descriptors themselves are O_CLOEXEC (or FD_CLOEXEC): closed in the child by the exec
-    for (int fd : inherit_fds) {
-#if defined(__APPLE__)
-        posix_spawn_file_actions_addinherit_np(&fa, fd);
-#else
-        posix_spawn_file_actions_adddup2(&fa, fd, fd);
-#endif
-    }
-    if (cwd) get_posix_spawn_addchdir()(&fa, cwd.get()->data());
-
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    if (do_setsid) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-
-    pid_t pid = 0;
-    int rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&attr);
-    free_strv(penv);
-    if (rc != 0) {
-        // the command could not be executed: an `IO.Error` (the `fork` path printed to stderr and exited 255)
+    auto fail = [&](int err) {
         if (stdin_pipe)  { close(stdin_pipe->m_read_fd);  close(stdin_pipe->m_write_fd); }
         if (stdout_pipe) { close(stdout_pipe->m_read_fd); close(stdout_pipe->m_write_fd); }
         if (stderr_pipe) { close(stderr_pipe->m_read_fd); close(stderr_pipe->m_write_fd); }
-        throw rc;
+        throw err;
+    };
+
+    posix_spawn_file_actions_t fa;
+    if (int init_rc = posix_spawn_file_actions_init(&fa)) { free_strv(penv); fail(init_rc); }
+    // the first failure of a file action (`ENOMEM`, `EBADF`), which fails the spawn
+    int rc = 0;
+    auto add = [&](int r) { if (rc == 0) rc = r; };
+    if (stdin_pipe) add(posix_spawn_file_actions_adddup2(&fa, stdin_pipe->m_read_fd, STDIN_FILENO));
+    else if (stdin_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
+    if (stdout_pipe) add(posix_spawn_file_actions_adddup2(&fa, stdout_pipe->m_write_fd, STDOUT_FILENO));
+    else if (stdout_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0));
+    if (stderr_pipe) add(posix_spawn_file_actions_adddup2(&fa, stderr_pipe->m_write_fd, STDERR_FILENO));
+    else if (stderr_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0));
+    // the pipe descriptors themselves are O_CLOEXEC (or FD_CLOEXEC): closed in the child by the exec
+    for (int fd : inherit_fds) {
+#if defined(__APPLE__)
+        add(posix_spawn_file_actions_addinherit_np(&fa, fd));
+#else
+        add(posix_spawn_file_actions_adddup2(&fa, fd, fd));
+#endif
     }
-    result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
-    return true;
+    if (cwd) add(get_posix_spawn_addchdir()(&fa, cwd.get()->data()));
+
+    posix_spawnattr_t attr;
+    if (rc == 0 && (rc = posix_spawnattr_init(&attr)) == 0) {
+        if (do_setsid) add(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID));
+        pid_t pid = 0;
+        if (rc == 0) rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
+        posix_spawnattr_destroy(&attr);
+        if (rc == 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            free_strv(penv);
+            result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
+            return true;
+        }
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    free_strv(penv);
+    // the spawn could not be set up or the command could not be executed: an `IO.Error` (the `fork` path printed to
+    // stderr and exited 255)
+    fail(rc);
+    return false;
 }
 
 static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const & args, stdio stdin_mode, stdio stdout_mode,

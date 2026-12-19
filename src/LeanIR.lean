@@ -71,6 +71,11 @@ def setConfigOption (opts : Options) (arg : String) : IO Options := do
       throw <| .userError s!"unknown option '{name}'"
 
 public def main (args : List String) : IO UInt32 := do
+  -- A Lake build passes this process its build lock (`LAKE_BUILD_LOCK_FD`, Lake's `buildLockPass`): first of all, it is
+  -- made close-on-exec, so that no process this one starts holds it
+  if let some fd := (← IO.getEnv "LAKE_BUILD_LOCK_FD").bind (·.toNat?) then
+    if fd < UInt32.size && !System.Platform.isWindows then
+      try IO.FS.Handle.setFdInheritable fd.toUInt32 false catch _ => pure ()
   let setupFile::irFile::c::optArgs := args | do
     IO.println s!"usage: leanir <setup.json> <output.ir> <output.c> [--stat] <-Dopt=val>..."
     return 1

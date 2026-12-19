@@ -9,6 +9,7 @@ prelude
 public import Lake.Util.Log
 import Init.Data.String.TakeDrop
 import Init.System.Platform
+import Init.Data.String.Search
 
 namespace Lake
 
@@ -25,6 +26,18 @@ collect-axioms` it runs (`Lean.CollectAxioms`), which locks the workspace throug
 lock file (`Workspace.withBuildLock (inherited := true)`).
 -/
 public def buildLockFdVar : String := "LAKE_BUILD_LOCK_FD"
+
+/--
+Makes the descriptor that `buildLockFdVar` names close-on-exec, if it is open: a Lake process that got a build's lock
+(`lake collect-axioms`, run by a compile) does this first thing in `main`, before it loads a configuration whose
+initializers may start processes, so that no process it starts holds the lock. Whether the descriptor is the
+workspace's lock is checked where the lock is taken (`Workspace.withBuildLock (inherited := true)`). Does nothing on
+Windows, where no descriptor is passed.
+-/
+public def sealInheritedBuildLock : IO Unit := do
+  let some fd := (← IO.getEnv buildLockFdVar).bind (·.toNat?) | return
+  if fd < UInt32.size && !System.Platform.isWindows then
+    try IO.FS.Handle.setFdInheritable fd.toUInt32 false catch _ => pure ()
 
 /--
 The environment (`IO.Process.SpawnArgs.env`) and descriptors (`IO.Process.SpawnArgs.inheritFds`) that pass a child the
