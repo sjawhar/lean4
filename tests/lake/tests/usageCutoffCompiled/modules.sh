@@ -465,6 +465,18 @@ md_t29_private_in_public_s0() {
 }
 md_t29_private_in_public_s1() { md_t29_m ''; }
 md_t29_private_in_public_c_check() { md_decision N; md_failed N; }
+# The same with `d` exposed (`@[expose] private def`), so that `d` is exported as itself, not as an axiom, under the
+# option: the original-kind table (`privateConstKindsExt`) has no row for `d` in either state.
+md_t29b_m() {
+  printf 'module\n%s@[expose] private def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean
+}
+md_t29b_exposed_private_s0() {
+  md_package T.N; md_t29b_m $'set_option backward.privateInPublic true\n'
+  printf 'module\npublic import T.M\nimport all T.M\nset_option backward.privateInPublic true\n@[expose] public def w : Nat := d\n' \
+    > T/N.lean
+}
+md_t29b_exposed_private_s1() { md_t29b_m ''; }
+md_t29b_exposed_private_c_check() { md_decision N; md_failed N; }
 
 ## T30: a private body reached by iteration over the imported constants, not by name
 
@@ -497,4 +509,5 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
-  md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t30_iteration md_t1_public:cache"
+  md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
+  md_t30_iteration md_t1_public:cache"
