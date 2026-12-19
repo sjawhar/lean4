@@ -615,9 +615,12 @@ def ModuleImportInfo.addImport
           else
             info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
         -- `import all` and `meta import` load the module's IR as well
-        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.postponesCompile)
+        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.postponedCode)
       }
+  -- A re-exported import reaches the module's importers as well
   let info := {info with
+    exportsPostponedCode := info.exportsPostponedCode ||
+      (!nonModule && imp.isExported && !imp.isMeta && expInfo.postponedCode)
     legacyTransTrace := info.legacyTransTrace
     |>.mix expInfo.legacyTransTrace
     |>.mix expInfo.allArtsTrace.withoutInputs
@@ -680,8 +683,9 @@ def ModuleImportInfo.addImport
     info
 
 /--
-Like `addImport` for an `import` of a module from a module with the module system enabled, but only
-updates `directArts`, `trace`, and `transTrace`, which elaborating the importer needs.
+Like `addImport` for a plain `import` of a module from a module with the module system enabled, but
+only updates what elaborating the importer needs: `directArts`, `trace`, `transTrace`,
+`postponedImport` and `exportsPostponedCode`.
 -/
 def ModuleImportInfo.addPublicImport
   (info : ModuleImportInfo) (imp : Import) (expInfo : ModuleExportInfo)
@@ -692,7 +696,10 @@ def ModuleImportInfo.addPublicImport
     else
       info
   let trace := info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
-  let info := {info with trace, postponedImport := info.postponedImport || expInfo.postponesCompile}
+  let info := {info with
+    trace
+    postponedImport := info.postponedImport || expInfo.postponedCode
+    exportsPostponedCode := info.exportsPostponedCode || (imp.isExported && expInfo.postponedCode)}
   if imp.isExported then
     let transTrace := info.transTrace
       |>.mix expInfo.transTrace
@@ -891,6 +898,7 @@ def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (im
   artsTrace := BuildTrace.nil s!"{modName}:importArts" |>.mix olean.trace
   transTrace := importInfo.transTrace
   postponesCompile
+  postponedCode := postponesCompile || importInfo.exportsPostponedCode
 
 /--
 Returns the promise of the `.olean` of the split module `mod` in this build (see
@@ -928,6 +936,7 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
       artsTrace := BuildTrace.nil s!"{mod.name}:importArts" |>.mix olean.trace
       transTrace := presetup.importTransTrace
       postponesCompile := presetup.isModule && presetup.postponeCompile
+      postponedCode := (presetup.isModule && presetup.postponeCompile) || presetup.exportsPostponedCode
     }
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
@@ -1129,10 +1138,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
     let mut leanOptions := mod.leanOptions ++ extra
-    -- Lean postpones code generation of split modules. A module that plainly imports a module whose
-    -- code generation is postponed postpones its own unless its options set `compiler.postponeCompile`:
-    -- the import's `.olean`, which it elaborates against, holds no code generation data, which
-    -- `leanir` takes from the import's IR.
+    -- Lean postpones code generation of split modules. A module whose plain imports reach code whose
+    -- generation is postponed (`ModuleImportInfo.postponedImport`) postpones its own unless its options
+    -- set `compiler.postponeCompile`: the `.olean`s it elaborates against hold no code generation data
+    -- for that code, which `leanir` takes from the IR.
     if input.privatePath?.isSome || (input.header.isModule && info.postponedImport &&
         !leanOptions.values.contains `compiler.postponeCompile) then
       leanOptions := {leanOptions with
@@ -1159,6 +1168,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       importTransTrace := info.transTrace
+      exportsPostponedCode := info.exportsPostponedCode
       dynlibs, plugins, leanOptions
     }
 where
