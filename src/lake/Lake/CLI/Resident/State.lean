@@ -128,6 +128,8 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.CacheToken.cached, .reset),
   (`Lake.tmpPathCount, counter),
   (`Lake.storeIds, counter),
+  (`Lake.holdEpoch, counter),
+  (`Lake.settledMark, .kept "the mark of a settled edge, which nothing writes"),
   (`Lake.spawnMutex, bareLock),
   (`Lake.buildLockHandle, .kept "`withBuildLock` sets it for a build and clears it when the build ends"),
   (`Lake.buildExit, .reset),
