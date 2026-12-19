@@ -434,7 +434,7 @@ structure TransImportEntry where
 
 partial def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
-  (fastSplitImports := false)
+  (earlyImports := false)
 : FetchM (NameMap ImportArtifacts) := do
   let snap ← getBuildStoreSnapshot
   let (q, publicVisited) ← directImports.foldrM (init := (#[], ({} : NameSet)))
@@ -442,17 +442,18 @@ partial def fetchTransImportArts
     let some mod := imp.module? | return (q, publicVisited)
     let input ← (← fetchFrom snap mod.input).await
     let importAll := strictOr nonModule imp.importAll
-    -- A plain import of a split module enters `directArts` with its `.olean` only
-    -- (`ModuleImportInfo.addPublicImport`); another route to it must still widen that entry.
-    let publicOnly := input.privatePath?.isSome &&
+    -- A plain import of a module whose code generation is postponed enters `directArts` with its
+    -- `.olean` only (`ModuleImportInfo.addPublicImport`); another route to it must still widen that
+    -- entry.
+    let publicOnly := input.header.isModule &&
       (directArts.find? mod.name).any (·.oleanServer?.isNone)
     let publicVisited := if publicOnly then publicVisited.insert mod.name else publicVisited
     return (enqueue importAll imp.isMeta input q, publicVisited)
   walk snap directArts {} {} publicVisited q
 where
   /-
-  `publicVisited`: modules whose entry holds only the `.olean` of a split module (see
-  `fastSplitImports`), which a newly-required dimension must widen.
+  `publicVisited`: modules whose entry holds only the `.olean` of a module whose code generation is
+  postponed (see `earlyImports`), which a newly-required dimension must widen.
   -/
   walk (snap : BuildStore) s (allVisited metaVisited publicVisited : NameSet)
       (q : Array TransImportEntry) := do
@@ -481,12 +482,14 @@ where
       -- Widest level seen so far, never below an existing entry's (no demotion).
       let wantAll := allVisited.contains mod.name || existing?.any (·.oleanPrivate?.isSome)
       let input ← (← fetchFrom snap mod.input).await
-      -- A plain import of a split module only needs its `.olean`, which is available before the
-      -- rest of its build.
-      let isPublic := fastSplitImports && !nonModule && !wantAll &&
-        !metaVisited.contains mod.name && input.privatePath?.isSome
-      let (s, publicVisited) ← if isPublic then
+      -- A plain import of a module whose code generation is postponed only needs its `.olean`, which
+      -- is complete after its elaboration (for a split module, after its public file).
+      let early? ← if earlyImports && !nonModule && !wantAll && !metaVisited.contains mod.name then
         let info ← (← fetchFrom snap mod.exportInfo).await
+        pure (if info.postponesCompile then some info else none)
+      else
+        pure none
+      let (s, publicVisited) ← if let some info := early? then
         pure (s.insert mod.name info.arts, publicVisited.insert mod.name)
       else
         let info ← (← mod.fetchExportInfo snap).await
@@ -732,15 +735,6 @@ def ModuleImportInfo.addImports
       Job.zipResults (·.addImport nonModule imp ·) r ri
 
 /--
-Whether an `import` of `mod` takes only the `.olean` of `mod` with
-`fetchImportInfo (fastSplitImports := true)`: a plain import of a split module by a module. Like
-`recFetchInput`, it looks for the private file, so a bad import does not fail it.
--/
-def isFastSplitImport (nonModule : Bool) (imp : Import) (mod : Module) : BaseIO Bool := do
-  if nonModule || imp.importAll || imp.isMeta then return false
-  (privateFileOfPublicFile mod.leanFile).pathExists
-
-/--
 Waits for the extra dependencies (`needs`, `extraDepTargets`) of the libraries of the modules that
 `header` imports, which may write their sources, and returns those modules and the libraries whose
 extra dependencies finished. A failed extra dependency does not fail it: `Module.recFetchPreSetup`
@@ -764,7 +758,7 @@ def awaitImportLibs (modName : Name) (header : ModuleHeader) :
 set_option linter.unusedVariables.funArgs false in
 def fetchImportInfo
   (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
-  (allowNonModules : Bool := false) (fastSplitImports := false)
+  (allowNonModules : Bool := false) (earlyImports := false)
 : FetchM (Job ModuleImportInfo) := do
   let nonModule := !header.isModule
   -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
@@ -804,14 +798,19 @@ def fetchImportInfo
       --   logError s!"{fileName}: cannot `import all` \
       --     the module `{imp.module}` from the package `{mod.pkg.discriminant}`"
       --   return .error
-      if fastSplitImports then
-        if ← isFastSplitImport nonModule imp mod then
-          -- Elaborating the importer only needs the `.olean` of the split module, which is
-          -- available before the rest of its build.
-          let expJob ← mod.exportInfo.fetch
-          -- Imports before this one keep their order: they join `s` first
-          let s := ModuleImportInfo.addImports nonModule s pending
-          return (s.zipWith (sync := true) (·.addPublicImport imp ·) expJob, #[])
+      if earlyImports && !nonModule && !imp.importAll && !imp.isMeta then
+        -- A plain import of a module whose code generation is postponed only needs its `.olean`,
+        -- which is complete after its elaboration (for a split module, after its public file); its
+        -- IR comes later from `leanir`. Any other import needs its IR as well.
+        let expJob ← mod.exportInfo.fetch
+        -- Imports before this one keep their order: they join `s` first
+        let s := ModuleImportInfo.addImports nonModule s pending
+        let s ← expJob.bindM (sync := true) fun expInfo => do
+          if expInfo.postponesCompile then
+            return s.map (sync := true) (·.addPublicImport imp expInfo)
+          else
+            return s.zipWith (sync := true) (·.addImport nonModule imp ·) (← mod.fetchExportInfo)
+        return (s, #[])
       let importJob ← mod.fetchExportInfo
       return (s, pending.push (imp, importJob))
     else
@@ -860,17 +859,21 @@ public def Module.importInfoFacetConfig : ModuleFacetConfig importInfoFacet :=
       (allowNonModules := mod.allowNonModules)
 
 /--
-Whether `fetchImportInfo (fastSplitImports := true)` takes an import of `header` from the `.olean`
-of a split module alone (`isFastSplitImport`, single-package imports only). It decides after the
-imported libraries' extra dependencies (`awaitImportLibs`), as `fetchImportInfo` does, since one
-may write a split module's private file.
+Whether the presetup of `mod`, a module with `header`, takes the plain imports of modules whose code
+generation is postponed after their elaboration (`fetchImportInfo (earlyImports := true)`). Taking
+one makes `mod` postpone its own code generation (`ModuleImportInfo.postponedImport`), so `mod` must
+be a `module` that may postpone it: a split module, or one whose options do not set
+`compiler.postponeCompile` to `false`.
 -/
-def hasFastSplitImport (modName : Name) (header : ModuleHeader) : FetchM Bool := do
-  if !header.isModule then return false
-  discard <| awaitImportLibs modName header
-  header.imports.anyM fun imp => do
-    let #[mod] ← findModules imp.module | return false
-    return (← isFastSplitImport false imp mod)
+def Module.takesEarlyImports (mod : Module) (header : ModuleHeader) : FetchM Bool := do
+  unless header.isModule do return false
+  let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
+  let opts := mod.leanOptions ++ extra
+  if opts.values.contains `compiler.postponeCompile &&
+      !Compiler.compiler.postponeCompile.get opts.toOptions then
+    (privateFileOfPublicFile mod.leanFile).pathExists
+  else
+    return true
 
 def noServerOLeanError :=
   "No server olean generated. Ensure the module system is enabled."
@@ -997,7 +1000,7 @@ def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportIn
     -- Fetched once the module's outputs exist, as at r24: the `importInfo` facet awaits the header, so
     -- an earlier fetch for a module whose header fails (a missing file) throws into the importer's
     -- presetup before it reports the bad import. The complete import info is no dependency of
-    -- elaboration (`hasFastSplitImport`), so it may still be running: it is waited for as a job, which
+    -- elaboration (`Module.takesEarlyImports`), so it may still be running: it is waited for as a job, which
     -- must never block inside these `sync` tasks.
     (← mod.importInfo.fetch).mapM (sync := true) fun importInfo => do
       match mkMetaExportInfo mod.name info arts importInfo with
@@ -1091,13 +1094,15 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   precompiled imports so that errors in the import block of transitive imports
   will not kill this job before the direct imports are built.
   -/
-  -- A plain import of a split module does not wait for its private file (`hasFastSplitImport`); the
-  -- `importInfo` facet does. Every other module takes the facet, which the build store records.
+  -- A plain import of a module whose code generation is postponed waits only for that module's
+  -- elaboration (`Module.takesEarlyImports`); the `importInfo` facet waits for its IR as well.
   let impInfoJob ← do
     let header ← (← mod.header.fetch).await
-    if ← hasFastSplitImport mod.name header then
+    if ← mod.takesEarlyImports header then
+      -- Started for the build store, which records it for every module
+      discard <| mod.importInfo.fetch
       fetchImportInfo mod.relLeanFile.toString mod.pkg.keyName mod.name header
-        (allowNonModules := mod.allowNonModules) (fastSplitImports := true)
+        (allowNonModules := mod.allowNonModules) (earlyImports := true)
     else
       mod.importInfo.fetch
 
@@ -1207,7 +1212,7 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup)
       fetchNonModuleImportArts presetup.directImports directArts
     else
       fetchTransImportArts presetup.directImports directArts (!presetup.isModule)
-        (fastSplitImports := directArts?.isNone)
+        (earlyImports := directArts?.isNone && presetup.isModule && presetup.postponeCompile)
   return {
     name := mod.name
     isModule := presetup.isModule
