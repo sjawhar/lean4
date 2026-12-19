@@ -2620,11 +2620,11 @@ def Module.buildLean
   -- outputs record are the bytes the key binds.
   let olean? ← if usage then some <$> IO.FS.readBinFile mod.oleanFile else pure none
   let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
-  if let some (modsysBefore, untrustedBefore?) := before? then
+  if let some (modsysBefore, untrustedBefore) := before? then
     -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
     let indexed := !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
-    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
+    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore
       (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
       (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
     mod.packUsageRecords key?

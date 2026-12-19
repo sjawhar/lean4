@@ -1896,7 +1896,7 @@ compile succeeded: heartbeats count allocations, so a compile of the same inputs
 point, and what was elaborated after a caught exhaustion is not a function of the reads recorded. -/
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) : IO Unit := do
+    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {}) : IO Unit := do
   -- Before any bookkeeping: none of the writer's own reads may reach the usage data.
   let snapshot ← ReadSnapshot.take
   let byChecks ← extraModUsesByChecks
@@ -1959,15 +1959,18 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
   let usedJsonInto (acc : String) (mc : Name × Array (Name × Digest)) : String :=
     (arrayJsonInto ((nameJsonInto (acc.push '[') mc.1).push ',') mc.2 pair).push ']'
-  -- Each module the compile loaded with digests, in load order, with its effective import, its imports as its header
-  -- lists them (`importsDigest`) and its compiler-table digest as this compile computed it (`importClosures`): Lake's
-  -- check of the closure of a module whose closure holds a `module` file, which an importer's own closure need not
-  -- compose of its imports' closures. Only such a closure has rows: Lake checks any other one through its imports'
-  -- closures, and a row per module would cost every record its closure's size.
+  -- Each workspace module the compile loaded (one the setup gave artifacts for, `workspace`, or one with digests), in
+  -- load order, with its effective import (whether it was loaded with data, or for its IR only), its imports as its
+  -- header lists them (`importsDigest`) and its compiler-table digest as this compile computed it (`importClosures`):
+  -- Lake's check of the closure of a module whose closure holds a `module` file, which an importer's own closure need
+  -- not compose of its imports' closures. A module loaded for its IR only (a `meta` import over a private one) has a
+  -- row without data, and Lake pins it whole; a workspace module of Lake's closure without a row was not loaded at all.
+  -- Only such a closure has rows: Lake checks any other one through its imports' closures, and a row per module would
+  -- cost every record its closure's size.
   let moduleData := env.header.moduleDataSealed.get
-  let digestedRows := env.header.moduleNames.zipIdx.filter fun (_, i) => s.hasEntries i
-  let flatRows := if env.header.isModule || digestedRows.any (fun (_, i) => moduleData[i]?.any (·.isModule)) then
-      digestedRows else #[]
+  let loadedRows := env.header.moduleNames.zipIdx.filter fun (m, i) => s.hasEntries i || workspace.contains m
+  let flatRows := if env.header.isModule || loadedRows.any (fun (_, i) => moduleData[i]?.any (·.isModule)) then
+      loadedRows else #[]
   let flatRow (acc : String) (mi : Name × Nat) : String :=
     let (m, i) := mi
     let imp := env.header.modules[i]!
