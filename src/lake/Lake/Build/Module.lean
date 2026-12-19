@@ -2794,7 +2794,7 @@ Whether usage cutoff can apply to the module: cutoff is enabled, and the module 
 library. Such a module's compiles are recorded in the usage index (`Module.indexUsage`), and a build that misses the
 cache by input hash looks them up.
 -/
-def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
+def Module.usageIndexApplies (mod : Module) : JobM Bool := do
   if mod.shouldPrecompile then return false
   usageCutoffEnabled
 
@@ -2802,7 +2802,7 @@ def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM B
 Whether usage cutoff applies to the module: it can (`Module.usageIndexApplies`), and its artifacts exist.
 -/
 def Module.usageCutoffApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  unless (← mod.usageIndexApplies presetup) do return false
+  unless (← mod.usageIndexApplies) do return false
   mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
 
 /--
@@ -2840,7 +2840,7 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
       pure (Hash.ofByteArray bytes)
     | none, some key => pure key.hash
     | none, none => return
-  unless (← mod.usageIndexApplies presetup) do return
+  unless (← mod.usageIndexApplies) do return
   let cache ← getLakeCache
   let name ← usageIndexName usekey keyHash
   let compact := Cache.usageIndexCompactFile <|
@@ -2871,7 +2871,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   let hashes ← ContentHashes.new
   let build decided? : JobM (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
-  let indexed := cacheWith? == some true && (← mod.usageIndexApplies presetup)
+  let indexed := cacheWith? == some true && (← mod.usageIndexApplies)
   let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobM (SkipOrBuildResult α) := do
     if indexed then
       if let some (arts, remote?) ←
@@ -2938,7 +2938,7 @@ def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     (requireRecord := false) (line? : Option ModuleLine := none) :
     JobM (SkipOrBuildResult α) := do
   let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile
-  if ← mod.usageIndexApplies presetup then ModuleUsage.releaseThreadMemory
+  if ← mod.usageIndexApplies then ModuleUsage.releaseThreadMemory
   return result
 
 section RemoteExec
@@ -3910,7 +3910,7 @@ where
     let skip := return (savedTrace, ltar?, none)
     if (← getLakeEnv).remoteCache?.isNone || (← getNoBuild) || (← getIsOldMode) || !restore then
       return ← skip
-    unless (← mod.usageIndexApplies presetup) do return ← skip
+    unless (← mod.usageIndexApplies) do return ← skip
     unless (← getLakeEnv).usageCutoffKeep do return ← skip
     if savedTrace matches .ok _ then
       if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then return ← skip
@@ -3952,7 +3952,7 @@ where
   -/
   queueKeptAlias (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (inputHash : Hash) : JobM Unit := do
     unless (← getLakeEnv).remoteCacheAliases do return
-    unless (← mod.usageIndexApplies presetup) do return
+    unless (← mod.usageIndexApplies) do return
     let some usekey := arts.usekeyPath? | return
     let some compiledFor ← usekeyInputHash? usekey | return
     if compiledFor == inputHash then return
