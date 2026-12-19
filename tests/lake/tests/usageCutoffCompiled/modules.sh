@@ -464,6 +464,19 @@ md_t29_private_in_public_s0() {
 }
 md_t29_private_in_public_s1() { md_t29_m ''; }
 md_t29_private_in_public_c_check() { md_decision N; md_failed N; }
+# A probe for T29: whether M's exported part (`.olean`) holds the private `d` it declared under the option.
+md_t29_probe_s0() {
+  md_package T.M; md_t29_m $'set_option backward.privateInPublic true\n'
+  cat > ProbeX.lean <<'EOF'
+import Lean
+open Lean
+#eval show IO Unit from do
+  let (d, _) ← readModuleData ".lake/build/lib/lean/T/M.olean"
+  IO.println s!"exported part names: {d.constNames.toList}"
+EOF
+}
+md_t29_probe_s1() { :; }
+md_t29_probe_c_check() { "$LAKE" env lean ProbeX.lean 2>&1 | head -5; true; }
 
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
