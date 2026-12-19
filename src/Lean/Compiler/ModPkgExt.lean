@@ -17,8 +17,8 @@ namespace Lean
 /-- Persistent environment extension for storing a single serializable value per module. -/
 @[expose] public def ModuleEnvExtension (σ : Type) := PersistentEnvExtension σ σ σ
 
-/-- Registers a module extension. Its import callback runs `mkInitial`, which can do any IO, so it is not pure at import
-(`ImportReadPolicy.pureImport`) unless `usagePolicy` says so. -/
+/-- Registers a module extension. Its import callback runs {lit}`mkInitial`, which can do any IO, so it is not pure at
+import ({name}`ImportReadPolicy.pureImport`) unless {lit}`usagePolicy` says so. -/
 public def registerModuleEnvExtension
   [Inhabited σ] (mkInitial : IO σ) (name : Name := by exact decl_name%)
   (usagePolicy : ImportReadPolicy := { stateImports := false })
