@@ -514,8 +514,10 @@ def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
   let i ← lit? b i ",\"table\":".toUTF8
   let (table, i) ← table? b i
   guard (byteAt b i == 125)
-  return ({ extDecls := extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports,
-    indirect, moduleDigest, own, provides, providesDigest, specKeys, table }, i + 1)
+  let view : ImporterView := {
+    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect, moduleDigest, own
+    provides, providesDigest, specKeys, table }
+  return (view, i + 1)
 
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
