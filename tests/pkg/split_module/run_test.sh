@@ -86,6 +86,9 @@ if grep -Fq PANIC "$CAPTURED.out.produced"; then fail "Expected no PANIC"; fi
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LateIR SplitMod.ForGoodIR
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateImplByUse SplitMod.MetaLateImplByAll
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateCsimpUse SplitMod.MetaLateCsimpAll
+# A `meta` importer runs a split module's ordinary initializer by the interpreter, from the `.ir` that
+# `leanir` wrote (`InitCellUse`)
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.InitCellUse
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
