@@ -415,6 +415,8 @@ printf 'import C.PM\nimport C.OU\nimport C.Slow2\ntheorem t : (mkv : Nat) = 1 :=
 usepack_alone c/.lake/build/lib/lean/C/X1 c/.lake/build/lib/lean/C/X2 c/.lake/build/lib/lean/C/OU
 usepack_part c/.lake/build/lib/lean/C/X1.usepack u > X1.usage.tmp
 test_cmd grep -q '"extra":\[\[\["C","PM"\]' X1.usage.tmp
+# `C.PM`'s IR as X1's key pins it (X1, a non-module file, loads every part of `C.PM`)
+cp c/.lake/build/lib/lean/C/PM.ir pm.ir.0
 printf 'def ou : Nat := 0\ndef ou2 : Nat := 0\n' > c/C/OU.lean
 { pm_waiter; printf 'def slow2 : Nat := 1\n'; } > c/C/Slow2.lean
 rm -f "$pm_ready" "$pm_release"
@@ -437,8 +439,14 @@ test_exp $rc != 0
 match_text "Replayed C.X1" extra.log
 no_match_text "Replayed C.X2" extra.log
 match_text "C/X2.lean" extra.log
+# The text goes back to `(1)`, and Lake replays `C.PM` (its input trace matches again), so it keeps the outputs that
+# `lean -o` wrote from the `(2)` text: the IR is that compile's, not the one X1's key pins. A later decision on X1 then
+# compiles it for its pins, as it must (the outputs changed behind Lake's back). The test shows both: the replay, and
+# the IR bytes that differ.
 printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
-(cd c && test_run build C.PM)
+lake_out -d c build -v C.PM
+match_text "Replayed C.PM" produced.out
+test_cmd_fails cmp pm.ir.0 c/.lake/build/lib/lean/C/PM.ir
 
 # The walk is skipped only when every toolchain module it starts from was walked in full, also those that closure
 # modules import: `C.Z`'s check walks only `Init` (its closure gains a constant); `C.DN2`, checked after it (it waits
