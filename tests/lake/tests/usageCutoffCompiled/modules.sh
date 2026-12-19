@@ -137,6 +137,7 @@ md_t6b_user_s0() {
 }
 md_t6b_user_s1() { md_t6b_m 'Classical.choice ⟨trivial⟩'; }
 md_t6b_user_c_check() { md_built M && md_kept N2; }
+md_t6b_user_xfail="needs the axiom-frontier member: on this base \`t2\`'s exported axiom row holds \`tt\`'s axioms"
 
 ## T7: `import all`
 
