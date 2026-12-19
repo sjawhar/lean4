@@ -47,6 +47,10 @@ LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LetStmt
 # code generation.
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.ReExpUse
 test -s .lake/build/ir/SplitMod/ReExpUse.c
+# An `import all` of a module loads its IR, but not that of the modules it imports: an `import all` of a
+# plain importer of a split module must postpone its code generation as well.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.ImportAllUse
+test -s .lake/build/ir/SplitMod/ImportAllUse.c
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
