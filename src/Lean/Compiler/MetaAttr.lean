@@ -56,7 +56,7 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
     let inferFor := match declName with
       | .str n "_boxed" => n
       | n               => n
-    -- Check both imported entries and local state (same pattern as `LCNF.findExtEntry?`):
+    -- Check both imported entries and local state (same pattern as `LCNF.findExtEntryByName?`):
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
     (noteFound inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
       guard <| declMetaExt.getModuleEntriesRaw env idx |>.binSearchContains inferFor Name.quickLt).isSome ||

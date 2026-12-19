@@ -12,7 +12,7 @@ public import Lean.Compiler.Specialize
 public import Lean.Compiler.LCNF.Types
 import Init.Omega
 import Lean.Runtime
-import all Lean.Environment  -- for the raw extension readers of `findExtEntry?`
+import all Lean.Environment  -- for the raw extension readers of `findExtEntryByName?`
 
 public section
 
@@ -1250,13 +1250,30 @@ Lookup function for compiler extensions with sorted persisted state that works i
 `meta` compilation in `lean` with our own state. But in `lean`, setting `preferImported` can help
 with avoiding unnecessary task blocks.
 
-A read through this records only `declName`, whatever `findAtSorted?` and `findInState?` read. Only the usage writer,
-the recording functions of this file, and these precise readers, which `import all` this file, may call it:
-`getDeclCore?`, `getSigCore?` (`PhaseExt.lean`), `UnreachableBranches.getFunctionSummary?`, `getSpecEntryCore?` and
-`IR.findEnvDecl`, each with a fixed search by `declName`. A new caller must add itself here.
+Records what it reads through the recording accessors: the module arrays it searches (`getModuleEntries`,
+`getModuleIREntries`) and the extension's state (`getState`). `findExtEntryByName?` records `declName` alone.
 -/
-@[inline] private def findExtEntry? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ) (declName : Name)
+@[inline] def findExtEntry? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ) (declName : Name)
     (findAtSorted? : Array α → Name → Option α')
+    (findInState? : σ → Name → Option α') : Option α' :=
+  (env.getModuleIdxFor? declName).bind (fun modIdx =>
+    -- non-meta defs with leanir
+    findAtSorted? (ext.getModuleIREntries env modIdx) declName <|>
+    -- meta defs with leanir and all defs without leanir
+    findAtSorted? (ext.getModuleEntries env modIdx) declName) <|>
+  -- In `leanir`, the current module has a module index, so we need to check the local state always
+  findInState? (ext.getState env) declName
+
+/--
+`findExtEntry?`, recording only `declName` (`noteFound`), whatever `findAtSorted?` and `findInState?` read.
+
+A read through this records only `declName`. Only the usage writer, the recording functions of this file, and these
+precise readers, which `import all` this file, may call it: `getDeclCore?`, `getSigCore?` (`PhaseExt.lean`),
+`UnreachableBranches.getFunctionSummary?`, `getSpecEntryCore?` and `IR.findEnvDecl`, each with a fixed search by
+`declName`. A new caller must add itself here.
+-/
+@[inline] private def findExtEntryByName? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ)
+    (declName : Name) (findAtSorted? : Array α → Name → Option α')
     (findInState? : σ → Name → Option α') : Option α' :=
   noteFound declName <|
     (env.getModuleIdxFor? declName).bind (fun modIdx =>

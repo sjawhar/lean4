@@ -1448,7 +1448,7 @@ blocking on realizations, which should always be brought into scope by running `
 does its own, optimized existence check.
 -/
 def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
-  noteResolved n <| (env.base.get env).constants.map₁.contains n ||
+  noteResolved n <| (env.base.get env).constants.map₁.containsResolved n ||
     (env.findAsyncCore? n (skipRealize := skipRealize)).isSome
 
 /--
@@ -2143,15 +2143,20 @@ def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name)
     if resolved == some i₀ then none else some #[i₀]
 
 /--
-The imported kernel constants that several modules declare, each with those modules in import order: the import
-keeps a copy chosen from all of theirs.
+`getImportedKernelDuplicates` without its record of a read of every imported name's module (`noteAllResolved`).
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the usage writer (`ModuleUsage.moduleUsed`, `ModuleUsage.writeUsage`).
 -/
-private def Environment.getImportedKernelDuplicates (env : Environment) : Array (Name × Array ModuleIdx) :=
+private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Array (Name × Array ModuleIdx) :=
   -- safety: as in `getKernelDeclarersIfOther?`
   (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions)).toArray
+
+/-- The imported kernel constants that several modules declare, each with those modules in import order: the import
+keeps a copy chosen from all of theirs. A read records that the module of every imported name was read
+(`noteAllResolved`). -/
+def Environment.getImportedKernelDuplicates (env : Environment) : Array (Name × Array ModuleIdx) :=
+  noteAllResolved env.getImportedKernelDuplicatesRaw
 
 /-- The kernel data of the imported constant `n` with the first module declaring it. Despite its name, the read
 records `n` as found (`noteFound`), as `Environment.find?` does. -/
@@ -2327,7 +2332,7 @@ A read through this records nothing. Only the usage writer, the recording functi
 readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `ParametricAttribute.getParamFromExt?`,
 `EnumAttributes.getValue`, `TagDeclarationExtension.isTagged`, `MapDeclarationExtension.find?` and `.contains`,
 `getReducibilityStatusCore`, `getStructureInfo?`, `isDeclMeta`, `declMetaEntriesRaw`, `IR.findInterpDecl` and
-`IR.findInterpDeclBoxed`, `Compiler.LCNF.findExtEntry?`, `Compiler.LCNF.Specialize.specCacheEntries`,
+`IR.findInterpDeclBoxed`, `Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.specCacheEntries`,
 `Environment.getModulePackageByIdxRaw?`, the init-attribute runner (`runInitAttrForMod`,
 `getRegularInitAttrModIdxsRaw`), the usage writer (`ModuleUsage.importedOwnProvides`, `.importedKernel`,
 `.tableRecord?`, `.TableEntries.ofModule`, `.readDigests`), and `leanir`'s import of IR entries (`LeanIR.lean`).
@@ -2345,7 +2350,7 @@ Retrieves additional IR extension state for the interpreter.
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `IR.findInterpDecl` and `IR.findInterpDeclBoxed`,
-`Compiler.LCNF.findExtEntry?`, and the init-attribute runner (`runInitAttrForMod`, `getRegularInitAttrModIdxsRaw`).
+`Compiler.LCNF.findExtEntryByName?`, and the init-attribute runner (`runInitAttrForMod`, `getRegularInitAttrModIdxsRaw`).
 -/
 private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
@@ -2421,7 +2426,7 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `.find?` and `.contains`, `Environment.registerNamespace`, `Environment.isNamespace`, `getReducibilityStatusCore`,
 `structureState` (`Structure.lean`), `isDeclMeta`, `declMetaEntries`, `declMetaEntriesRaw`,
 `Environment.getModulePackage?`, `IR.exportIREntries`, `IR.findInterpDecl` and `IR.findInterpDeclBoxed`,
-`Compiler.LCNF.findExtEntry?`, `Compiler.LCNF.Specialize.findSpecCache?`, `exportedAxiomsState` (`CollectAxioms.lean`),
+`Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.findSpecCache?`, `exportedAxiomsState` (`CollectAxioms.lean`),
 `Meta.Match.Extension.getMatcherInfo?`, `ScopedEnvExtension.popScope`, `.activateScoped` and its private `getStateRaw`,
 `indirectModUseIdxs` (`ExtraModUses.lean`), and the usage writer (`ModuleUsage.state`, `.TableEntries.ofModule`,
 `.writeUsage`; `ModuleUsage.LocalCompiled.ofEnv`, `.attrsEnc`, `.compiledNames`, `.entriesEnc`).

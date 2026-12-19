@@ -7,8 +7,8 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.InferType
-import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
-import all Lean.Environment  -- for the raw extension readers that `findExtEntry?` inlines here
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntryByName?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntryByName?` inlines here
 
 public section
 
@@ -310,7 +310,7 @@ def addFunctionSummary (env : Environment) (fid : Name) (v : Value) : Environmen
 Obtain the `Value` for a function name if possible.
 -/
 def getFunctionSummary? (env : Environment) (fid : Name) : Option Value :=
-  findExtEntry? env functionSummariesExt fid findAtSorted? (·.2.find?)
+  findExtEntryByName? env functionSummariesExt fid findAtSorted? (·.2.find?)
 
 /--
 A map from variable identifiers to the `Value` produced by the abstract

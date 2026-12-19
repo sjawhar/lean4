@@ -161,7 +161,7 @@ def classification : List (Name × UsageClass × String) := [
   (`Lean.exportAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `export` handler rejects imported declarations (src/Lean/Attributes.lean:295-296), as does `ParametricAttribute.setParam` (:329-330); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:313-318)."),
   (`Lean.IR.declMapExt, .R1,
     "Own-declaration IR code, read by `entriesEnc` for each own name, whoever wrote it. Importers resolve a \
-    name's IR through the module `getModuleIdxFor?` picks among the modules that list it (`findExtEntry?`), which \
+    name's IR through the module `getModuleIdxFor?` picks among the modules that list it (`findExtEntryByName?`), which \
     records each name it is asked about (`noteResolved`); the usage data lists each with the module and kinds it \
     resolved to (`resolvedGroups`), and Lake rebuilds them when a closure module whose provides changed gains, \
     loses or changes such a name."),
@@ -1267,7 +1267,7 @@ def rawAccessors : List (Name × String) := [
     Environment.lean; user code in the exporter still records"),
   (`Lean.Environment.findImportedUnrecorded?, "imported kernel data without a record, private to Environment.lean, \
     for the usage writer's reference walk"),
-  (`Lean.Environment.getImportedKernelDuplicates, "every imported duplicate kernel name with its declarers, private \
+  (`Lean.Environment.getImportedKernelDuplicatesRaw, "every imported duplicate kernel name with its declarers, private \
     to Environment.lean, for the usage writer"),
   (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording, private to Environment.lean"),
   (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state, private to ScopedEnvExtension.lean"),
@@ -1341,7 +1341,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ParametricAttribute.getParamFromExt?, `Lean.EnumAttributes.getValue,
     `Lean.ImportedConsts.findEntryCached?, `Lean.ImportedConsts.findEntry?,
     `Lean.ImportedConsts.findConstCached?, `Lean.ImportedConsts.find?,
-    `Lean.ImportedConsts.contains, `Lean.ImportedConsts.instGetElem?NameTrueOfInhabited,
+    `Lean.ImportedConsts.contains, `Lean.ImportedConsts.containsResolved,
+    `Lean.ImportedConsts.containsResolvedNative, `Lean.ImportedConsts.containsResolvedImpl,
+    `Lean.Environment.getImportedKernelDuplicates, `Lean.ImportedConsts.instGetElem?NameTrueOfInhabited,
     `Lean.ConstMap.find?, `Lean.ConstMap.find?', `Lean.ConstMap.contains,
     `Lean.Kernel.Environment.getModuleIdxFor?, `Lean.Environment.const2ModIdx,
     `Lean.ImportedConsts.foldlM, `Lean.ImportedConsts.foldlEntriesM,
@@ -1356,7 +1358,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getAuxParentProjectionInfo?, `Lean.isClass, `Lean.getOutParamPositions?,
     `Lean.getOutLevelParamPositions?, `Lean.Meta.isInstanceCore, `Lean.Meta.getInstancePriority?,
     `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
-    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntry?, `Lean.Compiler.LCNF.getDeclCore?,
+    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDeclCore?,
     `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
     `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
     `Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
@@ -1401,6 +1403,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Doc.DeferredCheck.collect, `Lean.Parser.Tactic.Doc.alternativeOfTactic,
     `Lean.Parser.Tactic.Doc.tagInfo, `Lean.Parser.Tactic.Doc.customTacticName,
     `Lean.getRegularInitAttrModIdxs]),
+  (.recordsK5, "LCNF.findExtEntry? is the stock public lookup: it reads the module arrays it searches through \
+      getModuleEntries and getModuleIREntries (K5) and the extension's state through getState (K6), which record \
+      them; the precise compiler readers call findExtEntryByName? instead", [
+    `Lean.Compiler.LCNF.findExtEntry?]),
   (.recordsK6, "whole-state/importedEntries reader records its extension", [
     `Lean.Meta.getGlobalInstancesIndex, `Lean.Meta.getErasedInstances,
     `Lean.Meta.initFn, `Lean.Parser.Tactic.Doc.aliases, `Lean.Parser.Tactic.Doc.allTags,
@@ -1460,9 +1466,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
-  (.usageInternal, "Environment.lean getImportedKernelDuplicates is private to that file; only the usage writer \
+  (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
       (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [
-    `Lean.Environment.getImportedKernelDuplicates]),
+    `Lean.Environment.getImportedKernelDuplicatesRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
@@ -1608,7 +1614,7 @@ def walkStops : List (Name × String) := [
   (`Lean.IR.getDecls, "declMapExt.getEntries returns only local IR"),
   (`Lean.IR.exportIREntries, "exports local IR and local initialization entries"),
   (`Lean.Compiler.LCNF.checkTemplateVisibility, "local baseExt state discards imports"),
-  (`Lean.Environment.getImportedKernelDuplicates, "fixed import-conflict metadata, not kernel values"),
+  (`Lean.Environment.getImportedKernelDuplicatesRaw, "fixed import-conflict metadata, not kernel values"),
   (`Lean.Compiler.LCNF.isDeclPublic, "publicDeclsExt is not persistent: no imported entries, no usage policy"),
   (`Lean.Compiler.LCNF.setDeclPublic, "publicDeclsExt is not persistent: no imported entries, no usage policy"),
   (`Lean.Compiler.LCNF.isDeclTransparent,
@@ -1992,18 +1998,19 @@ def checkReadSites : CoreM Unit := do
       errors := errors.push s!"raw projection slot disappeared: {structureName}.{index} ({why})"
   errors := errors ++ checkSealedSlots env
   for (caller, allowed, why) in findExtReaders do
-    if why.isEmpty || allowed.isEmpty then errors := errors.push s!"unexplained findExtEntry? caller: {caller}"
+    if why.isEmpty || allowed.isEmpty then errors := errors.push s!"unexplained findExtEntryByName? caller: {caller}"
     for ext in allowed do
       unless extensionTable.any (fun (n, cls, _) => n == ext && cls == .digested) do
-        errors := errors.push s!"findExtEntry? caller `{caller}` passes non-digested extension `{ext}`"
+        errors := errors.push s!"findExtEntryByName? caller `{caller}` passes non-digested extension `{ext}`"
     for passed in graph.getD caller {} do
       if extensionTable.any (fun (n, _, _) => n == passed) && !allowed.contains passed then
-        errors := errors.push s!"findExtEntry? caller `{caller}` passes unlisted extension `{passed}`"
+        errors := errors.push s!"findExtEntryByName? caller `{caller}` passes unlisted extension `{passed}`"
   for (source, refs) in graph do
-    if refs.contains `Lean.Compiler.LCNF.findExtEntry? ||
+    if refs.contains `Lean.Compiler.LCNF.findExtEntryByName? ||
         refs.contains `Lean.Compiler.LCNF.getDeclCore? || refs.contains `Lean.Compiler.LCNF.getSigCore? then
-      unless (owners source).any (fun s => s == `Lean.Compiler.LCNF.findExtEntry? || findExtReaders.any (·.1 == s)) do
-        errors := errors.push s!"findExtEntry? caller lacks an extension argument row: {source}"
+      unless (owners source).any (fun s => s == `Lean.Compiler.LCNF.findExtEntryByName? ||
+          findExtReaders.any (·.1 == s)) do
+        errors := errors.push s!"findExtEntryByName? caller lacks an extension argument row: {source}"
   let stops : NameSet := (walkStops ++ reductionStops).foldl (fun s (n, _) => s.insert n) {}
   -- An initialized declaration holds the value its initializer computed once, at initialization.
   let initialized : NameSet := constants.foldl (init := {}) fun s (n, _) =>

@@ -548,11 +548,26 @@ def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
 public def find? (t : ImportedConsts α) (n : Name) : Option α :=
   noteFound n (t.findRaw? n)
 
--- borrowed, as `lean_imported_consts_contains` takes them: an owned argument would leak a reference per call
-@[extern "lean_imported_consts_contains"]
-public def contains (t : @& ImportedConsts α) (n : @& Name) : Bool :=
+public def contains (t : ImportedConsts α) (n : Name) : Bool :=
+  t.find? n |>.isSome
+
+/-- `containsResolved` in Lean, run where the compiler has no native code for `lean_imported_consts_contains`. -/
+def containsResolvedImpl (t : @& ImportedConsts α) (n : @& Name) : Bool :=
   let path := prefixesOf n
   noteResolved n (findModIdxAux t.node path path.size).isSome
+
+-- borrowed, as `lean_imported_consts_contains` takes them: an owned argument would leak a reference per call
+@[extern "lean_imported_consts_contains"]
+public def containsResolvedNative (t : @& ImportedConsts α) (n : @& Name) : Bool :=
+  containsResolvedImpl t n
+
+/--
+Whether some imported module declares `n`. Unlike `contains`, which reads `n`'s value through `find?`, this records
+only that `n` was resolved (`noteResolved`).
+-/
+public def containsResolved (t : @& ImportedConsts α) (n : @& Name) : Bool :=
+  -- the stage0 compiler, which interprets this while building stage1, lacks the native symbol
+  if Internal.isStage0 () then containsResolvedImpl t n else containsResolvedNative t n
 
 /-- A constant name declared by more than one module; see `collectDuplicates`. -/
 structure Duplicate (α : Type) where
@@ -829,7 +844,7 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   | none       => m.map₂.find? n
 
 public def contains (m : ConstMap) (n : Name) : Bool :=
-  m.map₂.contains n || m.map₁.contains n
+  m.map₂.contains n || m.map₁.containsResolved n
 
 public def insert (m : ConstMap) (n : Name) (v : ConstantInfo) : ConstMap :=
   { m with map₂ := m.map₂.insert n v }

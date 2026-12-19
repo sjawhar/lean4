@@ -12,10 +12,10 @@ public import Lean.Compiler.LCNF.PublicDeclsExt
 import Lean.Compiler.InitAttr
 import all Lean.Compiler.ModPkgExt
 -- For the raw extension readers of `exportIREntries`, `findInterpDecl` and `findInterpDeclBoxed`, and those that
--- `findExtEntry?` inlines into `findEnvDecl`.
+-- `findExtEntryByName?` inlines into `findEnvDecl`.
 import all Lean.Environment
 import Init.Data.Format.Macro
-import all Lean.Compiler.LCNF.Basic  -- for `findExtEntry?`
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntryByName?`
 
 public section
 
@@ -143,11 +143,11 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
     (modPkgExt.name, modPkg)]
 
 def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
-  Compiler.LCNF.findExtEntry? env declMapExt declName findAtSorted? (·.2.find?)
+  Compiler.LCNF.findExtEntryByName? env declMapExt declName findAtSorted? (·.2.find?)
 
 @[export lean_ir_find_env_decl]
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
-  -- This function is never used in `leanir`, so no need for `findExtEntry?`
+  -- This function is never used in `leanir`, so no need for `findExtEntryByName?`
   match noteFound declName (env.getModuleIdxFor? declName) with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR

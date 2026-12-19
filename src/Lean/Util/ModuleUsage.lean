@@ -448,7 +448,7 @@ def derivedReads (env : Environment) (xs : NameHashSet) : Array Name :=
 /-- Per module, sorted: each imported node the current module depends on, with its digest in that module. The nodes
 are the `State.usedNodes` of every imported name that the current module's nodes refer to or that is in `extra`, and
 of every imported constant the compiler reads by a name derived from one of those or from a node (`derivedReads`),
-and every imported kernel constant several modules declare (`Environment.getImportedKernelDuplicates`): the import
+and every imported kernel constant several modules declare (`Environment.getImportedKernelDuplicatesRaw`): the import
 keeps a copy chosen from all of theirs, which an import's node may reach. Each is listed under the resolver's module
 and, when `Environment.getKernelDeclarersIfOther?` lists declarers, under each of them. A node without a digest in a
 module (its `.olean` carries none) is left out there. -/
@@ -461,7 +461,7 @@ private def moduleUsed (env : Environment) (extra : NameSet) (nodes := ownNodes 
   let used := nodes.foldl (init := used) fun u n => n.refs.foldl (·.insert ·) u
   let sources := nodes.foldl (·.insert ·.name) (extra.foldl (·.insert ·) used)
   let used := (derivedReads env sources).foldl (fun u d => (s.usedNodes env d).foldl (·.insert ·) u) used
-  let used := env.getImportedKernelDuplicates.foldl (·.insert ·.1) used
+  let used := env.getImportedKernelDuplicatesRaw.foldl (·.insert ·.1) used
   -- Grouped by module index; distinct indices are distinct modules.
   let push (m : Array (Array (Name × Digest))) (i : ModuleIdx) (c : Name) :=
     match s.findAt? i c with
@@ -1533,7 +1533,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     if had then s else addInternalPrefixes s n
   let names := looked.foldl add (Std.HashSet.emptyWithCapacity looked.size : Std.HashSet Name)
   let names := nodes.foldl (fun s n => n.refs.foldl add s) (used.foldl add names)
-  let names := env.getImportedKernelDuplicates.foldl (add · ·.1) names
+  let names := env.getImportedKernelDuplicatesRaw.foldl (add · ·.1) names
   let resolved := encodeResolved (resolvedGroups env names)
   writeFileReplacing (path.withExtension "resolved") resolved
   -- The JSON object `Json.mkObj` would build of these fields, printed as `Json.compress` prints it: keys in sorted
