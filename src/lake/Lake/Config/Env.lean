@@ -106,6 +106,13 @@ public structure Env where
   shows them (`Lake.logsUsageCutoffRecords`).
   -/
   logUsageCutoffRecords : Bool := false
+  /--
+  The file to which usage-cutoff decisions append their shadow lines (i.e., `LAKE_USAGE_CUTOFF_SHADOW_LOG`, a path;
+  unset or empty, no decision writes one): for each module whose stale trace the cutoff decides, one JSON line with
+  the decision and every check that fails (`Lake.Module.logUsageShadow`). For measuring what more precise checks
+  would keep, beside the decisions the build makes, which it does not change.
+  -/
+  usageCutoffShadowLog? : Option FilePath := none
   /-- Whether the system cache has been disabled (`LAKE_CACHE_DIR` is set but empty). -/
   noSystemCache : Bool := false
   /--
@@ -321,6 +328,8 @@ public def compute
     usageCutoff := ((← IO.getEnv "LAKE_USAGE_CUTOFF").bind envToBool?).getD false
     usageCutoffReadTasks? := (← IO.getEnv "LAKE_USAGE_CUTOFF_READ_TASKS").bind (·.trimAscii.toNat?)
     logUsageCutoffRecords := ((← IO.getEnv "LAKE_USAGE_CUTOFF_TRACE").bind envToBool?).getD false
+    usageCutoffShadowLog? :=
+      (← IO.getEnv "LAKE_USAGE_CUTOFF_SHADOW_LOG").filter (!·.trimAscii.isEmpty) |>.map FilePath.mk
     lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
     cacheKey? := (← IO.getEnv "LAKE_CACHE_KEY").map (·.trimAscii.copy)
     cacheArtifactEndpoint? := (← IO.getEnv "LAKE_CACHE_ARTIFACT_ENDPOINT").map normalizeUrl

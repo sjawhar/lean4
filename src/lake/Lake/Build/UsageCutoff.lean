@@ -2110,19 +2110,111 @@ public structure UsageFiles where
 public def Module.usageFiles (mod : Module) : UsageFiles :=
   {usekey := mod.usekeyFile, usage := mod.usageFile, olean := mod.oleanFile, resolved? := some mod.resolvedFile}
 
+/-- A check of a usage verdict (`Module.usageChecks`), in the order the verdict runs them; the shadow log names each
+(`UsageCheck.name`, `Module.logUsageShadow`). -/
+public inductive UsageCheck
+  /-- The module has a usage key, written from its current `.usage` and `.olean`. -/
+  | key
+  /-- Its local inputs are unchanged. -/
+  | localInputs
+  /-- Its key describes its current `.olean`. -/
+  | olean
+  /-- No module-system module of its closure changed (`modsysHash`). -/
+  | modsys
+  /-- No direct import has a newer closure (`changedDirectImport?`). -/
+  | directImport
+  /-- Its closure is unchanged (`closureHash`). -/
+  | closureHash
+  /-- Its `.usage` is the one its key was written from. -/
+  | usage
+  /-- Its `.usage` is complete (`noskip` is false). -/
+  | noskip
+  /-- Its `.usage` covers its closure (`UsageSidecar.coversClosure`). -/
+  | coversClosure
+  /-- The machinery it used is unchanged (`extra`). -/
+  | extra
+  /-- Every edge of its closure is current (`closureEdgesCurrent`). -/
+  | closureEdges
+  /-- Every name it looked up, used or referred to resolves as before (`UsageSidecar.resolvedUnchanged`). -/
+  | resolved
+  /-- Every declaration it read by name is unchanged (`found`). -/
+  | found
+  /-- Every module header it read is unchanged (`readHeaders`). -/
+  | headers
+  /-- Every declaration-keyed extension entry it read is unchanged (`readDecls`). -/
+  | decls
+  /-- Every module's extension entries it read are unchanged (`readModules`). -/
+  | modules
+  /-- Every workspace module of its closure has a current record, in import order, for its closure-wide reads. -/
+  | closureRecords
+  /-- Every imported declaration is unchanged, when it read them all (`foundAll`). -/
+  | foundAll
+  /-- Every extension state it read over its closure is unchanged (`readStates`). -/
+  | states
+  /-- Every namespace of an extension it read over its closure is unchanged (`readScopes`). -/
+  | scopes
+  /-- The instances of every class it read are unchanged (`readInstances`). -/
+  | instances
+  /-- Every constant it used is unchanged (`used`). -/
+  | used
+  /-- Every specialization-cache key it looked up has the same providers (`UsageSidecar.specProvidersUnchanged`). -/
+  | spec
+  /-- Every workspace module of its closure has a key that binds its records (`untrustedClosureModule?`). -/
+  | untrusted
+  deriving BEq, Repr, Inhabited
+
+/-- The name of the check `c` in the shadow log. -/
+public def UsageCheck.name : UsageCheck → String
+  | .key => "key"
+  | .localInputs => "localInputs"
+  | .olean => "olean"
+  | .modsys => "modsys"
+  | .directImport => "directImport"
+  | .closureHash => "closureHash"
+  | .usage => "usage"
+  | .noskip => "noskip"
+  | .coversClosure => "coversClosure"
+  | .extra => "extra"
+  | .closureEdges => "closureEdges"
+  | .resolved => "resolved"
+  | .found => "found"
+  | .headers => "headers"
+  | .decls => "decls"
+  | .modules => "modules"
+  | .closureRecords => "closureRecords"
+  | .foundAll => "foundAll"
+  | .states => "states"
+  | .scopes => "scopes"
+  | .instances => "instances"
+  | .used => "used"
+  | .spec => "spec"
+  | .untrusted => "untrusted"
+
+/-- A check of a usage verdict that failed, with the reason the verdict gives for it. -/
+public structure UsageFailure where
+  check : UsageCheck
+  reason : String
+
+/-- What the checks of a usage verdict found (`Module.usageChecks`). -/
+public structure UsageChecks where
+  /-- The checks that failed, in the order they ran: the first alone without `all`; with `all`, each failure, also
+  several of one check that runs over several records. -/
+  failures : Array UsageFailure := #[]
+  /-- Whether every check ran: one that the rest depend on (the key, the `.usage`) can fail first. -/
+  complete : Bool := true
+
 /--
-Decides a stale module from its usage records. `upToDate` if nothing the module used changed meaning since Lean
-wrote its `.usage`: its `.usekey` (read first) was written from its current `.usage` (`UsekeySidecar.usage`) and
-`.olean`, its `.usage` covers its closure (`importArts`, `UsageSidecar.coversClosure`), its local inputs are
-unchanged, no module-system module in its closure changed (`modsysHash`), its closure is unchanged (`closureHash`,
-with every edge of it current: `closureEdgesCurrent`), every constant it used from a workspace module has the same
-digest in that module's `own` (which its key binds to its current `.olean`, `importUsage?`), every workspace `extra`
-module has the same `.olean` hash and `moduleDigest`, every name whose defining module it looked up, used or
-referred to resolves as before (`UsageSidecar.resolvedUnchanged`), every specialization-cache key it looked up has
-the same providers (`UsageSidecar.specProvidersUnchanged`), and every workspace module of its closure has a usage key
-that binds its records to its `.olean` (`untrustedClosureModule?`). Every `.olean` hash is of the file's bytes
-(`contentHash`), never read from a `.hash`
-file.
+The checks that decide a stale module from its usage records. None fails if nothing the module used changed meaning
+since Lean wrote its `.usage`: its `.usekey` (read first) was written from its current `.usage`
+(`UsekeySidecar.usage`) and `.olean`, its `.usage` covers its closure (`importArts`, `UsageSidecar.coversClosure`),
+its local inputs are unchanged, no module-system module in its closure changed (`modsysHash`), its closure is
+unchanged (`closureHash`, with every edge of it current: `closureEdgesCurrent`), every constant it used from a
+workspace module has the same digest in that module's `own` (which its key binds to its current `.olean`,
+`importUsage?`), every workspace `extra` module has the same `.olean` hash and `moduleDigest`, every name whose
+defining module it looked up, used or referred to resolves as before (`UsageSidecar.resolvedUnchanged`), every
+specialization-cache key it looked up has the same providers (`UsageSidecar.specProvidersUnchanged`), and every
+workspace module of its closure has a usage key that binds its records to its `.olean` (`untrustedClosureModule?`).
+Every `.olean` hash is of the file's bytes (`contentHash`), never read from a `.hash` file.
 
 Recorded reads of kernel data and extension entries must also agree: by declaration, by module,
 by namespace, over an extension's closure, or by instance class. Missing v15/v17 fields or unavailable provider
@@ -2136,54 +2228,83 @@ A header observation compares ordered direct imports and flags and the constant/
 order, independently of ordinary constant folds. A selected unvouched provider (including a
 reference-bearing entry) cannot justify a cutoff keep; ordinary unchanged-trace/cache reuse remains.
 
-Otherwise the module compiles, with the first reason found: the machinery it used while elaborating changed (an
-`extra` module: its tactics, macros, elaborators, simp lemmas or instances), its closure changed, a name whose
-defining module it looked up, used or referred to may resolve to another module now, a constant it used changed
-meaning, the providers of a specialization-cache key it looked up changed, a module of its closure has no trusted
-usage record, or its records cannot show these unchanged. The cheaper checks come first; `resolvedUnchanged` can tell
-only for an unchanged closure.
+A check fails when the machinery the module used while elaborating changed (an `extra` module: its tactics, macros,
+elaborators, simp lemmas or instances), its closure changed, a name whose defining module it looked up, used or
+referred to may resolve to another module now, a constant it used changed meaning, the providers of a
+specialization-cache key it looked up changed, a module of its closure has no trusted usage record, or its records
+cannot show these unchanged. The cheaper checks come first; `resolvedUnchanged` can tell only for an unchanged
+closure.
+
+Without `all`, the first failure ends the checks: the verdict (`Module.usageVerdictCore`). With `all`, for the shadow
+log (`Module.logUsageShadow`), the checks go on past a failure and collect each one, and set no state of the decision
+(`ContentHashes.changedImport`); a failure of a check that the rest depend on, the key or the `.usage`, still ends them.
 
 The records are `files`: by default the module's own, in its build directory; the usage index's lookup
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in
-`hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
+`hashes`, the module's decision (`ContentHashes`).
 -/
-def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
-    JobM UsageVerdict := countedInFlight do
+def Module.usageChecks (mod : Module) (presetup : ModulePreSetup)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles) (all : Bool) :
+    JobM UsageChecks := do
+  let mut failed : Array UsageFailure := #[]
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
-    | return .compile "it has no usage key"
+    | return {failures := #[⟨.key, "it has no usage key"⟩], complete := false}
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
   -- library's root, which imports every module) then never parses its `.usage`.
-  if key.localHash != presetup.localTrace.hash then return .compile "its local inputs changed"
+  if key.localHash != presetup.localTrace.hash then
+    failed := failed.push ⟨.localInputs, "its local inputs changed"⟩
+    unless all do return {failures := failed}
   unless (← contentHash hashes files.olean) == key.olean do
-    return .compile "its usage record describes another .olean"
+    failed := failed.push ⟨.olean, "its usage record describes another .olean"⟩
+    unless all do return {failures := failed}
   unless (← modsysHash hashes importArts) == key.modsys do
-    return .compile "a module-system file of its closure changed"
+    failed := failed.push ⟨.modsys, "a module-system file of its closure changed"⟩
+    unless all do return {failures := failed}
+  let closureChanged :=
+    "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
   if let some changed ← changedDirectImport? hashes presetup importArts key files.usekey then
-    hashes.changedImport.set (some changed)
-    return .compile "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
-  let some closure ← closureHash hashes presetup importArts
-    | return .compile "a direct import has no usage record that shows its closure"
-  unless closure == key.closure do
-    return .compile "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
-  let some (usage, _) ← readOwnUsage files.usage (expected? := key.usage)
-    | return .compile "its usage record is missing or is not the one its key was written from"
-  if usage.noskip then return .compile "its usage record may be incomplete"
+    failed := failed.push ⟨.directImport, closureChanged⟩
+    unless all do
+      hashes.changedImport.set (some changed)
+      return {failures := failed}
+  match ← closureHash hashes presetup importArts with
+  | none =>
+    failed := failed.push ⟨.closureHash, "a direct import has no usage record that shows its closure"⟩
+    unless all do return {failures := failed}
+  | some closure =>
+    unless closure == key.closure do
+      failed := failed.push ⟨.closureHash, closureChanged⟩
+      unless all do return {failures := failed}
+  let some (usage, _) ← readOwnUsage files.usage (expected? := key.usage) | return {
+      failures := failed.push ⟨.usage, "its usage record is missing or is not the one its key was written from"⟩
+      complete := false }
+  if usage.noskip then
+    failed := failed.push ⟨.noskip, "its usage record may be incomplete"⟩
+    unless all do return {failures := failed}
   unless usage.coversClosure importArts do
-    return .compile "a module of its closure had no usage digests when it was compiled"
+    failed := failed.push ⟨.coversClosure, "a module of its closure had no usage digests when it was compiled"⟩
+    unless all do return {failures := failed}
   for m in usage.extra do
     if (← findModule? m).isNone then continue
-    let some (oleanHash, digest) := key.extra.find? m
-      | return .compile s!"its usage key does not record {m}, whose machinery it used"
-    let some (olean, imp) ← importUsage? hashes importArts m
-      | return .compile s!"{m}, whose machinery it used, has no current usage record"
-    unless (← contentHash hashes olean) == oleanHash && imp.moduleDigest == digest do
-      return .compile s!"{m}, whose machinery it used, changed"
+    match key.extra.find? m with
+    | none =>
+      failed := failed.push ⟨.extra, s!"its usage key does not record {m}, whose machinery it used"⟩
+      unless all do return {failures := failed}
+    | some (oleanHash, digest) =>
+      match ← importUsage? hashes importArts m with
+      | none =>
+        failed := failed.push ⟨.extra, s!"{m}, whose machinery it used, has no current usage record"⟩
+        unless all do return {failures := failed}
+      | some (olean, imp) =>
+        unless (← contentHash hashes olean) == oleanHash && imp.moduleDigest == digest do
+          failed := failed.push ⟨.extra, s!"{m}, whose machinery it used, changed"⟩
+          unless all do return {failures := failed}
   unless (← closureEdgesCurrent hashes importArts) do
-    return .compile "an import's closure changed after a module of its closure was compiled"
+    failed := failed.push ⟨.closureEdges, "an import's closure changed after a module of its closure was compiled"⟩
+    unless all do return {failures := failed}
   unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts) do
-    return .compile "a name it looked up, used or referred to may now resolve to another module"
+    failed := failed.push ⟨.resolved, "a name it looked up, used or referred to may now resolve to another module"⟩
+    unless all do return {failures := failed}
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   let ws ← getWorkspace
   let snap ← usageFactsSnapshot
@@ -2193,33 +2314,50 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   let readUsage? (m : Name) := importUsage? hashes importArts m
   for (m, n, recorded) in usage.found do
     unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose declaration {n} it read by name, has no current usage record"
-    let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
-    let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
-    unless (whole.any (·.vouchedEq recorded)) || (exact.map ModuleUsage.exactReadDigest).any (·.vouchedEq recorded) do
-      return .compile s!"a declaration it read by name, {n}, changed"
+    match ← readUsage? m with
+    | none =>
+      failed := failed.push ⟨.found, s!"{m}, whose declaration {n} it read by name, has no current usage record"⟩
+      unless all do return {failures := failed}
+    | some (_, imp) =>
+      let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
+      let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
+      unless (whole.any (·.vouchedEq recorded)) ||
+          (exact.map ModuleUsage.exactReadDigest).any (·.vouchedEq recorded) do
+        failed := failed.push ⟨.found, s!"a declaration it read by name, {n}, changed"⟩
+        unless all do return {failures := failed}
   for (m, recorded) in usage.readHeaders do
     unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose header it read, has no current usage record"
-    unless imp.headerDigest.vouchedEq recorded do
-      return .compile s!"the ordered header of {m} that it read changed"
+    match ← readUsage? m with
+    | none =>
+      failed := failed.push ⟨.headers, s!"{m}, whose header it read, has no current usage record"⟩
+      unless all do return {failures := failed}
+    | some (_, imp) =>
+      unless imp.headerDigest.vouchedEq recorded do
+        failed := failed.push ⟨.headers, s!"the ordered header of {m} that it read changed"⟩
+        unless all do return {failures := failed}
   for (ext, m, n, recorded) in usage.readDecls do
     unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose {ext} entry of {n} it read, has no current usage record"
-    let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
-      |>.getD ModuleUsage.absentEntryDigest
-    unless current.vouchedEq recorded do
-      return .compile s!"the {ext} entry of {n} that it read changed"
+    match ← readUsage? m with
+    | none =>
+      failed := failed.push ⟨.decls, s!"{m}, whose {ext} entry of {n} it read, has no current usage record"⟩
+      unless all do return {failures := failed}
+    | some (_, imp) =>
+      let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
+        |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        failed := failed.push ⟨.decls, s!"the {ext} entry of {n} that it read changed"⟩
+        unless all do return {failures := failed}
   for (ext, m, recorded) in usage.readModules do
     unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose {ext} entries it read, has no current usage record"
-    let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
-    unless current.vouchedEq recorded do
-      return .compile s!"the {ext} entries of {m} that it read changed"
+    match ← readUsage? m with
+    | none =>
+      failed := failed.push ⟨.modules, s!"{m}, whose {ext} entries it read, has no current usage record"⟩
+      unless all do return {failures := failed}
+    | some (_, imp) =>
+      let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        failed := failed.push ⟨.modules, s!"the {ext} entries of {m} that it read changed"⟩
+        unless all do return {failures := failed}
   if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
       !usage.readInstances.isEmpty then
     -- This facet is the same first-discovery, dependencies-before-importer order as Lean's
@@ -2230,48 +2368,80 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     for dep in ordered do
       unless importArts.contains dep.name do continue
       unless ← inWorkspace dep.name do continue
-      let some (_, imp) ← readUsage? dep.name
-        | return .compile s!"{dep.name}, whose imported data it read, has no current usage record"
-      current := current.push (dep.name, imp)
-      seen := seen.insert dep.name
+      match ← readUsage? dep.name with
+      | none =>
+        failed := failed.push
+          ⟨.closureRecords, s!"{dep.name}, whose imported data it read, has no current usage record"⟩
+        unless all do return {failures := failed}
+      | some (_, imp) =>
+        current := current.push (dep.name, imp)
+        seen := seen.insert dep.name
     for (m, _) in importArts do
       if (← inWorkspace m) && !seen.contains m then
-        return .compile s!"the import order of {m}, whose imported data it read, is unavailable"
+        failed := failed.push
+          ⟨.closureRecords, s!"the import order of {m}, whose imported data it read, is unavailable"⟩
+        unless all do return {failures := failed}
     let digest := ModuleUsage.readClosureDigest
     if let some recorded := usage.foundAll then
       unless (digest (current.map fun (m, imp) =>
           (m, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
-        return .compile "it read every imported declaration, and a module of its closure changed"
+        failed := failed.push
+          ⟨.foundAll, "it read every imported declaration, and a module of its closure changed"⟩
+        unless all do return {failures := failed}
     let stateRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
       usage.readStates.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
     for (ext, recorded) in usage.readStates do
       let now := digest (stateRows.getD ext #[])
       unless now.vouchedEq recorded do
-        return .compile s!"the {ext} entries of its closure changed"
+        failed := failed.push ⟨.states, s!"the {ext} entries of its closure changed"⟩
+        unless all do return {failures := failed}
     let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
       usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
     for (ext, ns, recorded) in usage.readScopes do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
-        return .compile s!"the {ext} entries of namespace {ns} in its closure changed"
+        failed := failed.push ⟨.scopes, s!"the {ext} entries of namespace {ns} in its closure changed"⟩
+        unless all do return {failures := failed}
     let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
       usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
     for (cls, recorded) in usage.readInstances do
       let now := digest (instRows.getD cls #[])
       unless now.vouchedEq recorded do
-        return .compile s!"the instances of {cls} in its closure changed"
+        failed := failed.push ⟨.instances, s!"the instances of {cls} in its closure changed"⟩
+        unless all do return {failures := failed}
   readImports hashes importArts <| ← usage.used.filterMapM fun (m, _) => do
     return if ← inWorkspace m then some m else none
   for (m, consts) in usage.used do
     unless ← inWorkspace m do continue
-    let some (_, imp) ← importUsage? hashes importArts m
-      | return .compile s!"{m}, whose constants it used, has no current usage record"
-    for (c, d) in consts do
-      unless imp.own.find? c == some d do return .compile s!"a constant it used, {c}, changed meaning"
+    match ← importUsage? hashes importArts m with
+    | none =>
+      failed := failed.push ⟨.used, s!"{m}, whose constants it used, has no current usage record"⟩
+      unless all do return {failures := failed}
+    | some (_, imp) =>
+      for (c, d) in consts do
+        unless imp.own.find? c == some d do
+          failed := failed.push ⟨.used, s!"a constant it used, {c}, changed meaning"⟩
+          unless all do return {failures := failed}
   unless (← usage.specProvidersUnchanged hashes importArts) do
-    return .compile "a specialization-cache key it looked up has other providers"
+    failed := failed.push ⟨.spec, "a specialization-cache key it looked up has other providers"⟩
+    unless all do return {failures := failed}
   if let some m ← untrustedClosureModule? hashes importArts then
-    return .compile s!"{m}, of its closure, has no usage key that binds its records to its .olean"
-  return .upToDate
+    failed := failed.push
+      ⟨.untrusted, s!"{m}, of its closure, has no usage key that binds its records to its .olean"⟩
+    unless all do return {failures := failed}
+  return {failures := failed}
+
+/--
+Decides a stale module from its usage records (`Module.usageChecks`, to the first failure): `upToDate` if no check
+fails, otherwise `compile` with the first failure's reason. Counted in `BuildContext.usageCutoffInFlight` while it runs
+(`countedInFlight`).
+-/
+def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    JobM UsageVerdict := countedInFlight do
+  let checks ← mod.usageChecks presetup importArts hashes files (all := false)
+  return match checks.failures[0]? with
+    | some f => .compile f.reason
+    | none => .upToDate
 
 /-- Checks all recorded imported reads and logs the verdict, including every compile reason,
 under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
@@ -2285,6 +2455,42 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
       | .upToDate => "upToDate"
     logVerbose s!"usage cutoff: decision {mod.name}: {result}"
   return verdict
+
+/-- Serializes the appends to the shadow log (`Module.logUsageShadow`): modules are decided in parallel jobs, and a
+line written in several pieces could interleave with another. -/
+builtin_initialize shadowLogLock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/--
+Appends to `log`, the shadow log (`LAKE_USAGE_CUTOFF_SHADOW_LOG`), one JSON line about the decision of `mod`, whose
+verdict on its own records is `verdict`: the module (`module`), the verdict (`real`: `upToDate` or `compile`) and its
+reason (`reason`, or null), every check that fails (`failures`: pairs of a check's name, `UsageCheck.name`, and its
+reason, from `Module.usageChecks` with `all`; none for `upToDate`, as every check then passed), and whether every
+check ran (`complete`). If the checks throw, the line holds the error (`error`) instead of the failures. It changes no
+state of the decision. A line that cannot be written is a warning, and the build goes on.
+-/
+public def Module.logUsageShadow (mod : Module) (log : FilePath) (verdict : UsageVerdict)
+    (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) : JobM Unit := do
+  let mut checks : Except String UsageChecks := .ok {}
+  if verdict matches .compile _ then
+    try
+      let c ← countedInFlight <| mod.usageChecks presetup importArts hashes mod.usageFiles (all := true)
+      checks := Except.ok c
+    catch e =>
+      let msgs ← takeLogFrom e
+      checks := Except.error (msgs.entries.foldl (fun s entry => s!"{s} {entry.message}") "")
+  let (real, reason) := match verdict with
+    | .upToDate => ("upToDate", Json.null)
+    | .compile r => ("compile", toJson r)
+  let fields : List (String × Json) := [("module", toJson mod.name.toString), ("real", toJson real),
+    ("reason", reason)]
+  let fields := fields ++ match checks with
+    | .ok c => [("complete", toJson c.complete),
+        ("failures", toJson (c.failures.map fun f => #[f.check.name, f.reason]))]
+    | .error msg => [("complete", toJson false), ("error", toJson msg)]
+  let line := (Json.mkObj fields).compress
+  let r ← (shadowLogLock.atomically (m := IO) do
+    IO.FS.withFile log .append fun h => h.putStrLn line).toBaseIO
+  if let .error e := r then logWarning s!"usage cutoff: could not append to the shadow log {log}: {e}"
 
 /--
 What the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: `noskip`, the names of

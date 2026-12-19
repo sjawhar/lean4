@@ -2931,6 +2931,10 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
     let arts := (← hashes.arts.get).toArray.map (·.1)
     unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
+  -- Under `LAKE_USAGE_CUTOFF_SHADOW_LOG`, every check of the decision, after the lines above, which list what the
+  -- verdict alone read
+  if let some log := (← getLakeEnv).usageCutoffShadowLog? then
+    mod.logUsageShadow log verdict presetup setup.importArts hashes
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
       cacheWith?
