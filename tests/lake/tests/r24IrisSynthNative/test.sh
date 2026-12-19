@@ -110,6 +110,17 @@ setup=.lake/build/ir/T/N.setup.json
 echo "N's setup: $setup (exists: $([ -f "$setup" ] && echo yes || echo no), $(wc -c < "$setup" 2>/dev/null || echo '?') bytes)"
 libs=$(grep -oE '"[^"]+\.so"' "$setup" 2>/dev/null | tr -d '"' || true)
 echo "libraries named in N's setup: $(printf '%s\n' "$libs" | grep -c . || true)"
+# Where `myTac`'s code went: L's emitted C, its object, the library's link inputs, and the library's symbols
+for f in .lake/build/ir/M/L.c .lake/build/ir/M/L.c.o.export .lake/build/ir/M/L.c.o.noexport; do
+  if [ -f "$f" ]; then echo "$f: $(stat -c %s "$f") bytes, lines with myTac: $(grep -a -c 'myTac' "$f" || true)"; fi
+done
+grep -n 'myTac' .lake/build/ir/M/L.c 2>/dev/null | cut -c1-200 | head -n 12 || true
+for f in .lake/build/lib/*.rsp; do if [ -f "$f" ]; then echo "$f:"; cut -c1-300 "$f"; fi; done
+if command -v nm > /dev/null; then
+  for f in $libs; do case $f in *libt_M.so) echo "nm -D $f:"; nm -D --defined-only "$f" | head -n 20 || true ;; *) ;; esac; done
+else
+  echo "nm: not available"
+fi
 native=no
 for f in $libs; do
   n=$(grep -a -c 'l_myTac' "$f" 2>/dev/null || true)
