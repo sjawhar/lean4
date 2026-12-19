@@ -2637,6 +2637,12 @@ private structure ImportedModule extends EffectiveImport where
   irParts   : Array (ModuleData × CompactedRegion)
   /-- If true, IR is loaded transitively. -/
   needsIRTrans : Bool
+  /--
+  If true, a `meta import` reaches the module, so its IR phases are `.comptime` unless it is also
+  reached otherwise. Equal to `needsIRTrans` in `lean`; `leanir` (`loadIRSig`) loads no transitive IR
+  but still needs the phases.
+  -/
+  isMetaTrans : Bool := false
 
 /--
 The data of the `.ir` of a module as an importer sees it, which is what the module unsplit gives it at
@@ -2783,6 +2789,7 @@ partial def importModulesCore
     (loadIRSig : Bool := false) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
+    (isMetaTrans := false)
   if globalLevel < .private then
     for i in imports do
       if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
@@ -2845,7 +2852,7 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at 
 the module map.
 -/
 where
-  go (imports : Array Import) (importAll isExported needsData needsIRTrans : Bool) := do
+  go (imports : Array Import) (importAll isExported needsData needsIRTrans isMetaTrans : Bool) := do
     for i in imports do
       -- `B > none`?
       let needsData := needsData && (i.isExported || importAll)
@@ -2856,6 +2863,10 @@ where
       -- `leanir` (`loadIRSig`) only needs `.ir.sig` of direct imports, not transitive `.ir`
       -- through `meta` imports, so ignore the `meta` modifier under `loadIRSig`.
       let needsIRTrans := needsIRTrans || (!loadIRSig && needsData && i.isMeta)
+      -- The phases of the IR follow the `meta` modifier in `leanir` as well, so that, as in `lean`, a
+      -- module reached only through `meta` imports is not one the module's runtime code uses
+      -- (`usesModuleFrom`)
+      let isMetaTrans := isMetaTrans || (needsData && i.isMeta)
       -- `loadIRSig` only loads `.ir.sig` for modules whose `.olean` is also loaded
       -- (i.e., `needsData`), preserving the invariant that IR is never present without its olean.
       let needsIR := needsIRTrans || importAll || globalLevel > .exported || (loadIRSig && needsData)
@@ -2864,12 +2875,12 @@ where
 
       let irPhases :=
         if importAll then .all
-        else if needsIRTrans then .comptime  -- `globalLevel` should *not* be considered here
+        else if isMetaTrans then .comptime  -- `globalLevel` should *not* be considered here
         else .runtime
 
       let goRec mod := do
         if let some mod := mod.mainModule? then
-          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
+          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) (isMetaTrans := isMetaTrans) mod.imports
 
       if let some mod := (← get).moduleNameMap[i.module]? then
         -- when module is already imported, bump flags
@@ -2877,14 +2888,15 @@ where
         let isExported := isExported || mod.isExported
         let needsData := needsData || mod.hasData
         let needsIRTrans := needsIRTrans || mod.needsIRTrans
+        let isMetaTrans := isMetaTrans || mod.isMetaTrans
         let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
         let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
         let irParts ← if needsIR && mod.irParts.isEmpty then loadIR i else pure mod.irParts
-        if importAll != mod.importAll || isExported != mod.isExported ||
-            needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
+        if importAll != mod.importAll || isExported != mod.isExported || needsIRTrans != mod.needsIRTrans ||
+            isMetaTrans != mod.isMetaTrans || needsData != mod.hasData || irPhases != mod.irPhases then
           modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-            importAll, isExported, irPhases, parts, irParts, hasData := needsData, needsIRTrans }}
+            importAll, isExported, irPhases, parts, irParts, hasData := needsData, needsIRTrans, isMetaTrans }}
           -- bump entire closure
           goRec mod
         continue
@@ -2892,7 +2904,7 @@ where
       -- newly discovered module
       let parts ← if needsData then loadData i else pure #[]
       let irParts ← if needsIR then loadIR i else pure #[]
-      let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
+      let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, isMetaTrans, hasData := needsData }
       goRec mod
       modify fun s => { s with
         moduleNameMap := s.moduleNameMap.insert i.module mod
