@@ -144,6 +144,20 @@ initialize sumScopeExt : SimpleScopedEnvExtension Nat Nat ← registerSimpleScop
   initial := 0
   addEntry := (· + ·)
 }
+-- Simple extensions that decline the simple helpers' purity at import (`ImportReadPolicy.pureImport := some false`):
+-- the import records a read of their imported entries, as it does for a generic callback.
+initialize recordedSimpleExt : SimplePersistentEnvExtension Nat Nat ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some false }) {
+    name := `recordedSimpleExt
+    addEntryFn := (· + ·)
+    addImportedFn := fun ess => ess.foldl (fun n xs => xs.foldl (· + ·) n) 0
+  }
+initialize recordedScopeExt : SimpleScopedEnvExtension Nat Nat ←
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, pureImport := some false }) {
+    name := `recordedScopeExt
+    initial := 0
+    addEntry := (· + ·)
+  }
 structure Scalars where
   text : String
   byte : UInt8
@@ -315,13 +329,21 @@ def noCoarse (j : Json) : IO Unit := do
     checkEqual (← field trivial key) (.arr #[]) s!"trivial importer {key}"
   -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
   -- it runs read the linter sets and the missing-docs table; loading the imports reads every module's `[init]` entries,
-  -- which pick the initializers that run (`finalizePersistentExtensions`): no other state, so import and `writeUsage`
-  -- record none.
+  -- which pick the initializers that run, and the imported entries of each extension whose import callback is not
+  -- declared pure (`ImportReadPolicy.pureImport`, pinned by the census), which sees them all
+  -- (`finalizePersistentExtensions`): no other state, so import and `writeUsage` record none.
   let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
     `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
     `Lean.regularInitAttr]
-  for row in (← rows trivial "readStates" 2) do
-    require (eoiStates.any (name · == row[0]!)) s!"trivial importer reads state {row[0]!.compress}"
+  let importStates := (← persistentEnvExtensionsRef.get).filterMap fun e =>
+    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries then some e.name else none
+  require (!importStates.isEmpty) "no extension is recorded at import"
+  let trivialStates ← rows trivial "readStates" 2
+  for row in trivialStates do
+    require ((eoiStates ++ importStates.toList).any (name · == row[0]!))
+      s!"trivial importer reads state {row[0]!.compress}"
+  for n in importStates do
+    require (trivialStates.any (·[0]! == name n)) s!"the import does not record the import callback of {n}"
   let deprecatedDigest ← lookup (← rows trivialProvider "extMods" 2) #[name `Lean.deprecatedModuleExt]
   checkEqual (← field trivial "readModules")
     (.arr #[.arr #[name `Lean.deprecatedModuleExt, name `Trivial, deprecatedDigest]])
@@ -510,6 +532,13 @@ run_cmd do
   let automatic ← compile dir "B" "import A\n"
   checkEqual (← lookup (← rows automatic "readStates" 2) #[name `callbackExt])
     (← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]) "K6 automatic export callback input"
+  -- The import records the extensions that decline the simple helpers' purity (`pureImport := some false`), and only
+  -- those of the simple ones.
+  let automaticStates ← rows automatic "readStates" 2
+  for ext in [`recordedSimpleExt, `recordedScopeExt] do
+    require (automaticStates.any (·[0]! == name ext)) s!"the import does not record {ext}, declared not pure"
+  for ext in [`sumExt, `sumScopeExt] do
+    absent automaticStates #[name ext]
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do

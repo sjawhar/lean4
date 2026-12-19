@@ -17,10 +17,13 @@ namespace Lean
 /-- Persistent environment extension for storing a single serializable value per module. -/
 @[expose] public def ModuleEnvExtension (σ : Type) := PersistentEnvExtension σ σ σ
 
+/-- Registers a module extension. Its import callback runs {lit}`mkInitial`, which can do any IO, so it is not pure at
+import ({name}`ImportReadPolicy.pureImport`) unless {lit}`usagePolicy` says so. -/
 public def registerModuleEnvExtension
   [Inhabited σ] (mkInitial : IO σ) (name : Name := by exact decl_name%)
+  (usagePolicy : ImportReadPolicy := { stateImports := false })
 : IO (ModuleEnvExtension σ) :=
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := usagePolicy) {
     name            := name
     mkInitial       := mkInitial
     addImportedFn   := fun _ _ => mkInitial
@@ -38,8 +41,9 @@ public def getStateByIdx? [Inhabited σ] (ext : ModuleEnvExtension σ) (env : En
 
 end ModuleEnvExtension
 
+-- Pure at import: its `mkInitial` is `pure none`.
 initialize modPkgExt : ModuleEnvExtension (Option PkgId) ←
-  registerModuleEnvExtension (pure none)
+  registerModuleEnvExtension (pure none) (usagePolicy := { stateImports := false, pureImport := some true })
 
 /-- Returns the package (if any) of an imported module (by its index). -/
 public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleIdx) : Option PkgId :=

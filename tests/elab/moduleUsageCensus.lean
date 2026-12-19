@@ -1115,15 +1115,41 @@ def digestedStateImports : List Name := [
   `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
   `Lean.exportedAxiomsExt]
 
+/-- Extensions whose import callback (`addImportedFn`, or a scoped extension's `ofOLeanEntry`) is not declared pure
+(`ImportReadPolicy.pureImport` is not `some true`): it runs imported code, adds attributes, or logs, so an import records
+a read of the extension's imported entries when the callback runs. Every other extension is pure at import. -/
+def impureImports : List Name := [
+  `Lean.Compiler.LCNF.passManagerExt, `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt,
+  `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Command.inductiveElabAttr, `Lean.Elab.macroAttribute,
+  `Lean.Elab.Do.doElemElabAttribute, `Lean.Elab.Do.controlInfoElemAttribute,
+  `Lean.Elab.Term.Quotation.precheckAttribute, `Lean.Elab.Tactic.tacticElabAttribute,
+  `Lean.Elab.Tactic.Try.tryTacticElabAttribute, `Lean.Elab.Tactic.Grind.grindTacElabAttribute,
+  `Lean.Elab.Tactic.Grind.symDSimprocElabAttribute, `Lean.Elab.Tactic.Grind.symSimprocElabAttribute,
+  `Lean.Elab.Tactic.Grind.symDischargerElabAttribute, `Lean.Elab.Term.termElabAttribute,
+  `Lean.PrettyPrinter.formatterAttribute, `Lean.PrettyPrinter.parenthesizerAttribute,
+  `Lean.PrettyPrinter.categoryParenthesizerAttribute, `Lean.PrettyPrinter.Delaborator.delabAttribute,
+  `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute, `Lean.Elab.Tactic.VCGen.frameProcExt, `cbvSimprocExt,
+  `Lean.Meta.Simp.simprocExtension, `Lean.Meta.Simp.simprocSEvalExtension, `Lean.Parser.parserExtension,
+  `Lean.attributeExtension, `Lean.Linter.MissingDocs.missingDocsExt, `Lean.Linter.unusedVariablesIgnoreFnsExt,
+  `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]
+
+/-- Extensions with a `replay?` function that is not declared pure (`ImportReadPolicy.pureReplay`): the specialization
+cache's filters on the imported cache, and the constant folders' table is a whole cross-module table, which the
+closure digest covers. Every other extension with a `replay?` holds no imported data in its state. -/
+def impureReplays : List Name := [
+  `Lean.Compiler.LCNF.Specialize.specCacheExt, `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt]
+
 /-- Expected policy is independent of production registration. `stateImports` describes sigma,
 not the full persistent wrapper, whose imported entries remain public even when sigma drops them. -/
-def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
+def expectedPolicy (n : Name) (cls : ReadClass) (hasReplay : Bool) : ImportReadPolicy := {
   declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n
   namespaceKeyed := n == `Lean.namespacesExt
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
     [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
   stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n
   moduleEntries := cls != .crossWhole && cls != .usageInternal
+  pureImport := if impureImports.contains n then none else some true
+  pureReplay := hasReplay && !impureReplays.contains n
 }
 
 deriving instance BEq for Lean.ImportReadPolicy
@@ -1143,14 +1169,16 @@ def checkExtensions : CoreM Unit := do
     unless seen.contains (userName e.name) do
       errors := errors.push s!"unclassified persistent extension: {e.name}"
     if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
-      let expected := expectedPolicy (userName e.name) cls
+      let expected := expectedPolicy (userName e.name) cls e.toEnvExtension.replay?.isSome
       let actual := e.usagePolicy
       unless actual == expected do
         errors := errors.push s!"wrong import-read policy for {e.name}: expected \
           declKeyed={expected.declKeyed}, namespaceKeyed={expected.namespaceKeyed}, scoped={expected.scoped}, \
-          stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}; got \
+          stateImports={expected.stateImports}, moduleEntries={expected.moduleEntries}, \
+          pureImport={expected.pureImport}, pureReplay={expected.pureReplay}; got \
           declKeyed={actual.declKeyed}, namespaceKeyed={actual.namespaceKeyed}, scoped={actual.scoped}, \
-          stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}"
+          stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}, pureImport={actual.pureImport}, \
+          pureReplay={actual.pureReplay}"
     -- The recording readers: nothing records in this test, whose process writes no usage data.
     for (moduleName, i) in env.header.moduleNames.zipIdx do
       if (censusObjDigest (e.getModuleEntries (level := .private) env i)).isNone then

@@ -9,6 +9,8 @@
 # 3. `uk`: `T.B`'s `.usekey` (in its pack, if it has one) lacks one required field, each field in turn, and `T.A` gains
 #    a declaration `T.B` does not read. The build warns that it cannot read the key, and `T.B` compiles as a module
 #    with no key does. (`usageCutoffFacts/usekeyintern.lean` checks the decoders of the key's `importer` alone.)
+# 4. `rk`: `T.A`'s key cannot be read and `T.B` compiles for an edit of its own: `T.B` gets no key, and the build logs
+#    why (`usage cutoff: key T.B: none: …`); with `T.A`'s key intact, the same edit logs no such line.
 # The controls, in each case's package: a build with nothing changed replays `T.B`, and a new declaration in `T.A`, which
 # changes `T.B`'s trace but not its local inputs, keeps it (the cutoff's decision is `upToDate`). So the cutoff is on,
 # and keeps `T.B` but for the change the case makes. Also, in `tc`, `LEAN_GITHASH` set to the githash Lake already uses
@@ -218,3 +220,20 @@ add_a uk $n
 lbuild uk uk.end.log
 decided uk.end.log T.B upToDate
 replayed uk.end.log T.B
+
+echo "# 4. A module compiled while a module of its closure has no key gets none, and the build says why"
+toml_pkg rk
+lbuild rk rk.0.log
+klib=rk/.lake/build/lib/lean/T
+# control: `T.B` compiles for an edit of its own while `T.A` has its key, and gets a key
+printf -- '-- edit 1\n' >> rk/T/B.lean
+lbuild rk rk.ctl.log
+compiled rk.ctl.log T.B
+no_match_text "usage cutoff: key T.B: none" rk.ctl.log
+# the case: `T.A`'s key cannot be read, and `T.B` compiles for an edit of its own
+printf '' > empty.key
+if [ -f $klib/A.usepack ]; then usepack_set $klib/A.usepack k empty.key; else cp --remove-destination empty.key $klib/A.usekey; fi
+printf -- '-- edit 2\n' >> rk/T/B.lean
+lbuild rk rk.case.log
+compiled rk.case.log T.B
+match_text "usage cutoff: key T.B: none: T.A, of its closure, had no usage key when it started to compile" rk.case.log
