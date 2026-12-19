@@ -517,8 +517,10 @@ def runFrontend
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
     profileitIO "usage data" finalOpts do
+      -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
+      let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
-        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
+        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts (workspace := workspace)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps
