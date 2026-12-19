@@ -37,6 +37,8 @@ dir_case() {
     IO.println s!"resource {e.fileName}: {← IO.FS.readFile e.path}"
 EOF
   test_out 'resource P.txt: hello' build
+  echo "# TEST: input_dir, the dependent's trace names the directory"
+  [ "$OS" = Windows_NT ] || test_cmd grep -qF "\"$PWD/res\"" .lake/build/lib/lean/T/B.trace
   echo "# TEST: input_dir, bytes changed (control)"
   printf hellx > res/P.txt
   test_out 'resource P.txt: hellx' build
@@ -56,6 +58,8 @@ file_case() {
   pkg $'[[input_file]]\nname = "res"\npath = "res/P.txt"'
   printf 'def b : String := include_str "../res/P.txt"\n#eval IO.println s!"resource: {b}"\n' > T/B.lean
   test_out 'resource: hello' build
+  echo "# TEST: input_file, the dependent's trace names the file"
+  [ "$OS" = Windows_NT ] || test_cmd grep -qF "\"$PWD/res/P.txt\"" .lake/build/lib/lean/T/B.trace
   echo "# TEST: input_file, bytes changed (control)"
   printf hellx > res/P.txt
   test_out 'resource: hellx' build
