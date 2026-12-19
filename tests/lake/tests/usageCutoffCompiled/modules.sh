@@ -375,7 +375,53 @@ md_t23_no_ir_pin_s0() {
 md_t23_no_ir_pin_s1() { md_t23_m '2 = 2' 2; }
 md_t23_no_ir_pin_c_check() { md_built M && md_kept N; }
 
+## T24-T27: instance observations through the exported view and through `import all`
+
+# md_inst_m PRIO_A PRIO_PA EXTRA: M with a class `C`, the public instance `a` (priority PRIO_A), the public instance `b`
+# (priority 20), the private instance `pa` (priority PRIO_PA) and the public `k`; EXTRA follows
+md_inst_m() {
+  printf 'module\npublic class C where x : Nat\npublic instance (priority := %s) a : C := ⟨1⟩\n' "$1" > T/M.lean
+  printf 'public instance (priority := 20) b : C := ⟨2⟩\ninstance (priority := %s) pa : C := ⟨3⟩\n' "$2" >> T/M.lean
+  printf 'public def k : Nat := 1\n%s' "${3:-}" >> T/M.lean
+}
+# T24: N resolves `C` through its plain public import: the priority of `a` decides which instance it unfolds. Raising
+# it above `b`'s makes N's proof false: N compiles and fails.
+md_t24_inst_priority_s0() {
+  md_package T.N; md_inst_m 10 5
+  printf 'module\npublic import T.M\ntheorem tn : C.x = 2 := rfl\npublic def nx : Nat := 0\n' > T/N.lean
+}
+md_t24_inst_priority_s1() { md_inst_m 30 5; }
+md_t24_inst_priority_c_check() { md_failed N; }
+# T25: N loads M with `import all`, so it sees the private instance `pa`, which wins at priority 30; lowering it below
+# `b`'s makes N's proof false: N compiles and fails.
+md_t25_inst_importall_s0() {
+  md_package T.N; md_inst_m 10 30
+  printf 'module\nimport all T.M\ntheorem tn : C.x = 3 := rfl\npublic def nx : Nat := 0\n' > T/N.lean
+}
+md_t25_inst_importall_s1() { md_inst_m 10 5; }
+md_t25_inst_importall_c_check() { md_failed N; }
+# T26: N uses only `k`; the priority of `a`, an instance N never resolves, changes: N is kept. An exported instance
+# entry is in its own declaration's exported digest, not in every declaration's of its module.
+md_t26_inst_other_s0() {
+  md_package T.N; md_inst_m 10 5
+  printf 'module\npublic import T.M\npublic def n : Nat := k\n' > T/N.lean
+}
+md_t26_inst_other_s1() { md_inst_m 30 5; }
+md_t26_inst_other_c_check() { md_built M && md_kept N; }
+# T27: N's `n := D.x` elaborates only through M's default instance `dn`; M drops `@[default_instance]`: N compiles and
+# fails.
+md_t27_default_m() {
+  printf 'module\npublic class D (α : Type) where x : α\n%spublic instance dn : D Nat := ⟨5⟩\n' "$1" > T/M.lean
+}
+md_t27_default_inst_s0() {
+  md_package T.N; md_t27_default_m '@[default_instance] '
+  printf 'module\npublic import T.M\npublic def n := D.x\n' > T/N.lean
+}
+md_t27_default_inst_s1() { md_t27_default_m ''; }
+md_t27_default_inst_c_check() { md_failed N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
-  md_t19_server md_t20_leanir md_t23_no_ir_pin md_t1_public:cache"
+  md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
+  md_t27_default_inst md_t1_public:cache"
