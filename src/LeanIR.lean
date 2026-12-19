@@ -112,78 +112,138 @@ def closeConsts (byName : Std.HashMap Name ConstantInfo) (roots : Array Name) : 
         todo := todo.push m
   return done
 
-/-- The declarations that the impure code of `d` applies (`.fap`, `.pap`), including the values it
-reads, which are zero-argument applications. -/
-def impureRefs (d : Decl .impure) : Array Name :=
-  let go : StateM (Array Name) Unit := d.value.forCodeM fun c => c.forM fun c => do
-    if let .let decl _ := c then
-      match decl.value with
-      | .fap n .. | .pap n .. => modify (·.push n)
-      | _ => pure ()
+/-- What emitting the declaration `name` uses, as `LCNF.toposort` visits it: the declarations its
+code `decl?` names (`.const`, `.fap`, `.pap`) and its initializer, which emitting a named initialized
+value runs, although its code is an extern without a body. -/
+def emitDeps (env : Environment) (name : Name) (decl? : Option (Decl pu)) : Array Name :=
+  let go : StateM (Array Name) Unit := do
+    if let some decl := decl? then
+      decl.value.forCodeM fun c => c.forM fun c => do
+        if let .let d _ := c then
+          match d.value with
+          | .const n .. | .fap n .. | .pap n .. => modify (·.push n)
+          | _ => pure ()
+    if let some init := getBuiltinInitFnNameFor? env name <|> getInitFnNameFor? env name then
+      modify (·.push init)
   (go.run #[]).2
 
+/-- The strongly connected components of the graph on `0, …, succ.size - 1` with the edges `succ`,
+each after every component it reaches (Tarjan's algorithm, without recursion). -/
+def stronglyConnectedComponents (succ : Array (Array Nat)) : Array (Array Nat) := Id.run do
+  let n := succ.size
+  let mut index : Array (Option Nat) := Array.replicate n none
+  let mut low : Array Nat := Array.replicate n 0
+  let mut onStack : Array Bool := Array.replicate n false
+  let mut stack : Array Nat := #[]
+  let mut comps : Array (Array Nat) := #[]
+  let mut next := 0
+  for root in [0:n] do
+    if index[root]!.isSome then continue
+    index := index.set! root (some next)
+    low := low.set! root next
+    next := next + 1
+    stack := stack.push root
+    onStack := onStack.set! root true
+    -- the vertices being visited, each with the position of the next edge to follow
+    let mut work : Array (Nat × Nat) := #[(root, 0)]
+    while !work.isEmpty do
+      let (v, i) := work.back!
+      if h : i < succ[v]!.size then
+        work := work.set! (work.size - 1) (v, i + 1)
+        let w := succ[v]![i]
+        match index[w]! with
+        | none =>
+          index := index.set! w (some next)
+          low := low.set! w next
+          next := next + 1
+          stack := stack.push w
+          onStack := onStack.set! w true
+          work := work.push (w, 0)
+        | some iw =>
+          if onStack[w]! then
+            low := low.set! v (min low[v]! iw)
+      else
+        work := work.pop
+        if let some (u, _) := work.back? then
+          low := low.set! u (min low[u]! low[v]!)
+        if some low[v]! == index[v]! then
+          let mut comp : Array Nat := #[]
+          let mut more := true
+          while more do
+            let w := stack.back!
+            stack := stack.pop
+            onStack := onStack.set! w false
+            comp := comp.push w
+            more := w != v
+          comps := comps.push comp
+  return comps
+
 /--
-The declarations `names`, in compile order, in the order in which to emit them: by position in
-declaration order (`declSlotsExt`), but each after the declarations it applies, so that native
-initialization computes a value before the values that read it, as declaring each declaration before
-its use does without postponement. A declaration takes the earliest position of itself and of the
-declarations that apply it: what a value reads is placed just before it, rather than the value after
-it, which keeps the observable initializer actions in declaration order. On a cycle of applications
-(recursive functions), the first declaration left is placed.
+The declarations `names`, in compile order, in the order in which to emit them. Emitting a value
+computes it, and emitting a named initialized value runs its initializer, so each must come after what
+it uses (`emitDeps`), as `LCNF.toposort` orders the declarations of a compile. The graph of these uses
+is condensed into its strongly connected components, so that recursive functions form one, and the
+components are emitted in topological order. The next is the one, among those whose dependencies are
+emitted, with the earliest key: the earliest declaration position (`declSlotsExt`) of the component
+itself and of the components that use it, transitively. So what a value or an initializer uses comes
+just before it, and no later initializer passes an earlier one: before an initializer is emitted, every
+component emitted has a key no later than the initializer's.
 -/
 def declarationOrder (env : Environment) (names : Array Name) : Array Name := Id.run do
+  let dedup (xs : Array Nat) : Array Nat :=
+    (xs.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (a, s) x =>
+      if s.contains x then (a, s) else (a.push x, s.insert x)).1
   let (names, _) := names.foldl (init := (#[], ({} : NameSet))) fun (a, s) n =>
     if s.contains n then (a, s) else (a.push n, s.insert n)
-  let n := names.size
   let idx : Std.HashMap Name Nat := names.zipIdx.foldl (fun m (nm, i) => m.insert nm i) {}
   let impure := impureExt.getState env
-  let deps : Array (Array Nat) := names.zipIdx.map fun (nm, i) =>
-    match impure.find? nm with
-    | some d =>
-      let js := (impureRefs d).filterMap fun r => (idx[r]?).filter (· != i)
-      (js.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (a, s) j =>
-        if s.contains j then (a, s) else (a.push j, s.insert j)).1
-    | none => #[]
+  let succ : Array (Array Nat) := names.zipIdx.map fun (nm, i) =>
+    dedup <| (emitDeps env nm (impure.find? nm)).filterMap fun r => (idx[r]?).filter (· != i)
   let slot : Array Nat := names.map fun nm => (getDeclSlot? env nm).getD 0
-  -- the earliest position of a declaration and of those that apply it, transitively
-  let mut key := slot
-  let mut changed := true
-  while changed do
-    changed := false
-    for i in [0:n] do
-      for j in deps[i]! do
-        if key[i]! < key[j]! then
-          key := key.set! j key[i]!
-          changed := true
-  let pos := key
-  let mut users : Array (Array Nat) := Array.replicate n #[]
-  let mut pending : Array Nat := Array.replicate n 0
-  for i in [0:n] do
-    for j in deps[i]! do
-      users := users.modify j (·.push i)
-      pending := pending.modify i (· + 1)
+  -- dependencies before their users
+  let comps := stronglyConnectedComponents succ
+  let m := comps.size
+  let mut compOfAcc : Array Nat := Array.replicate names.size 0
+  for c in [0:m] do
+    for v in comps[c]! do
+      compOfAcc := compOfAcc.set! v c
+  let compOf := compOfAcc
+  let cdeps : Array (Array Nat) := comps.zipIdx.map fun (vs, c) =>
+    dedup <| (vs.flatMap (succ[·]!)).filterMap fun w => if compOf[w]! == c then none else some compOf[w]!
+  let ownSlot : Array Nat := comps.map fun vs => vs.foldl (fun k v => min k slot[v]!) slot[vs[0]!]!
+  let firstIdx : Array Nat := comps.map fun vs => vs.foldl min vs[0]!
+  -- each user comes after its dependencies in `comps`, so this pass sees the users of a component
+  -- before the component
+  let mut keyAcc := ownSlot
+  for c' in [0:m] do
+    let c := m - 1 - c'
+    for d in cdeps[c]! do
+      if keyAcc[c]! < keyAcc[d]! then
+        keyAcc := keyAcc.set! d keyAcc[c]!
+  let key := keyAcc
+  let mut users : Array (Array Nat) := Array.replicate m #[]
+  for c in [0:m] do
+    for d in cdeps[c]! do
+      users := users.modify d (·.push c)
+  let mut pending : Array Nat := cdeps.map (·.size)
   let before (a b : Nat) : Bool :=
-    pos[a]! < pos[b]! || pos[a]! == pos[b]! && (slot[a]! < slot[b]! || slot[a]! == slot[b]! && a < b)
-  let mut done := Array.replicate n false
+    key[a]! < key[b]! || key[a]! == key[b]! &&
+      (ownSlot[a]! < ownSlot[b]! || ownSlot[a]! == ownSlot[b]! && firstIdx[a]! < firstIdx[b]!)
+  let mut ready : Array Nat := (Array.range m).filter (pending[·]! == 0)
   let mut out : Array Name := #[]
-  for _ in [0:n] do
-    -- the ready declaration that comes first, else, on a cycle, the first one left
-    let mut best? : Option Nat := none
-    let mut bestReady := false
-    for i in [0:n] do
-      if done[i]! then continue
-      let ready := pending[i]! == 0
-      let better := match best? with
-        | none => true
-        | some b => ready && !bestReady || ready == bestReady && before i b
-      if better then
-        best? := some i
-        bestReady := ready
-    let some b := best? | break
-    done := done.set! b true
-    out := out.push names[b]!
-    for u in users[b]! do
+  while !ready.isEmpty do
+    let mut best := 0
+    for i in [1:ready.size] do
+      if before ready[i]! ready[best]! then
+        best := i
+    let c := ready[best]!
+    ready := (ready.set! best ready.back!).pop
+    let members := comps[c]!.qsort fun a b => slot[a]! < slot[b]! || slot[a]! == slot[b]! && a < b
+    out := out ++ members.map (names[·]!)
+    for u in users[c]! do
       pending := pending.modify u (· - 1)
+      if pending[u]! == 0 then
+        ready := ready.push u
   return out
 
 /--
