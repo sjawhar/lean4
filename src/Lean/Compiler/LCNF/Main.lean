@@ -189,12 +189,16 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
 
   -- Now that we have done all input checks, check for postponement
   if (← getEnv).header.isModule && (← compiler.postponeCompile.getM) then
-    modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options := (← getOptions).erase inCompileOption })
+    let options := ((← getOptions).erase inCompileOption).erase compileForComputabilityOption
+    modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options })
     -- meta defs are compiled locally so they are available for execution/compilation without
     -- importing `.ir` but still marked for `leanir` compilation so that we do not have to persist
-    -- module-local compilation information between the two processes
-    if decls.any (isMarkedMeta (← getEnv) ·.name) then
-      -- avoid re-compiling the meta defs in this process; the entry for `leanir` is not affected
+    -- module-local compilation information between the two processes. So are the declarations of a
+    -- `noncomputable section` (`compileForComputabilityOption`): a failure must mark them
+    -- noncomputable now, as without postponement, not fail `leanir` later.
+    if decls.any (isMarkedMeta (← getEnv) ·.name) ||
+        (← getOptions).getBool compileForComputabilityOption then
+      -- avoid re-compiling them in this process; the entry for `leanir` is not affected
       modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.foldl (·.erase ·.name) s)
     else
       trace[Compiler] "postponing compilation of {decls.map (·.name)}"

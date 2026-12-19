@@ -948,6 +948,14 @@ def runCompileDecls (declNames : Array Name) (baseOpts : Options) : CoreM Unit :
 private def compileDeclsImpl (declNames : Array Name) : CoreM Unit :=
   runCompileDecls declNames {}
 
+/--
+The option `compileDecls` sets for a compile whose failure marks the declarations noncomputable
+(`logErrors := false`, as in a `noncomputable section`): the compiler compiles them in this process
+also where it postpones code generation (`compiler.postponeCompile`), so that the failure is known
+now, and still leaves them to `leanir`.
+-/
+def compileForComputabilityOption : Name := `_compileForComputability
+
 -- `ref?` is used for error reporting if available
 def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
   let env ← getEnv
@@ -978,7 +986,8 @@ where doCompile := do
   withoutExporting do
     let state ← Core.saveState
     try
-      compileDeclsImpl decls
+      withOptions (if logErrors then id else (·.setBool compileForComputabilityOption true)) do
+        compileDeclsImpl decls
     catch e =>
       state.restore
       for decl in decls do
