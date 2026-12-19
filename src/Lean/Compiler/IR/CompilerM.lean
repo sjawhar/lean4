@@ -83,8 +83,8 @@ private abbrev findAtSorted? (decls : Array Decl) (declName : Name) : Option Dec
 /--
 Whether this module postponed the code generation of a declaration to `leanir`
 (`compiler.postponeCompile`); the compiler sets it. Such a module writes no `.ir`, so it keeps the IR it
-generated during elaboration in its private `.olean` part, where `leanir` checks that it generates the
-same.
+generated during elaboration in its private `.olean` part, which `leanir` emits as it is
+(`LCNF.elabCodegenExt`).
 -/
 builtin_initialize postponedCodegenExt : EnvExtension Bool ←
   registerEnvExtension (pure false) (asyncMode := .sync)

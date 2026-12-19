@@ -11,8 +11,8 @@ import all Lean.Util.Path
 import all Lean.Environment
 import Lean.Compiler.Options
 import Lean.Compiler.IR.CompilerM
-import Lean.Compiler.IR.Format
-import Lean.Compiler.MetaAttr
+import Lean.Compiler.ClosedTermCache
+import Lean.Compiler.LCNF.SimpleGroundExpr
 import Lean.Compiler.ModPkgExt
 
 import all Lean.Compiler.CSimpAttr
@@ -122,14 +122,36 @@ public def main (args : List String) : IO UInt32 := do
   let env := decls.foldl (fun env decl => impureSigExt.addEntry env decl) env
   let env := decls.foldl (fun env decl => setDeclPublic env decl.name) env
 
-  -- Fill `declMapExt` with functions compiled already in `lean` so the set of "local" decls is
-  -- unchanged and also for calculation of `extraConstNames` above
-  -- TODO: we do manually-added externs only as others need more state sync around ground exprs etc
+  -- The code the module generated during elaboration (`elabCodegenExt`) is emitted as it is and not
+  -- compiled again: each declaration is compiled once, at its declaration, as without postponement
+  let elabEntries := (elabCodegenExt.toEnvExtension.getState env).importedEntries[modIdx]!
+  let (env, elabNames) := elabEntries.foldl (init := (env, ({} : NameSet))) fun (env, names) e =>
+    match e with
+    | .decl d isPublic transparent ground? =>
+      let env := recordFinalImpureDecl (saveImpureDeclCore env d) d.name
+      let env := if isPublic then setDeclPublic env d.name else env
+      let env := transparent.foldl (fun env p => setDeclTransparent env p d.name) env
+      let env := match ground? with
+        | some g => addSimpleGroundDecl env d.name g
+        | none => env
+      (env, names.insert d.name)
+    | .closedTerm e n => (cacheClosedTermName env e n, names)
+    | .extSig sig => (extraImpureSigsExt.modifyState env (·.insert sig.name sig), names)
+  -- and its LCNF base and mono code, which compiling the other declarations reads as local
+  let env := (baseExt.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
+    (fun env d => if elabNames.contains d.name then saveBaseDeclCore env d else env) env
+  let env := (monoExt.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
+    (fun env d => if elabNames.contains d.name then saveMonoDeclCore env d else env) env
+  let elabOrderLen := (declOrderExt.getState env).1.length
+
+  -- Fill `declMapExt` with the IR compiled already in `lean`, for `.ir` and for `extraConstNames`
+  -- above: the module's `[extern]`s, and all of it where the module kept its IR (`elabCodegenExt`)
   let is := Lean.IR.declMapExt.toEnvExtension.getState env
   let unbox : Name → Name
     | .str f "_boxed" => f
     | f => f
-  let newState :=  is.importedEntries[modIdx]!.foldl (fun (decls, m) d => if isExtern env (unbox d.name) then (d::decls, m.insert d.name d) else (decls, m)) is.state
+  let keepAll := !elabNames.isEmpty
+  let newState :=  is.importedEntries[modIdx]!.foldl (fun (decls, m) d => if keepAll || isExtern env (unbox d.name) then (d::decls, m.insert d.name d) else (decls, m)) is.state
   let env := Lean.IR.declMapExt.toEnvExtension.setState (asyncMode := .sync) env { is with state := newState }
 
   let some mod := env.header.moduleData[modIdx]? | unreachable!
@@ -139,6 +161,7 @@ public def main (args : List String) : IO UInt32 := do
   let res? ← EIO.toBaseIO <| Core.CoreM.run (ctx := { fileName := irFile, fileMap := default, options := opts })
       (s := { env }) try
     let decls := postponedCompileDeclsExt.getModuleEntries env modIdx
+      |>.filter fun e => !e.declNames.any elabNames.contains
     -- Load postponed decls and iterate over them, removing each entry to avoid infinite recursion.
     -- NOTE: `decls` is in the original order of declarations so initializing and managing the
     -- extension would not be necessary for that, we could just leave it empty. However, there are
@@ -168,35 +191,13 @@ public def main (args : List String) : IO UInt32 := do
   if s.messages.hasErrors then
    return 1
 
-  -- Every non-`meta` declaration whose code the module generated during elaboration
-  -- (`compiler.compileDuringElab`, a `noncomputable section`, or for good by an evaluation), its
-  -- auxiliaries and specializations included, is in its private `.olean` part with that code
-  -- (`IR.postponedCodegenExt`): importers were compiled against it and the elaboration ran it, so the
-  -- code generated here must be the same. The module's real externs are copied above. `meta` code
-  -- runs in the elaborator from the module's `.olean` and is compiled there against its imports' full
-  -- IR (`meta import`), here against their signatures, so the two compiles of a `meta` declaration
-  -- may differ in form, not in meaning.
-  let generated := Lean.IR.declMapExt.getState env
-  let sigOf (d : Lean.IR.Decl) : Std.Format :=
-    Lean.IR.formatParams d.params ++ " : " ++ format d.resultType
-  let mut mismatched := false
-  for e in is.importedEntries[modIdx]! do
-    if isExtern env (unbox e.name) || isDeclMeta env e.name then continue
-    let detail? : Option String := match generated.find? e.name with
-      | none => some "`leanir` generates no code for it"
-      | some d =>
-        if toString d == toString e then none
-        else if toString (sigOf d) != toString (sigOf e) then
-          some s!"its signature is `{sigOf e}` during elaboration, `{sigOf d}` here"
-        else some "its signature is the same, its code is not"
-    let some detail := detail? | continue
-    mismatched := true
-    IO.eprintln s!"error: the code `leanir` generates for `{e.name}` (module `{modName}`) differs from \
-      the code generated during elaboration, which importers were compiled against and the elaboration \
-      ran: {detail}. Something that changes its code was added after its first compile, such as a \
-      `@[csimp]` theorem or an `attribute [inline]`, `[specialize]` or `[implemented_by]` on it or on \
-      what it calls; declare that before the first use of its code, or leave this module unsplit"
-  if mismatched then
+  -- The code emitted as it is was not compiled again (`elabCodegenExt`)
+  let order := (declOrderExt.getState env).1
+  let again := (order.take (order.length - elabOrderLen)).filter elabNames.contains
+  unless again.isEmpty do
+    for n in again.eraseDups do
+      IO.eprintln s!"error: `leanir` compiled `{n}` (module `{modName}`) again, which the module \
+        compiled during elaboration"
     return 1
 
   -- Save, basing `.ir` on top of `.ir.sig`

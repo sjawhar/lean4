@@ -16,6 +16,8 @@ import Lean.Compiler.LCNF.SplitSCC
 import Lean.Compiler.LCNF.Simp.ConstantFold
 import Lean.Util.UsedByChecks
 import Lean.OriginalConstKind
+import Lean.Compiler.ClosedTermCache
+public import Lean.Compiler.LCNF.SimpleGroundExpr
 public import Lean.Compiler.IR.Basic
 public import Lean.Compiler.LCNF.CompilerM
 
@@ -116,6 +118,65 @@ builtin_initialize postponedCompileDeclsExt : SimplePersistentEnvExtension Postp
         let declNames := e.declNames.filter (!isPrivateName ·)
         if declNames.isEmpty then none else some { declNames, options := {} : PostponedCompileDecls }
       { exported := pub, server := pub, «private» := es.toArray }
+  }
+
+/-- Code generation state of a module that `elabCodegenExt` keeps for `leanir`. -/
+inductive ElabCodegenEntry where
+  /-- A declaration's impure code, in the order the compiler finished them, with whether it is public,
+  the phases whose body it exports (`isDeclTransparent`) and its simple ground value. -/
+  | decl (decl : Decl .impure) (isPublic : Bool) (transparent : Array Phase)
+      (ground? : Option SimpleGroundExpr)
+  /-- A closed term the compiler extracted (`cacheClosedTermName`). -/
+  | closedTerm (e : Expr) (declName : Name)
+  /-- The signature of another module's declaration that this code calls. -/
+  | extSig (sig : Signature .impure)
+  deriving Inhabited
+
+/-- The names of the declarations that `decl`'s code calls. -/
+private def impureCallees (decl : Decl .impure) : Array Name :=
+  let go : StateM (Array Name) Unit := decl.value.forCodeM (·.forM fun c => do
+    if let .let d _ := c then
+      match d.value with
+      | .const n .. | .fap n .. | .pap n .. => modify (·.push n)
+      | _ => pure ())
+  (Id.run (go.run #[])).2
+
+/--
+The code that a module whose code generation it postponed (`IR.postponedCodegenExt`) generated during
+elaboration, in its private `.olean` part, next to that code's IR (`IR.declMapExt`) and LCNF base and
+mono code (`baseExt`, `monoExt`). `leanir` emits it as it is and compiles only the other
+declarations, so each declaration is compiled once, at its declaration, as without postponement, and
+the `.olean`, the `.ir` and the C file have the same code.
+-/
+builtin_initialize elabCodegenExt : PersistentEnvExtension ElabCodegenEntry Unit Unit ←
+  registerPersistentEnvExtension {
+    mkInitial := pure ()
+    addImportedFn := fun _ => pure ()
+    addEntryFn := fun s _ => s
+    exportEntriesFnEx := fun env _ => Id.run do
+      unless env.header.isModule && IR.postponedCodegenExt.getState env do
+        return .uniform #[]
+      let impure := impureExt.getState env
+      let mut entries : Array ElabCodegenEntry := #[]
+      let mut seen : NameSet := {}
+      let mut callees : Array Name := #[]
+      for n in (declOrderExt.getState env).1.reverse do
+        if seen.contains n then continue
+        seen := seen.insert n
+        let some d := impure.find? n | continue
+        let transparent := #[Phase.base, .mono, .impure].filter (isDeclTransparent env · n)
+        entries := entries.push (.decl d (isDeclPublic env n) transparent (getSimpleGroundExpr env n))
+        callees := callees ++ impureCallees d
+      for c in callees do
+        if seen.contains c then continue
+        seen := seen.insert c
+        if let some sig := getSigCore? env impureSigExt c then
+          entries := entries.push (.extSig sig)
+      let closed := closedTermCacheExt.getState env
+      for e in closed.revExprs.reverse do
+        if let some n := closed.map.find? e then
+          entries := entries.push (.closedTerm e n)
+      return { exported := #[], server := #[], «private» := entries }
   }
 
 def resumeCompilation (declName : Name) (baseOpts : Options) : CoreM Unit := do
@@ -240,18 +301,17 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
     let options := ((← getOptions).erase inCompileOption).erase compileForComputabilityOption
     modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options })
     -- meta defs are compiled locally so they are available for execution/compilation without
-    -- importing `.ir` but still marked for `leanir` compilation so that we do not have to persist
-    -- module-local compilation information between the two processes. So are the declarations of a
-    -- `noncomputable section` (`compileForComputabilityOption`): a failure must mark them
-    -- noncomputable now, as without postponement, not fail `leanir` later.
+    -- importing `.ir`; `leanir` emits this code (`elabCodegenExt`) instead of compiling it again. So
+    -- are the declarations of a `noncomputable section` (`compileForComputabilityOption`): a failure
+    -- must mark them noncomputable now, as without postponement, not fail `leanir` later.
     if decls.any (isMarkedMeta (← getEnv) ·.name) ||
         (← getOptions).getBool compileForComputabilityOption then
       -- avoid re-compiling them in this process; the entry for `leanir` is not affected
       modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.foldl (·.erase ·.name) s)
     else if (← compiler.compileDuringElab.getM) && !(← hasCalleeWithoutCode decls) then
       -- So that the `.olean` holds the compiler data importers use during their elaboration, as
-      -- without postponement; `leanir` still generates the code, from the same entry. A compile
-      -- that fails leaves the declarations to `leanir` alone.
+      -- without postponement; `leanir` emits this code (`elabCodegenExt`). A compile that fails
+      -- leaves the declarations to `leanir`.
       let env ← getEnv
       modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.foldl (·.erase ·.name) s)
       try

@@ -164,8 +164,17 @@ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
 def getLocalImpureDecls : CoreM (Array Name) := do
   return impureExt.getState (← getEnv) |>.toArray |>.map (·.fst)
 
+/--
+Impure signatures of other modules' declarations that `leanir` emits calls to without finding them in its
+imports' `.ir.sig`: code generated during elaboration against a `meta import`'s full IR may call that
+module's non-public declarations. `leanir` fills it from `elabCodegenExt`.
+-/
+builtin_initialize extraImpureSigsExt : EnvExtension (NameMap (Signature .impure)) ←
+  registerEnvExtension (pure {}) (asyncMode := .sync)
+
 def getImpureSignature? (declName : Name) : CoreM (Option (Signature .impure)) := do
-  return getSigCore? (← getEnv) impureSigExt declName
+  let env ← getEnv
+  return getSigCore? env impureSigExt declName <|> (extraImpureSigsExt.getState env).find? declName
 
 def saveBaseDeclCore (env : Environment) (decl : Decl .pure) : Environment :=
   baseExt.addEntry env decl

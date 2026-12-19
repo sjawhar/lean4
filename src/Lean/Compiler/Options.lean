@@ -50,8 +50,8 @@ register_builtin_option compiler.compileDuringElab : Bool := {
   defValue := false
   descr := "Internal. Under `compiler.postponeCompile`, also generate code during elaboration where \
     the callees' code is available, so that the module's `.olean` holds the compiler data that \
-    importers use during their elaboration; `leanir` still generates the module's code. Lake sets it \
-    where splitting a module postpones code generation."
+    importers use during their elaboration; `leanir` emits that code as it is and generates the \
+    rest. Lake sets it where splitting a module postpones code generation."
 }
 
 register_builtin_option compiler.inLeanIR : Bool := {
