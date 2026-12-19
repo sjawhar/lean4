@@ -677,6 +677,18 @@ md_t36_plain_ctl_s0() {
 md_t36_plain_ctl_s1() { md_t36_private_unread_s1; }
 md_t36_plain_ctl_c_check() { md_decision P; md_kept P; }
 
+# T40: M, which P loads for its IR only, changes the value of `m`, which K's `k` computes and P runs at elaboration
+# (`#eval k`, through its `meta import` of K): P's output changes, so P compiles. M has no row with data in P's record,
+# so only its whole pin (a row without data, `UsageSidecar.pins`) catches it.
+md_t40_files() {
+  md_package T.P; printf 'module\npublic def m : Nat := %s\n' "$1" > T/M.lean
+  printf 'module\nimport T.M\npublic def k : Nat := m\n' > T/K.lean
+  printf 'module\npublic import T.K\npublic meta import T.K\n#eval k\npublic def p : Nat := 0\n' > T/P.lean
+}
+md_t40_ir_only_edit_s0() { md_t40_files 1; }
+md_t40_ir_only_edit_s1() { printf 'module\npublic def m : Nat := 2\n' > T/M.lean; }
+md_t40_ir_only_edit_c_check() { md_decision P; md_built P; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -684,4 +696,4 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
   md_t34_exported_contains md_t35_sorry_dep md_t36_private_unread md_t37_turns_public md_t38_import_all
-  md_t39_new_path md_t36_plain_ctl md_t1_public:cache"
+  md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t1_public:cache"
