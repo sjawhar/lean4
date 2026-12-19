@@ -30,8 +30,9 @@ fetch, Lake's error about the fetched bytes, or a cache entry that holds the wri
 tried again in new directories, at most ATTEMPTS times (LAZY_ATTEMPTS in the lazy fetch, whose window is shorter); a
 race that is never won fails as inconclusive.
 
-Beside the races: an intact run, a corrupt blob in the service's store, a corrupt entry already in the cache (Lake
-repairs it), and a cache that cannot be written (a warning; the build keeps its outputs).
+Beside the races: an intact run, a corrupt blob in the service's store that the bridge passes on unchecked (Lake's own
+digest check must refuse it), a corrupt entry already in the cache (Lake repairs it), and a cache that cannot be written
+(a warning; the build keeps its outputs).
 
 Usage: save_integrity.py WORK FAKE_BRIDGE LAKE
 """
@@ -129,6 +130,12 @@ def requests(case, label, method):
     path = W / case / f"{label}.requests"
     lines = path.read_text().splitlines() if path.exists() else []
     return sum(json.loads(l).get("method") == method for l in lines if l.strip())
+
+
+def answers(case, label, method):
+    path = W / case / f"{label}.requests"
+    lines = path.read_text().splitlines() if path.exists() else []
+    return [row for row in map(json.loads, filter(str.strip, lines)) if row.get("answer") == method]
 
 
 def check_cache(out, cache, problems, bad=None):
@@ -276,15 +283,24 @@ def broken_store():
     blob.unlink()
     blob.write_bytes(good[OLEAN][:37])
     tree, cache = make_tree(case), W / case / "cache"
-    rc, _, _ = lake_build(case, "producer", tree, cache, OLEAN.args, cas=cas, LAKE_REMOTE_EXEC_FALLBACK="fail")
+    # The bridge passes the store's bytes on unchecked, so only Lake's own digest check can refuse them.
+    rc, text, _ = lake_build(case, "producer", tree, cache, OLEAN.args, cas=cas, LAKE_REMOTE_EXEC_FALLBACK="fail",
+                             FAKE_MATERIALIZE_UNCHECKED="1")
     problems = []
     if rc == 0:
         problems.append("the build succeeded although the service's store holds 37 other bytes for P.olean")
+    refused = ("P: integrity error: these build outputs do not have the build service's bytes, "
+               "and they still differ after Lake fetched them again")
+    if refused not in text:
+        problems.append(f"the build did not fail with '{refused}'")
+    fetches = answers(case, "producer", "materialize")
+    if len(fetches) < 2 or any("error" in a or not a["result"]["written"] for a in fetches):
+        problems.append(f"the service did not write its stored bytes in a fetch and a fetch again: {fetches}")
     data = read(tree / OLEAN.path)
     if data is not None and data != good[OLEAN]:
         problems.append(f"the failed build left {describe(OLEAN, data, good[OLEAN][:37])} in P.olean")
     check_cache(OLEAN, cache, problems, good[OLEAN][:37])
-    verdict(case, problems, "an explicit failure, and nothing invalid in the cache")
+    verdict(case, problems, "Lake's integrity error, and nothing invalid in the cache")
 
 
 def corrupt_entry():
