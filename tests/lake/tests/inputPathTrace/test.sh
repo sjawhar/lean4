@@ -245,6 +245,74 @@ path = \"$ext\""
   no_match_text 'Built T.B' produced.out
 }
 
+# One package's traces are the same wherever it sits in the workspace: `dep`, whose targets `file` and `dir` depend on
+# its `input_file` and its `input_dir`, is built as the root, as a path dependency (at `sub/dep`) and as a Git
+# dependency (under `.lake/packages`), and each target's trace has the same hash (`depHash`) in all three. Outputs and
+# traces built in one place (committed to the package's repository, as `srcHash` does, or uploaded to a cache) then
+# hold in the others. Control: the configured path respelled `./r/P.txt` changes the hash, so the comparison sees a
+# change of the path the trace holds.
+placement_dep() {
+  mkdir -p "$1/r"
+  printf hello > "$1/r/P.txt"
+  cat > "$1/lakefile.lean" <<EOF
+import Lake
+open System Lake DSL
+package dep
+input_file res where
+  path := "${2:-r/P.txt}"
+input_dir resDir where
+  path := "r"
+@[default_target]
+target file (pkg) : FilePath := do
+  let out := pkg.buildDir / "file.txt"
+  buildFileAfterDep out (← res.fetch) (text := true) fun p => do
+    createParentDirs out
+    IO.FS.writeFile out (← IO.FS.readFile p)
+@[default_target]
+target dir (pkg) : FilePath := do
+  let out := pkg.buildDir / "dir.txt"
+  buildFileAfterDep out (← resDir.fetch) (text := true) fun ps => do
+    createParentDirs out
+    IO.FS.writeFile out (toString ps.size)
+EOF
+}
+# dep_hash TRACE: the `depHash` of a trace file
+dep_hash() {
+  test -f "$1"
+  grep -oE '"depHash": *"[0-9a-f]+"' "$1" | sed -E 's/.*"([0-9a-f]+)"$/\1/'
+}
+placement_case() {
+  mkdir -p work/placement
+  cd work/placement
+  echo "# SETUP: dep as the root"
+  placement_dep root/dep
+  (cd root/dep && test_run build)
+  echo "# SETUP: dep as a path dependency"
+  placement_dep path/sub/dep
+  printf 'name = "ws"\n\n[[require]]\nname = "dep"\npath = "sub/dep"\n' > path/lakefile.toml
+  (cd path && test_run build dep)
+  echo "# SETUP: dep as a Git dependency"
+  placement_dep git/repo
+  (cd git/repo && init_git)
+  printf 'name = "ws"\n\n[[require]]\nname = "dep"\ngit = "repo"\n' > git/lakefile.toml
+  (cd git && test_run update && test_run build dep)
+  local t root path git
+  for t in file dir; do
+    root=$(dep_hash "root/dep/.lake/build/$t.txt.trace")
+    path=$(dep_hash "path/sub/dep/.lake/build/$t.txt.trace")
+    git=$(dep_hash "git/.lake/packages/dep/.lake/build/$t.txt.trace")
+    echo "# TEST: $t's trace hash: root $root, path dependency $path, Git dependency $git"
+    test_exp -n "$root"
+    test_exp "$path" = "$root"
+    test_exp "$git" = "$root"
+  done
+  echo "# TEST: the configured path respelled ./r/P.txt changes file's trace hash (control)"
+  root=$(dep_hash root/dep/.lake/build/file.txt.trace)
+  placement_dep root/dep ./r/P.txt
+  (cd root/dep && test_run build)
+  test_exp "$(dep_hash root/dep/.lake/build/file.txt.trace)" != "$root"
+}
+
 failed=()
 set +e
 (set -e; dir_case)
@@ -274,6 +342,8 @@ fi
 [ $? = 0 ] || failed+=(missing)
 (set -e; external_case)
 [ $? = 0 ] || failed+=(external)
+(set -e; placement_case)
+[ $? = 0 ] || failed+=(placement)
 set -e
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases: ${failed[*]}"
