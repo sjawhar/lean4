@@ -514,6 +514,12 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock_inherited(uint32_t, b_ob
         << "' through an inherited file descriptor: not supported on Windows").str());
 }
 
+/* Handle.setFdInheritable : UInt32 → (inheritable : Bool) → IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_fd_inheritable(uint32_t fd, uint8_t) {
+    return io_result_mk_error((sstream() << "cannot set whether file descriptor " << fd
+        << " is inherited: not supported on Windows").str());
+}
+
 #else
 
 /* Handle.lock : (@& Handle) → (exclusive : Bool) → IO Unit */
@@ -576,6 +582,15 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock_inherited(uint32_t fd, b
         return io_result_mk_error(decode_io_error(errno, path));
     }
     return io_result_mk_ok(box(1));
+}
+
+/* Handle.setFdInheritable : UInt32 → (inheritable : Bool) → IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_fd_inheritable(uint32_t fd, uint8_t x) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1 || fcntl(fd, F_SETFD, x ? (flags & ~FD_CLOEXEC) : (flags | FD_CLOEXEC)) == -1) {
+        return io_result_mk_error(decode_io_error(errno, nullptr));
+    }
+    return io_result_mk_ok(box(0));
 }
 
 #endif

@@ -12,6 +12,7 @@ public import Lean.CoreM
 import Lean.Util.LakePath
 import Lean.Util.Path
 import Lean.Data.Json
+import Init.Data.String.Search
 
 namespace Lean
 
@@ -203,10 +204,14 @@ def resolveImported (env : Environment) (fileName : String) (inServer : Bool)
       searchPath := (← searchPathRef.get).toArray
       consts := missing
     }
+    -- The descriptor of the build lock that a Lake build passed this compile (`LAKE_BUILD_LOCK_FD`, close-on-exec since
+    -- this process started), passed to `lake collect-axioms` alone, which reads the import artifacts under the lock.
+    let lockFd? := (← IO.getEnv "LAKE_BUILD_LOCK_FD").bind (·.toNat?) |>.filter (· < UInt32.size)
     let out ← IO.Process.output (input? := (toJson req).compress ++ "\n") {
       cmd := (← determineLakePath).toString
       -- This query should neither build nor download anything.
       args := #["collect-axioms", fileName, "--no-build", "--no-cache"]
+      inheritFds := lockFd?.elim #[] (#[·.toUInt32])
     }
     match out.exitCode with
     | 0 => pure ()

@@ -35,11 +35,13 @@ public def compileLeanIR
 : LogIO Unit := do
   createParentDirs irFile
   createParentDirs cFile
+  let (lockEnv, inheritFds) ← buildLockPass
   withBuildSlot do
   proc (lend := true) {
     cmd := leanir.toString
     args := #[setupFile.toString, irFile.toString, cFile.toString]
-    env := #[("LEAN_PATH", leanPath.toString)]
+    env := #[("LEAN_PATH", some leanPath.toString)] ++ lockEnv
+    inheritFds
   }
 
 /--
@@ -111,12 +113,14 @@ public def compileLeanModule
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
+  let (lockEnv, inheritFds) ← buildLockPass
   let run := rawProc (lend := true) {
     args
     cmd := lean.toString
     env := #[
-      ("LEAN_PATH", leanPath.toString)
-    ]
+      ("LEAN_PATH", some leanPath.toString)
+    ] ++ lockEnv
+    inheritFds
   }
   let out ← if takeSlot then withBuildSlot run else run
   logLeanOutput out relLeanFile

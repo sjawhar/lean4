@@ -620,18 +620,20 @@ def finalizeBuild
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
 other's outputs mid-build). The lock is released when `act` finishes, or by the OS when the
-process dies. On Unix-like systems, the processes spawned while it is held inherit it (`spawnProc`,
-which registers it as `buildLockHandle`), so if Lake is killed, the lock is held until they exit
-too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
-A lock belongs to the open file, which inherited descriptors share, so this process releases it by closing its
-descriptor, never by unlocking it: the lock lasts until the last process that inherited it has exited too.
-A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not inherit it. (Windows releases the lock with the process.)
+process dies. On Unix-like systems, its descriptor is close-on-exec, and Lake passes it to the processes that write the
+artifacts of a module (`buildLockPass`): its compile and the bridge of the build service. So if Lake is killed, the lock
+is held until they exit too: the compiler of a killed Lake cannot write into the workspace while another Lake builds
+it. No other process gets it: a process that one of these starts (a solver, a process a command of the source starts)
+holds no lock, also if it outlives them. A lock belongs to the open file, which inherited descriptors share, so this
+process releases it by closing its descriptor, never by unlocking it: the lock lasts until the last process that got it
+has exited too. (Windows releases the lock with the process.)
 
 With `inherited := true`, `act` runs under the lock that this process inherited, if `buildLockFdVar` names an open
 descriptor of this workspace's lock file (`IO.FS.Handle.lockInherited`): the lock an ancestor holds, such as the build
 whose compile runs `lake collect-axioms`, which that build waits for. The lock is then held through that descriptor
-for as long as this process runs, whether or not the ancestor still runs. Otherwise the lock is taken as without
-`inherited`. On Windows, where no descriptor can be borrowed, a process told of an inherited lock fails.
+for as long as this process runs, whether or not the ancestor still runs, and the descriptor is made close-on-exec so
+that no process this one starts holds it. Otherwise the lock is taken as without `inherited`. On Windows, where no
+descriptor can be borrowed, a process told of an inherited lock fails.
 
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
 and each promotion to the build service; `lock := false` disables it for this call.
@@ -647,6 +649,7 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true)
           throw <| IO.userError s!"cannot hold the build lock '{lockFile}' that this process inherited \
             ({buildLockFdVar}={fd}): {e}"
         if locked then
+          IO.FS.Handle.setFdInheritable fd.toUInt32 false
           return ← act
   let h? ← try
     IO.FS.createDirAll ws.root.lakeDir
@@ -659,9 +662,8 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true)
     IO.eprintln s!"waiting for another Lake process building this workspace to finish \
       (lock: {lockFile})"
     h.lock
-  h.setInheritable true
   buildLockHandle.set (some h)
-  -- `h` is closed when this reference, its last, is dropped
+  -- `h`, close-on-exec as every handle, is closed when this reference, its last, is dropped
   try act finally buildLockHandle.set none
 
 /--

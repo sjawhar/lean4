@@ -7,51 +7,46 @@ module
 
 prelude
 public import Lake.Util.Log
-import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
+import Init.System.Platform
 
 namespace Lake
 
-/-- Serializes the spawns of `spawnProc`. -/
-builtin_initialize spawnMutex : Std.Mutex Unit ← Std.Mutex.new ()
-
 /--
-The handle of the workspace build lock this process holds (`Workspace.withBuildLock`), if any: the
-processes Lake spawns while it is held inherit it (see `spawnProc`).
+The handle of the workspace build lock this process holds (`Workspace.withBuildLock`), if any. Like every handle, it
+is close-on-exec: only the processes it is passed to (`buildLockPass`) get it.
 -/
 public builtin_initialize buildLockHandle : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
 
 /--
-The environment variable by which a Lake process that holds a workspace's build lock tells the processes it spawns
-(`spawnProc`) the number of the lock's file descriptor, which they inherit. A Lake run inside such a process (`lake
-collect-axioms`, which `#print axioms` in the compile of a `module` runs) locks the workspace through that descriptor
-if it refers to the workspace's lock file (`Workspace.withBuildLock (inherited := true)`).
+The environment variable by which a Lake process that holds a workspace's build lock tells a process it passes the lock
+to (`buildLockPass`) the number of the lock's descriptor. A compile passes the descriptor on only to the `lake
+collect-axioms` it runs (`Lean.CollectAxioms`), which locks the workspace through it if it refers to the workspace's
+lock file (`Workspace.withBuildLock (inherited := true)`).
 -/
 public def buildLockFdVar : String := "LAKE_BUILD_LOCK_FD"
 
 /--
-Spawns a process. Every process Lake's own code starts is spawned here, one spawn at a time (code
-that a package's configuration runs, such as a custom target, may start processes itself). The
-processes a build spawns inherit the workspace build lock (`buildLockHandle`), so that the compilers
-of a killed Lake keep the workspace locked until they exit, and learn its descriptor's number
-(`buildLockFdVar`). A process that may outlive the build in
-a session of its own (the detached `lake cache push` of the shared remote cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
-with `inheritBuildLock := false`: the lock is made non-inheritable for that spawn only, which no
-other spawn can overlap, and the process is told of no descriptor.
+The environment (`IO.Process.SpawnArgs.env`) and descriptors (`IO.Process.SpawnArgs.inheritFds`) that pass a child the
+workspace build lock this process holds (`buildLockHandle`), if any: the child gets its descriptor and learns its number
+(`buildLockFdVar`), so that it keeps the workspace locked until it exits, also if Lake is killed. Only the processes
+that write the artifacts of a module get it: its compile (whose `lake collect-axioms` then reads the import artifacts
+under the lock) and the bridge that writes the outputs of the build service into the workspace. On Windows, where no
+descriptor can be passed, the child only learns the number, so that a `lake collect-axioms` it runs fails rather than
+wait for this build.
 -/
-public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
-    IO (IO.Process.Child args.toStdioConfig) :=
-  spawnMutex.atomically do
-    let lock? ← buildLockHandle.get
-    let mut env := args.env
-    if !inheritBuildLock then
-      env := env.push (buildLockFdVar, none)
-    else if let some h := lock? then
-      env := env.push (buildLockFdVar, some (toString (← h.fd)))
-    let lock? := if inheritBuildLock then none else lock?
-    if let some h := lock? then h.setInheritable false
-    try IO.Process.spawn { args with env }
-    finally if let some h := lock? then h.setInheritable true
+public def buildLockPass : IO (Array (String × Option String) × Array UInt32) := do
+  let some h ← buildLockHandle.get | return (#[], #[])
+  let fd ← h.fd
+  return (#[(buildLockFdVar, some (toString fd))], if System.Platform.isWindows then #[] else #[fd])
+
+/--
+Spawns a process. Every process Lake's own code starts is spawned here (code that a package's configuration runs, such
+as a custom target, may start processes itself). The process gets no `buildLockFdVar` but the one `args` sets
+(`buildLockPass`).
+-/
+public def spawnProc (args : IO.Process.SpawnArgs) : IO (IO.Process.Child args.toStdioConfig) :=
+  IO.Process.spawn { args with env := #[(buildLockFdVar, none)] ++ args.env }
 
 /--
 Runs a process to completion, as `IO.Process.output` does, spawning it with `spawnProc`: its
