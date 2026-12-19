@@ -89,6 +89,15 @@ check_out_contains "differs from the code generated during elaboration"
 capture_fail lake build PostponeEval.ForGood
 check_out_contains "\`total\`"
 check_out_contains "differs from the code generated during elaboration"
+# Every declaration whose code is generated during elaboration, auxiliaries included, must get the
+# same code from `leanir`: a later `@[csimp]` theorem renames a specialization that `specTotal`'s
+# elaboration-time code calls, and a later `implemented_by` redirects `implTarget`
+capture_fail lake build Errors.LateSpec
+check_out_contains "mapBefore._at_"
+check_out_contains "differs from the code generated during elaboration"
+capture_fail lake build Errors.LateImplBy
+check_out_contains "\`implTarget\`"
+check_out_contains "differs from the code generated during elaboration"
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
