@@ -305,6 +305,8 @@ md_t15_expose_s1() {
 }
 md_t15_expose_c_check() {
   local now=../${PWD##*/}.probe1
+  # which check compiled N2 (the exported-view reads of an `import all` reader, or another)
+  grep -F 'usage cutoff: decision T.N2: ' "$(md_log 1)" || true
   "$LAKE" env lean ProbeE.lean > "$now" 2>&1 || return 1
   md_failed N && md_failed N2 &&
     # E changes, P does not
