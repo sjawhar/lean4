@@ -1,0 +1,16 @@
+name = "split_module"
+defaultTargets = ["SplitMod"]
+
+[[lean_lib]]
+name = "SplitMod"
+
+# Each module is expected to fail; built one at a time by `run_test.sh`.
+[[lean_lib]]
+name = "Errors"
+
+# Generates its code during elaboration, although it re-exports a split module
+[[lean_lib]]
+name = "ReExp"
+
+[lean_lib.leanOptions]
+compiler.postponeCompile = false

@@ -13,6 +13,7 @@ public import Lean.Util.Profiler
 import Lean.Compiler.Options
 import Lean.Compiler.InitAttr  -- for `runInitAttrsForModules` on snapshot load
 import Lean.Linter.PersistentLintLog
+import Lean.OriginalConstKind
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
 import Lean.Util.ModuleUsage
@@ -411,7 +412,18 @@ def runFrontend
       let env ← Linter.recordLints inputCtx.fileMap env commandLints
       let env := usage?.elim env fun (_, _, own, closure, provides, indirect) =>
         ModuleUsage.setLocalDigests env own closure provides indirect
+      let splitPart? ←
+        if let some publicEnv := SplitModule.getPublicEnv? env then
+          pure (some (.private publicEnv))
+        else if env.header.isModule && (← (privateFileOfPublicFile fileName).pathExists) then
+          let privateFile := privateFileOfPublicFile fileName
+          let privateCtx := Parser.mkInputContext (← IO.FS.readFile privateFile) privateFile.toString
+          let (privateHeader, _, _) ← Parser.parseHeader privateCtx
+          pure (some (.public (HeaderSyntax.imports ⟨privateHeader⟩)))
+        else
+          pure none
       writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
+        splitPart?
     return usage?
 
   if let some ileanFileName := ileanFileName? then
