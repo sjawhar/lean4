@@ -540,4 +540,16 @@ private unsafe def compiledCacheKeyUnsafe (ext : Name) : Option (EnvExtensionEnt
 @[implemented_by compiledCacheKeyUnsafe]
 opaque compiledCacheKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
 
+/-- The declaration an exported instance entry belongs to (`Meta.InstanceEntry.globalName?`), for the exported digests'
+own rows: the instance extension is registered without an entry key, and its private-level counterpart is read from
+the module's new entries (`LocalCompiled.insts`). `none` for any other extension. -/
+private unsafe def instanceKeyUnsafe (ext : Name) : Option (EnvExtensionEntry → Option Name) :=
+  if ext == `Lean.Meta.instanceExtension then
+    some fun e => match (unsafeCast e : ScopedEnvExtension.Entry Meta.InstanceEntry) with
+      | .global a | .scoped _ a => a.globalName?
+  else none
+
+@[implemented_by instanceKeyUnsafe]
+opaque instanceKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
+
 end Lean.ModuleUsage
