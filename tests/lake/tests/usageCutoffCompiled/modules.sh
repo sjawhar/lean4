@@ -150,7 +150,18 @@ md_t7_importall_c_check() { md_failed N; }
 # control: the proof of a private theorem N does not read; theorems have no IR, so `.ir.sig` and `.ir` stay the same
 md_t7_ctl_s0() { md_t7_importall_s0; }
 md_t7_ctl_s1() { md_t7_m 3 'Eq.refl 1'; }
-md_t7_ctl_c_check() { md_built M && md_kept N; }
+md_t7_ctl_c_check() { md_built M && { md_kept N || { md_refusal N; false; }; }; }
+
+# md_refusal MOD: what in T.MOD's `.usage` can refuse a keep (`noskip`, `foundAll`, unvouched rows), to show a failed keep
+md_refusal() {
+  md_usage "$1" | python3 -c '
+import json, sys
+u = json.load(sys.stdin)
+unv = "f" * 32
+rows = [k for k, v in u.items() if isinstance(v, list) and unv in json.dumps(v)]
+print("usage of", sys.argv[1], "noskip", u.get("noskip"), "foundAll", u.get("foundAll"), "rows with unvouched digests", rows)
+' "$1" || true
+}
 
 ## T8: `meta import`
 

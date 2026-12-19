@@ -1467,6 +1467,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.Compiler.LCNF.Specialize.specCacheExt,
     `Lean.ModuleUsage.exportedTables, `Lean.ModuleUsage.exportedReads, `Lean.ModuleUsage.exportedEntriesOf,
     `Lean.ModuleUsage.ExportedCompiled.ofEnv, `Lean.ModuleUsage.exportedNodes, `Lean.ModuleUsage.collectExports,
+    `Lean.ModuleUsage.exportedSpecKeys,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
   (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
       (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [

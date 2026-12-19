@@ -1004,33 +1004,29 @@ private def ExportedCompiled.ofEnv (env : Environment) : ExportedCompiled where
   sigs := (exportedEntriesOf Compiler.LCNF.impureSigExt env).foldl (fun m d => m.insert d.name d) {}
   ir := (exportedEntriesOf IR.declMapExt env).foldl (fun m d => m.insert d.name d) {}
 
-/-- Each name's entries in the own tables (`digestedOwnTables`, compiled-code tables included) at the exported level,
-as (extension, digest of the name's entries), and the digest of the whole exported entries of each own table that
-names no declaration per entry (no `entryKey?`, no `ownTableKey?`), which every node's digest then takes. -/
-private def exportedOwnRows (exports : Array ExtExport) :
-    Std.HashMap Name (Array (Name × Digest)) × Array (Name × Digest) := Id.run do
+/-- Each name's entries in the own tables (`digestedOwnTables`) at the exported level, as (extension, digest of the
+name's entries): an entry's declaration from its registration's `entryKey?`, `ownTableKey?` or, for a compiled-cache
+table, `compiledCacheKey?`. The LCNF and IR declarations are read per name instead (`ExportedCompiled`), and an own
+table naming no declaration (the module's package) is in every node's digest already. -/
+private def exportedOwnRows (exports : Array ExtExport) : Std.HashMap Name (Array (Name × Digest)) := Id.run do
   let mut values : Array NonScalar := #[]
   let mut keyed : Array (Name × Name × Nat) := #[]
-  let mut whole : Array (Name × Nat) := #[]
   for x in exports do
     let ext := x.ext
     unless digestedOwnTables.contains ext.name do continue
+    if compiledCodeTables.contains ext.name && !compiledCacheTables.contains ext.name then continue
     let entries := x.entries.exported
     if entries.isEmpty then continue
-    match (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name with
-    | some key =>
-      let (indices, groups) := keyedGroups entries key
-      for (n, i) in indices do
-        keyed := keyed.push (n, ext.name, values.size)
-        values := values.push (keyedEntriesValue groups[i]!)
-    | none =>
-      whole := whole.push (ext.name, values.size)
-      values := values.push (nonScalar entries)
+    let some key := (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name <|>
+      compiledCacheKey? ext.name | continue
+    let (indices, groups) := keyedGroups entries key
+    for (n, i) in indices do
+      keyed := keyed.push (n, ext.name, values.size)
+      values := values.push (keyedEntriesValue groups[i]!)
   let digests := objDigests values
   let digestAt (i : Nat) : Digest := digests[i]!.getD unvouchedDigest
-  let rows := keyed.foldl (init := {}) fun (m : Std.HashMap Name (Array (Name × Digest))) (n, e, i) =>
+  return keyed.foldl (init := {}) fun (m : Std.HashMap Name (Array (Name × Digest))) (n, e, i) =>
     m.alter n fun o => some ((o.getD #[]).push (e, digestAt i))
-  return (rows, whole.map fun (e, i) => (e, digestAt i))
 
 /-- The exported compiled interface of `x`: its exported LCNF declarations, impure signature and IR declaration (which
 give the names they mention), its entries in the own tables at the exported level, and its meta mark. -/
@@ -1046,12 +1042,12 @@ private def exportedCompiledEnc (env : Environment) (ec : ExportedCompiled)
 /-- A `module` file's nodes at the exported level, as `ownNodes` at the private level: its exported kernel constants
 (`consts`), and each compiled name of that level that folds into none of them (`extra`, and the names of its exported
 compiled and own-table entries), with every compiled name folded into its owner. A node's local digest covers its
-exported kernel data, the axioms its module exports for it, the exported compiled interface of its name and of each name
-folded into it (`exportedCompiledEnc`), and the own tables that name no declaration (`whole`). Its refs are the names
+exported kernel data, the axioms its module exports for it, and the exported compiled interface of its name and of each
+name folded into it (`exportedCompiledEnc`). Its refs are the names
 its exported kernel data and compiled entries mention, each mapped to its node, in its module's exported digests
 (`tables`) or here. -/
 private def exportedNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name))
-    (ec : ExportedCompiled) (rows : Std.HashMap Name (Array (Name × Digest))) (whole : Array (Name × Digest))
+    (ec : ExportedCompiled) (rows : Std.HashMap Name (Array (Name × Digest)))
     (extra : Array Name) (tables : Array (Array (Name × Digest))) : Array Node := Id.run do
   let axioms := (storedExportedAxioms? env).getD #[]
   let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
@@ -1079,7 +1075,7 @@ private def exportedNodes (env : Environment) (consts : Array (Name × ConstantI
     let k? := kernel[n]?
     let axs? := (axioms.binSearch (n, #[]) (Name.quickLt ·.1 ·.1)).map (·.2)
     let e := ({} : Enc).opt pkg Enc.str |>.opt k? (fun e (ci, _) => e.digest (localHash ci))
-      |>.opt axs? (·.array · Enc.name) |>.array whole fun e (x, d) => e.name x |>.digest d
+      |>.opt axs? (·.array · Enc.name)
     let mut c : CEnc := { e }
     c := exportedCompiledEnc env ec rows n c
     let fs := (folded.getD n #[]).filter (· != n) |>.qsort Name.quickLt
@@ -1113,8 +1109,8 @@ private def exportedLocal (env : Environment) (exports : Array ExtExport) : Expo
   let consts := exportedConsts env
   let provides := exportedProvides env consts
   let tables := exportedTables env
-  let (rows, whole) := exportedOwnRows exports
-  let nodes := exportedNodes env consts (ExportedCompiled.ofEnv env) rows whole provides.2 tables
+  let rows := exportedOwnRows exports
+  let nodes := exportedNodes env consts (ExportedCompiled.ofEnv env) rows provides.2 tables
   let digestOf := exportedDigestOf env tables
   let own := computeWith nodes digestOf
   let reads := ownReadDigestsAt env exports .exported (own.foldl (·.insert ·.1) {})
@@ -1496,6 +1492,12 @@ def specProviders (keys : Array Digest) (modules : Array (Name × Array (Digest 
 importers' `specLookups` are checked against. -/
 private def ownSpecKeys (env : Environment) : Array (Digest × Name) :=
   (specKeysOf (specCacheEntries env none)).qsort (·.1.lt ·.1)
+
+/-- The specialization-cache keys a `module` file's exported level gives its importers there, as `ownSpecKeys`: from the
+entries the cache exports at that level. -/
+private def exportedSpecKeys (env : Environment) : Array (Digest × Name) :=
+  let entries := (exportedEntriesOf Compiler.LCNF.Specialize.specCacheExt env).map fun e => (e.key, e.declName)
+  (specKeysOf entries).qsort (·.1.lt ·.1)
 
 /-- For each key the current module looked up in the specialization cache (`lookups`), deduplicated and sorted,
 its providers among the imported modules with digests at the level the module loaded them (`specProviders`); Lake
@@ -1976,7 +1978,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") pr.1 nameJsonInto).push ',') pr.2
       nameJsonInto |>.push ']'
     out := digestJsonInto (out ++ ",\"providesDigest\":") (providesDigestOf pr indirect)
-    out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
+    out := arrayJsonInto (out ++ ",\"specKeys\":") (exportedSpecKeys env) fun acc (d, n) =>
       (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
     out := (tableRecordJsonInto (out ++ ",\"table\":") r).push '}'
   out := arrayJsonInto (out ++ ",\"extDecls\":") ownExt.extDecls twoNameDigestJsonInto
