@@ -1,7 +1,7 @@
 # Work on a copy as the test edits its sources.
 rm -rf produced.work .lake
 mkdir produced.work
-cp -r lakefile.toml lean-toolchain SplitMod Errors produced.work/
+cp -r lakefile.toml lean-toolchain SplitMod Errors ReExp.lean produced.work/
 chmod -R u+w produced.work
 cd produced.work
 
@@ -42,6 +42,11 @@ LEAN_ABORT_ON_PANIC=1 lake build SplitMod.CodegenUse SplitMod.CodegenUse2
 test -s .lake/build/ir/SplitMod/CodegenUse2.c
 # A deferred theorem with a `let` in its statement
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LetStmt
+# A re-exporter that generates its code during elaboration (`ReExp`, `public import` and `import all`
+# of a split module) passes the split module on to its plain importers, which must postpone their
+# code generation.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.ReExpUse
+test -s .lake/build/ir/SplitMod/ReExpUse.c
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
