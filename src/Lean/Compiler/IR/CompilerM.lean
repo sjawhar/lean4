@@ -126,7 +126,7 @@ body and info (see `declMapExt`). This lets importing modules propagate `sorry` 
 compiled code without loading the full IR.
 -/
 builtin_initialize sorryDepExt : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addImportedFn := fun _ => {}
     addEntryFn    := fun s (f, g) => s.insert f g
     exportEntriesFnEx? := some fun env _ entries =>
