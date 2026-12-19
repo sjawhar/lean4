@@ -1978,8 +1978,9 @@ def UsageSidecar.coversClosure (usage : UsageSidecar) (importArts : NameMap Impo
     return true
 
 /--
-Whether the closure a module's compile loaded (`UsageSidecar.closureFlat`) is the one a compile now loads, with the
-same compiler tables, for a closure that holds a `module` file: there, a module's own compile closure is not what its
+The first way, as a compile reason, in which the closure a module's compile loaded (`UsageSidecar.closureFlat`) is not
+the one a compile now loads with the same compiler tables, for a closure that holds a `module` file (`none` if it is
+that one): there, a module's own compile closure is not what its
 importers load (an importer loads a `module` file's exported level, and only its public imports'), so the recursive
 check (`closureHash`, `closureEdgesCurrent`) does not compose. Each workspace module the compile loaded with digests
 must still be in the closure (`importArts`), at the level the compile loaded it (`ImportView.of`), with a binding
@@ -1990,25 +1991,31 @@ its resolver (`Lean.ModuleUsage.importedTableDigest`), and its module's own chec
 record's names are among the ones it used. A closure module without a row (loaded without data, for its IR only) is
 pinned whole (`UsageSidecar.pins`). A record with no row at all describes nothing, and fails.
 -/
-def UsageSidecar.flatClosureCurrent (usage : UsageSidecar) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) : JobM Bool := do
-  if usage.closureFlat.isEmpty then return false
+def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHashes)
+    (importArts : NameMap ImportArtifacts) : JobM (Option String) := do
+  if usage.closureFlat.isEmpty then return some "its record has no closure rows"
   let (view, bound) ← boundKeyed hashes importArts
   let entries : NameMap ClosureEntry := view.entries.foldl (init := {}) fun m e => m.insert e.name e
   let snap ← usageFactsSnapshot
   for row in usage.closureFlat do
     let some e := entries.find? row.module
-      | if ← closureFindable snap row.module then return false else continue
+      | if ← closureFindable snap row.module then return some s!"{row.module} left the closure" else continue
     match ImportView.of e.arts with
     | .plain => pure ()
-    | .exported => if row.importAll then return false
-    | .private => unless row.importAll do return false
+    | .exported => if row.importAll then return some s!"{row.module} is loaded at its exported level now"
+    | .private => unless row.importAll do return some s!"{row.module} is loaded with its private part now"
     unless e.findable do continue
-    let some (_, imp) ← bound.usage? hashes importArts e | return false
-    unless row.imports? == some imp.imports do return false
+    let some (_, imp) ← bound.usage? hashes importArts e
+      | return some s!"{row.module} has no usage key that binds its records"
+    unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
     if row.hasData then
-      unless row.table? == some imp.table do return false
-  return true
+      unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
+  return none
+
+/-- `flatClosureMismatch?` found nothing. -/
+def UsageSidecar.flatClosureCurrent (usage : UsageSidecar) (hashes : ContentHashes)
+    (importArts : NameMap ImportArtifacts) : JobM Bool :=
+  return (← usage.flatClosureMismatch? hashes importArts).isNone
 
 /--
 The exported view (`UsekeySidecar.importerE?`) of importee `m`, a `module` file the closure (`importArts`) loads with
@@ -2389,8 +2396,8 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
   let flat := importArts.any fun _ arts => arts.oleanServer?.isSome
   if flat then
-    unless (← usage.flatClosureCurrent hashes importArts) do
-      return ← refuseUsekey mod "the flat closure check failed"
+    if let some why ← usage.flatClosureMismatch? hashes importArts then
+      return ← refuseUsekey mod s!"flat closure check: {why}"
   let some closure ← if flat then closureHash hashes presetup importArts
       else closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | refuseUsekey mod "a direct import's closure is not the one it compiled against"
@@ -2527,8 +2534,9 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     unless (← contentHash hashes olean) == oleanHash && imp.moduleDigest == digest do
       return .compile s!"{m}, whose machinery it used, changed"
   if key.flat then
-    unless (← usage.flatClosureCurrent hashes importArts) do
-      return .compile "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+    if let some why ← usage.flatClosureMismatch? hashes importArts then
+      return .compile s!"its import closure changed, so a name it looked up, used or referred to may resolve \
+        elsewhere ({why})"
   else
     unless (← closureEdgesCurrent hashes importArts) do
       return .compile "an import's closure changed after a module of its closure was compiled"
