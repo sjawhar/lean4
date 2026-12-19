@@ -208,12 +208,18 @@ def ProbeStop.unwatch (s : ProbeStop) : BaseIO Unit :=
   s.state.atomically do modify fun (stopped, _) => (stopped, none)
 
 /-- Starts a bridge (`lean-remote bridge`, with `--socket` if set) with `spawnProc`, its messages on
-Lake's standard error; with `setsid`, in a session and process group of its own. -/
-def spawnBridge (cfg : ClientConfig) (setsid : Bool) (inheritBuildLock := true) :
+Lake's standard error; with `setsid`, in a session and process group of its own; with `passBuildLock`, holding the
+workspace build lock this process holds (`buildLockPass`), as the bridge that writes the service's outputs into the
+workspace does. -/
+def spawnBridge (cfg : ClientConfig) (setsid : Bool) (passBuildLock := false) :
     BaseIO (Except Error (IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit})) := do
   let args := #["bridge"] ++ (cfg.socket?.elim #[] fun s => #["--socket", s.toString])
-  match ← (spawnProc (inheritBuildLock := inheritBuildLock)
-      {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr := .inherit, setsid}).toBaseIO with
+  let spawn : IO _ := do
+    let (env, inheritFds) ← if passBuildLock then buildLockPass else pure (#[], #[])
+    spawnProc {
+      cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr := .inherit, setsid, env, inheritFds
+    }
+  match ← spawn.toBaseIO with
   | .ok c => return .ok c
   | .error e => return .error {code := .invalid, message := s!"LAKE_REMOTE_EXEC is set but `{cfg.exe}` cannot run: {e}"}
 
@@ -238,7 +244,7 @@ def connect (cfg : ClientConfig) : BaseIO (Except Error Conn) := do
   -- daemon has cancelled that Lake's requests; no limit of Lake's applies then.
   -- It stays in Lake's process group (unlike a probe's bridge), so a signal to the group reaches it
   -- as the build lock design expects: a connected bridge ignores it and outlives Lake until end of input.
-  let spawnedChild ← match ← spawnBridge cfg (setsid := false) with
+  let spawnedChild ← match ← spawnBridge cfg (setsid := false) (passBuildLock := true) with
     | .ok c => pure c
     | .error e => return .error e
   let (stdin, child) ← match ← spawnedChild.takeStdin.toBaseIO with
@@ -283,7 +289,7 @@ public def probe (cfg : ClientConfig) (stop? : Option ProbeStop := none) : BaseI
   -- answers; the daemon that a bridge may start is in a session of its own, which the kill never reaches.
   -- Without the build lock: it carries no write into the workspace, and one that hangs on its `hello`
   -- after a killed Lake must not keep the workspace locked
-  let child ← match ← spawnBridge cfg (setsid := true) (inheritBuildLock := false) with
+  let child ← match ← spawnBridge cfg (setsid := true) with
     | .ok c => pure c
     | .error e => return .error e
   if let some stop := stop? then

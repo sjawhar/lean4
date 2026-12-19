@@ -1711,13 +1711,10 @@ dup_new_deep_s0() {
 }
 dup_new_deep_s1() { printf 'def deep : Nat := 0\ndef t : Nat := 2\n' > T/K2.lean; }
 
-# The axioms an importer's `#print axioms` reports come from the axioms each import's `.olean` exports for its
-# declarations (`exportedAxiomsExt`). `A`'s list for `S9` follows the order in which the export visits `A`'s constants,
-# so state 1's `r7 (s : S9)` changes it although `S9` is unchanged: from no axioms to both of `ax1` and `ax2`, which
-# `S9`'s fields use, so that the change is one of membership, not only of order. `B` uses only `S9`, and `Check.lean`
-# asks for the axioms of `B.t` (`axiom_summary`) or of `C.u`, which uses `t` (`axiom_summary_trans`).
-# `CheckAxioms.lean` prints every entry each module's `.olean` exports, in order, so the entries a compile with the
-# usage data writes (`storeExportedAxioms`) are compared with those of the fresh build, which writes none.
+# `#print axioms` walks the bodies of the imported declarations it reaches. State 1's `r7 (s : S9)` changes `A`'s
+# constants but not `S9`, whose fields use `ax1` and `ax2`. `B` uses only `S9`, and `Check.lean` asks for the axioms
+# of `B.t` (`axiom_summary`) or of `C.u`, which uses `t` (`axiom_summary_trans`): the cutoff tree must print what the
+# fresh build prints.
 axiom_summary_a() {
   printf 'axiom ax1 : Nat\naxiom ax2 : Nat\nstructure S9 where\n  x : Fin ax1\n  y : Fin ax2\n' > T/A.lean
   printf 'def r7 (s : %s) : Nat := 0\n' "$1" >> T/A.lean
@@ -1729,20 +1726,6 @@ axiom_summary_s0() {
   printf 'import T.A\ntheorem t (s : S9) : s = s := rfl\n' > T/B.lean
   printf 'import T.B\n' > T.lean
   printf 'import T\n#print axioms t\n' > Check.lean
-  cat > CheckAxioms.lean <<'EOF'
-import Lean
-import T
-open Lean
--- the extension is private: its entries are read from each module's data, by the suffix of its name
-unsafe def axEntries : CoreM Unit := do
-  let env ← getEnv
-  for h : i in [0:env.header.moduleNames.size] do
-    let m := env.header.moduleNames[i]
-    if m.getRoot == `T then
-      let es := (env.header.moduleData[i]!.entries.find? (·.1.toString.endsWith ".exportedAxiomsExt")).elim #[] (·.2)
-      IO.println s!"{m}: {es.map (unsafeCast : EnvExtensionEntry → Name × Array Name)}"
-#eval axEntries
-EOF
 }
 axiom_summary_s1() { axiom_summary_a S9; }
 axiom_summary_trans_s0() {

@@ -503,6 +503,23 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_inheritable(b_obj_arg h, 
     }
 }
 
+/* Handle.fd : (@& Handle) → IO UInt32 */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_fd(b_obj_arg h) {
+    return io_result_mk_ok(lean_box_uint32(_fileno(io_get_handle(h))));
+}
+
+/* Handle.lockInherited : UInt32 → (@& FilePath) → IO Bool */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock_inherited(uint32_t, b_obj_arg path) {
+    return io_result_mk_error((sstream() << "cannot lock '" << string_cstr(path)
+        << "' through an inherited file descriptor: not supported on Windows").str());
+}
+
+/* Handle.setFdInheritable : UInt32 → (inheritable : Bool) → IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_fd_inheritable(uint32_t fd, uint8_t) {
+    return io_result_mk_error((sstream() << "cannot set whether file descriptor " << fd
+        << " is inherited: not supported on Windows").str());
+}
+
 #else
 
 /* Handle.lock : (@& Handle) → (exclusive : Bool) → IO Unit */
@@ -542,6 +559,33 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_unlock(b_obj_arg h) {
 /* Handle.setInheritable : (@& Handle) → (inheritable : Bool) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_inheritable(b_obj_arg h, uint8_t x) {
     int fd = fileno(io_get_handle(h));
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1 || fcntl(fd, F_SETFD, x ? (flags & ~FD_CLOEXEC) : (flags | FD_CLOEXEC)) == -1) {
+        return io_result_mk_error(decode_io_error(errno, nullptr));
+    }
+    return io_result_mk_ok(box(0));
+}
+
+/* Handle.fd : (@& Handle) → IO UInt32 */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_fd(b_obj_arg h) {
+    return io_result_mk_ok(lean_box_uint32(fileno(io_get_handle(h))));
+}
+
+/* Handle.lockInherited : UInt32 → (@& FilePath) → IO Bool */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock_inherited(uint32_t fd, b_obj_arg path) {
+    struct stat open_file, named_file;
+    if (fstat(fd, &open_file) != 0 || stat(string_cstr(path), &named_file) != 0 ||
+        open_file.st_dev != named_file.st_dev || open_file.st_ino != named_file.st_ino) {
+        return io_result_mk_ok(box(0));
+    }
+    if (flock(fd, LOCK_EX) != 0) {
+        return io_result_mk_error(decode_io_error(errno, path));
+    }
+    return io_result_mk_ok(box(1));
+}
+
+/* Handle.setFdInheritable : UInt32 → (inheritable : Bool) → IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_set_fd_inheritable(uint32_t fd, uint8_t x) {
     int flags = fcntl(fd, F_GETFD);
     if (flags == -1 || fcntl(fd, F_SETFD, x ? (flags & ~FD_CLOEXEC) : (flags | FD_CLOEXEC)) == -1) {
         return io_result_mk_error(decode_io_error(errno, nullptr));
