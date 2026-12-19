@@ -16,7 +16,8 @@ Normalisation of C files, which changes nothing a C compiler or linker sees:
   its constants in order, are compared line by line.
 * Within one item, the local variables and parameters (`v_<name>_<n>_`) are renumbered in the order
   of their first occurrence: they are local to the function, and `<n>` is a counter of the compiler
-  that depends on how many declarations it compiled before.
+  that depends on how many declarations it compiled before. String and character literals are left as they are:
+  they are program data.
 
 The data dumps (`IrDump.lean`) hold each extension's distinct entries, sorted, and are compared
 without normalisation.
@@ -32,6 +33,7 @@ import sys
 
 GUARD = ['#ifdef __cplusplus', 'extern "C" {', '}', '#endif']
 STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 VAR = re.compile(r'\bv_([A-Za-z0-9_]*?)_(\d+)_\b')
 
 
@@ -67,7 +69,17 @@ def renumber(item):
         if key not in seen:
             seen[key] = len(seen)
         return f'v_{m.group(1)}_#{seen[key]}_'
-    return [VAR.sub(sub, line) for line in item]
+
+    def line_sub(line):
+        # string and character literals are program data, left as they are
+        out, pos = [], 0
+        for lit in LITERAL.finditer(line):
+            out.append(VAR.sub(sub, line[pos:lit.start()]))
+            out.append(lit.group(0))
+            pos = lit.end()
+        out.append(VAR.sub(sub, line[pos:]))
+        return ''.join(out)
+    return [line_sub(line) for line in item]
 
 
 def normalise_c(text):
