@@ -7,7 +7,8 @@ module
 
 prelude
 public import Lean.MonadEnv
-import all Lean.Environment  -- for the raw state readers of `exportedAxiomsState` and `exportedAxiomFrontiersState` below
+import all Lean.Environment  -- for the raw state readers below, and the imported module headers `reexportedModules` reads
+import all Lean.ConstTrie  -- for `SealedData.get`, through which `reexportedModules` reads those headers unrecorded
 import Init.While  -- for `while` in `axiomsOf` and `reexportedModules`
 
 namespace Lean
@@ -50,11 +51,13 @@ def insertArray (s : NameSet) (axs : Array Name) : NameSet :=
   axs.foldl (init := s) fun acc ax => acc.insert ax
 
 /--
-Walk constant `c` and add what it reaches to `State.axioms` and `State.frontier`, using `extFind?`
-to look up the summaries that imported modules stored for their declarations. The walk does not
-enter a constant that has a summary: if `keep` holds for it, the constant joins the frontier;
-otherwise the summary's axioms count and the walk goes on at the summary's frontier. It walks any
-other constant through its type and value. Results are cached in `State.seen`.
+Walk constant `c` and add what it reaches to `State.axioms` and `State.frontier`. The walk stops at
+a constant that `keep` accepts, which joins the frontier: `keep` holds only for an imported
+constant with a summary, and the walk depends on that summary's existence alone, not on what it
+holds. Of any other imported constant it reads the summary its module stored (`extFind?`, which
+records the read for the usage data): the summary's axioms count and the walk goes on at its
+frontier. It walks a constant without a summary through its type and value. Results are cached in
+`State.seen`.
 
 Constants can reach each other (an inductive and its constructors), so the walk computes the
 strongly connected components of the reference graph (Tarjan's algorithm): a constant is cached
@@ -75,10 +78,10 @@ partial def collect
   if let some pos := s.stackPos[c]? then
     modify fun s => { s with low := min s.low pos }
     return
-  let summary? := extFind? env c
-  if summary?.isSome && keep c then
+  if keep c then
     modify fun s => { s with frontier := s.frontier.insert c, seen := s.seen.insert c { frontier := #[c] } }
     return
+  let summary? := extFind? env c
   -- Recurse: temporarily clear the accumulators to isolate this constant's contribution.
   let savedAxioms := s.axioms
   let savedFrontier := s.frontier
@@ -137,10 +140,13 @@ def collectAndGet
 
 /--
 The sorted axioms of `c`: those its walk finds, and those of each summarized constant it reaches,
-found by following the summaries' frontiers to the end, each summary once.
+found by following the summaries' frontiers to the end, each summary once. `has` tells whether an
+imported constant has a summary, without reading it; `extFind?` reads each summary that the result
+depends on.
 -/
-def axiomsOf (extFind? : Environment → Name → Option Summary) (c : Name) : M (Array Name) := do
-  let r ← collectAndGet extFind? (fun _ => true) c
+def axiomsOf (extFind? : Environment → Name → Option Summary) (has : Name → Bool) (c : Name) :
+    M (Array Name) := do
+  let r ← collectAndGet extFind? has c
   let mut axioms := insertArray {} r.axioms
   let mut visited : NameHashSet := {}
   let mut todo := r.frontier
@@ -153,7 +159,7 @@ def axiomsOf (extFind? : Environment → Name → Option Summary) (c : Name) : M
       | some r => pure r
       -- A summary's frontier names only constants of modules that every importer of the summary's
       -- module loads, each with its summary; a constant without one is walked here.
-      | none => collectAndGet extFind? (fun _ => true) f
+      | none => collectAndGet extFind? has f
     axioms := insertArray axioms r.axioms
     for g in r.frontier do
       unless visited.contains g do todo := todo.push g
@@ -166,15 +172,20 @@ Extension state holding imported module entries for efficient lookup of
 pre-computed axiom data.
 
 We use `registerPersistentEnvExtension` with manual lookup instead of `MapDeclarationExtension`
-because `exportEntriesFnEx` needs to call `collect`, which needs the extension's `find?`, but
+because `exportEntriesFnEx` needs to call `collect`, which needs the extension's lookup, but
 `exportEntriesFnEx` is defined inside the `builtin_initialize` that creates the extension and
 thus cannot reference it. This state replicates `MapDeclarationExtension.find?`'s per-module
-binary search without requiring the extension object.
+binary search (`entry?`) without requiring the extension object.
 -/
 structure ExportedAxiomsState where
   importedModuleEntries : Array (Array (Name × Array Name)) := #[]
 
 instance : Inhabited ExportedAxiomsState := ⟨{}⟩
+
+/-- The entry of `c` among module `i`'s entries, unrecorded. -/
+def ExportedAxiomsState.entry? (s : ExportedAxiomsState) (i : ModuleIdx) (c : Name) :
+    Option (Name × Array Name) :=
+  s.importedModuleEntries[i.toNat]?.bind (·.binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1))
 
 /-- State of `exportedAxiomFrontiersExt`, as `ExportedAxiomsState`. -/
 structure ExportedAxiomFrontiersState where
@@ -184,27 +195,39 @@ structure ExportedAxiomFrontiersState where
 
 instance : Inhabited ExportedAxiomFrontiersState := ⟨{}⟩
 
+/-- The entry of `c` among module `i`'s entries, unrecorded. -/
+def ExportedAxiomFrontiersState.entry? (s : ExportedAxiomFrontiersState) (i : ModuleIdx) (c : Name) :
+    Option (Name × CollectAxioms.Summary) :=
+  s.importedModuleEntries[i.toNat]?.bind (·.binSearch (c, {}) (fun a b => Name.quickLt a.1 b.1))
+
 /--
 Look up the summary an imported module stored for one of its declarations: its axioms from
 `closures`, the entries of `exportedAxiomsExt`, or its frontier summary from `frontiers`, those of
-`exportedAxiomFrontiersExt`. A module stores entries in one of the two. Records `c` as found
-(`noteFound`).
+`exportedAxiomFrontiersExt`. A module stores entries in one of the two. Records no read of either
+entry (`readSummary?` does), only the resolution of `c` (`getModuleIdxFor?`).
 -/
 def findSummary? (closures : ExportedAxiomsState) (frontiers : ExportedAxiomFrontiersState)
     (env : Environment) (c : Name) : Option CollectAxioms.Summary := do
-  let i := (← noteFound c (env.getModuleIdxFor? c)).toNat
-  if let some es := closures.importedModuleEntries[i]? then
-    if let some e := es.binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) then
-      return { axioms := e.2 }
-  let e ← (← frontiers.importedModuleEntries[i]?).binSearch (c, {}) (fun a b => Name.quickLt a.1 b.1)
-  return e.2
+  let i ← env.getModuleIdxFor? c
+  match closures.entry? i c with
+  | some e => return { axioms := e.2 }
+  | none => (·.2) <$> frontiers.entry? i c
 
 /--
 For each imported module (by index), whether every module that imports the current one loads it
 too: whether the current module reaches it through public imports alone. Importers load what a
 module's public imports reach, and all imports of a non-`module` file are public.
+
+It reads the imported modules' import lists unrecorded (`moduleDataSealed`). The closure digests
+cover them: a change of the import list of a non-`module` file of the closure changes that file's
+closure digest, which each of its importers records (`importedClosures` in the usage data) and Lake
+compares along every edge of the closure (`closureEdgesCurrent`); Lake pins a `module` file's
+header with its bytes (`modsysHash`). Recording them as the module-data reader does (`noteFoundAll`) would make
+every module compiled with usage data depend on every imported declaration. Not inlined, as
+`exportedAxiomsState`.
 -/
-def reexportedModules (env : Environment) : Array Bool := Id.run do
+@[noinline] def reexportedModules (env : Environment) : Array Bool := Id.run do
+  let moduleData := env.header.moduleDataSealed.get
   let mut out := Array.replicate env.header.moduleNames.size false
   let mut todo := env.header.imports
   while h : 0 < todo.size do
@@ -214,7 +237,7 @@ def reexportedModules (env : Environment) : Array Bool := Id.run do
     let some idx := env.getModuleIdx? i.module | continue
     if out[idx.toNat]?.getD true then continue
     out := out.set! idx.toNat true
-    if let some md := env.header.moduleData[idx.toNat]? then
+    if let some md := moduleData[idx.toNat]? then
       todo := todo ++ md.imports
   return out
 
@@ -250,8 +273,10 @@ module stores no entries in `exportedAxiomsExt`.
 builtin_initialize exportedAxiomFrontiersExt :
     PersistentEnvExtension (Name × CollectAxioms.Summary) (Name × CollectAxioms.Summary)
       ExportedAxiomFrontiersState ←
-  -- the export returns the local entries alone
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+  -- The export returns the local entries alone. A read of one declaration's summary records its entries
+  -- (`readSummary?`), which the usage data digests by declaration (`extDecls`).
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true }) (entryKey? := some Prod.fst)
+      (exportStateImports := false) {
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s
@@ -262,6 +287,19 @@ builtin_initialize exportedAxiomFrontiersExt :
 /-- The state of `exportedAxiomFrontiersExt`, read unrecorded, as `exportedAxiomsState`. -/
 @[noinline] def exportedAxiomFrontiersState (env : Environment) : ExportedAxiomFrontiersState :=
   exportedAxiomFrontiersExt.getStateRaw (asyncMode := .mainOnly) env
+
+/--
+The entries `exportedAxiomsExt` exports, given its state `closures`: none once `storeExportedAxioms` stored the
+frontier summaries, which a module compiled with usage data exports instead; otherwise all the axioms of each
+declaration of the exported view, from the summaries of the imported modules of either shape. Only a compile with
+usage data records reads, so nothing records these lookups.
+-/
+def closureExports (env : Environment) (closures : ExportedAxiomsState) : Array (Name × Array Name) :=
+  let frontiers := exportedAxiomFrontiersState env
+  if frontiers.localEntries?.isSome then #[] else
+  let entries := exportedSummaries env (findSummary? closures frontiers) (keep := fun _ => false)
+  -- With nothing kept, each summary has an empty frontier and holds all the axioms.
+  entries.map fun (n, r) => (n, r.axioms)
 
 /--
 Environment extension that records axiom dependencies for all declarations in a module.
@@ -275,40 +313,57 @@ A module compiled with usage data stores frontier summaries in `exportedAxiomFro
 -/
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
-  -- storeExportedAxioms fills localEntries before ordinary module output.
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+  -- storeExportedAxioms fills the frontier summaries before ordinary module output, and then the export returns none.
+  -- A read of one declaration's entry records it (`readSummary?`), as for `exportedAxiomFrontiersExt`.
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true }) (entryKey? := some Prod.fst)
+      (exportStateImports := false) {
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s
-    exportEntriesFnEx := fun env s =>
-      let frontiers := exportedAxiomFrontiersState env
-      if frontiers.localEntries?.isSome then .uniform #[] else
-      let entries := exportedSummaries env (findSummary? s frontiers) (keep := fun _ => false)
-      -- With nothing kept, each summary has an empty frontier and holds all the axioms.
-      .uniform (entries.map fun (n, r) => (n, r.axioms))
+    exportEntriesFnEx := fun env s => .uniform (closureExports env s)
     asyncMode     := .mainOnly
   }
 
-/-- The state of `exportedAxiomsExt`, read unrecorded: its lookups of imported declarations record each name
-(`findSummary?`). Not inlined, so that `collectAxioms`, which its callers specialize, reaches no private
+/-- The state of `exportedAxiomsExt`, read unrecorded: a read of an imported declaration's summary records the entries
+it looks at (`readSummary?`). Not inlined, so that `collectAxioms`, which its callers specialize, reaches no private
 declaration of another module. -/
 @[noinline] def exportedAxiomsState (env : Environment) : ExportedAxiomsState :=
   exportedAxiomsExt.getStateRaw (asyncMode := .mainOnly) env
 
-/-- `findSummary?` over the imported entries of `exportedAxiomsExt` and `exportedAxiomFrontiersExt`. -/
-def importedSummary? (env : Environment) : Environment → Name → Option CollectAxioms.Summary :=
-  findSummary? (exportedAxiomsState env) (exportedAxiomFrontiersState env)
+/--
+The summary of the imported declaration `c` (`findSummary?`), recording a read of each entry it looks at
+(`noteUsageDecl`): `c`'s entry in `exportedAxiomsExt` and, if there is none there, its entry in
+`exportedAxiomFrontiersExt`. The usage data digests the entries a module read by declaration (`extDecls`), so that a
+module whose outputs depend on what a summary holds compiles again when it changes, and the meaning digests of the
+declarations leave the summaries out (`Lean.ModuleUsage.ownNodes`).
+-/
+def readSummary? (env : Environment) (c : Name) : Option CollectAxioms.Summary := do
+  let i ← env.getModuleIdxFor? c
+  match noteUsageDecl exportedAxiomsExt.name c ((exportedAxiomsState env).entry? i c) with
+  | some e => return { axioms := e.2 }
+  | none => (·.2) <$> noteUsageDecl exportedAxiomFrontiersExt.name c ((exportedAxiomFrontiersState env).entry? i c)
 
 /--
-Computes the frontier summaries of the current module's declarations and stores them
-(`storedExportedAxioms?`), which the export of `exportedAxiomFrontiersExt` then returns, while
-that of `exportedAxiomsExt` returns none. A declaration's frontier summary holds the axioms its walk
+Whether the imported declaration `c` has a summary (`findSummary?`), recording no read of its entries: a walk that
+stops at `c` depends on the summary's existence, not on what it holds. A module stores a summary for each kernel
+constant of its exported view: for a non-`module` file, each of its kernel constants, which the resolution of `c`
+records with its kind (`getModuleIdxFor?`, the `.resolved` sidecar); Lake pins a `module` file's view with its bytes
+(`modsysHash`), and a toolchain module's with the Lean githash.
+-/
+def hasSummary (env : Environment) (c : Name) : Bool :=
+  (findSummary? (exportedAxiomsState env) (exportedAxiomFrontiersState env) env c).isSome
+
+/--
+Computes the frontier summaries of the current module's declarations and stores them as the local
+entries of `exportedAxiomFrontiersExt`, whose export then returns them, while that of
+`exportedAxiomsExt` returns none. A declaration's frontier summary holds the axioms its walk
 finds and the imported declarations it stops at: those with a summary of their own whose module the
 current module reaches through public imports alone (`reexportedModules`), so that every importer
 loads their summaries. Of other imported declarations it takes their summaries' axioms and
 frontiers. Such a summary thus names the imported declarations the declaration uses rather than
 their axioms, and does not change when only their axioms change, which lets the usage cutoff keep
-an importer that uses them without reading their axioms.
+an importer that uses them without reading their axioms. The walk records a read of each summary it takes
+(`readSummary?`), and of a summary it stops at only its existence (`hasSummary`).
 
 Call it once the module's kernel constants are final: one added later gets no entry, and importers
 walk its body instead.
@@ -317,23 +372,17 @@ public def storeExportedAxioms (env : Environment) : Environment :=
   let reexported := reexportedModules env
   let keep (c : Name) : Bool :=
     match env.getModuleIdxFor? c with
-    | some idx => reexported[idx.toNat]?.getD false
+    | some idx => (reexported[idx.toNat]?.getD false) && hasSummary env c
     | none     => false
-  let entries := exportedSummaries env (importedSummary? env) keep
+  let entries := exportedSummaries env readSummary? keep
   -- `setState`, not `modifyState`: the write hands no callback the imported entries, so it records no read of them
   exportedAxiomFrontiersExt.setState env { exportedAxiomFrontiersState env with localEntries? := some entries }
-
-/-- The entries `storeExportedAxioms` stored, sorted by name, which the `.olean` carries: an importer computes the
-axioms of a declaration that uses one of these names from them, so the usage digests cover them
-(`Lean.ModuleUsage.ownNodes`). -/
-public def storedExportedAxioms? (env : Environment) : Option (Array (Name × CollectAxioms.Summary)) :=
-  (exportedAxiomFrontiersState env).localEntries?
 
 /-- Collect all axioms transitively used by a constant. -/
 public def collectAxioms [Monad m] [MonadEnv m] (constName : Name) : m (Array Name) := do
   let env ← getEnv
   let privateEnv := env.setExporting false
   return CollectAxioms.runM privateEnv do
-    CollectAxioms.axiomsOf (importedSummary? env) constName
+    CollectAxioms.axiomsOf readSummary? (hasSummary env) constName
 
 end Lean

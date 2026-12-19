@@ -1012,7 +1012,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
     `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
     `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt,
-    `Lean.modPkgExt, `Lean.exportedAxiomsExt]),
+    `Lean.modPkgExt]),
   (.module, "specialization cache: its state holds the imported cache; findSpecCache? records the expression key it \
       looks up, and a public read of the state or of module entries records the extension", [
     `Lean.Compiler.LCNF.Specialize.specCacheExt]),
@@ -1034,6 +1034,10 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.LibrarySuggestions.librarySuggestionsAttr, `Lean.Meta.coeDeclAttr,
     `Lean.ppUsingAnonymousConstructorAttr, `Lean.ppNoDotAttr, `Lean.Linter.deprecatedAttr,
     `Lean.methodSpecsAttr, `Lean.Meta.recursorAttribute]),
+  (.declKeyed, "axiom summaries: readSummary? records the entry of each declaration whose summary a compile takes \
+      (extDecls, including absent reads), and a walk that stops at a declaration records its resolution alone \
+      (hasSummary); the state holds every module's entries, so a public read of it records the extension", [
+    `Lean.exportedAxiomsExt, `Lean.exportedAxiomFrontiersExt]),
   (.scoped, "scoped registration: extMods and per-namespace extScopes", [
     `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Command.inductiveElabAttr,
     `Lean.Elab.macroAttribute, `Lean.Elab.Do.doElemElabAttribute,
@@ -1112,8 +1116,10 @@ def digestedDeclKeyed : List Name := [
   `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt]
 
 def digestedStateImports : List Name := [
-  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
-  `Lean.exportedAxiomsExt]
+  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension]
+
+/-- Declaration-keyed extensions whose state holds the imported entries. -/
+def keyedStateImports : List Name := [`Lean.exportedAxiomsExt, `Lean.exportedAxiomFrontiersExt]
 
 /-- Expected policy is independent of production registration. `stateImports` describes sigma,
 not the full persistent wrapper, whose imported entries remain public even when sigma drops them. -/
@@ -1122,7 +1128,7 @@ def expectedPolicy (n : Name) (cls : ReadClass) : ImportReadPolicy := {
   namespaceKeyed := n == `Lean.namespacesExt
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
     [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
-  stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n
+  stateImports := cls == .module || cls == .scoped || digestedStateImports.contains n || keyedStateImports.contains n
   moduleEntries := cls != .crossWhole && cls != .usageInternal
 }
 
@@ -1161,7 +1167,7 @@ def checkExtensions : CoreM Unit := do
   let cross := ModuleUsage.digestedCrossTables.map userName
   for (n, cls, _) in extensionTable do
     let inLists := own.contains n || cross.contains n
-    if cls == .digested && !inLists && n != `Lean.exportedAxiomsExt then
+    if cls == .digested && !inLists then
       errors := errors.push s!"digested extension is absent from the digest lists: {n}"
     if cls == .crossWhole && (!cross.contains n || !crossWhole.contains n || filteredCross.contains n) then
       errors := errors.push s!"crossWhole extension is absent or filtered: {n}"
@@ -1274,6 +1280,8 @@ def rawAccessors : List (Name × String) := [
   (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries, private to Environment.lean"),
   (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries, private to Environment.lean"),
   (`Lean.exportedAxiomsState, "exportedAxiomsExt's state with its imported entries, private to CollectAxioms.lean"),
+  (`Lean.exportedAxiomFrontiersState, "exportedAxiomFrontiersExt's state with its imported entries, private to \
+    CollectAxioms.lean"),
   (`Lean.indirectModUseIdxs, "indirectModUseExt's imported declarers, private to ExtraModUses.lean"),
   (`Lean.SealedData.get, "unseals sealed imported data, private to ConstTrie.lean"),
   (`Lean.PersistentEnvExtensionState.importedEntries, "all imported extension entries"),
@@ -1307,7 +1315,9 @@ def rawAccessors : List (Name × String) := [
   (`Lean.ImportedConsts.foldlMAux, "raw traversal of imported values"),
   (`Lean.ImportedConsts.foldlEntriesMAux, "raw traversal of imported values/providers"),
   (`Lean.Environment.const2ModIdx, "whole imported resolver map"),
-  (`Lean.ExportedAxiomsState.importedModuleEntries, "axiom reader's private copy of imported entries")]
+  (`Lean.ExportedAxiomsState.importedModuleEntries, "axiom reader's private copy of imported entries"),
+  (`Lean.ExportedAxiomFrontiersState.importedModuleEntries, "axiom reader's private copy of imported frontier \
+    summaries")]
 
 def coarseAccessors : List Name := [
   `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.PersistentEnvExtension.getState,
@@ -1331,7 +1341,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.findRaw?, `Lean.ImportedConsts.findEntryCachedRaw?,
     `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
     `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
-    `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
+    `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.exportedAxiomFrontiersState,
+    `Lean.ExportedAxiomsState.entry?, `Lean.ExportedAxiomFrontiersState.entry?, `Lean.indirectModUseIdxs,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
@@ -1360,7 +1371,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
     `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDeclCore?,
     `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
-    `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
+    `Lean.readSummary?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
     `Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
     `Lean.IR.findEnvDecl, `Lean.Compiler.LCNF.getBaseDecl?, `Lean.Compiler.LCNF.getMonoDecl?,
     `Lean.Compiler.LCNF.getImpureSignature?, `Lean.getExportNameFor?, `Lean.getExternAttrData?,
@@ -1386,6 +1397,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK2, "an axiom summary's existence: the declaration's resolution, which getModuleIdxFor? records, gives \
+      whether its module stores a summary for it; no entry is read", [
+    `Lean.findSummary?, `Lean.hasSummary]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
@@ -1462,10 +1476,18 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
-    `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
+    `Lean.storeExportedAxioms, `Lean.ModuleUsage.ownNodes,
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
+  (.usageInternal, "CollectAxioms.lean reexportedModules reads the imported modules' import lists unrecorded for the \
+      frontier export; the closure digests cover them (importedClosures, Lake's closureEdgesCurrent), and Lake pins a \
+      module file's header with its bytes (modsysHash)", [
+    `Lean.reexportedModules]),
+  (.outputCallbacks, "CollectAxioms.lean closureExports, the export of exportedAxiomsExt, reads the current module's \
+      frontier summaries and returns none once storeExportedAxioms stored them, as a compile with usage data does; \
+      only such a compile records reads", [
+    `Lean.closureExports]),
   (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
       (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),

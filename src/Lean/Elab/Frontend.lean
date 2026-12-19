@@ -466,7 +466,7 @@ def runFrontend
     | none => pure (env, none)
     | some oleanFileName => do
       let recorded ← recordedDeclConsts
-      -- the digests cover the exported axioms, so both take the stored ones
+      -- the `.olean` and the extension digests the usage data holds (`extDecls`) take the stored axiom summaries
       let stored := if usageFileName?.isSome then storeExportedAxioms env else env
       let usage? := usageFileName?.map fun usageFileName =>
         let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)

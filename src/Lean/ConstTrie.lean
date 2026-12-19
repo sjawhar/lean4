@@ -268,8 +268,9 @@ The value that `s` seals.
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the module-data and extension-entry readers of `Lean.Environment`
-(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the usage writer's `ModuleUsage.specLookups` and
-`ModuleUsage.importClosures`, after the writer's snapshot of the recorded reads.
+(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), the usage writer's `ModuleUsage.specLookups` and
+`ModuleUsage.importClosures`, after the writer's snapshot of the recorded reads, and `reexportedModules`
+(`Lean.Util.CollectAxioms`), which reads the import lists that the closure digests cover.
 -/
 @[implemented_by SealedData.getUnsafe]
 opaque SealedData.get [Inhabited α] (s : SealedData α) : α
