@@ -313,8 +313,8 @@ foreach(T ${LEANLAKETESTS})
     if(T_PATH MATCHES "^tests/lake/tests/(usageCutoffCompiled|usageCutoffReads|usageCutoffRefusals)/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
-    # Each takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.
-    if(T_PATH MATCHES "^tests/lake/tests/(remoteCacheClaim|keptCheck)/")
+    # It takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.
+    if(T_PATH MATCHES "^tests/lake/tests/remoteCacheClaim/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
   endif()

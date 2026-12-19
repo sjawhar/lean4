@@ -4,7 +4,7 @@ source ../common.sh
 ./clean.sh
 
 # Every process Lake's own code starts is spawned by `Lake.spawnProc` (`Lake/Util/Proc.lean`), one
-# spawn at a time: the kept-module checker's spawn turns off the inheritance of the workspace build
+# spawn at a time: a spawn with `inheritBuildLock := false` turns off the inheritance of the workspace build
 # lock, and no other spawn may run meanwhile, or a compiler it starts would not hold the lock. The test
 # reads the C that Lean generated for the Lake under test (`Lake/`, `Lake.c`, `LakeMain.c`) and for
 # the library Lake links (`Init`, `Std`, `Lean`, `LeanExport`). The spawners are the runtime's spawn

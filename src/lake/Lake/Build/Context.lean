@@ -13,7 +13,6 @@ public import Lake.Build.ModuleTimes
 public import Std.Sync.Mutex
 public import Lean.Data.PersistentHashMap
 public import Lean.Util.ModuleUsage
-public import Lake.Build.KeptChecker
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 
@@ -345,18 +344,6 @@ public structure BuildContext extends BuildConfig, Context where
   usageViews : Shards 1024 (Lean.PHashMap FilePath Dynamic)
   /-- What this build's usage-cutoff checks read of their closures (`UsageFacts`). -/
   usageFacts : Std.Mutex UsageFacts
-  /--
-  The kept-module checker (`LAKE_KEPT_CHECKER`): a module whose own source and options did not
-  change since its outputs were built, but whose imports did, keeps those outputs if the usage
-  cutoff's records show the machinery it used unchanged and the checker accepts them. If `none`,
-  every such module is compiled.
-  -/
-  keptChecker? : Option KeptChecker := none
-  /--
-  Modules to decide as if no outputs had been kept for them (`LAKE_KEPT_EXCLUDE`): their kept
-  outputs, local or cached, are not used, and the checker is not asked about them.
-  -/
-  keptExclude : Lean.NameSet := {}
   /--
   How many usage-cutoff checks (`Lake.Module.usageVerdict`), key writes (`Lake.Module.writeUsekey`) and closure reads
   before a compile (`Lake.usekeyBefore`) run now: each reads its closure with more tasks the fewer run

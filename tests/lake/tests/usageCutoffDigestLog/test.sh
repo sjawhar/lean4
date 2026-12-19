@@ -9,9 +9,8 @@ source ../common.sh
 # - the usage index's pre-filter, which reuses that decision's closure and changed import.
 # `./test.sh CASE...` runs only the cases listed (e.g. `./test.sh 1 3`).
 ./clean.sh
-STUB="$PWD/stub.sh"
 mkdir -p work && cd work
-unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
+unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
 export LAKE_USAGE_CUTOFF=1
 
 OUT=.lake/build/lib/lean/P
@@ -153,7 +152,7 @@ CLOSURE_REASON="its import closure changed, so a name it looked up, used or refe
 
 # 3. A wide module whose direct import's closure changed is compiled without its own `.usage` being read: `P.M` gains a
 # `@[csimp]` lemma (`CSIMP`), which changes its closure digest but nothing `P.R` uses. `P.R` compiles for that reason
-# (the kept-module check says why it does not ask), before it reads its `.usage`, and its `.usage` and `.usekey` are
+# (its decision, which `LAKE_USAGE_CUTOFF_TRACE` logs, says why), before it reads its `.usage`, and its `.usage` and `.usekey` are
 # the ones a build from scratch writes. An edit to `P.M` that keeps its closure, though `P/M.usepack` (which holds its
 # key) is then newer than `P/R.usepack`, still replays `P.R`. `P.R`'s `.usage` and `.usekey` are parts of one file, its
 # pack, so the trace of opened files cannot tell a read of its `.usage` from a read of its key: before the build, one
@@ -175,7 +174,7 @@ case3() {
   test_cmd mv -f bad.tmp "$p"
   if command -v strace > /dev/null; then
     echo '$' strace lake build -v P.R
-    LAKE_KEPT_CHECKER="$STUB" strace -f -s 4096 -e trace=open,openat,execve -o open.trace "$LAKE" -d t build -v P.R \
+    LAKE_USAGE_CUTOFF_TRACE=1 strace -f -s 4096 -e trace=open,openat,execve -o open.trace "$LAKE" -d t build -v P.R \
       > produced.out 2>&1
     cat produced.out
     before_exec open.trace "P/R.lean" > before.trace
@@ -183,11 +182,11 @@ case3() {
     test_exp "$(wc -l < before.trace)" -lt "$(wc -l < open.trace)"
     test_exp -n "$(opened before.trace "$OUT/M.usepack")"
   else
-    LAKE_KEPT_CHECKER="$STUB" lake_out -d t build -v P.R
+    LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d t build -v P.R
   fi
   match_text "Built P.M" produced.out
   match_text "Built P.R" produced.out
-  match_text "kept-module check: not asked: $CLOSURE_REASON" produced.out
+  match_text "usage cutoff: decision P.R: compile: $CLOSURE_REASON" produced.out
   no_match_text "R.usepack: not a usage-cutoff pack" produced.out
   mkpkg fresh
   cp t/P/M.lean fresh/P/M.lean
@@ -215,10 +214,10 @@ case3b() {
   cat altl/$OUT/L1.olean > t/$OUT/L1.olean
   touch -r l1-old.olean t/$OUT/L1.olean
   printf "$CSIMP" >> t/P/M.lean
-  LAKE_KEPT_CHECKER="$STUB" lake_out -d t build -v P.R
+  LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d t build -v P.R
   match_text "Built P.M" produced.out
   match_text "Built P.R" produced.out
-  match_text "kept-module check: not asked: $CLOSURE_REASON" produced.out
+  match_text "usage cutoff: decision P.R: compile: $CLOSURE_REASON" produced.out
   no_match_text "a direct import has no usage record" produced.out
 }
 

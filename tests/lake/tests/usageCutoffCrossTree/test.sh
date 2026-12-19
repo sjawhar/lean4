@@ -9,9 +9,8 @@ source ../common.sh
 # replacing it, never by writing through it. `./test.sh CASE...` runs only the cases listed (e.g. `./test.sh 4 6a`).
 ./clean.sh
 LAKEFILE="$PWD/lakefile.toml"
-STUB="$PWD/stub.sh"
 mkdir -p work && cd work
-unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_USAGE_CUTOFF
+unset LAKE_USAGE_CUTOFF
 # The cutoff is off by default; every case except the explicit cutoff-off control runs it on.
 export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 
@@ -325,10 +324,11 @@ case6b() {
 
 # 7. A tree with a stale previous build of its own: T builds the filling sources with `a := 1`, then another tree
 # builds them with `a := 2`. In T, the lookup runs after the cutoff's same-tree check fails: on `a` (7a), on outputs
-# that are not what the trace describes (7b), and without outputs (7c). The lookup binds only the importees the
-# same-tree check did not: it stops at `A`'s `a`, before it binds `X`. B is `setb`'s, which synthesizes no instance:
-# `a + 1` reads the `HAdd` instances of every closure module, so the check would bind `X` too. 7d: B's own outputs
-# pass the same-tree check.
+# that are not what the trace describes (7b), and without outputs (7c). The lookup takes the importees that the
+# same-tree check bound from the decision (`ContentHashes.imports`, one binding per importee and decision): in 7a the
+# check's closure digest bound B's direct imports `A` and `X` before it stopped at `A`'s `a`, so the lookup binds none.
+# B is `setb`'s, which synthesizes no instance: `a + 1` reads the `HAdd` instances of every closure module. 7d: B's own
+# outputs pass the same-tree check.
 case7() {
   mkpkg T
   setb T
@@ -341,7 +341,7 @@ case7() {
   edx T 1
   lake_out -d T build -v Test.B
   jobhas Test.B "usage index: restored"
-  jobhas Test.B "1 importees bound"
+  jobhas Test.B "0 importees bound"
   no_match_text "Built Test.B" produced.out
   # 7b
   edx T 2
@@ -441,54 +441,6 @@ case10() {
   edx tc 3
   lake_out -d tc build -v Test.B
   jobhas Test.B "usage index: restored"
-}
-
-# 11. Outputs a kept-module check accepted. `P.B` uses `A.w`: compiled while `A.w := 1 - 1`, then kept while
-# `A.w := 2 - 2`, which indexes the same `.olean` again, with a kept key and lineage (`kf`). Once `A.w` is `1 - 1`
-# again, both pass the check: the compile is restored, not the kept outputs, whose key makes importers distrust the
-# module's `.usage`, and so is it for a module `LAKE_KEPT_EXCLUDE` lists. With the compile's index file gone (as a
-# trim removes it), only the kept outputs pass: they are restored and keep their lineage, in the trace, the alias and
-# `-o`.
-case11() {
-  mkp() {
-    mkdir -p "$1/P"
-    printf 'name = "p"\n[[lean_lib]]\nname = "P"\n' > "$1/lakefile.toml"
-    printf 'import P.A\ntheorem B.ok : A.w = 0 := rfl\ndef B.u : Nat := A.w\n' > "$1/P/B.lean"
-    setw "$1" "$2" "$3"
-  }
-  setw() { rm -f "$1/P/A.lean"; printf 'def A.v : Nat := %s\ndef A.w : Nat := %s - %s\n' "$2" "$3" "$3" > "$1/P/A.lean"; }
-  local POUT=.lake/build/lib/lean/P c0
-  PKG=p
-  mkp k 1 1
-  test_run -d k build P.B
-  c0=$(idxname k B $POUT)
-  test_exp -f "$(idxdir k B $POUT)/$c0"
-  setw k 2 2
-  LAKE_KEPT_CHECKER="$STUB" test_out "Checked P.B" -d k build P.B
-  test_cmd grep -q '"kf"' k/$POUT/B.trace
-  test_exp "$(find "$(idxdir k B $POUT)" -name '*.json' | wc -l)" = 2
-  mkp t 3 1
-  lake_out -d t build -v P.B
-  jobhas P.B "usage index: restored ${c0%.json} ("
-  test_cmd_fails grep -q '"kf"' t/$POUT/B.trace
-  printf 'P.B\n' > exclude
-  mkp t2 4 1
-  LAKE_KEPT_EXCLUDE="$PWD/exclude" lake_out -d t2 build -v P.B
-  jobhas P.B "usage index: restored ${c0%.json} ("
-  test_cmd_fails grep -q '"kf"' t2/$POUT/B.trace
-  test_cmd rm "$(idxdir k B $POUT)/$c0"
-  mkp t3 5 1
-  lake_out -d t3 build -v P.B
-  jobhas P.B "usage index: restored"
-  test_cmd grep -q '"kf"' t3/$POUT/B.trace
-  test_cmd grep -q '"kf"' "$(entry t3 B $POUT)"
-  test_run -d t3 build P.B -o "$PWD/o.jsonl"
-  test_cmd_out '"kf"' grep -F "\"$(depHash t3/$POUT/B.trace)\"" o.jsonl
-  # an excluded module takes no kept outputs: with only those indexed, it is compiled
-  mkp t4 6 1
-  LAKE_KEPT_EXCLUDE="$PWD/exclude" lake_out -d t4 build -v P.B
-  jobhas P.B "Built P.B"
-  jobnot P.B "usage index: restored"
 }
 
 # 12. A candidate whose cached `.olean` cannot be read when the check hashes it (here it has no read permission: the
@@ -780,7 +732,7 @@ runcase() {
   )
 }
 
-if [ $# = 0 ]; then set -- 1 2 3 4 5 6a 6b 7 8 9 10 11 12 13 14 15 16 17 18 19 20; fi
+if [ $# = 0 ]; then set -- 1 2 3 4 5 6a 6b 7 8 9 10 12 13 14 15 16 17 18 19 20; fi
 for c in "$@"; do runcase "$c"; done
 
 rm -f produced.out

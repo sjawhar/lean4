@@ -26,8 +26,7 @@ Spawns a process. Every process Lake's own code starts is spawned here, one spaw
 that a package's configuration runs, such as a custom target, may start processes itself). The
 processes a build spawns inherit the workspace build lock (`buildLockHandle`), so that the compilers
 of a killed Lake keep the workspace locked until they exit. A process that may outlive the build in
-a session of its own (the kept-module checker, the detached `lake cache push` of the shared remote
-cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
+a session of its own (the detached `lake cache push` of the shared remote cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
 with `inheritBuildLock := false`: the lock is made non-inheritable for that spawn only, which no
 other spawn can overlap.
 -/

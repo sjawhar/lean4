@@ -184,10 +184,8 @@ ENVIRONMENT:
   processes that must build the same module input build it only once: one
   builds it, holding a lock file in the cache's `locks` directory, and the
   other waits for it and then restores the outputs from the cache. The lock
-  is held until the outputs are in the cache, except while the kept-module
-  checker checks the module (then another process may compile that module
-  during the check) and while the build waits for another build's claim of
-  the input in the remote cache. A package with
+  is held until the outputs are in the cache, except while the build waits
+  for another build's claim of the input in the remote cache. A package with
   `enableArtifactCache = false` takes no lock.
 
 BUILD SERVICE:          compile Lean modules and their native code on a shared service

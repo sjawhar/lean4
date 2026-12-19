@@ -5,8 +5,7 @@ source ../common.sh
 mkdir work
 cd work
 
-# The kept/plain projection is pure, so this direct check isolates it from later closure checks that also reject kept
-# modules.
+# The record of an importee's read is pure, so this direct check isolates it from later closure checks.
 test_out "ok" env lean ../project.lean
 # The reader of `.resolved` sidecars agrees with the reference reader on tables, truncations, changed and appended bytes.
 test_out "ok" env lean ../resolved.lean
@@ -117,10 +116,9 @@ test_exp $rc != 0
 no_match_text "Replayed T.M" race.log
 reset_d
 
-# A kept key's record still reaches a later check without `kept`. `T.Late` waits until `T.J` compiles, which is after
-# `T.J`'s check published `D`'s record, so `T.K`'s check takes that record (its decision line names `D`). `T.K` is
-# compiled, not replayed, as a check of a closure with a kept module always is; `project.lean` checks the projection
-# that keeps the record's plain binding empty.
+# A record that one check published reaches a later check. `T.Late` waits until `T.J` compiles, which is after
+# `T.J`'s check published `D`'s record, so `T.K`'s check takes that record (its decision line names `D`), and `T.K`,
+# which uses nothing that changed, is replayed; `project.lean` checks the binding the record holds.
 facts_ready="$PWD/facts-ready"
 wait_for_facts() {
   printf '%s\n' '#eval do' \
@@ -141,21 +139,16 @@ write_late 0
 printf 'import T.Late\nimport D\ntheorem k : sharedValue = 1 := rfl\n' > a/T/K.lean
 touch "$facts_ready"
 (cd a && test_run build T.J T.K)
-# (`D`'s key is rewritten in its pack, by a rename, with its other parts as they were)
-usepack_part dep/.lake/build/lib/lean/D.usepack k | sed 's/"local":/"kept":true,"local":/' > D.usekey.tmp
-test_cmd usepack_set dep/.lake/build/lib/lean/D.usepack k D.usekey.tmp
-usepack_part dep/.lake/build/lib/lean/D.usepack k > D.usekey.tmp
-test_cmd grep -q '"kept":true' D.usekey.tmp
 rm -f "$facts_ready"
 write_j 1
 write_late 1
 sleep 3
-(cd a && "$LAKE" build -v T.J T.K) > kept.log 2>&1 && rc=0 || rc=$?
-cat kept.log
+(cd a && "$LAKE" build -v T.J T.K) > shared.log 2>&1 && rc=0 || rc=$?
+cat shared.log
 test_exp $rc = 0
-match_text "usage cutoff: decision T.K fact imports D" kept.log
-no_match_text "Replayed T.K" kept.log
-match_text "Built T.K" kept.log
+match_text "usage cutoff: decision T.K fact imports D" shared.log
+match_text "Replayed T.K" shared.log
+no_match_text "Built T.K" shared.log
 reset_d
 
 # Many importers of one module checked at once take its records concurrently: every run gives every importer the same
@@ -261,13 +254,11 @@ sleep 3
 cat t9.log
 match_text "usage cutoff: decision C.T9 fact arts C.P9" t9.log
 
-# A fast plain binding freezes the view that a later usage-index pre-filter reads. J's check reads A only with `kept`
-# (its own `.usage` no longer matches its key, so the check stops before any plain binding) and publishes A's record.
-# J's closure read before its compile then binds A without `kept` from that record: the first plain binding of A in the
-# build is a fast one, and it freezes A's view. Once J's job is done, the test rewrites A's `.olean` and gives A's key
-# another digest of `a`. N's cached candidate passes the pre-filter only on the frozen view, so it reaches the full
-# check, which rejects the rewritten A. A fast binding that skips the freeze leaves the pre-filter A's new key, which
-# rejects the candidate before the full check.
+# A view is frozen at the first binding of the importee in the build, and a later usage-index pre-filter reads it.
+# J's check binds A (its own `.usage` no longer matches its key, so the check stops after the closure) and publishes
+# A's record; J's closure read before its compile then takes that record (a fast binding). Once J's job is done, the
+# test rewrites A's `.olean` and gives A's key another digest of `a`. N's cached candidate passes the pre-filter only on
+# the frozen view, so it reaches the full check, which rejects the rewritten A.
 t12_ready="$PWD/t12-ready"
 t12_release="$PWD/t12-release"
 make_t12() {
@@ -479,14 +470,10 @@ if [ "$(id -u)" != 0 ]; then
   no_match_text "Replayed C.X1" unread.log
 fi
 
-# A decision's checks take each closure module's own binding, of each kind, from the decision's view of its closure
-# (`ClosureView`, `boundKeyed`). `C.VM` imports `C.VB`, `C.VC` and `C.VK`, which import `C.VA`, and uses no constant
-# of `C.VK`. After an unused edit of `C.VA`, `C.VM` finds one closure module whose provides changed, checks it against
-# its `.resolved` and the closure's kernel constants, and is replayed. Then `C.VK`'s key is marked kept: after another
-# unused edit, `C.VM`'s kept bindings (closure edges, resolved names) take `C.VK`'s key and its plain ones (untrusted
-# modules) do not, so `C.VM` is re-checked (the stub checker accepts it), neither replayed nor compiled. A binding of
-# another module, or of the other kind, replays or compiles it.
-STUB="$(cd ../../keptCheck && pwd)/stub.sh"
+# A decision's checks take each closure module's own binding from the decision's view of its closure (`ClosureView`,
+# `boundKeyed`). `C.VM` imports `C.VB`, `C.VC` and `C.VK`, which import `C.VA`, and uses no constant of `C.VK`. After
+# an unused edit of `C.VA`, `C.VM` finds one closure module whose provides changed, checks it against its `.resolved`
+# and the closure's kernel constants, and is replayed.
 printf 'def va1 : Nat := 1\ndef va2 : Nat := 2\n' > c/C/VA.lean
 printf 'import C.VA\ndef vb : Nat := va1\n' > c/C/VB.lean
 printf 'import C.VA\ndef vc : Nat := va2 + 1\n' > c/C/VC.lean
@@ -495,24 +482,11 @@ printf 'import C.VB\nimport C.VC\nimport C.VK\ntheorem vm : vb + vc = 4 := rfl\n
 (cd c && test_run build C.VM)
 printf 'def va1 : Nat := 1\ndef va2 : Nat := 2\ndef vaUnused : Nat := 0\n' > c/C/VA.lean
 sleep 3
-(cd c && STUB_LOG="$PWD/../view-stub.log" LAKE_KEPT_CHECKER="$STUB" "$LAKE" build -v C.VM) > view.log 2>&1 \
+(cd c && "$LAKE" build -v C.VM) > view.log 2>&1 \
   || { cat view.log; test_exp false; }
 cat view.log
 match_text "Built C.VA" view.log
 match_text "Replayed C.VM" view.log
-usepack_part c/.lake/build/lib/lean/C/VK.usepack k | sed 's/"local":/"kept":true,"local":/' > VK.usekey.tmp
-test_cmd usepack_set c/.lake/build/lib/lean/C/VK.usepack k VK.usekey.tmp
-usepack_part c/.lake/build/lib/lean/C/VK.usepack k > VK.usekey.tmp
-test_cmd grep -q '"kept":true' VK.usekey.tmp
-printf 'def va1 : Nat := 1\ndef va2 : Nat := 2\ndef vaUnused2 : Nat := 0\n' > c/C/VA.lean
-sleep 3
-(cd c && STUB_LOG="$PWD/../view-stub.log" LAKE_KEPT_CHECKER="$STUB" "$LAKE" build -v C.VM) > view-kept.log 2>&1 \
-  || { cat view-kept.log; test_exp false; }
-cat view-kept.log
-match_text "Built C.VA" view-kept.log
-match_text "Checked C.VM" view-kept.log
-no_match_text "Replayed C.VM" view-kept.log
-no_match_text "Built C.VM" view-kept.log
 
 # The reader of a `.usage` in the layout Lean writes agrees with `Json.parse` on every `.usage` this test's builds
 # wrote (each taken out of its module's pack), on generated texts in that layout, and on each of those changed.
