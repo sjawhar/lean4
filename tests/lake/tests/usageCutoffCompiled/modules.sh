@@ -639,7 +639,7 @@ md_t35_sorry_dep_c_check() { md_decision N; md_built N; }
 
 ## T36-T39: P loads M for its IR only, through a `meta` import of K and K's private import of M
 
-# P `meta import`s K, which privately imports M, so P's compile loads M's IR but none of its data (`importModulesCore`:
+# P imports K and `meta import`s it too, K privately imports M, so P's compile loads M's IR but none of its data (`importModulesCore`:
 # the `meta` import makes the walk need IR, and K's private import of M gives no data), as Batteries.Tactic.Basic loads
 # Batteries.Tactic.Lint.Misc through Batteries.Util.ProofWanted. M carries no digests in P's compile: P's key must not
 # need them, and M is pinned whole instead (design R5). Each state-1 edit is a theorem, which changes no IR.
@@ -648,7 +648,7 @@ md_t36_k() { printf 'module\n%s T.M\npublic def k : Nat := 1\n%s' "$1" "${2:-}" 
 md_t36_l() { printf 'module\n%spublic def l : Nat := 0\n' "${1:-}" > T/L.lean; }
 md_t36_files() {
   md_package T.P; md_t36_m; md_t36_k import; md_t36_l
-  printf 'module\npublic meta import T.K\npublic import T.L\npublic def p : Nat := k\n' > T/P.lean
+  printf 'module\npublic import T.K\npublic meta import T.K\npublic import T.L\npublic def p : Nat := k\n' > T/P.lean
 }
 md_t36_k2() { printf 'public theorem k2 : True := trivial\n'; }
 # T36: K gains a theorem P does not read: P is kept.
