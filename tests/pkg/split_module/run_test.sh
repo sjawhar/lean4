@@ -54,6 +54,8 @@ test -s .lake/build/ir/SplitMod/ImportAllUse.c
 # A binders-only supply whose binder types postpone part of their elaboration (an untyped `fun`, a
 # coercion)
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.BinderPostponed
+# A typeless theorem that includes the second of two anonymous instance section variables
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AnonInstVar
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
