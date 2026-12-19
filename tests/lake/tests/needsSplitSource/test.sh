@@ -8,6 +8,9 @@ source ../common.sh
 # the public file is elaborated, while the private file waits for the marker that `Main` writes
 # (and fails after 60 s without it), and also when the private file fails.
 export SPLIT_MARKER="$PWD/main.marker"
+# A private, empty Lake cache, with artifact-cache reads off: an artifact restored from a cache would
+# skip the private file's wait.
+export LAKE_CACHE_DIR="$PWD/.lake-cache" LAKE_ARTIFACT_CACHE=false
 
 mkdir -p Gen
 lake_out build Main Gen.Out
