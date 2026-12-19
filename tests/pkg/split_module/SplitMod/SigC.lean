@@ -4,9 +4,8 @@ public meta import SplitMod.SigB
 public meta import Lean
 
 /-! A split module that `meta import`s `SplitMod.SigB` and runs its `meta` code while it elaborates:
-`useB` from the `.ir` of `SplitMod.SigB`, which calls the non-public helper of `SplitMod.SigA`, and
-`useBInl`, small enough to be inlined into this module's own code, which then calls that helper too,
-so that this module's `leanir` needs its signature as well. -/
+`useB` from the `.ir` of `SplitMod.SigB`, and `useBInl`, both of which call `wrapA` of
+`SplitMod.SigA`. -/
 
 public section
 

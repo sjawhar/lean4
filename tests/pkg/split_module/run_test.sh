@@ -86,11 +86,12 @@ if grep -Fq PANIC "$CAPTURED.out.produced"; then fail "Expected no PANIC"; fi
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LateIR SplitMod.ForGoodIR
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateImplByUse SplitMod.MetaLateImplByAll
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateCsimpUse SplitMod.MetaLateCsimpAll
-# `meta` code compiled during elaboration against the `.ir` of a split `meta import` calls that module's
-# non-public helper (`SigB` inlines `wrapA` of `SigA`); `leanir` emits it with the signature the module
-# kept, and a `meta` importer runs it (`SigC`, itself split, also inlines it)
+# A `meta` importer of a split module sees its exported compiler data, as without the split, also
+# where it loads the module's `.ir`: `SigB` calls `wrapA`, whose body `SigA` does not expose, and not
+# its private helper, and a `meta` importer runs that code (`SigC`)
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.SigC
-grep -q helperA .lake/build/ir/SplitMod/SigB.c
+grep -q 'lp_split__module_wrapA(' .lake/build/ir/SplitMod/SigB.c
+if grep -q helperA .lake/build/ir/SplitMod/SigB.c; then fail "SigB calls SigA's private helper"; fi
 # A `meta` importer runs a split module's ordinary initializer by the interpreter, from the `.ir` that
 # `leanir` wrote (`InitCellUse`)
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.InitCellUse

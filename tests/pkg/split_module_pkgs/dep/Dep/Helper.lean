@@ -1,24 +1,17 @@
 module
 
-/-! A split module of package `dep` with small public functions, which expose no body, calling
-non-public helpers: one with a mangled native symbol (`helperD`), one with an `@[export]` name
-(`helperE`) and one `@[extern]` (`log2D`). `leanir` generates its code, and its `.ir` holds the
-module's private compiler data, which a `meta import` of it loads (`Client.Use`). -/
+/-! A split module of package `dep` whose small public wrappers are deferred: the private file defines
+the helpers they call, one with a mangled native symbol (`helperD`), one with an `@[export]` name
+(`helperE`) and one `@[extern]` (`log2D`), and supplies the wrappers. An `import all` importer
+inlines the wrappers and calls the helpers (`Client.UseAll`); other importers see only the wrappers'
+signatures, as without the split (`Client.Use`). -/
 
 public section
 
-@[noinline] private def helperD (n : Nat) : Nat := n * 3 + 1
+def wrapD (n : Nat) : Nat
 
-@[noinline, export dep_helper_e] private def helperE (n : Nat) : Nat := n + 2
+def wrapE (n : Nat) : Nat
 
-@[extern "lean_nat_log2"] private opaque log2D : Nat → Nat
-
-def wrapD (n : Nat) : Nat := helperD n
-
-def wrapE (n : Nat) : Nat := helperE n
-
-def wrapL (n : Nat) : Nat := log2D n
-
-theorem dep_split : True
+def wrapL (n : Nat) : Nat
 
 end
