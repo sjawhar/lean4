@@ -623,10 +623,16 @@ other's outputs mid-build). The lock is released when `act` finishes, or by the 
 process dies. On Unix-like systems, its descriptor is close-on-exec, and Lake passes it to the processes that write the
 artifacts of a module (`buildLockPass`): its compile and the bridge of the build service. So if Lake is killed, the lock
 is held until they exit too: the compiler of a killed Lake cannot write into the workspace while another Lake builds
-it. No other process gets it: a process that one of these starts (a solver, a process a command of the source starts)
-holds no lock, also if it outlives them. A lock belongs to the open file, which inherited descriptors share, so this
-process releases it by closing its descriptor, never by unlocking it: the lock lasts until the last process that got it
-has exited too. (Windows releases the lock with the process.)
+it. No other process gets it. `lean` and `leanir` make it close-on-exec when they start, so a process that a compile
+starts (a solver, a process a command of the source starts) holds no lock, also if it outlives the compile. The bridge,
+the command `LAKE_REMOTE_EXEC` names, is a program outside this repository, and Lake requires of it the same: that it
+keeps the descriptor until it exits and passes it to no process it starts. theorem-labs/agent-infra's
+`build-remote bridge` meets this at 448faffeff: it marks every descriptor it inherited close-on-exec before it starts
+the daemon (`build-service/build-remote/internal/bridge/bridge.go`, `startDaemon`, `fds.CloseOnExecAll`), and the
+daemon closes every descriptor it inherits (`build-service/build-remote/cmd/build-remote/lake.go`, `cmdDaemon`,
+`fds.CloseInherited`). A lock belongs to the open file, which inherited descriptors share, so this process releases it
+by closing its descriptor, never by unlocking it: the lock lasts until the last process that got it has exited too.
+(Windows releases the lock with the process.)
 
 With `inherited := true`, `act` runs under the lock that this process inherited, if `buildLockFdVar` names an open
 descriptor of this workspace's lock file (`IO.FS.Handle.lockInherited`): the lock an ancestor holds, such as the build
