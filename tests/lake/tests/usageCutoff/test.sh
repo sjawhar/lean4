@@ -285,6 +285,19 @@ test_run build Test.N
 test_cmd usepack_has .lake/build/lib/lean/Test/N.usepack k
 printf 'module\npublic def d : Nat := 2\n' > Test/U.lean
 test_err "Building Test.N" build -v Test.N
+# `import all` reads past the recording readers (here a module's entries, `ModuleData.entriesRaw`), and only a
+# module-system file may write it, which the cutoff never keeps (`Module.usageIndexApplies`): IA compiles again when
+# its import IX gains an unused constant. Control: NB, a non-module file whose import NX gains one, is kept
+printf 'module\npublic def ix : Nat := 1\n' > Test/IX.lean
+printf 'module\npublic import Lean\nimport all Lean.Environment\npublic import Test.IX\nopen Lean\ndef ia (md : ModuleData) : Nat := md.entriesRaw.size + ix\n' > Test/IA.lean
+printf 'def nx := 0\n' > Test/NX.lean
+printf 'import Test.NX\ndef nb := 1\n' > Test/NB.lean
+test_run build Test.IA Test.NB
+printf 'module\npublic def ix : Nat := 1\npublic def ix2 : Nat := 0\n' > Test/IX.lean
+printf 'def nx := 0\ndef nx2 := 0\n' > Test/NX.lean
+lake_out build -v Test.IA Test.NB
+match_text "Built Test.IA" produced.out
+no_match_text "Built Test.NB" produced.out
 # toolchain modules in the closure: KS drops `import Std.Data.HashMap`, which MS reaches only through KS.
 # MS must rebuild and fail as it does from scratch, not replay and leave the error to a new importer PS.
 printf 'import Std.Data.HashMap\ndef k := 1\n' > Test/KS.lean
