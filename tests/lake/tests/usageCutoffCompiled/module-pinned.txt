@@ -14,3 +14,6 @@ rf_nskey_control B runs code of A at elaboration (`meta import T.A`); A's new de
 rf_modstate_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
 rf_owntable_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
 rf_hb_caught_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_import_entry_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
+rf_import_entries_raw_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
+rf_replay_filter_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
