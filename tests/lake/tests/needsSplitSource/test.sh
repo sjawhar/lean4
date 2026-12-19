@@ -11,6 +11,9 @@ export SPLIT_MARKER="$PWD/main.marker"
 # A private, empty Lake cache, with artifact-cache reads off: an artifact restored from a cache would
 # skip the private file's wait.
 export LAKE_CACHE_DIR="$PWD/.lake-cache" LAKE_ARTIFACT_CACHE=false
+# Local builds only: a build service would run the `#eval`s that write and wait for the marker in its
+# input root, where `SPLIT_MARKER` does not exist. An empty value turns the mode off.
+export LAKE_REMOTE_EXEC=
 
 mkdir -p Gen
 lake_out build Main Gen.Out
