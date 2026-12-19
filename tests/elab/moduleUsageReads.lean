@@ -144,6 +144,20 @@ initialize sumScopeExt : SimpleScopedEnvExtension Nat Nat ← registerSimpleScop
   initial := 0
   addEntry := (· + ·)
 }
+-- Simple extensions that decline the simple helpers' purity at import (`ImportReadPolicy.pureImport := some false`):
+-- the import records a read of their imported entries, as it does for a generic callback.
+initialize recordedSimpleExt : SimplePersistentEnvExtension Nat Nat ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some false }) {
+    name := `recordedSimpleExt
+    addEntryFn := (· + ·)
+    addImportedFn := fun ess => ess.foldl (fun n xs => xs.foldl (· + ·) n) 0
+  }
+initialize recordedScopeExt : SimpleScopedEnvExtension Nat Nat ←
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, pureImport := some false }) {
+    name := `recordedScopeExt
+    initial := 0
+    addEntry := (· + ·)
+  }
 structure Scalars where
   text : String
   byte : UInt8
@@ -322,7 +336,7 @@ def noCoarse (j : Json) : IO Unit := do
     `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
     `Lean.regularInitAttr]
   let importStates := (← persistentEnvExtensionsRef.get).filterMap fun e =>
-    if !e.usagePolicy.pureImport && e.usagePolicy.moduleEntries then some e.name else none
+    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries then some e.name else none
   require (!importStates.isEmpty) "no extension is recorded at import"
   let trivialStates ← rows trivial "readStates" 2
   for row in trivialStates do
@@ -518,6 +532,13 @@ run_cmd do
   let automatic ← compile dir "B" "import A\n"
   checkEqual (← lookup (← rows automatic "readStates" 2) #[name `callbackExt])
     (← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]) "K6 automatic export callback input"
+  -- The import records the extensions that decline the simple helpers' purity (`pureImport := some false`), and only
+  -- those of the simple ones.
+  let automaticStates ← rows automatic "readStates" 2
+  for ext in [`recordedSimpleExt, `recordedScopeExt] do
+    require (automaticStates.any (·[0]! == name ext)) s!"the import does not record {ext}, declared not pure"
+  for ext in [`sumExt, `sumScopeExt] do
+    absent automaticStates #[name ext]
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do

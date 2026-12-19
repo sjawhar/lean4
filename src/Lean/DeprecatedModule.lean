@@ -22,8 +22,9 @@ register_builtin_option linter.deprecated.module : Bool := {
   descr := "if true, generate warnings when importing deprecated modules"
 }
 
+-- Pure at import: its `mkInitial` is `pure none`.
 builtin_initialize deprecatedModuleExt : ModuleEnvExtension <| Option DeprecatedModuleEntry ←
-  registerModuleEnvExtension <| pure none
+  registerModuleEnvExtension (pure none) (usagePolicy := { stateImports := false, pureImport := some true })
 
 namespace Environment
 

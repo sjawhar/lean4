@@ -48,12 +48,16 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
 `registerPersistentEnvExtensionWithPolicy`. The default exporter reads only the local-entry list, so
 `exportStateImports` has an effect only with a custom `exportEntriesFnEx?`, which must prove the
 same before setting it to false. Its import callback is a pure function of the entries
-(`SimplePersistentEnvExtensionDescr.addImportedFn`), so the extension is pure at import (`ImportReadPolicy.pureImport`). -/
+(`SimplePersistentEnvExtensionDescr.addImportedFn`), so the extension is pure at import (`ImportReadPolicy.pureImport`)
+unless `usagePolicy` says `pureImport := some false`, for a callback that panics or traces on an entry, say. Its
+`replay?` is not pure unless `usagePolicy` says so (`ImportReadPolicy.pureReplay`): `replayOfFilter` filters on the
+state, which holds the imported entries whenever `addImportedFn` uses them. -/
 def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
     (descr : SimplePersistentEnvExtensionDescr α σ) (usagePolicy : ImportReadPolicy := {})
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
     IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { usagePolicy with pureImport := true })
+  registerPersistentEnvExtensionWithPolicy
+      (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) })
       (entryKey? := entryKey?) (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
     mkInitial       := pure ([], descr.addImportedFn #[]),
@@ -121,7 +125,7 @@ def mkTagDeclarationExtension (name : Name := by exact decl_name%)
   (asyncMode : EnvExtension.AsyncMode := .mainOnly)
   (logWrites : Bool := false) : IO TagDeclarationExtension :=
   registerSimplePersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some id) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true }) (entryKey? := some id) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
@@ -179,7 +183,8 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
         { exported, server := exported, «private» := all }) :
     IO (MapDeclarationExtension α) :=
   .mk <$> registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := true }) (entryKey? := some Prod.fst) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
+      (entryKey? := some Prod.fst) {
     name            := name,
     logWrites       := logWrites,
     mkInitial       := pure {}

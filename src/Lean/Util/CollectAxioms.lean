@@ -149,7 +149,7 @@ module boundaries.
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
   -- storeExportedAxioms fills localEntries before ordinary module output.
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := true }) (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s

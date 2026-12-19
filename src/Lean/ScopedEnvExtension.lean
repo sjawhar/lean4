@@ -380,10 +380,12 @@ structure SimpleScopedEnvExtension.Descr (α : Type) (σ : Type) where
   entryDecl? : Option (α → Name) := none
 
 /-- Registers a simple scoped extension. Its import callback only adds each entry as it is (`ofOLeanEntry` returns it)
-and finalizes with a pure function, so the extension is pure at import (`ImportReadPolicy.pureImport`). -/
+and finalizes with a pure function, so the extension is pure at import (`ImportReadPolicy.pureImport`) unless
+`usagePolicy` says `pureImport := some false`, for an `addEntry` or `finalizeImport` that panics or traces, say. -/
 def registerSimpleScopedEnvExtensionWithPolicy (descr : SimpleScopedEnvExtension.Descr α σ)
     (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (SimpleScopedEnvExtension α σ) := do
-  registerScopedEnvExtensionWithPolicy (usagePolicy := { usagePolicy with pureImport := true }) {
+  registerScopedEnvExtensionWithPolicy
+      (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) }) {
     name           := descr.name
     mkInitial      := return descr.initial
     addEntry       := descr.addEntry

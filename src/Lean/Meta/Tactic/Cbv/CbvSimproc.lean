@@ -108,7 +108,7 @@ structure CbvSimprocDeclExtState where
 
 builtin_initialize cbvSimprocDeclExt :
     PersistentEnvExtension CbvSimprocDecl CbvSimprocDecl CbvSimprocDeclExtState ←
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureImport := true }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureImport := some true }) {
     mkInitial       := return { builtin := (← builtinCbvSimprocDeclsRef.get).keys }
     addImportedFn   := fun _ => return { builtin := (← builtinCbvSimprocDeclsRef.get).keys }
     addEntryFn      := fun s d =>

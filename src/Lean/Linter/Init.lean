@@ -57,7 +57,7 @@ def addBuiltinLinterSet (setName : Name) (linterNames : NameSet) : IO Unit := do
 builtin_initialize linterSetsExt :
     PersistentEnvExtension (Name × NameSet) (Name × NameSet) LinterSetsState ←
   -- The exporter reads only localEntries, not the merged imported linter sets.
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := true }) (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
     mkInitial := do
       let merged := (← builtinLinterSetsRef.get).foldl (init := {}) fun s (n, ms) =>
         insertLinterSetEntry s n ms
