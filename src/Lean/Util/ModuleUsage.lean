@@ -289,7 +289,7 @@ def State.usedNodes (s : State) (env : Environment) (x : Name) : Array Name :=
 
 /-- Private, so that a module's code cannot rewrite the digests it sees for its imports. -/
 private builtin_initialize ext : PersistentEnvExtension (Name × Digest) (Name × Digest) State ←
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := true }) {
     mkInitial := pure {}
     addImportedFn := fun es => pure { importedModuleEntries := es }
     addEntryFn := fun s _ => s
@@ -336,7 +336,7 @@ def providesDigestOf (provides : Array Name × Array Name) (indirect : Array Nam
 only, as `ext`. -/
 private builtin_initialize providesExt :
     PersistentEnvExtension (Array Name) (Array Name) (Option (Array Name × Array Name)) ←
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
     addEntryFn := fun s _ => s
@@ -677,7 +677,7 @@ def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (pr
 
 /-- Private like `ext`, which holds the module's other digests. -/
 private builtin_initialize tableExt : PersistentEnvExtension TableRecord TableRecord (Option TableRecord) ←
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
     addEntryFn := fun _ r => some r
@@ -693,7 +693,7 @@ private def tableRecord? (env : Environment) (i : ModuleIdx) : Option TableRecor
 for the sidecar without duplicating them in the olean. -/
 private builtin_initialize extDigestsExt :
     PersistentEnvExtension ImportReadDigests OwnReadDigests (Option OwnReadDigests) ←
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false }) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
     addEntryFn := fun _ d => some d

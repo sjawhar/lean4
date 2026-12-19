@@ -24,7 +24,7 @@ Environment extension for tracking all `namespace` declared by users.
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
   -- The exporter reads only SMap.map₂, which addImportedFn leaves empty.
   registerPersistentEnvExtensionWithPolicy (exportStateImports := false)
-    (usagePolicy := { namespaceKeyed := true }) (entryKey? := some id) {
+    (usagePolicy := { namespaceKeyed := true, pureImport := true }) (entryKey? := some id) {
     mkInitial       := pure {}
     addImportedFn   := fun as => do
       let env := (← read).env

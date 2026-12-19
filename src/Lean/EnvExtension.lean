@@ -47,13 +47,14 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
 /-- Registers a simple extension; `usagePolicy`, `entryKey?` and `exportStateImports` are as in
 `registerPersistentEnvExtensionWithPolicy`. The default exporter reads only the local-entry list, so
 `exportStateImports` has an effect only with a custom `exportEntriesFnEx?`, which must prove the
-same before setting it to false. -/
+same before setting it to false. Its import callback is a pure function of the entries
+(`SimplePersistentEnvExtensionDescr.addImportedFn`), so the extension is pure at import (`ImportReadPolicy.pureImport`). -/
 def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
     (descr : SimplePersistentEnvExtensionDescr α σ) (usagePolicy : ImportReadPolicy := {})
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
     IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := usagePolicy) (entryKey? := entryKey?)
-      (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { usagePolicy with pureImport := true })
+      (entryKey? := entryKey?) (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
     mkInitial       := pure ([], descr.addImportedFn #[]),
     addImportedFn   := fun as => pure ([], descr.addImportedFn as),
@@ -178,7 +179,7 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
         { exported, server := exported, «private» := all }) :
     IO (MapDeclarationExtension α) :=
   .mk <$> registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false }) (entryKey? := some Prod.fst) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := true }) (entryKey? := some Prod.fst) {
     name            := name,
     logWrites       := logWrites,
     mkInitial       := pure {}
