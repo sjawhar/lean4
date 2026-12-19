@@ -927,6 +927,8 @@ structure Found (κ σ : Type) where
   edges : List (Witness κ σ)
   closing? : Option κ := none
   goal? : Option Node := none
+  /-- With a checked edge, the number of `path`'s records before that edge's target. -/
+  checked? : Option Nat := none
 
 /-- Searches must report a finished life even when its own finish map has not run yet. -/
 structure Progress where
@@ -1255,22 +1257,80 @@ def closers [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) :
   return (stack.filter (· != joinedKey), some {joined := joinedKey, owner, scope? := j.scope?})
 
 /--
+`kept` is the walk so far, newest first, with no key twice: a repeated key cuts it back to that key's
+first visit, and the first return to `start` closes the cycle, so no cut removes `start`'s first edge.
+-/
+def eraseLoops (start : κ) : List κ → List κ → List κ
+  | kept, [] => kept.reverse
+  | kept, k :: rest =>
+    if k == start then kept.reverse
+    else if kept.contains k then eraseLoops start (kept.dropWhile (· != k)) rest
+    else eraseLoops start (k :: kept) rest
+
+/-- The keys from `token`'s record down the tasks it holds, as `holdChain` recorded them. -/
+partial def keysDown [Monad m] (R : Readers m κ σ) (below : Std.HashMap Nat (Nat × RecId))
+    (token : Nat) : m (List κ) := do
+  let some (held, record) := below[token]? | return []
+  return (← R.key? record).toList ++ (← keysDown R below held)
+
+/--
+The keys of the holds from the nearest living holder whose key is `closing` down to the joining task
+that `queue` starts with: each holder's key, then the key of the task that it holds. The search is
+breadth-first over the holders' links, so the chain is the shortest one and the same on every run.
+-/
+partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Array Nat) (i : Nat)
+    (below : Std.HashMap Nat (Nat × RecId)) : m (List κ) := do
+  let some held := queue[i]? | return []
+  let mut queue := queue
+  let mut below := below
+  for (holder, record) in (← R.holders held).links do
+    if queue.contains holder || (← liveToken R holder).isNone then continue
+    below := below.insert holder (held, record)
+    queue := queue.push holder
+    if (← R.key? record) == some closing then return ← keysDown R below holder
+  holdChain R closing queue (i + 1) below
+
+/--
 A non-root join's cycle passes the owner's work: through a stack link, through a holder key whose
 chain of holds ends at the joining task, or through the owner's own edge into the joined key; so the
-owner's live key is on it.
+owner's live key is on it. A cycle that closes at a key of the caller's stack names the stack inward
+from there; one that closes at a holder key names the holds from that holder down to the joining
+task. Each chain keeps only the keys in `stack`: those with live work and the key a fallback pins. The
+found walk can pass a key twice. Its loops are erased in time order from the source of the checked
+edge, or of the join's first link or own edge when no edge is checked, so the name is a simple cycle
+through what the check checked. A name starts at the joined key when the cycle passes it, since a root
+join's cycle closes there.
 -/
-def cycleKeys [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (path : List RecId)
+def cycleKeys [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (found : Found κ σ)
     (closing : κ) : m (List κ) := do
-  let forward ← path.filterMapM R.key?
+  let split := found.checked?.getD found.path.length
+  let before ← (found.path.take split).filterMapM R.key?
+  let forward := before ++ (← (found.path.drop split).filterMapM R.key?)
   let ownerKey? ← match j.owner? with
     | some r => R.key? r
     | none => pure none
-  let own := ownerKey?.filter stack.contains
-  let backward := (stack.takeWhile (· != closing)).reverse
-  let keys := (forward ++ closing :: backward ++ own.toList).eraseDups
-  return match keys with
-    | first :: _ => keys ++ [first]
-    | [] => []
+  let joined? ← R.key? j.target
+  let callers := (j.stack.filter fun k => joined? != some k && stack.contains k).eraseDups
+  let held ← if joined? == some closing || callers.contains closing then pure []
+    else match j.scope? with
+      | some scope => holdChain R closing #[scope] 0 {}
+      | none => pure []
+  let links := if joined? == some closing then []
+    else if callers.contains closing then closing :: (callers.takeWhile (· != closing)).reverse
+    else match held.filter stack.contains with
+      | [] => [closing]
+      | chain => chain
+  let own := (ownerKey?.filter stack.contains).filter fun k => !forward.contains k && !links.contains k
+  let walk := forward ++ links ++ own.toList
+  let start := if found.checked?.isSome then before.length - 1
+    else if links.isEmpty then forward.length - 1 else forward.length
+  let rotated := walk.drop start ++ walk.take start
+  let some first := rotated.head? | return []
+  let cycle := eraseLoops first [first] rotated.tail
+  let named := match joined?.bind (fun k => cycle.findIdx? (· == k)) with
+    | some i => cycle.drop i ++ cycle.take i
+    | none => cycle
+  return named ++ named.head?.toList
 
 partial def joinLoop [Monad m] (R : Readers m κ σ) (j : Join κ)
     (p : Progress) (blocked : Std.HashSet Nat) : m (Progress × Option (List κ)) := do
@@ -1285,7 +1345,7 @@ partial def joinLoop [Monad m] (R : Readers m κ σ) (j : Join κ)
   if retired then return ← joinLoop R j retiredProgress blocked
   let (blocked, valid) ← revalidate R blocked found.edges
   if !valid then return ← joinLoop R j p blocked
-  return (p, some (← cycleKeys R j stack found.path closing))
+  return (p, some (← cycleKeys R j stack found closing))
 
 def closingFrom [Monad m] (R : Readers m κ σ)
     (blocked : Std.HashSet Nat) (stack : List κ) (own? : Option (OwnEdge κ))
@@ -1314,9 +1374,13 @@ def findCycle [Monad m] (R : Readers m κ σ)
     if let (.key k, some own, some node) := (target, own?, toSource.goal?) then
       let es ← nodeEdges R node
       if let some (witness, _) := es.find? fun (witness, t) => sameTarget R.snapId t target && own.closes witness k then
-        return some {toSource with edges := toSource.edges.dropLast ++ [witness], closing? := some k}
+        return some {toSource with
+          edges := toSource.edges.dropLast ++ [witness], closing? := some k,
+          checked? := some toSource.path.length}
     let some tail ← closingFrom R blocked stack own? allowSnapshots target | return none
-    return some {path := toSource.path ++ tail.path, edges := toSource.edges ++ tail.edges, closing? := tail.closing?}
+    return some {
+      path := toSource.path ++ tail.path, edges := toSource.edges ++ tail.edges,
+      closing? := tail.closing?, checked? := some toSource.path.length}
 
 /-- What a check searches from. -/
 inductive Origin (κ σ : Type) where
@@ -1421,7 +1485,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
     if currentLife == .fallback && usesSnapshot found then return ← checkLoop R origin only? p blocked id
     let (currentStack, _) ← joinStack R j (currentLife == .fallback)
     if !currentStack.contains closing then return ← checkLoop R origin only? p blocked id
-    return (p, some (← cycleKeys R j currentStack found.path closing))
+    return (p, some (← cycleKeys R j currentStack found closing))
   return (p, none)
 
 section Checks
