@@ -36,11 +36,21 @@ public abbrev JobM := FetchT <| EStateT Log.Pos JobState BaseIO
 : JobM α := .mk fun fetch => fun pkg? stack store ctx => .mk fun s =>
   f fetch pkg? stack store ctx s
 
+/--
+For Lake's internal sites where live work already holds the reservation record.
+-/
+@[inline] public def JobM.toFnInline (self : JobM α) :
+  IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
+    IO.Ref BuildStore → BuildContext → JobState → BaseIO (EResult Log.Pos JobState α)
+:= fun fetch pkg? stack store ctx s => self.run fetch pkg? stack store ctx |>.run s
+
 /-- Convert a `JobM` monad to its full functional representation. -/
 @[inline] public def JobM.toFn (self : JobM α) :
   IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
     IO.Ref BuildStore → BuildContext → JobState → BaseIO (EResult Log.Pos JobState α)
-:= fun fetch pkg? stack store ctx s => self.run fetch pkg? stack store ctx |>.run s
+:= fun fetch pkg? stack store ctx s =>
+  ctx.storeReservations.lease fun res =>
+    self.toFnInline fetch pkg? stack store {ctx with storeReservations := res} s
 
 public instance (priority := high) : MonadStateOf JobState JobM := inferInstance
 
@@ -107,14 +117,24 @@ public abbrev SpawnM := FetchT <| ReaderT BuildTrace <| BaseIO
 : SpawnM α := .mk fun fetch => fun pkg? stack store ctx s =>
   f fetch pkg? stack store ctx s
 
-/-- Convert a `SpawnM` monad to its full functional representation. -/
-@[inline] public def SpawnM.toFn (self : SpawnM α) :
+/--
+For Lake's internal sites where live work already holds the reservation record.
+-/
+@[inline] public def SpawnM.toFnInline (self : SpawnM α) :
   IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
     IO.Ref BuildStore → BuildContext → BuildTrace → BaseIO α
 := fun fetch pkg? stack store ctx s => self.run fetch pkg? stack store ctx |>.run s
 
+/-- Convert a `SpawnM` monad to its full functional representation. -/
+@[inline] public def SpawnM.toFn (self : SpawnM α) :
+  IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
+    IO.Ref BuildStore → BuildContext → BuildTrace → BaseIO α
+:= fun fetch pkg? stack store ctx s =>
+  ctx.storeReservations.lease fun res =>
+    self.toFnInline fetch pkg? stack store {ctx with storeReservations := res} s
+
 @[inline] public def JobM.runSpawnM (x : SpawnM α) : JobM α := .ofFn fun fn pkg? stack store ctx s =>
-  return .ok (← x.toFn fn pkg? stack store ctx s.trace) s
+  return .ok (← x.toFnInline fn pkg? stack store ctx s.trace) s
 
 public instance : MonadLift SpawnM JobM := ⟨JobM.runSpawnM⟩
 
@@ -129,7 +149,7 @@ should be run asynchronously in a Job (e.g., via `Job.async`).
 -/
 @[inline] public def FetchM.runJobM (x : JobM α) : FetchM α :=
   .ofFn fun fetch pkg? stack store ctx log => do
-  match (← x.toFn fetch pkg? stack store ctx {log}) with
+  match (← x.toFnInline fetch pkg? stack store ctx {log}) with
   | .ok a s => return .ok a s.log
   | .error e s => return .error e s.log
 
@@ -146,7 +166,7 @@ Run a `FetchM` action in `JobM`. If it fails without an error entry once the bui
 job is canceled (`JobState.canceled`, see `isCanceledFetch`).
 -/
 @[inline] public def JobM.runFetchM (x : FetchM α) : JobM α := .ofFn fun fetch pkg? stack store ctx s => do
-  match (← x.toFn fetch pkg? stack store ctx s.log) with
+  match (← x.toFnInline fetch pkg? stack store ctx s.log) with
   | .ok a log => return .ok a {s with log}
   | .error e log =>
     let canceled ← isCanceledFetch ctx.cancelTk? log
@@ -182,7 +202,7 @@ namespace Job
   [OptDataKind α] (act : JobM α) (caption := "")
 : SpawnM (Job α) := .ofFn fun fetch pkg? stack store ctx _ =>
   .ofTask (caption := caption) <$> Task.pure <$>
-    (withLoggedIO act).toFn fetch pkg? stack store ctx {}
+    (withLoggedIO act).toFnInline fetch pkg? stack store ctx {}
 
 /--
 Spawn a job that asynchronously performs `act`. Its module compile asks for a build slot at `prio`
@@ -190,9 +210,16 @@ Spawn a job that asynchronously performs `act`. Its module compile asks for a bu
 -/
 @[nospecialize] public protected def async
   [OptDataKind α] (act : JobM α) (prio := Task.Priority.max) (caption := "")
-: SpawnM (Job α) := .ofFn fun fetch pkg? stack store ctx _ =>
-  .ofTask (caption := caption) <$> BaseIO.asTask (prio := prio) do
-    (withLoggedIO act).toFn fetch pkg? stack store ctx {slotPrio := prio}
+: SpawnM (Job α) := .ofFn fun fetch pkg? stack store ctx _ => do
+  let res := ctx.storeReservations
+  res.enterWork
+  let (inner, token?, _) ← res.withToken []
+  let ctx := {ctx with storeReservations := inner}
+  let task ← BaseIO.asTask (prio := prio) do
+    let r ← (withLoggedIO act).toFnInline fetch pkg? stack store ctx {slotPrio := prio}
+    res.finishWork token?
+    return r
+  return {Job.ofTask (caption := caption) task with token?}
 
 /-- Wait for a job to complete and return the result. -/
 @[inline] public protected def wait (self : Job α) : BaseIO (JobResult α) := do
@@ -244,6 +271,12 @@ message to replay; classification uses `JobState.canceled`.
   .error s.log.endPos
     {s.logEntry (.trace "canceled after earlier build failure") with canceled := true}
 
+/-- A job that failed at once with the cycle error that the hold of its task closed. -/
+def cycleJob [OptDataKind β] (cycle : List BuildKey) : SpawnM (Job β) :=
+  .ofFn fun fetch pkg? stack store ctx trace => do
+    let act : JobM β := error (buildCycleError cycle)
+    return .ofTask (Task.pure (← (withLoggedIO act).toFnInline fetch pkg? stack store ctx {trace}))
+
 /--
 Apply `f` asynchronously to the job's output.
 If the build's cancellation token is set, errors without running `f`.
@@ -253,14 +286,25 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
   [kind : OptDataKind β] (self : Job α) (f : α → JobM β)
   (prio := Task.Priority.max) (sync := false)
 : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
-  self.bindTask fun task => do
-  BaseIO.mapTask (t := task) (prio := prio) (sync := sync) fun
+  let res := ctx.storeReservations
+  let (inner, token?, cycle?) ← res.withToken self.token?.toList (enter := true)
+  if let some cycle := cycle? then
+    res.dropToken token?
+    return ← (cycleJob cycle).toFnInline fetch pkg? stack store ctx trace
+  let ctx := {ctx with storeReservations := inner}
+  let step : JobResult α → BaseIO (JobResult β)
     | .ok a s => do
       if let some tk := ctx.cancelTk? then
         if ← tk.isSet then return canceledResult s
       let trace := mixTrace trace s.trace
-      withLoggedIO (f a) |>.toFn fetch pkg? stack store ctx {s with trace, slotPrio := prio}
+      withLoggedIO (f a) |>.toFnInline fetch pkg? stack store ctx {s with trace, slotPrio := prio}
     | .error n s => return .error n s
+  let job ← self.bindTask fun task => do
+    BaseIO.mapTask (t := task) (prio := prio) (sync := sync) fun result => do
+      let r ← step result
+      res.finishWork token?
+      return r
+  return {job with token?}
 
 /--
 Apply `f` asynchronously to the job's output
@@ -272,20 +316,40 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
   [kind : OptDataKind β] (self : Job α) (f : α → JobM (Job β))
   (prio := Task.Priority.max) (sync := false)
 : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
-  self.bindTask fun task => do
-  BaseIO.bindTask task (prio := prio) (sync := sync) fun
-    | .ok a sa => do
-      if let some tk := ctx.cancelTk? then
-        if ← tk.isSet then return Task.pure (canceledResult sa)
-      let trace := mixTrace trace sa.trace
-      let st := {sa with trace, slotPrio := prio}
-      match (← withLoggedIO (f a) |>.toFn fetch pkg? stack store ctx st) with
-      | .ok job sa =>
-        return job.task.map (prio := prio) (sync := true) fun
-        | .ok b sb => .ok b {sa.merge sb with trace := sb.trace}
-        | .error e sb => .error ⟨sa.log.size + e.val⟩ {sa.merge sb with trace := sb.trace}
-      | .error e sa => return Task.pure (.error e sa)
-    | .error e sa => return Task.pure (.error e sa)
+  let res := ctx.storeReservations
+  let (inner, token?, cycle?) ← res.withToken self.token?.toList (enter := true)
+  if let some cycle := cycle? then
+    res.dropToken token?
+    return ← (cycleJob cycle).toFnInline fetch pkg? stack store ctx trace
+  let ctx := {ctx with storeReservations := inner}
+  let job ← self.bindTask fun task => do
+    BaseIO.bindTask task (prio := prio) (sync := sync) fun
+      | .ok a sa => do
+        if let some tk := ctx.cancelTk? then
+          if ← tk.isSet then
+            res.finishWork token?
+            return Task.pure (canceledResult sa)
+        let trace := mixTrace trace sa.trace
+        let st := {sa with trace, slotPrio := prio}
+        match (← withLoggedIO (do
+          let job ← f a
+          if let some cycle ← res.resolveInner token? job.token? then
+            error (buildCycleError cycle)
+          return job) |>.toFnInline fetch pkg? stack store ctx st) with
+        | .ok job sa =>
+          -- The bound task stays unfinished while the returned job runs, so the share lasts as long.
+          BaseIO.mapTask (t := job.task) (prio := prio) (sync := true) fun r => do
+            res.finishWork token?
+            return match r with
+              | .ok b sb => .ok b {sa.merge sb with trace := sb.trace}
+              | .error e sb => .error ⟨sa.log.size + e.val⟩ {sa.merge sb with trace := sb.trace}
+        | .error e sa =>
+          res.finishWork token?
+          return Task.pure (.error e sa)
+      | .error e sa => do
+        res.finishWork token?
+        return Task.pure (.error e sa)
+  return {job with token?}
 
 /--
 `a.zipWith f b` produces a new job `c` that applies `f` to the
@@ -294,10 +358,11 @@ results of `a` and `b`. The job `c` errors if either `a` or `b` error.
 @[inline] public def zipResultWith
   [OptDataKind γ] (f : JobResult α → JobResult β → JobResult γ) (self : Job α) (other : Job β)
   (prio := Task.Priority.max) (sync := false)
-: Job γ := Job.ofTask $
-  self.task.bind (prio := prio) (sync := true) fun rx =>
-  other.task.map (prio := prio) (sync := sync) fun ry =>
-  f rx ry
+: Job γ :=
+  let job := Job.ofTask <| self.task.bind (prio := prio) (sync := true) fun rx =>
+    other.task.map (prio := prio) (sync := sync) fun ry =>
+    f rx ry
+  {job with token? := WorkToken.combine? [self.token?, other.token?]}
 
 /-- The result of `a.zipWith f b` from the results of `a` and `b`. -/
 @[inline] public def zipResults (f : α → β → γ) : JobResult α → JobResult β → JobResult γ
@@ -342,8 +407,9 @@ public def zipWithAll
   [OptDataKind β] (f : β → α → β) (init : Job β) (jobs : Array (Job α))
 : Job β :=
   let rs := Task.mapList (sync := true) id (jobs.toList.map (·.task))
-  Job.ofTask <| init.task.bind (sync := true) fun r =>
-  rs.map (sync := true) (·.foldl (zipResults f) r)
+  let job := Job.ofTask <| init.task.bind (sync := true) fun r =>
+    rs.map (sync := true) (·.foldl (zipResults f) r)
+  {job with token? := WorkToken.combine? (init.token? :: jobs.toList.map (·.token?))}
 
 /--
 The job `jobs.foldr (zipWith (sync := true) f) init`, in one task once every job is done.
@@ -356,13 +422,14 @@ public def zipWithAllRight
   [OptDataKind β] (f : α → β → β) (jobs : List (Job α)) (init : Job β)
 : Job β :=
   let rs := Task.mapList (sync := true) id (jobs.map (·.task))
-  Job.ofTask <| init.task.bind (sync := true) fun r =>
-  rs.map (sync := true) fun rs =>
-    let log := rs.foldl (init := ({} : Log)) (· ++ ·.state.log) ++ r.state.log
-    let noLog (s : JobState) : JobState := {s with log := {}}
-    let r := rs.foldr (init := r.modifyState noLog) fun ra r =>
-      zipResults f (ra.modifyState noLog) r
-    r.modifyState fun s => {s with log}
+  let job := Job.ofTask <| init.task.bind (sync := true) fun r =>
+    rs.map (sync := true) fun rs =>
+      let log := rs.foldl (init := ({} : Log)) (· ++ ·.state.log) ++ r.state.log
+      let noLog (s : JobState) : JobState := {s with log := {}}
+      let r := rs.foldr (init := r.modifyState noLog) fun ra r =>
+        zipResults f (ra.modifyState noLog) r
+      r.modifyState fun s => {s with log}
+  {job with token? := WorkToken.combine? (jobs.map (·.token?) ++ [init.token?])}
 
 /-- Merge a `List` of jobs into one, discarding their outputs. -/
 public def mixList (jobs : List (Job α)) (traceCaption := "<collection>")  : Job Unit :=
@@ -386,9 +453,10 @@ instance : Nonempty ({α : Type u} → [Nonempty α] → α) := ⟨Classical.ofN
 public def collectVector {α : Type u} [Nonempty α] (jobs : Vector (Job α) n) (traceCaption := "<collection>") : Job (Vector α n) :=
   let placeholder := unsafe have : Nonempty α := inferInstance; (unsafeCast () : α)
   let init : JobResult (Vector α n) := .ok (Vector.replicate n placeholder) {trace := .nil traceCaption}
-  Job.ofTask <| Task.mapList (sync := true) (tasks := jobs.toList.map (·.task)) fun rs =>
+  let job := Job.ofTask <| Task.mapList (sync := true) (tasks := jobs.toList.map (·.task)) fun rs =>
     let rs := rs.toArray
     n.fold (init := init) fun i h r =>
       if h' : i < rs.size then zipResults (Vector.set · i · h) r rs[i] else r
+  {job with token? := WorkToken.combine? (jobs.toList.map (·.token?))}
 
 end Job

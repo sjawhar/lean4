@@ -1,0 +1,2764 @@
+import Init
+import Std.Data.HashMap
+import Std.Data.HashSet
+import Std.Data.TreeMap
+import Lake.Build.ReservationTable
+
+/-!
+LINUX-3839: enumerate finite fetch/await/spawn/fail systems through the runtime's reservation
+transitions. Flat record, request, edge and join rows retain every shared counter and lifetime;
+the independent oracle reads trace rows rather than the algorithm's filtered edges or join table.
+
+Each step runs its transitions through the store's pure instance; `explore` reruns each of them
+through the runtime instance (`CellTable`) from the same table and requires the same outcome and
+table (property 5). The model's steps never hold a task, so the API checks' hold sequences are
+also run through both instances (`checkHoldSequences`).
+
+A record's retire is decided by atomic updates outside the lock and by claims under it, and a check
+that meets a record claims its retire too, so a lost update can leave a life that no verdict shows. At
+each end, every record holds no share and is not live, unless property 2 exempts its unfinished work
+(property 6).
+
+The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_FULL=1` preserves
+the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
+`STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
+unfinished system can be isolated without changing the checked programs.
+`STORE_ONCE_MODEL_DECODE_CHECK=1` decodes the key of every state the memo stores and stops at a state whose
+key does not decode to the fields that `BEq State` compares.
+`STORE_ONCE_MODEL_SYSTEMS=a,b` searches only the named fixed systems and their controls, and fails unless
+each name is exactly one fixed system.
+-/
+
+open Lake.ReservationTable
+
+set_option maxRecDepth 100000
+set_option maxHeartbeats 0
+
+inductive Op where
+  | fetch (key : Nat) | await (key : Nat) | spawn | spawnDetached | fail
+  deriving BEq, Hashable, Repr, Inhabited
+
+structure System where
+  name : String := "enumerated"
+  programs : Array (Array Op)
+  continuations : Array (Array Op)
+  detached : Array (Array Op) := #[]
+  roots : Array Nat
+  deriving Repr
+
+def System.detachedOf (s : System) (key : Nat) : Array Op := s.detached[key]?.getD #[]
+
+def System.size (s : System) : Nat :=
+  let count := fun (ps : Array (Array Op)) => ps.foldl (fun n p => n + p.size) 0
+  count s.programs + count s.continuations + count s.detached
+
+inductive Stage where
+  | reserved | creating | inserted | success | aborting | failure
+  deriving BEq, Hashable, Repr, Inhabited
+
+/-- A continuation's task is `ended` after its end (`TaskCell.done`) and before its share's release. -/
+inductive Cont where
+  | absent | ready | busy | finishing | ended | done
+  deriving BEq, Hashable, Repr, Inhabited
+
+/--
+A fetch records its key edge pending without the lock (`edge`), then reads the join counter once
+(`counter`). Above 0 a locked `check` follows. At 0 the owner's compare-and-set clears the mark (`mark`),
+or, finding it flagged, goes to `check` instead.
+-/
+inductive PC where
+  | read | miss | counter | check | creating | joinCons | joinScan
+  | promise | endJoin | waiting | earlyRelease | done | edge | mark
+  deriving BEq, Hashable, Repr, Inhabited
+
+structure RecordRow where
+  key : Nat
+  parent : Nat := 0
+  stack : Nat
+  request : Nat
+  stage : Stage := .reserved
+  pos : Nat := 0
+  child : Nat := 0
+  cont : Cont := .absent
+  contPos : Nat := 0
+  contChild : Nat := 0
+  contShare : Bool := false
+  contError : Nat := 0
+  /--
+  The continuation task's joins: 1 once it reached one (`reachesJoin`), 2 once one was accepted
+  (`TaskCell.joins`); its end then takes the lock, and with 2 suspends the record's dormant joins.
+  -/
+  contJoins : Nat := 0
+  dcont : Cont := .absent
+  dcontPos : Nat := 0
+  dcontChild : Nat := 0
+  dcontShare : Bool := false
+  dcontJoins : Nat := 0
+  count : Nat := 1
+  creationLeft : Bool := false
+  creationError : Nat := 0
+  jobError : Nat := 0
+  hasJob : Bool := false
+  jobEnded : Bool := false
+  jobDone : Bool := false
+  published : Bool := false
+  finished : Bool := false
+  /-- The runtime word's `live`: the record is in a life; only a locked claim turns it off. -/
+  live : Bool := true
+  /-- The runtime word's `joinable`: an entrant may proceed without the lock. -/
+  joinable : Bool := true
+  /-- An unlocked update made the retire due, so its step still has to take the lock and settle. -/
+  settle : Bool := false
+  debit : Nat := 0
+  deriving BEq, Hashable, Repr, Inhabited
+
+/-- Request kinds: 0 a root, 1 a creation, 2 the job's continuation, 3 a detached continuation. -/
+structure RequestRow where
+  key : Nat
+  stack : Nat := 0
+  owner : Nat := 0
+  kind : Nat := 0
+  awaitJob : Bool := false
+  pc : PC := .read
+  target : Nat := 0
+  newCreation : Bool := false
+  joinId : Nat := 0
+  result : Nat := 0
+  /-- This request's own step added its edge row, so a check that finds a cycle removes it. -/
+  edgeAdded : Bool := false
+  deriving BEq, Hashable, Repr, Inhabited
+
+structure EdgeRow where
+  source : Nat
+  key : Nat
+  target : Nat
+  kind : Nat
+  present : Bool
+  /--
+  0 clear; 1 pending, added without the lock; 2 pending and flagged by a fetch check that skipped it.
+  Fetch checks skip 1 and 2; joins count every mark.
+  -/
+  mark : Nat := 0
+  deriving BEq, Hashable, Repr, Inhabited
+
+structure JoinRow where
+  request : Nat
+  active : Bool := true
+  deriving BEq, Hashable, Repr, Inhabited
+
+/-- The oracle's copy of a join: request slots are reused, so it keeps the joining request's data. -/
+structure FactRow where
+  request : Nat
+  key : Nat
+  stack : Nat
+  owner : Nat
+  kind : Nat
+  target : Nat
+  deriving BEq, Hashable, Repr, Inhabited
+
+def FactRow.code (f : FactRow) : List Nat := [f.request, f.key, f.stack, f.owner, f.kind, f.target]
+
+/--
+The oracle's own record of a key edge, made when it reads the step that records the edge. No model
+step reads it, and only the oracle's verdicts remove an entry before its work ends. `pos` is the
+recording work's position, so the entry names the request that recorded it.
+-/
+structure TrailEdge where
+  source : Nat
+  key : Nat
+  target : Nat
+  kind : Nat
+  pos : Nat
+  deriving BEq, Hashable, Repr, Inhabited
+
+def TrailEdge.code (e : TrailEdge) : List Nat := [e.source, e.kind, e.key, e.target, e.pos]
+
+abbrev ModelTable := Table Nat Nat
+
+def encodeTarget : Target Nat Nat → Nat
+  | .key k => 2 * k
+  | .snapshot s => 2 * s + 1
+
+def decodeTarget (n : Nat) : Target Nat Nat :=
+  if n % 2 == 0 then .key (n / 2) else .snapshot (n / 2)
+
+def encodeTable (t : ModelTable) : Array Nat := Id.run do
+  let mut out := #[t.nextRecord, t.nextJoin, t.reservations.size]
+  for (key, value) in t.reservations.toArray.qsort (fun a b => a.1 < b.1) do
+    out := out.push key |>.push value
+  out := out.push t.records.size
+  for (record, value) in t.records.toArray.qsort (fun a b => a.1 < b.1) do
+    out := out.push record |>.push value.key |>.push (value.parent?.map (· + 1) |>.getD 0)
+      |>.push (if value.finished then 1 else 0)
+  out := out.push t.live.size
+  for (key, records) in t.live.toArray.qsort (fun a b => a.1 < b.1) do
+    out := out.push key |>.push records.length
+    for record in records do out := out.push record
+  out := out.push t.joins.size
+  for (id, value) in t.joins.toArray.qsort (fun a b => a.1 < b.1) do
+    out := out.push id |>.push value.target |>.push (value.owner?.map (· + 1) |>.getD 0)
+      |>.push (value.scope?.map (· + 1) |>.getD 0)
+      |>.push (if value.outlivesOwner then 1 else 0) |>.push (if value.counted then 1 else 0)
+      |>.push (if value.ownerEnded then 1 else 0) |>.push value.stack.length
+    for key in value.stack do out := out.push key
+  out := out.push t.kept.size
+  for (token, targets) in t.kept.toArray.qsort (fun a b => a.1 < b.1) do
+    out := out.push token |>.push targets.length
+    for target in targets do out := out.push (encodeTarget target)
+  return out
+
+def readNat (data : Array Nat) : StateM Nat Nat := do
+  let position ← get
+  set (position + 1)
+  return data[position]!
+
+def decodeTable (data : Array Nat) : ModelTable := Id.run do
+  let decode : StateM Nat ModelTable := do
+    let nextRecord ← readNat data
+    let nextJoin ← readNat data
+    let mut t : ModelTable := {nextRecord, nextJoin}
+    let count ← readNat data
+    for _ in [0:count] do
+      let key ← readNat data
+      let value ← readNat data
+      t := {t with reservations := t.reservations.insert key value}
+    let count ← readNat data
+    for _ in [0:count] do
+      let record ← readNat data
+      let key ← readNat data
+      let parent ← readNat data
+      let finished ← readNat data
+      let row : WorkRecord Nat := {
+        key := key
+        parent? := if parent == 0 then none else some (parent - 1)
+        finished := finished != 0}
+      t := {t with records := t.records.insert record row}
+    let count ← readNat data
+    for _ in [0:count] do
+      let key ← readNat data
+      let length ← readNat data
+      let mut records := #[]
+      for _ in [0:length] do records := records.push (← readNat data)
+      t := {t with live := t.live.insert key records.toList}
+    let count ← readNat data
+    for _ in [0:count] do
+      let id ← readNat data
+      let target ← readNat data
+      let owner ← readNat data
+      let scope ← readNat data
+      let outlivesOwner ← readNat data
+      let counted ← readNat data
+      let ownerEnded ← readNat data
+      let length ← readNat data
+      let mut stack := #[]
+      for _ in [0:length] do stack := stack.push (← readNat data)
+      let row : Join Nat := {
+        target := target
+        owner? := if owner == 0 then none else some (owner - 1)
+        scope? := if scope == 0 then none else some (scope - 1)
+        outlivesOwner := outlivesOwner != 0
+        counted := counted != 0
+        ownerEnded := ownerEnded != 0
+        stack := stack.toList}
+      t := {t with joins := t.joins.insert id row}
+    let count ← readNat data
+    for _ in [0:count] do
+      let token ← readNat data
+      let length ← readNat data
+      let mut targets := #[]
+      for _ in [0:length] do targets := targets.push (decodeTarget (← readNat data))
+      t := {t with kept := t.kept.insert token targets.toList}
+    return t
+  return decode.run' 0
+
+/-- The runtime instance's monad, in which Lake runs the transitions under the store's lock. -/
+abbrev Cells := StateT (CellTable Nat Nat) BaseIO
+
+/-- The writes of `TableStore`, in the order of `Counted`'s counts. -/
+def setters : Array String := #["setNextRecord", "setNextJoin", "setJoins", "setIndex",
+  "setReservation", "setLive", "setKeyHolders", "addRecord", "setFinished", "setJob", "setLinks",
+  "setKept", "setKeptLinks", "setHolders"]
+
+/--
+The runtime instance, counting the calls of each write in `setters`' order: every write must be
+called by some sequence, so that no cell is left out of the comparison.
+-/
+abbrev Counted := StateT (Array Nat) Cells
+
+def wrote (i : Nat) : Counted Unit := modifyThe (Array Nat) (·.modify i (· + 1))
+
+def addWrites (a b : Array Nat) : Array Nat :=
+  (Array.range setters.size).map fun i => a.getD i 0 + b.getD i 0
+
+instance : TableStore Nat Nat Counted where
+  nextRecord := monadLift (TableStore.nextRecord (m := Cells))
+  setNextRecord r := do wrote 0; monadLift (TableStore.setNextRecord (m := Cells) r)
+  nextJoin := monadLift (TableStore.nextJoin (m := Cells))
+  setNextJoin id := do wrote 1; monadLift (TableStore.setNextJoin (m := Cells) id)
+  joins := monadLift (TableStore.joins (m := Cells))
+  setJoins joins := do wrote 2; monadLift (TableStore.setJoins (m := Cells) joins)
+  index := monadLift (TableStore.index (m := Cells))
+  setIndex index := do wrote 3; monadLift (TableStore.setIndex (m := Cells) index)
+  reservation? k := monadLift (TableStore.reservation? (m := Cells) k)
+  setReservation k v := do wrote 4; monadLift (TableStore.setReservation (m := Cells) k v)
+  live? k := monadLift (TableStore.live? (m := Cells) k)
+  setLive k v := do wrote 5; monadLift (TableStore.setLive (m := Cells) k v)
+  keyHolders? k := monadLift (TableStore.keyHolders? (m := Cells) k)
+  setKeyHolders k v := do wrote 6; monadLift (TableStore.setKeyHolders (m := Cells) k v)
+  record? r := monadLift (TableStore.record? (m := Cells) r)
+  finished? r := monadLift (TableStore.finished? (m := Cells) r)
+  key? r := monadLift (TableStore.key? (m := Cells) r)
+  job r := monadLift (TableStore.job (m := Cells) r)
+  links r := monadLift (TableStore.links (m := Cells) r)
+  addRecord r w := do wrote 7; monadLift (TableStore.addRecord (m := Cells) r w)
+  setFinished r v := do wrote 8; monadLift (TableStore.setFinished (m := Cells) r v)
+  setJob r v := do wrote 9; monadLift (TableStore.setJob (m := Cells) r v)
+  setLinks r v := do wrote 10; monadLift (TableStore.setLinks (m := Cells) r v)
+  kept? t := monadLift (TableStore.kept? (m := Cells) t)
+  setKept t v := do wrote 11; monadLift (TableStore.setKept (m := Cells) t v)
+  keptLinks? t := monadLift (TableStore.keptLinks? (m := Cells) t)
+  setKeptLinks t v := do wrote 12; monadLift (TableStore.setKeptLinks (m := Cells) t v)
+  holders? t := monadLift (TableStore.holders? (m := Cells) t)
+  setHolders t v := do wrote 13; monadLift (TableStore.setHolders (m := Cells) t v)
+
+def pushSets (out : Array Nat) (sets : Array (Nat × Std.TreeSet Nat)) : Array Nat :=
+  sets.foldl (init := out.push sets.size) fun out (key, set) =>
+    set.toList.foldl (·.push ·) (out.push key |>.push set.size)
+
+/-- The table's fields that `encodeTable` leaves out, for the differential check. -/
+def encodeRest (t : ModelTable) : Array Nat := Id.run do
+  let mut out := #[t.records.size]
+  for (record, value) in t.records.toList do
+    out := out.push record |>.push value.job.length
+    for token in value.job do out := out.push token
+    out := out.push value.links.length
+    for (holder, held) in value.links do out := out.push holder |>.push held
+  out := out.push t.keptLinks.size
+  for (holder, held) in t.keptLinks.toList do
+    out := out.push holder |>.push held.length
+    for id in held do out := out.push id
+  out := out.push t.holders.size
+  for (id, up) in t.holders.toList do
+    out := out.push id |>.push up.links.length
+    for (holder, record) in up.links do out := out.push holder |>.push record
+    out := out.push up.members.size
+    for (holder, record) in up.members.toList do out := out.push holder |>.push record
+  out := pushSets out (t.keyHolders.toArray.qsort (fun a b => a.1 < b.1))
+  let index := t.index
+  out := pushSets (out.push index.through) (index.byKey.toArray.qsort (fun a b => a.1 < b.1))
+  out := pushSets out index.byTarget.toArray
+  out := pushSets out index.byScope.toArray
+  out := pushSets out index.byOwner.toArray
+  return index.untasked.toList.foldl (·.push ·) (out.push index.untasked.size)
+
+def encodeOutcome (encode : α → List Nat) (o : Outcome α) : List Nat :=
+  o.endedJoins :: o.finished.length :: o.finished ++ encode o.value
+
+def encodeUnit (_ : Unit) : List Nat := []
+
+def encodeReserve : ReserveResult → List Nat
+  | .stored => [0]
+  | .reserved r => [1, r]
+  | .mustJoin r => [2, r]
+
+def encodeCycle : Option (List Nat) → List Nat
+  | none => [0]
+  | some keys => 1 :: keys
+
+def encodeJoin : Except (List Nat) JoinId → List Nat
+  | .ok id => [0, id]
+  | .error keys => 1 :: keys
+
+def encodeHold (h : HoldResult) : List Nat := [h.resumed, if h.check then 1 else 0]
+
+/-- Compares the pure instance's outcome and table after a transition with the runtime instance's. -/
+def divergence (outcome : List Nat) (table : ModelTable) (runtimeOutcome : List Nat)
+    (runtimeTable : ModelTable) : Option String :=
+  let expected := (outcome, encodeTable table, encodeRest table)
+  let actual := (runtimeOutcome, encodeTable runtimeTable, encodeRest runtimeTable)
+  if expected == actual then none else
+    some s!"pure instance outcome={expected.1} table={expected.2.1} rest={expected.2.2}; runtime instance outcome={actual.1} table={actual.2.1} rest={actual.2.2}"
+
+/--
+A transition that a step ran through the pure instance from `before`, kept with the same transition
+through the runtime instance until `explore` compares the two.
+-/
+structure Applied where
+  name : String
+  before : ModelTable
+  after : ModelTable
+  outcome : List Nat
+  runtime : Counted (List Nat)
+
+/-- Reruns the transition through the runtime instance, on fresh cells that hold `before`. -/
+def Applied.check (a : Applied) (writes : Array Nat) : BaseIO (Option String × Array Nat) := do
+  let ((outcome, writes), cells) ← (a.runtime.run writes).run (← CellTable.ofTable a.before)
+  let diverged := (divergence a.outcome a.after outcome (← cells.toTable)).map
+    (s!"{a.name} from table={encodeTable a.before} rest={encodeRest a.before}: " ++ ·)
+  return (diverged, writes)
+
+/--
+The table stays beside its canonical encoding so steps that touch it do not rebuild `HashMap`s on
+every transition; `BEq` and `State.memoKey` read only the canonical flat arrays. The steps are pure, so
+`log` carries the transitions of the step that made the state to `explore`, which runs in `IO`.
+-/
+structure State where
+  fingerprint : UInt64 := 0
+  records : Array RecordRow := #[]
+  requests : Array RequestRow := #[]
+  edges : Array EdgeRow := #[]
+  joins : Array JoinRow := #[]
+  facts : Array FactRow := #[]
+  trail : Array TrailEdge := #[]
+  store : Array Nat := #[]
+  tableData : Array Nat := encodeTable ({nextRecord := 0} : ModelTable)
+  table : ModelTable := {nextRecord := 0}
+  counter : Nat := 0
+  lock : Nat := 0
+  log : Array Applied := #[]
+  deriving Inhabited
+
+instance : BEq State where
+  beq a b :=
+    a.fingerprint == b.fingerprint && a.counter == b.counter && a.lock == b.lock &&
+    a.store == b.store && a.records == b.records && a.requests == b.requests &&
+    a.edges == b.edges && a.joins == b.joins && a.facts == b.facts && a.trail == b.trail &&
+    a.tableData == b.tableData
+
+instance : Repr State where
+  reprPrec s p := reprPrec (s.records, s.requests, s.edges, s.joins, s.facts, s.trail, s.store, s.counter, s.lock) p
+
+def finalizeState (s : State) : State :=
+  {s with
+    fingerprint := mixHash (hash s.records) <| mixHash (hash s.requests) <|
+      mixHash (hash s.edges) <| mixHash (hash s.joins) <| mixHash (hash s.facts) <| mixHash (hash s.trail) <|
+      mixHash (hash s.store) <| mixHash (hash s.tableData) <| mixHash (hash s.counter) (hash s.lock)}
+
+/--
+LEB128: a byte's top bit says that another byte of the same number follows, so no number's code is a
+prefix of another's and a run of codes splits back into its numbers.
+-/
+partial def putNat (out : ByteArray) (n : Nat) : ByteArray :=
+  if n < 128 then out.push n.toUInt8 else putNat (out.push (n % 128 + 128).toUInt8) (n / 128)
+
+/-- A field that its row's mask marks as 0 takes no bytes. -/
+def putSome (out : ByteArray) (n : Nat) : ByteArray := if n == 0 then out else putNat out n
+
+def flag (b : Bool) (bit : Nat) : Nat := if b then bit else 0
+
+def nonzero (n : Nat) (bit : Nat) : Nat := if n == 0 then 0 else bit
+
+@[inline] def putArray (out : ByteArray) (a : Array α) (put : ByteArray → α → ByteArray) : ByteArray :=
+  a.foldl put (putNat out a.size)
+
+def RecordRow.encode (out : ByteArray) : RecordRow → ByteArray
+  | ⟨key, parent, stack, request, stage, pos, child, cont, contPos, contChild, contShare, contError, contJoins,
+      dcont, dcontPos, dcontChild, dcontShare, dcontJoins, count, creationLeft, creationError, jobError, hasJob,
+      jobEnded, jobDone, published, finished, live, joinable, settle, debit⟩ =>
+    let flags := flag contShare 1 + flag dcontShare 2 + flag creationLeft 4 + flag hasJob 8 + flag jobEnded 16 +
+      flag jobDone 32 + flag published 64 + flag finished 128 + flag live 256 + flag joinable 512 + flag settle 1024
+    let mask := nonzero key 1 + nonzero parent 2 + nonzero stack 4 + nonzero request 8 + nonzero pos 16 +
+      nonzero child 32 + nonzero contPos 64 + nonzero contChild 128 + nonzero contError 256 + nonzero contJoins 512 +
+      nonzero dcontPos 1024 + nonzero dcontChild 2048 + nonzero dcontJoins 4096 + nonzero count 8192 +
+      nonzero creationError 16384 + nonzero jobError 32768 + nonzero debit 65536
+    putNat out flags |> (putNat · stage.ctorIdx) |> (putNat · cont.ctorIdx) |> (putNat · dcont.ctorIdx) |>
+      (putNat · mask) |> (putSome · key) |> (putSome · parent) |> (putSome · stack) |> (putSome · request) |>
+      (putSome · pos) |> (putSome · child) |> (putSome · contPos) |> (putSome · contChild) |>
+      (putSome · contError) |> (putSome · contJoins) |> (putSome · dcontPos) |> (putSome · dcontChild) |>
+      (putSome · dcontJoins) |> (putSome · count) |> (putSome · creationError) |> (putSome · jobError) |>
+      (putSome · debit)
+
+def RequestRow.encode (out : ByteArray) : RequestRow → ByteArray
+  | ⟨key, stack, owner, kind, awaitJob, pc, target, newCreation, joinId, result, edgeAdded⟩ =>
+    let flags := flag awaitJob 1 + flag newCreation 2 + flag edgeAdded 4
+    let mask := nonzero key 1 + nonzero stack 2 + nonzero owner 4 + nonzero kind 8 + nonzero target 16 +
+      nonzero joinId 32 + nonzero result 64
+    putNat out flags |> (putNat · pc.ctorIdx) |> (putNat · mask) |> (putSome · key) |> (putSome · stack) |>
+      (putSome · owner) |> (putSome · kind) |> (putSome · target) |> (putSome · joinId) |> (putSome · result)
+
+def EdgeRow.encode (out : ByteArray) : EdgeRow → ByteArray
+  | ⟨source, key, target, kind, present, mark⟩ =>
+    putNat out source |> (putNat · key) |> (putNat · target) |> (putNat · kind) |> (putNat · (flag present 1)) |>
+      (putNat · mark)
+
+def JoinRow.encode (out : ByteArray) : JoinRow → ByteArray
+  | ⟨request, active⟩ => putNat (putNat out request) (flag active 1)
+
+def FactRow.encode (out : ByteArray) : FactRow → ByteArray
+  | ⟨request, key, stack, owner, kind, target⟩ =>
+    putNat out request |> (putNat · key) |> (putNat · stack) |> (putNat · owner) |> (putNat · kind) |>
+      (putNat · target)
+
+def TrailEdge.encode (out : ByteArray) : TrailEdge → ByteArray
+  | ⟨source, key, target, kind, pos⟩ =>
+    putNat out source |> (putNat · key) |> (putNat · target) |> (putNat · kind) |> (putNat · pos)
+
+/-- `explore`'s memo holds these bytes (`State.memoKey`) in place of the state's rows. -/
+structure MemoKey where
+  bytes : ByteArray
+
+instance : BEq MemoKey := ⟨fun a b => a.bytes == b.bytes⟩
+
+def readU64 (b : ByteArray) (pos : Nat) : UInt64 := Id.run do
+  let mut h : UInt64 := 0
+  for i in [0:8] do h := h ||| (b.get! (pos + i)).toUInt64 <<< (8 * i).toUInt64
+  return h
+
+/-- A key's first eight bytes are its state's fingerprint (`State.memoKey`). -/
+instance : Hashable MemoKey := ⟨fun k => readU64 k.bytes 0⟩
+
+/--
+Two states must share a key exactly when `BEq State` holds, so the key encodes every field that `BEq`
+compares and no other: a compared field left out merges states, and an ignored field put in splits them.
+Each array's length precedes its rows and a row's flags and mask precede the fields they cover, so the bytes
+decode back (`MemoKey.decode`).
+-/
+def State.memoKey : State → MemoKey
+  -- `BEq State` ignores `table` (it compares `tableData`) and `log`.
+  | ⟨fingerprint, records, requests, edges, joins, facts, trail, store, tableData, _table, counter, lock, _log⟩ =>
+    Id.run do
+      let mut out := ByteArray.emptyWithCapacity 256
+      for i in [0:8] do out := out.push (fingerprint >>> (8 * i).toUInt64).toUInt8
+      out := putNat (putNat out counter) lock
+      out := putArray out store putNat
+      out := putArray out tableData putNat
+      out := putArray out records RecordRow.encode
+      out := putArray out requests RequestRow.encode
+      out := putArray out edges EdgeRow.encode
+      out := putArray out joins JoinRow.encode
+      out := putArray out facts FactRow.encode
+      out := putArray out trail TrailEdge.encode
+      return ⟨out⟩
+
+/-- A probe's buffer keeps room to grow; a stored key holds only its bytes. -/
+def MemoKey.compact (k : MemoKey) : MemoKey := ⟨k.bytes.extract 0 k.bytes.size⟩
+
+/-- The fields that `BEq State` compares, as `MemoKey.decode` reads them back. -/
+structure KeyFields where
+  fingerprint : UInt64
+  counter : Nat
+  lock : Nat
+  store : Array Nat
+  tableData : Array Nat
+  records : Array RecordRow
+  requests : Array RequestRow
+  edges : Array EdgeRow
+  joins : Array JoinRow
+  facts : Array FactRow
+  trail : Array TrailEdge
+  deriving BEq, Repr
+
+def State.keyFields (s : State) : KeyFields :=
+  {fingerprint := s.fingerprint, counter := s.counter, lock := s.lock, store := s.store, tableData := s.tableData,
+   records := s.records, requests := s.requests, edges := s.edges, joins := s.joins, facts := s.facts,
+   trail := s.trail}
+
+partial def readCodeAt (b : ByteArray) (pos shift acc : Nat) : Nat × Nat :=
+  let byte := (b.get! pos).toNat
+  let acc := acc + byte % 128 * 2 ^ shift
+  if byte < 128 then (acc, pos + 1) else readCodeAt b (pos + 1) (shift + 7) acc
+
+def readCode (b : ByteArray) : StateM Nat Nat := modifyGet fun pos => readCodeAt b pos 0 0
+
+def readSome (b : ByteArray) (mask bit : Nat) : StateM Nat Nat :=
+  if mask / bit % 2 == 1 then readCode b else pure 0
+
+def bitSet (n bit : Nat) : Bool := n / bit % 2 == 1
+
+def readArray (b : ByteArray) (read : StateM Nat α) : StateM Nat (Array α) := do
+  let n ← readCode b
+  let mut out : Array α := #[]
+  for _ in [0:n] do out := out.push (← read)
+  return out
+
+/-- Indexed by `ctorIdx`, which the encoders write. -/
+def stages : Array Stage := #[.reserved, .creating, .inserted, .success, .aborting, .failure]
+
+def conts : Array Cont := #[.absent, .ready, .busy, .finishing, .ended, .done]
+
+def pcs : Array PC := #[.read, .miss, .counter, .check, .creating, .joinCons, .joinScan, .promise, .endJoin, .waiting,
+  .earlyRelease, .done, .edge, .mark]
+
+def RecordRow.decode (b : ByteArray) : StateM Nat RecordRow := do
+  let flags ← readCode b
+  let stage := stages[(← readCode b)]!
+  let cont := conts[(← readCode b)]!
+  let dcont := conts[(← readCode b)]!
+  let mask ← readCode b
+  let key ← readSome b mask 1
+  let parent ← readSome b mask 2
+  let stack ← readSome b mask 4
+  let request ← readSome b mask 8
+  let pos ← readSome b mask 16
+  let child ← readSome b mask 32
+  let contPos ← readSome b mask 64
+  let contChild ← readSome b mask 128
+  let contError ← readSome b mask 256
+  let contJoins ← readSome b mask 512
+  let dcontPos ← readSome b mask 1024
+  let dcontChild ← readSome b mask 2048
+  let dcontJoins ← readSome b mask 4096
+  let count ← readSome b mask 8192
+  let creationError ← readSome b mask 16384
+  let jobError ← readSome b mask 32768
+  let debit ← readSome b mask 65536
+  return ⟨key, parent, stack, request, stage, pos, child, cont, contPos, contChild, bitSet flags 1, contError,
+    contJoins, dcont, dcontPos, dcontChild, bitSet flags 2, dcontJoins, count, bitSet flags 4, creationError, jobError,
+    bitSet flags 8, bitSet flags 16, bitSet flags 32, bitSet flags 64, bitSet flags 128, bitSet flags 256,
+    bitSet flags 512, bitSet flags 1024, debit⟩
+
+def RequestRow.decode (b : ByteArray) : StateM Nat RequestRow := do
+  let flags ← readCode b
+  let pc := pcs[(← readCode b)]!
+  let mask ← readCode b
+  let key ← readSome b mask 1
+  let stack ← readSome b mask 2
+  let owner ← readSome b mask 4
+  let kind ← readSome b mask 8
+  let target ← readSome b mask 16
+  let joinId ← readSome b mask 32
+  let result ← readSome b mask 64
+  return ⟨key, stack, owner, kind, bitSet flags 1, pc, target, bitSet flags 2, joinId, result, bitSet flags 4⟩
+
+def EdgeRow.decode (b : ByteArray) : StateM Nat EdgeRow := do
+  let source ← readCode b
+  let key ← readCode b
+  let target ← readCode b
+  let kind ← readCode b
+  let present ← readCode b
+  let mark ← readCode b
+  return ⟨source, key, target, kind, present == 1, mark⟩
+
+def JoinRow.decode (b : ByteArray) : StateM Nat JoinRow := do
+  let request ← readCode b
+  let active ← readCode b
+  return ⟨request, active == 1⟩
+
+def FactRow.decode (b : ByteArray) : StateM Nat FactRow := do
+  let request ← readCode b
+  let key ← readCode b
+  let stack ← readCode b
+  let owner ← readCode b
+  let kind ← readCode b
+  let target ← readCode b
+  return ⟨request, key, stack, owner, kind, target⟩
+
+def TrailEdge.decode (b : ByteArray) : StateM Nat TrailEdge := do
+  let source ← readCode b
+  let key ← readCode b
+  let target ← readCode b
+  let kind ← readCode b
+  let pos ← readCode b
+  return ⟨source, key, target, kind, pos⟩
+
+/-- The fields a key encodes, read in `State.memoKey`'s order; `none` when bytes are left over. -/
+def MemoKey.decode (k : MemoKey) : Option KeyFields :=
+  let b := k.bytes
+  let read : StateM Nat KeyFields := do
+    set 8
+    let counter ← readCode b
+    let lock ← readCode b
+    let store ← readArray b (readCode b)
+    let tableData ← readArray b (readCode b)
+    let records ← readArray b (RecordRow.decode b)
+    let requests ← readArray b (RequestRow.decode b)
+    let edges ← readArray b (EdgeRow.decode b)
+    let joins ← readArray b (JoinRow.decode b)
+    let facts ← readArray b (FactRow.decode b)
+    let trail ← readArray b (TrailEdge.decode b)
+    return {
+      fingerprint := readU64 b 0, counter, lock, store, tableData, records, requests, edges, joins, facts, trail}
+  let (fields, pos) := Id.run (read.run 0)
+  if pos == b.size then some fields else none
+
+structure Impl where
+  name : String := "repaired"
+  old : Bool := false
+  releaseJoins : Bool := false
+  releaseKeys : Bool := false
+  omitEarly : Bool := false
+  retain : Bool := false
+  publishFailure : Bool := true
+  retainFailure : Bool := false
+  onlyWithJoin : Bool := false
+  mapEnded : Bool := false
+  doubleFinish : Bool := false
+  ignoreCount : Bool := false
+  aggregateScope : Bool := false
+  countOnlyEnd : Bool := false
+  allStackKeys : Bool := false
+  earlyShare : Bool := false
+  attemptsAsKeys : Bool := false
+  extraKey : Bool := false
+  swapKey : Bool := false
+  lostRetire : Bool := false
+  propertyOnly : Nat := 0
+  deriving Repr
+
+def repaired : Impl := {}
+
+def checking (impl : Impl) (property : Nat) : Bool :=
+  impl.propertyOnly == 0 || impl.propertyOnly == property
+
+def controls : Array (Impl × String × List Nat) := #[
+  ({name := "old-lookup-create-insert", old := true}, "oneCreation", [1]),
+  ({name := "joins-end-with-reserved-creation", releaseJoins := true}, "shape4", [2, 3]),
+  ({name := "key-edges-end-with-creation", releaseKeys := true}, "shape5", [3]),
+  ({name := "key-edges-end-with-creation", releaseKeys := true}, "shape2", [3]),
+  ({name := "omit-continuation-during-creation", omitEarly := true}, "shape6", [3]),
+  ({name := "edges-until-build-end", retain := true}, "joinerEnds", [3]),
+  ({name := "failure-never-published", publishFailure := false}, "failShared", [2]),
+  ({name := "failed-reservation-retained", retainFailure := true}, "failShared", [4]),
+  ({name := "fetch-edges-only-with-live-join", onlyWithJoin := true}, "cycleAfterCreation", [3]),
+  ({name := "ended-only-at-finish-map", mapEnded := true}, "finishMapOrder", [3]),
+  ({name := "ignore-started-work-count", ignoreCount := true}, "endedChild", [3]),
+  ({name := "joins-kept-while-record-live", aggregateScope := true}, "siblingJoin", [3]),
+  ({name := "joins-kept-while-record-live", aggregateScope := true}, "siblingJoinTwoRoots", [3]),
+  ({name := "job-end-read-through-count", countOnlyEnd := true}, "jobEndedLag", [3]),
+  ({name := "every-stack-key-counts", allStackKeys := true}, "outerEnded", [3]),
+  ({name := "release-before-inner-await", earlyShare := true}, "boundWork", [3]),
+  ({name := "attempts-in-place-of-keys", attemptsAsKeys := true}, "retryAlias", [3]),
+  ({name := "attempts-in-place-of-keys", attemptsAsKeys := true}, "cycleAfterCreation", [3]),
+  ({name := "extraKey", extraKey := true}, "doubleFinish", [3]),
+  ({name := "extraKey", extraKey := true}, "siblingJoinTwoRoots", [3]),
+  ({name := "swapKey", swapKey := true}, "doubleFinish", [3]),
+  ({name := "swapKey", swapKey := true}, "siblingJoinTwoRoots", [3]),
+  ({name := "lostRetire", lostRetire := true}, "oneCreation", [6])]
+
+partial def stackValues (base code : Nat) : List Nat :=
+  if code == 0 then [] else (code % base - 1) :: stackValues base (code / base)
+
+def stackOf (s : State) (q : RequestRow) : List Nat :=
+  q.key :: stackValues (s.store.size + 1) q.stack
+
+def creationRunning (r : RecordRow) : Bool := r.stage == .reserved || r.stage == .creating
+
+def contLive (r : RecordRow) : Bool := r.cont != .absent && r.cont != .ended && r.cont != .done
+
+def dcontLive (r : RecordRow) : Bool := r.dcont != .absent && r.dcont != .ended && r.dcont != .done
+
+def ownLive (r : RecordRow) : Bool := creationRunning r || (r.hasJob && !r.jobEnded)
+
+def actualLive (r : RecordRow) : Bool :=
+  !r.creationLeft || (r.hasJob && !r.jobEnded) || contLive r || dcontLive r
+
+def keyLive (s : State) (key : Nat) : Bool :=
+  s.records.any fun r => r.key == key && actualLive r
+
+def oracleStack (s : State) (q : RequestRow) : List Nat :=
+  q.key :: (stackValues (s.store.size + 1) q.stack).filter (fun key => key != q.key && keyLive s key)
+
+def scopeLive (s : State) (q : RequestRow) : Bool :=
+  if q.owner == 0 then q.pc != .done
+  else
+    let r := s.records[q.owner - 1]!
+    match q.kind with
+    | 2 => contLive r
+    | 3 => dcontLive r
+    | _ => ownLive r
+
+def kindLive (s : State) (source kind : Nat) : Bool :=
+  let r := s.records[source]!
+  match kind with
+  | 3 => creationRunning r || dcontLive r
+  | 2 => contLive r || ownLive r
+  | _ => ownLive r
+
+def edgeLive (s : State) (e : EdgeRow) : Bool := kindLive s e.source e.kind
+
+def trailLive (s : State) (e : TrailEdge) : Bool := kindLive s e.source e.kind
+
+/-- A work's position stays fixed while one of its requests runs and moves on before the next one. -/
+def workPos (s : State) (source kind : Nat) : Nat :=
+  let r := s.records[source]!
+  match kind with
+  | 2 => r.contPos
+  | 3 => r.dcontPos
+  | _ => r.pos
+
+def sameEdge (q : RequestRow) (e : TrailEdge) : Bool :=
+  e.source + 1 == q.owner && e.kind == q.kind && e.key == q.key && e.target == q.target
+
+def recordedBy (s : State) (q : RequestRow) (e : TrailEdge) : Bool :=
+  q.owner != 0 && sameEdge q e && e.pos == workPos s e.source e.kind
+
+/-- A fetch whose work already recorded the same edge adds none: that entry counted from its own verdict. -/
+def recordTrail (s : State) (q : RequestRow) : State :=
+  if q.owner == 0 || s.trail.any (sameEdge q) then s else
+    let e : TrailEdge := {source := q.owner - 1, key := q.key, target := q.target, kind := q.kind, pos := workPos s (q.owner - 1) q.kind}
+    let i := (s.trail.findIdx? (e.code < ·.code)).getD s.trail.size
+    {s with trail := s.trail.insertIdx! i e}
+
+/--
+At a check whose verdict found a cycle, the edge this request recorded stops counting; one that an
+earlier fetch of the same work recorded stays.
+-/
+def stopTrail (s : State) (q : RequestRow) : State :=
+  {s with trail := s.trail.filter (!recordedBy s q ·)}
+
+/--
+A fetch's verdict leaves out each other fetch that has recorded its edge and whose own verdict, at
+`mark` or `check`, is still to come: that verdict counts this fetch's edge.
+-/
+def fetchView (s : State) (q : RequestRow) : State :=
+  {s with trail := s.trail.filter fun e => !(s.requests.any fun r =>
+    (r.pc == .counter || r.pc == .mark || r.pc == .check) && !(r.owner == q.owner && r.kind == q.kind) &&
+      recordedBy s r e)}
+
+def recordEnded (impl : Impl) (r : RecordRow) : Bool :=
+  if impl.retain then false
+  else if impl.ignoreCount then r.creationLeft && (!r.hasJob || r.jobEnded)
+  else r.count == 0 && (!r.hasJob || (if impl.mapEnded then r.jobDone else r.jobEnded))
+
+/--
+The retire is due on the runtime's word: no share, in a life, and no published job whose finish map
+has not run.
+-/
+def retireDue (impl : Impl) (r : RecordRow) : Bool :=
+  r.live && (r.count == 0 || impl.ignoreCount && r.jobDone) && (!r.hasJob || r.jobDone)
+
+def algorithmOwnLive (impl : Impl) (r : RecordRow) : Bool :=
+  if impl.countOnlyEnd then !recordEnded impl r
+  else creationRunning r || (r.hasJob && !(if impl.mapEnded then r.jobDone else r.jobEnded))
+
+def algorithmScopeLive (impl : Impl) (s : State) (q : RequestRow) : Bool :=
+  if impl.retain then true
+  else if q.owner == 0 then q.pc != .done
+  else
+    let r := s.records[q.owner - 1]!
+    if impl.aggregateScope then actualLive r
+    else match q.kind with
+      | 2 => contLive r && (!impl.earlyShare || r.contShare)
+      | 3 => dcontLive r && (!impl.earlyShare || r.dcontShare)
+      | _ => algorithmOwnLive impl r
+
+def algorithmEdgeLive (impl : Impl) (s : State) (e : EdgeRow) : Bool :=
+  let r := s.records[e.source]!
+  e.present && !r.finished && (impl.retain || match e.kind with
+    | 3 => creationRunning r || (dcontLive r && (!impl.earlyShare || r.dcontShare))
+    | 2 => (contLive r && (!impl.earlyShare || r.contShare)) || algorithmOwnLive impl r
+    | _ => algorithmOwnLive impl r)
+
+partial def ancestors (s : State) (owner : Nat) : List Nat :=
+  if owner == 0 then [] else (owner - 1) :: ancestors s s.records[owner - 1]!.parent
+
+def searchStack (impl : Impl) (s : State) (q : RequestRow) : List Nat :=
+  if impl.attemptsAsKeys then q.target :: ancestors s q.owner else stackOf s q
+
+def dummyBase : Nat := 1000
+
+def makeTable (impl : Impl) (s : State) : ModelTable := Id.run do
+  let t := s.table
+  if impl.attemptsAsKeys then
+    let live := t.live.fold (fun m _ records => records.foldl (fun m r => m.insert r [r]) m)
+      ({} : PersistentMap Nat (List Nat))
+    return {t with live := live, records := t.records.map fun id r => {r with key := id}}
+  if impl.allStackKeys then
+    let mut t := t
+    for key in [0:s.store.size] do
+      if !(t.live.getD key []).any (fun r => t.records[r]?.any (!·.finished)) then
+        let id := dummyBase + key
+        t := {t with
+          records := t.records.insert id {key := key}
+          live := t.live.insert key (id :: t.live.getD key [])}
+    return t
+  return t
+
+def restoreTable (impl : Impl) (s : State) (t : ModelTable) : ModelTable := Id.run do
+  if !impl.attemptsAsKeys && !impl.allStackKeys then return t
+  let n := s.records.size
+  let records := t.records.filter fun id _ => id < n
+  let records := if impl.attemptsAsKeys then
+      records.map fun id r => {r with key := s.records[id]!.key}
+    else records
+  let members := t.live.fold (fun members _ ids => ids.foldl (fun m id => m.insert id) members)
+    ({} : Std.HashSet Nat)
+  let mut live : PersistentMap Nat (List Nat) := {}
+  for id in [0:n] do
+    if members.contains id then
+      let key := s.records[id]!.key
+      live := live.insert key (id :: live.getD key [])
+  return {t with records := records, live := live}
+
+/-- A continuation's task token, which the runtime's `.task` scope gives its edges and its joins. -/
+def taskToken (source kind : Nat) : Option Nat := if kind >= 2 then some (2 * source + kind) else none
+
+def modelEdges (impl : Impl) (s : State) (fetch : Bool) (source : Nat) : Id (List (Target Nat Nat × Option Nat)) :=
+  pure <| s.edges.foldl (fun es e =>
+    if e.source == source && algorithmEdgeLive impl s e && !(fetch && e.mark != 0) then
+      let target : Target Nat Nat := .key (if impl.attemptsAsKeys then e.target else e.key)
+      (target, taskToken source e.kind) :: es
+    else es) []
+
+/--
+The runtime's `ended` reader is its retire claim: the check finishes each life it answers true for, and
+`claimRetired` turns that record's `live` off in the same step.
+-/
+def modelEnded (impl : Impl) (s : State) (id : Nat) : Id Bool :=
+  pure <| (s.records[id]?.map fun r => r.live && recordEnded impl r).getD false
+
+def modelJobEnded (impl : Impl) (s : State) (id : Nat) : Id Bool :=
+  pure <| match s.records[id]? with
+    | none => false
+    | some r =>
+      if impl.countOnlyEnd then recordEnded impl r
+      else !creationRunning r && (!r.hasJob || (if impl.mapEnded then r.jobDone else r.jobEnded))
+
+/-- A root's or a creation's join ends with its scope; a continuation task's goes `.dormant`. -/
+def modelJoinLife (impl : Impl) (s : State) (id : Nat) : Id JoinLife :=
+  pure <| match s.joins[id]? with
+    | some j =>
+      let q := s.requests[j.request]!
+      if algorithmScopeLive impl s q then .live
+      else if q.owner != 0 && q.kind >= 2 then .dormant
+      else .ended
+    | none => .live
+
+def never (_ : Nat) : Id Bool := pure false
+
+def allLive (_ : Nat) : Id JoinLife := pure .live
+
+def noSnapTokens (_ : Nat) : List Nat := []
+
+def noToken (_ : Nat) : Id (Option TokenView) := pure none
+
+def snapIdentity (snapshot : Nat) : Nat := snapshot
+
+def viaId {n : Type → Type} [Monad n] (f : α → Id β) (a : α) : n β := pure (f a).run
+
+/-- A check's readers as the model and the API checks write them, in `Id`, with `σ := Nat`. -/
+structure IdReaders where
+  edges : Nat → Id (List (Target Nat Nat × Option Nat)) := fun _ => pure []
+  ended : Nat → Id Bool := never
+  jobEnded : Nat → Id Bool := never
+  snapEnded : Nat → Id Bool := never
+  snapTokens : Nat → List Nat := noSnapTokens
+  joinLife : Nat → Id JoinLife := allLive
+  token : Nat → Id (Option TokenView) := noToken
+
+def IdReaders.checkFetch {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdReaders)
+    (source : Nat) (target : Target Nat Nat) : n (Outcome (Option (List Nat))) :=
+  checkFetchM (viaId R.edges) (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
+    R.snapTokens (viaId R.joinLife) (viaId R.token) source target
+
+def IdReaders.checkJoins {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdReaders) :
+    n (Outcome (Option (List Nat))) :=
+  checkJoinsM (viaId R.edges) (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
+    R.snapTokens (viaId R.joinLife) (viaId R.token)
+
+def IdReaders.join {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdReaders)
+    (target : Nat) (stack : List Nat) (owner? : Option Nat) (scope? : Option Nat := none)
+    (outlivesOwner : Bool := false) : n (Outcome (Except (List Nat) JoinId)) :=
+  joinM (viaId R.edges) (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
+    R.snapTokens (viaId R.joinLife) (viaId R.token) target stack owner? scope? outlivesOwner
+
+/-- The readers of a fetch check (`fetch`) skip marked edges; a join's count them. -/
+def modelReaders (impl : Impl) (s : State) (fetch := false) : IdReaders :=
+  {edges := modelEdges impl s fetch, ended := modelEnded impl s, jobEnded := modelJobEnded impl s,
+   joinLife := modelJoinLife impl s}
+
+/-- A transition whose generic form returns only the table, with an empty outcome. -/
+def tableOnly {n : Type → Type} [Monad n] (step : n Unit) : n (Outcome Unit) := do
+  step
+  return {value := ()}
+
+/--
+Runs a step's transition from `t` through the pure instance, and logs it with the same transition
+through the runtime instance for `explore`.
+-/
+def State.apply (s : State) (name : String) (t : ModelTable) (encode : α → List Nat)
+    (step : ∀ {n : Type → Type} [Monad n] [TableStore Nat Nat n], n (Outcome α)) :
+    State × Outcome α × ModelTable :=
+  let (o, after) := Id.run ((@step (StateT ModelTable Id) _ _).run t)
+  let entry : Applied := {
+    name, before := t, after, outcome := encodeOutcome encode o
+    runtime := encodeOutcome encode <$> @step Counted _ _}
+  ({s with log := s.log.push entry}, o, after)
+
+def applyTable (impl : Impl) (s : State) (t : ModelTable) (debit : Nat) (newRequest : Nat := 0) : State := Id.run do
+  let t := restoreTable impl s t
+  let mut records := s.records
+  for id in [0:records.size] do
+    let r := records[id]!
+    let finished := t.records[id]?.any (·.finished)
+    let removed := if impl.doubleFinish && !r.finished && finished then
+      s.joins.foldl (fun n j => n + if j.active && s.requests[j.request]!.owner == id + 1 then 1 else 0) 0
+      else 0
+    records := records.set! id {r with finished := finished, debit := max r.debit removed}
+  let joins := (Array.range t.nextJoin).map fun id =>
+    ({request := if t.joins.contains id then s.joins[id]?.map (·.request) |>.getD newRequest else 0,
+      active := t.joins.contains id} : JoinRow)
+  return {
+    s with
+    records := records
+    counter := s.counter - debit
+    tableData := encodeTable t
+    table := t
+    joins := joins}
+
+/-- The runtime's `suspendRecordJoins`, with its guard for a record that owns no join. -/
+def suspendRecordJoins (impl : Impl) (s : State) (id : Nat) : State :=
+  let t := makeTable impl s
+  if t.index.through ≥ t.nextJoin && (t.index.byOwner.getD id {}).isEmpty then s else
+    let (s, u, t) := s.apply "suspendDormant" t encodeUnit (suspendDormantM (viaId (modelJoinLife impl s)) id)
+    applyTable impl s t u.endedJoins
+
+/-- The runtime's `install` suspends the dormant joins of each record that the transition finished. -/
+def suspendFinished (impl : Impl) (s : State) (finished : List Nat) : State :=
+  finished.foldl (suspendRecordJoins impl) s
+
+def finish (impl : Impl) (s : State) (id : Nat) : State :=
+  if impl.retain then s else
+    let extra := if impl.doubleFinish && s.records[id]!.finished then s.records[id]!.debit else 0
+    let (s, u, t) := s.apply "finishRecord" (makeTable impl s) encodeUnit (finishRecordM id)
+    let s := suspendFinished impl (applyTable impl s t u.endedJoins) (id :: u.finished.erase id)
+    {s with counter := s.counter - extra}
+
+structure Violation where
+  property : Nat
+  message : String
+  deriving Repr
+
+structure Step where
+  actor : Nat
+  kind : Nat
+  pc : PC := .read
+  deriving Repr
+
+abbrev Move := Step × State
+
+
+def broken (property : Nat) (message : String) : Except Violation α := .error {property, message}
+
+def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goal : Option Nat := none) : Bool := Id.run do
+  let mut queue := #[start]
+  let mut seen : Std.HashSet Nat := {}
+  let mut i := 0
+  while i < queue.size do
+    let source := queue[i]!
+    i := i + 1
+    if seen.contains source || !actualLive s.records[source]! then continue
+    seen := seen.insert source
+    if goal == some source then return true
+    for e in s.trail do
+      if e.source != source || !trailLive s e then continue
+      if stack.contains e.key then return true
+      for id in [0:s.records.size] do
+        if s.records[id]!.key == e.key && actualLive s.records[id]! then queue := queue.push id
+  return false
+
+/--
+A root's fact is removed when its join ends; another request's lives with its scope. The step that
+fails a creation ends every join of it, so no fact of a failed record counts.
+-/
+def factLive (s : State) (f : FactRow) : Bool :=
+  s.records[f.target]!.stage != .failure &&
+    (f.owner == 0 || scopeLive s {key := f.key, owner := f.owner, kind := f.kind})
+
+/--
+A non-root join closes a cycle only through a stack link, so reaching its innermost joined key
+passes no join edge; a root join has only its joined key, and a cycle through it closes there.
+-/
+def oracleClosers (root : Bool) (stack : List Nat) : List Nat :=
+  if root then stack else stack.tail
+
+def oracleFetch (s : State) (q : RequestRow) : Bool :=
+  q.owner != 0 && s.facts.any fun f =>
+    if !factLive s f then false else
+      let stack := oracleClosers (f.owner == 0) (oracleStack s {key := f.key, stack := f.stack})
+      oracleWalk s f.target [] (some (q.owner - 1)) &&
+        (stack.contains q.key ||
+          (Array.range s.records.size).any fun r => s.records[r]!.key == q.key && oracleWalk s r stack)
+
+/--
+No model step restarts a record's work, so a dead edge or fact never lives again; dropping them
+merges states that differ only in history.
+-/
+def canonicalize (impl : Impl) (s : State) : State :=
+  {s with
+    edges := s.edges.filter fun e => edgeLive s e || algorithmEdgeLive impl s e
+    facts := s.facts.filter (factLive s)
+    trail := s.trail.filter (trailLive s)}
+
+def good (impl : Impl) (actor kind : Nat) (pc : PC) (s : State) : Option Move :=
+  some (⟨actor, kind, pc⟩, finalizeState (canonicalize impl s))
+
+def oracleJoin (s : State) (q : RequestRow) : Bool :=
+  oracleFetch s q || oracleWalk s q.target (oracleClosers (q.owner == 0) (oracleStack s q))
+
+/-- A key edge of the oracle's walk: a live record of `source` has a live fetch edge to `target`. -/
+def oracleFetchEdge (s : State) (source target : Nat) : Bool :=
+  s.trail.any fun e => e.key == target && s.records[e.source]!.key == source &&
+    actualLive s.records[e.source]! && trailLive s e
+
+/--
+The named-key controls: a live key off the named cycle, added before the closing key or put in
+place of the second key, keeps the list closed and free of duplicates.
+-/
+def nameKeys (impl : Impl) (s : State) (keys : List Nat) : List Nat :=
+  if !impl.extraKey && !impl.swapKey then keys else
+  match (List.range s.store.size).find? (fun k => !keys.contains k && keyLive s k) with
+  | none => keys
+  | some other => if impl.extraKey then keys.dropLast ++ other :: keys.getLast?.toList else keys.set 1 other
+
+/-- The named-key controls replace a check's `cycleKeys` result inside its step, in both instances. -/
+def nameKeysIn {n : Type → Type} [Monad n] (rename : α → α) (step : n (Outcome α)) : n (Outcome α) := do
+  let o ← step
+  return {o with value := rename o.value}
+
+/--
+What a check checked: a fetch its own edge, from the fetching work's key to the fetched key; a join
+scan its join. A join's stack links each live stack key to the next one inward, ending with the owner's
+edge to the joined key; a root join has only its joined key, so a cycle through it can show only by
+closing there.
+-/
+inductive CheckedItem where
+  | edge (source target : Nat)
+  | join (stack : List Nat)
+  | rootJoin (key : Nat)
+
+/-- A scanned join is not a fact yet, but it counts at its own scan. -/
+def CheckedItem.joins : CheckedItem → List (List Nat × Bool)
+  | .edge .. => []
+  | .join stack => [(stack, false)]
+  | .rootJoin key => [([key], true)]
+
+def checkedFetch (s : State) (q : RequestRow) : CheckedItem := .edge s.records[q.owner - 1]!.key q.key
+
+/--
+`s` is the view in which the oracle decided the verdict, so a named fetch edge counts only where that
+verdict counts it. A cycle error answers the check that raised it, so its keys must pass `checked`.
+-/
+def checkVerdict (impl : Impl) (s : State) (checked : CheckedItem) (expected : Bool)
+    (keys? : Option (List Nat)) : Except Violation Unit := do
+  if !checking impl 3 then return
+  match keys? with
+  | none => if expected then broken 3 "a closing join or fetch missed its live join cycle"
+  | some keys =>
+    unless expected do broken 3 s!"false cycle error {keys}"
+    unless keys.length >= 2 && keys.head? == keys.getLast? &&
+        (keys.dropLast).eraseDups.length + 1 == keys.length do
+      broken 3 s!"cycle keys are not a closed cycle without inner duplicates: {keys}"
+    let joins := (s.facts.filter (factLive s)).toList.map (fun f =>
+        (oracleStack s {key := f.key, stack := f.stack}, f.owner == 0)) ++ checked.joins
+    let joinEdges := joins.flatMap fun (stack, _) => stack.tail.zip stack
+    let pairs := keys.zip keys.tail
+    if let some (a, b) := pairs.find? (fun (a, b) => !joinEdges.contains (a, b) && !oracleFetchEdge s a b) then
+      broken 3 s!"named keys {keys}: {a} -> {b} is neither a live fetch edge nor a counted join's stack link"
+    unless pairs.any joinEdges.contains || joins.any (fun (stack, root) => root && stack.head? == keys.head?) do
+      broken 3 s!"named keys {keys} pass through no counted join"
+    match checked with
+    | .edge source target =>
+      unless pairs.contains (source, target) do
+        broken 3 s!"named keys {keys} leave out the checked fetch edge {source} -> {target}"
+    | .join stack =>
+      unless pairs.any (stack.tail.zip stack).contains do
+        broken 3 s!"named keys {keys} pass through no stack link of the checked join {stack}"
+    | .rootJoin key =>
+      unless keys.head? == some key do
+        broken 3 s!"named keys {keys} do not start at the checked root join's key {key}"
+
+def setRequest (s : State) (id : Nat) (q : RequestRow) : State :=
+  {s with requests := s.requests.set! id q}
+
+def setRecord (s : State) (id : Nat) (r : RecordRow) : State :=
+  {s with records := s.records.set! id r}
+
+/-- A check's retire claims each life it finished: its step turns `live` and `joinable` off. -/
+def claimRetired (s : State) (finished : List Nat) : State :=
+  finished.foldl (init := s) fun s id =>
+    if id < s.records.size then setRecord s id {s.records[id]! with live := false, joinable := false}
+    else s
+
+/-- An unlocked atomic update whose own result has the retire due leaves a `settle` to its step. -/
+def markDue (impl : Impl) (s : State) (id : Nat) : State :=
+  let r := s.records[id]!
+  if retireDue impl r then setRecord s id {r with settle := true} else s
+
+/--
+The locked `settle`: its retire claim turns `live` off in the update that decides to finish the life,
+so each life ends once. Without revivals, no entry claim applies.
+-/
+def settleStep (impl : Impl) (s : State) (id : Nat) : Except Violation (Option Move) := do
+  let r := s.records[id]!
+  if !r.settle || s.lock != 0 then return none
+  if retireDue impl r then
+    return good impl id 6 .read
+      (finish impl (setRecord s id {r with settle := false, live := false, joinable := false}) id)
+  if r.count > 0 && !r.joinable then broken 0 s!"record {id} needs a revival, which the model does not take"
+  return good impl id 6 .read (setRecord s id {r with settle := false})
+
+def completeRequest (s : State) (id error : Nat) : State := Id.run do
+  let q := s.requests[id]!
+  -- A done request keeps only what its slot's joins still read: a root's key, else owner and kind.
+  let s := setRequest s id <| if q.owner == 0 then {key := q.key, pc := .done}
+    else {key := 0, owner := q.owner, kind := q.kind, pc := .done}
+  if q.owner == 0 then return s
+  let owner := q.owner - 1
+  let r := s.records[owner]!
+  let r := match q.kind with
+    | 2 => {r with
+        contChild := 0
+        cont := if error == 0 then .ready else .finishing
+        contPos := r.contPos + if error == 0 then 1 else 0
+        contError := error}
+    | 3 => {r with
+        dcontChild := 0
+        dcont := if error == 0 then .ready else .finishing
+        dcontPos := r.dcontPos + if error == 0 then 1 else 0}
+    | _ => {r with
+        child := 0
+        pos := r.pos + if error == 0 then 1 else 0
+        stage := if error == 0 then r.stage else .aborting
+        creationError := error}
+  return setRecord s owner r
+
+def returnJob (impl : Impl) (s : State) (id : Nat) : State :=
+  let q := s.requests[id]!
+  if q.newCreation then
+    let s := setRequest s id {q with pc := .creating}
+    {s with records := s.records.modify q.target fun r => {r with stage := .creating}}
+  else if q.awaitJob then
+    setRequest s id {q with pc := if impl.earlyShare && q.kind >= 2 then .earlyRelease else .waiting}
+  else completeRequest s id 0
+
+/-- A continuation's join: `joinScope` marks its task at a reserve that must join, `.ok` lists the join. -/
+def markTaskJoin (s : State) (q : RequestRow) (level : Nat) : State :=
+  if q.owner == 0 || q.kind < 2 then s else
+    let r := s.records[q.owner - 1]!
+    setRecord s (q.owner - 1) <| if q.kind == 3 then {r with dcontJoins := max r.dcontJoins level}
+      else {r with contJoins := max r.contJoins level}
+
+/--
+Records the request's edge with `mark` (1 when added without the lock), and whether the row is new: a
+repeated fetch of one key from one slot shares its row.
+-/
+def consEdge (impl : Impl) (s : State) (q : RequestRow) (mark : Nat) : State × Bool :=
+  if q.owner == 0 then (s, false) else
+    let r := s.records[q.owner - 1]!
+    let present := !(impl.onlyWithJoin && s.counter == 0) &&
+      !(impl.omitEarly && q.kind >= 2 && creationRunning r)
+    let edge : EdgeRow := {source := q.owner - 1, key := q.key, target := q.target, kind := q.kind, present := present, mark := mark}
+    -- Readers see each source's edges in cons order and the set of sources unordered, so the array
+    -- keeps sources sorted and a repeated fetch adds no distinguishable state.
+    if s.edges.any (fun e => {e with mark := mark} == edge) then (s, false) else
+      let i := (s.edges.findIdx? (·.source > edge.source)).getD s.edges.size
+      ({s with edges := s.edges.insertIdx! i edge}, true)
+
+def ownsEdge (q : RequestRow) (e : EdgeRow) : Bool :=
+  q.edgeAdded && e.source == q.owner - 1 && e.key == q.key && e.target == q.target && e.kind == q.kind
+
+/-- A check that finds a cycle removes the edge its request added; a row an earlier fetch shares stays. -/
+def dropEdge (s : State) (q : RequestRow) : State :=
+  {s with edges := s.edges.filter (!ownsEdge q ·)}
+
+/--
+The state before every unfinished locked section, for a lock-free verdict. The only section that the
+model splits into steps is a join, unfinished from `.miss` until its scan ends, whether or not it
+still holds the lock. Of its writes before the scan, the oracle reads only the edge recorded at its
+`joinCons`; its fact comes with the scan.
+-/
+def lockFreeView (s : State) : State :=
+  {s with trail := s.trail.filter fun e => !(s.requests.any fun q => q.pc == .joinScan && recordedBy s q e)}
+
+/-- The request's edge is cleared (mark 0): by the owner's compare-and-set, or at the end of its own check. -/
+def settleEdge (s : State) (q : RequestRow) : State :=
+  {s with edges := s.edges.map fun e => if ownsEdge q e then {e with mark := 0} else e}
+
+/-- A fetch check flags (1 → 2) each pending edge of a record whose edges its search read. -/
+def flagVisited (s : State) (visited : Array Nat) : State :=
+  {s with edges := s.edges.map fun e => if e.mark == 1 && visited.contains e.source then {e with mark := 2} else e}
+
+def beginAttempt (sys : System) (impl : Impl) (s : State) (id : Nat) : Except Violation State := do
+  let q := s.requests[id]!
+  if checking impl 1 && s.records.any (fun r => r.key == q.key &&
+      (r.stage == .reserved || r.stage == .creating || r.stage == .inserted)) then
+    broken 1 s!"two overlapping creations of key {q.key}"
+  let target := s.records.size
+  let r : RecordRow := {
+    key := q.key
+    parent := q.owner
+    stack := q.key + 1 + (sys.programs.size + 1) * q.stack
+    request := id}
+  -- Each record owns one request slot per kind, so a request's index does not depend on issue order.
+  let slots := (List.range 3).map fun k => ({key := 0, owner := target + 1, kind := k + 1, pc := .done} : RequestRow)
+  let s := {s with records := s.records.push r, requests := s.requests ++ slots.toArray}
+  let q := {q with target := target, newCreation := true}
+  if impl.old || q.owner == 0 then return returnJob impl (setRequest s id q) id
+  return setRequest s id {q with pc := .edge}
+
+/--
+The records whose edges a fetch check's search reads, from a second run of the same check with a
+reader that notes each record.
+-/
+def fetchVisits (impl : Impl) (s : State) (source : Nat) (target : Target Nat Nat) : Array Nat :=
+  let R := modelReaders impl s (fetch := true)
+  let edges (r : Nat) : StateT ModelTable (StateM (Array Nat)) (List (Target Nat Nat × Option Nat)) := do
+    modifyThe (Array Nat) (·.push r)
+    return (R.edges r).run
+  let search := checkFetchM edges (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
+    R.snapTokens (viaId R.joinLife) (viaId R.token) source target
+  (Id.run ((search.run (makeTable impl s)).run #[])).2
+
+/--
+A fetch's locked `check`. It skips other fetches' marked edges, reads its own, and flags the pending
+ones it read; a cycle it finds removes the request's edge in the same step, else the edge is cleared.
+-/
+def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move) :
+    Except Violation (Option Move) := do
+  let target : Target Nat Nat := .key (if impl.attemptsAsKeys then q.target else q.key)
+  let view := settleEdge s q
+  let visited := fetchVisits impl view (q.owner - 1) target
+  let (s, u, t) := s.apply "checkFetch" (makeTable impl s) encodeCycle
+    (nameKeysIn (Option.map (nameKeys impl s))
+      ((modelReaders impl view (fetch := true)).checkFetch (q.owner - 1) target))
+  let verdictView := fetchView s q
+  let found := oracleFetch verdictView q
+  checkVerdict impl verdictView (checkedFetch s q) found u.value
+  let s := if found then stopTrail s q else s
+  let s := suspendFinished impl (flagVisited (claimRetired (applyTable impl s t u.endedJoins) u.finished) visited) u.finished
+  if u.value.isSome then
+    let s := dropEdge s q
+    if q.newCreation then
+      let s := setRequest s id {q with pc := .creating, edgeAdded := false}
+      return emit {s with records := s.records.modify q.target fun r =>
+        {r with stage := .aborting, creationError := 2}}
+    return emit (completeRequest s id 2)
+  return emit (returnJob impl (setRequest (settleEdge s q) id {q with edgeAdded := false}) id)
+
+def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
+    Except Violation (Option Move) := do
+  let q := s.requests[id]!
+  let free := s.lock == 0
+  let emit := good impl id 0 q.pc
+  match q.pc with
+  | .done | .creating => return none
+  | .read =>
+    if (stackValues (sys.programs.size + 1) q.stack).contains q.key then
+      return emit (completeRequest s id 2)
+    if s.store[q.key]! == 0 then return emit (setRequest s id {q with pc := .miss})
+    let q := {q with target := s.store[q.key]! - 1}
+    let s := setRequest s id q
+    return emit (if q.owner == 0 then returnJob impl s id else setRequest s id {q with pc := .edge})
+  | .miss =>
+    if !free && !impl.old then return none
+    if impl.old then return emit (← beginAttempt sys impl s id)
+    let (s, u, t) := s.apply "reserve" (makeTable repaired s) encodeReserve
+      (reserveM q.key (s.store[q.key]! != 0) (if q.owner == 0 then none else some (q.owner - 1)))
+    match u.value with
+    | .stored =>
+      let s := applyTable repaired s t 0
+      let q := {q with target := s.store[q.key]! - 1}
+      let s := setRequest s id q
+      return emit (if q.owner == 0 then returnJob impl s id else setRequest s id {q with pc := .edge})
+    | .reserved target =>
+      unless target == s.records.size do broken 0 "reserve did not allocate the next record"
+      let s ← beginAttempt sys impl s id
+      return emit (applyTable repaired s t 0)
+    | .mustJoin target =>
+      if checking impl 4 && s.records[target]!.stage == .failure then
+        broken 4 s!"later request joined failed attempt {target}"
+      let s := markTaskJoin (applyTable repaired s t 0) q 1
+      -- Lock-free steps read only the counter, which the reserve leaves unchanged, so merging hides no order.
+      return emit <| setRequest {s with lock := id + 1, counter := s.counter + 1} id
+        {q with target := target, pc := if q.owner == 0 then .joinScan else .joinCons}
+  | .edge =>
+    let (s, added) := consEdge impl s q 1
+    return emit (setRequest (recordTrail s q) id {q with pc := .counter, edgeAdded := added})
+  | .counter => return emit (setRequest s id {q with pc := if s.counter == 0 then .mark else .check})
+  | .mark =>
+    -- The owner's clear is a compare-and-set 1 → 0: a mark that a skipping check flagged sends it to its own check.
+    if s.edges.any (fun e => ownsEdge q e && e.mark == 2) then
+      return emit (setRequest s id {q with pc := .check})
+    let verdictView := fetchView (lockFreeView s) q
+    let found := oracleFetch verdictView q
+    checkVerdict impl verdictView (checkedFetch s q) found none
+    let s := if found then stopTrail s q else s
+    return emit (returnJob impl (setRequest (settleEdge s q) id {q with edgeAdded := false}) id)
+  | .check =>
+    if !free then return none
+    fetchCheck impl s id q emit
+  | .joinCons =>
+    let (s, added) := consEdge impl s q 0
+    return emit (setRequest (recordTrail s q) id {q with pc := .joinScan, edgeAdded := added})
+  | .joinScan =>
+    let (s, u, t) := s.apply "join" (makeTable impl s) encodeJoin
+      (nameKeysIn (Except.mapError (nameKeys impl s))
+        ((modelReaders impl s).join q.target (searchStack impl s q)
+          (if q.owner == 0 then none else some (q.owner - 1))
+          (if q.owner == 0 then none else taskToken (q.owner - 1) q.kind) (q.owner != 0 && q.kind >= 2)))
+    let found := oracleJoin s q
+    checkVerdict impl s (if q.owner == 0 then .rootJoin q.key else .join (oracleStack s q)) found
+      (match u.value with | .error keys => some keys | .ok _ => none)
+    let s := if found then stopTrail s q else s
+    let s := suspendFinished impl (claimRetired (applyTable impl s t u.endedJoins id) u.finished) u.finished
+    let s := {s with lock := 0}
+    match u.value with
+    | .error _ => return emit (completeRequest (dropEdge s q) id 2)
+    | .ok jid =>
+      let fact : FactRow := {request := id, key := q.key, stack := q.stack, owner := q.owner, kind := q.kind, target := q.target}
+      -- The oracle's own verdict rejects the join, whatever the store returned.
+      let facts := if found || s.facts.contains fact then s.facts else
+        let i := (s.facts.findIdx? (fact.code < ·.code)).getD s.facts.size
+        s.facts.insertIdx! i fact
+      return emit <| setRequest (markTaskJoin {s with facts := facts} q 2) id {q with pc := .promise, joinId := jid, edgeAdded := false}
+  | .promise =>
+    let r := s.records[q.target]!
+    if !r.published then return none
+    if q.owner == 0 then return emit (setRequest s id {q with pc := .endJoin})
+    if r.creationError != 0 then return emit (completeRequest s id r.creationError)
+    return emit (returnJob impl s id)
+  | .endJoin =>
+    if !free then return none
+    let (s, u, t) := s.apply "endJoin" (makeTable impl s) encodeUnit (endJoinM q.joinId)
+    let s := applyTable impl s t u.endedJoins
+    let s := {s with facts := s.facts.filter (·.request != id)}
+    let r := s.records[q.target]!
+    return emit (if r.creationError == 0 then returnJob impl s id else completeRequest s id r.creationError)
+  | .earlyRelease =>
+    let r := s.records[q.owner - 1]!
+    let share := if q.kind == 3 then r.dcontShare else r.contShare
+    let r := if q.kind == 3 then {r with dcontShare := false} else {r with contShare := false}
+    let s := setRequest s id {q with pc := .waiting}
+    let s := setRecord s (q.owner - 1) {r with count := r.count - if share then 1 else 0}
+    return emit (if share then markDue impl s (q.owner - 1) else s)
+  | .waiting =>
+    let r := s.records[q.target]!
+    if !r.jobEnded then return none
+    return emit (completeRequest s id r.jobError)
+
+def issue (sys : System) (impl : Impl) (s : State) (owner kind : Nat) (op : Op) :
+    Except Violation (Option Move) := do
+  let r := s.records[owner]!
+  let (key, awaitJob) := match op with | .fetch k => (k, false) | .await k => (k, true) | _ => (0, false)
+  let q : RequestRow := {key := key, awaitJob := awaitJob, stack := r.stack, owner := owner + 1, kind := kind}
+  let id := sys.roots.size + 3 * owner + (kind - 1)
+  let r := match kind with
+    | 2 => {r with cont := .busy, contChild := id + 1}
+    | 3 => {r with dcont := .busy, dcontChild := id + 1}
+    | _ => {r with child := id + 1}
+  requestStep sys impl {s with records := s.records.set! owner r, requests := s.requests.set! id q} id
+
+/--
+The runtime's `enter`, one atomic update: an entrant that finds no share clears `joinable`, and so
+takes the lock and settles.
+-/
+def spawn (sys : System) (s : State) (id : Nat) (detached : Bool) : State :=
+  let enter (r : RecordRow) : RecordRow :=
+    {r with count := r.count + 1, joinable := r.joinable && r.count != 0, settle := r.settle || r.count == 0}
+  {s with records := s.records.modify id fun r =>
+    if detached then
+      if r.dcont != .absent || (sys.detachedOf r.key).isEmpty then r
+      else {enter r with dcont := .ready, dcontShare := true}
+    else
+      if r.cont != .absent || sys.continuations[r.key]!.isEmpty then r
+      else {enter r with cont := .ready, contShare := true}}
+
+def recordStep (sys : System) (impl : Impl) (s : State) (id : Nat) : Except Violation (Option Move) := do
+  let r := s.records[id]!
+  let emit := good impl id 1 .creating
+  match r.stage with
+  | .creating =>
+    if r.child != 0 then return none
+    if let some op := sys.programs[r.key]![r.pos]? then
+      match op with
+      | .fetch _ | .await _ => issue sys impl s id 1 op
+      | .spawn | .spawnDetached =>
+        let s := spawn sys s id (op == .spawnDetached)
+        return emit (setRecord s id {s.records[id]! with pos := r.pos + 1})
+      | .fail => return emit (setRecord s id {r with stage := .aborting, creationError := 3 + 2 * id})
+    else
+      let s := spawn sys s id false
+      return emit (setRecord s id {s.records[id]! with stage := .inserted, hasJob := true})
+  | .inserted =>
+    if s.lock != 0 then return none
+    let (s, _, t) := s.apply "complete" (makeTable repaired s) encodeUnit (tableOnly (completeM r.key id))
+    let s := setRecord (applyTable repaired s t 0) id {r with stage := .success, published := true}
+    -- `publishJob` inserts the job into the store in the locked section of `completeM`, after it.
+    let s := {s with store := s.store.set! r.key (id + 1)}
+    let s := if impl.releaseKeys then finish repaired s id else s
+    let s := if impl.releaseJoins then
+        let t := makeTable impl s
+        let removed := t.joins.foldl (fun n _ j => n + if j.target == id then 1 else 0) 0
+        applyTable impl s {t with joins := t.joins.filter fun _ j => j.target != id} removed
+      else s
+    return emit s
+  | .aborting =>
+    if s.lock != 0 && !impl.old then return none
+    let (s, u, t) := s.apply "fail" (makeTable repaired s) encodeUnit (failM r.key id)
+    let t := if impl.retainFailure then {t with reservations := t.reservations.insert r.key id} else t
+    return emit (setRecord (applyTable repaired s t u.endedJoins) id {r with stage := .failure, published := impl.publishFailure})
+  | .success | .failure =>
+    -- The runtime resolves the promise, then leaves (`leavePublished`, or `leave` after a failure),
+    -- then returns to the creation's request. The leave also runs the finish map of an ended job.
+    if r.creationLeft then return none
+    let s := markDue impl (setRecord s id {r with
+      creationLeft := true, count := r.count - 1, jobDone := r.jobDone || r.hasJob && r.jobEnded}) id
+    if r.stage == .failure then return emit (completeRequest s r.request r.creationError)
+    let q := s.requests[r.request]!
+    return emit (returnJob impl (setRequest s r.request {q with newCreation := false}) r.request)
+  | _ => return none
+
+/-- A continuation task's end (`releaseCell`): its scope ends before its share's release. -/
+def endTask (s : State) (id : Nat) (detached : Bool) : State :=
+  let r := s.records[id]!
+  setRecord s id (if detached then {r with dcont := .ended} else {r with cont := .ended})
+
+def releaseCont (s : State) (id : Nat) (detached : Bool) : State :=
+  let r := s.records[id]!
+  if detached then
+    let count := r.count - if r.dcontShare then 1 else 0
+    setRecord s id {r with dcont := .done, dcontShare := false, count := count}
+  else
+    let count := r.count - if r.contShare then 1 else 0
+    setRecord s id {r with
+      cont := .done
+      contShare := false
+      count := count
+      jobError := if r.jobError != 0 then r.jobError else r.contError}
+
+def continuationStep (sys : System) (impl : Impl) (s : State) (id : Nat) (detached : Bool) :
+    Except Violation (Option Move) := do
+  let r := s.records[id]!
+  let kind := if detached then 3 else 2
+  let emit := good impl id kind .read
+  let (state, pos, program, share, joins) := if detached then
+      (r.dcont, r.dcontPos, sys.detachedOf r.key, r.dcontShare, r.dcontJoins)
+    else (r.cont, r.contPos, sys.continuations[r.key]!, r.contShare, r.contJoins)
+  let taskEnd : Except Violation (Option Move) := do
+    if joins != 0 && s.lock != 0 then return none
+    let s := endTask s id detached
+    return emit (if joins == 2 then suspendRecordJoins impl s id else s)
+  match state with
+  | .ready =>
+    if let some op := program[pos]? then issue sys impl s id kind op
+    else taskEnd
+  | .finishing => taskEnd
+  | .ended =>
+    let s := releaseCont s id detached
+    return good impl id kind .done (if share then markDue impl s id else s)
+  | _ => return none
+
+def backgroundStep (impl : Impl) (s : State) (id : Nat) : Option Move := Id.run do
+  let r := s.records[id]!
+  if r.hasJob && !r.jobEnded && (r.cont == .absent || r.cont == .done) then
+    return good impl id 4 .read (setRecord s id {r with jobEnded := true})
+  if r.hasJob && r.creationLeft && r.jobEnded && !r.jobDone then
+    let s := setRecord s id {r with jobDone := true}
+    return good impl id 5 .read (if impl.lostRetire then s else markDue impl s id)
+  return none
+
+def initial (sys : System) : State := finalizeState {
+  store := Array.replicate sys.programs.size 0
+  requests := sys.roots.map fun key => {key := key}}
+
+/-- The record's work, read from its trace and lifetimes: its creation, continuations and job ended. -/
+def workEnded (r : RecordRow) : Bool :=
+  r.creationLeft && (!r.hasJob || r.jobEnded) && !contLive r && !dcontLive r
+
+def isComplete (s : State) : Bool :=
+  s.requests.all (·.pc == .done) && s.records.all workEnded
+
+/-- Wait-graph nodes: requests, then each record's creation, continuation, detached work and job. -/
+def waitFor (s : State) (node : Nat) : Option (Nat × Bool) := do
+  let n := s.requests.size
+  let m := s.records.size
+  if node < n then
+    let q := s.requests[node]!
+    match q.pc with
+    | .creating => return (n + q.target, false)
+    | .promise => return (n + q.target, true)
+    | .waiting =>
+      let joined := s.facts.any fun f => f.request == node && f.target == q.target && factLive s f
+      return (n + 3 * m + q.target, joined)
+    | _ => none
+  else
+    let slot := (node - n) / m
+    let r := s.records[(node - n) % m]!
+    match slot with
+    | 0 => if r.child == 0 then none else some (r.child - 1, false)
+    | 1 => if r.contChild == 0 then none else some (r.contChild - 1, false)
+    | 2 => if r.dcontChild == 0 then none else some (r.dcontChild - 1, false)
+    | _ =>
+      if !r.creationLeft then some (n + (node - n) % m, false)
+      else if contLive r then some (n + m + (node - n) % m, false)
+      else none
+
+def ordinaryWaitCycle (s : State) (start : Nat) : Bool :=
+  loop (s.requests.size + 4 * s.records.size + 1) start #[]
+where
+  loop : Nat → Nat → Array (Nat × Bool) → Bool
+    | 0, _, _ => false
+    | fuel + 1, node, seen =>
+      if let some i := seen.findIdx? (·.1 == node) then
+        !((seen.toList.drop i).any (·.2))
+      else match waitFor s node with
+        | none => false
+        | some (next, joined) => loop fuel next (seen.push (node, joined))
+
+/-- Each part of the record's work that has not ended waits on a cycle of waits through no join. -/
+def recordWaitsAllowed (s : State) (id : Nat) : Bool :=
+  let n := s.requests.size
+  let m := s.records.size
+  let r := s.records[id]!
+  (r.creationLeft || ordinaryWaitCycle s (n + id)) &&
+  (!contLive r || ordinaryWaitCycle s (n + m + id)) &&
+  (!dcontLive r || ordinaryWaitCycle s (n + 2 * m + id)) &&
+  (!r.hasJob || r.jobEnded || ordinaryWaitCycle s (n + 3 * m + id))
+
+def allowedUnfinished (s : State) : Bool :=
+  (Array.range s.requests.size).all (fun q => s.requests[q]!.pc == .done || ordinaryWaitCycle s q) &&
+  (Array.range s.records.size).all (recordWaitsAllowed s)
+
+/--
+Property 6 at an end: a record whose life still holds a share or is live, other than one whose
+unfinished work property 2 exempts. The exemption reads the trace and lifetimes, not the record's word.
+-/
+def unendedLife (s : State) : Option Nat :=
+  (List.range s.records.size).find? fun id =>
+    let r := s.records[id]!
+    (r.live || r.count != 0) && (workEnded r || !recordWaitsAllowed s id)
+
+structure Stats where
+  states : Nat := 0
+  transitions : Nat := 0
+  paths : Nat := 0
+  completeEnds : Nat := 0
+  stuckEnds : Nat := 0
+  compared : Nat := 0
+  comparedNs : Nat := 0
+  writes : Array Nat := Array.replicate setters.size 0
+  deriving Repr, Inhabited
+
+abbrev Memo := Std.HashMap MemoKey Nat
+
+structure Counterexample where
+  violation : Violation
+  trace : List Step
+  state : State
+  deriving Repr
+
+def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array Move) := do
+  let mut moves : Array Move := #[]
+  for q in [0:s.requests.size] do
+    if let some move ← requestStep sys impl s q then moves := moves.push move
+  for id in [0:s.records.size] do
+    if let some move ← recordStep sys impl s id then moves := moves.push move
+    if let some move ← continuationStep sys impl s id false then moves := moves.push move
+    if let some move ← continuationStep sys impl s id true then moves := moves.push move
+    if let some move := backgroundStep impl s id then moves := moves.push move
+    if let some move ← settleStep impl s id then moves := moves.push move
+  return moves
+
+mutual
+
+partial def explore (sys : System) (impl : Impl) (decodeCheck : Bool) (s : State) (memo : Memo) (stats : Stats)
+    (trace : List Step) (pulse? : Option (IO.Ref Stats)) : IO (Except Counterexample (Memo × Stats × Nat)) := do
+  let probe := s.memoKey
+  if let some paths := memo[probe]? then return .ok (memo, stats, paths)
+  let key := probe.compact
+  if decodeCheck && key.decode != some s.keyFields then
+    let violation : Violation := {property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}
+    return .error {violation := violation, trace := trace.reverse, state := s}
+  let s := {s with log := #[]}
+  let mut stats := {stats with states := stats.states + 1}
+  if stats.states % 4096 == 0 then
+    if let some pulse := pulse? then pulse.set stats
+  let moves ← match movesOf sys impl s with
+    | .error violation => return .error {violation := violation, trace := trace.reverse, state := s}
+    | .ok moves => pure moves
+  stats := {stats with transitions := stats.transitions + moves.size}
+  let started ← IO.monoNanosNow
+  let mut writes := stats.writes
+  for (step, next) in moves do
+    for applied in next.log do
+      let (diverged, counted) ← applied.check writes
+      writes := counted
+      if let some message := diverged then
+        return .error {violation := {property := 5, message}, trace := (step :: trace).reverse, state := s}
+    stats := {stats with compared := stats.compared + next.log.size}
+  stats := {stats with writes, comparedNs := stats.comparedNs + ((← IO.monoNanosNow) - started)}
+  if moves.isEmpty then
+    let complete := isComplete s
+    if checking impl 2 && !complete && !allowedUnfinished s then
+      let violation : Violation := {property := 2, message := "unfinished work does not reach a cycle of waits through no join"}
+      return .error {violation := violation, trace := trace.reverse, state := s}
+    if checking impl 6 then
+      if let some id := unendedLife s then
+        let r := s.records[id]!
+        let violation : Violation := {property := 6, message := s!"record {id}'s life did not end with its work: live={r.live} count={r.count}"}
+        return .error {violation := violation, trace := trace.reverse, state := s}
+    stats := if complete then {stats with completeEnds := stats.completeEnds + 1}
+      else {stats with stuckEnds := stats.stuckEnds + 1}
+    return .ok (memo.insert key 1, stats, 1)
+  exploreChildren sys impl decodeCheck key moves 0 memo stats 0 trace pulse?
+
+/--
+`memo` must stay unshared across the recursive call to `explore`: a loop that keeps the old map for
+its early return makes each insert copy the whole bucket array.
+-/
+partial def exploreChildren (sys : System) (impl : Impl) (decodeCheck : Bool) (key : MemoKey) (moves : Array Move)
+    (i : Nat) (memo : Memo) (stats : Stats) (paths : Nat) (trace : List Step) (pulse? : Option (IO.Ref Stats)) :
+    IO (Except Counterexample (Memo × Stats × Nat)) := do
+  if h : i < moves.size then
+    let (step, next) := moves[i]
+    match ← explore sys impl decodeCheck next memo stats (step :: trace) pulse? with
+    | .error e => return .error e
+    | .ok (memo, stats, n) =>
+      exploreChildren sys impl decodeCheck key moves (i + 1) memo stats (paths + n) trace pulse?
+  else
+    return .ok (memo.insert key paths, stats, paths)
+
+end
+
+structure RunResult where
+  stats : Stats
+  counterexample? : Option Counterexample := none
+  deriving Repr
+
+def runSystem (sys : System) (impl : Impl) (pulse? : Option (IO.Ref Stats) := none) : IO RunResult := do
+  if let some pulse := pulse? then pulse.set {}
+  let decodeCheck := (← IO.getEnv "STORE_ONCE_MODEL_DECODE_CHECK") == some "1"
+  let result ← explore sys impl decodeCheck (initial sys) {} {} [] pulse?
+  if let some pulse := pulse? then pulse.set {}
+  return match result with
+  | .error e => {stats := {}, counterexample? := some e}
+  | .ok (_, stats, paths) => {stats := {stats with paths := paths}}
+
+def fixed : Array System := #[
+  {name := "oneCreation", programs := #[#[], #[]], continuations := #[#[], #[]], roots := #[0, 0, 0]},
+  {name := "differentKeys", programs := #[#[], #[]], continuations := #[#[], #[]], roots := #[0, 1, 0]},
+  {name := "failShared", programs := #[#[.fail], #[]], continuations := #[#[], #[]], roots := #[0, 0, 0]},
+  {name := "joinerError", programs := #[#[.spawn, .fail], #[]],
+    continuations := #[#[.fetch 1], #[.fetch 0]], roots := #[0, 1]},
+  {name := "shape1", programs := #[#[.fetch 1], #[.fetch 0]], continuations := #[#[], #[]], roots := #[0, 1, 0]},
+  {name := "shape2", programs := #[#[.await 1], #[]], continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]},
+  {name := "shape3", programs := #[#[], #[.fetch 0]], continuations := #[#[.await 1], #[]], roots := #[0, 1, 0]},
+  {name := "shape4", programs := #[#[], #[]], continuations := #[#[.await 1], #[.await 0]], roots := #[0, 1, 0]},
+  {name := "shape5", programs := #[#[], #[.fetch 2], #[]],
+    continuations := #[#[.await 1], #[.await 2], #[.await 0]], roots := #[0, 1, 2]},
+  {name := "shape6", programs := #[#[.spawn], #[]], continuations := #[#[.await 1], #[.await 0]], roots := #[0, 1, 0]},
+  {name := "splitJoinCut", programs := #[#[.spawn], #[.fetch 0, .fetch 2], #[.fetch 0]],
+    continuations := #[#[.fetch 1], #[], #[]], roots := #[0, 1, 2]},
+  {name := "joinerEnds", programs := #[#[], #[]], continuations := #[#[.fetch 1], #[.fetch 0]], roots := #[0, 1, 0]},
+  {name := "mutualBesideJoin", programs := #[#[.fetch 2], #[], #[]],
+    continuations := #[#[.fetch 1], #[.fetch 0], #[]], roots := #[0, 1, 2]},
+  {name := "retryAlias", programs := #[#[.fetch 1], #[.spawn, .fail]],
+    continuations := #[#[], #[.fetch 0]], roots := #[1, 0, 1]},
+  {name := "retryAliasAfterFailure", programs := #[#[.fetch 1], #[.spawn, .fail]],
+    continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 1]},
+  {name := "endedChild", programs := #[#[.fetch 1, .fetch 1], #[.spawnDetached], #[.spawn]],
+    continuations := #[#[], #[], #[.fetch 0]], detached := #[#[], #[.await 2], #[]], roots := #[0, 2]},
+  {name := "boundWork", programs := #[#[.spawnDetached], #[.spawn]],
+    continuations := #[#[], #[.fetch 0]], detached := #[#[.await 1], #[]], roots := #[0, 1]},
+  {name := "siblingJoin", programs := #[#[.spawnDetached, .spawn], #[.spawn], #[.spawn]],
+    continuations := #[#[.await 2], #[.fetch 0], #[.await 1]], detached := #[#[.fetch 1], #[], #[]],
+    roots := #[0, 1, 2]},
+  {name := "siblingJoinTwoRoots", programs := #[#[.spawnDetached, .spawn], #[.spawn], #[]],
+    continuations := #[#[.await 2], #[.fetch 0], #[]], detached := #[#[.fetch 1], #[], #[]],
+    roots := #[0, 1]},
+  {name := "outerEnded", programs := #[#[.fetch 1], #[.spawn], #[.fetch 0, .fetch 0]],
+    continuations := #[#[], #[.fetch 2], #[]], roots := #[0, 2]},
+  {name := "jobEndedLag", programs := #[#[.spawn], #[.fetch 0, .spawnDetached], #[.spawn]],
+    continuations := #[#[.fetch 1], #[], #[.fetch 0]], detached := #[#[], #[.await 2], #[]],
+    roots := #[0, 1, 2]},
+  {name := "failedSource", programs := #[#[.await 1], #[.spawn, .fail]],
+    continuations := #[#[], #[.fetch 0]], roots := #[1, 0, 0]},
+  {name := "doubleFinish", programs := #[#[.fetch 1], #[], #[]],
+    continuations := #[#[], #[.fetch 0, .await 2], #[.await 1]], roots := #[0, 2, 1]},
+  {name := "cycleAfterCreation", programs := #[#[.await 1], #[], #[]],
+    continuations := #[#[], #[.fetch 2], #[.fetch 0]], roots := #[0, 2, 0]},
+  {name := "finishMapOrder", programs := #[#[.fetch 1], #[]],
+    continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]},
+  {name := "reentry", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
+    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 2, 3]}]
+
+def programs (keys : Nat) : Array (Array Op) := Id.run do
+  let ordinary := (Array.range keys).flatMap fun k => #[Op.fetch k, Op.await k]
+  let first := ordinary.push .spawn
+  let last := first.push .fail
+  let mut result := #[#[]]
+  for op in last do result := result.push #[op]
+  for a in first do
+    for b in last do
+      unless a == .spawn && b == .spawn do result := result.push #[a, b]
+  return result
+
+def options (keys : Nat) : Array (Array Op × Array Op) :=
+  let cont := #[#[]] ++ (Array.range keys).flatMap (fun k => #[#[Op.fetch k], #[Op.await k]])
+  (programs keys).flatMap fun p => cont.map (p, ·)
+
+def optionCounts (keys : Nat) : Array Nat :=
+  (options keys).foldl (fun counts (program, continuation) =>
+    counts.modify (program.size + continuation.size) (· + 1)) (Array.replicate 4 0)
+
+def convolve (a b : Array Nat) : Array Nat := Id.run do
+  let mut result := Array.replicate (a.size + b.size - 1) 0
+  for i in [0:a.size] do
+    for j in [0:b.size] do result := result.modify (i + j) (· + a[i]! * b[j]!)
+  return result
+
+def stretch (a : Array Nat) (factor : Nat) : Array Nat := Id.run do
+  let mut result := Array.replicate ((a.size - 1) * factor + 1) 0
+  for i in [0:a.size] do result := result.set! (factor * i) a[i]!
+  return result
+
+def universeCounts (keys : Nat) : Array Nat :=
+  let f := optionCounts keys
+  if keys == 2 then (convolve f f).map (2 * ·)
+  else
+    let identity := convolve (convolve f f) f
+    let transposition := convolve (stretch f 2) (optionCounts 1)
+    let rotation := stretch f 3
+    -- Three-key systems have stabilizers, so dividing the labelled count by six loses systems.
+    (Array.range 10).map fun size =>
+      (10 * identity[size]! + 6 * transposition[size]?.getD 0 + 2 * rotation[size]?.getD 0) / 6
+
+def universeSize (keys bound : Nat) : Nat :=
+  ((universeCounts keys).toList.take (bound + 1)).foldl (· + ·) 0
+
+def shardSize (total i n : Nat) : Nat := (total + n - i) / n
+
+def permutations (keys : Nat) : Array (Array Nat) :=
+  if keys == 2 then #[#[0, 1], #[1, 0]]
+  else #[#[0, 1, 2], #[0, 2, 1], #[1, 0, 2], #[1, 2, 0], #[2, 0, 1], #[2, 1, 0]]
+
+def encode (p : Array Nat) (sys : System) : List Nat := Id.run do
+  let mut out : Array Nat := #[]
+  for newKey in [0:p.size] do
+    let old := (Array.range p.size).find? (fun k => p[k]! == newKey) |>.getD 0
+    for ops in #[sys.programs[old]!, sys.continuations[old]!] do
+      out := out.push ops.size
+      for op in ops do
+        out := out.push (match op with
+          | .fetch k => 2 * p[k]! | .await k => 2 * p[k]! + 1
+          | .spawn => 2 * p.size | .fail => 2 * p.size + 1 | .spawnDetached => 2 * p.size + 2)
+  return (out ++ (sys.roots.map (p[·]!) |>.qsort (· < ·))).toList
+
+def canonical (sys : System) : Bool :=
+  let base := encode (Array.range sys.programs.size) sys
+  (permutations sys.programs.size).all fun p => !(encode p sys < base)
+
+def rootMultisets (keys : Nat) : Array (Array Nat) := Id.run do
+  let mut out := #[]
+  for a in [0:keys] do
+    for b in [a:keys] do
+      for c in [b:keys] do out := out.push #[a, b, c]
+  return out
+
+def printCounterexample (name : String) (sys : System) (e : Counterexample) : IO Unit := do
+  IO.println s!"{name}: property {e.violation.property}: {e.violation.message}"
+  IO.println s!"system={reprStr sys}"
+  for (step, i) in e.trace.zipIdx do IO.println s!"  {i+1}. {reprStr step}"
+  IO.println s!"state={reprStr e.state}"
+  (← IO.getStdout).flush
+
+structure Totals where
+  systems : Nat := 0
+  states : Nat := 0
+  transitions : Nat := 0
+  paths : Nat := 0
+  compared : Nat := 0
+  comparedNs : Nat := 0
+  writes : Array Nat := Array.replicate setters.size 0
+  deriving Inhabited, Repr
+
+def mergeTotals (a b : Totals) : Totals := {
+  systems := a.systems + b.systems
+  states := a.states + b.states
+  transitions := a.transitions + b.transitions
+  paths := a.paths + b.paths
+  compared := a.compared + b.compared
+  comparedNs := a.comparedNs + b.comparedNs
+  writes := addWrites a.writes b.writes}
+
+def Totals.add (t : Totals) (s : Stats) : Totals :=
+  mergeTotals t {
+    systems := 1, states := s.states, transitions := s.transitions, paths := s.paths
+    compared := s.compared, comparedNs := s.comparedNs, writes := s.writes}
+
+def procPeakKiB (text : String) : Nat :=
+  let line := (text.splitOn "\n").find? (·.startsWith "VmHWM:") |>.getD ""
+  (((line.drop 6).toString.trimAscii.toString.splitOn " ").filterMap String.toNat?).head?.getD 0
+
+def peakKiB : IO Nat := do
+  try
+    return procPeakKiB (← IO.FS.readFile "/proc/self/status")
+  catch _ => return 0
+
+structure SnapshotProbe where
+  number : Nat
+  tokens : List Nat
+
+def emptyTable {σ : Type} : Table Nat σ := {nextRecord := 0}
+
+def fourRecords {σ : Type} : Table Nat σ :=
+  (reserve (reserve (reserve (reserve emptyTable 0 false none).table 1 false none).table 2 false none).table 3 false none).table
+
+def viewOf (views : List (Nat × TokenView)) (id : Nat) : Id (Option TokenView) :=
+  pure ((views.find? (·.1 == id)).map (·.2))
+
+def checkSnapshots : IO Unit := do
+  let t : Table Nat SnapshotProbe := fourRecords
+  let snapshot : SnapshotProbe := ⟨41, [5, 9]⟩
+  let views := [(5, ({record := 1, live := true} : TokenView)), (9, {record := 3, live := true})]
+  let live (_ : SnapshotProbe) : Id Bool := pure false
+  let empty (_ : Nat) : Id (List (Target Nat SnapshotProbe × Option Nat)) := pure []
+  let made := Id.run <| join empty never never live (·.number) (·.tokens) allLive (viewOf views) t 0 [0, 2] (some 2)
+  let .ok _ := made.value | throw <| IO.userError "snapshot API setup join was rejected"
+  let edges (r : Nat) : Id (List (Target Nat SnapshotProbe × Option Nat)) := pure <|
+    if r == 0 then [(.snapshot snapshot, none)] else if r == 3 then [(.key 2, some 9)] else []
+  let found := Id.run <| checkFetch edges never never live (·.number) (·.tokens) allLive (viewOf views)
+    made.table 0 (.snapshot snapshot)
+  unless found.value == some [0, 3, 2, 0] do
+    throw <| IO.userError s!"opaque snapshot did not reach a closure token's record: {found.value}"
+  let found := Id.run <| checkFetch edges never never (fun _ => pure true) (·.number) (·.tokens) allLive
+    (viewOf views) made.table 0 (.snapshot snapshot)
+  unless found.value.isNone do throw <| IO.userError "finished snapshot's explicit target caused a false cycle"
+  let foreign (r : Nat) : Id (List (Target Nat SnapshotProbe × Option Nat)) := pure <|
+    if r == 0 then [(.snapshot snapshot, none)] else if r == 3 then [(.key 2, some 10)] else []
+  let found := Id.run <| checkFetch foreign never never live (·.number) (·.tokens) allLive (viewOf views)
+    made.table 3 (.key 2)
+  unless found.value.isNone do throw <| IO.userError "a snapshot reached another task in its maker record"
+  let inputViews := [(5, ({record := 1, live := true, inputs := [9]} : TokenView)), (9, {record := 3, live := true})]
+  let viaInput := Id.run <| checkFetch edges never never live (·.number) (fun _ => [5]) allLive (viewOf inputViews)
+    made.table 0 (.snapshot snapshot)
+  unless viaInput.value == some [0, 3, 2, 0] do throw <| IO.userError "a snapshot did not follow its token's inputs"
+  let found := Id.run <| checkFetch edges never never live (·.number) (·.tokens) (fun _ => pure .ended) (viewOf views)
+    made.table 0 (.snapshot snapshot)
+  unless found.value.isNone && found.endedJoins == 1 do
+    throw <| IO.userError "a join outlived its own scope"
+  let fading (r : Nat) : StateM Nat (List (Target Nat SnapshotProbe × Option Nat)) := do
+    if r == 0 then return [(.key 1, none)]
+    if r == 1 then
+      let reads ← get
+      set (reads + 1)
+      return if reads == 0 then [(.key 2, some 5)] else []
+    return []
+  let falseM (_ : Nat) : StateM Nat Bool := pure false
+  let lifeM (_ : Nat) : StateM Nat JoinLife := pure .live
+  let liveM (_ : SnapshotProbe) : StateM Nat Bool := pure false
+  let (found, reads) := (join fading falseM falseM liveM (·.number) (·.tokens) lifeM (fun _ => pure none)
+    t 0 [0, 2] (some 2)).run 0
+  match found.value with
+  | .ok _ =>
+    unless reads >= 2 do throw <| IO.userError "the found edge was not rechecked"
+  | .error keys => throw <| IO.userError s!"an expired edge caused a false cycle {keys}"
+  IO.println "API checks: opaque snapshot closures, token filtering, task expiry, join scope and edge revalidation passed"
+
+def checkHolds : IO Unit := do
+  let t : ModelTable := fourRecords
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let made := Id.run <| join empty never never never id noSnapTokens allLive noToken t 0 [0, 2] (some 2)
+  let .ok _ := made.value | throw <| IO.userError "held-work setup join was rejected"
+  let kept := keepEdges (finishRecord made.table 3).table 3 [(7, .key 2)]
+  let held := hold kept 20 1 [(7, 3)] []
+  unless held.value == ({resumed := 0, check := true} : HoldResult) do
+    throw <| IO.userError "a hold by another record's holder did not ask for a search"
+  unless (hold kept 20 3 [(7, 3)] []).value == ({resumed := 0, check := false} : HoldResult) do
+    throw <| IO.userError "a hold within one record asked for a search"
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure (if r == 0 then [(.key 1, none)] else [])
+  let views := [(20, ({record := 1, live := true} : TokenView)), (7, {record := 3, live := true})]
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf views) held.table
+  unless found.value == some [0, 1, 2, 0] do
+    throw <| IO.userError s!"held work kept from a finished record did not count from its holder's key: {found.value}"
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf views) kept
+  unless found.value.isNone do throw <| IO.userError "a token's kept edges counted without a holder"
+  let deadHolder := [(20, ({record := 1, live := false} : TokenView)), (7, {record := 3, live := true})]
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf deadHolder) held.table
+  unless found.value.isNone do throw <| IO.userError "a holder that stopped living kept its held work"
+  let released := unlink held.table 20 [7]
+  unless released.holders.isEmpty && (released.records[1]?.map (·.links)) == some [] do
+    throw <| IO.userError "a release left a hold link"
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf views) released
+  unless found.value.isNone do throw <| IO.userError "a released task still counted from its holder's key"
+  let forwarded := complete made.table 1 1 [7]
+  let jobEdges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure <|
+    if r == 0 then [(.key 1, none)] else if r == 3 then [(.key 2, some 7)] else []
+  let jobViews := [(7, ({record := 3, live := true} : TokenView))]
+  let found := Id.run <| checkJoins jobEdges never never never id noSnapTokens allLive (viewOf jobViews) forwarded
+  unless found.value == some [0, 1, 3, 2, 0] do
+    throw <| IO.userError s!"a record did not reach its created job's work in the maker's record: {found.value}"
+  let doneJob := [(7, ({record := 3, live := false} : TokenView))]
+  let found := Id.run <| checkJoins jobEdges never never never id noSnapTokens allLive (viewOf doneJob) forwarded
+  unless found.value.isNone do throw <| IO.userError "a finished job token still reached its maker's work"
+  let root := Id.run <| join empty never never never id noSnapTokens allLive noToken t 0 [0] none (scope? := some 30)
+  let .ok _ := root.value | throw <| IO.userError "holder-key setup join was rejected"
+  let linked := (hold root.table 21 1 [(30, 0)] []).table
+  let chain := [(30, ({record := 0, live := true} : TokenView)), (21, {record := 1, live := true})]
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf chain) linked
+  unless found.value == some [0, 1, 0] do
+    throw <| IO.userError s!"a holder's key did not join the held join's stack: {found.value}"
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf chain) root.table
+  unless found.value.isNone do throw <| IO.userError "a key off the stack closed a cycle without a holder"
+  let gone := (finishRecord linked 1).table
+  let found := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf chain) gone
+  unless found.value.isNone do throw <| IO.userError "a holder key with no live record still counted"
+  IO.println "API checks: hold links, holder keys, created job closures and holder lifetimes passed"
+
+def checkJoinEdge : IO Unit := do
+  let t : ModelTable := fourRecords
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let first := Id.run <| join empty never never never id noSnapTokens allLive noToken t 0 [0, 1] (some 1)
+  let .ok _ := first.value | throw <| IO.userError "join-edge setup join was rejected"
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure <|
+    if r == 0 then [(.key 2, none)] else if r == 2 then [(.key 1, none)] else []
+  let second := Id.run <| join edges never never never id noSnapTokens allLive noToken first.table 2 [2, 0] (some 0)
+  match second.value with
+  | .error keys =>
+    unless keys == [0, 2, 1, 0] && second.endedJoins == 1 do
+      throw <| IO.userError s!"a join's own edge closed the wrong cycle against another join: {keys}"
+  | .ok _ => throw <| IO.userError "a join's own edge was not checked against the other live joins"
+  let quiet := Id.run <| join edges never never never id noSnapTokens allLive noToken t 2 [2, 0] (some 0)
+  let .ok _ := quiet.value | throw <| IO.userError "a join with no other live join was rejected"
+  IO.println "API checks: a join's own edge against other live joins passed"
+
+def checkSnapshotLinks : IO Unit := do
+  let t : Table Nat SnapshotProbe := fourRecords
+  let snapshot : SnapshotProbe := ⟨51, [5]⟩
+  let live (_ : SnapshotProbe) : Id Bool := pure false
+  let empty (_ : Nat) : Id (List (Target Nat SnapshotProbe × Option Nat)) := pure []
+  let made := Id.run <| join empty never never live (·.number) (·.tokens) allLive noToken t 0 [0, 3] (some 3)
+  let .ok _ := made.value | throw <| IO.userError "snapshot-link setup join was rejected"
+  let views := [(5, ({record := 1, live := true} : TokenView)), (6, {record := 1, live := true}),
+    (8, {record := 2, live := true}), (9, {record := 2, live := true})]
+  let edges (r : Nat) : Id (List (Target Nat SnapshotProbe × Option Nat)) := pure <|
+    if r == 0 then [(.snapshot snapshot, none)] else if r == 2 then [(.key 3, some 8), (.key 3, some 9)] else []
+  let closureHold := (hold made.table 5 1 [(8, 2)] []).table
+  let found := Id.run <| checkFetch edges never never live (·.number) (·.tokens) allLive (viewOf views)
+    closureHold 0 (.snapshot snapshot)
+  unless found.value == some [0, 1, 3, 0] do
+    throw <| IO.userError s!"a snapshot path missed a hold of its closure token: {found.value}"
+  let otherHold := (hold made.table 6 1 [(9, 2)] []).table
+  let found := Id.run <| checkFetch edges never never live (·.number) (·.tokens) allLive (viewOf views)
+    otherHold 0 (.snapshot snapshot)
+  unless found.value.isNone do
+    throw <| IO.userError s!"a snapshot path followed a hold of a token outside its closure: {found.value}"
+  IO.println "API checks: snapshot paths follow only their closure's holds passed"
+
+/--
+`handedOnTwice` across records: `K`'s creation runs `c`, then `m ← c.mapM pure` and `d ← m.bindM pure`
+and returns `d`; `L`'s token holds `d`; `K` finishes; then `A`'s work joins `L` from `[L, A]`, and
+`c`'s kept edge to `A` closes the cycle only through the holds that `K`'s tokens made.
+-/
+def handedOnTwiceAcrossRecords (finish : ModelTable → Nat → ModelTable) : Option (List Nat) := Id.run do
+  let (a, k, l) := (0, 1, 2)
+  let (c, m, d, lToken) := (30, 31, 32, 40)
+  let mut t : ModelTable := fourRecords
+  t := (hold t m k [(c, k)] []).table
+  t := (hold t d k [(m, k)] []).table
+  t := (hold t lToken l [(d, k)] []).table
+  t := keepEdges (finish t k) k [(c, .key a)]
+  let views := [(lToken, ({record := l, live := true} : TokenView)), (d, {record := k, live := true}),
+    (m, {record := k, live := true}), (c, {record := k, live := true})]
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let u := Id.run <| join empty never never never id noSnapTokens allLive (viewOf views) t l [l, a] (some a)
+  return match u.value with
+    | .error keys => some keys
+    | .ok _ => none
+
+def checkKeptLinks : IO Unit := do
+  let found := handedOnTwiceAcrossRecords fun t r => (finishRecord t r).table
+  unless found == some [2, 0, 2] do
+    throw <| IO.userError s!"handedOnTwiceAcrossRecords lost the holds of a finished record's tokens: {found}"
+  let dropLinks (t : ModelTable) (r : Nat) : ModelTable :=
+    {(finishRecord t r).table with keptLinks := t.keptLinks}
+  match handedOnTwiceAcrossRecords dropLinks with
+  | none => IO.println "control finish-drops-hold-links failed property 3 on handedOnTwiceAcrossRecords: no cycle error"
+  | some keys => throw <| IO.userError s!"control finish-drops-hold-links did not fail: {keys}"
+  let released : ModelTable := unlink (finishRecord (hold fourRecords 31 1 [(30, 1)] []).table 1).table 31 [30]
+  unless released.keptLinks.isEmpty && released.holders.isEmpty do
+    throw <| IO.userError "a release after the holder record's finish left a kept link"
+  let revivedHold : ModelTable := (hold (finishRecord (fourRecords : ModelTable) 1).table 31 1 [(30, 1)] []).table
+  unless revivedHold.keptLinks.getD 31 [] == [30] && (revivedHold.records[1]?.map (·.links)) == some [] do
+    throw <| IO.userError "a hold made after its holder record finished was not kept by its token"
+  IO.println "API checks: finished records' hold links stay reachable until release passed"
+
+/--
+`handedOnAcrossKeys`: `K`'s task `c` joins `A` from `[A, K]`; holders in `K` and then `L` hold `c`
+(`chain` adds one more holder in `K`); `A` then fetches `L`. The error names the holder key `L` and
+names `K` only while `K`'s work is unfinished.
+-/
+def handedOnAcrossKeys (chain kDone : Bool) : Option (List Nat) := Id.run do
+  let (a, k, l) := (0, 1, 2)
+  let (c, b, extra, lToken) := (30, 31, 32, 40)
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let joined := Id.run <| join empty never never never id noSnapTokens allLive noToken (fourRecords : ModelTable)
+    a [a, k] (some k) (scope? := some c) (outlivesOwner := true)
+  let mut t := joined.table
+  t := (hold t b k [(c, k)] []).table
+  let top := if chain then extra else b
+  if chain then t := (hold t extra k [(b, k)] []).table
+  t := (hold t lToken l [(top, k)] []).table
+  if kDone then t := (finishRecord t k).table
+  let views := [(c, ({record := k, live := true} : TokenView)), (b, {record := k, live := true}),
+    (extra, {record := k, live := true}), (lToken, {record := l, live := true})]
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure (if r == a then [(.key l, none)] else [])
+  return (Id.run <| checkFetch edges never never never id noSnapTokens allLive (viewOf views) t a (.key l)).value
+
+def checkHeldKeys : IO Unit := do
+  for chain in [false, true] do
+    let ended := handedOnAcrossKeys chain true
+    unless ended == some [0, 2, 0] do
+      throw <| IO.userError s!"handedOnAcrossKeys chain={chain}: the error must name exactly A and L: {ended}"
+    let running := handedOnAcrossKeys chain false
+    unless running == some [0, 2, 1, 0] do
+      throw <| IO.userError s!"handedOnAcrossKeys chain={chain}: an unfinished K must be named: {running}"
+  IO.println "API checks: held-join cycle errors name holder keys and only unfinished joining keys passed"
+
+def checkHeldOwnKey : IO Unit := do
+  let (k, x, z) := (0, 1, 2)
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  for heldRecord in [z, 3] do
+    let scope := if heldRecord == z then 31 else 30
+    let joined := Id.run <| join empty never never never id noSnapTokens allLive noToken (fourRecords : ModelTable)
+      x [x, z] (some z) (scope? := some scope) (outlivesOwner := true)
+    let linked := (hold joined.table 20 k [(31, heldRecord)] []).table
+    let views := [(20, ({record := k, live := true, inner := [31]} : TokenView)),
+      (30, {record := z, live := true}), (31, {record := heldRecord, live := true})]
+    let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure <|
+      if r == x then [(.key k, none)]
+      else if r == heldRecord then [(.key x, some 31)]
+      else if r == z then [(.key x, some 30)] else []
+    let found := Id.run <| checkFetch edges never never never id noSnapTokens allLive (viewOf views) linked x (.key k)
+    -- With `heldRecord = 3` the hold reaches task 31 outside the join, and the only cycle,
+    -- `x → k → x`, passes no join edge: the join's scope task 30 is not held.
+    let expected := if heldRecord == z then some [x, k, z, x] else none
+    unless found.value == expected do
+      throw <| IO.userError s!"tokenlessJob heldRecord={heldRecord}: a hold of the joining task puts its owner on the cycle; a held task outside the join gives no join edge: {found.value}"
+  IO.println "API checks: cycles through holds name the owner only through a hold of its joining task passed"
+
+/-- A hold sequence's two instances after the same steps: the pure table and the runtime cells. -/
+structure Both where
+  name : String
+  table : ModelTable
+  cells : CellTable Nat Nat
+  steps : Nat := 0
+  writes : Array Nat := Array.replicate setters.size 0
+
+abbrev Replay := StateT Both IO
+
+/-- Runs one transition through both instances and compares their outcomes and tables. -/
+def Replay.step (name : String) (encode : α → List Nat)
+    (step : ∀ {n : Type → Type} [Monad n] [TableStore Nat Nat n], n (Outcome α)) : Replay Unit := do
+  let b ← get
+  let (o, after) := Id.run ((@step (StateT ModelTable Id) _ _).run b.table)
+  let ((got, writes), cells) ← ((@step Counted _ _).run b.writes).run b.cells
+  if let some message := divergence (encodeOutcome encode o) after (encodeOutcome encode got) (← cells.toTable) then
+    throw <| IO.userError s!"hold sequence {b.name}: step {b.steps + 1} {name}: {message}"
+  set {b with table := after, cells, steps := b.steps + 1, writes}
+
+/--
+Runs `seq` on fresh cells from the current table, then goes on from where it started, whose cells
+the branch never touched.
+-/
+def Replay.branch (seq : Replay Unit) : Replay Unit := do
+  let b ← get
+  set {b with cells := ← CellTable.ofTable b.table}
+  seq
+  let after ← get
+  set {b with steps := after.steps, writes := after.writes}
+
+def Replay.reserve (key : Nat) : Replay Unit :=
+  Replay.step s!"reserve {key}" encodeReserve (reserveM key false none)
+
+def Replay.fourRecords : Replay Unit := do
+  for key in [0:4] do Replay.reserve key
+
+def Replay.join (R : IdReaders) (target : Nat) (stack : List Nat) (owner? : Option Nat)
+    (scope? : Option Nat := none) (outlivesOwner : Bool := false) : Replay Unit :=
+  Replay.step s!"join {target} {stack}" encodeJoin (R.join target stack owner? scope? outlivesOwner)
+
+def Replay.checkFetch (R : IdReaders) (source : Nat) (target : Target Nat Nat) : Replay Unit :=
+  Replay.step s!"checkFetch {source}" encodeCycle (R.checkFetch source target)
+
+def Replay.checkJoins (R : IdReaders) : Replay Unit :=
+  Replay.step "checkJoins" encodeCycle R.checkJoins
+
+def Replay.finishRecord (r : Nat) : Replay Unit :=
+  Replay.step s!"finishRecord {r}" encodeUnit (finishRecordM r)
+
+def Replay.endJoin (id : Nat) : Replay Unit :=
+  Replay.step s!"endJoin {id}" encodeUnit (endJoinM id)
+
+def Replay.revive (r : Nat) : Replay Unit :=
+  Replay.step s!"revive {r}" encodeUnit (tableOnly (reviveM r))
+
+def Replay.keepEdges (r : Nat) (edges : List (Nat × Target Nat Nat)) : Replay Unit :=
+  Replay.step s!"keepEdges {r}" encodeUnit (tableOnly (keepEdgesM r edges))
+
+def Replay.hold (holder holderRecord : Nat) (held : List (Nat × Nat)) (revived : List Nat := []) :
+    Replay Unit :=
+  Replay.step s!"hold {holder} {holderRecord} {held}" encodeHold (holdM holder holderRecord held revived)
+
+def Replay.unlink (holder : Nat) (held : List Nat) : Replay Unit :=
+  Replay.step s!"unlink {holder} {held}" encodeUnit (tableOnly (unlinkM holder held))
+
+def Replay.complete (key r : Nat) (job : List Nat) : Replay Unit :=
+  Replay.step s!"complete {key} {r} {job}" encodeUnit (tableOnly (completeM key r job))
+
+def Replay.suspendDormant (joinLife : Nat → Id JoinLife) (r : Nat) : Replay Unit :=
+  Replay.step s!"suspendDormant {r}" encodeUnit (suspendDormantM (viaId joinLife) r)
+
+def Replay.resumeJoins (ids : List Nat) : Replay Unit :=
+  Replay.step s!"resumeJoins {ids}" (fun resumed => [resumed]) (resumeJoinsM ids)
+
+/-- `checkAPI`'s transitions: kept edges, revival, owner-ended, dormant and resumed joins, a reviving hold. -/
+def replayAPI : Replay Unit := do
+  for key in [0:3] do Replay.reserve key
+  let edges : IdReaders := {edges := fun r => pure (if r == 1 then [(.key 0, none)] else [])}
+  Replay.branch <| Replay.keepEdges 1 [(4, .key 0), (4, .snapshot 9)]
+  Replay.branch do
+    Replay.join {} 1 [1, 0] (some 0)
+    Replay.branch <| Replay.checkFetch edges 1 (.key 0)
+    Replay.finishRecord 0
+    Replay.branch <| Replay.finishRecord 0
+    Replay.branch <| Replay.endJoin 0
+    Replay.revive 0
+    Replay.join {} 1 [1, 0] (some 0)
+    Replay.finishRecord 0
+  Replay.branch do
+    Replay.join {} 1 [1, 0] (some 0) (outlivesOwner := true)
+    Replay.finishRecord 0
+    Replay.branch <| Replay.checkFetch edges 1 (.key 0)
+    Replay.branch <| Replay.checkFetch {edges with joinLife := fun _ => pure .fallback} 1 (.key 0)
+    Replay.suspendDormant (fun _ => pure .dormant) 0
+    Replay.branch do
+      Replay.resumeJoins [0, 0]
+      Replay.resumeJoins [0]
+    Replay.hold 5 2 [(9, 2)] [0]
+  Replay.join {} 1 [1, 0] (some 0)
+  Replay.join {} 2 [2, 1] (some 1)
+  Replay.finishRecord 0
+  Replay.finishRecord 0
+  Replay.checkFetch {edges := fun r => pure (if r == 2 then [(.key 1, none)] else [])} 2 (.key 1)
+
+/-- `checkHolds`'s transitions: holds, a release, a created job's token and a holder key's join. -/
+def replayHolds : Replay Unit := do
+  Replay.fourRecords
+  let edges : Nat → Id (List (Target Nat Nat × Option Nat)) := fun r =>
+    pure (if r == 0 then [(.key 1, none)] else [])
+  let jobEdges : Nat → Id (List (Target Nat Nat × Option Nat)) := fun r =>
+    pure (if r == 0 then [(.key 1, none)] else if r == 3 then [(.key 2, some 7)] else [])
+  let views := [(20, ({record := 1, live := true} : TokenView)), (7, {record := 3, live := true})]
+  let deadHolder := [(20, ({record := 1, live := false} : TokenView)), (7, {record := 3, live := true})]
+  Replay.branch do
+    Replay.join {} 0 [0, 2] (some 2)
+    Replay.branch do
+      Replay.complete 1 1 [7]
+      Replay.branch <| Replay.checkJoins {edges := jobEdges, token := viewOf [(7, {record := 3, live := true})]}
+      Replay.checkJoins {edges := jobEdges, token := viewOf [(7, {record := 3, live := false})]}
+    Replay.finishRecord 3
+    Replay.keepEdges 3 [(7, .key 2)]
+    Replay.branch <| Replay.hold 20 3 [(7, 3)]
+    Replay.branch <| Replay.checkJoins {edges, token := viewOf views}
+    Replay.hold 20 1 [(7, 3)]
+    Replay.branch <| Replay.checkJoins {edges, token := viewOf views}
+    Replay.branch <| Replay.checkJoins {edges, token := viewOf deadHolder}
+    Replay.unlink 20 [7]
+    Replay.checkJoins {edges, token := viewOf views}
+  let chain := [(30, ({record := 0, live := true} : TokenView)), (21, {record := 1, live := true})]
+  Replay.join {} 0 [0] none (scope? := some 30)
+  Replay.branch <| Replay.checkJoins {edges, token := viewOf chain}
+  Replay.hold 21 1 [(30, 0)]
+  Replay.branch <| Replay.checkJoins {edges, token := viewOf chain}
+  Replay.finishRecord 1
+  Replay.checkJoins {edges, token := viewOf chain}
+
+/-- `checkKeptLinks`'s transitions: holds of a finished record's tokens, their release and a late hold. -/
+def replayKeptLinks : Replay Unit := do
+  Replay.fourRecords
+  let views := [(40, ({record := 2, live := true} : TokenView)), (32, {record := 1, live := true}),
+    (31, {record := 1, live := true}), (30, {record := 1, live := true})]
+  Replay.branch do
+    Replay.hold 31 1 [(30, 1)]
+    Replay.branch do
+      Replay.hold 32 1 [(31, 1)]
+      Replay.hold 40 2 [(32, 1)]
+      Replay.finishRecord 1
+      Replay.keepEdges 1 [(30, .key 0)]
+      Replay.join {token := viewOf views} 2 [2, 0] (some 0)
+    Replay.finishRecord 1
+    Replay.unlink 31 [30]
+  Replay.finishRecord 1
+  Replay.hold 31 1 [(30, 1)]
+
+/-- `handedOnAcrossKeys`'s transitions, with `K` unfinished and then finished. -/
+def replayHeldKeys (chain : Bool) : Replay Unit := do
+  Replay.fourRecords
+  Replay.join {} 0 [0, 1] (some 1) (scope? := some 30) (outlivesOwner := true)
+  Replay.hold 31 1 [(30, 1)]
+  if chain then Replay.hold 32 1 [(31, 1)]
+  Replay.hold 40 2 [(if chain then 32 else 31, 1)]
+  let views := [(30, ({record := 1, live := true} : TokenView)), (31, {record := 1, live := true}),
+    (32, {record := 1, live := true}), (40, {record := 2, live := true})]
+  let R : IdReaders := {edges := fun r => pure (if r == 0 then [(.key 2, none)] else []), token := viewOf views}
+  Replay.branch <| Replay.checkFetch R 0 (.key 2)
+  Replay.finishRecord 1
+  Replay.checkFetch R 0 (.key 2)
+
+/-- `checkHeldOwnKey`'s transitions for one held record. -/
+def replayHeldOwnKey (heldRecord : Nat) : Replay Unit := do
+  Replay.fourRecords
+  Replay.join {} 1 [1, 2] (some 2) (scope? := some (if heldRecord == 2 then 31 else 30)) (outlivesOwner := true)
+  Replay.hold 20 0 [(31, heldRecord)]
+  let views := [(20, ({record := 0, live := true, inner := [31]} : TokenView)),
+    (30, {record := 2, live := true}), (31, {record := heldRecord, live := true})]
+  let edges : Nat → Id (List (Target Nat Nat × Option Nat)) := fun r => pure <|
+    if r == 1 then [(.key 0, none)] else if r == heldRecord then [(.key 1, some 31)]
+    else if r == 2 then [(.key 1, some 30)] else []
+  Replay.checkFetch {edges, token := viewOf views} 1 (.key 0)
+
+/-- `checkSnapshotLinks`'s transitions, with its snapshot `⟨51, [5]⟩` as the number 51. -/
+def replaySnapshotLinks : Replay Unit := do
+  Replay.fourRecords
+  let snapTokens : Nat → List Nat := fun snapshot => if snapshot == 51 then [5] else []
+  Replay.join {snapTokens} 0 [0, 3] (some 3)
+  let views := [(5, ({record := 1, live := true} : TokenView)), (6, {record := 1, live := true}),
+    (8, {record := 2, live := true}), (9, {record := 2, live := true})]
+  let R : IdReaders := {snapTokens, token := viewOf views, edges := fun r => pure <|
+    if r == 0 then [(.snapshot 51, none)] else if r == 2 then [(.key 3, some 8), (.key 3, some 9)] else []}
+  Replay.branch do
+    Replay.hold 5 1 [(8, 2)]
+    Replay.checkFetch R 0 (.snapshot 51)
+  Replay.hold 6 1 [(9, 2)]
+  Replay.checkFetch R 0 (.snapshot 51)
+
+def replay (name : String) (seq : Replay Unit) : IO Both := do
+  let table : ModelTable := emptyTable
+  let (_, b) ← seq.run {name, table, cells := ← CellTable.ofTable table}
+  return b
+
+/--
+The model's steps never hold a task, so the API checks' hold sequences run through both instances
+here; returns their writes per setter.
+-/
+def checkHoldSequences : IO (Array Nat) := do
+  let empty : CellTable Nat Nat ← CellTable.empty
+  if let some message := divergence [] {} [] (← empty.toTable) then
+    throw <| IO.userError s!"CellTable.empty does not read out as the empty table: {message}"
+  let runs ← [("checkAPI", replayAPI), ("checkHolds", replayHolds), ("checkKeptLinks", replayKeptLinks),
+    ("handedOnAcrossKeys", replayHeldKeys false), ("handedOnAcrossKeys chain", replayHeldKeys true),
+    ("checkHeldOwnKey 2", replayHeldOwnKey 2), ("checkHeldOwnKey 3", replayHeldOwnKey 3),
+    ("checkSnapshotLinks", replaySnapshotLinks)].mapM fun (name, seq) => replay name seq
+  IO.println s!"differential: {runs.length} hold sequences, {runs.foldl (· + ·.steps) 0} steps: both instances agree"
+  return runs.foldl (fun writes b => addWrites writes b.writes) (Array.replicate setters.size 0)
+
+/--
+The states share a hash (no fingerprint is set). Among them are a number of two bytes and a value that
+moves from the end of one array to the start of the next.
+-/
+def checkMemoEquality : IO Unit := do
+  let states : Array State := #[{counter := 0}, {counter := 1}, {counter := 128}, {lock := 1},
+    {store := #[1], tableData := #[]}, {store := #[], tableData := #[1]}]
+  for a in states do
+    for b in states do
+      unless (a == b) == (a.memoKey == b.memoKey) do
+        throw <| IO.userError s!"memo keys disagree with BEq State on {reprStr a} and {reprStr b}"
+  let mut memo : Memo := {}
+  for i in [0:states.size] do memo := memo.insert states[i]!.memoKey i
+  unless memo.size == states.size && (List.range states.size).all (fun i => memo[states[i]!.memoKey]? == some i) do
+    throw <| IO.userError "memoization merged unequal states with the same hash"
+
+/-- `/proc` pads `VmHWM` to eight digits after a tab, so a peak of 10^7 KiB or more has no space before it. -/
+def checkPeakKiB : IO Unit := do
+  unless procPeakKiB "VmHWM:\t 9977444 kB\n" == 9977444 && procPeakKiB "VmHWM:\t12345678 kB\n" == 12345678 do
+    throw <| IO.userError "peak memory parsing lost a value of /proc/self/status"
+
+def checkAPI : IO Unit := do
+  unless ({} : ModelTable).nextRecord == 1 do throw <| IO.userError "record ids must start at 1"
+  let t : ModelTable := (reserve (reserve (reserve emptyTable 0 false none).table 1 false none).table 2 false none).table
+  unless encodeTable (decodeTable (encodeTable t)) == encodeTable t do
+    throw <| IO.userError "reservation-table codec lost state"
+  let kept := keepEdges t 1 [(4, .key 0), (4, .snapshot 9)]
+  unless encodeTable (decodeTable (encodeTable kept)) == encodeTable kept do
+    throw <| IO.userError "reservation-table codec lost kept edges"
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let made := Id.run <| join empty never never never id noSnapTokens allLive noToken t 1 [1, 0] (some 0)
+  let .ok jid := made.value | throw <| IO.userError "acyclic API join was rejected"
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure (if r == 1 then [(.key 0, none)] else [])
+  let cycle := Id.run <| checkFetch edges never never never id noSnapTokens allLive noToken made.table 1 (.key 0)
+  unless cycle.value == some [1, 0, 1] do throw <| IO.userError "API cycle keys have the wrong whole-cycle order"
+  let ended := finishRecord made.table 0
+  unless ended.endedJoins == 1 && ended.finished == [0] && (finishRecord ended.table 0).endedJoins == 0 &&
+      (finishRecord ended.table 0).finished.isEmpty && (endJoin ended.table jid).endedJoins == 0 do
+    throw <| IO.userError "a finish debited or reported the same life twice"
+  let nextLife := revive ended.table 0
+  let made := Id.run <| join empty never never never id noSnapTokens allLive noToken nextLife 1 [1, 0] (some 0)
+  unless (finishRecord made.table 0).endedJoins == 1 do throw <| IO.userError "a revived record did not finish again"
+  let outliving := Id.run <| join empty never never never id noSnapTokens allLive noToken
+    t 1 [1, 0] (some 0) (outlivesOwner := true)
+  let ownerGone := (finishRecord outliving.table 0).table
+  let quiet := Id.run <| checkFetch edges never never never id noSnapTokens allLive noToken ownerGone 1 (.key 0)
+  unless quiet.value.isNone do throw <| IO.userError "an owner key with no live work closed a cycle"
+  let fallback := Id.run <| checkFetch edges never never never id noSnapTokens (fun _ => pure .fallback) noToken
+    ownerGone 1 (.key 0)
+  unless fallback.value == some [1, 0, 1] do throw <| IO.userError "a fallback did not keep its owner key"
+  let dormant := Id.run <| suspendDormant (fun _ => pure .dormant) ownerGone 0
+  let resumed := resumeJoins dormant.table [0, 0]
+  unless dormant.endedJoins == 1 && resumed.value == 1 && (resumeJoins resumed.table [0]).value == 0 do
+    throw <| IO.userError "a dormant owner-ended join did not leave and re-enter the counter exactly once"
+  let revival := hold dormant.table 5 2 [(9, 2)] [0]
+  unless revival.value == ({resumed := 1, check := true} : HoldResult) do
+    throw <| IO.userError "a reviving hold did not resume its join and ask for a search"
+  let first := Id.run <| join empty never never never id noSnapTokens allLive noToken t 1 [1, 0] (some 0)
+  let second := Id.run <| join empty never never never id noSnapTokens allLive noToken first.table 2 [2, 1] (some 1)
+  let f1 := finishRecord second.table 0
+  let f2 := finishRecord f1.table 0
+  let liveCount := 2 - f1.endedJoins - f2.endedJoins
+  let closing (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure (if r == 2 then [(.key 1, none)] else [])
+  let checked := Id.run <| checkFetch closing never never never id noSnapTokens allLive noToken f2.table 2 (.key 1)
+  unless f2.endedJoins == 0 && liveCount == 1 && checked.value == some [2, 1, 2] do
+    throw <| IO.userError "a duplicate finish debited a live join's counter share"
+  IO.println "API idempotence/counter-debit check passed"
+  IO.println "API checks: whole-cycle keys, owner-key lifetime, dormant joins and idempotent finishes passed"
+
+def positive (name : String) (fallback : Nat) : IO Nat := do
+  match ← IO.getEnv name with
+  | none => return fallback
+  | some value =>
+    match value.toNat? with
+    | some n => if n > 0 then return n else throw <| IO.userError s!"{name} must be positive"
+    | none => throw <| IO.userError s!"{name} must be a positive integer"
+
+def taskCount : IO (Nat × String) := do
+  if (← IO.getEnv "STORE_ONCE_MODEL_TASKS").isSome then
+    return (← positive "STORE_ONCE_MODEL_TASKS" 1, "STORE_ONCE_MODEL_TASKS")
+  try
+    let fields := (← IO.FS.readFile "/sys/fs/cgroup/cpu.max").trimAscii.toString.splitOn " "
+    if let some quota := fields[0]?.bind String.toNat? then
+      if let some period := fields[1]?.bind (fun s => s.trimAscii.toString.toNat?) then
+        return (max 1 ((quota + period - 1) / period), "cgroup-v2 cpu.max")
+  catch _ => pure ()
+  try
+    let quota := (← IO.FS.readFile "/sys/fs/cgroup/cpu/cpu.cfs_quota_us").trimAscii.toString.toNat?
+    let period := (← IO.FS.readFile "/sys/fs/cgroup/cpu/cpu.cfs_period_us").trimAscii.toString.toNat?
+    if let some q := quota then
+      if let some p := period then return (max 1 ((q + p - 1) / p), "cgroup-v1 quota/period")
+  catch _ => pure ()
+  if (← IO.getEnv "LEAN_NUM_THREADS").isSome then return (← positive "LEAN_NUM_THREADS" 1, "LEAN_NUM_THREADS")
+  let status ← IO.FS.readFile "/proc/self/status"
+  let line := (status.splitOn "\n").find? (·.startsWith "Cpus_allowed_list:") |>.getD ""
+  let ranges := (line.drop 18).toString.trimAscii.toString.splitOn ","
+  let count := ranges.foldl (fun count range =>
+    match range.splitOn "-" with
+    | [one] => count + if one.toNat?.isSome then 1 else 0
+    | [first, last] => count + last.toNat?.getD 0 - first.toNat?.getD 0 + 1
+    | _ => count) 0
+  return (max 1 count, "process affinity Cpus_allowed_list")
+
+/-- One unit of the fixed phase: a system under the repair, or a control with its designated property. -/
+structure FixedItem where
+  sys : System
+  impl : Impl
+  property : Nat := 0
+
+/--
+Fixed systems whose full search does not fit the default tier's 500 s and 4 GiB (a quarter of a 16 GiB
+CI runner that runs 4 tests at once). With 8 tasks on an 8-thread AMD EPYC 9B14, `siblingJoin`
+reaches 23,993,048 states in 2,135 s at a 6.3 GiB peak, and `jobEndedLag` 6,132,270 states in 377 s
+at a 1.6 GiB peak. Under `STORE_ONCE_MODEL_FULL=1` each runs with its controls in its own shard
+(`fullOnlyHere`), claimed before that shard's sweep so that the long search overlaps the sweep instead
+of following it.
+-/
+def fullOnly : List String := ["siblingJoin", "jobEndedLag"]
+
+/--
+Fixed systems that no tier searches, since no shard holds them beside its sweep: they run alone, named
+by `STORE_ONCE_MODEL_SYSTEMS`. `reentry` needs more than 64 GiB: at 347 bytes per state it stopped on
+memory after 168,099,840 states in 8,414 s.
+-/
+def namedOnly : List String := ["reentry"]
+
+def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
+  (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
+
+def fixedItems (select : System → Bool) : Array FixedItem := Id.run do
+  let selected := fixed.filter select
+  let mut items := selected.map fun sys => ({sys := sys, impl := repaired} : FixedItem)
+  for (impl, designated, properties) in controls do
+    for sys in selected do
+      if sys.name == designated then
+        for property in properties do
+          items := items.push {sys := sys, impl := {impl with propertyOnly := property}, property := property}
+  return items
+
+def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) : IO (Except String Stats) := do
+  let start ← IO.monoMsNow
+  let result ← runSystem item.sys item.impl (some pulse)
+  if item.property == 0 then
+    if let some e := result.counterexample? then
+      printCounterexample repaired.name item.sys e
+      return .error s!"reservation model violates its contract on {item.sys.name}"
+    IO.println s!"fixed {item.sys.name}: states={result.stats.states} transitions={result.stats.transitions} interleavings={result.stats.paths} elapsedMs={(← IO.monoMsNow) - start} differential={result.stats.compared} differentialMs={result.stats.comparedNs / 1000000}"
+    (← IO.getStdout).flush
+    return .ok result.stats
+  match result.counterexample? with
+  | some e =>
+    unless e.violation.property == item.property do
+      printCounterexample s!"control {item.impl.name}: WRONG PROPERTY" item.sys e
+      return .error s!"control {item.impl.name} failed property {e.violation.property}, not {item.property}"
+    printCounterexample s!"control {item.impl.name}: EXPECTED FAILURE" item.sys e
+    IO.println s!"control-time {item.impl.name} property={item.property} elapsedMs={(← IO.monoMsNow) - start}"
+    (← IO.getStdout).flush
+    return .ok {}
+  | none => return .error s!"control {item.impl.name} did not fail property {item.property} on {item.sys.name}"
+
+partial def fixedWorker (items : Array FixedItem) (next : IO.Ref Nat) (progress : IO.Ref Totals)
+    (pulse : IO.Ref Stats) (failures : IO.Ref (List String)) : IO Unit := do
+  let i ← next.modifyGet fun i => (i, i + 1)
+  let some item := items[i]? | return
+  match ← runFixedItem item pulse with
+  | .ok stats => if item.property == 0 then progress.modify (·.add stats)
+  | .error message => failures.modify (message :: ·)
+  fixedWorker items next progress pulse failures
+
+/-- Largest two-key size kept in the default tier; larger sizes run under `STORE_ONCE_MODEL_FULL=1`. -/
+def defaultTwoKeyBound : Nat := 2
+
+/--
+Three-key step bound under `STORE_ONCE_MODEL_FULL=1`: the largest bound whose measured estimate fits
+8 Jobs of 8 tasks within the default class's 84600 s. A 12-task Job on a 16-vCPU node gave no more
+throughput: each system ran about 1.5 times as long as at 8 tasks.
+-/
+def defaultStepBound : Nat := 3
+
+/-- Seconds per Job of 8 Jobs of 8 tasks for `defaultStepBound` and the next bound: average, then makespan bound. -/
+def stepBoundEstimates : List (Nat × Nat × Nat) := [(3, 63429, 65126), (4, 83513, 85210)]
+
+/-- Dynamic claim across workers keeps straggler systems from idling the rest of the pool. -/
+def runSweep (full : Bool) (twoBound bound shardI shardN worker : Nat) (traceSystems : Bool)
+    (claim : IO.Ref Nat) (progress : IO.Ref Totals) (pulse : IO.Ref Stats) : IO Unit := do
+  let buckets := fun keys =>
+    let opts := options keys
+    (Array.range 4).map fun size => opts.filter fun p => p.1.size + p.2.size == size
+  let catalogs := if full then #[(3, buckets 3), (2, buckets 2)] else #[(2, buckets 2)]
+  let mut indices := Array.replicate 4 0
+  let mut shardIndex := 0
+  let mut nextClaim := 0
+  let largest := if full then max twoBound (min 9 bound) else twoBound
+  for size in (List.range (largest + 1)).reverse do
+    let sizeStart ← IO.monoMsNow
+    let before ← progress.get
+    for (keys, opts) in catalogs do
+      if size > (if keys == 2 then twoBound else min 9 bound) then continue
+      for first in [0:4] do
+        for second in [0:4] do
+          if first + second > size then continue
+          let third := size - first - second
+          if (keys == 2 && third != 0) || (keys == 3 && third > 3) then continue
+          let cs := if keys == 2 then #[(#[], #[])] else opts[third]!
+          for a in opts[first]! do
+            for b in opts[second]! do
+              for c in cs do
+                let ps := if keys == 2 then #[a.1, b.1] else #[a.1, b.1, c.1]
+                let js := if keys == 2 then #[a.2, b.2] else #[a.2, b.2, c.2]
+                for roots in rootMultisets keys do
+                  let sys : System := {programs := ps, continuations := js, roots := roots}
+                  if !canonical sys then continue
+                  let index := indices[keys]!
+                  indices := indices.set! keys (index + 1)
+                  if index % shardN != shardI - 1 then continue
+                  let mine := shardIndex
+                  shardIndex := shardIndex + 1
+                  if mine < nextClaim then continue
+                  let claimed ← claim.modifyGet fun c => if c <= mine then (true, mine + 1) else (false, c)
+                  if !claimed then
+                    nextClaim ← claim.get
+                    continue
+                  nextClaim := mine + 1
+                  let started ← if traceSystems then IO.monoMsNow else pure 0
+                  if traceSystems then
+                    IO.println s!"sweep-start keys={keys} index={index} size={size} system={reprStr sys}"
+                    (← IO.getStdout).flush
+                  let result ← runSystem sys repaired (some pulse)
+                  if let some e := result.counterexample? then
+                    printCounterexample repaired.name sys e
+                    throw <| IO.userError "reservation model violates its contract"
+                  if traceSystems then
+                    IO.println s!"sweep-done keys={keys} index={index} states={result.stats.states} transitions={result.stats.transitions} elapsedMs={(← IO.monoMsNow) - started}"
+                    (← IO.getStdout).flush
+                  progress.modify (·.add result.stats)
+    let after ← progress.get
+    if worker == 0 then
+      IO.println s!"sweep-size size={size} worker0-systems={after.systems - before.systems} worker0-states={after.states - before.states} elapsedMs={(← IO.monoMsNow) - sizeStart}"
+      (← IO.getStdout).flush
+  for (keys, _) in catalogs do
+    let expected := universeSize keys (if keys == 2 then twoBound else min 9 bound)
+    unless indices[keys]! == expected do
+      throw <| IO.userError s!"enumerator/count mismatch: keys={keys} enumerated={indices[keys]!} expected={expected}"
+    if worker == 0 then IO.println s!"universe keys={keys} systems={expected}"
+
+def currentTotals (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Totals := do
+  let mut totals : Totals := {}
+  for ref in refs do totals := mergeTotals totals (← ref.get)
+  for pulse in pulses do
+    let stats ← pulse.get
+    totals := {totals with states := totals.states + stats.states, transitions := totals.transitions + stats.transitions}
+  return totals
+
+def reportProgress (start tasks expected : Nat) (source : String)
+    (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Unit := do
+  let totals ← currentTotals refs pulses
+  let elapsed := max 1 ((← IO.monoMsNow) - start)
+  IO.println s!"progress tasks={tasks} task-source={source} systems-done={totals.systems}/{expected} states={totals.states} states-per-second={totals.states * 1000 / elapsed} transitions={totals.transitions} interleavings={totals.paths} peakKiB={← peakKiB}"
+  (← IO.getStdout).flush
+
+def statField (path key : String) : IO Nat := do
+  try
+    let text ← IO.FS.readFile path
+    return ((text.splitOn "\n").findSome? fun line =>
+      match line.splitOn " " with
+      | [k, v] => if k == key then v.trimAscii.toString.toNat? else none
+      | _ => none).getD 0
+  catch _ => return 0
+
+structure CgroupMemory where
+  limit : Nat
+  current : Nat
+  file : Nat
+  shmem : Nat
+  dirty : Nat
+  writeback : Nat
+
+/--
+Clean file pages are reclaimed before a kill, so they are left out; tmpfs (`shmem`), dirty and writeback
+pages cannot be dropped at once, so they stay in the charge.
+-/
+def CgroupMemory.charge (m : CgroupMemory) : Nat :=
+  m.current - (m.file - m.shmem - m.dirty - m.writeback)
+
+/--
+The limit and charge come from the cgroup files that the kernel's memory kill acts on, so a sandbox's
+own charge counts too (cgroup v2, else v1).
+-/
+def cgroupMemory : IO (Option CgroupMemory) := do
+  for (dir, limitFile, currentFile, keys) in
+      [("/sys/fs/cgroup/", "memory.max", "memory.current", ("file", "shmem", "file_dirty", "file_writeback")),
+       ("/sys/fs/cgroup/memory/", "memory.limit_in_bytes", "memory.usage_in_bytes",
+         ("total_cache", "total_shmem", "total_dirty", "total_writeback"))] do
+    try
+      if let some limit := (← IO.FS.readFile (dir ++ limitFile)).trimAscii.toString.toNat? then
+        if let some current := (← IO.FS.readFile (dir ++ currentFile)).trimAscii.toString.toNat? then
+          let stat := dir ++ "memory.stat"
+          let file ← statField stat keys.1
+          let shmem ← statField stat keys.2.1
+          let dirty ← statField stat keys.2.2.1
+          let writeback ← statField stat keys.2.2.2
+          return some {limit, current, file, shmem, dirty, writeback}
+    catch _ => pure ()
+  return none
+
+def endedOnMemoryExit : UInt8 := 3
+
+partial def monitor (start tasks expected : Nat) (source : String) (refs : Array (IO.Ref Totals))
+    (pulses : Array (IO.Ref Stats)) (done : IO.Ref Bool) (last : Nat) : IO Unit := do
+  IO.sleep 250
+  if ← done.get then return
+  -- A search that the cgroup kills leaves no record; stopping first leaves the count that sizes the next Job.
+  -- 85% leaves room for growth between reads and for reclaim that lags behind the charge.
+  if let some m ← cgroupMemory then
+    if m.charge * 20 ≥ m.limit * 17 then
+      let totals ← currentTotals refs pulses
+      let elapsed := max 1 ((← IO.monoMsNow) - start)
+      IO.println s!"ended on memory: states={totals.states} states-per-second={totals.states * 1000 / elapsed} bytes-per-state={m.charge / max 1 totals.states} memory={m.charge} charged={m.current} file={m.file} shmem={m.shmem} dirty={m.dirty} writeback={m.writeback} limit={m.limit} rssPeakKiB={← peakKiB} systems-done={totals.systems}/{expected} elapsedMs={elapsed}"
+      (← IO.getStdout).flush
+      IO.Process.exit endedOnMemoryExit
+  let now ← IO.monoMsNow
+  let last ← if now - last >= 60000 then
+      reportProgress start tasks expected source refs pulses
+      pure now
+    else pure last
+  monitor start tasks expected source refs pulses done last
+
+def main : IO Unit := do
+  let start ← IO.monoMsNow
+  let (tasks, source) ← taskCount
+  checkMemoEquality
+  checkPeakKiB
+  checkAPI
+  checkSnapshots
+  checkHolds
+  checkJoinEdge
+  checkHeldOwnKey
+  checkSnapshotLinks
+  checkKeptLinks
+  checkHeldKeys
+  let holdWrites ← checkHoldSequences
+  let full := (← IO.getEnv "STORE_ONCE_MODEL_FULL") == some "1"
+  let twoBoundEnv ← IO.getEnv "STORE_ONCE_MODEL_TWO_BOUND"
+  let twoBound := min 6 (twoBoundEnv.bind String.toNat? |>.getD (if full then 6 else defaultTwoKeyBound))
+  let bound ← positive "STORE_ONCE_MODEL_BOUND" defaultStepBound
+  let traceSystems := (← IO.getEnv "STORE_ONCE_MODEL_TRACE_SYSTEMS") == some "1"
+  let shard := ((← IO.getEnv "STORE_ONCE_MODEL_SHARD").getD "1/1").splitOn "/"
+  let some shardI := shard[0]?.bind String.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_SHARD must be i/n"
+  let some shardN := shard[1]?.bind String.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_SHARD must be i/n"
+  unless shard.length == 2 && shardI > 0 && shardI <= shardN do
+    throw <| IO.userError "STORE_ONCE_MODEL_SHARD must satisfy 1 <= i <= n"
+  unless (programs 2).size == 36 && (options 2).size == 180 &&
+      (programs 3).size == 64 && (options 3).size == 448 &&
+      universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
+    throw <| IO.userError "finite-universe count disagrees with the plan"
+  let selection? := (← IO.getEnv "STORE_ONCE_MODEL_SYSTEMS").map fun s => (s.splitOn ",").filter (· != "")
+  for name in selection?.getD (fullOnly ++ namedOnly) do
+    unless (fixed.filter (·.name == name)).size == 1 do
+      throw <| IO.userError s!"{name} names no single fixed system"
+  let outlier := fun (sys : System) => selection?.isNone && full && fullOnlyHere shardI shardN sys.name
+  let searched := fun (sys : System) => match selection? with
+    | some names => names.contains sys.name
+    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name
+  let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
+  let initialFixedCount := (fixed.filter searched).size
+  let expected := if selection?.isSome then fixedCount else
+    fixedCount + shardSize (universeSize 2 twoBound) shardI shardN +
+      (if full then shardSize (universeSize 3 (min 9 bound)) shardI shardN else 0)
+  IO.println s!"universe-counts two-key-by-size={universeCounts 2} two-key=64800 three-key-by-size={universeCounts 3} selected-systems={expected}"
+  IO.println s!"tasks={tasks} source={source} full={full} two-key-bound={twoBound} step-bound={bound} shard={shardI}/{shardN} jobs-limit=8 deadline-limit=84600"
+  let estimates := String.intercalate "; " <| stepBoundEstimates.map fun (b, average, makespan) =>
+    s!"bound {b} average {average} s makespan bound {makespan} s"
+  IO.println s!"step-bound-estimates per Job of 8 Jobs of 8 tasks, limit 84600 s: {estimates}"
+  (← IO.getStdout).flush
+  let inputs ← (Array.range tasks).mapM fun worker => do
+    let progress ← IO.mkRef ({} : Totals)
+    let pulse ← IO.mkRef ({} : Stats)
+    return (worker, progress, pulse)
+  let refs := inputs.map (fun (_, progress, _) => progress)
+  let pulses := inputs.map (fun (_, _, pulse) => pulse)
+  let done ← IO.mkRef false
+  let reporter ← IO.asTask (prio := .dedicated) <| monitor start tasks expected source refs pulses done start
+  try
+    let items := fixedItems searched
+    let next ← IO.mkRef 0
+    let failures ← IO.mkRef ([] : List String)
+    let fixedWorkers ← inputs.mapM fun (_, progress, pulse) =>
+      IO.asTask (prio := .dedicated) <| fixedWorker items next progress pulse failures
+    for worker in fixedWorkers do IO.ofExcept (← IO.wait worker)
+    let failed ← failures.get
+    unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
+    IO.println s!"fixed phase: {initialFixedCount} systems and {items.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
+    (← IO.getStdout).flush
+    if selection?.isNone then
+      let claim ← IO.mkRef 0
+      let outliers := fixedItems outlier
+      next.set 0
+      let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
+        fixedWorker outliers next progress pulse failures
+        runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
+      for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
+    let failed ← failures.get
+    unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
+    let totals ← refs.foldlM (fun t ref => do return mergeTotals t (← ref.get)) ({} : Totals)
+    -- A tier that matched no system, or fewer than it counted, would otherwise print PASS.
+    unless totals.systems == expected && expected != 0 do
+      throw <| IO.userError s!"checked {totals.systems} systems, selected {expected}"
+    reportProgress start tasks expected source refs pulses
+    let writes := addWrites holdWrites totals.writes
+    let counts := (List.range setters.size).map fun i =>
+      s!"{setters[i]!}={holdWrites.getD i 0}+{totals.writes.getD i 0}"
+    IO.println s!"differential: writes per setter (hold sequences+model): {String.intercalate " " counts}"
+    if let some i := (List.range setters.size).find? (writes.getD · 0 == 0) then
+      throw <| IO.userError s!"differential: no sequence calls {setters[i]!}, so its cells are never compared"
+    IO.println s!"PASS properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}"
+  finally
+    done.set true
+    IO.ofExcept (← IO.wait reporter)
