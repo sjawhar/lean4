@@ -701,6 +701,7 @@ public def Workspace.runFetchM
   let bctx ← mkBuildContext ws cfg jobs cancelTk? (moduleTimes? := some moduleTimes) (kept := ← mkKeptCheck ws)
   let job ← startBuild bctx build caption
   let result ← monitorJob mctx job
+  bctx.storeReservations.profReport
   if let some checker := bctx.keptChecker? then checker.close
   finalizeBuild cfg bctx mctx result
 
@@ -734,6 +735,7 @@ public def Workspace.checkNoBuild
   let bctx ← mkBuildContext ws cfg jobs (kept := kept)
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
+  bctx.storeReservations.profReport
   if let some checker := bctx.keptChecker? then discard <| checker.close.toBaseIO
   -- Ends the stamp writes that `startBuild` started (a check sets no stamps)
   writeStamps
@@ -750,6 +752,7 @@ public def Workspace.runBuild
   let bctx ← mkBuildContext ws cfg jobs cancelTk? (moduleTimes? := some moduleTimes) (kept := ← mkKeptCheck ws)
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
+  bctx.storeReservations.profReport
   if cfg.forgetContext then Runtime.forget bctx
   if let some checker := bctx.keptChecker? then checker.close
   finalizeBuild cfg bctx mctx result

@@ -159,19 +159,20 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     return ← run do recordFetch key; return job
   let owner? := res.work?
   -- Made before the lock; a request that joins or finds the job stored drops them.
-  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
-  let fresh ← StoreWork.new 0 key promise
-  let decision : Reserve key ← res.state.atomically do
-    let stored? := (← store.get).get? key
-    let u ← StoreReservations.onTable
-      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id)))
+  let promise : IO.Promise (StoreCreationOutcome key) ← profTimeAny 8 IO.Promise.new
+  let fresh ← profTimeAny 8 (StoreWork.new 0 key promise)
+  let decision : Reserve key ← profAtomically 0 res.state do
+    let stored? ← profTimeIO 7 do return (← store.get).get? key
+    let u ← profTimeAt 1 (StoreReservations.onTable
+      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id))))
     match stored?, u.value with
     | some job, _ => return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
-      modify fun s => {s with works := s.works.insert id work}
-      (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
-        fun (made, accepted) => (made + 1, accepted)
+      profTimeAt 4 (modify fun s => {s with works := s.works.insert id work})
+      profTimeAt 6 do
+        (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
+          fun (made, accepted) => (made + 1, accepted)
       return .reserved work promise
     | none, .mustJoin target =>
       let s ← get
@@ -207,7 +208,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.state.atomically do
+      profAtomically 1 res.state do
         res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
     match outcome with
     | .ok job => return .ok job log
@@ -232,7 +233,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.leavePublished work job.task
       return .ok job log
     | .error e log =>
-      res.state.atomically do
+      profAtomically 2 res.state do
         work.creating.set false
         StoreReservations.onTable (ReservationTable.failM key work.id)
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
