@@ -9,6 +9,8 @@ prelude
 public import Lean.Elab.MutualDef
 public import Lean.Elab.MutualInductive
 import Lean.Compiler.ExternAttr
+import Lean.Elab.PreDefinition.Basic
+import Lean.Meta.LetToHave
 
 public section
 namespace Lean.Elab.Command
@@ -131,6 +133,12 @@ private def elabAxiomCore (modifiers : Modifiers) (stx declId binders typeStx : 
       | Except.error msg      => throwErrorAt stx msg
       | Except.ok levelParams =>
         let type ← instantiateMVars type
+        -- The type that a `def` or `theorem` of the private file gets (`letToHaveType`, and the
+        -- header of a theorem), so that the supply matches and importers see the same statement
+        let type ← if deferredKind?.isSome && cleanup.letToHave.get (← getOptions) then
+          Meta.letToHave type
+        else
+          pure type
         let decl := Declaration.axiomDecl {
           name        := declName,
           levelParams := levelParams,
