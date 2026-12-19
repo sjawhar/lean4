@@ -1,0 +1,9 @@
+rd_inst_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_isinst_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_instprio_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_instkind_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_matchinfo_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new function changes A's `.ir`
+rd_find_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); the edit changes A's `.ir`
+rd_pattern_backtrack B runs A's code at elaboration (`meta import T.A`); A's new `g` changes A's `.ir`
+rd_none_use B runs A's code at elaboration (`meta import T.A`); the edit changes A's `.ir`
+rd_header_decls B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new declaration changes A's `.ir`
