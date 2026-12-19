@@ -2685,26 +2685,26 @@ inductive SkipOrBuildResult (α : Type) where
   | kept (arts : ModuleOutputArtifacts) (remote? : Option RemoteExec.Record)
   | continued (result : α)
 
-/-- `Module.skipOrBuild` before it gives back the decision's memory: when it returns, nothing holds the decision's
+/-- `Module.skipOrBuild` before it gives back the thread's memory: when it returns, nothing holds the decision's
 `ContentHashes`. -/
 def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (requireRecord : Bool) (line? : Option ModuleLine)
-    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) :
-    JobM (SkipOrBuildResult α) := do
+    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobK ρ α) :
+    JobK ρ (SkipOrBuildResult α) := do
   let env ← getLakeEnv
   if env.usageCutoff && !env.usageCutoffKeep then return .continued (← compile none none)
   let hashes ← ContentHashes.new
-  let build decided? : JobM (SkipOrBuildResult α) :=
+  let build decided? : JobK ρ (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
   let indexed := cacheWith? == some true && (← mod.usageIndexApplies presetup)
-  let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobM (SkipOrBuildResult α) := do
+  let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobK ρ (SkipOrBuildResult α) := do
     if indexed then
       if let some (arts, remote?) ←
           mod.restoreFromUsageIndex? presetup depTrace decided.2.importArts hashes requireRecord line? then
         return .kept arts remote?
     build (some decided)
   -- Without a verdict of its own, the lookup's setup still goes to the compile
-  let noVerdict (reason : String) : JobM (SkipOrBuildResult α) := do
+  let noVerdict (reason : String) : JobK ρ (SkipOrBuildResult α) := do
     if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
   let .ok data := savedTrace | noVerdict "it has no trace"
   unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
@@ -2751,16 +2751,20 @@ Otherwise, runs `compile` and returns `.continued` with its result. The continua
 setup if the decision computed them, and the hashes it read; it handles its own caching. With
 `cacheWith? = some useLocalFile`, same-tree keeps verify the outputs as they save them into the cache.
 
-Then, if usage cutoff can apply to the module, gives the thread's empty memory pages back
+Then, if usage cutoff can apply to the module, gives the empty memory pages of the thread that ends `compile` back
 (`Lean.ModuleUsage.releaseThreadMemory`): a decision makes many short-lived maps and arrays, and the thread that made
-them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait.
+them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait. In
+`JobK` (a service compile, `Module.fetchRemote`) `compile`'s waits hold no thread: at the first one the decision's
+thread goes back to the task pool, with nothing holding the decision's `ContentHashes` once `compile` keeps none, and
+the release runs on the thread that ends `compile`.
 -/
-def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+def Module.skipOrBuild [MonadJobK m] (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool)
-    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α)
+    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → m α)
     (requireRecord := false) (line? : Option ModuleLine := none) :
-    JobM (SkipOrBuildResult α) := do
-  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile
+    m (SkipOrBuildResult α) := ofJobK do
+  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line?
+    fun decided? hashes? => toJobK (compile decided? hashes?)
   if ← mod.usageIndexApplies presetup then ModuleUsage.releaseThreadMemory
   return result
 
@@ -2774,8 +2778,8 @@ def Module.writeServiceOutputs (mod : Module) (presetup : ModulePreSetup) (input
     (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
   mod.indexUsage presetup arts restore log (remote? := remote?)
 
-def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
-    (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (usage : Bool) : JobM ModuleOutputArtifacts := do
+def Module.cacheRemoteOutputs [MonadJobK m] (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
+    (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (usage : Bool) : m ModuleOutputArtifacts := ofJobK do
   if arts.untraced then return arts
   unless (← mod.pkg.isArtifactCacheWritable) do return arts
   try
@@ -2855,9 +2859,9 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
 
 /-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the bytes that
 give the `.olean` artifact hash and the bytes parsed for the usage key must match the same run's record. -/
-def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
+def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs) :
-    JobM (ModuleOutputArtifacts × BuildTrace) := do
+    m (ModuleOutputArtifacts × BuildTrace) := ofJobK do
   if !usage then
     let arts ← withBuildSlot do mod.computeArtifacts presetup.isModule presetup.postponeCompile
     return (arts, ← mod.retrace presetup s)
@@ -2893,9 +2897,11 @@ mutual
 The module's service outputs, selected once across its importers (`promoteOnce`). A saved record
 describes the module's outputs, not the imports against which its job reused them. Settle those
 imports before deciding whether to reuse the record. A service compile in this build already did so.
+Once `promoteOnce` keeps a result for later calls, no promotion of this process rewrites the module's usage records
+(`noteUnpromotable`).
 -/
-partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) :=
-  promoteOnce modulePromotions mod.name do
+partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
+  let (r, kept) ← promoteOnce modulePromotions mod.name do
     let some arts ← (← mod.elabArts.fetch).wait?
       | return .error (.failed s!"{mod.name}: its build failed")
     if arts.untraced then
@@ -2922,6 +2928,8 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
         | .error _ => pure ()
       return ← mod.promote s (some setup)
     mod.promote s
+  if kept then noteUnpromotable mod.name
+  return r
 
 /--
 Runs the module's service action with its imports and plugins promoted first, then materializes its outputs over
@@ -3145,7 +3153,7 @@ fails there (`outcome`).
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) (usage : Bool)
-    (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) : JobM RemoteBuild := do
+    (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) : JobK ρ RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup?)
@@ -3206,7 +3214,7 @@ inputs after promotion. Returns `none` when the `local` fallback must fetch the 
 def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
     (savedTrace : SavedTrace)
     (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → JobM (Option ModuleOutputArtifacts)) :
-    JobM (Option ModuleOutputArtifacts) := do
+    JobK ρ (Option ModuleOutputArtifacts) := do
   let depTrace ← getTrace
   let inputHash := depTrace.hash
   -- A replay or a restore that fails did not bring the outputs into the tree
@@ -3259,7 +3267,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           return some arts
     unless cacheFirst do
       if let some arts ← restore then return some arts
-  let compile (setup? : Option ModuleSetup) : JobM (Option ModuleOutputArtifacts) := do
+  let compile (setup? : Option ModuleSetup) : JobK ρ (Option ModuleOutputArtifacts) := do
     -- `buildAction` fails before any request under `--no-build`.
     let noBuild ← getNoBuild
     if noBuild then
@@ -3270,7 +3278,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let localHash? := if usage then some presetup.localTrace.hash else none
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
     let some b ← retryWhileUnavailable s line.outcome fun why =>
-        buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup?)
+        Internal.buildActionK depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup?)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (saveTrace := fun b => !b.arts.untraced)
       | do
@@ -3281,7 +3289,10 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if b.arts.untraced then
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
-    serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+    -- `Module.serviceFor` reuses the record of a module in `serviceInputHashes`, so no promotion rewrites it any more
+    serviceInputHashes.atomically (m := BaseIO) do
+      modify (·.insert mod.name b.depTrace.hash)
+      noteUnpromotable mod.name
     return some (← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage)
   unless usage && !traced && (← getLakeEnv).usageCutoffKeep do return ← compile none
   if s.cfg.fallback == .compileLocally && !(← getNoBuild) then
@@ -3452,8 +3463,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   let prio := moduleTimes?.map (·.prio mod.name) |>.getD Task.Priority.default
   -- In service mode, the job writes one line to `LAKE_REMOTE_EXEC_LOG`, on every path (`ModuleLine`)
   let line? ← (← getLakeEnv).remoteExec?.mapM (ModuleLine.new ·.log?)
-  -- While another build holds the claim of the module's input, the job waits without a thread,
-  -- and then fetches again (see `runWithClaimWaits`)
+  -- The job waits without a thread for the build service (`JobK`) and, while another build holds the
+  -- claim of the module's input, for that claim, after which it fetches again (see `runWithClaimWaits`)
   let job ← presetupJob.bindM (prio := prio) fun presetup => do
     setTrace presetup.trace
     -- Its presetup read the source, so the record keeps this module's line without checking it.
@@ -3545,7 +3556,7 @@ where
       -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
       if (← usageCutoffEnabled) && records.usepack?.isNone && records.usage?.isNone && records.resolved?.isNone &&
           records.usekey?.isNone then
-        if let some recorded ← usekeyInputHash? mod.usekeyFile then
+        if let some recorded ← usekeyInputHash? mod.usekeyFile (← keepsKeyBytes mod.name) then
           if recorded != inputHash then
             logVerbose s!"{← UsagePack.sidecarFile mod.usekeyFile}: records input {recorded}, not {inputHash}; \
               dropping it"
@@ -3649,7 +3660,8 @@ where
     if let .ok data := candidate then
       if candidate.moduleOutputDescrs?.isSome && data.depHash == compiledFor &&
           (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) &&
-          (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some compiledFor) then
+          (← usekeyIdentity? mod.usekeyFile (← keepsKeyBytes mod.name)) ==
+            some (presetup.localTrace.hash, some compiledFor) then
         return (candidate, none, some compiledFor)
     logVerbose s!"remote cache alias: input {depTrace.hash} names input {compiledFor}, \
       which could not be restored"
@@ -3671,7 +3683,7 @@ where
     if arts.keptFrom?.isSome then return
     unless (← mod.usageIndexApplies presetup) do return
     let some usekey := arts.usekeyPath? | return
-    let some compiledFor ← usekeyInputHash? usekey | return
+    let some compiledFor ← usekeyInputHash? usekey (← keepsKeyBytes mod.name) | return
     if compiledFor == inputHash then return
     queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
   fromLocalCache (presetup : ModulePreSetup) (line : ModuleLine) (savedTrace : SavedTrace)
@@ -3710,14 +3722,14 @@ where
   /- In service mode (`line?`), fetches through the service, and writes the job's line when the job is
   done or fails here; a run that waits for a claim writes none. -/
   fetchCore (presetup : ModulePreSetup) (sawDone : Bool) (line? : Option ModuleLine) :
-      JobM (ClaimLoop ModuleOutputArtifacts) := do
+      JobK ModuleOutputArtifacts (ClaimLoop ModuleOutputArtifacts) := do
     let some line := line? | fetchLocal presetup sawDone none
     let some s ← remoteSession? | fetchLocal presetup sawDone none
     modifyTrace s.mixTimeout
     withRemoteLine mod.name.toString (line.write mod) line.outcome (fetchService presetup sawDone s line)
       (done := (· matches .done _))
   fetchService (presetup : ModulePreSetup) (sawDone : Bool) (s : RemoteSession) (line : ModuleLine) :
-      JobM (ClaimLoop ModuleOutputArtifacts) := do
+      JobK ModuleOutputArtifacts (ClaimLoop ModuleOutputArtifacts) := do
     line.outcome.set (.error "setup")
     let (savedTrace, setAside) ← reviewKept (← readTraceFile mod.traceFile)
     if setAside && (← getNoBuild) then
@@ -3858,8 +3870,9 @@ where
                   -- The outputs are the alias's compile only if no other decision gave them: not a compile,
                   -- not the kept-module checker's accept, and not another compile from the usage index (each
                   -- compile's `.usekey` records its own input hash)
+                  let keepBytes ← keepsKeyBytes mod.name
                   let usekeyInput? ← match arts.usekeyPath? with
-                    | some usekey => usekeyInputHash? usekey
+                    | some usekey => usekeyInputHash? usekey keepBytes
                     | none => pure none
                   if !(← compiledHere) && arts.keptFrom?.isNone && usekeyInput? == some compiledFor then
                     logVerbose s!"remote cache alias: restored the compile of input {compiledFor} \

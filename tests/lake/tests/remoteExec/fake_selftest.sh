@@ -525,6 +525,33 @@ def answer_barrier():
     b.close()
 
 
+# --- FAKE_MATERIALIZE_SLEEP_MS, FAKE_INFLIGHT_MATERIALIZE: each materialize answers that much later, and the file takes
+# the most materializes in progress at once, so two sent together overlap; a run neither waits that long nor counts there
+@case
+def materialize_sleep():
+    most_m, most_r = os.path.join(work, "inflight-materialize"), os.path.join(work, "inflight-run")
+    most = lambda path: open(path).read() if os.path.exists(path) else None
+    b = greeted(FAKE_CONCURRENT="1", FAKE_MATERIALIZE_SLEEP_MS="1000", FAKE_INFLIGHT_MATERIALIZE=most_m,
+                FAKE_INFLIGHT=most_r)
+    t0 = time.monotonic()
+    ids = [b.send("materialize", {"files": [{"digest": want, "path": os.path.join(work, "mat-sleep", f"{i}.txt")}]})
+           for i in range(2)]
+    answers = sorted((b.receive() for _ in ids), key=lambda a: a["id"])
+    dt = time.monotonic() - t0
+    check("FAKE_MATERIALIZE_SLEEP_MS makes each materialize answer that much later",
+          [a["id"] for a in answers] == ids and all(a.get("result", {}).get("written") == 1 for a in answers)
+          and dt >= 1, f"after {dt:.2f} s: {json.dumps(answers)}")
+    check("FAKE_INFLIGHT_MATERIALIZE takes the most materializes in progress at once", most(most_m) == "2",
+          f"most in flight {most(most_m)}")
+    t0 = time.monotonic()
+    r = result(b.call("run", req))
+    dt = time.monotonic() - t0
+    check("a run neither waits that long nor counts as a materialize",
+          r["exitCode"] == 0 and dt < 1 and most(most_m) == "2" and most(most_r) == "1",
+          f"after {dt:.2f} s, materializes {most(most_m)}, runs {most(most_r)}")
+    b.close()
+
+
 @case
 def module_inputs():
     rel = "src/T/M.lean"

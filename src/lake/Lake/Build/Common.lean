@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Build.Job.Monad
+public import Lake.Build.Job.Cont
 public import Lake.Build.CcIdentity
 public import Lake.Config.Monad
 public import Lake.Util.JsonObject
@@ -30,6 +31,8 @@ namespace Lake
 /-! ## General Utilities -/
 
 public instance : MonadWorkspace JobM := inferInstance
+
+public instance : MonadWorkspace (JobK ρ) := ⟨liftM (getWorkspace : JobM Workspace)⟩
 
 open System.Platform in
 /--
@@ -389,23 +392,18 @@ public def withJobBuildSlot (act : JobM α) : JobM α := do
 
 open ToOutputJson in
 /--
-Runs `build` as a build action of kind `action`.
-
-The build's input trace (`depTrace`, or the trace that `finalTrace` gives for the result of `build`: that of an action
-whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
-result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
-record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
-and `saveTrace` accepts the result. For an action of kind `.build`, it then sets `JobState.built`, even if no trace
-was saved.
+**For internal use only.**
+`buildAction` for code written in `JobK` too (`MonadJobK`): in `JobK`, `build`'s waits hold no thread, and the saved
+log and the build time still span them.
 -/
-@[specialize] public def buildAction
-  [ToOutputJson α]
-  (depTrace : BuildTrace) (traceFile : FilePath) (build : JobM α)
+@[specialize] public def Internal.buildActionK
+  [MonadJobK m] [ToOutputJson α]
+  (depTrace : BuildTrace) (traceFile : FilePath) (build : m α)
   (action : JobAction := .build) (localHash? : Option Hash := none)
   (remote? : α → Option RemoteExec.Record := fun _ => none)
   (finalTrace : α → BuildTrace := fun _ => depTrace)
   (saveTrace : α → Bool := fun _ => true)
-: JobM α := do
+: m α := ofJobK do
   updateAction action
   let noBuildTraceFile := traceFile.addExtension "nobuild"
   if (← getNoBuild) then
@@ -418,7 +416,7 @@ was saved.
     let waitedBefore := (← getThe JobState).slotWait
     try
       let iniPos ← getLogPos
-      let a ← build -- fatal errors will abort here
+      let a ← toJobK build -- fatal errors will abort here
       if saveTrace a then
         let log := (← getLog).takeFrom iniPos
         writeBuildTrace traceFile (finalTrace a) (toOutputJson a) log localHash? (remote? a)
@@ -431,6 +429,26 @@ was saved.
       let waited := (← getThe JobState).slotWait - waitedBefore
       let elapsed := endTime - startTime - waited
       modify fun s => {s with buildTime := s.buildTime + elapsed}
+
+/--
+Runs `build` as a build action of kind `action`.
+
+The build's input trace (`depTrace`, or the trace that `finalTrace` gives for the result of `build`: that of an action
+whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
+result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
+record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
+and `saveTrace` accepts the result. For an action of kind `.build`, it then sets `JobState.built`, even if no trace
+was saved.
+-/
+@[inline] public def buildAction
+  [ToOutputJson α]
+  (depTrace : BuildTrace) (traceFile : FilePath) (build : JobM α)
+  (action : JobAction := .build) (localHash? : Option Hash := none)
+  (remote? : α → Option RemoteExec.Record := fun _ => none)
+  (finalTrace : α → BuildTrace := fun _ => depTrace)
+  (saveTrace : α → Bool := fun _ => true)
+: JobM α :=
+  Internal.buildActionK depTrace traceFile build action localHash? remote? finalTrace saveTrace
 
 /--
 **For internal use only.**

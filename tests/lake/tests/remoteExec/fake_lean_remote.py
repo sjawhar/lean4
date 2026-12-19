@@ -93,6 +93,7 @@ Knobs, all through the environment:
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
+  FAKE_MATERIALIZE_SLEEP_MS  sleep this long in every `materialize`, before its first write
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
   FAKE_ANSWER_BARRIER file prefix: mark <prefix>.ran after the action ran or its cached result was
@@ -104,6 +105,7 @@ Knobs, all through the environment:
   FAKE_CONCURRENT     `1`: answer each request after `hello` on a thread of its own, as the daemon
                       does, so requests overlap (default: one at a time, in order)
   FAKE_INFLIGHT       file taking the most `run` requests that were in progress at once
+  FAKE_INFLIGHT_MATERIALIZE  file taking the most `materialize` requests that were in progress at once
   FAKE_SLOW_WRITE     a path suffix: a `materialize` write of a file whose path ends with it creates its
   FAKE_SLOW_WRITE_GO  temporary file and finishes only once the input has ended and this file exists
                       (at most 10 min later), as a write in progress when the client goes
@@ -118,12 +120,14 @@ Knobs, all through the environment:
   FAKE_IGNORE_EOF_HELLO_ONLY_S  the same, for a fake that got no request but `hello` (as the bridge
                       of Lake's decision); default FAKE_IGNORE_EOF_S
 """
-import datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
+import contextlib, datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
 CAS = os.environ["FAKE_CAS"]
 LOG = os.environ.get("FAKE_LOG")
 SLEEP = float(os.environ.get("FAKE_SLEEP_MS") or 0) / 1000.0
-INFLIGHT_FILE = os.environ.get("FAKE_INFLIGHT")
+MATERIALIZE_SLEEP = float(os.environ.get("FAKE_MATERIALIZE_SLEEP_MS") or 0) / 1000.0
+# The file of each method whose requests in progress are counted (FAKE_INFLIGHT, FAKE_INFLIGHT_MATERIALIZE)
+INFLIGHT_FILES = {"run": os.environ.get("FAKE_INFLIGHT"), "materialize": os.environ.get("FAKE_INFLIGHT_MATERIALIZE")}
 SLOW_WRITE = os.environ.get("FAKE_SLOW_WRITE")
 SLOW_WRITE_GO = os.environ.get("FAKE_SLOW_WRITE_GO")
 CANCELLED = "cancelled, because the client closed its connection"
@@ -140,8 +144,8 @@ IMPORT_EXTS = (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir")
 
 _lock = threading.Lock()   # the in-flight counters, the log files and the CAS
 _out = threading.Lock()    # whole response lines on stdout
-_inflight = 0
-_max_inflight = 0
+_inflight = dict.fromkeys(INFLIGHT_FILES, 0)      # each method's requests in progress
+_max_inflight = dict.fromkeys(INFLIGHT_FILES, 0)  # and the most at once
 _gone = threading.Event()  # end of input: the client is gone
 _wrong_output_digests = {}  # reported digest -> original digest, only for the opt-in fixture
 _inline_source_path = False  # this connection's `hello` answered `inlineSourcePath: true`
@@ -402,8 +406,24 @@ def misreport_output_digests(res):
             out["digest"] = wrong
 
 
+@contextlib.contextmanager
+def in_flight(method):
+    """Counts a request of `method` as in progress while the block runs, and writes each new most at once to the
+    method's file in INFLIGHT_FILES."""
+    with _lock:
+        _inflight[method] += 1
+        if _inflight[method] > _max_inflight[method]:
+            _max_inflight[method] = _inflight[method]
+            if INFLIGHT_FILES[method]:
+                with open(INFLIGHT_FILES[method], "w") as f: f.write(str(_max_inflight[method]))
+    try:
+        yield
+    finally:
+        with _lock:
+            _inflight[method] -= 1
+
+
 def run(p):
-    global _inflight, _max_inflight
     check_gone()
     target = p.get("target")
     if DOWN_FILE and named("FAKE_DOWN_AT_TARGET", target):
@@ -421,13 +441,7 @@ def run(p):
         raise timeout_error(p, action_digest(action_key(p)), *killed_streams(target))
     if named("FAKE_OOM_TARGET", target): return killed(target, action_digest(action_key(p)), disk=False)
     if named("FAKE_DISK_TARGET", target): return killed(target, action_digest(action_key(p)), disk=True)
-    with _lock:
-        _inflight += 1
-        if _inflight > _max_inflight:
-            _max_inflight = _inflight
-            if INFLIGHT_FILE:
-                with open(INFLIGHT_FILE, "w") as f: f.write(str(_max_inflight))
-    try:
+    with in_flight("run"):
         if SLEEP and _gone.wait(SLEEP): check_gone()
         wait_at_barrier("input", "ready", "go", target)
         res = run_action(p)
@@ -437,9 +451,6 @@ def run(p):
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
         wait_at_barrier("answer", "ran", "answer", target)
         return res
-    finally:
-        with _lock:
-            _inflight -= 1
 
 
 def executable(i):
@@ -559,14 +570,21 @@ def run_action(p):
 
 
 def materialize(p):
-    written = present = nbytes = 0
     check_down()
     fail = os.environ.get("FAKE_MATERIALIZE_FAIL")
     if fail:
         code, suffix = fail.split(":", 1)
         if any(f["path"].endswith(suffix) for f in p["files"]):
             raise Err(code, f"fake: a materialize of *{suffix} answers {code}")
-    for f in p["files"]:
+    with in_flight("materialize"):
+        if MATERIALIZE_SLEEP and _gone.wait(MATERIALIZE_SLEEP): check_gone()
+        return write_files(p["files"])
+
+
+def write_files(files):
+    """Writes each file of a `materialize` from its blob in the CAS, unless it is there already: the answer."""
+    written = present = nbytes = 0
+    for f in files:
         check_gone()                    # no write into the workspace starts after end of input
         digest = f["digest"]
         if WRONG_OUTPUT_TARGET:
