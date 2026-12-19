@@ -1,9 +1,9 @@
 module
 
 /-! A split module whose definition `total`, compiled during elaboration, calls `sumKeep`, which a
-later `@[csimp]` theorem replaces by `sumOwn`, which takes its argument owned. `leanir` compiles
-`total` with the replacement, so its code takes the list owned where the code compiled during
-elaboration, which importers compiled against, borrows it: the build fails. -/
+later `@[csimp]` theorem replaces by `sumOwn`, which takes its argument owned. Without the split,
+`total` is compiled once, at its declaration, and takes its list borrowed; its final code must be that
+one (`SplitMod.LateIR`). -/
 
 @[expose] public section
 

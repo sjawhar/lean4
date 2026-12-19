@@ -2,8 +2,8 @@ module
 
 /-! A module that postpones its code generation (`compiler.postponeCompile`): `#eval` compiles
 `total` for good, before a later `@[csimp]` theorem replaces the function it calls by one that takes
-its argument owned; `leanir` compiles `total` with the replacement, so the two compiles disagree on
-how `total` takes its argument and the build fails. -/
+its argument owned. Its final code must be the one the evaluation ran, which takes its list borrowed
+(`SplitMod.ForGoodIR`). -/
 
 @[expose] public section
 

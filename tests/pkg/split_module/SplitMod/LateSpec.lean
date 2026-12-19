@@ -1,10 +1,10 @@
 module
 
 /-! A split module whose exposed `specTotal`, compiled during elaboration, calls `mapBefore` with a
-fixed function, which the compiler specializes (`mapBefore._at_…spec…`). A later `@[csimp]` theorem
-replaces `mapBefore` by `mapAfter`, so `leanir` specializes `mapAfter` instead: `specTotal` keeps its
-signature, but the specialization that its elaboration-time code, which importers inline, calls is
-not generated. The build fails. -/
+fixed function, which the compiler specializes (`mapBefore._at_…spec…`), before a later `@[csimp]`
+theorem replaces `mapBefore` by `mapAfter`. Without the split, `specTotal` is compiled once, at its
+declaration, and calls the specialization of `mapBefore`, which importers inline; the final code must
+have it (`SplitMod.LateIR`). -/
 
 @[expose] public section
 

@@ -79,24 +79,13 @@ capture_fail lake build Errors.EvalDeferred
 check_out_contains "cannot generate code that uses \`revAll\`"
 check_out_contains "split module \`SplitMod.Codegen\`"
 if grep -Fq PANIC "$CAPTURED.out.produced"; then fail "Expected no PANIC"; fi
-# A declaration whose code is generated during elaboration and again by `leanir` must get the same
-# signature from both: a later `@[csimp]` theorem changes it, and the build fails, both where splitting
-# compiles the declaration during elaboration and where an evaluation compiled it for good
-capture_fail lake build Errors.LateCsimp
-check_out_contains "\`total\`"
-check_out_contains "differs from the code generated during elaboration"
-capture_fail lake build PostponeEval.ForGood
-check_out_contains "\`total\`"
-check_out_contains "differs from the code generated during elaboration"
-# Every declaration whose code is generated during elaboration, auxiliaries included, must get the
-# same code from `leanir`: a later `@[csimp]` theorem renames a specialization that `specTotal`'s
-# elaboration-time code calls, and a later `implemented_by` redirects `implTarget`
-capture_fail lake build Errors.LateSpec
-check_out_contains "mapBefore._at_"
-check_out_contains "differs from the code generated during elaboration"
-capture_fail lake build Errors.LateImplBy
-check_out_contains "\`implTarget\`"
-check_out_contains "differs from the code generated during elaboration"
+# A declaration compiled during elaboration keeps that code, as without the split: `leanir` must not
+# compile it again after later attributes (`@[csimp]`, `implemented_by`) change what it would compile to.
+# `import all` importers check the `.ir` (`LateIR`, `ForGoodIR`, `MetaLateCsimpAll`) and run its `meta`
+# code (`MetaLateImplByAll`); plain importers run the `.olean`'s (`MetaLateImplByUse`, `MetaLateCsimpUse`).
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LateIR SplitMod.ForGoodIR
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateImplByUse SplitMod.MetaLateImplByAll
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateCsimpUse SplitMod.MetaLateCsimpAll
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.

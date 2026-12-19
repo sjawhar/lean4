@@ -2,8 +2,8 @@ module
 
 /-! A split module whose `implTarget` is compiled during elaboration, where a `#guard` evaluates it,
 before a later `attribute [implemented_by]` redirects it to `implOther`, which returns another value.
-`leanir` generates no code for `implTarget` itself, so the code the elaboration ran and the final code
-disagree. The build fails. -/
+Without the split, `implTarget` is compiled once, at its declaration, and keeps that code, which the
+elaboration ran; the final code must have it (`SplitMod.LateIR`). -/
 
 @[expose] public section
 
