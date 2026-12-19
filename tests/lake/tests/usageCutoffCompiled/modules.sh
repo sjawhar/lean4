@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# The usage cutoff for `module` files (LINUX-2693 follow-up, the design's T1-T23), selected by usageCutoffModules
+# rather than all_cases. Every fixture is a `module` file unless its case says otherwise. Each case's state-1 build
+# with the cutoff on is compared with a fresh cutoff-off build and with a clean cutoff-on build (`run_case`); its
+# `_c_check` asserts which modules compiled and which the cutoff kept.
+
+# md_package ROOTIMPORTS...: a library `T` whose root module publicly imports ROOTIMPORTS (default T.N)
+md_package() {
+  printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
+  mkdir_t
+  { printf 'module\n'; for m in "${@:-T.N}"; do printf 'public import %s\n' "$m"; done; } > T.lean
+}
+# md_log STATE: the build log of state STATE (0 or 1) of the case whose cutoff tree is the current directory
+md_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
+# md_built MOD: state 1 compiled T.MOD (its elaboration) and did not keep it
+md_built() {
+  grep -qE "Built T\\.$1( |\$)" "$(md_log 1)" &&
+    ! grep -qE "(Replayed|Reused|Restored|Unpacked) T\\.$1( |\$)" "$(md_log 1)"
+}
+# md_kept MOD: state 1 kept T.MOD (the usage cutoff skipped its compile)
+md_kept() {
+  local status=Replayed
+  if [[ ${PWD##*/} = *_cache ]]; then status='(Replayed|Reused|Restored|Unpacked)'; fi
+  grep -qE "$status T\\.$1( |\$)" "$(md_log 1)" && ! grep -qE "(Building|Built) T\\.$1( |\$)" "$(md_log 1)"
+}
+# md_undecided MOD: state 1 neither compiled T.MOD nor asked the usage cutoff about it (its trace did not change)
+md_undecided() {
+  ! grep -qE "(Building|Built) T\\.$1( |\$)" "$(md_log 1)" &&
+    ! grep -qE "usage cutoff: decision T\\.$1:" "$(md_log 1)"
+}
+# md_failed MOD: state 1 reported an error in T/MOD.lean and did not keep T.MOD
+md_failed() {
+  grep -qE "error: .*T/$1\\.lean" "$(md_log 1)" && ! grep -qE "Replayed T\\.$1( |\$)" "$(md_log 1)"
+}
+# md_save_olean MOD: in the cutoff tree after its state-0 build, a copy of T.MOD's `.olean` (for `md_same_olean`)
+md_save_olean() {
+  local f=.lake/build/lib/lean/T/$1.olean
+  if [ -f "$f" ]; then cp "$f" "../${PWD##*/}.$1.olean0"; fi
+}
+# md_same_olean MOD: T.MOD's `.olean` has the bytes it had after state 0
+md_same_olean() { cmp ".lake/build/lib/lean/T/$1.olean" "../${PWD##*/}.$1.olean0"; }
+# md_usage MOD: the `.usage` of T.MOD's last compile (its pack's `u` part)
+md_usage() { usepack_part ".lake/build/lib/lean/T/$1.usepack" u; }
+
+## T1, T2: a statement edit in M that the importers do not read
+
+# T1, public shape: M, N (`public import T.M`), P (`public import T.N`). Only M's unused theorem statement changes:
+# M compiles, N and P are kept, and their kept outputs are those of a clean build (`run_case`).
+md_t1_m() { printf 'module\npublic theorem t1 : %s := rfl\npublic def u : Nat := 5\n' "$1" > T/M.lean; }
+md_t1_public_s0() {
+  md_package T.P; md_t1_m '1 = 1'
+  printf 'module\npublic import T.M\npublic def n : Nat := u\n' > T/N.lean
+  printf 'module\npublic import T.N\npublic def p : Nat := n\n' > T/P.lean
+}
+md_t1_public_s1() { md_t1_m '2 = 2'; }
+md_t1_public_c_check() { md_built M && md_kept N && md_kept P; }
+
+# T2, plain shape: the same with plain imports. N is kept; P's trace does not change (N's `.olean` bytes do not, and
+# N does not pass M on), so the cutoff is not asked about P: a control against over-building.
+md_t2_plain_s0() {
+  md_package T.P; md_t1_m '1 = 1'
+  printf 'module\nimport T.M\npublic def n : Nat := u\n' > T/N.lean
+  printf 'module\nimport T.N\npublic def p : Nat := n\n' > T/P.lean
+}
+md_t2_plain_s1() { md_t1_m '2 = 2'; }
+md_t2_plain_c_check() { md_built M && md_kept N && md_undecided P; }
+
+## T3, T4: an edit an importer reads
+
+# T3: N uses `u`, whose statement (its type) changes: N compiles.
+md_t3_m() { printf 'module\npublic theorem t1 : 1 = 1 := rfl\npublic def u : %s := 5\n' "$1" > T/M.lean; }
+md_t3_used_s0() {
+  md_package T.P; md_t3_m Nat
+  printf 'module\npublic import T.M\npublic def n := u\n' > T/N.lean
+  printf 'module\npublic import T.N\npublic def p := n\n' > T/P.lean
+}
+md_t3_used_s1() { md_t3_m Int; }
+md_t3_used_c_check() { md_built M && md_built N; }
+
+# T4: P uses `u`, which it sees only through N's public import of M; N does not use it. N is kept, P compiles.
+md_t4_reexport_s0() {
+  md_package T.P; md_t3_m Nat
+  printf 'module\npublic import T.M\npublic def n : Nat := 0\n' > T/N.lean
+  printf 'module\npublic import T.N\npublic def p := u\n' > T/P.lean
+}
+md_t4_reexport_s1() { md_t3_m Int; }
+md_t4_reexport_c_check() { md_kept N && md_built P; }
+
+## T5: an exposed body
+
+md_t5_m() { printf 'module\n@[expose] public def e : Nat := %s\n' "$1" > T/M.lean; }
+md_t5_exposed_s0() {
+  md_package T.N; md_t5_m 1
+  printf 'module\npublic import T.M\ntheorem te : e = 1 := rfl\n' > T/N.lean
+}
+md_t5_exposed_s1() { md_t5_m 2; }
+md_t5_exposed_c_check() { md_failed N; }
+
+## T6: edits that leave the whole serialized exported view unchanged keep M's `.olean` bytes (with usage on), so N
+## is not even stale. T6b: a proof edit that changes the exported axiom row changes them.
+
+md_t6_n() { printf 'module\npublic import T.M\npublic def n : Nat := 0\n' > T/N.lean; }
+# (i) a comment inside a proof: the same proof term, axioms and reached names
+md_t6_proof_m() { printf 'module\npublic theorem t : 1 = 1 := by\n  %s\n  rfl\n' "$1" > T/M.lean; }
+md_t6_proof_s0() { md_package T.N; md_t6_proof_m '-- a'; md_t6_n; }
+md_t6_proof_s1() { md_save_olean M; md_t6_proof_m '-- a longer comment'; }
+md_t6_proof_c_check() { md_built M && md_same_olean M && md_undecided N; }
+# (ii) an unexposed def body: the exported form is an axiom of the same type, with no axioms either way
+md_t6_body_m() { printf 'module\npublic def d : Nat := %s\n' "$1" > T/M.lean; }
+md_t6_body_s0() { md_package T.N; md_t6_body_m 1; md_t6_n; }
+md_t6_body_s1() { md_save_olean M; md_t6_body_m 2; }
+md_t6_body_c_check() { md_built M && md_same_olean M && md_undecided N; }
+# (iii) the body of a private runtime function: its LCNF and IR entries are private; the public `d` calling it is
+# exported as an axiom whose exported compiler entry is opaque
+md_t6_runtime_m() {
+  printf 'module\ndef h (n : Nat) : Nat := n + %s\npublic def d (n : Nat) : Nat := h n\n' "$1" > T/M.lean
+}
+md_t6_runtime_s0() { md_package T.N; md_t6_runtime_m 1; md_t6_n; }
+md_t6_runtime_s1() { md_save_olean M; md_t6_runtime_m 2; }
+md_t6_runtime_c_check() { md_built M && md_same_olean M && md_undecided N; }
+
+# T6b: `tt`'s proof starts to use `Classical.choice`, its statement unchanged. M's `.olean` changes (its exported
+# axiom row); N1, which prints the axioms, compiles; N3, which does not read `tt`, is kept.
+md_t6b_m() { printf 'module\npublic theorem tt : True := %s\n' "$1" > T/M.lean; }
+md_t6b_axioms_s0() {
+  md_package T.N1 T.N3; md_t6b_m trivial
+  printf 'module\npublic import T.M\n#print axioms tt\n' > T/N1.lean
+  printf 'module\npublic import T.M\npublic def z : Nat := 0\n' > T/N3.lean
+}
+md_t6b_axioms_s1() { md_save_olean M; md_t6b_m 'Classical.choice ⟨trivial⟩'; }
+md_t6b_axioms_c_check() { ! md_same_olean M && md_built N1 && md_kept N3; }
+# N2 uses `tt` without asking for its axioms: kept once the axiom frontier stores only the names a declaration reaches
+# (the axiom-frontier member), so that `t2`'s own row does not change.
+md_t6b_user_s0() {
+  md_package T.N2; md_t6b_m trivial
+  printf 'module\npublic import T.M\npublic theorem t2 : True := tt\n' > T/N2.lean
+}
+md_t6b_user_s1() { md_t6b_m 'Classical.choice ⟨trivial⟩'; }
+md_t6b_user_c_check() { md_built M && md_kept N2; }
+
+## T7: `import all`
+
+md_t7_m() { printf 'module\ndef h : Nat := %s\ntheorem pt : 1 = 1 := %s\npublic def x : Nat := 0\n' "$1" "$2" > T/M.lean; }
+md_t7_n() { printf 'module\nimport all T.M\ntheorem th : h = 3 := rfl\npublic def nx : Nat := 0\n' > T/N.lean; }
+md_t7_importall_s0() { md_package T.N; md_t7_m 3 rfl; md_t7_n; }
+# N reads the private `h`'s body: an edit to it compiles N (and fails it)
+md_t7_importall_s1() { md_t7_m 4 rfl; }
+md_t7_importall_c_check() { md_failed N; }
+# control: the proof of a private theorem N does not read; theorems have no IR, so `.ir.sig` and `.ir` stay the same
+md_t7_ctl_s0() { md_t7_importall_s0; }
+md_t7_ctl_s1() { md_t7_m 3 'Eq.refl 1'; }
+md_t7_ctl_c_check() { md_built M && md_kept N; }
+
+## T8: `meta import`
+
+md_t8_m() {
+  printf 'module\npublic meta def helper : Nat := %s\npublic meta def unused : Nat := %s\npublic theorem tu : %s := rfl\n' \
+    "$1" "$2" "$3" > T/M.lean
+  printf 'macro "mk" : term => `($(Lean.quote helper))\n' >> T/M.lean
+}
+md_t8_s0() {
+  md_package T.N T.N2; md_t8_m 1 7 '1 = 1'
+  # N expands M's macro (M is one of its machinery modules) and meta-imports M
+  printf 'module\npublic import T.M\nmeta import T.M\npublic def v : Nat := mk\n' > T/N.lean
+  # N2 meta-imports M and runs none of its code
+  printf 'module\nmeta import T.M\npublic def w : Nat := 0\n' > T/N2.lean
+}
+# (i) the helper the macro calls: the expansion changes, N compiles
+md_t8_used_s0() { md_t8_s0; }
+md_t8_used_s1() { md_t8_m 2 7 '1 = 1'; }
+md_t8_used_c_check() { md_built N; }
+# (ii) an unused meta helper, which changes `.ir`: N2 compiles too, under the pin of the IR it loads
+md_t8_unused_ir_s0() { md_t8_s0; }
+md_t8_unused_ir_s1() { md_t8_m 1 8 '1 = 1'; }
+md_t8_unused_ir_c_check() { md_built N && md_built N2; }
+# (iii) an unused theorem's statement (`.olean` changes, `.ir.sig` and `.ir` do not): N compiles under its machinery
+# module's `.olean` pin; (iv) N2, which runs no code from M, is kept
+md_t8_stmt_s0() { md_t8_s0; }
+md_t8_stmt_s1() { md_t8_m 1 7 '2 = 2'; }
+md_t8_stmt_c_check() { md_built N && md_kept N2; }
+
+## T9, T10: the level guard
+
+# T9, a non-module reader (as usageCutoff's K/U/N): N loads U privately, K loaded U's exported level. An edit to U's
+# private body makes N's proof false: N must compile.
+md_t9_guard_nonmodule_s0() {
+  md_package T.N; printf 'module\npublic def d : Nat := 1\n' > T/U.lean
+  printf 'module\npublic import T.U\npublic def c : Nat := d\n' > T/K.lean
+  printf 'import T.K\ntheorem t : c = 1 := rfl\n' > T/N.lean
+  # the root is a non-module file too (a `module` cannot import one)
+  printf 'import T.N\n' > T.lean
+}
+md_t9_guard_nonmodule_s1() { printf 'module\npublic def d : Nat := 2\n' > T/U.lean; }
+md_t9_guard_nonmodule_c_check() { md_failed N; }
+
+# T10, a module reader: N loads L with `import all`, K loaded L's exported level; N's proof unfolds K's exposed `k` to
+# L's `x`, whose private body N sees. An edit to that body makes the proof false: N must compile.
+md_t10_l() { printf 'module\npublic def x : Nat := %s\n' "$1" > T/L.lean; }
+md_t10_guard_module_s0() {
+  md_package T.N; md_t10_l 1
+  printf 'module\npublic import T.L\n@[expose] public def k : Nat := x\n' > T/K.lean
+  printf 'module\nimport all T.L\npublic import T.K\ntheorem tk : k = 1 := rfl\n' > T/N.lean
+}
+md_t10_guard_module_s1() { md_t10_l 2; }
+md_t10_guard_module_c_check() { md_failed N; }
+
+## T11: a kind change with the same exported axiom
+
+md_t11_m() { printf 'module\npublic %s f : True := trivial\n' "$1" > T/M.lean; }
+md_t11_kind_s0() { md_package T.N; md_t11_m theorem; printf 'module\npublic import T.M\n#print f\n' > T/N.lean; }
+md_t11_kind_s1() { md_t11_m def; }
+md_t11_kind_c_check() { md_built N; }
+
+## T12: a new runtime initializer in a data-bearing `meta import` or `import all` module, which the importer runs
+
+md_t12_init_s0() {
+  md_package T.N T.N2; printf 'module\npublic def m0 : Nat := 0\n' > T/M.lean
+  printf 'module\nmeta import T.M\npublic def nv : Nat := 0\n' > T/N.lean
+  printf 'module\nimport all T.M\npublic def nv2 : Nat := 0\n' > T/N2.lean
+}
+md_t12_init_s1() {
+  printf 'module\npublic def m0 : Nat := 0\ninitialize boom : Unit ← throw (IO.userError "boom")\n' > T/M.lean
+}
+md_t12_init_c_check() { md_failed N && md_failed N2; }
+
+## T13: a lost public re-export, with the same loaded modules, order and data levels
+
+md_t13_x() { printf 'module\n%s T.Y\npublic def xv : Nat := 0\n' "$1" > T/X.lean; }
+md_t13_reexport_lost_s0() {
+  md_package T.N; printf 'module\npublic def YT : Type := Nat\n' > T/Y.lean
+  md_t13_x 'public import'
+  printf 'module\nimport T.Y\npublic import T.X\npublic def z : YT → YT := id\n' > T/N.lean
+}
+md_t13_reexport_lost_s1() { md_t13_x import; }
+md_t13_reexport_lost_c_check() { md_failed N; }
+
+## T14: an exported compiler helper whose name is private and whose kernel declaration is absent from E
+
+md_t14_m() {
+  printf 'module\nmeta def h (n : UInt8) : UInt8 := n + %s\n' "$1" > T/M.lean
+  printf 'macro "mk" : term => `($(Lean.quote (h 1).toNat))\n' >> T/M.lean
+}
+md_t14_private_meta_s0() {
+  md_package T.N; md_t14_m 1
+  printf 'module\npublic import T.M\npublic def v : Nat := mk\n' > T/N.lean
+  cat > ProbeE.lean <<'EOF'
+import T.M
+import Lean
+open Lean
+#eval show CoreM Unit from do
+  let some t := Lean.ModuleUsage.importedExported? (← getEnv) `T.M | throwError "no exported table"
+  let ns := t.map (·.1.toString)
+  logInfo m!"h: {ns.any (·.endsWith ".h")}, boxed: {ns.any (·.endsWith ".h._boxed")}"
+EOF
+}
+md_t14_private_meta_s1() { md_t14_m 2; }
+md_t14_private_meta_c_check() {
+  md_built N && "$LAKE" env lean ProbeE.lean 2>&1 | grep -qF 'h: true, boxed: true'
+}
+
+## T15: exposure changes E and not P
+
+# The probe prints `d`'s digests in M's exported and private tables.
+md_t15_probe() {
+  cat > ProbeE.lean <<'EOF'
+import T.M
+import Lean
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some e := Lean.ModuleUsage.importedExported? env `T.M | throwError "no exported table"
+  let some p := Lean.ModuleUsage.importedPrivate? env `T.M | throwError "no private table"
+  let find (t : Array (Name × Lean.ModuleUsage.Digest)) := (t.find? (·.1 == `d)).map (·.2.hex)
+  logInfo m!"e: {find e}"
+  logInfo m!"p: {find p}"
+EOF
+}
+md_t15_m() { printf 'module\n%spublic def d : Nat := 1\n' "$1" > T/M.lean; }
+md_t15_expose_s0() {
+  md_package T.N T.N2; md_t15_m '@[expose] '; md_t15_probe
+  # (a) a plain public importer whose exposed body needs `d` unfolded in the public view
+  printf 'module\npublic import T.M\n@[expose] public def w : (if d = 1 then Nat else Bool) := (0 : Nat)\n' > T/N.lean
+  # (b) the same through `import all`: it loads M's private data, and the public view still decides
+  printf 'module\npublic import all T.M\n@[expose] public def w2 : (if d = 1 then Nat else Bool) := (0 : Nat)\n' \
+    > T/N2.lean
+}
+md_t15_expose_s1() {
+  if [ -f .lake/build/lib/lean/T/M.olean ]; then "$LAKE" env lean ProbeE.lean > "../${PWD##*/}.probe0" 2>&1 || true; fi
+  md_t15_m ''
+}
+md_t15_expose_c_check() {
+  local now=../${PWD##*/}.probe1
+  "$LAKE" env lean ProbeE.lean > "$now" 2>&1 || return 1
+  md_failed N && md_failed N2 &&
+    # E changes, P does not
+    ! diff -q <(grep -F 'e: ' "../${PWD##*/}.probe0") <(grep -F 'e: ' "$now") > /dev/null &&
+    diff -q <(grep -F 'p: ' "../${PWD##*/}.probe0") <(grep -F 'p: ' "$now") > /dev/null &&
+    ! grep -qF 'none' "$now"
+}
+
+## T18: read-elision across views
+
+# N loads L with `import all` and K (which reaches L's `x` through its exposed `k`) publicly; N reads `x` by name in
+# the private view (`#print x`). The read must stay in N's `.usage`, whatever E path reaches `x`, and an edit to `x`'s
+# private body compiles N.
+md_t18_elision_s0() {
+  md_package T.N; md_t10_l 1
+  printf 'module\npublic import T.L\n@[expose] public def k : Nat := x\n' > T/K.lean
+  printf 'module\nimport all T.L\npublic import T.K\npublic def nk : Nat := k\n#print x\n' > T/N.lean
+}
+md_t18_elision_s1() { md_t10_l 2; }
+md_t18_elision_c_check() {
+  md_built N && md_usage N | python3 -c '
+import json, sys
+u = json.load(sys.stdin)
+rows = u.get("found", []) + u.get("foundE", [])
+ok = any(r[0] == ["T", "L"] and r[1] == ["x"] for r in rows)
+sys.exit(0 if ok else 1)'
+}
+
+## T19: server mode records are refused
+
+md_t19_server_s0() {
+  printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nmoreLeanArgs = ["-DElab.inServer=true"]\n' \
+    > lakefile.toml
+  mkdir_t; printf 'module\npublic import T.N\n' > T.lean
+  printf 'module\npublic def m : Nat := 0\n' > T/M.lean
+  printf 'module\npublic import T.M\npublic def n : Nat := m\n' > T/N.lean
+}
+md_t19_server_s1() { printf 'module\npublic def m : Nat := 0\npublic theorem z : 1 = 1 := rfl\n' > T/M.lean; }
+md_t19_server_c_check() { md_built N && md_usage N | grep -qF '"noskip":true'; }
+
+## T20: `leanir` keeps its complete trace: a kept elaboration does not keep IR and C
+
+md_t20_m() { printf 'module\npublic def f (n : Nat) : Nat := n + 1\n%b' "$1" > T/M.lean; }
+md_t20_leanir_s0() {
+  printf 'name = "test"\ndefaultTargets = ["app"]\n[leanOptions]\ncompiler.postponeCompile = true\n[[lean_lib]]\nname = "T"\n[[lean_exe]]\nname = "app"\nroot = "Main"\n' \
+    > lakefile.toml
+  mkdir_t; printf 'module\npublic import T.N\n' > T.lean
+  md_t20_m ''
+  printf 'module\npublic import T.M\npublic def g (n : Nat) : Nat := f n\n' > T/N.lean
+  printf 'import T.N\ndef main : IO Unit := IO.println (g 1)\n' > Main.lean
+}
+# a new public definition changes M's `.ir.sig`; N does not use it
+md_t20_leanir_s1() { md_t20_m 'public def extra : Nat := 7\n'; }
+md_t20_leanir_c_check() { md_kept N && grep -qE 'Built T\.N:irArts( |$)' "$(md_log 1)"; }
+
+## T23: an import that needs only E gets no IR pin
+
+# M postpones its code generation; M's unused theorem statement and a private runtime body change, so both its `.olean`
+# and its `.ir` change. N's plain public import loads only M's `.olean`: N is kept.
+md_t23_m() {
+  printf 'module\npublic theorem t1 : %s := rfl\ndef h (n : Nat) : Nat := n + %s\npublic def d (n : Nat) : Nat := h n\n' \
+    "$1" "$2" > T/M.lean
+}
+md_t23_no_ir_pin_s0() {
+  printf 'name = "test"\ndefaultTargets = ["T"]\n[leanOptions]\ncompiler.postponeCompile = true\n[[lean_lib]]\nname = "T"\n' \
+    > lakefile.toml
+  mkdir_t; printf 'module\npublic import T.N\n' > T.lean
+  md_t23_m '1 = 1' 1
+  printf 'module\npublic import T.M\npublic def n0 : Nat := 0\n' > T/N.lean
+}
+md_t23_no_ir_pin_s1() { md_t23_m '2 = 2' 2; }
+md_t23_no_ir_pin_c_check() { md_built M && md_kept N; }
+
+md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
+  md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
+  md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
+  md_t19_server md_t20_leanir md_t23_no_ir_pin md_t1_public:cache"
