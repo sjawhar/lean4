@@ -276,15 +276,23 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
                     throwErrorAt view.declId "type mismatch of section variable `{x}`: \
                       expected{indentExpr dom}"
                   type := body.instantiate1 x
+                -- An elaboration that a binder type postponed (an untyped `fun`, a coercion) may need
+                -- what the declared type says: each binder type is unified with the declared one
+                -- first, then the postponed elaborations are resumed, then the types are compared.
+                let mut binderDoms := #[]
                 for (id, x) in xs do
                   let .forallE n dom body _ ← whnf type
                     | throwErrorAt id "too many binders for the declared type{indentExpr deferred.type}"
                   -- The parameters of the body are named after the declared type
                   if id.isIdent && id.getId != n && !n.hasMacroScopes then
                     throwErrorAt id "binder `{id.getId}` must be named `{n}` as in the public file"
+                  discard <| isDefEq (← inferType x) dom
+                  binderDoms := binderDoms.push (id, x, dom)
+                  type := body.instantiate1 x
+                Term.synthesizeSyntheticMVarsNoPostponing
+                for (id, x, dom) in binderDoms do
                   unless (← isDefEq (← inferType x) dom) do
                     throwErrorAt id "binder type mismatch: expected{indentExpr dom}"
-                  type := body.instantiate1 x
                 pure type
               | none, none =>
                 if view.kind.isTheorem then
