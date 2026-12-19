@@ -803,11 +803,12 @@ private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : 
   let (vs, theoremRows) := env.checked.get.constants.foldStage2
     (fun (acc : Array NonScalar × Array (Name × Nat)) n ci =>
       match ci with
-      | .thmInfo _ =>
+      | .thmInfo t =>
         let (vs, rows) := acc
         -- the size before the push, which then finds `vs` unshared
         let rows := rows.push (n, vs.size)
-        (vs.push (nonScalar ci), rows)
+        -- MUTATION blind: a theorem's exact row covers its kernel data but its proof
+        (vs.push (nonScalar (ConstantInfo.thmInfo { t with value := default })), rows)
       | _ => acc) (values, #[])
   values := vs
   -- A declaration's exact row: its kernel data if it is a theorem, with its own-table entries if it has any.
