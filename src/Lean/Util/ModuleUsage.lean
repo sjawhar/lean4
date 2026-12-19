@@ -1751,8 +1751,10 @@ private structure ExportedReads where
   readDecls : Array (Name × Name × Name × Digest) := #[]
   readModules : Array (Name × Name × Digest) := #[]
   readHeaders : Array (Name × Digest) := #[]
-  /-- Whether such a module is in the closure of a read of the whole closure's state (`foundAll`, `readStates`,
-  `readScopes`, `readInstances`), whose exported rows are not recorded: the module then is never skipped. -/
+  /-- Whether the current module read every imported declaration (`foundAll`), whose digest folds the private view of
+  such a module while its public scope saw the exported one: the module then is never skipped. A read of an
+  extension's state over the closure (`readStates`, `readScopes`, `readInstances`) needs no exported row: a module
+  loaded with its private part gives its importer that part's entries alone. -/
   closureRead : Bool := false
 
 /-- The `module` files the current module loaded with their private part while another module it loaded with data
@@ -1804,8 +1806,7 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
   let readHeaders := reads.readHeaders.filterMap fun (m, _) => do
     let i ← dual.find? m
     return (m, ((rdOf i).map (·.headerDigest)).getD absentEntryDigest)
-  let closureRead := reads.foundAll.isSome || !reads.readStates.isEmpty || !reads.readScopes.isEmpty ||
-    !reads.readInstances.isEmpty
+  let closureRead := reads.foundAll.isSome
   return { used, found, readDecls, readModules, readHeaders, closureRead }
 
 /-- A digest of a module's imports as its header lists them (`ModuleData.imports`, `ModuleHeader.imports`), each with
