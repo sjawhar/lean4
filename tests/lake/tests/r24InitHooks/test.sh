@@ -26,7 +26,6 @@ dup_attr() {
 }
 case_dupAttr_s0() { setup; dup_attr A my_attr; dup_attr B other_attr; printf 'import T.A\nimport T.B\ndef c : Nat := 0\n' > T/C.lean; printf 'import T.C\n' > T.lean; }
 case_dupAttr_s1() { dup_attr B my_attr; }
-case_dupAttr_fresh_bad() { grep -q "my_attr" fresh1.out && [ "$1" -ne 0 ]; }   # fresh build of state 1 must fail on the name
 case_dupAttr_stale() { [ "$1" -eq 0 ]; }                                         # cutoff build of state 1 succeeded
 
 # Case initRef: X declares a ref and an elaborator that reads it; S sets the ref from an `initialize`; N elaborates
@@ -52,6 +51,7 @@ run_case() {
   cat fresh1.out
   local fresh_rc=$rc
   local fresh_n; fresh_n=$(grep -oE 'N\.lean:[0-9]+:[0-9]+: [0-9]+' fresh1.out | tail -1 | awk '{print $NF}' || true)
+  local fresh_dup=no; grep -q "my_attr. has already been used" fresh1.out && fresh_dup=yes
   rm -rf .lake
   "case_${c}_s0"
   LAKE_USAGE_CUTOFF=true $LAKE build -v T > s0.out 2>&1 || { cat s0.out; echo "CASE-RESULT: $c: INVALID: state 0 did not build"; status=2; return; }
@@ -61,7 +61,7 @@ run_case() {
   cat s1.out
   case $c in
     dupAttr)
-      if ! case_dupAttr_fresh_bad "$fresh_rc"; then echo "CASE-RESULT: $c: INVALID: the fresh build of state 1 did not fail on the duplicate name (exit $fresh_rc)"; status=2
+      if [ "$fresh_rc" -eq 0 ] || [ "$fresh_dup" != yes ]; then echo "CASE-RESULT: $c: INVALID: the fresh build of state 1 did not fail on the duplicate name (exit $fresh_rc)"; status=2
       elif case_dupAttr_stale "$rc"; then echo "CASE-RESULT: $c: GAP: cutoff build of state 1 exited 0 (C kept: $(grep -E 'Replayed T.C|Built T.C' s1.out | head -1))"; status=1
       else echo "CASE-RESULT: $c: NO GAP: cutoff build of state 1 failed (exit $rc) as a fresh build does"; fi ;;
     initRef)
