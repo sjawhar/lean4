@@ -129,6 +129,9 @@ package_data x : Unit
 package_data y : Unit
 package_data z : Unit
 package_data l2 : Unit
+package_data o : Unit
+package_data p : Unit
+package_data q : Unit
 
 -- A completed memoized job shares local refs without a lakefile initializer or a live work edge.
 @[«package_facet»] def stateFacet : PackageFacetDecl :=
@@ -237,12 +240,16 @@ def chainedJoin (v : String) : Bool :=
 def joinDuring (v : String) : Bool :=
   v == "handedOnAcrossKeys-joinDuringCreation" || chainedJoin v
 
+def holdsWhileRunning (v : String) : Bool :=
+  v == "handedOnAcrossKeys-holdWhileRunning" || v == "handedOnAcrossKeys-holdWhileRunning-joiningKey"
+
 def isAcross (v : String) : Bool :=
   v == "handedOnAcrossKeys-storedFirst" || v == "handedOnAcrossKeys-joinFirst" ||
   v == "handedOnAcrossKeys-zipHolder" || v == "handedOnAcrossKeys-secondHolder" ||
   v == "handedOnAcrossKeys-fetchesEndedKey" || v == "handedOnAcrossKeys-fetchesEndedChain" ||
-  v == "handedOnAcrossKeys-storeHitHolder" || joinDuring v ||
-  v == "handedOnAcrossKeys-holdWhileRunning" || v == "handedOnAcrossKeys-chainCycle"
+  v == "handedOnAcrossKeys-storeHitHolder" || joinDuring v || holdsWhileRunning v ||
+  v == "handedOnAcrossKeys-chainCycle" || v == "handedOnAcrossKeys-outerKey" ||
+  v == "handedOnAcrossKeys-holderChain"
 
 def endedChain (v : String) : Bool :=
   v == "handedOnAcrossKeys-fetchesEndedChain" || v == "handedOnAcrossKeys-chainCycle"
@@ -511,7 +518,7 @@ def startInternalJoin (pkg : Package) (v : String) : FetchM (Job Unit) := do
         state.chained.set (some m)
         state.watched.set (some m.toOpaque)
         return m.map fun _ => ()
-      if v == "handedOnAcrossKeys-holdWhileRunning" then
+      if holdsWhileRunning v then
         let _ : OptDataKind (Job Unit) := .anonymous
         let c ← Job.async (prio := .dedicated) do
           waitFor "pc"
@@ -574,8 +581,8 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
         discard <| waitCounts pkg `l 1 1
       if v == "handedOnAcrossKeys-storeHitHolder" then
         discard <| waitCounts pkg `l 1 1
-      if v != "handedOnAcrossKeys-holdWhileRunning" then discard <| (pkg.facet `k).fetch
-      if endedChain v then
+      if !holdsWhileRunning v then discard <| (pkg.facet `k).fetch
+      if endedChain v || v == "handedOnAcrossKeys-holderChain" then
         let some m ← state.chained.get | error "missing M"
         return ← m.bindM pure
       let c ← if chainedJoin v then storedD pkg
@@ -600,7 +607,7 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
         return ← (c.zipWith (fun aj _ => aj) (Job.pure ())).bindM pure
       if v == "handedOnAcrossKeys-joinFirst" then
         return ← c.bindM fun aj => pure (Job.ofTask aj.task)
-      if v == "handedOnAcrossKeys-holdWhileRunning" then
+      if holdsWhileRunning v then
         let b ← c.bindM pure
         state.first.set (some b)
         return Job.ofTask (b.task.map id)
@@ -638,6 +645,32 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
           error s!"L2 delayed hold failed without cycle: {s.log.toString}"
       event "L2 delayed hold rejected at once"
       discard b2.await⟩
+
+-- `K` is made in `O`'s creation, so `c`'s join has `O` on its stack while `O`'s job waits.
+@[«package_facet»] def oFacet : PackageFacetDecl :=
+  ⟨`package.o, mkFacetJobConfig fun pkg => do
+    event "creation o"
+    discard <| (pkg.facet `k).fetch
+    return ← Job.async (prio := .dedicated) do waitFor "o-release"⟩
+
+-- `P`'s task `m` holds `c`, and `L`'s task later holds `m`: `L` holds `c` two holds up.
+@[«package_facet»] def pFacet : PackageFacetDecl :=
+  ⟨`package.p, mkFacetJobConfig fun pkg => do
+    event "creation p"
+    let _ : OptDataKind (Job Unit) := .anonymous
+    let m ← (← storedC pkg).mapM pure
+    (← sharedState pkg).chained.set (some m)
+    return ← Job.async (prio := .dedicated) do waitFor "p-release"⟩
+
+-- `Q`'s task holds `c` while it waits: a live holder of `c` that is off the cycle through `L`.
+@[«package_facet»] def qFacet : PackageFacetDecl :=
+  ⟨`package.q, mkFacetJobConfig fun pkg => do
+    event "creation q"
+    let _ : OptDataKind (Job Unit) := .anonymous
+    let x ← (← storedC pkg).mapM fun aj => do
+      waitFor "q-release"
+      pure aj
+    return x.map fun _ => ()⟩
 
 @[«package_facet»] def aFacet : PackageFacetDecl :=
   ⟨`package.a, mkFacetJobConfig fun pkg => do
@@ -691,6 +724,11 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
         waitFor "l-held"
         discard <| waitCounts pkg `l 1 0
         discard <| (← recordingRaise "l" (pkg.facet `l).fetch).await
+    | "handedOnAcrossKeys-holdWhileRunning-joiningKey" =>
+      let kj : Job Unit ← (pkg.facet `k).fetch
+      signal "pc"
+      discard <| waitCounts pkg `a 1 1
+      return ← Job.async (prio := .dedicated) do discard kj.await
     | "handedOnAcrossKeys-holdWhileRunning" =>
       let lj : Job Unit ← (pkg.facet `l).fetch
       signal "pc"
@@ -726,8 +764,11 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
           waitWatched pkg "J"
         waitFor "k-returned"
         if v == "handedOnAcrossKeys-storedFirst" || v == "handedOnAcrossKeys-zipHolder" ||
-            v == "handedOnAcrossKeys-chainCycle" then
+            v == "handedOnAcrossKeys-chainCycle" || v == "handedOnAcrossKeys-holderChain" then
           discard <| (← (pkg.facet `l).fetch).await
+          return
+        if v == "handedOnAcrossKeys-outerKey" then
+          discard <| (← (pkg.facet `o).fetch).await
           return
         if v == "handedOnAcrossKeys-secondHolder" then
           discard <| waitCounts pkg `l2 1 0
@@ -1120,7 +1161,34 @@ target run pkg : Unit := do
     let l ← rootRequest do discard <| (← (pkg.facet `l).fetch).await
     discard a.await
     discard l.await
-  else if v == "handedOnAcrossKeys-holdWhileRunning" then
+  else if v == "handedOnAcrossKeys-outerKey" then
+    let a ← requestA pkg
+    discard <| (pkg.facet `o).fetch
+    try
+      waitC pkg
+      waitNoLive (pkg.facet `k).key
+      let l ← (pkg.facet `l).fetch
+      signal "k-returned"
+      discard a.await
+      discard l.await
+    finally
+      signal "o-release"
+  else if v == "handedOnAcrossKeys-holderChain" then
+    let a ← requestA pkg
+    discard <| (pkg.facet `k).fetch
+    waitC pkg
+    waitNoLive (pkg.facet `k).key
+    try
+      discard <| (pkg.facet `q).fetch
+      discard <| (pkg.facet `p).fetch
+      let l ← (pkg.facet `l).fetch
+      signal "k-returned"
+      discard a.await
+      discard l.await
+    finally
+      signal "q-release"
+      signal "p-release"
+  else if holdsWhileRunning v then
     discard <| (pkg.facet `k).fetch
     let l ← (pkg.facet `l).fetch
     let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
