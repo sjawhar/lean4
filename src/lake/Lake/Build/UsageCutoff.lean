@@ -2494,7 +2494,7 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   unless (← contentHash hashes files.olean) == key.olean do
     return .compile "its usage record describes another .olean"
   unless (← pinsHash hashes importArts key.pins) == key.modsys do
-    return .compile "a module-system file of its closure changed"
+    return .compile "a part of a `module` file of its closure that its key pins changed"
   unless key.flat do
     if let some changed ← changedDirectImport? hashes presetup importArts key files.usekey then
       hashes.changedImport.set (some changed)

@@ -167,7 +167,8 @@ run_case() {
   done
   if [ $ok = 0 ]; then
     echo "-- the cutoff build of state 1 (cut/$n.1.log):"
-    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined' "cut/$n.1.log" | grep -v 'c\.o' || true
+    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|usage cutoff: decision [^ ]+: ' "cut/$n.1.log" |
+      grep -v 'c\.o' || true
     return 1
   fi
 }
