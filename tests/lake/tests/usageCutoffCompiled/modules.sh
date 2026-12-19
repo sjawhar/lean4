@@ -99,7 +99,7 @@ md_t5_exposed_s1() { md_t5_m 2; }
 md_t5_exposed_c_check() { md_failed N; }
 
 ## T6: edits that leave the whole serialized exported view unchanged keep M's `.olean` bytes (with usage on), so N
-## is not even stale. T6b: a proof edit that changes the exported axiom row changes them.
+## is not even stale. T6b: so does a proof edit that changes the theorem's axioms, which no `.olean` stores.
 
 md_t6_n() { printf 'module\npublic import T.M\npublic def n : Nat := 0\n' > T/N.lean; }
 # (i) a comment inside a proof: the same proof term, axioms and reached names
@@ -121,25 +121,24 @@ md_t6_runtime_s0() { md_package T.N; md_t6_runtime_m 1; md_t6_n; }
 md_t6_runtime_s1() { md_save_olean M; md_t6_runtime_m 2; }
 md_t6_runtime_c_check() { md_built M && md_same_olean M && md_undecided N; }
 
-# T6b: `tt`'s proof starts to use `Classical.choice`, its statement unchanged. M's `.olean` changes (its exported
-# axiom row); N1, which prints the axioms, compiles; N3, which does not read `tt`, is kept.
+# T6b: `tt`'s proof starts to use `Classical.choice`, its statement unchanged. No `.olean` stores axioms (axiom
+# backport: `collectAxioms` walks bodies on demand), and the proof is not exported, so M's `.olean` stays byte for byte;
+# N3, which does not read `tt`, and N2, which uses `tt`, are kept. A kept module's `#print axioms` replays the answer of
+# its last compile, for display only (`CollectAxioms.OnUnresolved`), so it is tested in tests/lake/tests/axiomsOnDemand
+# and not here, where every message must match a fresh build's.
 md_t6b_m() { printf 'module\npublic theorem tt : True := %s\n' "$1" > T/M.lean; }
 md_t6b_axioms_s0() {
-  md_package T.N1 T.N3; md_t6b_m trivial
-  printf 'module\npublic import T.M\n#print axioms tt\n' > T/N1.lean
+  md_package T.N3; md_t6b_m trivial
   printf 'module\npublic import T.M\npublic def z : Nat := 0\n' > T/N3.lean
 }
 md_t6b_axioms_s1() { md_save_olean M; md_t6b_m 'Classical.choice ⟨trivial⟩'; }
-md_t6b_axioms_c_check() { ! md_same_olean M && md_built N1 && md_kept N3; }
-# N2 uses `tt` without asking for its axioms: kept once the axiom frontier stores only the names a declaration reaches
-# (the axiom-frontier member), so that `t2`'s own row does not change.
+md_t6b_axioms_c_check() { md_built M && md_same_olean M && md_kept N3; }
 md_t6b_user_s0() {
   md_package T.N2; md_t6b_m trivial
   printf 'module\npublic import T.M\npublic theorem t2 : True := tt\n' > T/N2.lean
 }
 md_t6b_user_s1() { md_t6b_m 'Classical.choice ⟨trivial⟩'; }
 md_t6b_user_c_check() { md_built M && md_kept N2; }
-md_t6b_user_xfail="needs the axiom-frontier member: on this base \`t2\`'s exported axiom row holds \`tt\`'s axioms"
 
 ## T7: `import all`
 
@@ -619,10 +618,24 @@ EOF
 md_t34_exported_contains_s1() { md_t33_m $'set_option backward.privateInPublic true\n'; }
 md_t34_exported_contains_c_check() { md_decision N; md_built N; }
 
+## T35: the `sorry` dependency of compiled code, which a `module` file's exported IR does not carry
+
+# M's public `f` is not exposed, so its `.olean` exports neither its body nor its IR's info; its `sorry` dependency
+# travels in `IR.sorryDepExt` (axiom backport). N compiles `g`, which calls `f`, and its IR takes `g`'s `sorry`
+# dependency from that table (`IR.findRecordedSorryDep?`). State 1 drops the `sorry` from `f`'s body: a fresh N's IR has
+# no `sorry` dependency, so N must compile.
+md_t35_m() { printf 'module\npublic def f (n : Nat) : Nat := %s\n' "$1" > T/M.lean; }
+md_t35_sorry_dep_s0() {
+  md_package T.N; md_t35_m sorry
+  printf 'module\npublic import T.M\npublic def g (n : Nat) : Nat := f n + 1\n' > T/N.lean
+}
+md_t35_sorry_dep_s1() { md_t35_m n; }
+md_t35_sorry_dep_c_check() { md_decision N; md_built N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
-  md_t34_exported_contains md_t1_public:cache"
+  md_t34_exported_contains md_t35_sorry_dep md_t1_public:cache"

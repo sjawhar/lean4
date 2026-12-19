@@ -1053,15 +1053,13 @@ private def exportedCompiledEnc (env : Environment) (ec : ExportedCompiled)
 /-- A `module` file's nodes at the exported level, as `ownNodes` at the private level: its exported kernel constants
 (`consts`), and each compiled name of that level that folds into none of them (`extra`, and the names of its exported
 compiled and own-table entries), with every compiled name folded into its owner. A node's local digest covers its
-exported kernel data, the axioms its module exports for it, the exported compiled interface of its name and of each
-name folded into it (`exportedCompiledEnc`), and the own tables whose entries name no declaration (`whole`). Its refs
-are the names
-its exported kernel data and compiled entries mention, each mapped to its node, in its module's exported digests
+exported kernel data, the exported compiled interface of its name and of each name folded into it
+(`exportedCompiledEnc`), and the own tables whose entries name no declaration (`whole`). Its refs are the names its
+exported kernel data and compiled entries mention, each mapped to its node, in its module's exported digests
 (`tables`) or here. -/
 private def exportedNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name))
     (ec : ExportedCompiled) (rows : Std.HashMap Name (Array (Name × Digest))) (whole : Array (Name × Digest))
     (extra : Array Name) (tables : Array (Array (Name × Digest))) : Array Node := Id.run do
-  let axioms := (storedExportedAxioms? env).getD #[]
   let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
     consts.foldl (fun m (n, ci, rs) => m.insert n (ci, rs)) {}
   let mut compiled : NameSet := extra.foldl (·.insert ·) {}
@@ -1085,9 +1083,8 @@ private def exportedNodes (env : Environment) (consts : Array (Name × ConstantI
   let names := consts.map (·.1) ++ (folded.toArray.filterMap fun (n, _) => if kernel.contains n then none else some n)
   return names.map fun n => Id.run do
     let k? := kernel[n]?
-    let axs? := (axioms.binSearch (n, #[]) (Name.quickLt ·.1 ·.1)).map (·.2)
     let e := ({} : Enc).opt pkg Enc.str |>.opt k? (fun e (ci, _) => e.digest (localHash ci))
-      |>.opt axs? (·.array · Enc.name) |>.array whole fun e (x, d) => e.name x |>.digest d
+      |>.array whole fun e (x, d) => e.name x |>.digest d
     let mut c : CEnc := { e }
     c := exportedCompiledEnc env ec rows n c
     let fs := (folded.getD n #[]).filter (· != n) |>.qsort Name.quickLt
