@@ -2665,17 +2665,23 @@ private def ImportedModule.serverData? (self : ImportedModule) (level : OLeanLev
 The module data that should be used for accessing IR for interpretation (lean) or compilation
 (leanir; loadIRSig = true). -/
 private def ImportedModule.irData? (self : ImportedModule) (loadIRSig : Bool := false) : Option ModuleData :=
+  -- the `.olean` parts of a `module` carry no prefix tree over their extra constants (see
+  -- `writeModule`)
+  let olean? := self.mainModule?.map fun data =>
+    if data.isModule then { data with extraConstTrie := .ofNames data.extraConstNames } else data
   if self.irParts.isEmpty || !self.mainModule?.any (·.isModule) then
-    -- the `.olean` parts of a `module` carry no prefix tree over their extra constants (see
-    -- `writeModule`)
-    self.mainModule?.map fun data =>
-      if data.isModule then { data with extraConstTrie := .ofNames data.extraConstNames } else data
+    olean?
   else
     -- leanir: for `import all` modules, use `.ir`; otherwise prefer `.ir.sig`
     if !loadIRSig || self.importAll then
       self.irParts.back?.map (·.1)
     else
-      self.irParts[0]?.map (·.1)
+      match self.irParts[0]? with
+      -- A module whose code was generated during its elaboration has only a placeholder `.ir.sig`
+      -- (see `writeModule`); its signatures and the compiler's extra constants are in its
+      -- `.olean`, as for an importer that generates its code during elaboration.
+      | some (sig, _) => if sig.isModule then some sig else olean?
+      | none => olean?
 
 structure ImportState where
   private moduleNameMap : Std.HashMap Name ImportedModule := {}
