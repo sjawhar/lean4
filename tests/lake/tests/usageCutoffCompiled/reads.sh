@@ -1459,6 +1459,40 @@ EOF
 rd_header_decls_s1() { rd_header_s1; }
 rd_header_decls_c_check() { rd_kept && rd_message 'declarations: 1'; }
 
+# c-cover: the axioms an importer's compile observes through `collectAxioms` (`#print axioms`). B's term holds `a`, and
+# B prints the axioms of its own theorem, which reach `a`, directly (`rd_axioms_direct`) or only through the proof of
+# `c` in C (`rd_axioms_through`). State 1 is a proof-only edit of `a` that adds an axiom: `a`'s statement is the same,
+# so B must compile again for its axioms alone, and print the axiom list of a fresh build. Controls: A gains the axiom
+# but `a`'s proof does not use it, which keeps B.
+rd_axioms_a() {
+  case $1 in
+    base) printf 'theorem a : True := trivial\n' ;;
+    uses) printf 'axiom ax : True\ntheorem a : True := ax\n' ;;
+    unused) printf 'axiom ax : True\ntheorem a : True := trivial\n' ;;
+  esac > T/A.lean
+}
+rd_axioms_direct_s0() {
+  rd_package; rd_axioms_a base
+  printf 'import T.A\ntheorem b : True := a\n#print axioms b\n' > T/B.lean
+}
+rd_axioms_direct_s1() { rd_axioms_a uses; }
+rd_axioms_direct_c_check() {
+  rd_compiled && rd_message "'b' does not depend on any axioms" 0 && rd_message "'b' depends on axioms: \[ax\]"
+}
+rd_axioms_direct_control_s0() { rd_axioms_direct_s0; }
+rd_axioms_direct_control_s1() { rd_axioms_a unused; }
+rd_axioms_direct_control_c_check() { rd_kept && rd_message "'b' does not depend on any axioms"; }
+rd_axioms_through_s0() {
+  rd_package; rd_axioms_a base
+  printf 'import T.A\ntheorem c : True := a\n' > T/C.lean
+  printf 'import T.C\ntheorem b : True := c\n#print axioms b\n' > T/B.lean
+}
+rd_axioms_through_s1() { rd_axioms_a uses; }
+rd_axioms_through_c_check() { rd_axioms_direct_c_check; }
+rd_axioms_through_control_s0() { rd_axioms_through_s0; }
+rd_axioms_through_control_s1() { rd_axioms_a unused; }
+rd_axioms_through_control_c_check() { rd_axioms_direct_control_c_check; }
+
 ## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the cutoff never keeps a module whose records cannot
 ## vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a name for.
 
