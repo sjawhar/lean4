@@ -167,7 +167,11 @@ public def main (args : List String) : IO UInt32 := do
   let decls := impureSigExt.getModuleEntries env modIdx
   let decls := decls.filter (isExtern env ·.name)
   let env := decls.foldl (fun env decl => impureSigExt.addEntry env decl) env
-  let env := decls.foldl (fun env decl => setDeclPublic env decl.name) env
+  -- public as `lean` marks them when it compiles them (`inferVisibility`): those the public view
+  -- holds. A private one that exported code calls is public by its `elabCodegenExt` entry below.
+  let pubView := env.setExporting true
+  let env := decls.foldl (init := env) fun env decl =>
+    if pubView.contains decl.name then setDeclPublic env decl.name else env
 
   -- The code the module generated during elaboration (`elabCodegenExt`) is emitted as it is and not
   -- compiled again: each declaration is compiled once, at its declaration, as without postponement
