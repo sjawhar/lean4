@@ -13,6 +13,7 @@ import Lean.Util.LakePath
 import Lean.Util.Path
 import Lean.Data.Json
 import Init.Data.String.Search
+import all Lean.Environment
 
 namespace Lean
 
@@ -93,8 +94,10 @@ partial def collect (c : Name) : M Unit := do
     index := s.index.insert c idx, stack := s.stack.push c
   }
   let collectExpr (e : Expr) : M Unit := e.getUsedConstants.forM collect
-  -- Take constants from the kernel env, which may differ from the elab env for (async) errors.
-  let info? := env.checked.get.find? c
+  -- MUTATION recoff: the walk's lookups record nothing (`findImportedUnrecorded?`, local constants from `map₂`).
+  let info? : Option ConstantInfo := match env.findImportedUnrecorded? c with
+    | some (ci, _) => some ci
+    | none => env.checked.get.constants.map₂.find? c
   let info? :=
     if localOnly && (env.getModuleIdxFor? c).isSome && !(info? matches some (.axiomInfo _)) then
       none
