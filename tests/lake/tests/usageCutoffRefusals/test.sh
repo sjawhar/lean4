@@ -12,7 +12,8 @@ export CASES=${CASES:-"rf_control rf_no_usage rf_no_resolved rf_no_usekey rf_for
   rf_tag_direct_control rf_init_attr rf_table_hint rf_table_hint_control rf_outlevel rf_pos_only rf_pos_content
   rf_async_proof rf_worker_read rf_closure_order rf_closure_order_control rf_init_state rf_import_read
   rf_import_read_control rf_import_throw rf_import_throw_control rf_import_entry rf_import_entry_control
-  rf_import_entries_raw rf_import_entries_raw_control rf_init_new rf_init_new_control rf_nskey
+  rf_import_entries_raw rf_import_entries_raw_control rf_replay_filter rf_replay_filter_control rf_init_new
+  rf_init_new_control rf_nskey
   rf_nskey_owned rf_nskey_control rf_modstate rf_modstate_control rf_allentries rf_allentries_control rf_specentries
   rf_specentries_control rf_owntable rf_owntable_control rf_hb_caught rf_hb_caught_control
   rf_closure_row rf_closure_row_unread rf_closure_row_control rf_sibling_record rf_sibling_record_olean

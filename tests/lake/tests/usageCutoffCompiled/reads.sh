@@ -2060,6 +2060,46 @@ rf_import_entries_raw_control_s0() { rf_import_entries_raw_files; }
 rf_import_entries_raw_control_s1() { rf_import_entries_raw_a 1 $'def g : Nat := 0\n'; }
 rf_import_entries_raw_control_c_check() { rd_kept; }
 
+# A replay that filters on the imported state (`SimplePersistentEnvExtension.replayOfFilter`): `replayExt`'s state is the
+# list of its imported entries, and its replay drops a new entry that the state already holds. B adds entry 0 on an
+# environment branch and replays the branch onto its environment (`Environment.replayConsts`, as a realization does), so
+# whether B keeps and exports the entry depends on A's entry, which B never reads. State 1 makes A's entry 0: a fresh
+# compile of B drops its own entry, so B must compile again. Control: a new declaration in A, whose entry stays 1,
+# keeps B.
+rf_replay_filter_a() {
+  printf 'import T.Attr\nopen Lean\nrun_cmd modifyEnv (replayExt.addEntry · %s)\ndef f : Nat := 0\n%s' "$1" "${2:-}" > T/A.lean
+}
+rf_replay_filter_files() {
+  rd_package
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize replayExt : SimplePersistentEnvExtension Nat (List Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => n :: s
+    addImportedFn := fun ess => ess.foldl (fun s es => es.foldl (fun s n => n :: s) s) []
+    asyncMode := .sync
+    replay? := some <| SimplePersistentEnvExtension.replayOfFilter (fun s n => !s.contains n) (fun s n => n :: s)
+  }
+EOF
+  rf_replay_filter_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let env ← getEnv
+  setEnv (← env.replayConsts env (replayExt.addEntry env 0))
+  logInfo m!"local entries: {replayExt.getEntries (← getEnv)}"
+theorem b : True := trivial
+EOF
+}
+rf_replay_filter_s0() { rf_replay_filter_files; }
+rf_replay_filter_s1() { rf_replay_filter_a 0; }
+rf_replay_filter_c_check() { rd_compiled && rd_message 'local entries: \[\]'; }
+rf_replay_filter_control_s0() { rf_replay_filter_files; }
+rf_replay_filter_control_s1() { rf_replay_filter_a 1 $'def g : Nat := 0\n'; }
+rf_replay_filter_control_c_check() { rd_kept && rd_message 'local entries: \[0\]'; }
+
 # The initializers an import runs: the init runner picks them from each imported module's `[init]` entries. State 1
 # gives A a new initializer that sets `counter` to 5, which runs while B's imports load, so a fresh compile of B fails
 # and B must compile again and fail. Control: a new declaration in A, which adds no initializer, keeps B.
