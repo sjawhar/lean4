@@ -44,6 +44,14 @@ EOF
 }
 case_initRef_s1() { printf 'import T.X\ninitialize hookRef.set 2\n' > T/S.lean; }
 
+# Case addInit: the same shape, but S starts with no `initialize` at all and state 1 adds `initialize hookRef.set 2`
+# (S stays in N's closure, so the import graph is unchanged). A fresh N has n = 2; a kept N still has n = 0.
+case_addInit_s0() {
+  case_initRef_s0
+  printf 'import T.X\ndef s : Nat := 0\n' > T/S.lean
+}
+case_addInit_s1() { printf 'import T.X\ndef s : Nat := 0\ninitialize hookRef.set 2\n' > T/S.lean; }
+
 run_case() {
   local c=$1 rc
   "case_${c}_s0"; "case_${c}_s1"
@@ -64,14 +72,15 @@ run_case() {
       if [ "$fresh_rc" -eq 0 ] || [ "$fresh_dup" != yes ]; then echo "CASE-RESULT: $c: INVALID: the fresh build of state 1 did not fail on the duplicate name (exit $fresh_rc)"; status=2
       elif case_dupAttr_stale "$rc"; then echo "CASE-RESULT: $c: GAP: cutoff build of state 1 exited 0 (C kept: $(grep -E 'Replayed T.C|Built T.C' s1.out | head -1))"; status=1
       else echo "CASE-RESULT: $c: NO GAP: cutoff build of state 1 failed (exit $rc) as a fresh build does"; fi ;;
-    initRef)
+    initRef|addInit)
       local s1_n; s1_n=$(grep -oE 'N\.lean:[0-9]+:[0-9]+: [0-9]+' s1.out | tail -1 | awk '{print $NF}' || true)
       if [ "$fresh_rc" -ne 0 ] || [ "$fresh_n" != 2 ]; then echo "CASE-RESULT: $c: INVALID: fresh state 1 did not build with n = 2 (exit $fresh_rc, n=$fresh_n)"; status=2
-      elif grep -q 'Replayed T.N' s1.out; then echo "CASE-RESULT: $c: GAP: N replayed in state 1 (its n stays 1; fresh gives 2)"; status=1
+      elif grep -q 'Replayed T.N' s1.out; then echo "CASE-RESULT: $c: GAP: N replayed in state 1 (its n is stale; fresh gives 2)"; status=1
       elif [ "$s1_n" = 2 ]; then echo "CASE-RESULT: $c: NO GAP: N recompiled in state 1 and prints n = 2"
       else echo "CASE-RESULT: $c: UNKNOWN: state 1 exit $rc, N's printed n = '$s1_n'"; [ "$status" -eq 0 ] && status=2; fi ;;
   esac
 }
 run_case dupAttr
 run_case initRef
+run_case addInit
 exit $status
