@@ -120,7 +120,10 @@ builtin_initialize postponedCompileDeclsExt : SimplePersistentEnvExtension Postp
 
 def resumeCompilation (declName : Name) (baseOpts : Options) : CoreM Unit := do
   let some decls := postponedCompileDeclsExt.getState (← getEnv) |>.find? declName | return
-  let opts := baseOpts.mergeBy (fun _ base _ => base) decls.options
+  -- The options at the declaration win, as in a compile during elaboration: they hold the module's
+  -- options with the declaration's `set_option`s over them, and `baseOpts` (in `leanir`, the module's
+  -- options) must not undo those
+  let opts := baseOpts.mergeBy (fun _ _ decl => decl) decls.options
   let opts := compiler.postponeCompile.set opts false
   modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.declNames.foldl (·.erase) s)
   -- kept outside the environment, which a `withoutModifyingEnv` around this compile may drop
