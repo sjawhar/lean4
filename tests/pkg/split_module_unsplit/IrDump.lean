@@ -33,6 +33,13 @@ def isCompilerExt (ext : Name) : Bool :=
 def renderParam (p : LCNF.Param pu) : String :=
   s!"({p.binderName} : {p.type}{if p.borrow then " @&" else ""})"
 
+/-- A function summary (`UnreachableBranches.Value`) as text, with the alternatives of a choice sorted. -/
+partial def renderValue : LCNF.UnreachableBranches.Value → String
+  | .bot => "⊥"
+  | .top => "⊤"
+  | .ctor i vs => if vs.isEmpty then toString i else s!"({i} {" ".intercalate (vs.toList.map renderValue)})"
+  | .choice vs => s!"({" | ".intercalate ((vs.map renderValue).toArray.qsort (· < ·)).toList})"
+
 /-- The constants that the LCNF declaration `d` names, added to `s`: in its types, the declarations
 and constructors it applies, and the inductive types it matches on or projects from. -/
 partial def lcnfConsts (d : LCNF.Decl .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
@@ -133,13 +140,31 @@ unsafe def renderText (env : Environment) (ext : Name) (e : EnvExtensionEntry) :
     return some (toString (unsafeCast e : Name))
   if s.endsWith "modPkgExt" then
     return some (toString (unsafeCast e : Option String))
-  -- maps keyed by a declaration name whose values this program does not render
-  if s.endsWith "functionSummariesExt" || s.endsWith "trivialStructureInfoExt" ||
-      s.endsWith "TrivialStructureInfoExt" || s.endsWith "ctorLayoutExt" || ext == inlineAttrs.ext.name ||
-      ext == LCNF.specExtension.name then
-    -- the first field of the entry is the declaration name (`SpecEntry.declName` for `specExtension`)
-    let (d, _) : Name × Unit := unsafeCast e
-    return some s!"{d} (key)"
+  if ext == inlineAttrs.ext.name then
+    let (d, k) : Name × InlineAttributeKind := unsafeCast e
+    let k := match k with
+      | .inline => "inline" | .noinline => "noinline" | .macroInline => "macro_inline"
+      | .inlineIfReduce => "inline_if_reduce" | .alwaysInline => "always_inline"
+    return some s!"{d} ↦ {k}"
+  if s.endsWith "functionSummariesExt" then
+    let (d, v) : Name × LCNF.UnreachableBranches.Value := unsafeCast e
+    return some s!"{d} ↦ {renderValue v}"
+  if s.endsWith "trivialStructureInfoExt" || s.endsWith "TrivialStructureInfoExt" then
+    let (d, i) : Name × Option LCNF.TrivialStructureInfo := unsafeCast e
+    return some <| match i with
+      | some i => s!"{d} ↦ {i.ctorName} {i.numParams} {i.fieldIdx}"
+      | none => s!"{d} ↦ none"
+  if s.endsWith "ctorLayoutExt" then
+    let (d, l) : Name × LCNF.CtorLayout := unsafeCast e
+    let c := l.ctorInfo
+    let field : LCNF.CtorFieldInfo → String
+      | .erased => "erased" | .void => "void" | .usize i => s!"usize@{i}"
+      | .object i t => s!"obj@{i}:{t}" | .scalar sz o t => s!"scalar#{sz}@{o}:{t}"
+      | .spilled depth i t => s!"obj@{depth}.{i}:{t}"
+    return some s!"{d} ↦ {c.name} {c.cidx} {c.size} {c.usize} {c.ssize} {l.fieldInfo.toList.map field}"
+  if ext == LCNF.specExtension.name then
+    let x : LCNF.SpecEntry := unsafeCast e
+    return some s!"{x.declName} ↦ {repr x.paramsInfo} {x.alreadySpecialized}"
   return none
 
 /--
