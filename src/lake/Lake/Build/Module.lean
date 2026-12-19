@@ -730,16 +730,14 @@ def isFastSplitImport (nonModule : Bool) (imp : Import) (mod : Module) : BaseIO 
   if nonModule || imp.importAll || imp.isMeta then return false
   (privateFileOfPublicFile mod.leanFile).pathExists
 
-set_option linter.unusedVariables.funArgs false in
-def fetchImportInfo
-  (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
-  (allowNonModules : Bool := false) (fastSplitImports := false)
-: FetchM (Job ModuleImportInfo) := do
-  let nonModule := !header.isModule
-  -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
-  -- the headers of all the imports are read side by side instead of one after another. A header is fetched only
-  -- once its library's extra dependencies (`needs`, `extraDepTargets`) have finished, as `Module.recFetchPreSetup`
-  -- awaits them before it reads the source, and not at all when they failed, as then that does not read it either.
+/--
+Waits for the extra dependencies (`needs`, `extraDepTargets`) of the libraries of the modules that
+`header` imports, which may write their sources, and returns those modules and the libraries whose
+extra dependencies finished. A failed extra dependency does not fail it: `Module.recFetchPreSetup`
+of the imported module reports it.
+-/
+def awaitImportLibs (modName : Name) (header : ModuleHeader) :
+    FetchM (Array Module × Array (Name × Name)) := do
   let mut libs : Array (Name × Name × Job Unit) := #[]
   let mut mods : Array Module := #[]
   for imp in header.imports do
@@ -751,6 +749,19 @@ def fetchImportInfo
   let mut ready : Array (Name × Name) := #[]
   for (p, l, job) in libs do
     if (← job.wait?).isSome then ready := ready.push (p, l)
+  return (mods, ready)
+
+set_option linter.unusedVariables.funArgs false in
+def fetchImportInfo
+  (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
+  (allowNonModules : Bool := false) (fastSplitImports := false)
+: FetchM (Job ModuleImportInfo) := do
+  let nonModule := !header.isModule
+  -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
+  -- the headers of all the imports are read side by side instead of one after another. A header is fetched only
+  -- once its library's extra dependencies (`needs`, `extraDepTargets`) have finished, as `Module.recFetchPreSetup`
+  -- awaits them before it reads the source, and not at all when they failed, as then that does not read it either.
+  let (mods, ready) ← awaitImportLibs modName header
   for mod in mods do
     if ready.contains (mod.pkg.keyName, mod.lib.name) then
       discard mod.header.fetch
@@ -840,12 +851,16 @@ public def Module.importInfoFacetConfig : ModuleFacetConfig importInfoFacet :=
 
 /--
 Whether `fetchImportInfo (fastSplitImports := true)` takes an import of `header` from the `.olean`
-of a split module alone (`isFastSplitImport`, single-package imports only).
+of a split module alone (`isFastSplitImport`, single-package imports only). It decides after the
+imported libraries' extra dependencies (`awaitImportLibs`), as `fetchImportInfo` does, since one
+may write a split module's private file.
 -/
-def hasFastSplitImport (header : ModuleHeader) : FetchM Bool :=
+def hasFastSplitImport (modName : Name) (header : ModuleHeader) : FetchM Bool := do
+  if !header.isModule then return false
+  discard <| awaitImportLibs modName header
   header.imports.anyM fun imp => do
     let #[mod] ← findModules imp.module | return false
-    return (← isFastSplitImport (!header.isModule) imp mod)
+    return (← isFastSplitImport false imp mod)
 
 def noServerOLeanError :=
   "No server olean generated. Ensure the module system is enabled."
@@ -1063,7 +1078,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   -- `importInfo` facet does. Every other module takes the facet, which the build store records.
   let impInfoJob ← do
     let header ← (← mod.header.fetch).await
-    if ← hasFastSplitImport header then
+    if ← hasFastSplitImport mod.name header then
       fetchImportInfo mod.relLeanFile.toString mod.pkg.keyName mod.name header
         (allowNonModules := mod.allowNonModules) (fastSplitImports := true)
     else
