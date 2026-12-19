@@ -64,6 +64,9 @@ test -s .lake/build/ir/SplitMod/NoncompSection.c
 # A plain importer compiles and evaluates code that uses a definition of a split module's public file
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.EvalImporter
 test -s .lake/build/ir/SplitMod/EvalImporter.c
+# An `#eval` reports its messages in the same order in a split module with declarations left to
+# `leanir`, in a module that postpones its code generation itself, and in one that does not
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.EvalOrder PostponeEval.EvalOrder SplitMod.EvalOrderPlain
 # Negative control: evaluating a deferred definition of a split module, whose code is generated after
 # the private file, fails with an error naming the declaration and its module, not with broken code
 capture_fail lake build Errors.EvalDeferred
