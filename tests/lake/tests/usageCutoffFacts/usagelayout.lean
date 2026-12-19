@@ -10,6 +10,14 @@ version, and a number with a leading zero.
 -/
 open Lean Lake ModuleUsage
 
+def sameView (a b : ImporterView) : Bool :=
+  a.toOwnReadDigests == b.toOwnReadDigests && a.moduleDigest == b.moduleDigest && a.closure == b.closure &&
+    a.imports == b.imports && a.own.toList == b.own.toList && a.providesDigest == b.providesDigest &&
+    a.provides == b.provides && a.indirect == b.indirect && a.specKeys == b.specKeys && a.table == b.table
+
+def flatTuple (r : FlatRow) :=
+  (r.module, r.isExported, r.importAll, r.hasData, r.irPhases, r.hasIR, r.imports?, r.table?)
+
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
@@ -18,7 +26,14 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
-    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders
+    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
+    a.imports == b.imports && a.table == b.table && a.closureFlat.map flatTuple == b.closureFlat.map flatTuple &&
+    a.guarded == b.guarded && a.usedE == b.usedE && a.foundE == b.foundE && a.readDeclsE == b.readDeclsE &&
+    a.readModulesE == b.readModulesE && a.readHeadersE == b.readHeadersE &&
+    (match a.exported?, b.exported? with
+      | some x, some y => sameView x y
+      | none, none => true
+      | _, _ => false)
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -82,7 +97,7 @@ def Gen.pairs (g : Gen) (k : Nat) : Array (Name × Digest) × Gen := Id.run do
   return (out, g)
 
 /-- A text in the layout `writeUsage` writes, every list with one to four elements (with a component that needs an
-escape if `odd`), at format version `version`. -/
+escape if `odd`), at format version `version`; with a `module` file's exported view for an even seed. -/
 def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   let g : Gen := ⟨seed⟩
   let (closure, g) := g.digest
@@ -111,8 +126,38 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     let (n, d) := row
     let acc := (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') n).push ','
     (digestJsonInto ((nameJsonInto acc n).push ',') d).push ']'
+  -- a compiler-table record, one of its answers absent
+  let table (acc : String) : String :=
+    let acc := digestJsonInto (acc ++ "{\"digest\":") pd
+    (arrayJsonInto (acc ++ ",\"digests\":") (own.zipIdx) fun acc ((n, d), i) =>
+      let acc := (nameJsonInto (acc.push '[') n).push ','
+      (if i == 1 then acc ++ "null" else digestJsonInto acc d).push ']').push '}'
+  let flat (acc : String) (row : (Name × Digest) × Nat) : String :=
+    let ((n, d), i) := row
+    let acc := nameJsonInto (acc.push '[') n ++ s!",{i % 2 == 0},{i == 1},true,{i % 3},{i != 2},"
+    let acc := (if i == 2 then acc ++ "null" else digestJsonInto acc d).push ','
+    (if i == 1 then acc ++ "null" else digestJsonInto acc rd).push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
+  out := arrayJsonInto (out ++ ",\"closureFlat\":") digested.zipIdx flat
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
+  if seed % 2 == 0 then
+    out := digestJsonInto (out ++ ",\"exported\":{\"closure\":") closure
+    out := arrayJsonInto (out ++ ",\"extDecls\":") own two
+    out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
+    out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
+    out := arrayJsonInto (out ++ ",\"extScopes\":") id two
+    out := digestJsonInto (out ++ ",\"headerDigest\":") md
+    out := out ++ ",\"importedClosures\":[]"
+    out := digestJsonInto (out ++ ",\"imports\":") rd
+    out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+    out := digestJsonInto (out ++ ",\"moduleDigest\":") md
+    out := arrayJsonInto (out ++ ",\"own\":") own pair
+    out := arrayJsonInto (out ++ ",\"ownTheorems\":") sk pair
+    out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
+    out := digestJsonInto (out ++ ",\"providesDigest\":") pd
+    out := arrayJsonInto (out ++ ",\"specKeys\":") sk fun acc (n, d) =>
+      (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
+    out := (table (out ++ ",\"table\":")).push '}'
   out := arrayJsonInto (out ++ ",\"extDecls\":") own two
   out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
   out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
@@ -122,9 +167,12 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"found\":") own two
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
+  out := arrayJsonInto (out ++ ",\"foundE\":") own two
+  out := arrayJsonInto (out ++ ",\"guarded\":") k nameJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
+  out := digestJsonInto (out ++ ",\"imports\":") rd
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
@@ -133,9 +181,12 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
   out := arrayJsonInto (out ++ ",\"readDecls\":") own three
+  out := arrayJsonInto (out ++ ",\"readDeclsE\":") own three
   out := arrayJsonInto (out ++ ",\"readHeaders\":") ic pair
+  out := arrayJsonInto (out ++ ",\"readHeadersE\":") ic pair
   out := arrayJsonInto (out ++ ",\"readInstances\":") sk pair
   out := arrayJsonInto (out ++ ",\"readModules\":") ic two
+  out := arrayJsonInto (out ++ ",\"readModulesE\":") ic two
   out := arrayJsonInto (out ++ ",\"readScopes\":") id two
   out := arrayJsonInto (out ++ ",\"readStates\":") own pair
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
@@ -144,8 +195,12 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') d).push ',') d).push ']'
-  out := arrayJsonInto (out ++ ",\"used\":") (um.zip #[uc, uc.extract 0 1]) fun acc (m, cs) =>
-    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
+  out := table (out ++ ",\"table\":")
+  let usedRows := um.zip #[uc, uc.extract 0 1]
+  let usedRow (acc : String) (row : Name × Array (Name × Digest)) : String :=
+    (arrayJsonInto ((nameJsonInto (acc.push '[') row.1).push ',') row.2 pair).push ']'
+  out := arrayJsonInto (out ++ ",\"used\":") usedRows usedRow
+  out := arrayJsonInto (out ++ ",\"usedE\":") usedRows usedRow
   out := (out ++ ",\"version\":" ++ toString version).push '}'
   return out.toUTF8
 
