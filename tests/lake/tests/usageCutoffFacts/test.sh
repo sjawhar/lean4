@@ -463,17 +463,21 @@ no_match_text "Replayed C.DN2" seeds.log
 
 # A closure module's `.usekey` that exists but cannot be read (here its pack has no read permission) fails the check
 # that binds it, with the read's error, which names the `.usekey`, once, as before the checks shared closure records: no
-# record of it is made or taken.
+# record of it is made or taken. The importer is `C.XU`, which imports `C.OU` alone: `C.X1` also loads the IR of the
+# `module` file `C.PM`, whose outputs the test rewrote above, and its key's pins on that IR make it compile before it
+# reads `C.OU`'s key.
 if [ "$(id -u)" != 0 ]; then
+  printf 'import C.OU\ndef xu : Nat := ou\n' > c/C/XU.lean
+  (cd c && test_run build C.XU)
   printf 'def ou : Nat := 0\ndef ou3 : Nat := 0\n' > c/C/OU.lean
   (cd c && test_run build C.OU)
   chmod 000 c/.lake/build/lib/lean/C/OU.usepack
-  (cd c && "$LAKE" build -v C.X1) > unread.log 2>&1 && rc=0 || rc=$?
+  (cd c && "$LAKE" build -v C.XU) > unread.log 2>&1 && rc=0 || rc=$?
   chmod 644 c/.lake/build/lib/lean/C/OU.usepack
   cat unread.log
   test_exp $rc != 0
   test_exp "$(grep -c 'OU.usekey: read failed' unread.log)" = 1
-  no_match_text "Replayed C.X1" unread.log
+  no_match_text "Replayed C.XU" unread.log
 fi
 
 # A decision's checks take each closure module's own binding from the decision's view of its closure (`ClosureView`,
