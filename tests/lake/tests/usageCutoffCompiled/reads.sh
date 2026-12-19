@@ -2116,6 +2116,15 @@ rf_init_new_control_s0() { rf_init_new_files; }
 rf_init_new_control_s1() { rf_init_new_a $'def unrelated : Nat := 0\n'; }
 rf_init_new_control_c_check() { rd_kept; }
 
+# The initializer's code changes and its names stay: S's `initialize hookRef.set 2` becomes `set 3`. A fresh compile of
+# B prints 3, so B must compile again.
+rf_init_body_s0() {
+  rf_init_unused_files
+  printf 'import T.X\ndef s : Nat := 0\ninitialize hookRef.set 2\n' > T/S.lean
+}
+rf_init_body_s1() { printf 'import T.X\ndef s : Nat := 0\ninitialize hookRef.set 3\n' > T/S.lean; }
+rf_init_body_c_check() { rd_compiled && rd_message '2' 0 && rd_message '3'; }
+
 # A new initializer in a module that the reader imports and uses nothing of: X declares `hookRef` and an elaborator
 # `readref` that reads it; S, which imports X, gains `initialize hookRef.set 2` in state 1, which runs while B's imports
 # load; B elaborates `def n : Nat := readref` and prints `n`. A fresh compile of B prints 2, so B must compile again
