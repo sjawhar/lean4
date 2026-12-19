@@ -12,7 +12,9 @@ fi
 grep -Eq 'lp_dep_[A-Za-z0-9_]*helperD\(' .lake/build/ir/Client/UseAll.c
 grep -q 'dep_helper_e(' .lake/build/ir/Client/UseAll.c
 grep -q 'lean_nat_log2(' .lake/build/ir/Client/UseAll.c
+grep -q 'dep_helper_e(' .lake/build/ir/Client/Inl.c
+grep -q 'lean_nat_log2(' .lake/build/ir/Client/Inl.c
 capture ./.lake/build/bin/client
-printf '3\n4\n[1, 2]\n' > "$CAPTURED.out.expected"
+printf '3\n4\n5\n[1, 2]\n' > "$CAPTURED.out.expected"
 check_out_file
 ./clean.sh

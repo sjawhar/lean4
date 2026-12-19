@@ -11,3 +11,5 @@ def wrapD (n : Nat) : Nat := helperD n
 def wrapE (n : Nat) : Nat := helperE n
 
 def wrapL (n : Nat) : Nat := log2D n
+
+def wrapI (n : Nat) : Nat := log2D (helperE n)

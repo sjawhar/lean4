@@ -16,4 +16,6 @@ def wrapE (n : Nat) : Nat := helperE n
 
 def wrapL (n : Nat) : Nat := log2D n
 
+@[inline] def wrapI (n : Nat) : Nat := log2D (helperE n)
+
 end
