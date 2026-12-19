@@ -193,12 +193,15 @@ md_t8_stmt_c_check() { md_built N && md_kept N2; }
 
 ## T9, T10: the level guard
 
+# Each proof is `decide +kernel`, which the elaborator hands to the kernel without unfolding the definitions it names:
+# only the kernel reads the private body, and no record of the reader covers it. The guard pins that body's module.
+
 # T9, a non-module reader (as usageCutoff's K/U/N): N loads U privately, K loaded U's exported level. An edit to U's
 # private body makes N's proof false: N must compile.
 md_t9_guard_nonmodule_s0() {
   md_package T.N; printf 'module\npublic def d : Nat := 1\n' > T/U.lean
   printf 'module\npublic import T.U\npublic def c : Nat := d\n' > T/K.lean
-  printf 'import T.K\ntheorem t : c = 1 := rfl\n' > T/N.lean
+  printf 'import T.K\ntheorem t : c = 1 := by decide +kernel\n' > T/N.lean
   # the root is a non-module file too (a `module` cannot import one)
   printf 'import T.N\n' > T.lean
 }
@@ -211,7 +214,7 @@ md_t10_l() { printf 'module\npublic def x : Nat := %s\n' "$1" > T/L.lean; }
 md_t10_guard_module_s0() {
   md_package T.N; md_t10_l 1
   printf 'module\npublic import T.L\n@[expose] public def k : Nat := x\n' > T/K.lean
-  printf 'module\nimport all T.L\npublic import T.K\ntheorem tk : k = 1 := rfl\n' > T/N.lean
+  printf 'module\nimport all T.L\npublic import T.K\ntheorem tk : k = 1 := by decide +kernel\n' > T/N.lean
 }
 md_t10_guard_module_s1() { md_t10_l 2; }
 md_t10_guard_module_c_check() { md_failed N; }
