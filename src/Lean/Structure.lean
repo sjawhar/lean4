@@ -87,7 +87,7 @@ private structure StructureState where
   deriving Inhabited
 
 -- Imported structures are queried by defining module, never folded into sigma.
-private builtin_initialize structureExt : PersistentEnvExtension StructureInfo StructureInfo (Unit × StructureState) ← registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+private builtin_initialize structureExt : PersistentEnvExtension StructureInfo StructureInfo (Unit × StructureState) ← registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureImport := some true }) {
   logWrites       := true
   mkInitial       := pure ((), {})
   addImportedFn   := fun _ => pure ((), {})

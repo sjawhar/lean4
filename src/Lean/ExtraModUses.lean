@@ -71,7 +71,7 @@ public structure ExtraModUse where
 deriving BEq, Hashable, Repr
 
 builtin_initialize extraModUses : SimplePersistentEnvExtension ExtraModUse (PHashSet ExtraModUse) ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addEntryFn m k := m.insert k
     addImportedFn _ := {}
     exportEntriesFnEx? := some fun _ _ entries =>

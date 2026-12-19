@@ -290,7 +290,7 @@ private abbrev findAtSorted? (entries : Array (Name × Value)) (fid : Name) : Op
 Storing `FunctionSummaries` for all functions in a `.olean`.
 -/
 builtin_initialize functionSummariesExt : SimplePersistentEnvExtension (Name × Value) FunctionSummaries ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addImportedFn := fun _ => {}
     addEntryFn := fun s ⟨e, n⟩ => s.insert e n
     exportEntriesFnEx? := some fun _ s _ =>

@@ -1735,6 +1735,23 @@ structure ImportReadPolicy where
   `EnvExtension.getState`) record a read whatever this says; the usage writer marks such a read of one of its own
   tables unvouched (`ModuleUsage.readDigests`). -/
   moduleEntries : Bool := true
+  /-- Whether the extension's import callback (its `addImportedFn`, and a scoped extension's `ofOLeanEntry` and
+  `finalizeImport`) only builds the extension's own state from its entries and from the toolchain's own tables: it
+  neither throws, nor reads other imported data, nor writes anywhere else, so what it derives from the entries is
+  observable only through that state, whose readers record their reads. Any other callback can reach the importer
+  whatever the importer reads (an import that fails, say), so the import records a read of the extension's imported
+  entries when the callback runs (`finalizePersistentExtensions`). `none` leaves it to the registration helper: a
+  generic registration is not pure, a simple one (`registerSimplePersistentEnvExtensionWithPolicy`,
+  `registerSimpleScopedEnvExtensionWithPolicy`) is, and `some false` makes a simple one recorded too. The usage cutoff
+  assumes that a callback declared pure, the simple helpers' folds included, is total and writes no output: a `panic!`
+  or `dbgTrace` there is a bug in that extension, which a kept module need not reproduce. -/
+  pureImport : Option Bool := none
+  /-- Whether the extension's `replay?` function, which a realization (`Environment.realizeConst`) or
+  `Environment.replayConsts` runs to carry entries from one environment branch to another, ignores the extension's
+  imported data: its state holds none (its import callback ignores its entries), or the function reads only the new
+  constants. Any other replay receives the imported state and can decide from it which entries the module keeps and
+  exports, so running it records a read of the extension's imported entries (`replayConsts.replayKernel`). -/
+  pureReplay : Bool := false
   deriving Inhabited
 
 /-- Registration metadata is separate from extension values shared with stage0 native code. -/
@@ -2873,7 +2890,15 @@ where
       let s := extDescr.toEnvExtension.getStateRaw (asyncMode := .sync) env
       let prevSize := (← persistentEnvExtensionsRef.get).size
       let prevAttrSize ← getNumBuiltinAttributes
-      let newState ← extDescr.addImportedFn s.importedEntriesRaw { env := env, opts := opts }
+      -- A callback that is not declared pure (`ImportReadPolicy.pureImport`) can reach the importer whatever the
+      -- importer reads, by throwing, say, on an entry: the import records a read of the extension's imported entries
+      -- (imported-read recording is on, `Elab.processHeaderCore`). A whole cross-module table (`moduleEntries` false)
+      -- needs none: the closure digest covers it for every reader.
+      let cbEnv := if usageReadsEnabled () &&
+          !(importReadMetadata? extDescr.toEnvExtension.idx).any fun m =>
+            m.usagePolicy.pureImport == some true || !m.usagePolicy.moduleEntries then
+        noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper env else env
+      let newState ← extDescr.addImportedFn s.importedEntriesRaw { env := cbEnv, opts := opts }
       -- unlogged: nothing has been recorded against this environment yet
       let mut env := extDescr.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
         { s with state := newState }
@@ -3567,6 +3592,15 @@ where
     -- replay extensions first in case kernel checking needs them (`IR.declMapExt`)
     for ext in exts do
       if let some replay := ext.replay? then
+        -- A replay not declared pure (`ImportReadPolicy.pureReplay`) receives the extension's imported state and can
+        -- choose from it the entries this branch keeps and exports (`SimplePersistentEnvExtension.replayOfFilter`
+        -- filters on the state), so running it records a read of the extension's imported entries. A whole
+        -- cross-module table (`moduleEntries` false) needs none: the closure digest covers it. An extension that is
+        -- not persistent has no imported entries and no metadata.
+        if usageReadsEnabled () then
+          if let some m := importReadMetadata? ext.idx then
+            unless m.usagePolicy.pureReplay || !m.usagePolicy.moduleEntries do
+              kenv := noteUsageState ext.idx ext.name usageStateWrapper kenv
         kenv := { kenv with
           -- safety: like in `modifyState`, but that one takes an elab env instead of a kernel env
           extensions := unsafe (ext.modifyStateImpl kenv.extensions <|

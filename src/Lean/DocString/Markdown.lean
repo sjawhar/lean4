@@ -512,7 +512,7 @@ def foldEntries (init : NameMap Name) (es : Array (Array (Name × Name))) : Name
 public builtin_initialize docInlineMdExt :
     PersistentEnvExtension (Name × Name) (Name × Name) MdRendererState ←
   -- Imported renderers occupy imported; the exporter reads only current.
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
     mkInitial := pure {}
     addImportedFn := fun es => return { imported := foldEntries {} es }
     addEntryFn := fun s (tag, w) => { s with current := s.current.insert tag w }
@@ -523,7 +523,7 @@ public builtin_initialize docInlineMdExt :
 public builtin_initialize docBlockMdExt :
     PersistentEnvExtension (Name × Name) (Name × Name) MdRendererState ←
   -- Imported renderers occupy imported; the exporter reads only current.
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
     mkInitial := pure {}
     addImportedFn := fun es => return { imported := foldEntries {} es }
     addEntryFn := fun s (tag, w) => { s with current := s.current.insert tag w }
