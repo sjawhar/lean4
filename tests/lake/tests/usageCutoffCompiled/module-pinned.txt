@@ -7,3 +7,10 @@ rd_find_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); th
 rd_pattern_backtrack B runs A's code at elaboration (`meta import T.A`); A's new `g` changes A's `.ir`
 rd_none_use B runs A's code at elaboration (`meta import T.A`); the edit changes A's `.ir`
 rd_header_decls B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new declaration changes A's `.ir`
+rf_table_hint_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_import_read_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_init_new_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_nskey_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_modstate_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_owntable_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_hb_caught_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
