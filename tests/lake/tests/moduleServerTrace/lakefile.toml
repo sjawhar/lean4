@@ -1,0 +1,20 @@
+name = "test"
+defaultTargets = ["Test", "Server", "ServerArg"]
+
+[[lean_lib]]
+name = "Test"
+globs = "Test.+"
+
+# Built at the `.server` import level: `Elab.inServer` set in the options
+[[lean_lib]]
+name = "Server"
+globs = "Server.+"
+
+[lean_lib.leanOptions]
+Elab.inServer = true
+
+# Built at the `.server` import level: `Elab.inServer` set by an argument
+[[lean_lib]]
+name = "ServerArg"
+globs = "ServerArg.+"
+moreLeanArgs = ["-DElab.inServer=true"]
