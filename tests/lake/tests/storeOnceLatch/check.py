@@ -10,13 +10,17 @@ sync_wait_message = "`Task.get` called from a `(sync := true)` task"
 panic = "PANIC" in text or sync_wait_message in text
 cycle = "build cycle detected:" in text
 cycle_keys = set()
+cycle_lists = set()
 for block in text.split("build cycle detected:")[1:]:
+    named = []
     for line in block.splitlines():
         if not line.strip():
             continue
         if not line.startswith("  "):
             break
         cycle_keys.add(line.strip())
+        named.append(line.strip())
+    cycle_lists.add(tuple(named))
 keys = sorted(cycle_keys)
 errors = []
 
@@ -89,6 +93,9 @@ edge_cycles = {
     "handedOnAcrossKeys-joinDuringCreation-chain": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
     "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
     "handedOnAcrossKeys-holdWhileRunning": ["@storeOnceEdges:a", "@storeOnceEdges:k", "@storeOnceEdges:l"],
+    "handedOnAcrossKeys-holdWhileRunning-joiningKey": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
+    "handedOnAcrossKeys-outerKey": ["@storeOnceEdges:a", "@storeOnceEdges:o"],
+    "handedOnAcrossKeys-holderChain": ["@storeOnceEdges:a", "@storeOnceEdges:l", "@storeOnceEdges:p"],
     "handedOnAcrossKeys-zipHolder": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
     "handedOnAcrossKeys-chainCycle": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
     "handedOnAcrossKeys-secondHolder": ["@storeOnceEdges:a", "@storeOnceEdges:l2"],
@@ -97,6 +104,14 @@ edge_cycles = {
     "tokenlessJob": ["@storeOnceEdges:k", "@storeOnceEdges:x", "@storeOnceEdges:z"],
     "forwardedJoinedJob": ["@storeOnceEdges:a", "@storeOnceEdges:x"],
     "rawWorkEdge": ["@storeOnceEdges:k", "@storeOnceEdges:w", "@storeOnceEdges:z"],
+}
+# A set of keys cannot tell a hold chain from the stack order, so these cases also fix each error's list.
+edge_named = {
+    "handedOnAcrossKeys-holdWhileRunning-joiningKey":
+        ["@storeOnceEdges:a", "@storeOnceEdges:k", "@storeOnceEdges:a"],
+    "handedOnAcrossKeys-outerKey": ["@storeOnceEdges:a", "@storeOnceEdges:o", "@storeOnceEdges:a"],
+    "handedOnAcrossKeys-holderChain":
+        ["@storeOnceEdges:a", "@storeOnceEdges:l", "@storeOnceEdges:p", "@storeOnceEdges:a"],
 }
 edge_made = {
     "publicationCycle": ["a", "k"],
@@ -117,6 +132,9 @@ edge_made = {
     "handedOnAcrossKeys-joinDuringCreation-chain": ["a", "k", "l"],
     "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["a", "k", "l"],
     "handedOnAcrossKeys-holdWhileRunning": ["a", "k", "l"],
+    "handedOnAcrossKeys-holdWhileRunning-joiningKey": ["a", "k", "l"],
+    "handedOnAcrossKeys-outerKey": ["a", "k", "l", "o"],
+    "handedOnAcrossKeys-holderChain": ["a", "k", "l", "p", "q"],
     "handedOnAcrossKeys-zipHolder": ["a", "k", "l"],
     "handedOnAcrossKeys-chainCycle": ["a", "k", "l"],
     "handedOnAcrossKeys-secondHolder": ["a", "k", "l", "l2"],
@@ -189,6 +207,9 @@ elif name in edge_made:
         require(status != 0, "edge cycle build unexpectedly succeeded")
         require(cycle, "missing edge cycle error")
         require(keys == edge_cycles[name], f"wrong edge cycle keys: {keys}")
+        if name in edge_named:
+            require(cycle_lists == {tuple(edge_named[name])},
+                    f"wrong edge cycle order: {sorted(cycle_lists)}")
     else:
         require(status == 0, f"build exited {status}")
         require(not cycle, "unexpected edge cycle error")
@@ -206,6 +227,8 @@ elif name in edge_made:
         "innerCombineHold": "a",
         "handedOnAcrossKeys-chainCycle": "a",
         "handedOnAcrossKeys-storedFirst": "a",
+        "handedOnAcrossKeys-outerKey": "a",
+        "handedOnAcrossKeys-holderChain": "a",
         "handedOnAcrossKeys-joinFirst": "a",
         "handedOnAcrossKeys-zipHolder": "a",
         "handedOnAcrossKeys-secondHolder": "a",
@@ -249,6 +272,8 @@ elif name in edge_made:
         "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["D", "R"],
         "handedOnAcrossKeys-chainCycle": ["M"],
         "handedOnAcrossKeys-storedFirst": ["C"],
+        "handedOnAcrossKeys-outerKey": ["C"],
+        "handedOnAcrossKeys-holderChain": ["C"],
         "handedOnAcrossKeys-joinFirst": ["C"],
         "handedOnAcrossKeys-zipHolder": ["C"],
         "handedOnAcrossKeys-secondHolder": ["C"],
@@ -316,6 +341,8 @@ elif name in edge_made:
         "handedOnAcrossKeys-fetchesEndedKey": "k",
         "handedOnAcrossKeys-fetchesEndedChain": "k",
         "handedOnAcrossKeys-chainCycle": "k",
+        "handedOnAcrossKeys-outerKey": "k",
+        "handedOnAcrossKeys-holderChain": "k",
         "handedOnAcrossKeys-joinDuringCreation": "k",
         "handedOnAcrossKeys-joinDuringCreation-chain": "k",
         "handedOnAcrossKeys-joinDuringCreation-chainRevived": "k",
