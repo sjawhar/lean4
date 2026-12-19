@@ -2366,15 +2366,16 @@ def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
 
 /--
 Whether a module's closure is checked row by row (`UsageSidecar.flatClosureMismatch?`, the `closureFlat` rows) instead of
-composed from its direct imports' recorded closures (`closureHash`, `closureEdgesCurrent`): the module is a `module`
-file, or a direct import is one (its artifacts have an `.olean.server`). A non-`module` file loads at the private level,
-where every module it reaches loads with data and `importAll`, so its load order is its direct imports' load orders
-merged, which their recorded closures (`closureDigest`) give; a `module` file's own record is of its own level, which is
-not what an importer loads under it, and a `module` importer's import flags vary (design R5.7).
+composed from its direct imports' recorded closures (`closureHash`, `closureEdgesCurrent`): for a `module` file, when
+its closure holds a `module` file (its artifacts have an `.olean.server`), since its import flags vary; for a
+non-`module` file, when a direct import is a `module` file. A non-`module` file loads at the private level, where every
+module it reaches loads with data and `importAll`, so its load order is its direct imports' load orders merged, which
+their recorded closures (`closureDigest`) give; a `module` file's own record is of its own level, which is not what an
+importer loads under it (design R5.7). A closure without a `module` file composes in either case.
 -/
 def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) : Bool :=
-  presetup.isModule || presetup.directImports.any fun i =>
-    (importArts.find? i.module).any (·.oleanServer?.isSome)
+  if presetup.isModule then importArts.any fun _ arts => arts.oleanServer?.isSome
+  else presetup.directImports.any fun i => (importArts.find? i.module).any (·.oleanServer?.isSome)
 
 /--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
