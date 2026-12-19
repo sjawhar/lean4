@@ -186,7 +186,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.liveJoins.modify (· + 1)
       if let some owner := owner? then owner.edges.modify (res.keyEdge key :: ·)
       let j ← StoreReservations.onTable (ReservationTable.joinM (fun r => res.readEdges s r)
-        (fun r => StoreReservations.hasEnded s r) (fun r => StoreReservations.jobEnded s r)
+        (fun r => StoreReservations.claimEnded s r) (fun r => StoreReservations.jobEnded s r)
         (fun snap => StoreReservations.snapEnded snap) StoreReservations.snapId
         StoreReservations.snapTokens (fun j => StoreReservations.joinLife s j) (fun id => res.token id)
         target stack (owner?.map (·.id)) (scopeTask?.map (·.id)) scope.outlivesOwner)
