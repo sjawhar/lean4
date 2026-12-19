@@ -361,8 +361,10 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
 where
   /--
   Returns the section variables of the current scope that correspond to the leading parameters of
-  the declared type `type` of a typeless declaration: those with the same name, where anonymous
-  instance-implicit variables are matched in order.
+  the declared type `type` of a typeless declaration. A named variable corresponds by name. An
+  anonymous instance-implicit variable (`[C α]`) has a hygienic name, whose numbering counts every
+  such variable in scope rather than those the declaration includes, so it corresponds to the first
+  such variable whose type is the parameter's.
   -/
   typelessSectionVars (type : Expr) : TermElabM (Array Expr) := do
     let lctx ← getLCtx
@@ -373,13 +375,25 @@ where
     let mut result := #[]
     let mut type := type
     while true do
-      let .forallE n _ body _ := type | break
-      let some i := vars.findIdx? fun (n', _) =>
-          n' == n || (n'.hasMacroScopes && n.hasMacroScopes && n'.eraseMacroScopes == n.eraseMacroScopes)
-        | break
-      result := result.push vars[i]!.2.1
+      let .forallE n dom body _ := type | break
+      let mut found := none
+      if n.hasMacroScopes then
+        let candidates := (Array.range vars.size).filter fun j =>
+          let n' := vars[j]!.1
+          n'.hasMacroScopes && n'.eraseMacroScopes == n.eraseMacroScopes
+        for j in candidates do
+          if ← isDefEq (← inferType vars[j]!.2.1) dom then
+            found := some j
+            break
+        -- else the first one, whose type the caller reports as a mismatch
+        found := found <|> candidates[0]?
+      else
+        found := vars.findIdx? (·.1 == n)
+      let some i := found | break
+      let x := vars[i]!.2.1
+      result := result.push x
       vars := vars.eraseIdx! i
-      type := body
+      type := body.instantiate1 x
     return result
   /--
   Inserts binders for the implicit parameters of the declared type `type` of a typeless
