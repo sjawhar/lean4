@@ -117,7 +117,7 @@ work that waits on it. A join can outlive the run through the joined record's cu
 def throwJoinCycle (cycle : List BuildKey) : FetchM α :=
   error (buildCycleError cycle)
 
-def recordEdge (edge : StoreScope → StoreEdge) : FetchM Unit :=
+def recordEdge (edge : StoreScope → IO.Ref UInt8 → StoreEdge) : FetchM Unit :=
   .ofFn fun fetch pkg? stack store ctx log => do
     let res := ctx.storeReservations
     let some work := res.work? | return .ok () log
@@ -186,12 +186,15 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.liveJoins.modify (· + 1)
       if let some owner := owner? then owner.edges.modify (res.keyEdge key :: ·)
       let j ← StoreReservations.onTable (ReservationTable.joinM (fun r => res.readEdges s r)
-        (fun r => StoreReservations.hasEnded s r) (fun r => StoreReservations.jobEnded s r)
+        (fun r => StoreReservations.claimEnded s r) (fun r => StoreReservations.jobEnded s r)
         (fun snap => StoreReservations.snapEnded snap) StoreReservations.snapId
         StoreReservations.snapTokens (fun j => StoreReservations.joinLife s j) (fun id => res.token id)
         target stack (owner?.map (·.id)) (scopeTask?.map (·.id)) scope.outlivesOwner)
       match ← res.install j with
-      | .error cycle => return .cycle cycle
+      | .error cycle =>
+        -- The request gets the error and no longer waits, so its edge stops counting in this step.
+        if let some owner := owner? then owner.dropEdge (res.keyEdge key)
+        return .cycle cycle
       | .ok id =>
         if let some t := scopeTask? then t.joins.modify (id :: ·)
         modify fun s => {s with joinScopes := s.joinScopes.insert id scope}
@@ -214,7 +217,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | .error (pos, clog) => return .error ⟨log.size + pos.val⟩ (log ++ clog)
   | .reserved work promise =>
     let start := log.endPos
-    let result ← match ← (owner?.mapM (res.recordEdge · (res.keyEdge key))) with
+    let result ← match ← (owner?.mapM (res.recordEdge · (.key key res.scope))) with
       | some (some cycle) => run (throwJoinCycle cycle)
       | _ =>
         let ctx := {ctx with storeReservations := {res with work? := some work, scope := .creation}}
@@ -234,7 +237,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | .error e log =>
       res.state.atomically do
         work.creating.set false
-        StoreReservations.onTable (ReservationTable.failM key work.id)
+        res.install (← StoreReservations.onTable (ReservationTable.failM key work.id))
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
       res.leave work
       return .error e log
