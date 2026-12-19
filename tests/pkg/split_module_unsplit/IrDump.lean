@@ -12,7 +12,9 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
 * `view-private`: the compiler data that an `import all` importer sees;
 * `view-leanir`: the compiler data that a plain importer's `leanir` sees;
 * `sig-consts`: the number of private declarations whose constant the `.ir.sig` that `leanir` wrote
-  holds (`checked N`), and each of them whose IR it does not export (`leaked NAME`).
+  holds (`checked N`), and each of them whose IR it does not export (`leaked NAME`);
+* `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
+  `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -156,6 +158,7 @@ unsafe def dumpView (env : Environment) (irSide moduleSide : Array Source) (out 
 
 /-- Whether the `.ir.sig` at `f` is one that `leanir` wrote; `lean` writes a placeholder. -/
 unsafe def isRealSig (f : System.FilePath) : IO Bool := do
+  unless ← f.pathExists do return false
   let data ← readModuleDataParts #[f]
   return data[0]?.any (·.1.isModule)
 
@@ -169,7 +172,11 @@ unsafe def dumpOne (env : Environment) (kind pfx out : String) : IO Bool := do
   let ir : Array System.FilePath := #[file ".ir.sig", file ".ir"]
   let sig : Array System.FilePath := #[file ".ir.sig"]
   let olean : Array System.FilePath := #[file ".olean"]
-  let oleanPrivate : Array System.FilePath := #[file ".olean", file ".olean.server", file ".olean.private"]
+  -- a non-module file has the `.olean` alone, at every level, and no IR files
+  let isModule ← (file ".ir.sig").pathExists
+  let irSide (keep : Name → Bool) : Array Source := if isModule then #[(ir, 1, keep)] else #[]
+  let (oleanPrivate, privatePick) : Array System.FilePath × Nat :=
+    if isModule then (#[file ".olean", file ".olean.server", file ".olean.private"], 2) else (olean, 0)
   -- where `leanir` wrote the IR files, an importer that loads them takes the compiler's extensions
   -- from them
   let realSig ← isRealSig (file ".ir.sig")
@@ -178,20 +185,34 @@ unsafe def dumpOne (env : Environment) (kind pfx out : String) : IO Bool := do
     if realSig then #[(oleanParts, pick, (!listed.contains ·)), (irParts, irPick, listed.contains)]
     else #[(oleanParts, pick, all)]
   match kind with
-  | "ir-file" => dumpView env #[(ir, 1, irFile.contains)] #[] out
+  | "ir-file" => dumpView env (irSide irFile.contains) #[] out
   | "view-exported" =>
     -- a `meta import`, which loads the `.ir`
-    dumpView env (#[(ir, 1, irFile.contains)] ++
+    dumpView env (irSide irFile.contains ++
         if realSig then #[(sig, 0, (!irFile.contains ·))] else #[])
       (moduleData olean 0 sig 0) out
   | "view-private" =>
     -- an `import all`
-    dumpView env #[(ir, 1, all)] (moduleData oleanPrivate 2 ir 1) out
+    dumpView env (irSide all) (moduleData oleanPrivate privatePick ir 1) out
   | "view-leanir" =>
     -- a plain import in `leanir`, which reads the `.ir.sig`, or the `.olean` where `lean` wrote a
     -- placeholder `.ir.sig` (`oleanIRData?`)
     dumpView env (if realSig then #[(sig, 0, all)] else #[(olean, 0, all)])
       (moduleData olean 0 sig 0) out
+  | "axioms-exported" | "axioms-server" | "axioms-private" => do
+    -- the axiom entries (`exportedAxiomsExt`) of the `.olean` part at this level, one per line; a
+    -- non-module file has the `.olean` alone
+    let parts ← oleanPrivate.filterM (·.pathExists)
+    let pick := min (parts.size - 1) <| match kind with | "axioms-exported" => 0 | "axioms-server" => 1 | _ => 2
+    let data ← readModuleDataParts parts
+    let some (part, _) := data[pick]? | return false
+    let h ← IO.FS.Handle.mk out .write
+    -- the extension is private to its module, so its name is mangled
+    let some (_, es) := part.entries.find? (privateToUserName ·.1 == `Lean.exportedAxiomsExt) | return true
+    for e in es do
+      let (n, axs) : Name × Array Name := unsafeCast e
+      h.putStrLn s!"{n} ↦ {axs}"
+    return true
   | "sig-consts" => do
     -- the private declarations whose constant the `.ir.sig` that `leanir` wrote holds: each must be
     -- one whose IR it exports (`isDeclPublic`, or `meta`), which importers inline and so name

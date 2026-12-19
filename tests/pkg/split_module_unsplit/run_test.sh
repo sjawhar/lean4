@@ -45,7 +45,9 @@ build() {
 splitMods=$(cd twins/split_module && find SplitMod -name '*.lean' | sed 's|/|.|g; s|\.lean$||' | sort)
 copy split_module ../split_module split
 copy split_module ../split_module unsplit
-build split_module $splitMods
+# with the importers of `SplitMod.AxChoice` that must report its axioms as unsplit does (`AxUseC`, a
+# plain importer that does not load it, reports them as unknown in the split build only)
+build split_module $splitMods SplitMod.AxUseAll SplitMod.AxUsePlain
 copy split_module_pkgs ../split_module_pkgs split
 copy split_module_pkgs ../split_module_pkgs unsplit
 # the modules, not the executable: linking is `split_module_pkgs`'s own check, and a module whose
@@ -59,6 +61,8 @@ build splitChain Chain
 mods=$(cd work/split && find . -path '*/.lake/build/ir/*.c' | sort)
 # the data each kind of importer sees (`IrDump.lean`)
 kinds="ir-file view-exported view-private view-leanir"
+# the axiom entries (`exportedAxiomsExt`) of every `.olean` part
+axiomKinds="axioms-exported axioms-server axioms-private"
 : > work/jobs
 for c in $mods; do
   [ -f "work/unsplit/$c" ] || fail "$c: the unsplit build has no such C file"
@@ -70,12 +74,17 @@ for c in $mods; do
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
   done
   echo "sig-consts work/split/$lib $out.split.sig-consts" >> work/jobs
+  for k in $axiomKinds; do
+    echo "$k work/split/$lib $out.split.$k" >> work/jobs
+    echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
+  done
 done
 lean --run IrDump.lean work/jobs || fail "IrDump failed"
 
 failed=0
 compared=0
 sigChecked=0
+axiomsCompared=0
 for c in $mods; do
   compared=$((compared + 1))
   out="work/cmp/${c#./}"; out="${out%.c}"
@@ -90,10 +99,17 @@ for c in $mods; do
     echo "== $c: the .ir.sig holds private declarations outside the exported code"; failed=1
   fi
   sigChecked=$((sigChecked + $(sed -n 's/^checked //p' "$out.split.sig-consts")))
+  for k in $axiomKinds; do
+    python3 compare.py subset "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
+      { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
+    axiomsCompared=$((axiomsCompared + $(sed -n 's/^compared \([0-9]*\) axiom entries$/\1/p' "$out.$k.diff")))
+  done
 done
 echo "compared $compared modules; checked $sigChecked private declarations of .ir.sig files"
 # The leak check saw private declarations: `Dep.Helper`'s `.ir.sig` holds the helpers `wrapI` calls
 [ "$sigChecked" -gt 0 ] || fail "the .ir.sig leak check saw no private declaration"
+echo "compared $axiomsCompared axiom entries"
+[ "$axiomsCompared" -gt 0 ] || fail "the axiom entry check compared no entry"
 # An empty comparison is no pass: every twin's module must have been compared
 for f in $(cd twins && find . -name '*.lean'); do
   m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"

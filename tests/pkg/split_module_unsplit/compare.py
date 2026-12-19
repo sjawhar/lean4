@@ -3,6 +3,7 @@
 
 Usage: compare.py c SPLIT.c UNSPLIT.c
        compare.py data SPLIT.dump UNSPLIT.dump
+       compare.py subset SPLIT.axioms UNSPLIT.axioms
 
 Prints the differences after the normalisation below and exits 1 if there are any.
 
@@ -19,6 +20,11 @@ Normalisation of C files, which changes nothing a C compiler or linker sees:
 
 The data dumps (`IrDump.lean`) hold each extension's distinct entries, sorted, and are compared
 without normalisation.
+
+The axiom entries (`subset`) of the split build must each be the unsplit build's entry for that
+declaration: a split module stores no entry that it cannot know (a deferred theorem's in the public
+run, or one that depends on a deferred theorem it could not see), and importers compute those, but
+an entry it stores must not differ. Prints the number of entries compared on the last line.
 """
 import difflib
 import re
@@ -88,6 +94,13 @@ def main():
     mode, split_path, unsplit_path = sys.argv[1:4]
     split_text = open(split_path, errors='replace').read()
     unsplit_text = open(unsplit_path, errors='replace').read()
+    if mode == 'subset':
+        unsplit = set(unsplit_text.splitlines())
+        stored = [l for l in split_text.splitlines() if l]
+        diff = [f'stored by the split build, not by the unsplit build: {l}' for l in stored if l not in unsplit]
+        print('\n'.join(diff[:200]))
+        print(f'compared {len(stored)} axiom entries')
+        return 1 if diff else 0
     if mode == 'c':
         a, b = normalise_c(split_text), normalise_c(unsplit_text)
         diff = list(difflib.unified_diff('\n'.join(b).splitlines(), '\n'.join(a).splitlines(),

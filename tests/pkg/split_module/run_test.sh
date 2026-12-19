@@ -9,6 +9,10 @@ LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Use SplitMod.UseAll
 # Axiom reporting: a plain importer holds no proof of a deferred declaration, an `import all` one does,
 # and `Lean.collectAxioms` keeps naming what it cannot see.
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Axioms SplitMod.AxiomsAll SplitMod.AxiomsApi
+# An axiom entry that a split module's public file cannot know is not stored: a plain importer that
+# does not load the split module reports the axioms as unknown (`AxUseC`), and one that loads its
+# proofs, by `import all` or as a non-module file, reports them in full (`AxUseAll`, `AxUsePlain`)
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AxUseC SplitMod.AxUseAll SplitMod.AxUsePlain
 
 # A private deferred declaration proved by `sorry` stays visible downstream: `PrivAudit` checks it
 # with `collectAxioms` at the private level. The same build is the control for a scheduling fault: a
