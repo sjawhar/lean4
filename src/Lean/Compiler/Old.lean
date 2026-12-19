@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Environment
 import Init.Data.String.TakeDrop
+import Lean.OriginalConstKind
 
 public section
 
@@ -37,7 +38,12 @@ def getDeclNamesForCodeGen : Declaration → Array Name
 def checkIsDefinition (env : Environment) (n : Name) : Except String Unit := do
   let some info := env.findAsync? n
     | throw s!"Unknown declaration `{n}`"
-  unless info.kind matches .defn | .opaque do
+  -- A deferred definition of a split module is a placeholder axiom until the private file supplies
+  -- it, and is a definition for every importer and for the compiler
+  let isDefn := info.kind matches .defn | .opaque
+  let isDeferredDefn := info.kind matches .axiom
+  let isDeferredDefn := isDeferredDefn && (getOriginalConstKind? env n).any (· matches .defn | .opaque)
+  unless isDefn || isDeferredDefn do
     throw s!"Declaration `{n}` is not a definition"
 
 /--
