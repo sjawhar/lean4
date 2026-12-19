@@ -50,7 +50,7 @@ unsafe def evalExprCore (α) (value : Expr) (checkType : Expr → MetaM Unit)
       addAndCompile decl
       evalConst (checkMeta := checkMeta) α name
   -- and those that the compile reached through other declarations (instances, say)
-  retainResumedPostponedCompilation
+  retainPostponedCompilation
   return r
 
 unsafe def evalExpr' (α) (typeName : Name) (value : Expr) (safety := DefinitionSafety.safe)

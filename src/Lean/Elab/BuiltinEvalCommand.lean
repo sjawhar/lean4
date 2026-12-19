@@ -101,13 +101,12 @@ private def addAndCompileExprForEval (declName : Name) (value : Expr) (allowSorr
         Compiler.compiler.checkMeta.set opts false
       else
         Compiler.compiler.relaxedMetaCheck.set opts true) do
-  -- With declarations whose compilation is postponed, the compile runs here, as the evaluation waits
-  -- for it anyway, so that what it resumes is recorded in this run's `Core.State.resumedPostponed`;
-  -- an asynchronous compile keeps that to itself. Otherwise it stays asynchronous, which decides the
-  -- order of its messages.
-  let sync := (← hasPostponedCompilationRef.get) (← getEnv)
+  -- The compile of the action, which runs asynchronously, resumes the postponed declarations it
+  -- uses, which `withoutModifyingEnv` around it drops again; recorded here, they are compiled for
+  -- good after it (`retainPostponedCompilation`), also those of the action's formatting (`Repr`)
+  let consts := (← instantiateMVars value).getUsedConstants
+  modifyThe Core.State fun s => { s with retainPostponed := consts.foldl (·.insert ·) s.retainPostponed }
   withOptions (Compiler.compiler.postponeCompile.set · false) do
-  withOptions (fun opts => if sync then Elab.async.set opts false else opts) do
     Term.elabMutualDef #[] { header := "" } #[defView]
   assert! (← getEnv).contains declName
   unless allowSorry do
@@ -241,7 +240,7 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
     try
       -- Generate an action without executing it. We use `withoutModifyingEnv` to ensure
       -- we don't pollute the environment with auxiliary declarations.
-      let (act, resumed) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
+      let (act, retained) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
         withSaveInfoContext do -- save the environment post-elaboration (for matchers, let rec, etc.)
           let e ← elabTermForEval term expectedType?
           -- If there is an elaboration error, don't evaluate!
@@ -256,12 +255,11 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
             mkAct id (mkMessageData ·) e
           else
             mkAct Lean.MessageData.ofFormat (mkFormat ·) e
-          -- the postponed declarations the compile of the action resumed (`Core.State.resumedPostponed`)
-          return (act, (← getThe Core.State).resumedPostponed)
-      -- `withoutModifyingEnv` dropped the postponed declarations the compile of the action resumed,
-      -- also those of its formatting (`Repr`, `MonadEval`): compiled again here, they stay compiled for
-      -- the next evaluation
-      liftCoreM <| resumePostponedCompilation resumed.toArray
+          -- `Core.State` does not outlive `runTermElabM`
+          return (act, (← getThe Core.State).retainPostponed)
+      -- `withoutModifyingEnv` dropped the postponed declarations the compile of the action resumed:
+      -- compiled here, they stay compiled for the next evaluation
+      liftCoreM <| resumePostponedCompilation retained.toArray
       let res ← act.eval
       return Sum.inr (res, act.printVal)
     catch ex =>

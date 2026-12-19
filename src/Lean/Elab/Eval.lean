@@ -22,7 +22,7 @@ unsafe def evalTerm (α) (type : Expr) (value : Syntax) (safety := DefinitionSaf
     if (← logUnassignedUsingErrorInfos (← getMVars v)) then throwAbortTerm
     evalExpr α type v safety
   -- `withoutModifyingEnv` dropped the postponed declarations that the evaluation compiled for good
-  retainResumedPostponedCompilation
+  retainPostponedCompilation
   return r
 
 end Lean.Elab.Term

@@ -119,8 +119,8 @@ def resumeCompilation (declName : Name) (baseOpts : Options) : CoreM Unit := do
   let opts := compiler.postponeCompile.set opts false
   modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.declNames.foldl (·.erase) s)
   -- kept outside the environment, which a `withoutModifyingEnv` around this compile may drop
-  -- (`retainResumedPostponedCompilation`)
-  modify fun s => { s with resumedPostponed := decls.declNames.foldl (·.insert ·) s.resumedPostponed }
+  -- (`retainPostponedCompilation`)
+  modify fun s => { s with retainPostponed := decls.declNames.foldl (·.insert ·) s.retainPostponed }
   -- NOTE: we *must* throw away the current options as they could depend on the specific recursion
   -- we did to get here.
   withOptions (fun _ => opts) do
@@ -271,7 +271,6 @@ builtin_initialize
   resumePostponedCompilationRef.set fun declNames => do
     for declName in declNames do
       resumeCompilation (Compiler.getImplementedBy? (← getEnv) declName |>.getD declName) {}
-  hasPostponedCompilationRef.set fun env => !(postponedCompileDeclsExt.getState env).isEmpty
 
 builtin_initialize
   registerTraceClass `Compiler.init (inherited := true)

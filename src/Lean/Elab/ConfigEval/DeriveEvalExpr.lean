@@ -108,7 +108,7 @@ where
   let r ← tryCatch (withoutModifyingEnv <| Meta.evalExpr' α typeName e (safety := .partial)) fun ex =>
     throwError m!"Error evaluating{indentExpr e}\n\nException: {ex.toMessageData}"
   -- `withoutModifyingEnv` dropped the postponed declarations that the evaluation compiled for good
-  retainResumedPostponedCompilation
+  retainPostponedCompilation
   return r
 
 /-- Creates an `EvalExpr` instance that uses `Meta.evalExpr` to compile and evaluate the expression. -/

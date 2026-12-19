@@ -311,11 +311,12 @@ structure State where
   -/
   snapshotTasks : Array (Language.SnapshotTask Language.SnapshotTree) := #[]
   /--
-  The declarations whose postponed compilation (`compiler.postponeCompile`) a compile resumed in
-  this run. A `withoutModifyingEnv` around that compile drops their compilation with the
-  environment but keeps this set: `retainResumedPostponedCompilation` compiles them again for good.
+  The declarations an evaluation in this run needed compiled, whose compilation may be postponed
+  (`compiler.postponeCompile`): those a compile resumed, and those the definition of an `#eval`'s
+  action uses. A `withoutModifyingEnv` around that compile drops their compilation with the
+  environment but keeps this set: `retainPostponedCompilation` compiles them for good.
   -/
-  resumedPostponed : NameSet := {}
+  retainPostponed : NameSet := {}
   deriving Nonempty
 
 /--
@@ -1058,17 +1059,10 @@ def Exception.isRuntime (ex : Exception) : Bool :=
 Resumes the compilation of each declaration of `declNames` whose compilation this module postponed
 (`compiler.postponeCompile`), with its postponed dependencies; the compiler installs it. It is
 `Lean.Compiler.LCNF.resumeCompilation`, which the compile of a declaration runs for the postponed
-declarations it uses, and which records them in `Core.State.resumedPostponed`.
+declarations it uses, and which records them in `Core.State.retainPostponed`.
 -/
 builtin_initialize resumePostponedCompilationRef : IO.Ref (Array Name → CoreM Unit) ←
   IO.mkRef fun _ => pure ()
-
-/--
-Whether this module still has declarations whose compilation it postponed (`compiler.postponeCompile`)
-and did not resume; the compiler installs it.
--/
-builtin_initialize hasPostponedCompilationRef : IO.Ref (Environment → Bool) ←
-  IO.mkRef fun _ => false
 
 /--
 Compiles, for good, the declarations among `declNames` whose compilation this module postponed
@@ -1093,13 +1087,12 @@ def resumePostponedCompilation (declNames : Array Name) : CoreM Unit := do
         throw ex
 
 /--
-Compiles, for good, the declarations whose postponed compilation a compile resumed in this run
-(`Core.State.resumedPostponed`) and whose compilation is postponed again in the current
-environment, because a `withoutModifyingEnv` around that compile dropped it. Called after each
-`withoutModifyingEnv` around an evaluation.
+Compiles, for good, the declarations of `Core.State.retainPostponed` whose compilation is postponed
+in the current environment, also because a `withoutModifyingEnv` around an evaluation's compile
+dropped it. Called after each `withoutModifyingEnv` around an evaluation.
 -/
-def retainResumedPostponedCompilation : CoreM Unit := do
-  let names := (← get).resumedPostponed
+def retainPostponedCompilation : CoreM Unit := do
+  let names := (← get).retainPostponed
   unless names.isEmpty do
     resumePostponedCompilation names.toArray
 
