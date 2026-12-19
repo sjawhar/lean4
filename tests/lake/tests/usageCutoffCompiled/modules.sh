@@ -477,6 +477,26 @@ md_t29b_exposed_private_s0() {
 }
 md_t29b_exposed_private_s1() { md_t29b_m ''; }
 md_t29b_exposed_private_c_check() { md_decision N; md_failed N; }
+# A probe for T29: M's private digest of `d` and d's original kind and exported presence, before and after the option
+# goes (printed, never failing), to name the private-level row that changes in T29.
+md_t29_probe_s0() {
+  md_package T.M; md_t29_m $'set_option backward.privateInPublic true\n'
+  cat > ProbeP.lean <<'EOF'
+import T.M
+import Lean
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let d := mkPrivateNameCore `T.M `d
+  let p := (Lean.ModuleUsage.importedPrivate? env `T.M).bind fun t => (t.find? (·.1 == d)).map (·.2.hex)
+  logInfo m!"p: {p} kind: {repr (getOriginalConstKind? env d)} public: {(env.setExporting true).contains d}"
+EOF
+}
+md_t29_probe_s1() {
+  if [ -f .lake/build/lib/lean/T/M.olean ]; then "$LAKE" env lean ProbeP.lean > ../md_t29_probe.p0 2>&1 || true; fi
+  md_t29_m ''
+}
+md_t29_probe_c_check() { echo "state 0: $(cat ../md_t29_probe.p0)"; echo "state 1: $("$LAKE" env lean ProbeP.lean 2>&1)"; true; }
 
 ## T30: a private body reached by iteration over the imported constants, not by name
 
