@@ -29,6 +29,8 @@ def refImport (j : Json) : Except String UsageImport := do
       fun (n, d) => (n.name, d)
     own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
     providesDigest := ← j.getObjValAs? Digest "providesDigest"
+    imports := ← j.getObjValAs? Digest "imports"
+    table := ← j.getObjValAs? Digest "table"
     provides
     indirect
     providedIds := .mk fun _ => providedIds provides
@@ -40,7 +42,8 @@ def refImport (j : Json) : Except String UsageImport := do
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
     a.own.toList == b.own.toList && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests
+    a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests &&
+    a.imports == b.imports && a.table == b.table
 
 def sameResult : Except String UsageImport → Except String UsageImport → Bool
   | .ok a, .ok b => sameImport a b
@@ -140,13 +143,15 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
     ("extScopes", .arr (other.map fun n => .arr #[nameToJson n, nameToJson n, toJson d4])),
     ("headerDigest", toJson d4),
     ("importedClosures", .arr (mods.map fun m => .arr #[nameToJson m, toJson d2])),
+    ("imports", toJson d1),
     ("indirect", names (other.extract 0 10)),
     ("moduleDigest", toJson d3),
     ("own", .arr ownJ),
     ("ownTheorems", .arr (other.map fun n => .arr #[nameToJson n, toJson d2])),
     ("provides", .arr #[names (own.extract 0 30 ++ other.extract 10 12), names (own.extract 30 40)]),
     ("providesDigest", toJson d4),
-    ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n]))]
+    ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n])),
+    ("table", toJson d2)]
 
 /-- `fields` as an object, and as objects that each lack one or two of them. -/
 def withEachRemoved (fields : List (String × Json)) : Array Json := Id.run do
