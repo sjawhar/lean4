@@ -92,6 +92,25 @@ private def idxs (g : DeclNameGenerator) : List Nat :=
 def next (g : DeclNameGenerator) : DeclNameGenerator :=
   { g with idx := g.idx + 1 }
 
+-- Whether `n` conflicts with an existing name on the current branch. Conflicts ignore privacy.
+-- NOTE: We only check the current branch and rely on the documented invariant instead because we
+-- do not want to block here and because it would not solve the issue for completely separated
+-- threads of elaboration such as in Aesop's backtracking search.
+private def isConflict (env : Environment) (n : Name) : Bool :=
+  (env.setExporting false).containsOnBranch n ||
+  isPrivateName n && (env.setExporting false).containsOnBranch (privateToUserName n) ||
+  !isPrivateName n && (env.setExporting false).containsOnBranch (mkPrivateName env n)
+
+-- `n`, made private where the declaration it names will be: in a module, outside an exported context.
+private def withPrivacy (env : Environment) (n : Name) : Name :=
+  if env.header.isModule && !env.isExporting && !isPrivateName n then mkPrivateName env n else n
+
+-- `«infix»` without its macro scopes if `g.namePrefix` has some: `Name.append` does not allow
+-- macro scopes on both operands; as the result is unlikely to be referenced in a macro, the
+-- choice doesn't really matter.
+private def infixBase (g : DeclNameGenerator) («infix» : Name) : Name :=
+  g.namePrefix ++ (if g.namePrefix.hasMacroScopes && infix.hasMacroScopes then infix.eraseMacroScopes else «infix»)
+
 /--
 Creates a user-accessible unique name of the following structure:
 ```
@@ -102,28 +121,37 @@ branching elaboration steps, `mkChild` must be used (automatically done in `wrap
 -/
 partial def mkUniqueName (env : Environment) (g : DeclNameGenerator) («infix» : Name) :
     (Name × DeclNameGenerator) := Id.run do
-  -- `Name.append` does not allow macro scopes on both operands; as the result of this function is
-  -- unlikely to be referenced in a macro; the choice doesn't really matter.
-  let «infix» := if g.namePrefix.hasMacroScopes && infix.hasMacroScopes then infix.eraseMacroScopes else «infix»
-  let base := g.namePrefix ++ «infix»
+  let base := infixBase g «infix»
   let mut g := g
-  while isConflict (curr g base) do
+  while isConflict env (curr g base) do
     g := g.next
   return (curr g base, g)
 where
-  -- Check whether the name conflicts with an existing one. Conflicts ignore privacy.
-  -- NOTE: We only check the current branch and rely on the documented invariant instead because we
-  -- do not want to block here and because it would not solve the issue for completely separated
-  -- threads of elaboration such as in Aesop's backtracking search.
-  isConflict (n : Name) : Bool :=
-    (env.setExporting false).containsOnBranch n ||
-    isPrivateName n && (env.setExporting false).containsOnBranch (privateToUserName n) ||
-    !isPrivateName n && (env.setExporting false).containsOnBranch (mkPrivateName env n)
-  curr (g : DeclNameGenerator) (base : Name) : Name := Id.run do
-    let mut n := g.idxs.foldr (fun i n => n.appendIndexAfter i) base
-    if env.header.isModule && !env.isExporting && !isPrivateName n then
-      n := mkPrivateName env n
-    return n
+  curr (g : DeclNameGenerator) (base : Name) : Name :=
+    withPrivacy env (g.idxs.foldr (fun i n => n.appendIndexAfter i) base)
+
+/--
+Creates a user-accessible name from `hash`, a hash of the content of the declaration it will name,
+instead of from a counter as `mkUniqueName` does:
+```
+<name prefix>.<infix>_<hash>
+```
+so that creating other auxiliary declarations before it does not change it. `same` says whether an
+existing constant is the declaration itself: for the first candidate name whose constant on the
+current branch is `same`, the result is that name and `true`, and the caller reuses the constant.
+A candidate taken by another constant moves the name to `<...>_<hash>_<n>` for the least `n` whose
+name is free or `same`.
+-/
+partial def mkContentName (env : Environment) (g : DeclNameGenerator) («infix» : Name) (hash : UInt64)
+    (same : ConstantInfo → Bool) : Name × Bool :=
+  let base := (infixBase g «infix»).appendAfter s!"_{hash}"
+  go base 0
+where
+  go (base : Name) (i : Nat) : Name × Bool :=
+    let n := withPrivacy env (if i == 0 then base else base.appendIndexAfter i)
+    if !isConflict env n then (n, false)
+    else if ((env.setExporting false).find? n).any same then (n, true)
+    else go base (i + 1)
 
 def mkChild (g : DeclNameGenerator) : DeclNameGenerator × DeclNameGenerator :=
   ({ g with parentIdxs := g.idx :: g.parentIdxs, idx := 1 },
@@ -152,6 +180,16 @@ def mkAuxDeclName [Monad m] [MonadEnv m] [MonadDeclNameGenerator m] (kind : Name
   let (n, ngen) := ngen.mkUniqueName (← getEnv) («infix» := kind)
   setDeclNGen ngen
   return n
+
+/--
+Creates a name for an auxiliary declaration from `hash`, a hash of its content, so that creating other
+auxiliary declarations before it does not change it (`DeclNameGenerator.mkContentName`). Returns `true`
+with the name when a constant of that name on the current branch is the declaration already (`same`),
+and the caller then reuses that constant instead of adding it.
+-/
+def mkContentAuxDeclName [Monad m] [MonadEnv m] [MonadDeclNameGenerator m] (kind : Name) (hash : UInt64)
+    (same : ConstantInfo → Bool) : m (Name × Bool) :=
+  return (← getDeclNGen).mkContentName (← getEnv) kind hash same
 
 /--
 Adjusts the `namePrefix` of `getDeclNGen` to the given name and resets the nested counter.

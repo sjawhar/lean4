@@ -23,9 +23,6 @@ open Elab.Tactic.BVDecide
 The context for the `bv_decide` tactic.
 -/
 structure TacticContext where
-  exprDef : Name
-  certDef : Name
-  reflectionDef : Name
   solver : System.FilePath
   lratPath : System.FilePath
   config : BVDecideConfig
@@ -37,15 +34,9 @@ structure TacticContext where
 
 def TacticContext.new (lratPath : System.FilePath) (config : BVDecideConfig)
     (restrictedTypes : Option (Array Name) := none) : TermElabM TacticContext := do
-  let exprDef ← Lean.Elab.Term.mkAuxName `_expr_def
-  let certDef ← Lean.Elab.Term.mkAuxName `_cert_def
-  let reflectionDef ← Lean.Elab.Term.mkAuxName `_reflection_def
   let solver ← determineSolver
   trace[Meta.Tactic.sat] m!"Using SAT solver at '{solver}'"
   return {
-    exprDef,
-    certDef,
-    reflectionDef,
     solver,
     lratPath,
     config,
