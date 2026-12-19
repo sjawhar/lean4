@@ -582,10 +582,46 @@ md_t32_callback_module_s0() {
 }
 md_t32_callback_module_s1() { md_t32_module_l 2; }
 md_t32_callback_module_c_check() { md_decision N; md_failed N; }
+## T33, T34: an `import all` reader's observations of the exported view that find nothing, or ask only for presence
+
+# M declares the private `d`, first without `backward.privateInPublic`, so that `d` is absent from M's exported view, then
+# with it, so that `d` is present (the reverse of T29). N loads M with `import all` and `public import`.
+md_t33_m() { printf 'module\n%sprivate def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean; }
+# T33: N looks `d` up by name in the exported view (`find?` under `setExporting true`): a miss in state 0, a hit in
+# state 1, which changes N's message. The miss is an observation of the exported view (`foundE` with the absent digest).
+md_t33_absent_found_s0() {
+  md_package T.N; md_t33_m ''
+  cat > T/N.lean <<'EOF'
+module
+public import T.M
+import all T.M
+open Lean in
+run_meta logInfo m!"exported d: {((← getEnv).setExporting true |>.find? (mkPrivateNameCore `T.M `d)).isSome}"
+public def nz : Nat := 0
+EOF
+}
+md_t33_absent_found_s1() { md_t33_m $'set_option backward.privateInPublic true\n'; }
+md_t33_absent_found_c_check() { md_decision N; md_built N; }
+# T34: N asks only whether `d` is in the exported view (`contains` under `setExporting true`). M's private inventory is
+# the same in both states; its exported names are not.
+md_t34_exported_contains_s0() {
+  md_package T.N; md_t33_m ''
+  cat > T/N.lean <<'EOF'
+module
+public import T.M
+import all T.M
+open Lean in
+run_meta logInfo m!"exported d: {(← getEnv).setExporting true |>.contains (mkPrivateNameCore `T.M `d)}"
+public def nz : Nat := 0
+EOF
+}
+md_t34_exported_contains_s1() { md_t33_m $'set_option backward.privateInPublic true\n'; }
+md_t34_exported_contains_c_check() { md_decision N; md_built N; }
 
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
-  md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t1_public:cache"
+  md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
+  md_t34_exported_contains md_t1_public:cache"
