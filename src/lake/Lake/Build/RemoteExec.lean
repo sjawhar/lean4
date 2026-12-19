@@ -1267,6 +1267,9 @@ structure NativeBuildState where
   /-- The action that can make each module output again, by its local path and digest (`registerModuleBlobProducers`,
   `rerunLostBlob`). -/
   moduleBlobProducers : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) BlobReplay)
+  /-- The fetch that a job of the build runs of each held module output, by its local path and digest
+  (`claimHeldFetches`), resolved when that fetch ends. -/
+  heldFetches : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) (IO.Promise Unit))
   deriving TypeName
 
 /-- The native state of the job's own build (`BuildContext.nativeBuildState?`). A job of an earlier build keeps its
@@ -1278,9 +1281,36 @@ def nativeBuildState : JobM NativeBuildState := do
     if let some state := (← get).bind (·.get? NativeBuildState) then return state
     let state : NativeBuildState := {
       artifacts := ← Std.Mutex.new {}, promotions := ← Std.Mutex.new {}, lostBlobRuns := ← Std.Mutex.new {}
-      moduleBlobProducers := ← Std.Mutex.new {}}
+      moduleBlobProducers := ← Std.Mutex.new {}, heldFetches := ← Std.Mutex.new {}}
     set (some (Dynamic.mk state))
     return state
+
+/--
+Claims for this job the fetch of each held module output of `files` (its local path and digest) whose fetch no other
+job of the build runs (`NativeBuildState.heldFetches`). Returns the outputs claimed, which the caller must release with
+`releaseHeldFetches` however its fetch ends, and the ends of the other jobs' fetches of the rest.
+-/
+public def claimHeldFetches (files : Array (FilePath × RemoteExec.Digest)) :
+    JobM (Array (FilePath × RemoteExec.Digest) × Array (Task (Option Unit))) := do
+  (← nativeBuildState).heldFetches.atomically (m := BaseIO) do
+    let mut claimed := #[]
+    let mut others := #[]
+    for file in files do
+      if let some p := (← get)[file]? then
+        others := others.push p.result?
+      else
+        let p : IO.Promise Unit ← IO.Promise.new
+        modify (·.insert file p)
+        claimed := claimed.push file
+    return (claimed, others)
+
+/-- Ends this job's fetches of `files` (`claimHeldFetches`), so that the jobs that wait for them go on. -/
+public def releaseHeldFetches (files : Array (FilePath × RemoteExec.Digest)) : JobM Unit := do
+  (← nativeBuildState).heldFetches.atomically (m := BaseIO) do
+    for file in files do
+      if let some p := (← get)[file]? then
+        p.resolve ()
+        modify (·.erase file)
 
 /-- Registers a native artifact of this build (`NativeBuildState.artifacts`). -/
 public def registerNativeArtifact (a : NativeArtifact) : JobM Unit := do

@@ -1836,8 +1836,11 @@ def Module.saveFetchedOutputs (mod : Module)
 /-- The missing files of a selected record. The bridge installs the recorded bytes and executable bit;
 `saveFetchedOutputs` checks them. `lost?` is an answer that named lost blobs of them (`materializeHeldFiles?`). Without
 `rerunLost`, the fetch runs no producer of a lost blob again: a promotion holds its input's lock, under which it may
-wait for no other lock. -/
-def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
+wait for no other lock.
+
+With `rerunLost`, another job's fetch of a missing file with the same digest (`claimHeldFetches`) is waited for rather
+than run again; then whatever is still missing is fetched here, so that job's failure, if any, is not this one's. -/
+partial def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
     (descrs? : Option ModuleOutputDescrs := none) (arts? : Option ModuleOutputArtifacts := none)
     (replay? : Option (RemoteSession → BlobReplay) := none) (lost? : Option RemoteExec.Error := none)
     (rerunLost := true) : JobM Bool := do
@@ -1845,14 +1848,25 @@ def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (ex
   if needed.isEmpty then return true
   let some s ← remoteSession?
     | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
-  let files := needed.map fun (o, p, _) => (o.digest, p, o.executable)
-  let fetched ← if rerunLost then
-      materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost?
-    else
-      pure ((← materializeFiles s (← remoteEpoch) files) matches .ok _)
+  let (claimed, others) ← if rerunLost then claimHeldFetches (needed.map fun (o, p, _) => (p, o.digest))
+    else pure (needed.map fun (o, p, _) => (p, o.digest), #[])
+  let mine := needed.filter fun (o, p, _) => claimed.contains (p, o.digest)
+  let mut fetched := true
+  unless mine.isEmpty do
+    try
+      let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
+      fetched ← if rerunLost then
+          materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost?
+        else
+          pure ((← materializeFiles s (← remoteEpoch) files) matches .ok _)
+      if fetched then
+        unless (← mod.saveFetchedOutputs mine) do failure
+    finally
+      if rerunLost then releaseHeldFetches claimed
   unless fetched do return false
-  unless (← mod.saveFetchedOutputs needed) do failure
-  return true
+  if others.isEmpty then return true
+  for task in others do discard <| IO.wait task
+  mod.fetchRecordedOutputs? record exts descrs? arts? replay? (if mine.isEmpty then lost? else none) rerunLost
 
 def Module.fetchSelectedOutputs (mod : Module) (arts : ModuleOutputArtifacts) (exts : Array String) : JobM Unit := do
   let some record := arts.remote? | return

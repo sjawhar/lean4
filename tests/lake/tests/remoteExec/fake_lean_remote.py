@@ -93,6 +93,8 @@ Knobs, all through the environment:
                       CODE (UNAVAILABLE with `missing`, NOT_FOUND, INTERNAL) and writes none of its files
   FAKE_MATERIALIZE_FAIL_ONCE `1`: fail only the first match, across connections to this CAS
                       (the marker `<FAKE_CAS>.mfailed-<suffix>` records it, with `/` escaped as `%2F`)
+  FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS`: a `materialize` that names a path ending with SUFFIX waits MS
+                      milliseconds before it writes any file, as a slow download of that file
   FAKE_HASH_SHORT     `1`: drop the last stdout line from `LakeHash` answers, without changing the cache
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
@@ -583,6 +585,11 @@ def materialize(p):
                 raise Err(code, f"materializing {f['path']}: the build service no longer holds {f['digest']}",
                           [f["digest"]])
             raise Err(code, f"fake: a materialize of *{suffix} answers {code}")
+    delay = os.environ.get("FAKE_MATERIALIZE_DELAY_MS")
+    if delay:
+        suffix, ms = delay.rsplit(":", 1)
+        if any(f["path"].endswith(suffix) for f in p["files"]):
+            time.sleep(int(ms) / 1000)
     for f in p["files"]:
         check_gone()                    # no write into the workspace starts after end of input
         digest = f["digest"]
