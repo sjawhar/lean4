@@ -122,15 +122,11 @@ bits. -/
   s.shards[Shards.index n h]
 
 /--
-The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from `.olean` files
-(`Lake.UsageSidecar.kernelDisjoint`): those of `module` files, each keyed by the digest of the state it was read in, so
-that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent jobs share
-it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be copied
-whole.
+The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from toolchain modules' `.olean`
+files (`Lake.UsageSidecar.kernelDisjoint`). The checks of concurrent jobs share it, so its maps are persistent: an
+update copies only the nodes it changes, where a shared hash map would be copied whole.
 -/
 public structure KernelProviders where
-  /-- The kernel constants of each `module` file read, with the digest of the state it was read in. -/
-  modsys : Lean.PHashMap (Lean.Name × Lean.ModuleUsage.Digest) (Array UInt64) := {}
   /-- The kernel constants and direct imports of each toolchain module read, or `none` if its `.olean` could not be
   read. -/
   toolchain : Lean.PHashMap Lean.Name (Option (Array UInt64 × Array Lean.Name)) := {}
