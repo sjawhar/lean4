@@ -1,0 +1,96 @@
+# Builds the split-module fixtures split, as they are, and unsplit, with each split module replaced by
+# its twin (`twins/`), with the same toolchain, and compares what the split build's `leanir` wrote
+# with what unsplit `lean` wrote, for every module whose code both builds generate (`compare.py`
+# describes the normalisation):
+# - the entries every `.ir` holds (IR, initializers, package), with the unsplit `.ir`;
+# - the compiler data each kind of importer sees (`IrDump.lean`): one that `meta import`s the module
+#   (the `.olean`, and the `.ir.sig` that `leanir` wrote), one that `import all`s it (the
+#   `.olean.private` and the private-level data that `leanir` wrote into the `.ir`), and a plain
+#   importer's `leanir`;
+# - the C file.
+rm -rf work
+mkdir work
+here=$PWD
+# Private, empty Lake caches, with artifact-cache reads off: a build must not take outputs of the other
+export LAKE_ARTIFACT_CACHE=false
+# Local builds only (see tests/lake/tests/splitChain)
+export LAKE_REMOTE_EXEC=
+
+# copy FIXTURE SOURCE VARIANT: the fixture's sources in work/VARIANT/FIXTURE, with its twins in place of its
+# split modules for VARIANT `unsplit`
+copy() {
+  local dst="work/$3/$1"
+  mkdir -p "work/$3"
+  cp -r "$2" "$dst"
+  chmod -R u+w "$dst"
+  (cd "$dst" && rm -rf .lake lake-manifest.json produced.* work b.marker .lake-cache &&
+    find . -name lean-toolchain -delete && find . -path '*/.lake' -prune -exec rm -rf {} +)
+  if [ "$3" = unsplit ]; then
+    (cd "twins/$1" && find . -name '*.lean') | while read -r f; do
+      cp "twins/$1/$f" "$dst/$f"
+      rm "$dst/${f%.lean}.private.lean"
+    done
+  fi
+}
+
+# build FIXTURE TARGET...: builds the fixture's targets in both variants
+build() {
+  local fixture=$1; shift
+  for v in split unsplit; do
+    (cd "work/$v/$fixture" && LAKE_CACHE_DIR="$PWD/.lake-cache" SPLIT_MARKER="$PWD/b.marker" \
+      LEAN_ABORT_ON_PANIC=1 lake build "$@") || fail "building $fixture ($v) failed"
+  done
+}
+
+splitMods=$(cd twins/split_module && find SplitMod -name '*.lean' | sed 's|/|.|g; s|\.lean$||' | sort)
+copy split_module ../split_module split
+copy split_module ../split_module unsplit
+build split_module $splitMods
+copy split_module_pkgs ../split_module_pkgs split
+copy split_module_pkgs ../split_module_pkgs unsplit
+# the modules, not the executable: linking is `split_module_pkgs`'s own check, and a module whose
+# code would not link still has outputs to compare
+build split_module_pkgs Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Main
+copy splitChain ../../lake/tests/splitChain split
+copy splitChain ../../lake/tests/splitChain unsplit
+build splitChain Chain
+
+# The modules whose C files the split build wrote, and the dumps to compare
+mods=$(cd work/split && find . -path '*/.lake/build/ir/*.c' | sort)
+# the data each kind of importer sees (`IrDump.lean`)
+kinds="ir-file view-exported view-private view-leanir"
+: > work/jobs
+for c in $mods; do
+  [ -f "work/unsplit/$c" ] || fail "$c: the unsplit build has no such C file"
+  # the build outputs of the module: .lake/build/ir/M.c -> .lake/build/lib/lean/M
+  lib="${c%.c}"; lib="${lib/\/.lake\/build\/ir\//\/.lake\/build\/lib\/lean\/}"
+  out="work/cmp/${c#./}"; out="${out%.c}"; mkdir -p "$(dirname "$out")"
+  for k in $kinds; do
+    echo "$k work/split/$lib $out.split.$k" >> work/jobs
+    echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
+  done
+done
+lean --run IrDump.lean work/jobs || fail "IrDump failed"
+
+failed=0
+compared=0
+for c in $mods; do
+  compared=$((compared + 1))
+  out="work/cmp/${c#./}"; out="${out%.c}"
+  python3 compare.py c "work/split/$c" "work/unsplit/$c" > "$out.c.diff" ||
+    { echo "== $c: C differs"; cat "$out.c.diff"; failed=1; }
+  for k in $kinds; do
+    python3 compare.py data "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
+      { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
+  done
+done
+echo "compared $compared modules"
+# An empty comparison is no pass: every twin's module must have been compared
+for f in $(cd twins && find . -name '*.lean'); do
+  m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"
+  case $fx in split_module_pkgs) [ "${rest#dep/}" != "$rest" ] && rest="dep/.lake/build/ir/${rest#dep/}" || rest=".lake/build/ir/$rest";;
+    *) rest=".lake/build/ir/$rest";; esac
+  [ -f "work/cmp/$fx/${rest%.lean}.c.diff" ] || fail "$m was not compared"
+done
+[ "$failed" -eq 0 ] || fail "the split build's outputs differ from the unsplit build's"
+rm -rf work
