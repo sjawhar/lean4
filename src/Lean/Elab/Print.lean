@@ -291,11 +291,15 @@ private def printIdSig (id : Syntax) : CommandElabM Unit := do
     printIdSig id
 
 private def printAxiomsOf (constName : Name) : CommandElabM Unit := do
-  let axioms ← collectAxioms constName
-  if axioms.isEmpty then
+  let (axioms, pending) ← collectAxiomsAndPending constName
+  if axioms.isEmpty && pending.isEmpty then
     logInfo m!"'{constName}' does not depend on any axioms"
-  else
+  unless axioms.isEmpty do
     logInfo m!"'{constName}' depends on axioms: {axioms.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
+  unless pending.isEmpty do
+    logInfo m!"'{constName}' depends on declarations of split modules whose proofs are not loaded, \
+      so what they depend on is unknown here; `import all` their modules to see it: \
+      {pending.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
 
 @[builtin_command_elab «printAxioms»] def elabPrintAxioms : CommandElab
   | `(#print%$tk axioms $id) => withRef tk do
