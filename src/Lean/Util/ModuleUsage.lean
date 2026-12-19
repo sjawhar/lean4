@@ -26,7 +26,6 @@ import all Lean.Environment  -- for the raw readers of the usage writer's bookke
 import all Lean.ConstTrie  -- for `SealedData.get`, which reads the imported module data unrecorded
 import Lean.Compiler.LCNF.Specialize
 import Lean.Elab.InfoTree.Util
-import Lean.Util.CollectAxioms
 import Lean.Util.Profile
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
@@ -38,14 +37,19 @@ Usage data for Lake's usage cutoff: meaning digests of a module's declarations (
 when Lean runs with `--usage`), and the `.usage` sidecar recording, per imported module, the digests of
 the declarations the module used, from which Lake decides whether the module must be compiled again.
 
-A digest covers a declaration's kernel data, the axioms its module exports for it (`storedExportedAxioms?`, from which
-importers compute their own) and its compiled interface (`compiledEnc`), Merkle-closed over the declarations these
-refer to. Compiler-only names (`f._redArg`, `g._at_.h.spec_0`, ...) fold into an owner, a kernel constant of the same
-module (`ownerOf`), whose digest covers them.
+A digest covers a declaration's kernel data and its compiled interface (`compiledEnc`), Merkle-closed over the
+declarations these refer to. Compiler-only names (`f._redArg`, `g._at_.h.spec_0`, ...) fold into an owner, a kernel
+constant of the same module (`ownerOf`), whose digest covers them.
 
 Code run during compilation also records imported kernel and extension reads. Extension digests
 are separate from declaration and closure digests: an unread docstring or attribute does not
-invalidate a module. Public state callbacks and deferred values remain recorded during output.
+invalidate a module. Public state callbacks and deferred values remain recorded during output. No `.olean` records
+the axioms of its declarations: `collectAxioms` (`#print axioms`, `#eval`'s `sorry` check) walks the bodies of the
+imported declarations it reaches in this process, each found by name and so recorded with the declaration's digests,
+which cover its body. The axioms of the imported bodies a `module` has not loaded, which `#print axioms` collects
+through `lake collect-axioms` in another process (`CollectAxioms.OnUnresolved.interactive`), are no read of this
+compile: that answer is for display only, and a kept module's replayed message is the answer of its last compile, not
+a new audit.
 
 Exact, non-Merkle digests (`ownTheorems`) of each theorem's kernel data, with proof binders and metadata, and of each
 declaration's entries in the own tables but its compiled code (`compiledCodeTables`), which public readers return whole
@@ -67,7 +71,7 @@ private def registerDigestedTables (names : @& Array Name) : BaseIO Unit := pure
 /-- Installs only the existing own-digest inventory for precise extension lookups. -/
 def prepareReadRecording : BaseIO Unit :=
   unless Internal.isStage0 () do
-    registerDigestedTables (digestedOwnTables.toArray ++ #[`Lean.exportedAxiomsExt])
+    registerDigestedTables digestedOwnTables.toArray
 
 /-- Everything of `c`'s kernel data except its own name and the meaning of the constants it refers to; its mutual
 block (`all`), which the import compares between two copies of a theorem (`subsumesInfo`), tags `c` instead of naming
@@ -365,20 +369,19 @@ def ownConsts (env : Environment) (recorded : NameMap DeclConsts := {}) :
 to fold into, with every compiler-only name folded into it. -/
 structure Node where
   name : Name
-  /-- The node's kernel data and exported axioms, and the compiled interfaces of its name and its folded names
-  (sorted, each named), with the module's package, which every native symbol of the module carries. -/
+  /-- The node's kernel data, and the compiled interfaces of its name and its folded names (sorted, each named), with
+  the module's package, which every native symbol of the module carries. -/
   localDigest : Digest
   /-- The nodes the node refers to (kernel references and compiled mentions, each mapped to its node), sorted,
   without the node itself. -/
   refs : Array Name
   deriving Inhabited
 
-/-- The current module's nodes, from its kernel constants (`consts`) and the axioms `storeExportedAxioms` stored for
-them. Private: the nodes' references map caller-given names to the owners in their modules' digests. -/
+/-- The current module's nodes, from its kernel constants (`consts`). Private: the nodes' references map caller-given
+names to the owners in their modules' digests. -/
 private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name)) : Array Node := Id.run do
   let s := state env
   let lc := LocalCompiled.ofEnv env
-  let axioms := (storedExportedAxioms? env).getD #[]
   let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
     consts.foldl (fun m (n, ci, rs) => m.insert n (ci, rs)) {}
   let mut folded : Std.HashMap Name (Array Name) := {}
@@ -396,9 +399,7 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
   let names := consts.map (·.1) ++ (folded.toArray.filterMap fun (n, _) => if kernel.contains n then none else some n)
   return names.map fun n => Id.run do
     let k? := kernel[n]?
-    let axs? := (axioms.binSearch (n, #[]) (Name.quickLt ·.1 ·.1)).map (·.2)
     let e := ({} : Enc).opt pkg Enc.str |>.opt k? (fun e (ci, _) => e.digest (localHash ci))
-      |>.opt axs? (·.array · Enc.name)
     let mut c : CEnc := { e }
     c := compiledEnc env lc n c
     let fs := (folded.getD n #[]).filter (· != n) |>.qsort Name.quickLt
