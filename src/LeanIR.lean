@@ -14,7 +14,6 @@ import Lean.Compiler.IR.CompilerM
 import Lean.Compiler.ClosedTermCache
 import Lean.Compiler.LCNF.SimpleGroundExpr
 import Lean.Compiler.InitAttr
-import Lean.Compiler.ExportAttr
 import Lean.Compiler.ModPkgExt
 
 import all Lean.Compiler.CSimpAttr
@@ -140,16 +139,6 @@ public def main (args : List String) : IO UInt32 := do
         | none => env
       (env, names.insert d.name)
     | .closedTerm e n => (cacheClosedTermName env e n, names)
-    | .extSig sig module? pkg? _ =>
-      let env := extraImpureSigsExt.modifyState env (·.insert sig.name sig)
-      -- the native symbol's package prefix, where `env` cannot name the declaration's module
-      let env := if module?.isSome then
-        let base := match sig.name with
-          | .str f "_boxed" => f
-          | f => f
-        extraDeclPackagesExt.modifyState env (·.insert sig.name pkg? |>.insert base pkg?)
-      else env
-      (env, names)
   -- and its LCNF base and mono code, which compiling the other declarations reads as local
   let env := (baseExt.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
     (fun env d => if elabNames.contains d.name then saveBaseDeclCore env d else env) env
@@ -230,13 +219,6 @@ public def main (args : List String) : IO UInt32 := do
   saveModuleDataParts (env.mainModule ++ `ir) #[
     (irSigFile, ← mkIRSigData env),
     (irFile, ← mkIRData env)]
-
-  -- The `@[export]` names of other modules' declarations that `env` knows only by their code
-  -- (`elabCodegenExt`), for the C file only: `getParam?` reads a declaration of no known module from
-  -- the local state
-  for e in elabEntries do
-    if let .extSig sig _ _ (some n) := e then
-      env := exportAttr.ext.addEntry env (unbox sig.name, n)
 
   let .ok out ← IO.FS.Handle.mk c .write |>.toBaseIO
     | IO.eprintln s!"failed to create '{c}'"

@@ -597,12 +597,6 @@ def globals : List (Name × GlobalClass × String) := [
     the compiles of a postponing module fill it, and `leanir` reads it to emit the code in declaration order."),
   (`Lean.Compiler.LCNF.impureExt, .moduleLocal,
     "`registerEnvExtension (mkInitial := pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean:109-110)."),
-  (`Lean.Compiler.LCNF.extraImpureSigsExt, .moduleLocal,
-    "`registerEnvExtension (pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, empty in every new \
-    environment; only `leanir`'s `main` fills it, from the module's own `elabCodegenExt` entries."),
-  (`Lean.extraDeclPackagesExt, .moduleLocal,
-    "`registerEnvExtension (pure {})` (src/Lean/Compiler/ModPkgExt.lean): non-persistent, empty in every new \
-    environment; only `leanir`'s `main` fills it, from the module's own `elabCodegenExt` entries."),
   (`Lean.closedTermCacheExt, .moduleLocal,
     "`registerEnvExtension (pure {})` (src/Lean/Compiler/ClosedTermCache.lean:22-23)."),
   (`Lean.Compiler.LCNF.publicDeclsExt, .moduleLocal,

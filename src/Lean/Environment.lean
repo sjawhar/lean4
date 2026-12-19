@@ -2441,6 +2441,10 @@ set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_ir_export_entries"]
 private opaque exportIREntries (env : Environment) : Array (Name × Array EnvExtensionEntry)
 
+/-- The names of the extensions whose entries `exportIREntries` writes: those every `.ir` holds. -/
+@[extern "lean_ir_file_ext_names"]
+opaque irFileExtNames : Unit → Array Name
+
 private def mkIRData (env : Environment) : ModuleData :=
   -- TODO: should we use a more specific/efficient data format for IR?
   { env.header with
@@ -2634,13 +2638,35 @@ private structure ImportedModule extends EffectiveImport where
   /-- If true, IR is loaded transitively. -/
   needsIRTrans : Bool
 
+/--
+The data of the `.ir` of a module as an importer sees it, which is what the module unsplit gives it at
+its import level. Under `import all`, all of it: `leanir` writes the module's private-level compiler
+data into it, as unsplit `lean` writes that data into the `.olean.private`. Otherwise only the entries
+an unsplit `.ir` holds (IR, initializers, package; `irFileExtNames`), plus, where the module's
+`.olean` data is loaded, its other compiler data at the exported level from the `.ir.sig` that `leanir`
+wrote, as unsplit `lean` writes that data into the `.olean`. Without the `.olean` data (an import that
+only `meta` imports reach), the three entries alone, as an unsplit importer sees.
+-/
+private def ImportedModule.irFileView? (self : ImportedModule) : Option ModuleData :=
+  self.irParts.back?.map fun (ir, _) =>
+    if self.importAll then ir else
+    let names := irFileExtNames ()
+    -- a `.ir.sig` that `leanir` wrote; `lean` writes a placeholder (see `writeModule`)
+    let exported := match self.irParts[0]? with
+      | some (sig, _) =>
+        if self.hasData && self.irParts.size > 1 && sig.isModule then
+          sig.entries.filter (!names.contains ·.1)
+        else #[]
+      | none => #[]
+    { ir with entries := ir.entries.filter (names.contains ·.1) ++ exported }
+
 /-- The main module data that will eventually be used to construct the publicly accessible constants. -/
 private def ImportedModule.publicModule? (self : ImportedModule) : Option ModuleData := do
   if self.hasData then
     self.parts[0]?.map (·.1)
   else
     -- (should not have any constants)
-    self.irParts.back?.map (·.1)
+    self.irFileView?
 
 private def ImportedModule.getData? (self : ImportedModule) (level : OLeanLevel) : Option ModuleData := do
   -- Without the module system, we only have the exported level.
@@ -2652,7 +2678,7 @@ private def ImportedModule.mainModule? (self : ImportedModule) : Option ModuleDa
   if self.hasData then
     self.getData? (if self.importAll then .private else .exported)
   else
-    self.irParts.back?.map (·.1)
+    self.irFileView?
 
 /-- The module data that should be used for server purposes. -/
 private def ImportedModule.serverData? (self : ImportedModule) (level : OLeanLevel) :
@@ -2671,14 +2697,14 @@ private def ImportedModule.oleanIRData? (self : ImportedModule) : Option ModuleD
 
 /--
 The module data that should be used for accessing IR for interpretation (lean) or compilation
-(leanir; loadIRSig = true). -/
+(leanir; loadIRSig = true): the `.ir` as `irFileView?` gives it, except that `leanir` reads a module
+that it does not `import all` by its `.ir.sig`. -/
 private def ImportedModule.irData? (self : ImportedModule) (loadIRSig : Bool := false) : Option ModuleData :=
   if self.irParts.isEmpty || !self.mainModule?.any (·.isModule) then
     self.oleanIRData?
   else
-    -- leanir: for `import all` modules, use `.ir`; otherwise prefer `.ir.sig`
     if !loadIRSig || self.importAll then
-      self.irParts.back?.map (·.1)
+      self.irFileView?
     else
       match self.irParts[0]? with
       -- A module whose code was generated during its elaboration has only a placeholder `.ir.sig`

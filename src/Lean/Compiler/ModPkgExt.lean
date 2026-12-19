@@ -53,14 +53,6 @@ public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleI
   modPkgExt.setState env pkg?
 
 /--
-Packages of other modules' declarations that the environment knows only by their code, such as
-non-public declarations of a {lit}`meta import` that code generated during elaboration calls;
-{lit}`leanir` fills it ({lit}`Lean.Compiler.LCNF.elabCodegenExt`).
--/
-public builtin_initialize extraDeclPackagesExt : EnvExtension (NameMap (Option PkgId)) ←
-  registerEnvExtension (pure {}) (asyncMode := .sync)
-
-/--
 Returns the standard base of the native symbol for the compiled constant {lean}`declName`.
 
 For many constants, this is the full symbol. However, initializers have an additional prefix
@@ -72,5 +64,5 @@ For many constants, this is the full symbol. However, initializers have an addit
 public def getSymbolStem (env : Environment) (declName : Name) : String :=
   let pkg? := match env.getModuleIdxFor? declName with
     | some idx => env.getModulePackageByIdx? idx
-    | none => (extraDeclPackagesExt.getState env).find? declName |>.getD env.getModulePackage?
+    | none => env.getModulePackage?
   declName.mangle (mkPackageSymbolPrefix pkg?)

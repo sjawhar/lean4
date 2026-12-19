@@ -18,8 +18,6 @@ import Lean.Util.UsedByChecks
 import Lean.OriginalConstKind
 import Lean.Compiler.ClosedTermCache
 public import Lean.Compiler.LCNF.SimpleGroundExpr
-public import Lean.Compiler.ModPkgExt
-import Lean.Compiler.ExportAttr
 public import Lean.Compiler.IR.Basic
 public import Lean.Compiler.LCNF.CompilerM
 
@@ -133,33 +131,7 @@ inductive ElabCodegenEntry where
       (ground? : Option SimpleGroundExpr) (slot : Nat)
   /-- A closed term the compiler extracted (`cacheClosedTermName`). -/
   | closedTerm (e : Expr) (declName : Name)
-  /-- The signature of another module's declaration that this code calls, with what naming its native
-  symbol needs where `leanir` does not know the declaration: its module and that module's package, and
-  its `@[export]` name. `lean` loads the `.ir` of a module whose code `leanir` generated, which holds
-  the module's private compiler data, where it reaches the module by a `meta import`, so this code may
-  inline that module's code and call its non-public declarations, which the `.ir.sig` that `leanir`
-  loads lacks. (`leanir` knows each module's `@[extern]` declarations, `extraConstNames`.) -/
-  | extSig (sig : Signature .impure) (module? : Option Name) (pkg? : Option PkgId)
-      (exportName? : Option Name)
   deriving Inhabited
-
-/-- The names of the declarations that `decl`'s code calls. -/
-private def impureCallees (decl : Decl .impure) : Array Name :=
-  let go : StateM (Array Name) Unit := decl.value.forCodeM (·.forM fun c => do
-    if let .let d _ := c then
-      match d.value with
-      | .const n .. | .fap n .. | .pap n .. => modify (·.push n)
-      | _ => pure ())
-  (Id.run (go.run #[])).2
-
-/--
-`attr`'s parameter of `declName` of the imported module `modIdx` as the compiler saw it: from the
-module's `.ir` where it is loaded, which holds the module's private entries, else from its `.olean`.
--/
-private def getImportedParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment)
-    (modIdx : ModuleIdx) (declName : Name) : Option α :=
-  ((attr.ext.getModuleIREntries env modIdx).binSearch (declName, default)
-    (fun a b => Name.quickLt a.1 b.1)).map (·.2) <|> attr.getParam? env declName
 
 /--
 The code that a module whose code generation it postponed (`IR.postponedCodegenExt`) generated during
@@ -179,7 +151,6 @@ builtin_initialize elabCodegenExt : PersistentEnvExtension ElabCodegenEntry Unit
       let impure := impureExt.getState env
       let mut entries : Array ElabCodegenEntry := #[]
       let mut seen : NameSet := {}
-      let mut callees : Array Name := #[]
       for n in (declOrderExt.getState env).1.reverse do
         if seen.contains n then continue
         seen := seen.insert n
@@ -187,18 +158,6 @@ builtin_initialize elabCodegenExt : PersistentEnvExtension ElabCodegenEntry Unit
         let transparent := #[Phase.base, .mono, .impure].filter (isDeclTransparent env · n)
         entries := entries.push (.decl d (isDeclPublic env n) transparent (getSimpleGroundExpr env n)
           ((getDeclSlot? env n).getD 0))
-        callees := callees ++ impureCallees d
-      for c in callees do
-        if seen.contains c then continue
-        seen := seen.insert c
-        if let some sig := getSigCore? env impureSigExt c then
-          let base := match c with
-            | .str n "_boxed" => n
-            | n => n
-          let modIdx? := env.getModuleIdxFor? base
-          entries := entries.push (.extSig sig (modIdx?.bind (env.header.moduleNames[·]?))
-            (modIdx?.bind env.getModulePackageByIdx?)
-            (modIdx?.bind (getImportedParam? exportAttr env · base)))
       let closed := closedTermCacheExt.getState env
       for e in closed.revExprs.reverse do
         if let some n := closed.map.find? e then
