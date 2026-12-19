@@ -1806,6 +1806,14 @@ def specProvidersIn (lookups : Array ModuleUsage.Digest) (importArts : NameMap I
     modules := modules.push (m, keys)
   return some (ModuleUsage.specProviders lookups modules)
 
+/-- The workspace modules a compile loaded with data, from its `closureFlat` rows, for a closure that holds a `module`
+file (`none` for a record without rows): a workspace module of Lake's closure without a row was not loaded at all
+(design R5.4), and one with a row without `hasData` was loaded for its IR only and is pinned whole
+(`UsageSidecar.pins`). -/
+def UsageSidecar.loadedWithData? (usage : UsageSidecar) : Option NameSet :=
+  if usage.closureFlat.isEmpty then none else
+  some <| usage.closureFlat.foldl (init := {}) fun s r => if r.hasData then s.insert r.module else s
+
 /--
 Whether every key the module looked up in the specialization cache (`UsageSidecar.specLookups`) has the same
 providers in its closure as when Lean compiled it: the closure's workspace modules that map the key, each with the
@@ -1813,14 +1821,19 @@ specialization it maps the key to, digested by the function Lean used (`Lean.Mod
 module's keys come from its binding at the level the module loads it at (`boundKeyed`, `importUsage?`), which binds
 them to the module's current outputs in this check's `hashes`. An import that starts providing a key the module
 missed, stops providing one it hit, or maps it elsewhere changes which specialization a fresh compile uses, so the
-module rebuilds. A toolchain module's keys are pinned by the Lean githash.
+module rebuilds. A toolchain module's keys are pinned by the Lean githash. For a closure that holds a `module` file
+(`flat`) with rows, only the modules the compile loaded with data provide keys: Lean found no specialization-cache
+entries in one it loaded for its IR only, or did not load.
 -/
 def UsageSidecar.specProvidersUnchanged (usage : UsageSidecar) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) : JobM Bool := do
+    (importArts : NameMap ImportArtifacts) (flat : Bool := false) : JobM Bool := do
   if usage.specLookups.isEmpty then return true
   let (view, bound) ← boundKeyed hashes importArts
+  let loaded? := if flat then usage.loadedWithData? else none
   let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
   for e in view.entries do
+    if let some loaded := loaded? then
+      unless loaded.contains e.name do continue
     let some (_, imp) ← bound.usage? hashes importArts e | return false
     modules := modules.push (e.name, imp.specKeys)
   return ModuleUsage.specProviders (usage.specLookups.map (·.1)) modules == usage.specLookups
@@ -1914,14 +1927,6 @@ def untrustedClosureModules (hashes : ContentHashes) (importArts : NameMap Impor
     unless e.findable do continue
     if (← bound.usage? hashes importArts e).isNone then out := out.push e.name
   return out
-
-/-- The workspace modules a compile loaded with data, from its `closureFlat` rows, for a closure that holds a `module`
-file (`none` for a record without rows): a workspace module of Lake's closure without a row was not loaded at all
-(design R5.4), and one with a row without `hasData` was loaded for its IR only and is pinned whole
-(`UsageSidecar.pins`). -/
-def UsageSidecar.loadedWithData? (usage : UsageSidecar) : Option NameSet :=
-  if usage.closureFlat.isEmpty then none else
-  some <| usage.closureFlat.foldl (init := {}) fun s r => if r.hasData then s.insert r.module else s
 
 /-- The first module of `untrustedClosureModules` whose records the compile read: for a closure that holds a `module`
 file (`flat`) with rows, one it loaded with data (`UsageSidecar.loadedWithData?`); otherwise any. -/
@@ -2308,11 +2313,15 @@ winner or a winner that changed kinds fails the check. A non-winner may still pr
 alone if the compile depended on its copy (`used` lists the name under it, as `moduleUsed` lists each kernel
 declarer, and `Module.usageVerdict` checks that copy's digest): the module provided the name then as a kernel
 constant, possibly also as a compiled name, and keeping or dropping a non-winner's provider cannot change the winner.
-A toolchain module's provides are pinned by the Lean githash.
+A toolchain module's provides are pinned by the Lean githash. For a closure that holds a `module` file (`flat`) with
+rows, only the modules the compile loaded with data are asked: one it loaded for its IR only is pinned whole
+(`UsageSidecar.pins`), so its provides are unchanged, and one it did not load provides no name to its resolver.
 -/
 def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreSetup)
-    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
+    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts)
+    (flat : Bool := false) : JobM Bool := do
   let (view, bound) ← boundKeyed hashes importArts
+  let loaded? := if flat then usage.loadedWithData? else none
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
   -- `digested` is in `Name.quickLt` order, as the closure is: one walk of it
@@ -2321,6 +2330,8 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
   for e in view.entries do
     unless e.findable do continue
     let m := e.name
+    if let some loaded := loaded? then
+      unless loaded.contains m do continue
     while h : i < ds.size do
       if Name.quickLt ds[i].1 m then i := i + 1 else break
     let some (_, recorded) := ds[i]?.filter (·.1 == m) | return false
@@ -2549,7 +2560,7 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   else
     unless (← closureEdgesCurrent hashes importArts) do
       return .compile "an import's closure changed after a module of its closure was compiled"
-  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts) do
+  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts key.flat) do
     return .compile "a name it looked up, used or referred to may now resolve to another module"
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   let ws ← getWorkspace
@@ -2678,7 +2689,7 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       | return .compile s!"{m}, whose exported names it saw, has no current exported view"
     unless imp.providesDigest == recorded do
       return .compile s!"the exported names of {m}, which it loaded with import all, changed"
-  unless (← usage.specProvidersUnchanged hashes importArts) do
+  unless (← usage.specProvidersUnchanged hashes importArts key.flat) do
     return .compile "a specialization-cache key it looked up has other providers"
   if let some m := usage.untrustedRead? key.flat (← untrustedClosureModules hashes importArts) then
     return .compile s!"{m}, of its closure, has no usage key that binds its records to its .olean"
