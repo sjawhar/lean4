@@ -13,3 +13,14 @@ def wrapE (n : Nat) : Nat := helperE n
 def wrapL (n : Nat) : Nat := log2D n
 
 def wrapI (n : Nat) : Nat := log2D (helperE n)
+
+private inductive Two where
+  | a
+  | b
+
+@[noinline] private def two (n : Nat) : Two := if n % 2 == 0 then .a else .b
+
+def pickD (n : Nat) : Nat :=
+  match two n with
+  | .a => 1
+  | .b => 2

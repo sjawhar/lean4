@@ -2,7 +2,9 @@
 # file defines the helpers: `Client.Use` sees only `dep`'s exported code and calls its wrappers,
 # `Client.UseAll` (`import all`) inlines them and calls the helpers, which `leanir` names as `dep`'s C
 # file defines them, and `Client.InitOrder` has initializers that native initialization must run in
-# declaration order. The executable runs all three.
+# declaration order. `Client.Inl` also inlines code that matches on a private inductive type of
+# `Dep.Helper`'s private file, and `Client.Values` has a deferred value read from a private value that
+# native initialization must initialize first. The executable runs them.
 ./clean.sh
 LEAN_ABORT_ON_PANIC=1 lake build client
 grep -q 'lp_dep_wrapD(' .lake/build/ir/Client/Use.c
@@ -15,6 +17,6 @@ grep -q 'lean_nat_log2(' .lake/build/ir/Client/UseAll.c
 grep -q 'dep_helper_e(' .lake/build/ir/Client/Inl.c
 grep -q 'lean_nat_log2(' .lake/build/ir/Client/Inl.c
 capture ./.lake/build/bin/client
-printf '3\n4\n5\n[1, 2]\n' > "$CAPTURED.out.expected"
+printf '3\n4\n5\n12\n11\n100\n99\n[1, 2]\n' > "$CAPTURED.out.expected"
 check_out_file
 ./clean.sh

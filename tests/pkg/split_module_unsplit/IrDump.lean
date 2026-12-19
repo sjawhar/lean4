@@ -33,6 +33,61 @@ def isCompilerExt (ext : Name) : Bool :=
 def renderParam (p : LCNF.Param pu) : String :=
   s!"({p.binderName} : {p.type}{if p.borrow then " @&" else ""})"
 
+/-- The constants that the LCNF declaration `d` names, added to `s`: in its types, the declarations
+and constructors it applies, and the inductive types it matches on or projects from. -/
+partial def lcnfConsts (d : LCNF.Decl .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+  let s := params d.params (typeConsts d.type s)
+  match d.value with
+  | .code c => code c s
+  | _ => s
+where
+  typeConsts (e : Expr) (s : Std.HashSet Name) : Std.HashSet Name :=
+    e.getUsedConstants.foldl (·.insert ·) s
+  params (ps : Array (LCNF.Param .pure)) (s : Std.HashSet Name) : Std.HashSet Name :=
+    ps.foldl (fun s p => typeConsts p.type s) s
+  arg (s : Std.HashSet Name) : LCNF.Arg .pure → Std.HashSet Name
+    | .type e _ => typeConsts e s
+    | _ => s
+  value (v : LCNF.LetValue .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+    match v with
+    | .const n _ args _ => args.foldl arg (s.insert n)
+    | .proj t _ _ _ => s.insert t
+    | .fvar _ args => args.foldl arg s
+    | _ => s
+  code (c : LCNF.Code .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+    match c with
+    | .let decl k => code k (value decl.value (typeConsts decl.type s))
+    | .fun decl k _ => code k (code decl.value (typeConsts decl.type (params decl.params s)))
+    | .jp decl k => code k (code decl.value (typeConsts decl.type (params decl.params s)))
+    | .cases cs =>
+      cs.alts.foldl (init := typeConsts cs.resultType (s.insert cs.typeName)) fun s alt =>
+        match alt with
+        | .alt ctor ps k _ => code k (params ps (s.insert ctor))
+        | .default k => code k s
+        | _ => s
+    | .unreach t => typeConsts t s
+    | _ => s
+
+/-- `roots` with the constants of `byName` that the types of these name, transitively, and for an
+inductive type its constructors and its mutual block, for a constructor its inductive type. -/
+def closeConsts (byName : Std.HashMap Name ConstantInfo) (roots : Array Name) : Std.HashSet Name := Id.run do
+  let mut done : Std.HashSet Name := {}
+  let mut todo := roots
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if done.contains n then continue
+    done := done.insert n
+    let some c := byName[n]? | continue
+    let next := c.type.getUsedConstants ++ match c with
+      | .inductInfo v => v.ctors.toArray ++ v.all.toArray
+      | .ctorInfo v => #[v.induct]
+      | _ => #[]
+    for m in next do
+      if byName.contains m && !done.contains m then
+        todo := todo.push m
+  return done
+
 /-- The entry `e` of extension `ext` as text, or `none` for an extension compared by its count. -/
 unsafe def renderText (env : Environment) (ext : Name) (e : EnvExtensionEntry) : IO (Option String) := do
   let s := ext.toString
@@ -215,19 +270,28 @@ unsafe def dumpOne (env : Environment) (kind pfx out : String) : IO Bool := do
     return true
   | "sig-consts" => do
     -- the private declarations whose constant the `.ir.sig` that `leanir` wrote holds: each must be
-    -- one whose IR it exports (`isDeclPublic`, or `meta`), which importers inline and so name
+    -- one whose IR it exports (`isDeclPublic`, or `meta`), which importers inline and so name, one that
+    -- its exported LCNF code names (an inductive type it matches on, say), or one that the types of
+    -- these name, as the writer closes them (`leanir`'s `mkIRSigData`)
     let h ← IO.FS.Handle.mk out .write
     unless realSig do
       h.putStrLn "checked 0"
       return true
     let data ← readModuleDataParts sig
     let some (sigData, _) := data[0]? | return false
-    let irNames : NameSet := (sigData.entries.find? (·.1 == IR.declMapExt.name)).elim {} fun (_, es) =>
-      es.foldl (fun s e => s.insert (unsafeCast e : IR.Decl).name) {}
+    let mut roots : Array Name := #[]
+    for (ext, es) in sigData.entries do
+      if ext == IR.declMapExt.name then
+        roots := es.foldl (fun rs e => rs.push (unsafeCast e : IR.Decl).name) roots
+      if ext == LCNF.baseExt.name || ext == LCNF.monoExt.name then
+        let refs := es.foldl (fun s e => lcnfConsts (unsafeCast e : LCNF.Decl .pure) s) {}
+        roots := roots ++ refs.toArray
+    let byName : Std.HashMap Name ConstantInfo := sigData.constants.foldl (fun m c => m.insert c.name c) {}
+    let allowed := closeConsts byName roots
     let priv := sigData.constants.filter (isPrivateName ·.name)
     h.putStrLn s!"checked {priv.size}"
     for c in priv do
-      unless irNames.contains c.name do
+      unless allowed.contains c.name do
         h.putStrLn s!"leaked {c.name}"
     return true
   | _ => do IO.eprintln s!"unknown kind '{kind}'"; return false

@@ -52,7 +52,7 @@ copy split_module_pkgs ../split_module_pkgs split
 copy split_module_pkgs ../split_module_pkgs unsplit
 # the modules, not the executable: linking is `split_module_pkgs`'s own check, and a module whose
 # code would not link still has outputs to compare
-build split_module_pkgs Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Main
+build split_module_pkgs Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Client.Values Main
 copy splitChain ../../lake/tests/splitChain split
 copy splitChain ../../lake/tests/splitChain unsplit
 build splitChain Chain
@@ -110,6 +110,28 @@ echo "compared $compared modules; checked $sigChecked private declarations of .i
 [ "$sigChecked" -gt 0 ] || fail "the .ir.sig leak check saw no private declaration"
 echo "compared $axiomsCompared axiom entries"
 [ "$axiomsCompared" -gt 0 ] || fail "the axiom entry check compared no entry"
+# Controls of the comparison itself, each of which must report a difference:
+# - C: two functions that differ only in a string literal that reads like a local variable name
+#   (the renumbering of locals must leave literals alone), and, as the control's own control, two that
+#   differ only in the numbering of a local, which must compare equal
+printf 'void f(void) {\nputs("v_x_1_");\n}\n' > work/c-str-a.c
+printf 'void f(void) {\nputs("v_x_2_");\n}\n' > work/c-str-b.c
+if python3 compare.py c work/c-str-a.c work/c-str-b.c > /dev/null; then
+  fail "control: C files that differ in a string literal compare equal"
+fi
+printf 'void f(void) {\nlean_object* v_y_3_ = 0;\n}\n' > work/c-var-a.c
+printf 'void f(void) {\nlean_object* v_y_7_ = 0;\n}\n' > work/c-var-b.c
+python3 compare.py c work/c-var-a.c work/c-var-b.c > /dev/null ||
+  fail "control: C files that differ only in the numbering of a local differ"
+# - data: the same key with another value. `wrapI` of `Dep.Helper` is `@[inline]`; the dump renders
+#   that value, and a dump that says `noinline` for it must differ from the unsplit build's
+helperDump=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper
+grep -qx '  wrapI ↦ inline' "$helperDump.split.view-exported" ||
+  fail "control: the dump does not render wrapI's inline attribute"
+sed 's/^  wrapI ↦ inline$/  wrapI ↦ noinline/' "$helperDump.split.view-exported" > work/value-control
+if python3 compare.py data work/value-control "$helperDump.unsplit.view-exported" > /dev/null; then
+  fail "control: a dump with another value for the same key compares equal"
+fi
 # An empty comparison is no pass: every twin's module must have been compared
 for f in $(cd twins && find . -name '*.lean'); do
   m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"
