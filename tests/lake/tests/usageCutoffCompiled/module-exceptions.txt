@@ -32,3 +32,6 @@ rd_moddoc_other the same as rd_moddoc
 rf_async_proof B checks the docstring of A's `f`, which a module exports only to `.olean.server`: state 0 fails (`docstring changed`)
 rf_init_attr B reads A's `@[init]` through `isIOUnitRegularInitFn`, and a module exports no entry of a non-`meta` initializer's attribute (`InitAttr.lean`, `filterExport`): B builds in both states
 rf_noskip state 1 adds a docstring to A, which leaves A's exported `.olean` unchanged: B is not stale, so the `noskip` refusal the case checks is never reached
+rf_stale_iface in module form the state-1 build compiles A again after A's records are put back (`Built T.A` in its log), so the stale importer view this case sets up does not occur
+rf_stale_iface_unread the same as rf_stale_iface
+rf_stale_iface_control the same as rf_stale_iface

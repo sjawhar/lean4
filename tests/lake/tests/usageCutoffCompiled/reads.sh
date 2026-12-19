@@ -2242,10 +2242,11 @@ rf_row_files() {
   printf 'import T.M\ntheorem b : a = 1 := rfl\n' > T/B.lean
 }
 # rf_drop_row MOD: B's `.usage` without MOD's row of `digested` (or as it is, for `-`), and B's `.usekey` rebound to
-# it; notes B's `.usage` before and after, and its `digested` rows before and after.
+# it; notes B's `.usage` before and after, and its `digested` rows before and after. The field after `digested` is
+# `extDecls`, or for a `module` file its `exported` view.
 rf_drop_row() {
   [ -d "$rf_lib" ] || return 0
-  local t u pre rest seg seg0 post d
+  local t u pre rest seg seg0 seg1 next post d
   t=$(mktemp -d)
   rf_get B u "$t/u"
   rf_get B k "$t/k"
@@ -2253,13 +2254,16 @@ rf_drop_row() {
   u=${u%x}
   pre=${u%%'"digested":['*}
   rest=${u#*'"digested":['}
+  next='],"extDecls":'
   seg0=${rest%%'],"extDecls":'*}
-  post=${rest#*'],"extDecls":'}
+  seg1=${rest%%'],"exported":'*}
+  if [ ${#seg1} -lt ${#seg0} ]; then seg0=$seg1; next='],"exported":'; fi
+  post=${rest#*"$next"}
   seg=$seg0
   if [ "$1" != - ]; then
     seg=$(printf '%s' "$seg0" | sed -E 's/\[\["T","'"$1"'"\],"[0-9a-f]{32}"\]//; s/^,//; s/,$//; s/,,/,/')
   fi
-  printf '%s"digested":[%s],"extDecls":%s' "$pre" "$seg" "$post" > "$t/u2"
+  printf '%s"digested":[%s%s%s' "$pre" "$seg" "$next" "$post" > "$t/u2"
   d=$("$LAKE" env lean --run "$rf_digest" "$t/u2")
   sed 's/"usage":"[0-9a-f]\{32\}"/"usage":"'"$d"'"/' "$t/k" > "$t/k2"
   rf_note "B.usage: was $(rf_sum "$t/u"), now $(rf_sum "$t/u2")"
