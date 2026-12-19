@@ -25,6 +25,8 @@ the whole two-key universe and adds the bounded three-key universe and larger fi
 unfinished system can be isolated without changing the checked programs.
 `STORE_ONCE_MODEL_DECODE_CHECK=1` decodes the key of every state the memo stores and stops at a state whose
 key does not decode to the fields that `BEq State` compares.
+`STORE_ONCE_MODEL_SYSTEMS=a,b` searches only the named fixed systems and their controls, and fails unless
+each name is exactly one fixed system.
 -/
 
 open Lake.ReservationTable
@@ -1767,7 +1769,9 @@ def fixed : Array System := #[
   {name := "cycleAfterCreation", programs := #[#[.await 1], #[], #[]],
     continuations := #[#[], #[.fetch 2], #[.fetch 0]], roots := #[0, 2, 0]},
   {name := "finishMapOrder", programs := #[#[.fetch 1], #[]],
-    continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]}]
+    continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]},
+  {name := "reentry", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
+    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 2, 3]}]
 
 def programs (keys : Nat) : Array (Array Op) := Id.run do
   let ordinary := (Array.range keys).flatMap fun k => #[Op.fetch k, Op.await k]
@@ -2459,6 +2463,13 @@ of following it.
 -/
 def fullOnly : List String := ["siblingJoin", "jobEndedLag"]
 
+/--
+Fixed systems that no tier searches, since no shard holds them beside its sweep: they run alone, named
+by `STORE_ONCE_MODEL_SYSTEMS`. `reentry` needs more than 64 GiB: at 347 bytes per state it stopped on
+memory after 168,099,840 states in 8,414 s.
+-/
+def namedOnly : List String := ["reentry"]
+
 def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
   (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
 
@@ -2688,12 +2699,19 @@ def main : IO Unit := do
       (programs 3).size == 64 && (options 3).size == 448 &&
       universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
     throw <| IO.userError "finite-universe count disagrees with the plan"
-  let outlier := fun (sys : System) => full && fullOnlyHere shardI shardN sys.name
-  let searched := fun (sys : System) => !fullOnly.contains sys.name
+  let selection? := (← IO.getEnv "STORE_ONCE_MODEL_SYSTEMS").map fun s => (s.splitOn ",").filter (· != "")
+  for name in selection?.getD (fullOnly ++ namedOnly) do
+    unless (fixed.filter (·.name == name)).size == 1 do
+      throw <| IO.userError s!"{name} names no single fixed system"
+  let outlier := fun (sys : System) => selection?.isNone && full && fullOnlyHere shardI shardN sys.name
+  let searched := fun (sys : System) => match selection? with
+    | some names => names.contains sys.name
+    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name
   let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
   let initialFixedCount := (fixed.filter searched).size
-  let expected := fixedCount + shardSize (universeSize 2 twoBound) shardI shardN +
-    (if full then shardSize (universeSize 3 (min 9 bound)) shardI shardN else 0)
+  let expected := if selection?.isSome then fixedCount else
+    fixedCount + shardSize (universeSize 2 twoBound) shardI shardN +
+      (if full then shardSize (universeSize 3 (min 9 bound)) shardI shardN else 0)
   IO.println s!"universe-counts two-key-by-size={universeCounts 2} two-key=64800 three-key-by-size={universeCounts 3} selected-systems={expected}"
   IO.println s!"tasks={tasks} source={source} full={full} two-key-bound={twoBound} step-bound={bound} shard={shardI}/{shardN} jobs-limit=8 deadline-limit=84600"
   let estimates := String.intercalate "; " <| stepBoundEstimates.map fun (b, average, makespan) =>
@@ -2719,16 +2737,20 @@ def main : IO Unit := do
     unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
     IO.println s!"fixed phase: {initialFixedCount} systems and {items.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
     (← IO.getStdout).flush
-    let claim ← IO.mkRef 0
-    let outliers := fixedItems outlier
-    next.set 0
-    let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
-      fixedWorker outliers next progress pulse failures
-      runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
-    for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
+    if selection?.isNone then
+      let claim ← IO.mkRef 0
+      let outliers := fixedItems outlier
+      next.set 0
+      let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
+        fixedWorker outliers next progress pulse failures
+        runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
+      for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
     let failed ← failures.get
     unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
     let totals ← refs.foldlM (fun t ref => do return mergeTotals t (← ref.get)) ({} : Totals)
+    -- A tier that matched no system, or fewer than it counted, would otherwise print PASS.
+    unless totals.systems == expected && expected != 0 do
+      throw <| IO.userError s!"checked {totals.systems} systems, selected {expected}"
     reportProgress start tasks expected source refs pulses
     let writes := addWrites holdWrites totals.writes
     let counts := (List.range setters.size).map fun i =>
