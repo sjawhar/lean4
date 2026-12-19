@@ -122,10 +122,12 @@ else
   echo "nm: not available"
 fi
 native=no
+# r24 mangles a package's symbols with its id: `myTac` of package `t` is `lp_t_myTac` (its copy is `lp_t_myTac___replay`)
+syms() { grep -a -o -E 'lp_t_myTac[A-Za-z0-9_]*' "$1" 2>/dev/null | sort -u | tr '\n' ' ' || true; }
 for f in $libs; do
-  n=$(grep -a -c 'l_myTac' "$f" 2>/dev/null || true)
-  echo "N loads $f ($(stat -c %s "$f" 2>/dev/null || echo '?') bytes): lines with l_myTac: ${n:-0}"
-  if [ "${n:-0}" -gt 0 ]; then native=yes; fi
+  s=$(syms "$f")
+  echo "N loads $f ($(stat -c %s "$f" 2>/dev/null || echo '?') bytes): symbols: ${s:-none}"
+  case " $s " in *" lp_t_myTac "*) native=yes ;; *) ;; esac
 done
 echo "native-path evidence: $native"
 if [ "$native" != yes ]; then
@@ -141,6 +143,7 @@ rc=0; LAKE_USAGE_CUTOFF=true $LAKE build -v T > s1.out 2>&1 || rc=$?
 cat s1.out
 stamp done
 grep -E 'T\.N|M\.L|error: ' s1.out || true
+echo "state 1 library symbols: $(syms .lake/build/lib/libt_M.so)"
 if [ "$rc" -eq 0 ]; then
   echo "CASE-RESULT: $c: GAP: with LAKE_USAGE_CUTOFF=true, state 1 built (exit 0) and kept N; a fresh build of state 1 fails at N's import"
   exit 1
