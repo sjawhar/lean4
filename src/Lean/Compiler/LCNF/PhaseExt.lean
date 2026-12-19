@@ -166,7 +166,8 @@ def getLocalImpureDecls : CoreM (Array Name) := do
 
 /--
 Impure signatures of other modules' declarations that `leanir` emits calls to without finding them in its
-imports' `.ir.sig`: code generated during elaboration against a `meta import`'s full IR may call that
+imports' `.ir.sig`: code generated during elaboration against the `.ir` of a module whose code
+`leanir` generated, which a `meta import` loads with the module's private compiler data, may call that
 module's non-public declarations. `leanir` fills it from `elabCodegenExt`.
 -/
 builtin_initialize extraImpureSigsExt : EnvExtension (NameMap (Signature .impure)) ←

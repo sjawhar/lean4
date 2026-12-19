@@ -597,6 +597,9 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.Compiler.LCNF.extraImpureSigsExt, .moduleLocal,
     "`registerEnvExtension (pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, empty in every new \
     environment; only `leanir`'s `main` fills it, from the module's own `elabCodegenExt` entries."),
+  (`Lean.extraDeclPackagesExt, .moduleLocal,
+    "`registerEnvExtension (pure {})` (src/Lean/Compiler/ModPkgExt.lean): non-persistent, empty in every new \
+    environment; only `leanir`'s `main` fills it, from the module's own `elabCodegenExt` entries."),
   (`Lean.closedTermCacheExt, .moduleLocal,
     "`registerEnvExtension (pure {})` (src/Lean/Compiler/ClosedTermCache.lean:22-23)."),
   (`Lean.Compiler.LCNF.publicDeclsExt, .moduleLocal,
