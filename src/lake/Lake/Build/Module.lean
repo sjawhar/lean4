@@ -2534,7 +2534,7 @@ def Module.buildLean
   let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
   if let some (modsysBefore, untrustedBefore?) := before? then
     -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
-    let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
+    let indexed := !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
     let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
       (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
@@ -2571,10 +2571,10 @@ downloaded), pre-filtered (`usagePrefilter`), and decided by the cutoff's own ch
 cache files, which reads them in `hashes`, the module's decision. A candidate that passes goes to `accept`, with its
 name (`usageIndexName`), its outputs in the cache, the log of its compile and its service record, if any; the first
 one `accept` takes ends the lookup. With `requireRecord` (a decision in service mode), a candidate with no service
-record is skipped. A candidate that cannot be read or resolved, that is a module-system file's (`m`), or that names no
-`.usage` or `.usekey` is skipped, and so is one whose cached files cannot be read during its check (e.g., another
-process removed an entry after the resolve). A candidate whose check found its `.olean` is not the one its key records
-has that cache entry checked (`checkUsageIndexEntry`).
+record is skipped. A candidate that cannot be read or resolved, or that names no `.usage` or `.usekey` is skipped, and
+so is one whose cached files cannot be read during its check (e.g., another process removed an entry after the
+resolve). A candidate whose check found its `.olean` is not the one its key records has that cache entry checked
+(`checkUsageIndexEntry`).
 
 Before it reads a candidate's entry, the lookup compares its record's header with what the pre-filter found current
 for earlier candidates since the last check (`headerRejects`, `UsageMemo`), and rejects there a candidate whose header
@@ -2605,7 +2605,6 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
   let importee? (m : Name) : JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
     if let some read := (← hashes.imports.get)[m]? then
       let .ok (some (olean, imp)) := read.2 | return none
-      if (importArts.find? m).any (·.oleanServer?.isSome) then return some (none, imp)
       return some (← hashes.find? olean, imp)
     let start ← IO.monoNanosNow
     let cpuStart ← IO.threadCpuNanosNow
@@ -2625,7 +2624,6 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
       return (none, true)
     let some (descrs, log, remote?) ← readUsageIndexEntry? file | return (none, false)
     if requireRecord && remote?.isNone then return (none, false)
-    if descrs.isModule then return (none, false)
     let arts? : Option ModuleOutputArtifacts ← id do
       try
         return some (← descrs.resolve none none)
@@ -2745,12 +2743,12 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
     return some (arts, remote?)
 
 /--
-Whether usage cutoff can apply to the module: cutoff is enabled, and the module is neither a module-system file nor
-part of a `precompileModules` library. Such a module's compiles are recorded in the usage index
-(`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
+Whether usage cutoff can apply to the module: cutoff is enabled, and the module is not part of a `precompileModules`
+library. Such a module's compiles are recorded in the usage index (`Module.indexUsage`), and a build that misses the
+cache by input hash looks them up.
 -/
 def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  if presetup.isModule || mod.shouldPrecompile then return false
+  if mod.shouldPrecompile then return false
   usageCutoffEnabled
 
 /--

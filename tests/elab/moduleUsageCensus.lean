@@ -1462,7 +1462,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.setLocalDigests, `Lean.writeModule, `Lean.computeExtEntries,
     `Lean.mkModuleData, `Lean.saveModuleData, `Lean.saveModuleDataParts]),
   (.outputCallbacks, "private-level exporter inputs and deferred payloads are recorded through output", [
-    `Lean.PersistentEnvExtension.exportedEntriesForOutput, `Lean.ModuleUsage.ownReadDigests]),
+    `Lean.PersistentEnvExtension.exportedEntriesForOutput, `Lean.ModuleUsage.ownReadDigestsAt]),
   (.outputCallbacks, "Namespace.lean exporter reads SMap.map₂; imported namespaces occupy map₁", [
     `Lean.namespacesExt]),
   (.outputCallbacks, "Attributes.lean exporter reads newEntries, never the imported attribute map", [
@@ -1501,7 +1501,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
-    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
+    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs,
+    `Lean.ModuleUsage.guardedModules]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
