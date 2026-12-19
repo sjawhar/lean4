@@ -676,6 +676,51 @@ md_t40_ir_only_edit_s0() { md_t40_files 1; }
 md_t40_ir_only_edit_s1() { printf 'module\npublic def m : Nat := 2\n' > T/M.lean; }
 md_t40_ir_only_edit_c_check() { md_decision P; md_built P; }
 
+## T41-T44: a plain importer's closure is its load order, as in the base (design R5.7)
+
+# P, K, A, B, M and N are plain files; Z is a `module` file deep in the closure (M imports it), so the closure holds a
+# `module` file while every direct import of P is plain. P imports K and reads `k`; K's own load order is what P's key
+# composes. A plain file loads every module it reaches at the private level, with data, so only that order matters.
+md_t41_files() {
+  md_package T.P
+  printf 'module\npublic def z : Nat := 0\n' > T/Z.lean
+  printf 'import T.Z\ndef m : Nat := z\n' > T/M.lean
+  printf 'import T.M\ndef a : Nat := m\n' > T/A.lean
+  printf 'def b : Nat := 2\n' > T/B.lean
+  printf 'def n : Nat := 3\n' > T/N.lean
+  printf '%sdef k : Nat := 1\n' "$1" > T/K.lean
+  printf 'import T.K\ndef p : Nat := k\n' > T/P.lean
+  printf 'import T.P\n' > T.lean
+}
+# T41: K gains an import of M, which its closure already reaches earlier through A (the h00 shape): K's load order,
+# and so P's, does not change, so P is kept. T41b: the same import removed.
+md_t41_ineffective_add_s0() { md_t41_files $'import T.A\n'; }
+md_t41_ineffective_add_s1() { md_t41_files $'import T.A\nimport T.M\n'; }
+md_t41_ineffective_add_c_check() { md_decision P; md_kept P; }
+md_t41b_ineffective_remove_s0() { md_t41_files $'import T.A\nimport T.M\n'; }
+md_t41b_ineffective_remove_s1() { md_t41_files $'import T.A\n'; }
+md_t41b_ineffective_remove_c_check() { md_decision P; md_kept P; }
+# T42: K's two imports swap, and each reaches modules the other does not, so the load order changes: P compiles.
+md_t42_reorder_s0() { md_t41_files $'import T.A\nimport T.B\n'; }
+md_t42_reorder_s1() { md_t41_files $'import T.B\nimport T.A\n'; }
+md_t42_reorder_c_check() { md_decision P; md_built P; }
+# T43: K gains an import of N, which nothing loaded before: P compiles.
+md_t43_new_load_s0() { md_t41_files $'import T.A\n'; }
+md_t43_new_load_s1() { md_t41_files $'import T.A\nimport T.N\n'; }
+md_t43_new_load_c_check() { md_decision P; md_built P; }
+# T44: the change of T41 with every file a `module` file: a `module` importer keeps the per-header check, so P compiles.
+md_t44_files() {
+  md_package T.P
+  printf 'module\npublic def z : Nat := 0\n' > T/Z.lean
+  printf 'module\npublic import T.Z\npublic def m : Nat := z\n' > T/M.lean
+  printf 'module\npublic import T.M\npublic def a : Nat := m\n' > T/A.lean
+  printf 'module\n%spublic def k : Nat := 1\n' "$1" > T/K.lean
+  printf 'module\npublic import T.K\npublic def p : Nat := k\n' > T/P.lean
+}
+md_t44_module_importer_s0() { md_t44_files $'public import T.A\n'; }
+md_t44_module_importer_s1() { md_t44_files $'public import T.A\npublic import T.M\n'; }
+md_t44_module_importer_c_check() { md_decision P; md_built P; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -683,4 +728,5 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
   md_t34_exported_contains md_t36_private_unread md_t37_turns_public md_t38_import_all
-  md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t1_public:cache"
+  md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
+  md_t42_reorder md_t43_new_load md_t44_module_importer md_t1_public:cache"
