@@ -637,10 +637,48 @@ md_t35_sorry_dep_s0() {
 md_t35_sorry_dep_s1() { md_t35_m n; }
 md_t35_sorry_dep_c_check() { md_decision N; md_built N; }
 
+## T36-T39: P reaches M only through K's private import, so P's compile does not load M
+
+# K privately imports M (`import T.M`), P publicly imports K and L and reads `k`. A `module` file's compile does not load
+# its imports' private imports, so M is in Lake's closure of P but not in what P's compile loaded: P's key must not need
+# M (design R5).
+md_t36_m() { printf 'module\npublic def m : Nat := 1\n' > T/M.lean; }
+md_t36_k() { printf 'module\n%s T.M\npublic def k : Nat := 1\n%s' "$1" "${2:-}" > T/K.lean; }
+md_t36_l() { printf 'module\n%spublic def l : Nat := 0\n' "${1:-}" > T/L.lean; }
+md_t36_files() {
+  md_package T.P; md_t36_m; md_t36_k import; md_t36_l
+  printf 'module\npublic import T.K\npublic import T.L\npublic def p : Nat := k\n' > T/P.lean
+}
+# T36: K gains a declaration P does not read: P is kept.
+md_t36_private_unread_s0() { md_t36_files; }
+md_t36_private_unread_s1() { md_t36_k import $'public def k2 : Nat := 2\n'; }
+md_t36_private_unread_c_check() { md_decision P; md_kept P; }
+# T37: K's import of M becomes public, so P's compile now loads M: P compiles (K's row: its header imports).
+md_t37_turns_public_s0() { md_t36_files; }
+md_t37_turns_public_s1() { md_t36_k 'public import'; }
+md_t37_turns_public_c_check() { md_decision P; md_built P; }
+# T38: K's import of M becomes `import all`: K's header changes, and P compiles (K's row: its header imports).
+md_t38_import_all_s0() { md_t36_files; }
+md_t38_import_all_s1() { md_t36_k 'import all'; }
+md_t38_import_all_c_check() { md_decision P; md_built P; }
+# T39: L, which P loads with data, gains a public import of M: a new path to M, and P compiles (L's row).
+md_t39_new_path_s0() { md_t36_files; }
+md_t39_new_path_s1() { md_t36_l $'public import T.M\n'; }
+md_t39_new_path_c_check() { md_decision P; md_built P; }
+# Control: P a non-`module` file, which loads every part of its closure, M included; the edit of T36 keeps it.
+md_t36_plain_ctl_s0() {
+  md_t36_files
+  printf 'import T.K\nimport T.L\ndef p : Nat := k\n' > T/P.lean
+  printf 'import T.P\n' > T.lean
+}
+md_t36_plain_ctl_s1() { md_t36_private_unread_s1; }
+md_t36_plain_ctl_c_check() { md_decision P; md_kept P; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
-  md_t34_exported_contains md_t35_sorry_dep md_t1_public:cache"
+  md_t34_exported_contains md_t35_sorry_dep md_t36_private_unread md_t37_turns_public md_t38_import_all
+  md_t39_new_path md_t36_plain_ctl md_t1_public:cache"
