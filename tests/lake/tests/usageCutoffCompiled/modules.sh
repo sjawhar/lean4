@@ -420,8 +420,20 @@ md_t27_default_inst_s0() {
 md_t27_default_inst_s1() { md_t27_default_m ''; }
 md_t27_default_inst_c_check() { md_failed N; }
 
+## T28: a proof edit from `rfl` to a proof that is not `rfl` drops the public `@[defeq]` tag (`Lean.defeqAttr`), which
+## is part of the exported view: N's `dsimp only [t]` reads it, so N compiles and fails.
+md_t28_m() {
+  printf 'module\n@[expose] public def f (n : Nat) : Nat := n + 1\npublic theorem t : f 1 = 2 := %s\n' "$1" > T/M.lean
+}
+md_t28_defeq_s0() {
+  md_package T.N; md_t28_m rfl
+  printf 'module\npublic import T.M\nexample : f 1 = 2 := by dsimp only [t]\npublic def nz : Nat := 0\n' > T/N.lean
+}
+md_t28_defeq_s1() { md_t28_m 'by simp [f]'; }
+md_t28_defeq_c_check() { md_failed N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
-  md_t27_default_inst md_t1_public:cache"
+  md_t27_default_inst md_t28_defeq md_t1_public:cache"
