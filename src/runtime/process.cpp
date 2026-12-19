@@ -10,6 +10,7 @@ Author: Jared Roesch
 #include <iomanip>
 #include <utility>
 #include <system_error>
+#include <vector>
 
 #if defined(LEAN_WINDOWS)
 #include <unordered_map>
@@ -174,7 +175,10 @@ static void setup_stdio(SECURITY_ATTRIBUTES * saAttr, HANDLE * theirs, object **
 // This code is adapted from: https://msdn.microsoft.com/en-us/library/windows/desktop/ms682499(v=vs.85).aspx
 static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const & args, stdio stdin_mode, stdio stdout_mode,
                      stdio stderr_mode, option_ref<string_ref> const & cwd, array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env,
-                     bool inherit_env, bool _do_setsid) {
+                     bool inherit_env, bool _do_setsid, std::vector<int> const & inherit_fds) {
+    if (!inherit_fds.empty()) {
+        return io_result_mk_error("cannot pass file descriptors to an external process: not supported on Windows");
+    }
     HANDLE child_stdin  = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE child_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE child_stderr = GetStdHandle(STD_ERROR_HANDLE);
@@ -505,13 +509,15 @@ of the parent that page-faults meanwhile waits for (or spins on) that lock. For 
 parent such as `lake`, which spawns one `lean` per module, that dominates the parent's own CPU time and stalls
 its other threads; `posix_spawn` copies nothing.
 
-Returns `false` (nothing spawned) when this path is unavailable, i.e. a `cwd` was requested but
-`posix_spawn_file_actions_addchdir_np` is not provided by the C library; the caller then forks.
+Returns `false` (nothing spawned) when this path is unavailable, i.e. a `cwd` or descriptors to inherit were requested
+but `posix_spawn_file_actions_addchdir_np` is not provided by the C library; the caller then forks. (glibc clears
+`FD_CLOEXEC` of a descriptor `dup2`ed onto itself by `posix_spawn` only from 2.29, the release that added
+`addchdir_np`.)
 */
 static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_mode, stdio stderr_mode,
   option_ref<string_ref> const & cwd, array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env,
-  bool inherit_env, bool do_setsid, obj_res & result) {
-    if (cwd && !get_posix_spawn_addchdir()) return false;
+  bool inherit_env, bool do_setsid, std::vector<int> const & inherit_fds, obj_res & result) {
+    if ((cwd || !inherit_fds.empty()) && !get_posix_spawn_addchdir()) return false;
 
     auto stdin_pipe  = setup_stdio(stdin_mode);
     auto stdout_pipe = setup_stdio(stdout_mode);
@@ -520,40 +526,61 @@ static bool spawn_posix(buffer<char *> & pargs, stdio stdin_mode, stdio stdout_m
     buffer<char *> penv;
     build_child_env(env, inherit_env, penv);
 
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (stdin_pipe) posix_spawn_file_actions_adddup2(&fa, stdin_pipe->m_read_fd, STDIN_FILENO);
-    else if (stdin_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (stdout_pipe) posix_spawn_file_actions_adddup2(&fa, stdout_pipe->m_write_fd, STDOUT_FILENO);
-    else if (stdout_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    if (stderr_pipe) posix_spawn_file_actions_adddup2(&fa, stderr_pipe->m_write_fd, STDERR_FILENO);
-    else if (stderr_mode == stdio::NUL) posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    // the pipe descriptors themselves are O_CLOEXEC (or FD_CLOEXEC): closed in the child by the exec
-    if (cwd) get_posix_spawn_addchdir()(&fa, cwd.get()->data());
-
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    if (do_setsid) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-
-    pid_t pid = 0;
-    int rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&attr);
-    free_strv(penv);
-    if (rc != 0) {
-        // the command could not be executed: an `IO.Error` (the `fork` path printed to stderr and exited 255)
+    auto fail = [&](int err) {
         if (stdin_pipe)  { close(stdin_pipe->m_read_fd);  close(stdin_pipe->m_write_fd); }
         if (stdout_pipe) { close(stdout_pipe->m_read_fd); close(stdout_pipe->m_write_fd); }
         if (stderr_pipe) { close(stderr_pipe->m_read_fd); close(stderr_pipe->m_write_fd); }
-        throw rc;
+        throw err;
+    };
+
+    posix_spawn_file_actions_t fa;
+    if (int init_rc = posix_spawn_file_actions_init(&fa)) { free_strv(penv); fail(init_rc); }
+    // the first failure of a file action (`ENOMEM`, `EBADF`), which fails the spawn
+    int rc = 0;
+    auto add = [&](int r) { if (rc == 0) rc = r; };
+    if (stdin_pipe) add(posix_spawn_file_actions_adddup2(&fa, stdin_pipe->m_read_fd, STDIN_FILENO));
+    else if (stdin_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
+    if (stdout_pipe) add(posix_spawn_file_actions_adddup2(&fa, stdout_pipe->m_write_fd, STDOUT_FILENO));
+    else if (stdout_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0));
+    if (stderr_pipe) add(posix_spawn_file_actions_adddup2(&fa, stderr_pipe->m_write_fd, STDERR_FILENO));
+    else if (stderr_mode == stdio::NUL) add(posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0));
+    // the pipe descriptors themselves are O_CLOEXEC (or FD_CLOEXEC): closed in the child by the exec
+    for (int fd : inherit_fds) {
+#if defined(__APPLE__)
+        add(posix_spawn_file_actions_addinherit_np(&fa, fd));
+#else
+        add(posix_spawn_file_actions_adddup2(&fa, fd, fd));
+#endif
     }
-    result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
-    return true;
+    if (cwd) add(get_posix_spawn_addchdir()(&fa, cwd.get()->data()));
+
+    posix_spawnattr_t attr;
+    if (rc == 0 && (rc = posix_spawnattr_init(&attr)) == 0) {
+        if (do_setsid) add(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID));
+        pid_t pid = 0;
+        if (rc == 0) rc = posix_spawnp(&pid, pargs[0], &fa, &attr, pargs.data(), penv.data());
+        posix_spawnattr_destroy(&attr);
+        if (rc == 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            free_strv(penv);
+            result = mk_child(stdin_pipe, stdout_pipe, stderr_pipe, pid, do_setsid);
+            return true;
+        }
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    free_strv(penv);
+    // the spawn could not be set up or the command could not be executed: an `IO.Error` (the `fork` path printed to
+    // stderr and exited 255)
+    fail(rc);
+    return false;
 }
 
 static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const & args, stdio stdin_mode, stdio stdout_mode,
   stdio stderr_mode, option_ref<string_ref> const & cwd, array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env,
-  bool inherit_env, bool do_setsid) {
+  bool inherit_env, bool do_setsid, std::vector<int> const & inherit_fds) {
+    for (int fd : inherit_fds) {
+        if (fcntl(fd, F_GETFD) == -1) throw errno;
+    }
     // It is crucial to not allocate between `fork` and `execvp` for ASAN to work.
     buffer<char *> pargs;
     pargs.push_back(strdup(proc_name.data()));
@@ -565,7 +592,8 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         obj_res result = nullptr;
         bool spawned;
         try {
-            spawned = spawn_posix(pargs, stdin_mode, stdout_mode, stderr_mode, cwd, env, inherit_env, do_setsid, result);
+            spawned = spawn_posix(pargs, stdin_mode, stdout_mode, stderr_mode, cwd, env, inherit_env, do_setsid,
+                inherit_fds, result);
         } catch (...) {
             free_strv(pargs);
             throw;
@@ -621,6 +649,15 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         } else if (stderr_mode == stdio::NUL) {
             int fd = open("/dev/null", O_WRONLY);
             dup2(fd, STDERR_FILENO);
+        }
+
+        for (int fd : inherit_fds) {
+            int flags = fcntl(fd, F_GETFD);
+            if (flags == -1 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) == -1) {
+                std::cerr << "could not pass file descriptor " << fd << " to external process" << std::endl;
+                // See the comment below about `_exit` vs `exit`.
+                _exit(-1);
+            }
         }
 
         if (cwd) {
@@ -702,6 +739,11 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_spawn(obj_arg args_) {
     if (stdin_mode == stdio::INHERIT) {
         std::cout.flush();
     }
+    std::vector<int> inherit_fds;
+    object * fds = cnstr_get(args.raw(), 5);
+    for (size_t i = 0; i < lean_array_size(fds); i++) {
+        inherit_fds.push_back(static_cast<int>(lean_unbox_uint32(lean_array_get_core(fds, i))));
+    }
     try {
         return spawn(
                 cnstr_get_ref_t<string_ref>(args, 1),
@@ -711,8 +753,9 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_spawn(obj_arg args_) {
                 stderr_mode,
                 cnstr_get_ref_t<option_ref<string_ref>>(args, 3),
                 cnstr_get_ref_t<array_ref<pair_ref<string_ref, option_ref<string_ref>>>>(args, 4),
-                cnstr_get_uint8(args.raw(), 5 * sizeof(object *)),
-                cnstr_get_uint8(args.raw(), 5 * sizeof(object *) + 1));
+                cnstr_get_uint8(args.raw(), 6 * sizeof(object *)),
+                cnstr_get_uint8(args.raw(), 6 * sizeof(object *) + 1),
+                inherit_fds);
     } catch (int err) {
         return lean_io_result_mk_error(decode_io_error(err, nullptr));
     } catch (std::system_error const & err) {

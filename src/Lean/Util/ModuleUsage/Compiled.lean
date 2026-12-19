@@ -478,6 +478,8 @@ def digestedOwnTables : List Name := [
   `Lean.auxParentProjInfoExt, `Lean.Elab.Structural.eqnInfoExt,
   mkPrivateNameCore `Lean.OriginalConstKind `Lean.privateConstKindsExt,
   `Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt, `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt,
+  -- a copy of the `sorryDep?` of the IR declaration's info, which `IREnc.decl` encodes
+  `Lean.IR.sorryDepExt,
   `Lean.Compiler.LCNF.specExtension, `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.MonoTypes `Lean.Compiler.LCNF.trivialStructureInfoExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
@@ -498,6 +500,7 @@ of an LCNF or IR declaration), may hold what the compile it was kept from read. 
 change of a declaration's value, type or compiled interface, are covered by the declaration's digests. -/
 def compiledCodeTables : List Name := [
   `Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt, `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt,
+  `Lean.IR.sorryDepExt,
   `Lean.Compiler.LCNF.specExtension, `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.MonoTypes `Lean.Compiler.LCNF.trivialStructureInfoExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,

@@ -165,6 +165,11 @@ def classification : List (Name × UsageClass × String) := [
     records each name it is asked about (`noteResolved`); the usage data lists each with the module and kinds it \
     resolved to (`resolvedGroups`), and Lake rebuilds them when a closure module whose provides changed gains, \
     loses or changes such a name."),
+  (`Lean.IR.sorryDepExt, .R1,
+    "`sorryDep?` of each own public IR declaration of a `module` file, copied by `IR.addDecl` from the declaration's \
+    IR info, which `entriesEnc` encodes for each own name (`IREnc.decl`), whoever added it; a non-`module` file, the \
+    only kind the usage cutoff compiles with usage data, exports none. Importers read the arrays of the declaring \
+    module (`findRecordedSorryDep?`), which records them (K5)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt, .R1,
     "IR type of an inductive, written by `setImpureType` from `compileInductives` \
     (src/Lean/Compiler/LCNF/ToImpureType.lean). Not a function of the kernel data alone: \
@@ -435,6 +440,9 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.IR.addDecls, .ownDeclDigest, "Called by `IR.compile` (src/Lean/Compiler/IR.lean:35), which `PassManager.run` calls."),
     (`Lean.IR.ToIR.addDecl, .ownDeclDigest,
       "Adds the dummy declaration of an extern (src/Lean/Compiler/IR/ToIR.lean:54-55,202); covered like `IR.addDecl`.")]),
+  (`Lean.IR.sorryDepExt, [
+    (`Lean.IR.addDecl, .ownDeclDigest,
+      "Adds the `sorryDep?` of the IR declaration it adds (src/Lean/Compiler/IR/CompilerM.lean), which `entriesEnc` encodes with that declaration (`IREnc.decl`).")]),
   (`Lean.Compiler.LCNF.impureTypeExt, [
     (`Lean.Compiler.LCNF.setImpureType, .ownDeclDigest,
       "Sole caller `compileInductives` (src/Lean/Compiler/LCNF/ToImpureType.lean); any entry of an own inductive is in `entriesEnc`, whoever wrote it.")]),
@@ -1012,7 +1020,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
     `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
     `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt,
-    `Lean.modPkgExt, `Lean.exportedAxiomsExt]),
+    `Lean.modPkgExt, `Lean.IR.sorryDepExt]),
   (.module, "specialization cache: its state holds the imported cache; findSpecCache? records the expression key it \
       looks up, and a public read of the state or of module entries records the extension", [
     `Lean.Compiler.LCNF.Specialize.specCacheExt]),
@@ -1112,8 +1120,7 @@ def digestedDeclKeyed : List Name := [
   `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt]
 
 def digestedStateImports : List Name := [
-  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
-  `Lean.exportedAxiomsExt]
+  `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension]
 
 /-- Extensions whose import callback (`addImportedFn`, or a scoped extension's `ofOLeanEntry`) is not declared pure
 (`ImportReadPolicy.pureImport` is not `some true`): it runs imported code, adds attributes, or logs, so an import records
@@ -1189,7 +1196,7 @@ def checkExtensions : CoreM Unit := do
   let cross := ModuleUsage.digestedCrossTables.map userName
   for (n, cls, _) in extensionTable do
     let inLists := own.contains n || cross.contains n
-    if cls == .digested && !inLists && n != `Lean.exportedAxiomsExt then
+    if cls == .digested && !inLists then
       errors := errors.push s!"digested extension is absent from the digest lists: {n}"
     if cls == .crossWhole && (!cross.contains n || !crossWhole.contains n || filteredCross.contains n) then
       errors := errors.push s!"crossWhole extension is absent or filtered: {n}"
@@ -1301,7 +1308,6 @@ def rawAccessors : List (Name × String) := [
   (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state, private to ScopedEnvExtension.lean"),
   (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries, private to Environment.lean"),
   (`Lean.PersistentEnvExtension.getModuleIREntriesRaw, "raw interpreter entries, private to Environment.lean"),
-  (`Lean.exportedAxiomsState, "exportedAxiomsExt's state with its imported entries, private to CollectAxioms.lean"),
   (`Lean.indirectModUseIdxs, "indirectModUseExt's imported declarers, private to ExtraModUses.lean"),
   (`Lean.SealedData.get, "unseals sealed imported data, private to ConstTrie.lean"),
   (`Lean.PersistentEnvExtensionState.importedEntries, "all imported extension entries"),
@@ -1334,8 +1340,7 @@ def rawAccessors : List (Name × String) := [
   (`Lean.ImportedConsts.findModIdxBelowAux, "raw bounded provider trie walk"),
   (`Lean.ImportedConsts.foldlMAux, "raw traversal of imported values"),
   (`Lean.ImportedConsts.foldlEntriesMAux, "raw traversal of imported values/providers"),
-  (`Lean.Environment.const2ModIdx, "whole imported resolver map"),
-  (`Lean.ExportedAxiomsState.importedModuleEntries, "axiom reader's private copy of imported entries")]
+  (`Lean.Environment.const2ModIdx, "whole imported resolver map")]
 
 def coarseAccessors : List Name := [
   `Lean.EnvExtension.getState, `Lean.EnvExtension.getStateUnsafe, `Lean.PersistentEnvExtension.getState,
@@ -1359,7 +1364,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.findRaw?, `Lean.ImportedConsts.findEntryCachedRaw?,
     `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
     `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
-    `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
+    `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.indirectModUseIdxs,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
@@ -1388,7 +1393,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
     `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDeclCore?,
     `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
-    `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
+    `Lean.getOriginalConstKind?,
     `Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
     `Lean.IR.findEnvDecl, `Lean.Compiler.LCNF.getBaseDecl?, `Lean.Compiler.LCNF.getMonoDecl?,
     `Lean.Compiler.LCNF.getImpureSignature?, `Lean.getExportNameFor?, `Lean.getExternAttrData?,
@@ -1411,7 +1416,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp); \
       findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?", [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
-    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
+    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.CollectAxioms.collect]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
   (.recordsK3, "public all-import traversal records foundAll", [
@@ -1431,6 +1436,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Doc.DeferredCheck.collect, `Lean.Parser.Tactic.Doc.alternativeOfTactic,
     `Lean.Parser.Tactic.Doc.tagInfo, `Lean.Parser.Tactic.Doc.customTacticName,
     `Lean.getRegularInitAttrModIdxs]),
+  (.recordsK5, "reads sorryDepExt's module arrays through getModuleIREntries and getModuleEntries (K5) and its \
+      state through getState (K6), which record them", [
+    `Lean.IR.findRecordedSorryDep?]),
   (.recordsK5, "LCNF.findExtEntry? is the stock public lookup: it reads the module arrays it searches through \
       getModuleEntries and getModuleIREntries (K5) and the extension's state through getState (K6), which record \
       them; the precise compiler readers call findExtEntryByName? instead", [
@@ -1490,7 +1498,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
-    `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
+    `Lean.ModuleUsage.ownNodes,
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
