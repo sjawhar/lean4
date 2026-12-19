@@ -21,9 +21,13 @@ namespace Lake
 
 /-! ## Input File -/
 
+/-- The job of the input file, whose trace holds its path as configured as well as its bytes: a dependent that reads
+the file by that path reads another file after a rename that keeps the bytes. -/
 def InputFile.recFetch (t : InputFile) : FetchM (Job FilePath) :=
   withRegisterJob s!"{t.name}" do
-  inputFile t.path t.text
+  (← inputFile t.path t.text).mapM (sync := true) fun p => do
+    addPureTrace t.config.path.toString "path"
+    return p
 
 /-- The facet configuration for the builtin `ExternLib.staticFacet`. -/
 public def InputFile.defaultFacetConfig : KFacetConfig InputFile.facetKind defaultFacet :=
@@ -39,9 +43,13 @@ public def InputFile.initFacetConfigs : DNameMap (KFacetConfig InputFile.facetKi
 
 /-! ## Input Directory -/
 
+/-- The job of the input directory, whose trace holds its path as configured as well as its files (`inputDir`): a
+dependent that reads a file by its path reads another file after a rename of the directory. -/
 def InputDir.recFetch (t : InputDir) : FetchM (Job (Array FilePath)) :=
   withRegisterJob s!"{t.name}" do
-  inputDir t.path t.text t.filter
+  (← inputDir t.path t.text t.filter).mapM (sync := true) fun ps => do
+    addPureTrace t.config.path.toString "path"
+    return ps
 
 /-- The facet configuration for the builtin `ExternLib.staticFacet`. -/
 public def InputDir.defaultFacetConfig : KFacetConfig InputDir.facetKind defaultFacet :=
