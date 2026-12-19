@@ -1710,13 +1710,15 @@ dup_new_deep_s0() {
 }
 dup_new_deep_s1() { printf 'def deep : Nat := 0\ndef t : Nat := 2\n' > T/K2.lean; }
 
-# The axioms an importer's `#print axioms` reports come from the axioms each import's `.olean` exports for its
-# declarations (`exportedAxiomsExt`). `A`'s list for `S9` follows the order in which the export visits `A`'s constants,
-# so state 1's `r7 (s : S9)` changes it although `S9` is unchanged: from no axioms to both of `ax1` and `ax2`, which
-# `S9`'s fields use, so that the change is one of membership, not only of order. `B` uses only `S9`, and `Check.lean`
-# asks for the axioms of `B.t` (`axiom_summary`) or of `C.u`, which uses `t` (`axiom_summary_trans`).
-# `CheckAxioms.lean` prints every entry each module's `.olean` exports, in order, so the entries a compile with the
-# usage data writes (`storeExportedAxioms`) are compared with those of the fresh build, which writes none.
+# The axioms an importer's `#print axioms` reports come from the axiom summaries each import's `.olean` exports for
+# its declarations (`exportedAxiomsExt`, or with the usage data `exportedAxiomFrontiersExt`). `A`'s summary for `S9`
+# once followed the order in which the export visits `A`'s constants, so state 1's `r7 (s : S9)` changed it although
+# `S9` is unchanged: from no axioms to both of `ax1` and `ax2`, which `S9`'s fields use, so that the change is one of
+# membership, not only of order. `B` uses only `S9`, and `Check.lean` asks for the axioms of `B.t` (`axiom_summary`)
+# or of `C.u`, which uses `t` (`axiom_summary_trans`). `CheckAxioms.lean` prints the axioms an importer computes from
+# the summaries for each declaration of each module's `.olean`, so the summaries a compile with the usage data writes
+# (`storeExportedAxioms`, frontier summaries) are compared with those of the fresh build (all axioms) by what they
+# mean.
 axiom_summary_a() {
   printf 'axiom ax1 : Nat\naxiom ax2 : Nat\nstructure S9 where\n  x : Fin ax1\n  y : Fin ax2\n' > T/A.lean
   printf 'def r7 (s : %s) : Nat := 0\n' "$1" >> T/A.lean
@@ -1732,14 +1734,13 @@ axiom_summary_s0() {
 import Lean
 import T
 open Lean
--- the extension is private: its entries are read from each module's data, by the suffix of its name
-unsafe def axEntries : CoreM Unit := do
+def axEntries : CoreM Unit := do
   let env ← getEnv
-  for h : i in [0:env.header.moduleNames.size] do
-    let m := env.header.moduleNames[i]
+  for i in [0:env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]!
     if m.getRoot == `T then
-      let es := (env.header.moduleData[i]!.entries.find? (·.1.toString.endsWith ".exportedAxiomsExt")).elim #[] (·.2)
-      IO.println s!"{m}: {es.map (unsafeCast : EnvExtensionEntry → Name × Array Name)}"
+      for c in env.header.moduleData[i]!.constNames.qsort Name.lt do
+        IO.println s!"{m}: {c}: {← collectAxioms c}"
 #eval axEntries
 EOF
 }

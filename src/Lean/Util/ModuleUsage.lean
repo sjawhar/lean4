@@ -34,8 +34,8 @@ Usage data for Lake's usage cutoff: meaning digests of a module's declarations (
 when Lean runs with `--usage`), and the `.usage` sidecar recording, per imported module, the digests of
 the declarations the module used, from which Lake decides whether the module must be compiled again.
 
-A digest covers a declaration's kernel data, the axioms its module exports for it (`storedExportedAxioms?`, from which
-importers compute their own) and its compiled interface (`compiledEnc`), Merkle-closed over the declarations these
+A digest covers a declaration's kernel data, the axiom summary its module exports for it (`storedExportedAxioms?`,
+from which importers compute their own) and its compiled interface (`compiledEnc`), Merkle-closed over the declarations these
 refer to. Compiler-only names (`f._redArg`, `g._at_.h.spec_0`, ...) fold into an owner, a kernel constant of the same
 module (`ownerOf`), whose digest covers them.
 -/
@@ -348,8 +348,8 @@ structure Node where
   refs : Array Name
   deriving Inhabited
 
-/-- The current module's nodes, from its kernel constants (`consts`) and the axioms `storeExportedAxioms` stored for
-them. -/
+/-- The current module's nodes, from its kernel constants (`consts`) and the axiom summaries `storeExportedAxioms`
+stored for them. -/
 def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name)) : Array Node := Id.run do
   let s := state env
   let lc := LocalCompiled.ofEnv env
@@ -371,9 +371,9 @@ def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array 
   let names := consts.map (·.1) ++ (folded.toArray.filterMap fun (n, _) => if kernel.contains n then none else some n)
   return names.map fun n => Id.run do
     let k? := kernel[n]?
-    let axs? := (axioms.binSearch (n, #[]) (Name.quickLt ·.1 ·.1)).map (·.2)
+    let axs? := (axioms.binSearch (n, {}) (Name.quickLt ·.1 ·.1)).map (·.2)
     let e := ({} : Enc).opt pkg Enc.str |>.opt k? (fun e (ci, _) => e.digest (localHash ci))
-      |>.opt axs? (·.array · Enc.name)
+      |>.opt axs? (fun e sum => e.array sum.axioms Enc.name |>.array sum.frontier Enc.name)
     let mut c : CEnc := { e }
     c := compiledEnc env lc n c
     let fs := (folded.getD n #[]).filter (· != n) |>.qsort Name.quickLt
