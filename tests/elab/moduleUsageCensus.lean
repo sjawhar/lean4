@@ -189,13 +189,13 @@ def classification : List (Name × UsageClass × String) := [
     "Infrastructure for `shake`'s extra-import-dependency recording (module docstring of src/Lean/ExtraModUses.lean); \
     written/read by `recordExtraModUseCore`/`recordExtraModUseFromDecl` (src/Lean/ExtraModUses.lean) \
     purely to track additional imports `shake` should require, never to decide generated code."),
-  (`Lean.Compiler.LCNF.postponedCompileDeclsExt, .moduleLocal,
-    "`addImportedFn := fun _ => {}` (in the extension's registration, src/Lean/Compiler/LCNF/Main.lean) discards any imported \
-    `.olean` entries outright, and the only non-empty export channel is `private` \
-    (its `exportEntriesFnEx?` in the same registration, \"`leanir` imports the target module privately\"); \
-    the sole reader of that private channel is `leanir`'s own driver re-opening the *same* target \
-    module in a separate process (src/LeanIR.lean:151), never a downstream module's ordinary \
-    compile. The entries never cross the ordinary import graph the usage-cutoff machinery covers."),
+  (`Lean.Compiler.LCNF.postponedCompileDeclsExt, .R1,
+    "Own-declaration entries: `PassManager.run` (src/Lean/Compiler/LCNF/Main.lean) adds an entry only for \
+    the declarations it is compiling, which belong to the current module. The `private` export channel is \
+    for `leanir`, which re-opens the same module (src/LeanIR.lean); the `exported` and `server` channels list \
+    the public declarations whose code is generated after elaboration, which an importer's compile reads \
+    through their defining module (`postponedCodeReason?`). `attrsEnc` encodes whether an own declaration is \
+    listed (`LocalCompiled.postponed`)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt, .R1,
     "Runtime layout of a constructor, written by `compileInductives` \
     (`setCtorLayout`, src/Lean/Compiler/LCNF/ToImpureType.lean). Not a function of the kernel data alone: \
@@ -467,6 +467,12 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.markNoConfusion, .ownDeclDigest,
       "Call sites: src/Lean/Meta/Constructions/NoConfusion.lean:258,353,429, each right after the `addDecl` of the constant it describes; both shapes of an own declaration's entry are in `attrsEnc`."),
     (`Lean.MapDeclarationExtension.insert, .ownDeclDigest, mapDeclReason)]),
+  (`Lean.Compiler.LCNF.postponedCompileDeclsExt, [
+    (`Lean.Compiler.LCNF.PassManager.run, .ownDeclDigest,
+      "Adds the entry of the declarations it compiles, all of the current module (src/Lean/Compiler/LCNF/Main.lean); \
+      whether an own declaration is listed is in `attrsEnc`."),
+    (`Lean.Compiler.LCNF.resumeCompilation, .ownDeclDigest,
+      "Erases names from the local state only (src/Lean/Compiler/LCNF/Main.lean); the exported entries do not change.")]),
   (`Lean.privateConstKindsExt, [
     (`Lean.recordOriginalConstKind, .ownDeclDigest,
       "Public (src/Lean/AddDecl.lean); the elaborator calls it in src/Lean/Elab/MutualDef.lean:1271 for the theorem it just added. The kind of an own declaration is in `attrsEnc` (`getOriginalConstKind?`)."),

@@ -1150,11 +1150,14 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- Lean postpones code generation of split modules. A module whose plain imports reach code whose
     -- generation is postponed (`ModuleImportInfo.postponedImport`) postpones its own unless its options
     -- set `compiler.postponeCompile`: the `.olean`s it elaborates against hold no code generation data
-    -- for that code, which `leanir` takes from the IR.
+    -- for that code, which `leanir` takes from the IR. Such a module also generates code during its
+    -- elaboration where it can (`compiler.compileDuringElab`), so that its `.olean` holds the compiler
+    -- data an unsplit module's would: its importers evaluate and inline its code during elaboration.
     if input.privatePath?.isSome || (input.header.isModule && info.postponedImport &&
         !leanOptions.values.contains `compiler.postponeCompile) then
-      leanOptions := {leanOptions with
-        values := leanOptions.values.insert `compiler.postponeCompile (.ofBool true)}
+      let values := leanOptions.values.insert `compiler.postponeCompile (.ofBool true)
+      let values := values.insert `compiler.compileDuringElab (.ofBool true)
+      leanOptions := {leanOptions with values}
     -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
     -- which `localTrace` mixes in separately), the usage-cutoff setting last (`ModulePreSetup.localHashWithCutoff`
     -- swaps it).
