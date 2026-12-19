@@ -19,7 +19,7 @@ def formats : List (Nat × List String) := [
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
     "specKeys", "specLookups", "used", "version"]),
   -- a `module` file's `.usage` also holds `exported`, its view for importers that load its exported level
-  (16, ["closure", "closureFlat", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found",
+  (16, ["closure", "closureFlat", "digested", "digestedE", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found",
     "foundAll", "foundE", "guarded", "headerDigest", "importedClosures", "importedDigests", "imports", "indirect",
     "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
     "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",

@@ -582,6 +582,7 @@ md_t32_callback_module_s0() {
 }
 md_t32_callback_module_s1() { md_t32_module_l 2; }
 md_t32_callback_module_c_check() { md_decision N; md_failed N; }
+
 ## T33, T34: an `import all` reader's observations of the exported view that find nothing, or ask only for presence
 
 # M declares the private `d`, first without `backward.privateInPublic`, so that `d` is absent from M's exported view, then

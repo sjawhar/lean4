@@ -1769,6 +1769,8 @@ private structure ExportedReads where
   readDecls : Array (Name × Name × Name × Digest) := #[]
   readModules : Array (Name × Name × Digest) := #[]
   readHeaders : Array (Name × Digest) := #[]
+  /-- Each such module with the provides digest of its exported view, sorted by name (`digestedE`). -/
+  digested : Array (Name × Digest) := #[]
   /-- Whether the current module read every imported declaration (`foundAll`), whose digest folds the private view of
   such a module while its public scope saw the exported one: the module then is never skipped. A read of an
   extension's state over the closure (`readStates`, `readScopes`, `readInstances`) needs no exported row: a module
@@ -1811,9 +1813,10 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
     let i ← dual.find? m
     let ds := cs.filterMap fun (n, _) => (n, ·) <$> findIn? (tableOf i) n
     if ds.isEmpty then none else some (m, ds)
+  -- A name absent from the exported view is an observation of it too (a lookup in the public scope that misses).
   let found := reads.found.filterMap fun (m, n, _) => do
     let i ← dual.find? m
-    let d ← findIn? (tableOf i) n
+    let some d := findIn? (tableOf i) n | return (m, n, absentEntryDigest)
     let exact := (rdOf i).bind fun ds => (ds.ownTheorems.binSearch (n, default) nameDigestLt).map (·.2)
     return (m, n, kernelReadDigest d exact)
   let readDecls := reads.readDecls.filterMap fun (e, m, n, _) => do
@@ -1826,8 +1829,14 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
   let readHeaders := reads.readHeaders.filterMap fun (m, _) => do
     let i ← dual.find? m
     return (m, ((rdOf i).map (·.headerDigest)).getD absentEntryDigest)
+  -- Each such module's exported names (the provides digest of its exported view, `Markers.provides`): a presence
+  -- query in the public scope (`contains`) depends on them, and the resolver records it against the private names
+  -- (`resolvedGroups`) only.
+  let digested := dual.toList.toArray.filterMap fun (m, i) => do
+    return (m, (← Markers.ofPayload? (tableOf i)).provides)
   let closureRead := reads.foundAll.isSome
-  return { used, found, readDecls, readModules, readHeaders, closureRead }
+  return { used, found, readDecls, readModules, readHeaders, digested := digested.qsort (Name.quickLt ·.1 ·.1),
+    closureRead }
 
 /-- A digest of a module's imports as its header lists them (`ModuleData.imports`, `ModuleHeader.imports`), each with
 its flags: Lake compares the one the compile recorded for each module of its closure (`closureFlat`) with the module's
@@ -1978,6 +1987,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let mut out := digestJsonInto "{\"closure\":" closure
   out := arrayJsonInto (out ++ ",\"closureFlat\":") flatRows flatRow
   out := arrayJsonInto (out ++ ",\"digested\":") (digestedModules env) pair
+  out := arrayJsonInto (out ++ ",\"digestedE\":") readsE.digested pair
   -- A `module` file's view for importers that load only its exported level, under the names of the private view's
   -- fields that `Lake.UsageImport` reads.
   if let some (rd, pr, r, ownE) := exported? then
