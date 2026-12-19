@@ -105,10 +105,11 @@ where
   let eType ← inferType e
   unless ← isDefEqGuarded (mkConst typeName) eType do
     throwError "Type mismatch. Option value{inlineExpr e}{← mkHasTypeButIsExpectedMsg eType (mkConst typeName)}"
-  try
-    withoutModifyingEnv <| Meta.evalExpr' α typeName e (safety := .partial)
-  catch ex =>
+  let r ← tryCatch (withoutModifyingEnv <| Meta.evalExpr' α typeName e (safety := .partial)) fun ex =>
     throwError m!"Error evaluating{indentExpr e}\n\nException: {ex.toMessageData}"
+  -- `withoutModifyingEnv` dropped the postponed declarations that the evaluation compiled for good
+  retainResumedPostponedCompilation
+  return r
 
 /-- Creates an `EvalExpr` instance that uses `Meta.evalExpr` to compile and evaluate the expression. -/
 def deriveEvalExprUsingMetaEval

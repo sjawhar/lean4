@@ -20,7 +20,7 @@ unsafe def evalExprCore (α) (value : Expr) (checkType : Expr → MetaM Unit)
   -- The postponed declarations `value` uses are compiled here for good: the compile inside
   -- `withoutModifyingEnv` below would do it again for every evaluation
   resumePostponedCompilation (← instantiateMVars value).getUsedConstants
-  withoutModifyingEnv do
+  let r ← withoutModifyingEnv do
     -- Avoid waiting for all prior compilation if only imported constants are referenced. This is a
     -- very common case for tactic configurations (`Lean.Elab.Tactic.Config`).
     if value.getUsedConstants.all (← getEnv).isImportedConst then
@@ -49,6 +49,9 @@ unsafe def evalExprCore (α) (value : Expr) (checkType : Expr → MetaM Unit)
     withOptions (Compiler.compiler.relaxedMetaCheck.set · true) do
       addAndCompile decl
       evalConst (checkMeta := checkMeta) α name
+  -- and those that the compile reached through other declarations (instances, say)
+  retainResumedPostponedCompilation
+  return r
 
 unsafe def evalExpr' (α) (typeName : Name) (value : Expr) (safety := DefinitionSafety.safe)
     (checkMeta : Bool := true) : MetaM α :=

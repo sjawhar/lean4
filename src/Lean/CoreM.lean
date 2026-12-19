@@ -1077,6 +1077,17 @@ def resumePostponedCompilation (declNames : Array Name) : CoreM Unit := do
         throw ex
 
 /--
+Compiles, for good, the declarations whose postponed compilation a compile resumed in this run
+(`Core.State.resumedPostponed`) and whose compilation is postponed again in the current
+environment, because a `withoutModifyingEnv` around that compile dropped it. Called after each
+`withoutModifyingEnv` around an evaluation.
+-/
+def retainResumedPostponedCompilation : CoreM Unit := do
+  let names := (← get).resumedPostponed
+  unless names.isEmpty do
+    resumePostponedCompilation names.toArray
+
+/--
 Custom `try-catch` for all monads based on `CoreM`. We usually don't want to catch "runtime
 exceptions" these monads, but on `CommandElabM` or, in specific cases, using `tryCatchRuntimeEx`.
 See issues #2775 and #2744 as well as `MonadAlwaysExcept`. Also, we never want to catch interrupt
