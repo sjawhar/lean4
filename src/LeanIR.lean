@@ -12,6 +12,7 @@ import all Lean.Environment
 import Lean.Compiler.Options
 import Lean.Compiler.IR.CompilerM
 import Lean.Compiler.IR.Format
+import Lean.Compiler.MetaAttr
 import Lean.Compiler.ModPkgExt
 
 import all Lean.Compiler.CSimpAttr
@@ -167,26 +168,34 @@ public def main (args : List String) : IO UInt32 := do
   if s.messages.hasErrors then
    return 1
 
-  -- A non-`meta` declaration whose code was also generated during elaboration (`noncomputable
-  -- section`, `compiler.compileDuringElab`, or for good by an evaluation) has that compile's signature
-  -- in the module's `.olean`, as an opaque extern; importers that generate code during their
-  -- elaboration call it with that signature but link against the code generated here.
-  let elabSigs : NameMap Lean.IR.Decl := is.importedEntries[modIdx]!.foldl (init := {}) fun m d =>
-    if d matches .extern .. && !isExtern env (unbox d.name) then m.insert d.name d else m
-  let sigOf (d : Lean.IR.Decl) := (d.params.map fun p => (p.borrow, p.ty), d.resultType)
-  let fmtSig (d : Lean.IR.Decl) : Std.Format :=
+  -- Every non-`meta` declaration whose code the module generated during elaboration
+  -- (`compiler.compileDuringElab`, a `noncomputable section`, or for good by an evaluation), its
+  -- auxiliaries and specializations included, is in its private `.olean` part with that code
+  -- (`IR.postponedCodegenExt`): importers were compiled against it and the elaboration ran it, so the
+  -- code generated here must be the same. The module's real externs are copied above. `meta` code
+  -- runs in the elaborator from the module's `.olean` and is compiled there against its imports' full
+  -- IR (`meta import`), here against their signatures, so the two compiles of a `meta` declaration
+  -- may differ in form, not in meaning.
+  let generated := Lean.IR.declMapExt.getState env
+  let sigOf (d : Lean.IR.Decl) : Std.Format :=
     Lean.IR.formatParams d.params ++ " : " ++ format d.resultType
   let mut mismatched := false
-  for d in Lean.IR.getDecls env do
-    let some e := elabSigs.find? d.name | continue
-    if sigOf d != sigOf e then
-      mismatched := true
-      IO.eprintln s!"error: the signature of `{d.name}` (module `{modName}`) that `leanir` \
-        generates differs from the code generated during elaboration, which importers were compiled \
-        against: `{fmtSig e}` during elaboration, `{fmtSig d}` here. Something that changes its code \
-        was added after its first compile, such as a `@[csimp]` theorem or an `attribute [inline]`, \
-        `[specialize]` or `[implemented_by]` on it or on what it calls; declare that before the first \
-        use of `{d.name}`'s code, or leave this module unsplit"
+  for e in is.importedEntries[modIdx]! do
+    if isExtern env (unbox e.name) || isDeclMeta env e.name then continue
+    let detail? : Option String := match generated.find? e.name with
+      | none => some "`leanir` generates no code for it"
+      | some d =>
+        if toString d == toString e then none
+        else if toString (sigOf d) != toString (sigOf e) then
+          some s!"its signature is `{sigOf e}` during elaboration, `{sigOf d}` here"
+        else some "its signature is the same, its code is not"
+    let some detail := detail? | continue
+    mismatched := true
+    IO.eprintln s!"error: the code `leanir` generates for `{e.name}` (module `{modName}`) differs from \
+      the code generated during elaboration, which importers were compiled against and the elaboration \
+      ran: {detail}. Something that changes its code was added after its first compile, such as a \
+      `@[csimp]` theorem or an `attribute [inline]`, `[specialize]` or `[implemented_by]` on it or on \
+      what it calls; declare that before the first use of its code, or leave this module unsplit"
   if mismatched then
     return 1
 

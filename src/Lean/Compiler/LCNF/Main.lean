@@ -236,6 +236,7 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
 
   -- Now that we have done all input checks, check for postponement
   if (← getEnv).header.isModule && (← compiler.postponeCompile.getM) then
+    modifyEnv (IR.postponedCodegenExt.setState · true)
     let options := ((← getOptions).erase inCompileOption).erase compileForComputabilityOption
     modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options })
     -- meta defs are compiled locally so they are available for execution/compilation without

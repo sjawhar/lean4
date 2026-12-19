@@ -566,6 +566,10 @@ def globals : List (Name × GlobalClass × String) := [
     "Predicates `Environment.find?` calls (`isReservedName`, src/Lean/ResolveName.lean). An environment starts with the array `reservedNamePredicatesRef` holds (the initial state of `reservedNamePredicatesExt`); `runCompileDecls` compares the state with that array by pointer at every compile, so a predicate the module adds to its own environment records compiler code (case `rp_own`), as does one an import registers after the environment exists (it changes the ref, not the environment: over-recorded, never missed). A plugin's predicates are registered before the environment exists, so `registerReservedNamePredicate` records compiler code when a plugin's initializers register one (`pluginLoading`, set by `loadPlugin`)."),
   (`Lean.reservedNamePredicatesRef, .hook,
     "The predicates registered so far (`registerReservedNamePredicate`, initialization only), the initial state of `reservedNamePredicatesExt`; `runCompileDecls` reads it to compare the environment's predicates with. An import's initializers run after the environment's extension states exist (`finalizeImport`), so a predicate an import registers is not in the environment and makes the comparison fail (compiler code recorded)."),
+  (`Lean.IR.postponedCodegenExt, .moduleLocal,
+    "Non-persistent flag (src/Lean/Compiler/IR/CompilerM.lean), `false` in every new environment; only the current \
+    module's compile sets it (`PassManager.run`, when it postpones code generation), and only the module's own \
+    `declMapExt` export reads it, to keep the module's IR in its private part."),
   (`Lean.ppExt, .messagesOnly,
     "Pretty-printing functions, called to format messages (src/Lean/Util/PPExt.lean:66-67,84-127); their state is `ppFnsRef` when the environment is created."),
   (`Lean.internalExceptionsRef, .messagesOnly,
