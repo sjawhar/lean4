@@ -90,6 +90,8 @@ public structure ModulePreSetup where
   importTransTrace : BuildTrace
   /-- Whether an import that the module re-exports leads to postponed code (`ModuleImportInfo`). -/
   exportsPostponedCode : Bool := false
+  /-- Whether the module's imports reach postponed code without its IR (`ModuleImportInfo`). -/
+  postponedImport : Bool := false
   /--
   The trace of every input of the module except its imports: the library's extra dependencies
   (`needs`, `extraDepTargets`), the shared libraries it loads, the platform, the toolchain, the

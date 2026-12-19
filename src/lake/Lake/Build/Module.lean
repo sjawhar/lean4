@@ -599,6 +599,8 @@ def ModuleImportInfo.addImport
       {info with
         directArts := info.directArts.insert imp.module expInfo.allArts
         trace := info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+        -- `import all` loads the module's IR, but of its imports only what its elaboration loads
+        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.importAllPostponedCode)
       }
     else
       let info :=
@@ -617,7 +619,7 @@ def ModuleImportInfo.addImport
             info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
           else
             info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
-        -- `import all` and `meta import` load the module's IR as well
+        -- `meta import` loads the IR of the module and of all that it imports
         postponedImport := info.postponedImport || (!imp.isMeta && expInfo.postponedCode)
       }
   -- A re-exported import reaches the module's importers as well
@@ -902,6 +904,7 @@ def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (im
   transTrace := importInfo.transTrace
   postponesCompile
   postponedCode := postponesCompile || importInfo.exportsPostponedCode
+  importAllPostponedCode := importInfo.postponedImport
 
 /--
 Returns the promise of the `.olean` of the split module `mod` in this build (see
@@ -940,6 +943,7 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
       transTrace := presetup.importTransTrace
       postponesCompile := presetup.isModule && presetup.postponeCompile
       postponedCode := (presetup.isModule && presetup.postponeCompile) || presetup.exportsPostponedCode
+      importAllPostponedCode := presetup.postponedImport
     }
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
@@ -1174,6 +1178,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImportArts := info.directArts
       importTransTrace := info.transTrace
       exportsPostponedCode := info.exportsPostponedCode
+      postponedImport := info.postponedImport
       dynlibs, plugins, leanOptions
     }
 where
