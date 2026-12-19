@@ -1,7 +1,7 @@
 # Work on a copy as the test edits its sources.
 rm -rf produced.work .lake
 mkdir produced.work
-cp -r lakefile.toml lean-toolchain SplitMod Errors ReExp.lean produced.work/
+cp -r lakefile.toml lean-toolchain SplitMod Errors PostponeEval ReExp.lean produced.work/
 chmod -R u+w produced.work
 cd produced.work
 
@@ -64,6 +64,21 @@ test -s .lake/build/ir/SplitMod/NoncompSection.c
 # A plain importer compiles and evaluates code that uses a definition of a split module's public file
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.EvalImporter
 test -s .lake/build/ir/SplitMod/EvalImporter.c
+# Negative control: evaluating a deferred definition of a split module, whose code is generated after
+# the private file, fails with an error naming the declaration and its module, not with broken code
+capture_fail lake build Errors.EvalDeferred
+check_out_contains "cannot generate code that uses \`revAll\`"
+check_out_contains "split module \`SplitMod.Codegen\`"
+if grep -Fq PANIC "$CAPTURED.out.produced"; then fail "Expected no PANIC"; fi
+# A declaration whose code is generated during elaboration and again by `leanir` must get the same
+# signature from both: a later `@[csimp]` theorem changes it, and the build fails, both where splitting
+# compiles the declaration during elaboration and where an evaluation compiled it for good
+capture_fail lake build Errors.LateCsimp
+check_out_contains "\`total\`"
+check_out_contains "differs from the code generated during elaboration"
+capture_fail lake build PostponeEval.ForGood
+check_out_contains "\`total\`"
+check_out_contains "differs from the code generated during elaboration"
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.

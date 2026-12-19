@@ -14,3 +14,11 @@ name = "ReExp"
 
 [lean_lib.leanOptions]
 compiler.postponeCompile = false
+
+# Postpones its code generation as a user sets it, not as splitting a module sets it; expected to
+# fail, built by `run_test.sh`
+[[lean_lib]]
+name = "PostponeEval"
+
+[lean_lib.leanOptions]
+compiler.postponeCompile = true
