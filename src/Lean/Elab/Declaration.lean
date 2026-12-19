@@ -11,6 +11,7 @@ public import Lean.Elab.MutualInductive
 import Lean.Compiler.ExternAttr
 import Lean.Elab.PreDefinition.Basic
 import Lean.Meta.LetToHave
+import Lean.Compiler.LCNF.PhaseExt
 
 public section
 namespace Lean.Elab.Command
@@ -150,6 +151,8 @@ private def elabAxiomCore (modifiers : Modifiers) (stx declId binders typeStx : 
         if let some kind := deferredKind? then
           modifyEnv fun env =>
             let env := SplitModule.registerDeferredDecl env declName { kind, levelParams, type }
+            -- the compile of what the private file supplies emits its code here, at the declaration
+            let env := Compiler.LCNF.reserveDeclSlot env declName
             -- Matches the exported form of the eventual declaration; see `Lean.addDecl`.
             if isPrivateName declName then env else recordOriginalConstKind env declName kind
         addDecl decl

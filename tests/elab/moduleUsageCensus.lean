@@ -592,6 +592,9 @@ def globals : List (Name × GlobalClass × String) := [
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.declOrderExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:220): non-persistent, initially empty."),
+  (`Lean.Compiler.LCNF.declSlotsExt, .moduleLocal,
+    "`registerEnvExtension (pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, initially empty; \
+    the compiles of a postponing module fill it, and `leanir` reads it to emit the code in declaration order."),
   (`Lean.Compiler.LCNF.impureExt, .moduleLocal,
     "`registerEnvExtension (mkInitial := pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean:109-110)."),
   (`Lean.Compiler.LCNF.extraImpureSigsExt, .moduleLocal,

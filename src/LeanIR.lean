@@ -129,8 +129,10 @@ public def main (args : List String) : IO UInt32 := do
   let elabEntries := (elabCodegenExt.toEnvExtension.getState env).importedEntries[modIdx]!
   let (env, elabNames) := elabEntries.foldl (init := (env, ({} : NameSet))) fun (env, names) e =>
     match e with
-    | .decl d isPublic transparent ground? =>
+    | .decl d isPublic transparent ground? slot =>
+      let before := getDeclOrder env
       let env := recordFinalImpureDecl (saveImpureDeclCore env d) d.name
+      let env := assignDeclSlot env before slot
       let env := if isPublic then setDeclPublic env d.name else env
       let env := transparent.foldl (fun env p => setDeclTransparent env p d.name) env
       let env := match ground? with
@@ -214,6 +216,14 @@ public def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"error: `leanir` compiled `{n}` (module `{modName}`) again, which the module \
         compiled during elaboration"
     return 1
+
+  -- Emit the code in declaration order (`declSlotsExt`), as a module that does not postpone its code
+  -- generation compiles each declaration at its declaration: the code compiled during elaboration
+  -- was restored first, and `leanir` compiled the rest after it
+  let slotOf (n : Name) := (getDeclSlot? env n).getD 0
+  let ordered := order.reverse.toArray.zipIdx.qsort fun (a, i) (b, j) =>
+    slotOf a < slotOf b || slotOf a == slotOf b && i < j
+  env := declOrderExt.modifyState env fun (_, set) => (ordered.foldl (fun l (n, _) => n :: l) [], set)
 
   -- Save, basing `.ir` on top of `.ir.sig`
   let irSigFile := (irFile : System.FilePath).addExtension "sig"

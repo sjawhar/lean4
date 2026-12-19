@@ -97,6 +97,8 @@ structure PostponedCompileDecls where
   declNames : Array Name
   /-- Options at time of original call, to be restored for tracing etc. -/
   options : Options
+  /-- The position of the compile in declaration order (`declSlotsExt`). -/
+  slot : Nat := 0
 deriving BEq
 
 /--
@@ -125,9 +127,10 @@ builtin_initialize postponedCompileDeclsExt : SimplePersistentEnvExtension Postp
 /-- Code generation state of a module that `elabCodegenExt` keeps for `leanir`. -/
 inductive ElabCodegenEntry where
   /-- A declaration's impure code, in the order the compiler finished them, with whether it is public,
-  the phases whose body it exports (`isDeclTransparent`) and its simple ground value. -/
+  the phases whose body it exports (`isDeclTransparent`), its simple ground value and the position of
+  its compile in declaration order (`declSlotsExt`). -/
   | decl (decl : Decl .impure) (isPublic : Bool) (transparent : Array Phase)
-      (ground? : Option SimpleGroundExpr)
+      (ground? : Option SimpleGroundExpr) (slot : Nat)
   /-- A closed term the compiler extracted (`cacheClosedTermName`). -/
   | closedTerm (e : Expr) (declName : Name)
   /-- The signature of another module's declaration that this code calls, with what naming its native
@@ -182,7 +185,8 @@ builtin_initialize elabCodegenExt : PersistentEnvExtension ElabCodegenEntry Unit
         seen := seen.insert n
         let some d := impure.find? n | continue
         let transparent := #[Phase.base, .mono, .impure].filter (isDeclTransparent env · n)
-        entries := entries.push (.decl d (isDeclPublic env n) transparent (getSimpleGroundExpr env n))
+        entries := entries.push (.decl d (isDeclPublic env n) transparent (getSimpleGroundExpr env n)
+          ((getDeclSlot? env n).getD 0))
         callees := callees ++ impureCallees d
       for c in callees do
         if seen.contains c then continue
@@ -217,7 +221,9 @@ def resumeCompilation (declName : Name) (baseOpts : Options) : CoreM Unit := do
   -- we did to get here.
   withOptions (fun _ => opts) do
   Core.prependError m!"Failed to compile `{declName}`" do
+    let before := getDeclOrder (← getEnv)
     runCompileDecls decls.declNames baseOpts
+    modifyEnv (assignDeclSlot · before decls.slot)
 
 /--
 Why `declName`, which code being compiled uses, has no code in this elaboration, if it has none
@@ -294,7 +300,9 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
     if let some fnName := Compiler.getImplementedBy? (← getEnv) declName then
       if (← getEnv).header.isModule && (← compiler.postponeCompile.getM) then
         -- must postpone here as well so that visibility marking happens in the correct process
-        modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := #[declName], options := (← getOptions).erase inCompileOption })
+        let (slot, env) := takeDeclSlot (← getEnv) #[declName]
+        setEnv env
+        modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := #[declName], options := (← getOptions).erase inCompileOption, slot })
       else
         -- Ensure the impl target is compiled first so `getLocalDeclAt?` succeeds
         resumeCompilation fnName baseOpts
@@ -319,10 +327,14 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
     checkMeta decl
 
   -- Now that we have done all input checks, check for postponement
+  let mut slot? : Option Nat := none
   if (← getEnv).header.isModule && (← compiler.postponeCompile.getM) then
     modifyEnv (IR.postponedCodegenExt.setState · true)
+    let (slot, env) := takeDeclSlot (← getEnv) (decls.map (·.name))
+    setEnv env
+    slot? := some slot
     let options := ((← getOptions).erase inCompileOption).erase compileForComputabilityOption
-    modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options })
+    modifyEnv (postponedCompileDeclsExt.addEntry · { declNames := decls.map (·.name), options, slot })
     -- meta defs are compiled locally so they are available for execution/compilation without
     -- importing `.ir`; `leanir` emits this code (`elabCodegenExt`) instead of compiling it again. So
     -- are the declarations of a `noncomputable section` (`compileForComputabilityOption`): a failure
@@ -338,7 +350,7 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
       let env ← getEnv
       modifyEnv (postponedCompileDeclsExt.modifyState · fun s => decls.foldl (·.erase ·.name) s)
       try
-        compileNow decls baseOpts
+        compileNowAt slot decls baseOpts
       catch ex =>
         if ex.isInterrupt || ex.isRuntime then throw ex
         setEnv env
@@ -347,8 +359,15 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
     else
       trace[Compiler] "postponing compilation of {decls.map (·.name)}"
       return
-  compileNow decls baseOpts
+  match slot? with
+  | some slot => compileNowAt slot decls baseOpts
+  | none => compileNow decls baseOpts
 where
+  /-- `compileNow` for a compile at `slot` (`declSlotsExt`). -/
+  compileNowAt (slot : Nat) (decls : Array (Decl .pure)) (baseOpts : Options) : CompilerM Unit := do
+    let before := getDeclOrder (← getEnv)
+    compileNow decls baseOpts
+    modifyEnv (assignDeclSlot · before slot)
   /-- Whether `decls` call a declaration whose code is generated later: one of this module still
   postponed (whose compile failed or was left to `leanir`), or one `postponedCodeReason?` names. -/
   hasCalleeWithoutCode (decls : Array (Decl .pure)) : CompilerM Bool := do
