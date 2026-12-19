@@ -120,10 +120,11 @@ partial def collect
   | some (.recInfo v)    => collectExpr v.type
   | some (.inductInfo v) => collectExpr v.type *> v.ctors.forM (collect extFind?)
   | none                 =>
-    -- A private deferred declaration of an imported split module that only its `.olean` gives:
-    -- that part holds no private constant, so the walk cannot see the value
-    if s.placeholders.contains c then
-      modify fun s => { s with unresolved := s.unresolved.insert c }
+    -- Neither the constant nor a stored result is loaded here: a private declaration of an imported
+    -- module whose loaded parts lack it, such as a private deferred declaration of a split module
+    -- that only its `.olean` gives, or a private theorem that the body of a private declaration an
+    -- importer loads from the `.ir.sig` uses. What it depends on is unknown here.
+    modify fun s => { s with unresolved := s.unresolved.insert c }
   let s ← get
   if s.low < pos then
     -- `c` reaches a constant below it on the stack: the component is not complete, and the caller
