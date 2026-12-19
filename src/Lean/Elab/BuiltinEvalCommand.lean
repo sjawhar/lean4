@@ -102,6 +102,9 @@ private def addAndCompileExprForEval (declName : Name) (value : Expr) (allowSorr
       else
         Compiler.compiler.relaxedMetaCheck.set opts true) do
   withOptions (Compiler.compiler.postponeCompile.set · false) do
+  -- The evaluation waits for the compile anyway; run here, it records what it resumed in this
+  -- run's `Core.State.resumedPostponed`, which an asynchronous compile would keep to itself
+  withOptions (Elab.async.set · false) do
     Term.elabMutualDef #[] { header := "" } #[defView]
   assert! (← getEnv).contains declName
   unless allowSorry do
@@ -235,7 +238,7 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
     try
       -- Generate an action without executing it. We use `withoutModifyingEnv` to ensure
       -- we don't pollute the environment with auxiliary declarations.
-      let (act, consts) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
+      let (act, resumed) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
         withSaveInfoContext do -- save the environment post-elaboration (for matchers, let rec, etc.)
           let e ← elabTermForEval term expectedType?
           -- If there is an elaboration error, don't evaluate!
@@ -250,11 +253,12 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
             mkAct id (mkMessageData ·) e
           else
             mkAct Lean.MessageData.ofFormat (mkFormat ·) e
-          return (act, e.getUsedConstants)
-      -- The compile of the action's definition resumed the postponed declarations `e` uses inside
-      -- `withoutModifyingEnv`, which dropped them: compiled again here, they stay compiled for the
-      -- next evaluation
-      liftCoreM <| resumePostponedCompilation consts
+          -- the postponed declarations the compile of the action resumed (`Core.State.resumedPostponed`)
+          return (act, (← getThe Core.State).resumedPostponed)
+      -- `withoutModifyingEnv` dropped the postponed declarations the compile of the action resumed,
+      -- also those of its formatting (`Repr`, `MonadEval`): compiled again here, they stay compiled for
+      -- the next evaluation
+      liftCoreM <| resumePostponedCompilation resumed.toArray
       let res ← act.eval
       return Sum.inr (res, act.printVal)
     catch ex =>

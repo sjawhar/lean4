@@ -310,6 +310,12 @@ structure State where
   `CommandParsedSnapshot` need to be adjusted.
   -/
   snapshotTasks : Array (Language.SnapshotTask Language.SnapshotTree) := #[]
+  /--
+  The declarations whose postponed compilation (`compiler.postponeCompile`) a compile resumed in
+  this run. A `withoutModifyingEnv` around that compile drops their compilation with the
+  environment but keeps this set: `retainResumedPostponedCompilation` compiles them again for good.
+  -/
+  resumedPostponed : NameSet := {}
   deriving Nonempty
 
 /--
@@ -487,12 +493,12 @@ instance : Elab.MonadInfoTree CoreM where
   modifyInfoState f := modify fun s => { s with infoState := f s.infoState }
 
 @[inline] def modifyCache (f : Cache → Cache) : CoreM Unit :=
-  modify fun ⟨env, next, ngen, auxDeclNGen, trace, cache, deps, messages, infoState, snaps⟩ =>
-   ⟨env, next, ngen, auxDeclNGen, trace, f cache, deps, messages, infoState, snaps⟩
+  modify fun ⟨env, next, ngen, auxDeclNGen, trace, cache, deps, messages, infoState, snaps, resumed⟩ =>
+   ⟨env, next, ngen, auxDeclNGen, trace, f cache, deps, messages, infoState, snaps, resumed⟩
 
 @[inline] def modifyRecordedDeps (f : RecordedDeps → RecordedDeps) : CoreM Unit :=
-  modify fun ⟨env, next, ngen, auxDeclNGen, trace, cache, deps, messages, infoState, snaps⟩ =>
-   ⟨env, next, ngen, auxDeclNGen, trace, cache, f deps, messages, infoState, snaps⟩
+  modify fun ⟨env, next, ngen, auxDeclNGen, trace, cache, deps, messages, infoState, snaps, resumed⟩ =>
+   ⟨env, next, ngen, auxDeclNGen, trace, cache, f deps, messages, infoState, snaps, resumed⟩
 
 @[inline] def modifyInstLevelTypeCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
   modifyCache fun ⟨c₁, c₂⟩ => ⟨f c₁, c₂⟩
@@ -1043,7 +1049,7 @@ def Exception.isRuntime (ex : Exception) : Bool :=
 Resumes the compilation of each declaration of `declNames` whose compilation this module postponed
 (`compiler.postponeCompile`), with its postponed dependencies; the compiler installs it. It is
 `Lean.Compiler.LCNF.resumeCompilation`, which the compile of a declaration runs for the postponed
-declarations it uses.
+declarations it uses, and which records them in `Core.State.resumedPostponed`.
 -/
 builtin_initialize resumePostponedCompilationRef : IO.Ref (Array Name → CoreM Unit) ←
   IO.mkRef fun _ => pure ()
