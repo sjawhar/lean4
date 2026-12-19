@@ -1198,8 +1198,8 @@ protected def collectAxioms : CliM PUnit := do
   let buildConfig := mkBuildConfig opts
   -- The workspace's build lock is held from the setup to the end of the query, which reads the import artifacts that a
   -- build deletes and writes part by part. In the compile of a module of a build that holds it (`#print axioms` in a
-  -- `module`), it is borrowed: that build waits for the compile, and writes none of its finished imports.
-  ws.withBuildLock (lock := !(← ws.inheritsBuildLock)) do
+  -- `module`), it is held through the descriptor the compile inherited: that build waits for the compile.
+  ws.withBuildLock (inherited := true) do
     let setup ← ws.runBuild (setupServerModule leanFile leanPath header) buildConfig (buildLock := false)
     IO.println (toJson (← Lean.CollectAxioms.handleRequest req setup.importArts)).compress
 

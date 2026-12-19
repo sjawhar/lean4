@@ -21,37 +21,34 @@ processes Lake spawns while it is held inherit it (see `spawnProc`).
 -/
 public builtin_initialize buildLockHandle : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
 
-/-- The real path of the lock file of `buildLockHandle`, while this process holds it. -/
-public builtin_initialize buildLockFile : IO.Ref (Option String) ← IO.mkRef none
-
 /--
 The environment variable by which a Lake process that holds a workspace's build lock tells the processes it spawns
-(`spawnProc`) that it holds it: its process id and the lock file's real path (`buildLockFile`), separated by a space.
-A Lake run inside such a process (`lake collect-axioms`, which `#print axioms` in the compile of a `module` runs)
-uses the workspace without taking the lock its ancestor holds (`Workspace.inheritsBuildLock`).
+(`spawnProc`) the number of the lock's file descriptor, which they inherit. A Lake run inside such a process (`lake
+collect-axioms`, which `#print axioms` in the compile of a `module` runs) locks the workspace through that descriptor
+if it refers to the workspace's lock file (`Workspace.withBuildLock (inherited := true)`).
 -/
-public def buildLockHolderVar : String := "LAKE_BUILD_LOCK_HOLDER"
+public def buildLockFdVar : String := "LAKE_BUILD_LOCK_FD"
 
 /--
 Spawns a process. Every process Lake's own code starts is spawned here, one spawn at a time (code
 that a package's configuration runs, such as a custom target, may start processes itself). The
 processes a build spawns inherit the workspace build lock (`buildLockHandle`), so that the compilers
-of a killed Lake keep the workspace locked until they exit, and learn that this process holds it
-(`buildLockHolderVar`). A process that may outlive the build in
+of a killed Lake keep the workspace locked until they exit, and learn its descriptor's number
+(`buildLockFdVar`). A process that may outlive the build in
 a session of its own (the detached `lake cache push` of the shared remote cache, the cache token command, the `lean-remote` bridge of a probe of the build service) is spawned
 with `inheritBuildLock := false`: the lock is made non-inheritable for that spawn only, which no
-other spawn can overlap, and the process is told of no lock.
+other spawn can overlap, and the process is told of no descriptor.
 -/
 public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
     IO (IO.Process.Child args.toStdioConfig) :=
   spawnMutex.atomically do
-    let lock? ← if inheritBuildLock then pure none else buildLockHandle.get
-    let pid ← IO.Process.getPID
-    let file? ← buildLockFile.get
-    let env := match inheritBuildLock, file? with
-      | true, some f => args.env.push (buildLockHolderVar, some s!"{pid} {f}")
-      | true, none => args.env
-      | false, _ => args.env.push (buildLockHolderVar, none)
+    let lock? ← buildLockHandle.get
+    let mut env := args.env
+    if !inheritBuildLock then
+      env := env.push (buildLockFdVar, none)
+    else if let some h := lock? then
+      env := env.push (buildLockFdVar, some (toString (← h.fd)))
+    let lock? := if inheritBuildLock then none else lock?
     if let some h := lock? then h.setInheritable false
     try IO.Process.spawn { args with env }
     finally if let some h := lock? then h.setInheritable true

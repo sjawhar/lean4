@@ -831,6 +831,24 @@ still releases it at once).
 opaque setInheritable (h : @& Handle) (inheritable : Bool) : IO Unit
 
 /--
+The number of the handle's underlying file descriptor (on Windows, its C runtime file descriptor), the number by
+which the processes spawned while it is inheritable (`setInheritable`) find the descriptor they inherited
+(`lockInherited`).
+-/
+@[extern "lean_io_prim_handle_fd"] opaque fd (h : @& Handle) : IO UInt32
+
+/--
+Takes an exclusive lock on the file `path` through the file descriptor `fd` that this process inherited
+(`setInheritable`, `fd`), if `fd` is open and refers to the file `path` names; returns whether it does. On Unix-like
+systems a lock belongs to the open file, which inherited descriptors share, and lasts until the last descriptor of the
+open file is closed or `unlock`ed: if an ancestor took the lock through this open file, this returns at once, and the
+lock lasts at least as long as this process keeps `fd` open; otherwise it waits for the lock as `lock` does. Throws on
+Windows.
+-/
+@[extern "lean_io_prim_handle_lock_inherited"]
+opaque lockInherited (fd : UInt32) (path : @& FilePath) : IO Bool
+
+/--
 Returns `true` if a handle refers to a Windows console or a Unix terminal.
 -/
 @[extern "lean_io_prim_handle_is_tty"] opaque isTty (h : @& Handle) : BaseIO Bool
