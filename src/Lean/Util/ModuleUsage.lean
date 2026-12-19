@@ -232,12 +232,16 @@ def Markers.ofPayload? (payload : Array (Name × Digest)) : Option Markers := do
   return { provides }
 
 structure State where
-  /-- Per imported module, its digest payload: empty if its `.olean` carries no digests (written without
-  `lean --usage`, or by a toolchain without this extension); otherwise its `Markers.entries`, then its digests
-  sorted by name. -/
+  /-- Per imported module, its digest payload at the level the current module loaded it: empty if its `.olean` carries
+  no digests (written without `lean --usage`, or by a toolchain without this extension); otherwise its
+  `Markers.entries`, then its digests sorted by name. For a `module` file loaded at the exported level these are its
+  exported digests (E), for one loaded with its private part (`import all`, or a non-module importer) its private
+  digests (P). -/
   importedModuleEntries : Array (Array (Name × Digest)) := #[]
-  /-- The current module's digests and markers, if `setLocalDigests` stored them for the `.olean` write. -/
+  /-- The current module's private digests and markers, if `setLocalDigests` stored them for the `.olean` write. -/
   localDigests? : Option (Array (Name × Digest) × Markers) := none
+  /-- A `module` file's exported digests and markers (E), if `setLocalDigests` stored them. -/
+  localExported? : Option (Array (Name × Digest) × Markers) := none
 instance : Inhabited State := ⟨{}⟩
 
 /-- The digest of node `c` if module `i` (the module defining `c`) wrote one. -/
@@ -291,17 +295,42 @@ def State.usedNodes (s : State) (env : Environment) (x : Name) : Array Name :=
   let o := s.ownerOf r? x
   if o != x && (env.getKernelDeclarersIfOther? x r?).isSome then #[o, x] else #[o]
 
+/-- The payload entries of `own` with its markers. -/
+private def payloadOf (o : Option (Array (Name × Digest) × Markers)) : Array (Name × Digest) :=
+  o.elim #[] fun (own, markers) => markers.entries ++ own
+
 /-- Private, so that a module's code cannot rewrite the digests it sees for its imports. -/
 private builtin_initialize ext : PersistentEnvExtension (Name × Digest) (Name × Digest) State ←
   registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
     mkInitial := pure {}
     addImportedFn := fun es => pure { importedModuleEntries := es }
     addEntryFn := fun s _ => s
-    -- Private level only: digests cover private constants and unexposed bodies, which must not change the
-    -- exported `.olean` of a `module` file. Non-module files are written and read at the private level.
+    -- A `module` file's exported and server parts carry its exported digests (E), which describe its exported view
+    -- alone, so that its `.olean` changes only when that view does; its private part carries the private digests (P),
+    -- which cover private constants and unexposed bodies. An importer loads the payload of the level it reads. A
+    -- non-module file is written and read at the private level.
     exportEntriesFnEx := fun _ s =>
-      let es := s.localDigests?.elim #[] fun (own, markers) => markers.entries ++ own
-      { exported := #[], server := #[], «private» := es }
+      let e := payloadOf s.localExported?
+      { exported := e, server := e, «private» := payloadOf s.localDigests? }
+    asyncMode := .mainOnly
+  }
+
+/-- The exported digests (E) of the `module` files an importer loads with their private part, which `ext` gives it
+their private digests of. -/
+private structure ExportedState where
+  importedModuleEntries : Array (Array (Name × Digest)) := #[]
+  /-- The current module's exported payload, as `State.localExported?`. -/
+  local? : Option (Array (Name × Digest) × Markers) := none
+instance : Inhabited ExportedState := ⟨{}⟩
+
+/-- A `module` file's exported digests (E) again in its private part, for an importer that loads that part: its own
+exported digests refer to an import's exported digests, and its reads in the exported view are checked against them. -/
+private builtin_initialize extE : PersistentEnvExtension (Name × Digest) (Name × Digest) ExportedState ←
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
+    mkInitial := pure {}
+    addImportedFn := fun es => pure { importedModuleEntries := es }
+    addEntryFn := fun s _ => s
+    exportEntriesFnEx := fun _ s => { exported := #[], server := #[], «private» := payloadOf s.local? }
     asyncMode := .mainOnly
   }
 
@@ -320,11 +349,29 @@ private opaque irExtraConstNames (env : Environment) (level : OLeanLevel) (inclu
 
 /-- The names the current module provides to its importers' resolvers (`Environment.getModuleIdxFor?`): its kernel
 constants and its compiled names, each sorted, as its `.olean` lists them at the private level (`mkModuleData`), the
-level at which a non-`module` file is written and read. A `module` file's bytes are pinned by Lake's `modsysHash`. -/
+level at which a non-`module` file is written and read and at which a `module` file's private part is. -/
 def ownProvides (env : Environment) : Array Name × Array Name :=
   let priv := env.setExporting false
   let kernel := priv.toKernelEnv.constants.foldStage2 (fun ns n _ => ns.push n) #[]
   (kernel.qsort Name.quickLt, (irExtraConstNames priv .private).qsort Name.quickLt)
+
+/-- The current module's kernel constants as `mkModuleData` writes them at the exported level, each with its `refs`:
+every kernel constant whose exported form `Environment.find?` gives under `setExporting true` (a theorem, and a
+definition or opaque that is not exposed, as an axiom; a private declaration not at all), in that form, sorted by
+name as the serializer sorts them. The refs are those of the exported form. -/
+def exportedConsts (env : Environment) : Array (Name × ConstantInfo × Array Name) :=
+  let pub := env.setExporting true
+  let cs := env.toKernelEnv.constants.foldStage2 (fun cs n _ =>
+    match pub.find? n with
+    | some ci => cs.push (n, ci, refs pub ci)
+    | none => cs) (#[] : Array (Name × ConstantInfo × Array Name))
+  cs.qsort fun a b => Name.quickLt a.1 b.1
+
+/-- The names a `module` file provides to the resolvers of importers that load its exported level: its exported kernel
+constants (`exportedConsts`) and its compiled names at that level (`getIRExtraConstNames`), each sorted. -/
+def exportedProvides (env : Environment) (consts : Array (Name × ConstantInfo × Array Name)) :
+    Array Name × Array Name :=
+  (consts.map (·.1), (irExtraConstNames env .exported).qsort Name.quickLt)
 
 /-- The imported declarations the current module gives a non-local attribute (`indirectModUseExt`), sorted: an
 importer that records an extra module use of one of them (`recordExtraModUseFromDecl`) records this module too. -/
@@ -336,16 +383,20 @@ def ownIndirect (env : Environment) : Array Name :=
 def providesDigestOf (provides : Array Name × Array Name) (indirect : Array Name) : Digest :=
   (({} : Enc).array provides.1 Enc.name |>.array provides.2 Enc.name |>.array indirect Enc.name).finish
 
-/-- The current module's `ownProvides` once `setLocalDigests` stored them, exported as the two arrays. Private level
-only, as `ext`. -/
+/-- The current module's `ownProvides`, and a `module` file's `exportedProvides`, once `setLocalDigests` stored them,
+each exported as the two arrays: the exported provides at the exported and server levels, the private ones at the
+private level, as `ext`. -/
 private builtin_initialize providesExt :
-    PersistentEnvExtension (Array Name) (Array Name) (Option (Array Name × Array Name)) ←
+    PersistentEnvExtension (Array Name) (Array Name)
+      (Option ((Array Name × Array Name) × Option (Array Name × Array Name))) ←
   registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
     addEntryFn := fun s _ => s
     exportEntriesFnEx := fun _ s =>
-      { exported := #[], server := #[], «private» := s.elim #[] fun (k, e) => #[k, e] }
+      let arrays (p : Array Name × Array Name) := #[p.1, p.2]
+      let e := (s.bind (·.2)).elim #[] arrays
+      { exported := e, server := e, «private» := s.elim #[] (arrays ·.1) }
     asyncMode := .mainOnly
   }
 
@@ -414,9 +465,9 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
     { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
 
 /-- Digests of the current module's nodes: SCCs in dependency order; each SCC's digest hashes its members'
-names and local digests with the name and digest of every node outside it that they refer to (tagged absent if
-it has no digest). -/
-private def compute (env : Environment) (s : State) (nodes : Array Node) : Array (Name × Digest) := Id.run do
+names and local digests with the name and digest of every node outside it that they refer to, a node of another
+module with its digest from `digestOf` (tagged absent if it has none). -/
+private def computeWith (nodes : Array Node) (digestOf : Name → Option Digest) : Array (Name × Digest) := Id.run do
   let byName : Std.HashMap Name Node := nodes.foldl (fun m n => m.insert n.name n) {}
   let sccs := SCC.scc (nodes.map (·.name)).toList fun n => byName[n]!.refs.toList.filter byName.contains
   let mut out : Std.HashMap Name Digest := {}
@@ -425,14 +476,15 @@ private def compute (env : Environment) (s : State) (nodes : Array Node) : Array
     let d := ({} : Enc).array (scc.toArray.qsort Name.quickLt) (fun e m =>
       let node := byName[m]!
       e.name m |>.digest node.localDigest |>.array (node.refs.filter (!members.contains ·)) fun e r =>
-        e.name r |>.opt (out[r]? <|> s.digestOf env r) Enc.digest) |>.finish
+        e.name r |>.opt (out[r]? <|> digestOf r) Enc.digest) |>.finish
     for m in scc do out := out.insert m d
   return (nodes.map fun n => (n.name, out[n.name]!)).qsort fun a b => Name.quickLt a.1 b.1
 
 /-- `localDigests` of `nodes`, which the usage writer computed (`ownNodes`): private, as other nodes would read the
-digests of the imported declarations they name unrecorded. -/
+digests of the imported declarations they name unrecorded. Each import's digests are those of the level the current
+module loaded it at (`State`). -/
 private def localDigestsOf (env : Environment) (nodes : Array Node) : Array (Name × Digest) :=
-  compute env (state env) nodes
+  computeWith nodes ((state env).digestOf env)
 
 /-- The digests of the current module's nodes (`ownNodes`). -/
 def localDigests (env : Environment) : Array (Name × Digest) :=
@@ -568,17 +620,17 @@ private def TableEntries.ofModule (env : Environment) (i : ModuleIdx) : TableEnt
   metas := declMetaEntriesRaw env i
 
 /-- The current module's `TableEntries` as its importers read them (`ofModule env i`): the entries its `.olean`
-exports at the private level, which is where the module's digests are (`ext`). -/
-private def TableEntries.ofExports (env : Environment) : TableEntries where
-  csimp := (Compiler.CSimp.ext.ext.exportedEntriesRaw env).«private»
-  insts := (Meta.instanceExtension.ext.exportedEntriesRaw env).«private»
-  reds := (reducibilityExtraExt.ext.exportedEntriesRaw env).«private»
-  classes := (PersistentEnvExtension.exportedEntriesRaw classExtension env).«private»
-  passes := (Compiler.LCNF.passManagerExt.exportedEntriesRaw env).«private»
-  folders := (Compiler.LCNF.Simp.ConstantFold.folderExt.exportedEntriesRaw env).«private»
-  hints := (Meta.unificationHintExtension.ext.exportedEntriesRaw env).«private»
-  matchers := (PersistentEnvExtension.exportedEntriesRaw Meta.Match.Extension.extension env).«private»
-  metas := declMetaExportedEntries env
+exports at `level`, the level of the digests they go with (`ext`). -/
+private def TableEntries.ofExports (env : Environment) (level : OLeanLevel := .private) : TableEntries where
+  csimp := (Compiler.CSimp.ext.ext.exportedEntriesRaw env).get level
+  insts := (Meta.instanceExtension.ext.exportedEntriesRaw env).get level
+  reds := (reducibilityExtraExt.ext.exportedEntriesRaw env).get level
+  classes := (PersistentEnvExtension.exportedEntriesRaw classExtension env).get level
+  passes := (Compiler.LCNF.passManagerExt.exportedEntriesRaw env).get level
+  folders := (Compiler.LCNF.Simp.ConstantFold.folderExt.exportedEntriesRaw env).get level
+  hints := (Meta.unificationHintExtension.ext.exportedEntriesRaw env).get level
+  matchers := (PersistentEnvExtension.exportedEntriesRaw Meta.Match.Extension.extension env).get level
+  metas := declMetaExportedEntries env level
 
 /-- A digest of one module's entries in the cross-module compiler tables (`t`): `@[csimp]` replacements, instances
 and classes declared for another module's declaration, reducibility set for another module's declaration,
@@ -662,44 +714,62 @@ structure TableRecord where
   digests : Array (Name × Option Digest)
   deriving Inhabited
 
-/-- The current module's `TableRecord`, from its exported entries (`TableEntries.ofExports`), its kernel constants
-`provides.1` (`ownProvides`) and its digests `own` (`localDigests`), answering `digestOf` as the module's own
-`closureDigest` does (`State.closureDigestOf`). -/
-def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name) :
-    TableRecord :=
+/-- The current module's `TableRecord` at `level`: from its entries exported at that level
+(`TableEntries.ofExports`), its kernel constants `kernel` and digests `own` at that level, answering `digestOf` (for
+the private level, as the module's own `closureDigest` does, `State.closureDigestOf`). -/
+def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (kernel : Array Name)
+    (digestOf : Name → Option Digest) (level : OLeanLevel := .private) : TableRecord :=
   let ownMap : Std.HashMap Name Digest := own.foldl (fun m (n, d) => m.insert n d) {}
-  let digestOf := (state env).closureDigestOf env ownMap
   let answer (n : Name) : StateM (Array (Name × Option Digest)) (Option Digest) := do
-    let d := digestOf n
+    let d := ownMap[n]? <|> digestOf n
     modify (·.push (n, d))
     return d
-  let (digest, digests) := (tableDigestM (TableEntries.ofExports env) provides.1 (ownMap[·]?) answer).run #[]
+  let (digest, digests) := (tableDigestM (TableEntries.ofExports env level) kernel (ownMap[·]?) answer).run #[]
   { digest, digests }
 
-/-- Private like `ext`, which holds the module's other digests. -/
-private builtin_initialize tableExt : PersistentEnvExtension TableRecord TableRecord (Option TableRecord) ←
+/-- Private like `ext`, which holds the module's other digests: the private record at the private level, a `module`
+file's exported record at the exported and server levels. -/
+private builtin_initialize tableExt :
+    PersistentEnvExtension TableRecord TableRecord (Option (TableRecord × Option TableRecord)) ←
   registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
-    addEntryFn := fun _ r => some r
-    exportEntriesFnEx := fun _ r? => { exported := #[], server := #[], «private» := r?.toArray }
+    addEntryFn := fun s _ => s
+    exportEntriesFnEx := fun _ s =>
+      let e := (s.bind (·.2)).toArray
+      { exported := e, server := e, «private» := (s.map (·.1)).toArray }
     asyncMode := .mainOnly
   }
 
-/-- Module `i`'s `TableRecord`, if its `.olean` has one. Private, as it reads it unrecorded, for the usage writer. -/
+/-- Module `i`'s `TableRecord` at the level the current module loaded it, if its `.olean` has one. Private, as it reads
+it unrecorded, for the usage writer. -/
 private def tableRecord? (env : Environment) (i : ModuleIdx) : Option TableRecord :=
   (tableExt.getModuleEntriesRaw env i)[0]?
 
-/-- Only the closure-valued metadata is persisted. The local declaration digests stay available
-for the sidecar without duplicating them in the olean. -/
+/-- Only the closure-valued metadata is persisted. The local declaration digests stay available for the sidecar without
+duplicating them in the olean. The private read digests at the private level, a `module` file's exported ones at the
+exported and server levels. -/
 private builtin_initialize extDigestsExt :
-    PersistentEnvExtension ImportReadDigests OwnReadDigests (Option OwnReadDigests) ←
+    PersistentEnvExtension ImportReadDigests ImportReadDigests (Option (OwnReadDigests × Option OwnReadDigests)) ←
   registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
     mkInitial := pure none
     addImportedFn := fun _ => pure none
-    addEntryFn := fun _ d => some d
-    exportEntriesFnEx := fun _ d =>
-      { exported := #[], server := #[], «private» := d.toArray.map (·.toImportReadDigests) }
+    addEntryFn := fun s _ => s
+    exportEntriesFnEx := fun _ s =>
+      let e := ((s.bind (·.2)).map (·.toImportReadDigests)).toArray
+      { exported := e, server := e, «private» := ((s.map (·.1)).map (·.toImportReadDigests)).toArray }
+  }
+
+/-- A `module` file's exported read digests again in its private part, for an importer that loads that part and makes
+reads in its exported view (as `extE`), with the rows of its declaration-keyed entries (`OwnReadDigests.extDecls`),
+which that importer cannot digest from the private entries it loads. -/
+private builtin_initialize extDigestsExtE :
+    PersistentEnvExtension OwnReadDigests OwnReadDigests (Option OwnReadDigests) ←
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, moduleEntries := false, pureImport := some true }) {
+    mkInitial := pure none
+    addImportedFn := fun _ => pure none
+    addEntryFn := fun s _ => s
+    exportEntriesFnEx := fun _ s => { exported := #[], server := #[], «private» := s.toArray }
   }
 
 private def entryDigest {α : Type} (value : α) : Digest :=
@@ -748,12 +818,31 @@ private unsafe def scopeGroupsUnsafe (entries : Array EnvExtensionEntry) : Array
 @[implemented_by scopeGroupsUnsafe]
 private opaque scopeGroups (entries : Array EnvExtensionEntry) : Array (Name × NonScalar)
 
-/-- Private-level exports, exactly as ordinary importers load them. Hashing forces thunks/tasks
-before writeModule, while their user code can still record imported reads. All values, those of every extension, the
-theorems and the instance groups, share one memo. -/
-private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : IO OwnReadDigests := do
-  -- the module's nodes: its kernel constants and the compiler-only names that fold into none (`ownNodes`)
-  let nodes : NameHashSet := own.foldl (·.insert ·.1) {}
+/-- An extension the usage writer reads, with its entries as `writeModule` exports them at every level, computed once:
+an exporter can run user code. -/
+private structure ExtExport where
+  ext : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState
+  entries : OLeanEntries (Array EnvExtensionEntry)
+
+/-- The extensions whose usage policy records module entries and the own tables that hold no compiled code, each with
+its exported entries (`ExtExport`); for a `module` file, whose exported digests cover its exported compiled entries,
+every own table (`digestedOwnTables`). -/
+private def collectExports (env : Environment) : IO (Array ExtExport) := do
+  let mut out := #[]
+  for ext in (← persistentEnvExtensionsRef.get) do
+    let own := digestedOwnTables.contains ext.name &&
+      (env.header.isModule || !compiledCodeTables.contains ext.name)
+    unless ext.usagePolicy.moduleEntries || own do continue
+    out := out.push { ext, entries := ext.exportedEntriesForOutput env }
+  return out
+
+/-- The read digests of the current module's exports at `level`, exactly as importers that load that level read them
+(`exports`); `nodes` are its digest nodes at that level (`ownNodes`, `exportedNodes`), `consts` its kernel constants
+at that level (a theorem gives an exact row) and `header` its ordered header at that level. Hashing forces
+thunks/tasks before writeModule, while their user code can still record imported reads. All values, those of every
+extension, the theorems and the instance groups, share one memo. -/
+private def ownReadDigestsAt (env : Environment) (exports : Array ExtExport) (level : OLeanLevel)
+    (nodes : NameHashSet) (consts : Array (Name × ConstantInfo)) (header : Digest) : OwnReadDigests := Id.run do
   let mut values : Array NonScalar := #[]
   -- Each row holds the index in `values` of the value whose digest it takes.
   let mut modRows : Array (Name × Nat) := #[]
@@ -764,13 +853,14 @@ private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : 
   -- (`ownerOf`): a public reader of such a table returns the whole entry, while the own digest that covers the read
   -- (`compiledEnc`) encodes only what the compiler reads of it.
   let mut ownEntries : NameMap (Array (Name × Name × NonScalar)) := {}
-  for ext in (← persistentEnvExtensionsRef.get) do
+  for x in exports do
+    let ext := x.ext
     let policy := ext.usagePolicy
     let ownKey? := if digestedOwnTables.contains ext.name && !compiledCodeTables.contains ext.name then
         (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name
       else none
     unless policy.moduleEntries || ownKey?.isSome do continue
-    let entries := (ext.exportedEntriesForOutput env).private
+    let entries := x.entries.get level
     if let some key := ownKey? then
       let (indices, groups) := keyedGroups entries key
       for (n, i) in indices do
@@ -796,16 +886,11 @@ private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : 
         for (ns, es) in scopeGroups entries do
           scopeRows := scopeRows.push (ext.name, ns, values.size)
           values := values.push es
-  let (vs, theoremRows) := env.checked.get.constants.foldStage2
-    (fun (acc : Array NonScalar × Array (Name × Nat)) n ci =>
-      match ci with
-      | .thmInfo _ =>
-        let (vs, rows) := acc
-        -- the size before the push, which then finds `vs` unshared
-        let rows := rows.push (n, vs.size)
-        (vs.push (nonScalar ci), rows)
-      | _ => acc) (values, #[])
-  values := vs
+  let mut theoremRows : Array (Name × Nat) := #[]
+  for (n, ci) in consts do
+    if let .thmInfo _ := ci then
+      theoremRows := theoremRows.push (n, values.size)
+      values := values.push (nonScalar ci)
   -- A declaration's exact row: its kernel data if it is a theorem, with its own-table entries if it has any.
   let mut exactRows : Array (Name × Nat) := #[]
   for (n, i) in theoremRows do
@@ -818,7 +903,7 @@ private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : 
   for (n, es) in ownEntries.toArray do
     exactRows := exactRows.push (n, values.size)
     values := values.push (nonScalar es)
-  let entries := (Meta.instanceExtension.ext.exportedEntriesRaw env).private
+  let entries := (Meta.instanceExtension.ext.exportedEntriesRaw env).get level
   let (instances, groups) := keyedGroups entries fun
     | .global a | .scoped _ a =>
       if let some (Meta.DiscrTree.Key.const cls _) := a.keys[0]? then some cls else none
@@ -829,27 +914,238 @@ private def ownReadDigests (env : Environment) (own : Array (Name × Digest)) : 
   let digests := objDigests values
   let digestAt (i : Nat) : Digest := digests[i]!.getD unvouchedDigest
   return {
-    headerDigest := ownHeaderDigest env
+    headerDigest := header
     extMods := (modRows.map fun (e, i) => (e, digestAt i)).qsort nameDigestLt
     extDecls := (declRows.map fun (e, n, i) => (e, n, digestAt i)).qsort twoNameDigestLt
     extScopes := (scopeRows.map fun (e, ns, i) => (e, ns, digestAt i)).qsort twoNameDigestLt
     extInsts := insts.map fun (cls, i) => (cls, digestAt i)
     ownTheorems := (exactRows.map fun (n, i) => (n, digestAt i)).qsort nameDigestLt }
 
+/-! ## The exported digests (E)
+
+An importer that loads only a `module` file's `.olean` sees its exported view: the kernel constants `mkModuleData`
+writes at `OLeanLevel.exported` (`exportedConsts`), the compiler names and entries each table exports at that level
+(`exportEntriesFnEx`'s `exported`, opaque where a body is not exported, a `meta` declaration's IR in full) and every
+extension's exported entries. The exported digests are computed from exactly that data, and Merkle-closed over the
+exported digests of the declarations it names, so they hold nothing absent from the exported view: they change only
+when that view does, and so do the bytes of the `.olean` that carries them. -/
+
+/-- The entry of `c` in a payload (`State.importedModuleEntries`), if it has one. -/
+private def findIn? (payload : Array (Name × Digest)) (c : Name) : Option Digest :=
+  if payload.size ≤ Markers.count then none else
+  (·.2) <$> payload.binSearch (c, default) (fun a b => Name.quickLt a.1 b.1) (lo := Markers.count)
+
+/-- Each imported module's exported payload (E), by module index: for a `module` file loaded at the exported level its
+`ext` payload, for one loaded with its private part its `extE` payload; empty for a non-module file, which has none.
+Private, as it reads them unrecorded, for the usage writer. -/
+private def exportedTables (env : Environment) : Array (Array (Name × Digest)) :=
+  let s := state env
+  let es := (extE.getStateRaw (asyncMode := .mainOnly) env).importedModuleEntries
+  let moduleData := env.header.moduleDataSealed.get
+  env.header.modules.mapIdx fun i imp =>
+    if !(moduleData[i]?.any (·.isModule)) then #[]
+    else if imp.importAll then es[i]?.getD #[]
+    else s.importedModuleEntries[i]?.getD #[]
+
+/-- The exported digests (E) of the imported `module` file `mod`, without its markers, as the current module loaded
+them (`exportedTables`); `none` if it is not imported or carries none. Unrecorded; for tests and diagnostics. -/
+def importedExported? (env : Environment) (mod : Name) : Option (Array (Name × Digest)) := do
+  let i ← env.getModuleIdx? mod
+  let t := (exportedTables env)[i.toNat]?.getD #[]
+  guard (t.size > Markers.count)
+  return t.extract Markers.count t.size
+
+/-- The private digests (P) of the imported module `mod`, without its markers, if the current module loaded its private
+level; `none` otherwise. Unrecorded; for tests and diagnostics. -/
+def importedPrivate? (env : Environment) (mod : Name) : Option (Array (Name × Digest)) := do
+  let i ← env.getModuleIdx? mod
+  guard (env.header.modules[i.toNat]?.any (·.importAll))
+  let t := (state env).importedModuleEntries[i.toNat]?.getD #[]
+  guard (t.size > Markers.count)
+  return t.extract Markers.count t.size
+
+/-- The exported digest of the imported name `c` (as `State.digestOf` gives its digest at the level its module was
+loaded at): its defining module's, and with each other kernel declarer's when it has others. -/
+private def exportedDigestOf (env : Environment) (tables : Array (Array (Name × Digest))) (c : Name) :
+    Option Digest :=
+  let find (i : ModuleIdx) := findIn? (tables[i.toNat]?.getD #[]) c
+  let r? := env.getModuleIdxFor? c
+  let d? := r?.bind find
+  match env.getKernelDeclarersIfOther? c r? with
+  | none => d?
+  | some ks => some (({} : Enc).opt d? Enc.digest |>.array ks fun e k => e.opt (find k) Enc.digest).finish
+
+/-- The exported nodes a use of the imported name `x` depends on (as `State.usedNodes` at the loaded level). -/
+private def exportedUsedNodes (env : Environment) (tables : Array (Array (Name × Digest))) (x : Name) : Array Name :=
+  let r? := env.getModuleIdxFor? x
+  let o := match r? with
+    | some i =>
+      let t := tables[i.toNat]?.getD #[]
+      if t.size ≤ Markers.count then x else ModuleUsage.ownerOf (fun c => (findIn? t c).isSome) x
+    | none => x
+  if o != x && (env.getKernelDeclarersIfOther? x r?).isSome then #[o, x] else #[o]
+
+/-- The current module's LCNF base and mono declarations, impure signatures and IR declarations as their tables export
+them at the exported level, by name: a declaration that is not public is absent, one whose body is not exported has an
+opaque body, a `meta` declaration's IR is whole. -/
+private structure ExportedCompiled where
+  base : Std.HashMap Name (Compiler.LCNF.Decl .pure) := {}
+  mono : Std.HashMap Name (Compiler.LCNF.Decl .pure) := {}
+  sigs : Std.HashMap Name (Compiler.LCNF.Signature .impure) := {}
+  ir : Std.HashMap Name IR.Decl := {}
+
+/-- `ext`'s entries as `writeModule` exports them at the exported level. -/
+private def exportedEntriesOf {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) : Array α :=
+  (ext.exportedEntriesForOutput env).exported
+
+private def ExportedCompiled.ofEnv (env : Environment) : ExportedCompiled where
+  base := (exportedEntriesOf Compiler.LCNF.baseExt env).foldl (fun m d => m.insert d.name d) {}
+  mono := (exportedEntriesOf Compiler.LCNF.monoExt env).foldl (fun m d => m.insert d.name d) {}
+  sigs := (exportedEntriesOf Compiler.LCNF.impureSigExt env).foldl (fun m d => m.insert d.name d) {}
+  ir := (exportedEntriesOf IR.declMapExt env).foldl (fun m d => m.insert d.name d) {}
+
+/-- Each name's entries in the own tables (`digestedOwnTables`, compiled-code tables included) at the exported level,
+as (extension, digest of the name's entries), and the digest of the whole exported entries of each own table that
+names no declaration per entry (no `entryKey?`, no `ownTableKey?`), which every node's digest then takes. -/
+private def exportedOwnRows (exports : Array ExtExport) :
+    Std.HashMap Name (Array (Name × Digest)) × Array (Name × Digest) := Id.run do
+  let mut values : Array NonScalar := #[]
+  let mut keyed : Array (Name × Name × Nat) := #[]
+  let mut whole : Array (Name × Nat) := #[]
+  for x in exports do
+    let ext := x.ext
+    unless digestedOwnTables.contains ext.name do continue
+    let entries := x.entries.exported
+    if entries.isEmpty then continue
+    match (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name with
+    | some key =>
+      let (indices, groups) := keyedGroups entries key
+      for (n, i) in indices do
+        keyed := keyed.push (n, ext.name, values.size)
+        values := values.push (keyedEntriesValue groups[i]!)
+    | none =>
+      whole := whole.push (ext.name, values.size)
+      values := values.push (nonScalar entries)
+  let digests := objDigests values
+  let digestAt (i : Nat) : Digest := digests[i]!.getD unvouchedDigest
+  let rows := keyed.foldl (init := {}) fun (m : Std.HashMap Name (Array (Name × Digest))) (n, e, i) =>
+    m.alter n fun o => some ((o.getD #[]).push (e, digestAt i))
+  return (rows, whole.map fun (e, i) => (e, digestAt i))
+
+/-- The exported compiled interface of `x`: its exported LCNF declarations, impure signature and IR declaration (which
+give the names they mention), its entries in the own tables at the exported level, and its meta mark. -/
+private def exportedCompiledEnc (env : Environment) (ec : ExportedCompiled)
+    (rows : Std.HashMap Name (Array (Name × Digest))) (x : Name) (s : CEnc) : CEnc :=
+  let s := s.opt (ec.base[x]?) LCNFEnc.decl
+  let s := s.opt (ec.mono[x]?) LCNFEnc.decl
+  let s := s.opt (ec.sigs[x]?) LCNFEnc.signature
+  let s := s.opt (ec.ir[x]?) IREnc.decl
+  let rs := rows.getD x #[]
+  { s with e := s.e.array rs fun e (n, d) => e.name n |>.digest d } |>.bool (isDeclMeta env x)
+
+/-- A `module` file's nodes at the exported level, as `ownNodes` at the private level: its exported kernel constants
+(`consts`), and each compiled name of that level that folds into none of them (`extra`, and the names of its exported
+compiled and own-table entries), with every compiled name folded into its owner. A node's local digest covers its
+exported kernel data, the axioms its module exports for it, the exported compiled interface of its name and of each name
+folded into it (`exportedCompiledEnc`), and the own tables that name no declaration (`whole`). Its refs are the names
+its exported kernel data and compiled entries mention, each mapped to its node, in its module's exported digests
+(`tables`) or here. -/
+private def exportedNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name))
+    (ec : ExportedCompiled) (rows : Std.HashMap Name (Array (Name × Digest))) (whole : Array (Name × Digest))
+    (extra : Array Name) (tables : Array (Array (Name × Digest))) : Array Node := Id.run do
+  let axioms := (storedExportedAxioms? env).getD #[]
+  let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
+    consts.foldl (fun m (n, ci, rs) => m.insert n (ci, rs)) {}
+  let mut compiled : NameSet := extra.foldl (·.insert ·) {}
+  compiled := ec.base.fold (fun s n _ => s.insert n) compiled
+  compiled := ec.mono.fold (fun s n _ => s.insert n) compiled
+  compiled := ec.sigs.fold (fun s n _ => s.insert n) compiled
+  compiled := ec.ir.fold (fun s n _ => s.insert n) compiled
+  compiled := rows.fold (fun s n _ => s.insert n) compiled
+  let mut folded : Std.HashMap Name (Array Name) := {}
+  for x in compiled.toArray do
+    unless kernel.contains x do
+      folded := folded.alter (ownerOf kernel.contains x) fun o => some ((o.getD #[]).push x)
+  let localOwner (x : Name) : Name :=
+    if kernel.contains x || folded.contains x then x else ownerOf kernel.contains x
+  -- Each base of the module with its derived constants of the module (`derivedBase?`).
+  let fwd : Std.HashMap Name (Array Name) := consts.foldl (init := {}) fun m (n, _) =>
+    match derivedBase? n with
+    | some p => if kernel.contains p then m.alter p fun o => some ((o.getD #[]).push n) else m
+    | none => m
+  let pkg := env.getModulePackage?
+  let names := consts.map (·.1) ++ (folded.toArray.filterMap fun (n, _) => if kernel.contains n then none else some n)
+  return names.map fun n => Id.run do
+    let k? := kernel[n]?
+    let axs? := (axioms.binSearch (n, #[]) (Name.quickLt ·.1 ·.1)).map (·.2)
+    let e := ({} : Enc).opt pkg Enc.str |>.opt k? (fun e (ci, _) => e.digest (localHash ci))
+      |>.opt axs? (·.array · Enc.name) |>.array whole fun e (x, d) => e.name x |>.digest d
+    let mut c : CEnc := { e }
+    c := exportedCompiledEnc env ec rows n c
+    let fs := (folded.getD n #[]).filter (· != n) |>.qsort Name.quickLt
+    c := c.nat fs.size
+    for x in fs do
+      c := exportedCompiledEnc env ec rows x (c.name x)
+    let mentions := (k?.elim #[] (·.2)).foldl (·.insert ·) ((fwd.getD n #[]).foldl (·.insert ·) c.ms)
+    let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
+      let os := if (env.getModuleIdxFor? m).isSome then exportedUsedNodes env tables m else #[localOwner m]
+      os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
+    { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
+
+/-- A `module` file's ordered header at the exported level, as importers that load that level read it: as
+`ownHeaderDigest`, with its exported kernel constants (`consts`) and compiled names at that level. -/
+private def exportedHeaderDigest (env : Environment) (consts : Array (Name × ConstantInfo × Array Name)) : Digest :=
+  let e := ({} : Enc).bool env.header.isModule |>.array env.header.imports fun e imp =>
+    e.name imp.module |>.bool imp.importAll |>.bool imp.isExported |>.bool imp.isMeta
+  let e := consts.foldl (fun (e : Enc) (n, _) => e.u8 1 |>.name n) e
+  (e.u8 0 |>.array (irExtraConstNames env .exported) fun e n => e.name n).finish
+
+/-- A `module` file's exported digests, provides, read digests and table record (E), as `setLocalDigests` stores them
+for the exported and server parts. -/
+private structure ExportedLocal where
+  own : Array (Name × Digest)
+  provides : Array Name × Array Name
+  reads : OwnReadDigests
+  table : TableRecord
+
+/-- The current `module` file's `ExportedLocal`, from what `writeModule` exports at the exported level (`exports`). -/
+private def exportedLocal (env : Environment) (exports : Array ExtExport) : ExportedLocal :=
+  let consts := exportedConsts env
+  let provides := exportedProvides env consts
+  let tables := exportedTables env
+  let (rows, whole) := exportedOwnRows exports
+  let nodes := exportedNodes env consts (ExportedCompiled.ofEnv env) rows whole provides.2 tables
+  let digestOf := exportedDigestOf env tables
+  let own := computeWith nodes digestOf
+  let reads := ownReadDigestsAt env exports .exported (own.foldl (·.insert ·.1) {})
+    (consts.map fun (n, ci, _) => (n, ci)) (exportedHeaderDigest env consts)
+  { own, provides, reads, table := TableRecord.ofExports env own provides.1 digestOf .exported }
+
 /-- Stores `own` (`localDigests env`), the module's `ownProvides` and the digest of those with its `ownIndirect` for
-the extensions to export, and its `TableRecord` for `tableExt`. Without it, the `.olean` carries no digests. `env` is
-the environment the `.olean` is written from: the record holds the entries that `writeModule` exports from it. Each
-value is a function of the module's own outputs and of digests its compile read; the module's `closureDigest` is
-not among them (`writeUsage`). -/
+the extensions to export, its read digests and its `TableRecord`; for a `module` file also its exported digests,
+provides, read digests and record (`ExportedLocal`), which its exported and server parts carry. Without it, the
+`.olean` carries no digests. `env` is the environment the `.olean` is written from: the records hold the entries that
+`writeModule` exports from it. Each value is a function of the module's own outputs and of digests its compile read;
+the module's `closureDigest` is not among them (`writeUsage`). -/
 def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name)
     (indirect : Array Name) : IO Environment := do
-  let extensionDigests ← ownReadDigests env own
-  let record := TableRecord.ofExports env own provides
-  let env := tableExt.setState env (some record)
-  let env := ext.modifyState (asyncMode := .mainOnly) env
-    ({ · with localDigests? := some (own, { provides := providesDigestOf provides indirect }) })
-  let env := providesExt.setState env (some provides)
-  return extDigestsExt.addEntry env extensionDigests
+  let exports ← collectExports env
+  let s := state env
+  let consts := env.checked.get.constants.foldStage2 (fun cs n ci => cs.push (n, ci)) (#[] : Array (Name × ConstantInfo))
+  let reads := ownReadDigestsAt env exports .private (own.foldl (·.insert ·.1) {}) consts (ownHeaderDigest env)
+  let record := TableRecord.ofExports env own provides.1 (s.digestOf env)
+  let exported? := if env.header.isModule then some (exportedLocal env exports) else none
+  let payloadE := exported?.map fun x => (x.own, ({ provides := providesDigestOf x.provides indirect } : Markers))
+  let env := tableExt.setState env (some (record, exported?.map (·.table)))
+  let env := ext.modifyState (asyncMode := .mainOnly) env fun st =>
+    { st with
+      localDigests? := some (own, { provides := providesDigestOf provides indirect })
+      localExported? := payloadE }
+  let env := extE.modifyState (asyncMode := .mainOnly) env ({ · with local? := payloadE })
+  let env := providesExt.setState env (some (provides, exported?.map (·.provides)))
+  let env := extDigestsExt.setState env (some (reads, exported?.map (·.reads)))
+  return extDigestsExtE.setState env (exported?.map (·.reads))
 
 /-- Imported module `i`'s `tableDigest` as an importer whose other modules' digests are `digestOf` computes it:
 `i`'s kernel constants (`importedKernel`) and digests (`State.findAt?`) come from its `.olean`. Private, for the usage
@@ -1203,23 +1499,19 @@ private def ownSpecKeys (env : Environment) : Array (Digest × Name) :=
   (specKeysOf (specCacheEntries env none)).qsort (·.1.lt ·.1)
 
 /-- For each key the current module looked up in the specialization cache (`lookups`), deduplicated and sorted,
-its providers among the imported non-`module` files with digests (`specProviders`); Lake rebuilds the module when
-one of these changes. Providers in modules without digests (the toolchain) are pinned by the Lean githash, those in
-`module` files by Lake's `modsysHash`. -/
+its providers among the imported modules with digests at the level the module loaded them (`specProviders`); Lake
+rebuilds the module when one of these changes. Providers in modules without digests (the toolchain) are pinned by the
+Lean githash. -/
 private def specLookups (env : Environment) (lookups : Array Expr) : Array (Digest × Digest) :=
   let keys := (lookups.foldl (·.insert <| specKeyDigest ·) ({} : Std.HashSet Digest)).toArray.qsort Digest.lt
   if keys.isEmpty then #[] else
   let s := state env
-  -- once, unrecorded: the imported modules' own headers (`ModuleData.isModule`)
-  let moduleData := env.header.moduleDataSealed.get
   specProviders keys <| env.header.moduleNames.zipIdx.filterMap fun (m, i) =>
-    if s.hasEntries i && !(moduleData[i]?.any (·.isModule)) then
-      some (m, specKeysOf (specCacheEntries env (some i)))
-    else none
+    if s.hasEntries i then some (m, specKeysOf (specCacheEntries env (some i))) else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. -/
-def usageVersion : Nat := 15
+def usageVersion : Nat := 16
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1362,10 +1654,17 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
           unless usedNames.contains owner do targets := targets.insert owner
   -- A name `used` holds, or one the kernel references of a `used` node reach, changes that node's digest, which `used`
   -- checks; its row keeps only what that semantic digest leaves out, its exact row (`exactReadDigest`), if it has one.
+  -- Not for a name of a `module` file: its digests describe one view (exported or private) and a covering node's
+  -- Merkle edges were computed in the view its own module saw, which need not be the view of the read, so such a row
+  -- stays whole.
   let covered ← profileitIO "usage reference closure" opts
     (reachedByRefs env s usedNames targets (usage.referenceWalkBudget.get opts) : IO NameHashSet)
+  let moduleData := env.header.moduleDataSealed.get
+  let moduleFiles : NameSet := env.header.moduleNames.zipIdx.foldl (init := {}) fun ms (m, i) =>
+    if moduleData[i]?.any (·.isModule) then ms.insert m else ms
   let row (m n : Name) (d : Digest) (exact : Option Digest) : Option (Name × Name × Digest) :=
-    if usedNames.contains n || covered.contains n then exact.map fun e => (m, n, exactReadDigest e)
+    if (usedNames.contains n || covered.contains n) && !moduleFiles.contains m then
+      exact.map fun e => (m, n, exactReadDigest e)
     else some (m, n, kernelReadDigest d exact)
   out := { out with found := found.toArray.flatMap fun (m, cs) => cs.toArray.filterMap fun (n, d, e) => row m n d e }
   if reads.foundAll then
@@ -1389,7 +1688,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- No module row describes the usage writer's own tables, which it fills after `ownReadDigests`; `ModuleData.entries`
   -- does not record them, as the module data `EnvironmentHeader.moduleData` records covers them. A read of one through a
   -- generic accessor (`getModuleEntries`, `EnvExtension.getState`) records the table alone, so it is unvouched.
-  let ownTables := #[ext.name, providesExt.name, tableExt.name, extDigestsExt.name]
+  let ownTables := #[ext.name, extE.name, providesExt.name, tableExt.name, extDigestsExt.name, extDigestsExtE.name]
   for (extName, m) in reads.modules do
     let some i := env.getModuleIdx? m | continue
     unless s.hasEntries i do continue
@@ -1442,6 +1741,71 @@ private def threeNameDigestJsonInto (acc : String) (row : Name × Name × Name �
   let (a, b, c, d) := row
   let acc := (nameJsonInto ((nameJsonInto (acc.push '[') a).push ',') b).push ','
   (digestJsonInto ((nameJsonInto acc c).push ',') d).push ']'
+
+/-- The reads of the `module` files that the current `module` file loaded with their private part (`import all`),
+again against their exported digests (E): the exported digest of each used node and by-name read that has one, and the
+exported rows of each declaration-keyed, module and header read. Such a reader still sees those modules' exported view
+in its public scope, and an unchanged private digest does not vouch for an unchanged exported one. -/
+private structure ExportedReads where
+  used : Array (Name × Array (Name × Digest)) := #[]
+  found : Array (Name × Name × Digest) := #[]
+  readDecls : Array (Name × Name × Name × Digest) := #[]
+  readModules : Array (Name × Name × Digest) := #[]
+  readHeaders : Array (Name × Digest) := #[]
+  /-- Whether such a module is in the closure of a read of the whole closure's state (`foundAll`, `readStates`,
+  `readScopes`, `readInstances`), whose exported rows are not recorded: the module then is never skipped. -/
+  closureRead : Bool := false
+
+private def exportedReads (env : Environment) (usedMods : Array (Name × Array (Name × Digest)))
+    (reads : ReadDigests) : ExportedReads := Id.run do
+  unless env.header.isModule do return {}
+  let moduleData := env.header.moduleDataSealed.get
+  let dual : NameMap ModuleIdx := env.header.moduleNames.zipIdx.foldl (init := {}) fun m (n, i) =>
+    if moduleData[i]?.any (·.isModule) && env.header.modules[i]?.any (·.importAll) then m.insert n i else m
+  if dual.isEmpty then return {}
+  let es := (extE.getStateRaw (asyncMode := .mainOnly) env).importedModuleEntries
+  let tableOf (i : ModuleIdx) := es[i.toNat]?.getD #[]
+  let rdOf (i : ModuleIdx) : Option OwnReadDigests := (extDigestsExtE.getModuleEntriesRaw env i)[0]?
+  let used := usedMods.filterMap fun (m, cs) => do
+    let i ← dual.find? m
+    let ds := cs.filterMap fun (n, _) => (n, ·) <$> findIn? (tableOf i) n
+    if ds.isEmpty then none else some (m, ds)
+  let found := reads.found.filterMap fun (m, n, _) => do
+    let i ← dual.find? m
+    let d ← findIn? (tableOf i) n
+    let exact := (rdOf i).bind fun ds => (ds.ownTheorems.binSearch (n, default) nameDigestLt).map (·.2)
+    return (m, n, kernelReadDigest d exact)
+  let readDecls := reads.readDecls.filterMap fun (e, m, n, _) => do
+    let i ← dual.find? m
+    let d := (rdOf i).bind fun ds => (ds.extDecls.binSearch (e, n, ⟨0, 0⟩) twoNameDigestLt).map (·.2.2)
+    return (e, m, n, d.getD absentEntryDigest)
+  let readModules := reads.readModules.filterMap fun (e, m, _) => do
+    let i ← dual.find? m
+    return (e, m, ((rdOf i).bind fun ds => (ds.extMods.find? (·.1 == e)).map (·.2)).getD absentEntryDigest)
+  let readHeaders := reads.readHeaders.filterMap fun (m, _) => do
+    let i ← dual.find? m
+    return (m, ((rdOf i).map (·.headerDigest)).getD absentEntryDigest)
+  let closureRead := reads.foundAll.isSome || !reads.readStates.isEmpty || !reads.readScopes.isEmpty ||
+    !reads.readInstances.isEmpty
+  return { used, found, readDecls, readModules, readHeaders, closureRead }
+
+/-- A digest of a module's imports as its header lists them (`ModuleData.imports`, `ModuleHeader.imports`), each with
+its flags: Lake compares the one the compile recorded for each module of its closure (`closureFlat`) with the module's
+current header. -/
+def importsDigest (imports : Array Import) : Digest :=
+  (({} : Enc).array imports fun e imp =>
+    e.name imp.module |>.bool imp.importAll |>.bool imp.isExported |>.bool imp.isMeta).finish
+
+/-- The code of `IRPhases` in `closureFlat`. -/
+def irPhasesCode : IRPhases → Nat
+  | .runtime => 0 | .comptime => 1 | .all => 2
+
+/-- The JSON of a `TableRecord`: `{"digest": D, "digests": [[name, D or null], ...]}`. -/
+private def tableRecordJsonInto (acc : String) (r : TableRecord) : String :=
+  let acc := digestJsonInto (acc ++ "{\"digest\":") r.digest
+  (arrayJsonInto (acc ++ ",\"digests\":") r.digests fun acc (n, d?) =>
+    let acc := (nameJsonInto (acc.push '[') n).push ','
+    (d?.elim (acc ++ "null") (digestJsonInto acc)).push ']').push '}'
 
 /-- `own` is `localDigestsOf env nodes`, `provides` the module's `ownProvides` and `indirect` its `ownIndirect`, as
 `setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`), to
@@ -1506,16 +1870,22 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let imported (ms : Array Name) (digest? : ModuleIdx → Option Digest) : Array (Name × Digest) :=
     (ms.qsort Name.quickLt).eraseReps.filterMap fun m => do
       return (m, ← digest? (← env.getModuleIdx? m))
-  -- the module's own table record, as `setLocalDigests` stored it, whose digest the closure digest takes
-  let record := match tableExt.getStateRaw env with
-    | some r => r
-    | none => TableRecord.ofExports env own provides
+  -- the module's own table records, as `setLocalDigests` stored them, whose private digest the closure digest takes
+  let (record, recordE?) := match tableExt.getStateRaw env with
+    | some rs => rs
+    | none => (TableRecord.ofExports env own provides.1 (s.digestOf env), none)
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedMods := moduleUsed env (record.digests.foldl (fun u (n, _) => u.insert n) used) nodes
   let reads ← readDigests env snapshot usedMods opts
-  let ownExt? := extDigestsExt.getStateRaw env
+  let readsE := exportedReads env usedMods reads
+  let ownExts? := extDigestsExt.getStateRaw env
+  let ownExt? := ownExts?.map (·.1)
   let ownExt := ownExt?.getD {}
+  let exported? := match ownExts?.bind (·.2), (providesExt.getStateRaw env).bind (·.2), recordE?,
+      (ext.getStateRaw (asyncMode := .mainOnly) env).localExported? with
+    | some rd, some pr, some r, some (ownE, _) => some (rd, pr, r, ownE)
+    | _, _, _, _ => none
   -- Before `resolvedNames`: like those of the table record (`setLocalDigests`), the closure digests' resolver lookups
   -- reach `.resolved`.
   let ownMap : Std.HashMap Name Digest := own.foldl (fun m (n, d) => m.insert n d) {}
@@ -1541,8 +1911,49 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- order, no whitespace.
   let pair (acc : String) (nd : Name × Digest) : String :=
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
+  let usedJsonInto (acc : String) (mc : Name × Array (Name × Digest)) : String :=
+    (arrayJsonInto ((nameJsonInto (acc.push '[') mc.1).push ',') mc.2 pair).push ']'
+  -- Every module the compile loaded, in load order, with its effective import, its imports as its header lists them
+  -- (`importsDigest`) and its compiler-table digest as this compile computed it (`importClosures`): Lake's check of the
+  -- closure of a module whose closure holds a `module` file, which an importer's own closure need not compose of its
+  -- imports' closures.
+  let moduleData := env.header.moduleDataSealed.get
+  let flatRow (acc : String) (mi : Name × Nat) : String :=
+    let (m, i) := mi
+    let imp := env.header.modules[i]!
+    let acc := nameJsonInto (acc.push '[') m ++
+      s!",{imp.isExported},{imp.importAll},{imp.hasData},{irPhasesCode imp.irPhases},{imp.hasIR},"
+    let acc := match moduleData[i]? with
+      | some d => digestJsonInto acc (importsDigest d.imports)
+      | none => acc ++ "null"
+    let acc := acc.push ','
+    let acc := match closures.tables[m]? with
+      | some d => digestJsonInto acc d
+      | none => acc ++ "null"
+    acc.push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
+  out := arrayJsonInto (out ++ ",\"closureFlat\":") env.header.moduleNames.zipIdx flatRow
   out := arrayJsonInto (out ++ ",\"digested\":") (digestedModules env) pair
+  -- A `module` file's view for importers that load only its exported level, under the names of the private view's
+  -- fields that `Lake.UsageImport` reads.
+  if let some (rd, pr, r, ownE) := exported? then
+    out := digestJsonInto (out ++ ",\"exported\":{\"closure\":") closure
+    out := arrayJsonInto (out ++ ",\"extDecls\":") rd.extDecls twoNameDigestJsonInto
+    out := arrayJsonInto (out ++ ",\"extInsts\":") rd.extInsts pair
+    out := arrayJsonInto (out ++ ",\"extMods\":") rd.extMods pair
+    out := arrayJsonInto (out ++ ",\"extScopes\":") rd.extScopes twoNameDigestJsonInto
+    out := digestJsonInto (out ++ ",\"headerDigest\":") rd.headerDigest
+    out := out ++ ",\"importedClosures\":[]"
+    out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+    out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf ownE)
+    out := arrayJsonInto (out ++ ",\"own\":") ownE pair
+    out := arrayJsonInto (out ++ ",\"ownTheorems\":") rd.ownTheorems pair
+    out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") pr.1 nameJsonInto).push ',') pr.2
+      nameJsonInto |>.push ']'
+    out := digestJsonInto (out ++ ",\"providesDigest\":") (providesDigestOf pr indirect)
+    out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
+      (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
+    out := (tableRecordJsonInto (out ++ ",\"table\":") r).push '}'
   out := arrayJsonInto (out ++ ",\"extDecls\":") ownExt.extDecls twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"extInsts\":") ownExt.extInsts pair
   out := arrayJsonInto (out ++ ",\"extMods\":") ownExt.extMods pair
@@ -1552,6 +1963,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"found\":") reads.found twoNameDigestJsonInto
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
+  out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
   out := arrayJsonInto (out ++ ",\"importedClosures\":")
     ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
@@ -1561,16 +1973,23 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
-  out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone || exhausted)
+  -- A compile in the language server's mode (`Elab.inServer`) loads its imports' server level, which no digests
+  -- describe: its records never keep it.
+  let noskip := incrLoaded || !reads.complete || ownExt?.isNone || exhausted || readsE.closureRead ||
+    Elab.inServer.get opts
+  out := out ++ ",\"noskip\":" ++ toString noskip
   out := arrayJsonInto (out ++ ",\"own\":") own pair
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") ownExt.ownTheorems pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") provides.1 nameJsonInto).push ',') provides.2
     nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") (providesDigestOf provides indirect)
   out := arrayJsonInto (out ++ ",\"readDecls\":") reads.readDecls threeNameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"readDeclsE\":") readsE.readDecls threeNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readHeaders\":") reads.readHeaders pair
+  out := arrayJsonInto (out ++ ",\"readHeadersE\":") readsE.readHeaders pair
   out := arrayJsonInto (out ++ ",\"readInstances\":") reads.readInstances pair
   out := arrayJsonInto (out ++ ",\"readModules\":") reads.readModules twoNameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"readModulesE\":") readsE.readModules twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readScopes\":") reads.readScopes twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readStates\":") reads.readStates pair
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
@@ -1579,8 +1998,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') k).push ',') p).push ']'
-  out := arrayJsonInto (out ++ ",\"used\":") usedMods fun acc (m, cs) =>
-    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
+  out := tableRecordJsonInto (out ++ ",\"table\":") record
+  out := arrayJsonInto (out ++ ",\"used\":") usedMods usedJsonInto
+  out := arrayJsonInto (out ++ ",\"usedE\":") readsE.used usedJsonInto
   out := (out ++ ",\"version\":" ++ toString usageVersion).push '}'
   writeFileReplacing path out.toUTF8
 

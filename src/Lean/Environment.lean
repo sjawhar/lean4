@@ -178,6 +178,8 @@ structure EffectiveImport extends Import where
   irPhases : IRPhases
   /-- Whether the import's `.olean*` data has been loaded (otherwise only the `.ir` is). -/
   hasData : Bool
+  /-- Whether the import's `.ir.sig`/`.ir` parts have been loaded. -/
+  hasIR : Bool := false
 deriving Inhabited
 
 /-- Environment fields that are not used often. -/
@@ -3387,7 +3389,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     extGens         := ← EnvExtension.ensureGensArraySize #[]
     header     := {
       trustLevel, imports, moduleDataSealed := .mk moduleData, isModule
-      modules      := modules.map (·.toEffectiveImport)
+      modules      := modules.map fun m => { m.toEffectiveImport with hasIR := !m.irParts.isEmpty }
       regions      := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
     }
   }
