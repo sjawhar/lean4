@@ -468,7 +468,7 @@ def flatRow? (b : ByteArray) (i : Nat) : Option (FlatRow × Nat) := do
   guard (byteAt b i == 44)
   let (table?, i) ← nullableDigest? b (i + 1)
   guard (byteAt b i == 93)
-  return ({ module, isExported, importAll, hasData, irPhases, hasIR, imports?, table? }, i + 1)
+  return ({ module := module, isExported, importAll, hasData, irPhases, hasIR, imports?, table? }, i + 1)
 
 /-- A compiler-table record at `i` (`{"digest":D,"digests":[[name, D or null], ...]}`): its digest, and the position
 after it. -/
@@ -514,8 +514,8 @@ def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
   let i ← lit? b i ",\"table\":".toUTF8
   let (table, i) ← table? b i
   guard (byteAt b i == 125)
-  return ({ extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect,
-    moduleDigest, own, provides, providesDigest, specKeys, table }, i + 1)
+  return ({ extDecls := extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports,
+    indirect, moduleDigest, own, provides, providesDigest, specKeys, table }, i + 1)
 
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
