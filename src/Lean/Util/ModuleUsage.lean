@@ -1788,6 +1788,26 @@ private structure ExportedReads where
   `readScopes`, `readInstances`), whose exported rows are not recorded: the module then is never skipped. -/
   closureRead : Bool := false
 
+/-- The `module` files the current module loaded with their private part while another module it loaded with data
+loaded them at the exported level, sorted: that module's digests describe only their exported view, and the current
+module can unfold their private bodies through that module's declarations, which no digest covers. Lake pins every
+part of each (`UsekeySidecar.pins`). -/
+def guardedModules (env : Environment) : Array Name := Id.run do
+  let moduleData := env.header.moduleDataSealed.get
+  -- each module that a loaded `module` file with data imports without `import all`
+  let mut exportedEdges : NameHashSet := {}
+  for (imp, i) in env.header.modules.zipIdx do
+    unless imp.hasData do continue
+    let some d := moduleData[i]? | continue
+    unless d.isModule do continue
+    for e in d.imports do
+      unless e.importAll do exportedEdges := exportedEdges.insert e.module
+  let mut out := #[]
+  for (imp, i) in env.header.modules.zipIdx do
+    if imp.importAll && (moduleData[i]?.any (·.isModule)) && exportedEdges.contains imp.module then
+      out := out.push imp.module
+  return out.qsort Name.quickLt
+
 private def exportedReads (env : Environment) (usedMods : Array (Name × Array (Name × Digest)))
     (reads : ReadDigests) : ExportedReads := Id.run do
   unless env.header.isModule do return {}
@@ -1990,6 +2010,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     out := arrayJsonInto (out ++ ",\"extScopes\":") rd.extScopes twoNameDigestJsonInto
     out := digestJsonInto (out ++ ",\"headerDigest\":") rd.headerDigest
     out := out ++ ",\"importedClosures\":[]"
+    out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.imports)
     out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
     out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf ownE)
     out := arrayJsonInto (out ++ ",\"own\":") ownE pair
@@ -2010,12 +2031,14 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"guarded\":") (guardedModules env) nameJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
   out := arrayJsonInto (out ++ ",\"importedClosures\":")
     ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
       (m, ·) <$> closures.direct[m]?) pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":")
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
+  out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.imports)
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
