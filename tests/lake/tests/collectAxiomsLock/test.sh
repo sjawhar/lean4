@@ -23,6 +23,10 @@ source ../common.sh
 #   a new build does not wait for it.
 # - ended_build: the build ends while a process that the compile of T.Bg started, which then runs `lean
 #   CheckMod.lean`, goes on: that process holds no lock, a new build does not wait for it, and its query answers.
+# - config_init: in the workspace `cfg`, whose `lakefile.lean` imports `Helper`, the initializer of `Helper` starts a
+#   process when it runs in a Lake told of a build's lock, the `lake collect-axioms` of T.Audit: that process holds no
+#   lock, since Lake makes the descriptor close-on-exec before it loads a configuration, and a new build does not wait
+#   for it.
 # ---
 
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
@@ -223,6 +227,46 @@ EOF
   match_text "$AX" bg.out
 }
 
+# A `lake collect-axioms` loads a configuration whose import starts a process: that process holds no lock. `Helper`'s
+# `.olean` is in the workspace's library directory, which is on the search path of the configuration in the build (by
+# `LEAN_PATH`) and in the `lake collect-axioms` of a compile (by the `LEAN_PATH` Lake gives the compile).
+config_init() {
+  local sleeper rc=0
+  mkdir -p cfg/T cfg/helper cfg/.lake/build/lib/lean
+  cat > cfg/helper/Helper.lean <<'EOF'
+initialize do
+  if (← IO.getEnv "LAKE_BUILD_LOCK_FD").isSome then
+    let c ← IO.Process.spawn { cmd := "sleep", args := #["60"], stdin := .null, stdout := .null, stderr := .null }
+    IO.FS.writeFile "init-sleep.pid" (toString c.pid)
+EOF
+  (cd cfg/helper && lean -o ../.lake/build/lib/lean/Helper.olean Helper.lean)
+  cat > cfg/lakefile.lean <<'EOF'
+import Lake
+import Helper
+open Lake DSL
+package t
+@[default_target] lean_lib T
+EOF
+  cp T/A.lean T/Audit.lean cfg/T/
+  printf 'module\npublic import T.A\nimport T.Audit\n' > cfg/T.lean
+  cd cfg
+  export LEAN_PATH="$PWD/.lake/build/lib/lean"
+  rm -f init-sleep.pid
+  lake_out build -v
+  match_text "Built T.Audit" produced.out
+  match_text "$AX" produced.out
+  test_exp -f init-sleep.pid
+  sleeper=$(cat init-sleep.pid)
+  echo "the initializer of the configuration in lake collect-axioms started $sleeper"
+  kill -0 "$sleeper"
+  lake_out build T.A || rc=$?
+  kill -9 "$sleeper" || true
+  unset LEAN_PATH
+  cd ..
+  test_exp "$rc" = 0
+  no_match_text "waiting for another Lake process" cfg/produced.out
+}
+
 in_build
 no_build
 waits 1 plain
@@ -233,6 +277,7 @@ waits 5 fd-lock
 killed_build
 killed_compile
 ended_build
+config_init
 
 # Cleanup
 rm -f produced.out
