@@ -12,5 +12,4 @@ def main (args : List String) : IO Unit := do
   let entries := md.entries.filter fun (n, _) =>
     let s := n.toString
     s.endsWith ".exportedAxiomsExt" || s.endsWith ".exportedAxiomFrontiersExt"
-  saveModuleData out `AxDump
-    { isModule := md.isModule, imports := #[], constNames := #[], constants := #[], extraConstNames := #[], entries }
+  saveModuleData out `AxDump ((default : ModuleData).withEntries entries)
