@@ -446,8 +446,27 @@ md_t28_defeq_s0() {
 md_t28_defeq_s1() { md_t28_m 'by simp [f]'; }
 md_t28_defeq_c_check() { md_failed N; }
 
+## T29: an exported-view change that no private-level row records
+
+# A private declaration is in its module's exported view only if `backward.privateInPublic` was set where it was
+# declared (`AddDecl.lean:149-155`): its private data, its kind and its name are the same either way, so no row of the
+# private view records the difference. N loads M with `import all` and, with the option set itself, names M's
+# private `d` in a public exposed body, which it elaborates against M's exported view. M declares `d` without the
+# option: `d` leaves M's exported view, and N's public body no longer elaborates. Only N's reads of M's exported view
+# (`usedE`, `foundE`) see the change.
+md_t29_m() {
+  printf 'module\n%sprivate def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean
+}
+md_t29_private_in_public_s0() {
+  md_package T.N; md_t29_m $'set_option backward.privateInPublic true in\n'
+  printf 'module\nimport all T.M\nset_option backward.privateInPublic true in\n@[expose] public def w : Nat := d\n' \
+    > T/N.lean
+}
+md_t29_private_in_public_s1() { md_t29_m ''; }
+md_t29_private_in_public_c_check() { md_decision N; md_failed N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
-  md_t27_default_inst md_t28_defeq md_t1_public:cache"
+  md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t1_public:cache"
