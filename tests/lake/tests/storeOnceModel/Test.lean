@@ -23,6 +23,8 @@ The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_F
 the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
 `STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
 unfinished system can be isolated without changing the checked programs.
+`STORE_ONCE_MODEL_DECODE_CHECK=1` decodes the key of every state the memo stores and stops at a state whose
+key does not decode to the fields that `BEq State` compares.
 -/
 
 open Lake.ReservationTable
@@ -395,7 +397,7 @@ def Applied.check (a : Applied) (writes : Array Nat) : BaseIO (Option String × 
 
 /--
 The table stays beside its canonical encoding so steps that touch it do not rebuild `HashMap`s on
-every transition; `BEq` and `Hashable` compare only the canonical flat arrays. The steps are pure, so
+every transition; `BEq` and `State.memoKey` read only the canonical flat arrays. The steps are pure, so
 `log` carries the transitions of the step that made the state to `explore`, which runs in `IO`.
 -/
 structure State where
@@ -424,13 +426,248 @@ instance : BEq State where
 instance : Repr State where
   reprPrec s p := reprPrec (s.records, s.requests, s.edges, s.joins, s.facts, s.trail, s.store, s.counter, s.lock) p
 
-instance : Hashable State where
-  hash s := s.fingerprint
 def finalizeState (s : State) : State :=
   {s with
     fingerprint := mixHash (hash s.records) <| mixHash (hash s.requests) <|
       mixHash (hash s.edges) <| mixHash (hash s.joins) <| mixHash (hash s.facts) <| mixHash (hash s.trail) <|
       mixHash (hash s.store) <| mixHash (hash s.tableData) <| mixHash (hash s.counter) (hash s.lock)}
+
+/--
+LEB128: a byte's top bit says that another byte of the same number follows, so no number's code is a
+prefix of another's and a run of codes splits back into its numbers.
+-/
+partial def putNat (out : ByteArray) (n : Nat) : ByteArray :=
+  if n < 128 then out.push n.toUInt8 else putNat (out.push (n % 128 + 128).toUInt8) (n / 128)
+
+/-- A field that its row's mask marks as 0 takes no bytes. -/
+def putSome (out : ByteArray) (n : Nat) : ByteArray := if n == 0 then out else putNat out n
+
+def flag (b : Bool) (bit : Nat) : Nat := if b then bit else 0
+
+def nonzero (n : Nat) (bit : Nat) : Nat := if n == 0 then 0 else bit
+
+@[inline] def putArray (out : ByteArray) (a : Array α) (put : ByteArray → α → ByteArray) : ByteArray :=
+  a.foldl put (putNat out a.size)
+
+def RecordRow.encode (out : ByteArray) : RecordRow → ByteArray
+  | ⟨key, parent, stack, request, stage, pos, child, cont, contPos, contChild, contShare, contError, contJoins,
+      dcont, dcontPos, dcontChild, dcontShare, dcontJoins, count, creationLeft, creationError, jobError, hasJob,
+      jobEnded, jobDone, published, finished, live, joinable, settle, debit⟩ =>
+    let flags := flag contShare 1 + flag dcontShare 2 + flag creationLeft 4 + flag hasJob 8 + flag jobEnded 16 +
+      flag jobDone 32 + flag published 64 + flag finished 128 + flag live 256 + flag joinable 512 + flag settle 1024
+    let mask := nonzero key 1 + nonzero parent 2 + nonzero stack 4 + nonzero request 8 + nonzero pos 16 +
+      nonzero child 32 + nonzero contPos 64 + nonzero contChild 128 + nonzero contError 256 + nonzero contJoins 512 +
+      nonzero dcontPos 1024 + nonzero dcontChild 2048 + nonzero dcontJoins 4096 + nonzero count 8192 +
+      nonzero creationError 16384 + nonzero jobError 32768 + nonzero debit 65536
+    putNat out flags |> (putNat · stage.ctorIdx) |> (putNat · cont.ctorIdx) |> (putNat · dcont.ctorIdx) |>
+      (putNat · mask) |> (putSome · key) |> (putSome · parent) |> (putSome · stack) |> (putSome · request) |>
+      (putSome · pos) |> (putSome · child) |> (putSome · contPos) |> (putSome · contChild) |>
+      (putSome · contError) |> (putSome · contJoins) |> (putSome · dcontPos) |> (putSome · dcontChild) |>
+      (putSome · dcontJoins) |> (putSome · count) |> (putSome · creationError) |> (putSome · jobError) |>
+      (putSome · debit)
+
+def RequestRow.encode (out : ByteArray) : RequestRow → ByteArray
+  | ⟨key, stack, owner, kind, awaitJob, pc, target, newCreation, joinId, result, edgeAdded⟩ =>
+    let flags := flag awaitJob 1 + flag newCreation 2 + flag edgeAdded 4
+    let mask := nonzero key 1 + nonzero stack 2 + nonzero owner 4 + nonzero kind 8 + nonzero target 16 +
+      nonzero joinId 32 + nonzero result 64
+    putNat out flags |> (putNat · pc.ctorIdx) |> (putNat · mask) |> (putSome · key) |> (putSome · stack) |>
+      (putSome · owner) |> (putSome · kind) |> (putSome · target) |> (putSome · joinId) |> (putSome · result)
+
+def EdgeRow.encode (out : ByteArray) : EdgeRow → ByteArray
+  | ⟨source, key, target, kind, present, mark⟩ =>
+    putNat out source |> (putNat · key) |> (putNat · target) |> (putNat · kind) |> (putNat · (flag present 1)) |>
+      (putNat · mark)
+
+def JoinRow.encode (out : ByteArray) : JoinRow → ByteArray
+  | ⟨request, active⟩ => putNat (putNat out request) (flag active 1)
+
+def FactRow.encode (out : ByteArray) : FactRow → ByteArray
+  | ⟨request, key, stack, owner, kind, target⟩ =>
+    putNat out request |> (putNat · key) |> (putNat · stack) |> (putNat · owner) |> (putNat · kind) |>
+      (putNat · target)
+
+def TrailEdge.encode (out : ByteArray) : TrailEdge → ByteArray
+  | ⟨source, key, target, kind, pos⟩ =>
+    putNat out source |> (putNat · key) |> (putNat · target) |> (putNat · kind) |> (putNat · pos)
+
+/-- `explore`'s memo holds these bytes (`State.memoKey`) in place of the state's rows. -/
+structure MemoKey where
+  bytes : ByteArray
+
+instance : BEq MemoKey := ⟨fun a b => a.bytes == b.bytes⟩
+
+def readU64 (b : ByteArray) (pos : Nat) : UInt64 := Id.run do
+  let mut h : UInt64 := 0
+  for i in [0:8] do h := h ||| (b.get! (pos + i)).toUInt64 <<< (8 * i).toUInt64
+  return h
+
+/-- A key's first eight bytes are its state's fingerprint (`State.memoKey`). -/
+instance : Hashable MemoKey := ⟨fun k => readU64 k.bytes 0⟩
+
+/--
+Two states must share a key exactly when `BEq State` holds, so the key encodes every field that `BEq`
+compares and no other: a compared field left out merges states, and an ignored field put in splits them.
+Each array's length precedes its rows and a row's flags and mask precede the fields they cover, so the bytes
+decode back (`MemoKey.decode`).
+-/
+def State.memoKey : State → MemoKey
+  -- `BEq State` ignores `table` (it compares `tableData`) and `log`.
+  | ⟨fingerprint, records, requests, edges, joins, facts, trail, store, tableData, _table, counter, lock, _log⟩ =>
+    Id.run do
+      let mut out := ByteArray.emptyWithCapacity 256
+      for i in [0:8] do out := out.push (fingerprint >>> (8 * i).toUInt64).toUInt8
+      out := putNat (putNat out counter) lock
+      out := putArray out store putNat
+      out := putArray out tableData putNat
+      out := putArray out records RecordRow.encode
+      out := putArray out requests RequestRow.encode
+      out := putArray out edges EdgeRow.encode
+      out := putArray out joins JoinRow.encode
+      out := putArray out facts FactRow.encode
+      out := putArray out trail TrailEdge.encode
+      return ⟨out⟩
+
+/-- A probe's buffer keeps room to grow; a stored key holds only its bytes. -/
+def MemoKey.compact (k : MemoKey) : MemoKey := ⟨k.bytes.extract 0 k.bytes.size⟩
+
+/-- The fields that `BEq State` compares, as `MemoKey.decode` reads them back. -/
+structure KeyFields where
+  fingerprint : UInt64
+  counter : Nat
+  lock : Nat
+  store : Array Nat
+  tableData : Array Nat
+  records : Array RecordRow
+  requests : Array RequestRow
+  edges : Array EdgeRow
+  joins : Array JoinRow
+  facts : Array FactRow
+  trail : Array TrailEdge
+  deriving BEq, Repr
+
+def State.keyFields (s : State) : KeyFields :=
+  {fingerprint := s.fingerprint, counter := s.counter, lock := s.lock, store := s.store, tableData := s.tableData,
+   records := s.records, requests := s.requests, edges := s.edges, joins := s.joins, facts := s.facts,
+   trail := s.trail}
+
+partial def readCodeAt (b : ByteArray) (pos shift acc : Nat) : Nat × Nat :=
+  let byte := (b.get! pos).toNat
+  let acc := acc + byte % 128 * 2 ^ shift
+  if byte < 128 then (acc, pos + 1) else readCodeAt b (pos + 1) (shift + 7) acc
+
+def readCode (b : ByteArray) : StateM Nat Nat := modifyGet fun pos => readCodeAt b pos 0 0
+
+def readSome (b : ByteArray) (mask bit : Nat) : StateM Nat Nat :=
+  if mask / bit % 2 == 1 then readCode b else pure 0
+
+def bitSet (n bit : Nat) : Bool := n / bit % 2 == 1
+
+def readArray (b : ByteArray) (read : StateM Nat α) : StateM Nat (Array α) := do
+  let n ← readCode b
+  let mut out : Array α := #[]
+  for _ in [0:n] do out := out.push (← read)
+  return out
+
+/-- Indexed by `ctorIdx`, which the encoders write. -/
+def stages : Array Stage := #[.reserved, .creating, .inserted, .success, .aborting, .failure]
+
+def conts : Array Cont := #[.absent, .ready, .busy, .finishing, .ended, .done]
+
+def pcs : Array PC := #[.read, .miss, .counter, .check, .creating, .joinCons, .joinScan, .promise, .endJoin, .waiting,
+  .earlyRelease, .done, .edge, .mark]
+
+def RecordRow.decode (b : ByteArray) : StateM Nat RecordRow := do
+  let flags ← readCode b
+  let stage := stages[(← readCode b)]!
+  let cont := conts[(← readCode b)]!
+  let dcont := conts[(← readCode b)]!
+  let mask ← readCode b
+  let key ← readSome b mask 1
+  let parent ← readSome b mask 2
+  let stack ← readSome b mask 4
+  let request ← readSome b mask 8
+  let pos ← readSome b mask 16
+  let child ← readSome b mask 32
+  let contPos ← readSome b mask 64
+  let contChild ← readSome b mask 128
+  let contError ← readSome b mask 256
+  let contJoins ← readSome b mask 512
+  let dcontPos ← readSome b mask 1024
+  let dcontChild ← readSome b mask 2048
+  let dcontJoins ← readSome b mask 4096
+  let count ← readSome b mask 8192
+  let creationError ← readSome b mask 16384
+  let jobError ← readSome b mask 32768
+  let debit ← readSome b mask 65536
+  return ⟨key, parent, stack, request, stage, pos, child, cont, contPos, contChild, bitSet flags 1, contError,
+    contJoins, dcont, dcontPos, dcontChild, bitSet flags 2, dcontJoins, count, bitSet flags 4, creationError, jobError,
+    bitSet flags 8, bitSet flags 16, bitSet flags 32, bitSet flags 64, bitSet flags 128, bitSet flags 256,
+    bitSet flags 512, bitSet flags 1024, debit⟩
+
+def RequestRow.decode (b : ByteArray) : StateM Nat RequestRow := do
+  let flags ← readCode b
+  let pc := pcs[(← readCode b)]!
+  let mask ← readCode b
+  let key ← readSome b mask 1
+  let stack ← readSome b mask 2
+  let owner ← readSome b mask 4
+  let kind ← readSome b mask 8
+  let target ← readSome b mask 16
+  let joinId ← readSome b mask 32
+  let result ← readSome b mask 64
+  return ⟨key, stack, owner, kind, bitSet flags 1, pc, target, bitSet flags 2, joinId, result, bitSet flags 4⟩
+
+def EdgeRow.decode (b : ByteArray) : StateM Nat EdgeRow := do
+  let source ← readCode b
+  let key ← readCode b
+  let target ← readCode b
+  let kind ← readCode b
+  let present ← readCode b
+  let mark ← readCode b
+  return ⟨source, key, target, kind, present == 1, mark⟩
+
+def JoinRow.decode (b : ByteArray) : StateM Nat JoinRow := do
+  let request ← readCode b
+  let active ← readCode b
+  return ⟨request, active == 1⟩
+
+def FactRow.decode (b : ByteArray) : StateM Nat FactRow := do
+  let request ← readCode b
+  let key ← readCode b
+  let stack ← readCode b
+  let owner ← readCode b
+  let kind ← readCode b
+  let target ← readCode b
+  return ⟨request, key, stack, owner, kind, target⟩
+
+def TrailEdge.decode (b : ByteArray) : StateM Nat TrailEdge := do
+  let source ← readCode b
+  let key ← readCode b
+  let target ← readCode b
+  let kind ← readCode b
+  let pos ← readCode b
+  return ⟨source, key, target, kind, pos⟩
+
+/-- The fields a key encodes, read in `State.memoKey`'s order; `none` when bytes are left over. -/
+def MemoKey.decode (k : MemoKey) : Option KeyFields :=
+  let b := k.bytes
+  let read : StateM Nat KeyFields := do
+    set 8
+    let counter ← readCode b
+    let lock ← readCode b
+    let store ← readArray b (readCode b)
+    let tableData ← readArray b (readCode b)
+    let records ← readArray b (RecordRow.decode b)
+    let requests ← readArray b (RequestRow.decode b)
+    let edges ← readArray b (EdgeRow.decode b)
+    let joins ← readArray b (JoinRow.decode b)
+    let facts ← readArray b (FactRow.decode b)
+    let trail ← readArray b (TrailEdge.decode b)
+    return {
+      fingerprint := readU64 b 0, counter, lock, store, tableData, records, requests, edges, joins, facts, trail}
+  let (fields, pos) := Id.run (read.run 0)
+  if pos == b.size then some fields else none
 
 structure Impl where
   name : String := "repaired"
@@ -1391,13 +1628,7 @@ structure Stats where
   writes : Array Nat := Array.replicate setters.size 0
   deriving Repr, Inhabited
 
-/--
-Memo keys drop the cached `ModelTable` (equality uses `tableData` alone) and the logged transitions,
-so maps do not pile up.
--/
-def State.key (s : State) : State := {s with table := {nextRecord := 0}, log := #[]}
-
-abbrev Memo := Std.HashMap State Nat
+abbrev Memo := Std.HashMap MemoKey Nat
 
 structure Counterexample where
   violation : Violation
@@ -1417,9 +1648,16 @@ def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array M
     if let some move ← settleStep impl s id then moves := moves.push move
   return moves
 
-partial def explore (sys : System) (impl : Impl) (s : State) (memo : Memo) (stats : Stats)
+mutual
+
+partial def explore (sys : System) (impl : Impl) (decodeCheck : Bool) (s : State) (memo : Memo) (stats : Stats)
     (trace : List Step) (pulse? : Option (IO.Ref Stats)) : IO (Except Counterexample (Memo × Stats × Nat)) := do
-  if let some paths := memo[s]? then return .ok (memo, stats, paths)
+  let probe := s.memoKey
+  if let some paths := memo[probe]? then return .ok (memo, stats, paths)
+  let key := probe.compact
+  if decodeCheck && key.decode != some s.keyFields then
+    let violation : Violation := {property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}
+    return .error {violation := violation, trace := trace.reverse, state := s}
   let s := {s with log := #[]}
   let mut stats := {stats with states := stats.states + 1}
   if stats.states % 4096 == 0 then
@@ -1450,17 +1688,26 @@ partial def explore (sys : System) (impl : Impl) (s : State) (memo : Memo) (stat
         return .error {violation := violation, trace := trace.reverse, state := s}
     stats := if complete then {stats with completeEnds := stats.completeEnds + 1}
       else {stats with stuckEnds := stats.stuckEnds + 1}
-    return .ok (memo.insert s.key 1, stats, 1)
-  let mut memo := memo
-  let mut paths := 0
-  for (step, next) in moves do
-    match ← explore sys impl next memo stats (step :: trace) pulse? with
+    return .ok (memo.insert key 1, stats, 1)
+  exploreChildren sys impl decodeCheck key moves 0 memo stats 0 trace pulse?
+
+/--
+`memo` must stay unshared across the recursive call to `explore`: a loop that keeps the old map for
+its early return makes each insert copy the whole bucket array.
+-/
+partial def exploreChildren (sys : System) (impl : Impl) (decodeCheck : Bool) (key : MemoKey) (moves : Array Move)
+    (i : Nat) (memo : Memo) (stats : Stats) (paths : Nat) (trace : List Step) (pulse? : Option (IO.Ref Stats)) :
+    IO (Except Counterexample (Memo × Stats × Nat)) := do
+  if h : i < moves.size then
+    let (step, next) := moves[i]
+    match ← explore sys impl decodeCheck next memo stats (step :: trace) pulse? with
     | .error e => return .error e
-    | .ok (m, st, n) =>
-      memo := m
-      stats := st
-      paths := paths + n
-  return .ok (memo.insert s.key paths, stats, paths)
+    | .ok (memo, stats, n) =>
+      exploreChildren sys impl decodeCheck key moves (i + 1) memo stats (paths + n) trace pulse?
+  else
+    return .ok (memo.insert key paths, stats, paths)
+
+end
 
 structure RunResult where
   stats : Stats
@@ -1469,7 +1716,8 @@ structure RunResult where
 
 def runSystem (sys : System) (impl : Impl) (pulse? : Option (IO.Ref Stats) := none) : IO RunResult := do
   if let some pulse := pulse? then pulse.set {}
-  let result ← explore sys impl (initial sys) {} {} [] pulse?
+  let decodeCheck := (← IO.getEnv "STORE_ONCE_MODEL_DECODE_CHECK") == some "1"
+  let result ← explore sys impl decodeCheck (initial sys) {} {} [] pulse?
   if let some pulse := pulse? then pulse.set {}
   return match result with
   | .error e => {stats := {}, counterexample? := some e}
@@ -2092,11 +2340,20 @@ def checkHoldSequences : IO (Array Nat) := do
   IO.println s!"differential: {runs.length} hold sequences, {runs.foldl (· + ·.steps) 0} steps: both instances agree"
   return runs.foldl (fun writes b => addWrites writes b.writes) (Array.replicate setters.size 0)
 
+/--
+The states share a hash (no fingerprint is set). Among them are a number of two bytes and a value that
+moves from the end of one array to the start of the next.
+-/
 def checkMemoEquality : IO Unit := do
-  let left : State := {counter := 0}
-  let right : State := {counter := 1}
-  let memo : Memo := ({} : Memo).insert left 7 |>.insert right 11
-  unless memo.size == 2 && memo[left]? == some 7 && memo[right]? == some 11 do
+  let states : Array State := #[{counter := 0}, {counter := 1}, {counter := 128}, {lock := 1},
+    {store := #[1], tableData := #[]}, {store := #[], tableData := #[1]}]
+  for a in states do
+    for b in states do
+      unless (a == b) == (a.memoKey == b.memoKey) do
+        throw <| IO.userError s!"memo keys disagree with BEq State on {reprStr a} and {reprStr b}"
+  let mut memo : Memo := {}
+  for i in [0:states.size] do memo := memo.insert states[i]!.memoKey i
+  unless memo.size == states.size && (List.range states.size).all (fun i => memo[states[i]!.memoKey]? == some i) do
     throw <| IO.userError "memoization merged unequal states with the same hash"
 
 /-- `/proc` pads `VmHWM` to eight digits after a tab, so a peak of 10^7 KiB or more has no space before it. -/
@@ -2327,21 +2584,81 @@ def runSweep (full : Bool) (twoBound bound shardI shardN worker : Nat) (traceSys
       throw <| IO.userError s!"enumerator/count mismatch: keys={keys} enumerated={indices[keys]!} expected={expected}"
     if worker == 0 then IO.println s!"universe keys={keys} systems={expected}"
 
-def reportProgress (start tasks expected : Nat) (source : String)
-    (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Unit := do
+def currentTotals (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Totals := do
   let mut totals : Totals := {}
   for ref in refs do totals := mergeTotals totals (← ref.get)
   for pulse in pulses do
     let stats ← pulse.get
     totals := {totals with states := totals.states + stats.states, transitions := totals.transitions + stats.transitions}
+  return totals
+
+def reportProgress (start tasks expected : Nat) (source : String)
+    (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Unit := do
+  let totals ← currentTotals refs pulses
   let elapsed := max 1 ((← IO.monoMsNow) - start)
   IO.println s!"progress tasks={tasks} task-source={source} systems-done={totals.systems}/{expected} states={totals.states} states-per-second={totals.states * 1000 / elapsed} transitions={totals.transitions} interleavings={totals.paths} peakKiB={← peakKiB}"
   (← IO.getStdout).flush
 
+def statField (path key : String) : IO Nat := do
+  try
+    let text ← IO.FS.readFile path
+    return ((text.splitOn "\n").findSome? fun line =>
+      match line.splitOn " " with
+      | [k, v] => if k == key then v.trimAscii.toString.toNat? else none
+      | _ => none).getD 0
+  catch _ => return 0
+
+structure CgroupMemory where
+  limit : Nat
+  current : Nat
+  file : Nat
+  shmem : Nat
+  dirty : Nat
+  writeback : Nat
+
+/--
+Clean file pages are reclaimed before a kill, so they are left out; tmpfs (`shmem`), dirty and writeback
+pages cannot be dropped at once, so they stay in the charge.
+-/
+def CgroupMemory.charge (m : CgroupMemory) : Nat :=
+  m.current - (m.file - m.shmem - m.dirty - m.writeback)
+
+/--
+The limit and charge come from the cgroup files that the kernel's memory kill acts on, so a sandbox's
+own charge counts too (cgroup v2, else v1).
+-/
+def cgroupMemory : IO (Option CgroupMemory) := do
+  for (dir, limitFile, currentFile, keys) in
+      [("/sys/fs/cgroup/", "memory.max", "memory.current", ("file", "shmem", "file_dirty", "file_writeback")),
+       ("/sys/fs/cgroup/memory/", "memory.limit_in_bytes", "memory.usage_in_bytes",
+         ("total_cache", "total_shmem", "total_dirty", "total_writeback"))] do
+    try
+      if let some limit := (← IO.FS.readFile (dir ++ limitFile)).trimAscii.toString.toNat? then
+        if let some current := (← IO.FS.readFile (dir ++ currentFile)).trimAscii.toString.toNat? then
+          let stat := dir ++ "memory.stat"
+          let file ← statField stat keys.1
+          let shmem ← statField stat keys.2.1
+          let dirty ← statField stat keys.2.2.1
+          let writeback ← statField stat keys.2.2.2
+          return some {limit, current, file, shmem, dirty, writeback}
+    catch _ => pure ()
+  return none
+
+def endedOnMemoryExit : UInt8 := 3
+
 partial def monitor (start tasks expected : Nat) (source : String) (refs : Array (IO.Ref Totals))
     (pulses : Array (IO.Ref Stats)) (done : IO.Ref Bool) (last : Nat) : IO Unit := do
-  IO.sleep 1000
+  IO.sleep 250
   if ← done.get then return
+  -- A search that the cgroup kills leaves no record; stopping first leaves the count that sizes the next Job.
+  -- 85% leaves room for growth between reads and for reclaim that lags behind the charge.
+  if let some m ← cgroupMemory then
+    if m.charge * 20 ≥ m.limit * 17 then
+      let totals ← currentTotals refs pulses
+      let elapsed := max 1 ((← IO.monoMsNow) - start)
+      IO.println s!"ended on memory: states={totals.states} states-per-second={totals.states * 1000 / elapsed} bytes-per-state={m.charge / max 1 totals.states} memory={m.charge} charged={m.current} file={m.file} shmem={m.shmem} dirty={m.dirty} writeback={m.writeback} limit={m.limit} rssPeakKiB={← peakKiB} systems-done={totals.systems}/{expected} elapsedMs={elapsed}"
+      (← IO.getStdout).flush
+      IO.Process.exit endedOnMemoryExit
   let now ← IO.monoMsNow
   let last ← if now - last >= 60000 then
       reportProgress start tasks expected source refs pulses
