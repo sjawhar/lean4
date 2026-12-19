@@ -1750,7 +1750,9 @@ def Module.remoteOutputFiles (mod : Module) (usage : Bool) : List (String × Str
   (if usage then remoteModuleOutputsWithUsage else remoteModuleOutputs).map (·.files mod)
 
 /- A workspace-local rejection leaves shared mappings untouched. Its key includes the whole record:
-an action that was rebuilt with different outputs must not be rejected with the old result. -/
+an action that was rebuilt with different outputs must not be rejected with the old result. It ends when a run of the
+module answers with the record again and a hash action past the action cache reads every output of the record
+(`Module.buildRemote`). -/
 def Module.rejectedRecordFile (mod : Module) (record : RemoteExec.Record) : FilePath :=
   let key := (sha256Bytes (toJson record).compress.toUTF8).hex
   mod.traceFile.addExtension s!"remote-rejected-{key}"
@@ -2132,6 +2134,9 @@ structure ModuleBuildState where
   modules : Std.Mutex (NameMap (Option Module))
   /-- Each import's rewritten request row (`importRowFor`). -/
   importRows : Std.Mutex (NameMap ImportRowEntry)
+  /-- Whether each import output file that a lazy request names by a record's output exists with other bytes or another
+  executable bit than that output's (`importOutputDiffers`). -/
+  importChecks : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) (IO.Promise Bool))
   /-- The service record action of each import whose blob producers a request registered
   (`Module.registerServiceReplay`). -/
   importReplays : Std.Mutex (NameMap String)
@@ -2147,7 +2152,7 @@ def moduleBuildState : JobM ModuleBuildState := do
       promotions := ← Std.Mutex.new {}, untracedRecords := ← Std.Mutex.new {}
       promoted := ← Std.Mutex.new {}, serviceInputHashes := ← Std.Mutex.new {}, retrace := ← Std.Mutex.new {}
       heldBuilds := ← Std.Mutex.new {}, modules := ← Std.Mutex.new {}, importRows := ← Std.Mutex.new {}
-      importReplays := ← Std.Mutex.new {}}
+      importChecks := ← Std.Mutex.new {}, importReplays := ← Std.Mutex.new {}}
     set (some (Dynamic.mk state))
     return state
 
@@ -2160,6 +2165,28 @@ def buildFindModule? (n : Name) : JobM (Option Module) := do
   build.modules.atomically (m := BaseIO) (modify (·.insert n m?))
   return m?
 
+/-- Whether the import output `file` exists with other bytes or another executable bit than `out` gives.
+Each file is read at most once per build, by the first request that names it. -/
+def importOutputDiffers (file : FilePath) (out : RemoteExec.RecordOutput) : JobM Bool := do
+  let key := (file, out.digest)
+  let (promise, owner) ← (← moduleBuildState).importChecks.atomically (m := BaseIO) do
+    if let some p := (← get)[key]? then return (p, false)
+    let p ← IO.Promise.new
+    modify (·.insert key p)
+    return (p, true)
+  unless owner do return (← IO.wait promise.result?).getD true
+  try
+    let differs ← id do
+      let some mode ← ModuleUsage.fileMode file | return false
+      if (mode &&& 0o111 != 0) != out.executable then return true
+      let .ok m ← file.metadata.toBaseIO | return false
+      if m.byteSize.toNat != out.digest.size then return true
+      return (← sha256File file).hex != out.digest.hash
+    promise.resolve differs
+    return differs
+  finally
+    promise.resolve true
+
 /-- The import `n`'s row in a module's request (`rewriteImportArt`) for its artifacts `a` and its service record
 `record?`, made once per build and kept under the import's name, since records of different modules can share an
 action. Comparing only the action suffices because a build selects each module's service record once
@@ -2171,6 +2198,15 @@ def importRowFor (n : Name) (a : ImportArtifacts) (record? : Option RemoteExec.R
     if e.arts == a.toArrays && e.action? == action? then return e
   let some imp ← buildFindModule? n
     | error s!"import {n} of a setup is not a module of the workspace"
+  -- A file on disk goes by path, as with `LAKE_REMOTE_EXEC_LAZY=0`, unless it has the record's bytes, so that the setting
+  -- changes no action digest.
+  let record? ← record?.mapM fun record => do
+    let mut outputs := record.outputs
+    for files in a.toArrays, exts in importArtExts do
+      for file in files, ext in exts do
+        if let some out := outputs.get? ext then
+          if ← importOutputDiffers file out then outputs := outputs.erase ext
+    return {record with outputs}
   let row := rewriteImportArt imp a record?
   let e : ImportRowEntry := {
     arts := a.toArrays, action?, row
@@ -3432,11 +3468,11 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
     if let .error e ← (clearFileHash file).toBaseIO then
       logWarning s!"{file}: could not remove stale usage hash: {e}"
 
-/-- Computes the artifacts and the trace that describes the promoted inputs. Unless `verifyBlobs` (a lazy result, whose
-outputs are checked as they are fetched and read), every output of `record` is in the build directory, and its hash is
-taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch reruns no producer of a lost blob
-`inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the bytes parsed for the usage key
-must match the same run's record. -/
+/-- Computes the artifacts and the trace that describes the promoted inputs. Unless `verifyBlobs` (a lazy result whose
+outputs stay held, so they are checked as they are fetched and read), every output of `record` is in the build
+directory, and its hash is taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch reruns
+no producer of a lost blob `inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the
+bytes parsed for the usage key must match the same run's record. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
     (hashes : Std.TreeMap String Hash := {}) (verifyBlobs inPromotion := false) :
@@ -3844,34 +3880,42 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 /-- Remakes only the selected service result. A usage keep can retain a record of inputs that no
-longer exist, so a successful `run` with today's inputs is not sufficient evidence. -/
+longer exist, so a successful `run` with today's inputs is not sufficient evidence. A replay that fails retires the
+record (`retireRecord`) only when it ran from the inputs of the module's trace. A record that a command read from the
+saved trace without the module's job (`fromTrace`: `lake env`, `lake serve`, `lake pack`, `lake shake --force`) may be
+of inputs that an edit has changed since, so that replay retires it only when the trace's input hash is the module's
+now; a request that cannot be prepared retires nothing. -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (setup : JobM ModulePreSetup) (byPath : Bool)
-    (digest : RemoteExec.Digest) (context : OutputFetchContext := .build) :
+    (digest : RemoteExec.Digest) (context : OutputFetchContext := .build) (fromTrace := false) :
     JobM (Except PromotionError Unit) := do
   let usage := record.outputs.contains "usage"
   let outputFiles := mod.remoteOutputFiles usage
   let output := outputFiles.findSome? fun (_, ext, file) =>
     if (record.outputs.get? ext).any (·.digest == digest) then some file.toString else none
-  let failReplay : JobM (Except PromotionError Unit) := do
-    mod.retireRecord record
+  let failReplay (retire : Bool) : JobM (Except PromotionError Unit) := do
+    if retire then mod.retireRecord record
     return .error (.failed s!"{mod.name}: cannot recover {output.getD "its output"} ({digest}) from its original \
       build-service action; run `lake build {mod.name}`")
-  let retry : JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
+  let retry : JobM (Bool × Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
     let presetup ← setup
+    let traced ← if !fromTrace then pure true else do
+      match ← readTraceFile mod.traceFile with
+      | .ok data => pure (data.depHash == (s.mixTimeout presetup.trace).hash)
+      | _ => pure false
     let source? ← if usage && !byPath then presetup.inlineSource? else pure none
     let request := do
       return (← mod.serviceRequest presetup s usage source?).map fun (params, inputs) =>
         (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
-    runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath)
-  let attempt ← if context == .env then
+    return (traced, ← runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath))
+  let (traced, attempt) ← if context == .env then
       -- The selected retry is already allowed. Its inputs must not start any builds.
       try
         withTheReader BuildContext ({· with noBuild := true}) retry
       catch pos =>
         if (← getThe JobState).canceled then throw pos
         dropLogFrom pos
-        pure (.error (.failed "could not prepare the original inputs"))
+        pure (false, .error (.failed "could not prepare the original inputs"))
     else retry
   let (epoch, answer) ← match attempt with
     | .ok r => pure r
@@ -3882,7 +3926,7 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
         match ← remoteDecision? with
         | some (.unreachable msg) | some (.toolchainMismatch msg) | some (.refused msg) =>
           return .error (.unavailable (← remoteEpoch) msg)
-        | _ => return ← failReplay
+        | _ => return ← failReplay traced
       return .error e
   let result ← match answer with
     | .ok r => pure r
@@ -3897,7 +3941,7 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
         (outputFiles.find? (·.2.1 == ext)).any fun (rel, _, _) =>
           result.outputs.any fun o =>
             o.rel == rel && o.digest == expected.digest && o.executable == expected.executable) do
-    return ← failReplay
+    return ← failReplay traced
   -- The original trace and cache mapping already contain exactly the recovered record.
   return .ok ()
 
@@ -3918,8 +3962,8 @@ partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (rec
 end
 
 def Module.serviceReplay (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
-    (setup : JobM ModulePreSetup) (context : OutputFetchContext := .build) : BlobReplay :=
-  {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest context}
+    (setup : JobM ModulePreSetup) (context : OutputFetchContext := .build) (fromTrace := false) : BlobReplay :=
+  {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest context fromTrace}
 
 /-- The module's service record (the one selected with `arts?`, else its saved trace's), its output descriptors and
 those of `exts` that they name, if any. -/
@@ -3943,7 +3987,7 @@ def Module.fetchOutputsAfter (mod : Module) (exts : Array String) (context : Out
   let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | return
   -- An untraced result already registered the source mode of its action when it ran.
   let replay? := if context == .build && arts?.any (·.untraced) then none else some fun s =>
-    mod.serviceReplay s record (do (← mod.presetup.fetch).await) (context := context)
+    mod.serviceReplay s record (do (← mod.presetup.fetch).await) (context := context) (fromTrace := arts?.isNone)
   unless (← mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?) do
     if context == .env then
       error s!"{mod.name}: the build service did not answer; run `lake build {mod.name}` to rebuild its outputs"
@@ -4097,7 +4141,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     outcome.set (run.asError "source-changed")
     mod.checkSourceUnchanged presetup
     outcome.set (run.asError "materialize")
-    let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes (verifyBlobs := s.cfg.lazy)
+    -- Unless `heldOutputHashes` gave the outputs' hashes, every output was fetched above, so each is checked as an eager
+    -- one is.
+    let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes
+      (verifyBlobs := hashes?.isSome)
     let arts ← if !(s.cfg.lazy && arts.untraced) then pure arts else do
       -- No saved trace will name the record, so a later command could not fetch the held outputs.
       unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
@@ -4107,6 +4154,14 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       let fetched ← withBuildSlot do
         mod.computeArtifacts presetup.isModule presetup.postponeCompile (some arts.olean.hash) (some record)
       pure {fetched with untraced := true}
+    if ← mod.recordRejected (some record) then
+      -- An action-cache answer proves nothing about the blobs. A hash action past the action cache reads each one on
+      -- the service, so an answer for every output shows that the record can be had again; a lost blob keeps the
+      -- rejection.
+      let files := (mod.remoteOutputFiles usage).toArray.filterMap fun (rel, ext, file) =>
+        (record.outputs.get? ext).map fun o => (rel, file, o)
+      if let .ok (some _) ← hashHeldFiles s mod.name.toString files (skipCacheLookup := true) then
+        removeFileIfExists (mod.rejectedRecordFile record)
     return {arts, record, outcome := run, depTrace}
   finally
     if (← why.get).isNone then recordRemoteModule result.cached

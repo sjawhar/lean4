@@ -189,6 +189,150 @@ lazy_check all-fetched "$W/hash-outage.requests" "$W/hash-outage" T.A
   test_exp ! -e "$tree/$OUT/B.olean"
 )
 
+# L-11: a command that replays T.B's record from its saved trace without T.B's job (`lake env`, or `lake pack` in a build
+# context) cannot run T.B's action from the trace's inputs, because T.B's import or its own source was edited, and leaves
+# T.B's record and trace as they are. Once the edit is reverted, each build replays T.B as with the setting off, and a
+# reader remakes the lost blob.
+reverted_case() (
+  local name=$1 file=$2 reader=$3 tree=$W/$1
+  export FAKE_CAS="$W/$name-cas"
+  fresh_chain "$name"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd cp "$tree/$file" "$W/$name.orig"
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  printf '\ndef readerEdit : Nat := 0\n' >> "$tree/$file"
+  if [ "$reader" = pack ]; then
+    status_is nonzero service_at "$name-read" "$tree" pack
+  else
+    status_is nonzero service_at "$name-read" "$tree" env lean T/C.lean
+  fi
+  for text in T.B B.olean "$b" 'lake build T.B'; do
+    match_text "$text" <(cat "$W/$name-read.stdout" "$W/$name-read.stderr")
+  done
+  test_cmd_eq '' find "$tree/.lake" -name '*.remote-rejected-*'
+  test_exp -f "$tree/$OUT/B.trace"
+  test_cmd cp "$W/$name.orig" "$tree/$file"
+  for i in 1 2 3; do
+    remote_build "$name-b$i" "$tree" T.C
+    test_cmd_eq '' lazy_check runs "$W/$name-b$i.requests" LeanModule
+    match_text 'Replayed T.B' "$W/$name-b$i.out"
+    no_match_text 'Built T.B' "$W/$name-b$i.out"
+  done
+  service_at "$name-no-build" "$tree" build --no-build T.C
+  service_at "$name-show" "$tree" env lean T/C.lean
+  test_cmd_eq 'T.B!' module_runs "$name-show"
+  files_match "$W/seed" "$tree" T.B:olean
+)
+
+# hash_answers LABEL: each hash action of build LABEL with its answer, `<target>[!] ok|missing|<code>`, where `!` marks a
+# run past the action cache
+hash_answers() {
+  "$PYTHON" - "$W/$1.requests" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+asked = [r['params'] for r in rows if r.get('method') == 'run' and r['params'].get('mnemonic') == 'LakeHash']
+answers = [r for r in rows if r.get('answer') == 'run']
+for p, a in zip(asked, answers):
+    e = a.get('error')
+    verdict = 'ok' if e is None else 'missing' if e.get('missing') else e.get('code')
+    print(p['target'] + ('!' if p.get('skipCacheLookup') else ''), verdict)
+PY
+}
+# probe_answers LABEL: the hash actions past the action cache of build LABEL, with their answers
+probe_answers() { hash_answers "$1" | grep -F '!' || true; }
+# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than those the usage cutoff reads
+unread_fetches() { materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|usage|resolved)$' || true; }
+
+# L-12: a replay whose answer has other digests than the record rejects the record. Once a run answers with the record
+# again, a hash action past the action cache that reads every output of it ends the rejection, without fetching any of
+# them, so the next build replays the module.
+reproduced_case() (
+  export FAKE_CAS="$W/reproduced-cas"
+  fresh_chain reproduced T.B
+  tree="$W/reproduced"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_WRONG_OUTPUT_DIGEST=T.B:ilean status_is nonzero service_at reproduced-read "$tree" build +T.B:olean
+  test_cmd_eq 'T.B!' module_runs reproduced-read
+  test_exp -n "$(find "$tree/$OUT" -name 'B.trace.remote-rejected-*')"
+  remote_build reproduced-run "$tree" T.B
+  test_cmd_eq T.B module_runs reproduced-run
+  test_cmd_eq $'T.B:hashes ok\nT.B:hashes! ok' hash_answers reproduced-run
+  test_cmd_eq '' requests reproduced-run materialize
+  test_cmd_eq '' find "$tree/$OUT" -name 'B.trace.remote-rejected-*'
+  remote_build reproduced-replay "$tree" T.B
+  test_cmd_eq '' lazy_check runs "$W/reproduced-replay.requests" LeanModule
+  match_text 'Replayed T.B' "$W/reproduced-replay.out"
+)
+
+# L-13: as in L-7, a build's replay of T.B's kept record runs another action, so the record is rejected; here the lost
+# `.ilean` is either a materialize that fails once (`transient`) or a blob deleted from the store (`lost`). Once the unused
+# edit is reverted, the original action's answer brings the record back. A hash action past the action cache over every
+# output ends the rejection when it answers for each, with no fetch of the outputs that the usage cutoff does not read; a
+# `missing` answer keeps it, so the next build sends T.B again.
+kept_case() (
+  local name=$1 loss=$2 tree=$W/$1
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/$1-cas"
+  new_chain "$name"
+  unused_edit "$tree"
+  remote_build "$name-seed" "$tree" T.B
+  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
+  remote_build "$name-keep" "$tree" T.B
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results "$name-keep"
+  ilean=$(remote_digest "$tree" T.B ilean)
+  if [ "$loss" = lost ]; then
+    test_cmd rm -- "$FAKE_CAS/${ilean%%/*}"
+    status_is nonzero service_at "$name-read" "$tree" build +T.B:ilean
+  else
+    FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/T/B.ilean FAKE_MATERIALIZE_FAIL_ONCE=1 \
+      status_is nonzero service_at "$name-read" "$tree" build +T.B:ilean
+  fi
+  marker=$(find "$tree/$OUT" -name 'B.trace.remote-rejected-*')
+  test_exp -n "$marker"
+  # The replay's other action can make an `.ilean` with the same bytes, which puts the blob back
+  if [ "$loss" = lost ]; then test_cmd rm -f -- "$FAKE_CAS/${ilean%%/*}"; fi
+  sed_i 's/^def unused : Nat := 1$/def unused : Nat := 0/' "$tree/T/A.lean"
+  remote_build "$name-revert" "$tree" T.B
+  match_pat '^T\.B$' <(module_runs "$name-revert")
+  test_cmd_eq '' unread_fetches "$name-revert"
+  remote_build "$name-next" "$tree" T.B
+  if [ "$loss" = lost ]; then
+    test_cmd_eq 'T.B:hashes! missing' probe_answers "$name-revert"
+    test_exp -e "$marker"
+    match_pat '^T\.B$' <(module_runs "$name-next")
+  else
+    test_cmd_eq 'T.B:hashes! ok' probe_answers "$name-revert"
+    test_exp ! -e "$marker"
+    test_cmd_eq '' module_runs "$name-next"
+  fi
+)
+
+# A reader's replay from the inputs of the trace whose answer has other digests than the record rejects the record as a
+# build's does, so that the next build runs T.B again.
+current_case() (
+  export FAKE_CAS="$W/current-cas"
+  fresh_chain current
+  tree="$W/current"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_WRONG_OUTPUT_DIGEST=T.B:ilean status_is nonzero service_at current-read "$tree" env lean T/C.lean
+  test_cmd_eq 'T.B!' module_runs current-read
+  test_exp -n "$(find "$tree/$OUT" -name 'B.trace.remote-rejected-*')"
+  test_exp ! -e "$tree/$OUT/B.trace"
+  remote_build current-run "$tree" T.B
+  test_cmd_eq T.B module_runs current-run
+)
+
+# A background subshell keeps `set -e`, which a subshell tested by `||` loses, and lets every case run.
+failures=0
+for row in 'reverted_case reverted-import T/A.lean env' 'reverted_case reverted-source T/B.lean env' \
+    'reverted_case reverted-pack T/B.lean pack' reproduced_case current_case 'kept_case kept-transient transient' \
+    'kept_case kept-lost lost'; do
+  $row &
+  wait "$!" || { echo "FAILED: $row"; failures=$((failures + 1)); }
+done
+test_exp "$failures" = 0
+
 # A new action with identical C bytes must retry that action, not the stale trace's.
 fresh_chain selected-action T.A
 tree="$W/selected-action"
