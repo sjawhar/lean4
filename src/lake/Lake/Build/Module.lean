@@ -2850,8 +2850,6 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     logVerbose s!"usage cutoff: decision {mod.name}"
     let imports := (← hashes.facts.get).toArray.map (·.1)
     unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
-    let arts := (← hashes.arts.get).toArray.map (·.1)
-    unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
       cacheWith?
