@@ -466,8 +466,35 @@ md_t29_private_in_public_s0() {
 md_t29_private_in_public_s1() { md_t29_m ''; }
 md_t29_private_in_public_c_check() { md_decision N; md_failed N; }
 
+## T30: a private body reached by iteration over the imported constants, not by name
+
+# N, a non-module file, loads U privately (as in T9, where K loaded U's exported level) and walks every imported
+# constant (`ConstMap.toList`, which records a read of all imported data: `ConstTrie.lean:743-744`, `noteFoundAll`),
+# finds `d` and prints its value, without looking `d` up by name. An edit to `d`'s private body changes N's message, so
+# N must compile: through its record of the read of everything (`foundAll`), which the guard and the by-name rule do
+# not supply (control `no-found-all` removes the guard and that check). The body is `noncomputable`, so the IR pins
+# cannot fire (T9).
+md_t30_iteration_s0() {
+  md_package T.N; md_t9_u 1
+  printf 'module\npublic import T.U\npublic noncomputable def c : Nat := d\n' > T/K.lean
+  cat > T/N.lean <<'EOF'
+import T.K
+import Lean
+open Lean in
+#eval show CoreM Unit from do
+  let mut out := ""
+  for (n, ci) in (← getEnv).constants.toList do
+    if n == `d then
+      if let some v := ci.value? then out := out ++ s!"{v}"
+  logInfo m!"d is {out}"
+EOF
+  printf 'import T.N\n' > T.lean
+}
+md_t30_iteration_s1() { md_t9_u 2; }
+md_t30_iteration_c_check() { md_decision N; md_built N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
-  md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t1_public:cache"
+  md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t30_iteration md_t1_public:cache"
