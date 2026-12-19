@@ -101,10 +101,13 @@ private def addAndCompileExprForEval (declName : Name) (value : Expr) (allowSorr
         Compiler.compiler.checkMeta.set opts false
       else
         Compiler.compiler.relaxedMetaCheck.set opts true) do
+  -- With declarations whose compilation is postponed, the compile runs here, as the evaluation waits
+  -- for it anyway, so that what it resumes is recorded in this run's `Core.State.resumedPostponed`;
+  -- an asynchronous compile keeps that to itself. Otherwise it stays asynchronous, which decides the
+  -- order of its messages.
+  let sync := (← hasPostponedCompilationRef.get) (← getEnv)
   withOptions (Compiler.compiler.postponeCompile.set · false) do
-  -- The evaluation waits for the compile anyway; run here, it records what it resumed in this
-  -- run's `Core.State.resumedPostponed`, which an asynchronous compile would keep to itself
-  withOptions (Elab.async.set · false) do
+  withOptions (fun opts => if sync then Elab.async.set opts false else opts) do
     Term.elabMutualDef #[] { header := "" } #[defView]
   assert! (← getEnv).contains declName
   unless allowSorry do

@@ -271,6 +271,7 @@ builtin_initialize
   resumePostponedCompilationRef.set fun declNames => do
     for declName in declNames do
       resumeCompilation (Compiler.getImplementedBy? (← getEnv) declName |>.getD declName) {}
+  hasPostponedCompilationRef.set fun env => !(postponedCompileDeclsExt.getState env).isEmpty
 
 builtin_initialize
   registerTraceClass `Compiler.init (inherited := true)

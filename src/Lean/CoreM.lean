@@ -1064,6 +1064,13 @@ builtin_initialize resumePostponedCompilationRef : IO.Ref (Array Name → CoreM 
   IO.mkRef fun _ => pure ()
 
 /--
+Whether this module still has declarations whose compilation it postponed (`compiler.postponeCompile`)
+and did not resume; the compiler installs it.
+-/
+builtin_initialize hasPostponedCompilationRef : IO.Ref (Environment → Bool) ←
+  IO.mkRef fun _ => false
+
+/--
 Compiles, for good, the declarations among `declNames` whose compilation this module postponed
 (`compiler.postponeCompile`), with their postponed dependencies. An evaluation (`Meta.evalExpr`,
 `#eval`) compiles its auxiliary definition inside `withoutModifyingEnv`, which drops what that
