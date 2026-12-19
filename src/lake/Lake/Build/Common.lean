@@ -849,20 +849,38 @@ where
     discard <| (removeFileIfExists pinned).toBaseIO
     return back
 
+/-- The tries of `hardLinkNamed` in all. -/
+def hardLinkNamedTries : Nat := 64
+
+/--
+Hard-links the file that `file` names to `linked`. A rename over `file` between the link's lookup of `file` and the
+link takes the last name of the file that the lookup found, and Linux then refuses the link with ENOENT (`vfs_link`
+refuses a file with no links) although `file` names the renamed file. So while `file` exists, an ENOENT is tried again
+on the file that `file` then names, up to the given number of tries in all.
+-/
+def hardLinkNamed (file linked : FilePath) : Nat → BaseIO (Except IO.Error Unit)
+  | 0 | 1 => (IO.FS.hardLink file linked).toBaseIO
+  | tries + 1 => do
+    let r ← (IO.FS.hardLink file linked).toBaseIO
+    if r matches .error (.noFileOrDirectory ..) then
+      if ← file.pathExists then return ← hardLinkNamed file linked tries
+    return r
+
 /--
 Runs `save` on a hard link of `file` under a new name of this process in its directory (`uniqueTmpPath`), and removes
 that name after, also when `save` fails. A writer that replaces `file` meanwhile does not change the file that `save`
 reads and links into the cache, while `file` keeps a file all along, unlike with `withPinnedFile`: another job that
-fetches the same output meanwhile neither finds the name free nor counts as a replacement. Returns `none` if no file
-had the name, else `save`'s result and whether `file` still names the saved file after it. Where the build directory
-cannot hard-link, `save` runs on `file` itself.
+fetches the same output meanwhile neither finds the name free nor counts as a replacement, also when its rename over
+`file` makes the link lose the file it looked up (`hardLinkNamed`). Returns `none` if no file had the name, else
+`save`'s result and whether `file` still names the saved file after it. Where the build directory cannot hard-link,
+`save` runs on `file` itself.
 
 A write into the saved file, which is also the cache entry where the cache hard-links, is not stopped: one through a
 handle opened before the link, or through `file` after `save` read it.
 -/
 def withLinkedFile (file : FilePath) (save : FilePath → LogIO α) : LogIO (Option (α × Bool)) := do
   let linked ← cacheIO <| uniqueTmpPath file
-  match ← (IO.FS.hardLink file linked).toBaseIO with
+  match ← hardLinkNamed file linked hardLinkNamedTries with
   | .ok _ => pure ()
   | .error (.noFileOrDirectory ..) => return none
   | .error _ => return some (← save file, true)
