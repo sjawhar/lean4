@@ -1932,11 +1932,15 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
   let usedJsonInto (acc : String) (mc : Name × Array (Name × Digest)) : String :=
     (arrayJsonInto ((nameJsonInto (acc.push '[') mc.1).push ',') mc.2 pair).push ']'
-  -- Every module the compile loaded, in load order, with its effective import, its imports as its header lists them
-  -- (`importsDigest`) and its compiler-table digest as this compile computed it (`importClosures`): Lake's check of the
-  -- closure of a module whose closure holds a `module` file, which an importer's own closure need not compose of its
-  -- imports' closures.
+  -- Each module the compile loaded with digests, in load order, with its effective import, its imports as its header
+  -- lists them (`importsDigest`) and its compiler-table digest as this compile computed it (`importClosures`): Lake's
+  -- check of the closure of a module whose closure holds a `module` file, which an importer's own closure need not
+  -- compose of its imports' closures. Only such a closure has rows: Lake checks any other one through its imports'
+  -- closures, and a row per module would cost every record its closure's size.
   let moduleData := env.header.moduleDataSealed.get
+  let digestedRows := env.header.moduleNames.zipIdx.filter fun (_, i) => s.hasEntries i
+  let flatRows := if env.header.isModule || digestedRows.any (fun (_, i) => moduleData[i]?.any (·.isModule)) then
+      digestedRows else #[]
   let flatRow (acc : String) (mi : Name × Nat) : String :=
     let (m, i) := mi
     let imp := env.header.modules[i]!
@@ -1951,7 +1955,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
       | none => acc ++ "null"
     acc.push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
-  out := arrayJsonInto (out ++ ",\"closureFlat\":") env.header.moduleNames.zipIdx flatRow
+  out := arrayJsonInto (out ++ ",\"closureFlat\":") flatRows flatRow
   out := arrayJsonInto (out ++ ",\"digested\":") (digestedModules env) pair
   -- A `module` file's view for importers that load only its exported level, under the names of the private view's
   -- fields that `Lake.UsageImport` reads.
