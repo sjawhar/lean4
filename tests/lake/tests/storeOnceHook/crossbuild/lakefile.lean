@@ -73,7 +73,7 @@ def waitRecordRetired (res : StoreReservations) (key : BuildKey) : IO Unit := on
   let start ← IO.monoMsNow
   while true do
     let live ← res.state.atomically do
-      return ((← get).table.live.getD key []).length
+      return ((← (← get).table.toTable).live.getD key []).length
     if live == 0 then return
     if (← IO.monoMsNow) - start ≥ 60000 then
       throw <| IO.userError s!"residentCrossBuildRetainedJob: Build 1 record stayed live: {key}, live={live}"
@@ -99,8 +99,8 @@ def checkNoOldActivation (label : String) (res1 : StoreReservations) (res2? : Op
   if view.live then
     throw <| IO.userError s!"residentCrossBuildRetainedJob ({label}): Build 1 token {id1} became live"
   let (holders, live) ← res1.state.atomically do
-    let s ← get
-    return (s.table.holders.getD id1 [], (s.table.live.getD key1 []).length)
+    let t ← (← get).table.toTable
+    return ((t.holders[id1]?.map (·.links)).getD [], (t.live.getD key1 []).length)
   unless holders.isEmpty do
     throw <| IO.userError s!"residentCrossBuildRetainedJob ({label}): Build 1 token {id1} gained holders {holders}"
   unless live == 0 do
