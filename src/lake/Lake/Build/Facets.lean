@@ -84,6 +84,12 @@ public structure ModuleImportInfo where
   irSigTrace : BuildTrace
   /-- Transitive import trace for a `leanir` run over an importer of the module. -/
   irSigTransTrace : BuildTrace
+  /--
+  Whether the module, with the module system enabled, plainly imports a module that postpones its
+  code generation (`compiler.postponeCompile`): that module's `.olean` holds no code generation data,
+  so the module must postpone its own code generation as well.
+  -/
+  postponedImport : Bool := false
   deriving Inhabited
 
 /-- **For internal use only.** Information about the imports of this module. -/
@@ -99,6 +105,8 @@ public structure ModuleExportInfo where
   artsTrace : BuildTrace
   /-- Transitive import trace for an `import` of the module with the module system enabled. -/
   transTrace : BuildTrace
+  /-- Whether the module postpones its code generation to `leanir` (`compiler.postponeCompile`). -/
+  postponesCompile : Bool := false
   deriving Inhabited
 
 /-- Information useful to importers of a module. Includes IR. -/

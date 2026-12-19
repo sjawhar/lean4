@@ -608,11 +608,14 @@ def ModuleImportInfo.addImport
             {info with directArts := info.directArts.insert imp.module expInfo.arts}
           else
             info
-      {info with trace :=
-        if imp.isMeta then
-          info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
-        else
-          info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+      {info with
+        trace :=
+          if imp.isMeta then
+            info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
+          else
+            info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+        -- `import all` and `meta import` load the module's IR as well
+        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.postponesCompile)
       }
   let info := {info with
     legacyTransTrace := info.legacyTransTrace
@@ -689,7 +692,7 @@ def ModuleImportInfo.addPublicImport
     else
       info
   let trace := info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
-  let info := {info with trace}
+  let info := {info with trace, postponedImport := info.postponedImport || expInfo.postponesCompile}
   if imp.isExported then
     let transTrace := info.transTrace
       |>.mix expInfo.transTrace
@@ -877,13 +880,17 @@ def noIRSigError :=
 def noCError :=
   "No `.c` generated. This may be a bug in Lean or Lake."
 
-/-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
-def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
-    ModuleExportInfo where
+/--
+The export info of the module `modName` from its source's trace, its `.olean`, its import info and whether it postpones its
+code generation.
+-/
+def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo)
+    (postponesCompile : Bool) : ModuleExportInfo where
   srcTrace
   arts := ⟨#[#[olean.path]]⟩
   artsTrace := BuildTrace.nil s!"{modName}:importArts" |>.mix olean.trace
   transTrace := importInfo.transTrace
+  postponesCompile
 
 /--
 Returns the promise of the `.olean` of the split module `mod` in this build (see
@@ -920,6 +927,7 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
       arts := ⟨#[#[olean.path]]⟩
       artsTrace := BuildTrace.nil s!"{mod.name}:importArts" |>.mix olean.trace
       transTrace := presetup.importTransTrace
+      postponesCompile := presetup.isModule && presetup.postponeCompile
     }
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
@@ -1121,8 +1129,12 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
     let mut leanOptions := mod.leanOptions ++ extra
-    if input.privatePath?.isSome then
-      -- Lean postpones code generation of split modules
+    -- Lean postpones code generation of split modules. A module that plainly imports a module whose
+    -- code generation is postponed postpones its own unless its options set `compiler.postponeCompile`:
+    -- the import's `.olean`, which it elaborates against, holds no code generation data, which
+    -- `leanir` takes from the import's IR.
+    if input.privatePath?.isSome || (input.header.isModule && info.postponedImport &&
+        !leanOptions.values.contains `compiler.postponeCompile) then
       leanOptions := {leanOptions with
         values := leanOptions.values.insert `compiler.postponeCompile (.ofBool true)}
     -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
@@ -2163,7 +2175,9 @@ partial def Module.promotedExportInfo? (promoted : NameMap ModuleOutputArtifacts
     let importInfo ← match importInfo? with
       | some info => pure info
       | none => do awaitBuilt mod.name.toString (← mod.importInfo.fetch)
+    let presetup ← awaitBuilt mod.name.toString (← mod.presetup.fetch)
     let info := mkExportInfo mod.name input.trace elabArts.olean importInfo
+      (presetup.isModule && presetup.postponeCompile)
     match mkMetaExportInfo mod.name info irArts importInfo with
     | .ok info => pure info
     | .error e => throwThe String s!"{mod.name}: {e}"
