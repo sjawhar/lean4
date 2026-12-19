@@ -32,6 +32,17 @@ test -e .lake/build/lib/lean/SplitMod/Partial.olean
 test -e .lake/build/lib/lean/SplitMod/Partial.olean.server
 test -e .lake/build/lib/lean/SplitMod/Partial.olean.private
 
+# `leanir` generates the code of a split module, which calls compiler-generated declarations of
+# imports whose code was generated during elaboration (`SplitMod.Codegen`).
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Codegen
+test -s .lake/build/ir/SplitMod/Codegen.c
+# A plain importer that calls the split module's functions, and its own importer, generate their
+# code after the split module's.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.CodegenUse SplitMod.CodegenUse2
+test -s .lake/build/ir/SplitMod/CodegenUse2.c
+# A deferred theorem with a `let` in its statement
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LetStmt
+
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
 capture_fail lake build Errors.Cycle
