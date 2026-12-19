@@ -47,7 +47,8 @@ def withPublicView (env : Environment) (names : Array Name) : Environment :=
   { env with base.public := { env.base.public with constants := consts } }
 
 /-- The constants that the LCNF declaration `d` names, added to `s`: in its types, the declarations
-and constructors it applies, and the inductive types it matches on or projects from. -/
+and constructors it applies, the types it passes to them and to join points, and the inductive types
+it matches on or projects from. -/
 partial def lcnfDeclConsts (d : Decl .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
   let s := params d.params (typeConsts d.type s)
   match d.value with
@@ -78,6 +79,7 @@ where
         | .alt ctor ps k _ => code k (params ps (s.insert ctor))
         | .default k => code k s
         | _ => s
+    | .jmp _ args => args.foldl arg s
     | .unreach t => typeConsts t s
     | _ => s
 
