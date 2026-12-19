@@ -13,6 +13,7 @@ import Lean.Compiler.Options
 import Lean.Compiler.IR.CompilerM
 import Lean.Compiler.ClosedTermCache
 import Lean.Compiler.LCNF.SimpleGroundExpr
+import Lean.Compiler.InitAttr
 import Lean.Compiler.ModPkgExt
 
 import all Lean.Compiler.CSimpAttr
@@ -143,6 +144,10 @@ public def main (args : List String) : IO UInt32 := do
   let env := (monoExt.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
     (fun env d => if elabNames.contains d.name then saveMonoDeclCore env d else env) env
   let elabOrderLen := (declOrderExt.getState env).1.length
+  -- The module's own initializers (`[init]`), in declaration order: `exportIREntries` writes them to
+  -- the `.ir` from the local state, which starts empty here, and `meta import`ers run them from there
+  let env := (regularInitAttr.ext.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
+    (fun env e => regularInitAttr.ext.addEntry env e) env
 
   -- Fill `declMapExt` with the IR compiled already in `lean`, for `.ir` and for `extraConstNames`
   -- above: the module's `[extern]`s, and all of it where the module kept its IR (`elabCodegenExt`)
