@@ -450,33 +450,21 @@ md_t28_defeq_c_check() { md_failed N; }
 
 # A private declaration is in its module's exported view only if `backward.privateInPublic` was set where it was
 # declared (`AddDecl.lean:149-155`): its private data, its kind and its name are the same either way, so no row of the
-# private view records the difference. N loads M with `import all` and, with the option set itself, names M's
-# private `d` in a public exposed body, which it elaborates against M's exported view. M declares `d` without the
-# option: `d` leaves M's exported view, and N's public body no longer elaborates. Only N's reads of M's exported view
-# (`usedE`, `foundE`) see the change.
+# private view records the difference. N loads M with `import all` and `public import` (an import gives the public
+# view only if it is public: `Environment.lean:3342-3347`) and, with the option set itself, names M's private `d` in
+# a public exposed body, which it elaborates against M's exported view. M declares `d` without the option: `d` leaves
+# M's exported view, and N's public body no longer elaborates. Only N's reads of M's exported view (`usedE`,
+# `foundE`) see the change.
 md_t29_m() {
   printf 'module\n%sprivate def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean
 }
 md_t29_private_in_public_s0() {
   md_package T.N; md_t29_m $'set_option backward.privateInPublic true\n'
-  printf 'module\nimport all T.M\nset_option backward.privateInPublic true\n@[expose] public def w : Nat := d\n' \
+  printf 'module\npublic import T.M\nimport all T.M\nset_option backward.privateInPublic true\n@[expose] public def w : Nat := d\n' \
     > T/N.lean
 }
 md_t29_private_in_public_s1() { md_t29_m ''; }
 md_t29_private_in_public_c_check() { md_decision N; md_failed N; }
-# A probe for T29: whether M's exported part (`.olean`) holds the private `d` it declared under the option.
-md_t29_probe_s0() {
-  md_package T.M; md_t29_m $'set_option backward.privateInPublic true\n'
-  cat > ProbeX.lean <<'EOF'
-import Lean
-open Lean
-#eval show IO Unit from do
-  let (d, _) ← readModuleData ".lake/build/lib/lean/T/M.olean"
-  IO.println s!"exported part names: {d.constNames.toList}"
-EOF
-}
-md_t29_probe_s1() { :; }
-md_t29_probe_c_check() { "$LAKE" env lean ProbeX.lean 2>&1 | head -5; true; }
 
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
