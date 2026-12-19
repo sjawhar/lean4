@@ -9,7 +9,6 @@ prelude
 public import Lake.Build.ReservationTable
 public import Lake.Build.Job.Basic
 public import Lake.Build.Store
-public import Std.Data.DTreeMap.Basic
 public import Std.Sync.Mutex
 public import Init.System.Promise
 
@@ -44,7 +43,11 @@ from an earlier build cannot activate or keep alive this build's tracking data.
 public structure TaskCell where
   id : Nat
   record : Nat
-  inputs : List Nat := []
+  /--
+  The cells that this one holds. `holders` names cells by id, so that cells form no reference cycle,
+  which reference counting would never free.
+  -/
+  inputs : List TaskCell := []
   inner : IO.Ref (Task (Option WorkToken))
   done : IO.Ref Bool
   joins : IO.Ref (List Nat)
@@ -55,6 +58,8 @@ public structure TaskCell where
   marked too, so a hold or a release walks below a cell only when it is marked.
   -/
   reachesJoin : IO.Ref Bool
+  /-- The hold epoch in which a walk found this cell not counting; `0` for none. -/
+  deadIn : IO.Ref Nat
 
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
 def registryShards : Nat := 64
@@ -66,37 +71,60 @@ def TaskRegistry.lookup (registry : TaskRegistry) (id : Nat) : BaseIO (Option Ta
   let some shard := registry[id % registryShards]? | return none
   shard.atomically (return (← get)[id]?)
 
-/-- Whether a cell in `todo`, or a cell above it through a chain of holds, still runs. -/
-partial def TaskRegistry.countsLoop (registry : TaskRegistry) (seen : Std.HashSet Nat) :
-    List Nat → BaseIO (Bool × Std.HashSet Nat)
-  | [] => return (false, seen)
+/--
+The epoch of holds. Only a new hold link can make a finished cell count again, since `done` is never
+cleared, so a cell found not counting stays so until `takeHolds` adds a link and raises the epoch.
+Shared by every build: a cell belongs to one build, and the epoch only rises.
+-/
+builtin_initialize holdEpoch : IO.Ref Nat ← IO.mkRef 1
+
+/-- The mark of every edge recorded under the lock; nothing writes it, since checks flag only pending marks. -/
+public builtin_initialize settledMark : IO.Ref UInt8 ← IO.mkRef 0
+
+/--
+Whether a cell in `todo`, or a cell above it through a chain of holds, still runs. A cell found not
+counting in `epoch` is not walked again. A negative answer also returns every cell it walked: the
+walk visited all their holders, so none of them counts.
+-/
+partial def TaskRegistry.countsLoop (registry : TaskRegistry) (epoch : Nat) (seen : Std.HashSet Nat)
+    (walked : Array TaskCell) : List Nat → BaseIO (Bool × Std.HashSet Nat × Array TaskCell)
+  | [] => return (false, seen, walked)
   | id :: rest => do
-    if seen.contains id then return ← TaskRegistry.countsLoop registry seen rest
-    let some c ← TaskRegistry.lookup registry id | return ← TaskRegistry.countsLoop registry (seen.insert id) rest
-    if !(← c.done.get) then return (true, seen)
-    TaskRegistry.countsLoop registry (seen.insert id) ((← c.holders.get) ++ rest)
+    if seen.contains id then return ← TaskRegistry.countsLoop registry epoch seen walked rest
+    let some c ← TaskRegistry.lookup registry id
+      | return ← TaskRegistry.countsLoop registry epoch (seen.insert id) walked rest
+    if (← c.deadIn.get) == epoch then
+      return ← TaskRegistry.countsLoop registry epoch (seen.insert id) walked rest
+    if !(← c.done.get) then return (true, seen, walked)
+    TaskRegistry.countsLoop registry epoch (seen.insert id) (walked.push c) ((← c.holders.get) ++ rest)
 
 /--
 The hold rule: a task's work counts while its task runs or a cell that counts holds it. `dead` are
-cells known not to count; a negative answer returns them with every cell that it walked.
+cells known not to count; a negative answer returns them with every cell that it walked, and marks
+those cells with the current epoch.
 -/
 def TaskCell.countsBy (c : TaskCell) (registry : TaskRegistry) (dead : Std.HashSet Nat := {}) :
     BaseIO (Bool × Std.HashSet Nat) := do
   if dead.contains c.id then return (false, dead)
   if !(← c.done.get) then return (true, dead)
-  let (live, seen) ← TaskRegistry.countsLoop registry (dead.insert c.id) (← c.holders.get)
-  return (live, if live then dead else seen)
+  let epoch ← holdEpoch.get
+  if (← c.deadIn.get) == epoch then return (false, dead.insert c.id)
+  let (live, seen, walked) ←
+    TaskRegistry.countsLoop registry epoch (dead.insert c.id) #[c] (← c.holders.get)
+  if live then return (true, dead)
+  for w in walked do w.deadIn.set epoch
+  return (false, seen)
 
 /-- A task's work is unfinished while its task runs or a living token holds it. -/
 public def TaskCell.live (c : TaskCell) (registry : TaskRegistry) : BaseIO Bool := do
   return (← c.countsBy registry).1
 
 /-- A fresh cell; a lease outside every record has record 0. -/
-public def TaskCell.new (id record : Nat) (inputs : List Nat := [])
+public def TaskCell.new (id record : Nat) (inputs : List TaskCell := [])
     (inner : Task (Option WorkToken) := .pure none) : BaseIO TaskCell := do
   return {
     id, record, inputs, inner := ← IO.mkRef inner, done := ← IO.mkRef false, joins := ← IO.mkRef [],
-    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false}
+    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false, deadIn := ← IO.mkRef 0}
 
 /--
 The innermost work of a context in a record: the creation, a task that a job constructor started,
@@ -108,10 +136,21 @@ public inductive StoreScope where
   | lease (cell : TaskCell)
   deriving Inhabited
 
-/-- A fetch edge, with the scope of the work that consed it. -/
+/--
+A fetch edge, with the scope of the work that consed it and its mark: 0 once fetch checks count it,
+1 while it is pending, 2 once a fetch check skipped it while pending. An edge added without the lock is
+born pending, until the counter read after its cons finds no join or its own check ends.
+-/
 public inductive StoreEdge where
-  | key (key : BuildKey) (scope : StoreScope)
-  | snapshot (snap : StoreSnap) (scope : StoreScope)
+  | key (key : BuildKey) (scope : StoreScope) (mark : IO.Ref UInt8)
+  | snapshot (snap : StoreSnap) (scope : StoreScope) (mark : IO.Ref UInt8)
+
+def StoreEdge.target : StoreEdge → ReservationTable.Target BuildKey StoreSnap
+  | .key k _ _ => .key k
+  | .snapshot snap _ _ => .snapshot snap
+
+def StoreEdge.mark : StoreEdge → IO.Ref UInt8
+  | .key _ _ m | .snapshot _ _ m => m
 
 /--
 An attempt's record. Its live count holds one share for the creation, one for each task that Lake's
@@ -120,38 +159,96 @@ job constructors start in its work, and one for each `toFn` lease; the created j
 public structure StoreWork where
   id : ReservationTable.RecId
   key : BuildKey
+  /-- Resolved when the creation ends; every request that joins the record waits on it. -/
+  promise : IO.Promise (StoreCreationOutcome key)
   edges : IO.Ref (List StoreEdge)
   job? : IO.Ref (Option OpaqueJob)
-  count : IO.Ref Nat
+  /--
+  The record's shares and life, in one word that steps outside the lock change by one atomic update
+  each, so that a step decides on its own update's result (`StoreWork.bLive` and its siblings).
+  -/
+  state : IO.Ref Nat
   /-- Cleared under the table's lock when the creation returns or fails. -/
   creating : IO.Ref Bool
-  /-- Set by the job's finish map under the table's lock, so retiring reads no task state. -/
-  jobDone : IO.Ref Bool
   /-- Raised at each end of the record's life, so a later revival is a life of its own. -/
   life : IO.Ref Nat
 
 namespace StoreWork
 
-/-- The new record holds its creation's share. -/
-public def new (id : ReservationTable.RecId) (key : BuildKey) : BaseIO StoreWork := do
-  return {
-    id, key, edges := ← IO.mkRef [], job? := ← IO.mkRef none, count := ← IO.mkRef 1,
-    creating := ← IO.mkRef true, jobDone := ← IO.mkRef false, life := ← IO.mkRef 0}
+/-- The record is in a life; changed only under the table's lock. -/
+def bLive : Nat := 1
+/-- An entrant may proceed without the lock: the life it joins is on and stays on while it holds a share. -/
+def bJoinable : Nat := 2
+/-- The job is published; set under the table's lock with `job?`. -/
+def bPublished : Nat := 4
+/-- The job's finish map ran. -/
+def bDone : Nat := 8
+/-- One share; the shares fill the bits above the flags. -/
+def shareUnit : Nat := 16
 
-/-- The job's finish map can run after continuations attached later, so the job's own end counts. -/
+def has (w b : Nat) : Bool := w &&& b != 0
+
+def clear (w b : Nat) : Nat := if has w b then w - b else w
+
+/-- No share is left, the life is on, and no published job is still waiting for its finish map. -/
+def retireDue (w : Nat) : Bool :=
+  w < shareUnit && has w bLive && !(has w bPublished && !has w bDone)
+
+/-- The new record holds its creation's share. -/
+public def new (id : ReservationTable.RecId) (key : BuildKey)
+    (promise : IO.Promise (StoreCreationOutcome key)) : BaseIO StoreWork := do
+  return {
+    id, key, promise, edges := ← IO.mkRef [], job? := ← IO.mkRef none,
+    state := ← IO.mkRef (shareUnit + bLive + bJoinable), creating := ← IO.mkRef true,
+    life := ← IO.mkRef 0}
+
+/-- The creation's promise, as a creation of `key`. -/
+public def promiseOf? (work : StoreWork) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
+  if h : work.key = key then
+    some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) work.promise)
+  else none
+
+/--
+The job's finish map can run after continuations attached later, so the job's own end counts. The
+finish map runs only after the job's task finished, so `bDone` changing outside the lock never
+changes this value.
+-/
 def jobLive (work : StoreWork) : BaseIO Bool := do
   match ← work.job?.get with
   | none => return false
-  | some job => return !(← work.jobDone.get) && !(← IO.hasFinished job.task)
+  | some job => return !has (← work.state.get) bDone && !(← IO.hasFinished job.task)
 
 /-- The creation's own work: it lives while the creation runs or its created job is unfinished. -/
 public def creationLive (work : StoreWork) : BaseIO Bool := do
   if ← work.creating.get then return true
   work.jobLive
 
-public def hasEnded (work : StoreWork) : BaseIO Bool := do
-  if (← work.count.get) != 0 then return false
-  return !(← work.jobLive)
+/--
+Takes a share; true when the entrant may proceed at once. A share taken from none leaves the record
+not joinable until `settle` has revived it.
+-/
+def enterUpdate (work : StoreWork) : BaseIO Bool :=
+  work.state.modifyGet fun w =>
+    let w := (if w < shareUnit then clear w bJoinable else w) + shareUnit
+    (has w bJoinable, w)
+
+/-- Releases a share, and with `finished` records the job's finish map; true when the retire is due. -/
+def leaveUpdate (work : StoreWork) (finished : Bool) : BaseIO Bool :=
+  work.state.modifyGet fun w =>
+    let w := w - shareUnit
+    let w := if finished then w ||| bDone else w
+    (retireDue w, w)
+
+/-- Records the job's finish map; true when the retire is due. -/
+def doneUpdate (work : StoreWork) : BaseIO Bool :=
+  work.state.modifyGet fun w =>
+    let w := w ||| bDone
+    (retireDue w, w)
+
+/-- Claims the end of the record's life when `due` holds of its word; callers hold the table's lock. -/
+def claimEnd (work : StoreWork) (due : Nat → Bool) : BaseIO Bool :=
+  work.state.modifyGet fun w =>
+    if due w then (true, clear (clear w bLive) bJoinable) else (false, w)
 
 end StoreWork
 
@@ -175,11 +272,10 @@ public def taskIds (token? : Option WorkToken) : List Nat :=
 
 end WorkToken
 
-/-- The `.task` ids that `c` holds: its inputs and its resolved `inner`. An id can repeat. -/
-def TaskCell.heldIds (c : TaskCell) : BaseIO (List Nat) := do
+/-- The `.task` ids of `c`'s resolved `inner`. An id can repeat. -/
+def TaskCell.innerIds (c : TaskCell) : BaseIO (List Nat) := do
   let innerTask ← c.inner.get
-  let inner := if (← IO.hasFinished innerTask) then WorkToken.taskIds innerTask.get else []
-  return c.inputs ++ inner
+  return if (← IO.hasFinished innerTask) then WorkToken.taskIds innerTask.get else []
 
 /-- What ends a join after its request returned. A root join ends when its request returns. -/
 public inductive JoinScope where
@@ -199,18 +295,23 @@ public def JoinScope.outlivesOwner : JoinScope → Bool
   | _ => false
 
 /--
-The reservation table and the promises of its reserved keys change together under the mutex. Its maps
-are trees, as the table's are, so that an update under the mutex copies one path, not the whole map.
+The reservation table and the records of this build change together under the mutex. The table keeps
+each key, record and token in cells, and a record's runtime state is in its `StoreWork`, so that an
+update under the mutex copies one cell's value, not a map.
 -/
 public structure StoreReservationState where
-  table : ReservationTable.Table BuildKey StoreSnap := {}
-  promises : Std.DTreeMap BuildKey (fun key => IO.Promise (StoreCreationOutcome key)) BuildKey.quickCmp := {}
-  /-- The records in a life now. -/
-  records : Std.TreeMap ReservationTable.RecId StoreWork := {}
+  table : ReservationTable.CellTable BuildKey StoreSnap := {}
+  /-- Every record of this build from its reservation on; `StoreWork.inLife` says which are in a life. -/
+  works : Std.TreeMap ReservationTable.RecId StoreWork := {}
   joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
-  counts : Std.TreeMap BuildKey (Nat × Nat) BuildKey.quickCmp := {}
   /-- `StoreReservations.registry`, for the readers that get only this state. -/
   registry : TaskRegistry := #[]
+
+/-- The record `id` if it is in a life now. -/
+public def StoreReservationState.inLife? (s : StoreReservationState) (id : ReservationTable.RecId) :
+    BaseIO (Option StoreWork) := do
+  let some work := s.works[id]? | return none
+  return if StoreWork.has (← work.state.get) StoreWork.bLive then some work else none
 
 /--
 The table is shared by a build's tasks. A creation runs with its own record as `work?`, so the jobs
@@ -252,7 +353,31 @@ def live (work : StoreWork) (own : BaseIO (Std.HashSet Nat)) (registry : TaskReg
     return (← own).contains c.id
   | .lease c => c.live registry
 
+/-- Whether two scopes are one context's: its record's creation, or one task or lease. -/
+def same : StoreScope → StoreScope → Bool
+  | .creation, .creation => true
+  | .task c, .task c' | .lease c, .lease c' => c.id == c'.id
+  | _, _ => false
+
 end StoreScope
+
+/--
+Removes the row that `edge` is: the newest row with its key and scope whose mark is the same ref. Rows
+recorded under the lock share `settledMark`, and identical settled rows give one graph edge.
+-/
+public def StoreWork.dropEdge (work : StoreWork) (edge : StoreEdge) : BaseIO Unit := do
+  let rows ← work.edges.get
+  let mut i := 0
+  for e in rows do
+    let same := match e, edge with
+      | .key k s _, .key k' s' _ => k == k' && s.same s'
+      | .snapshot n s _, .snapshot n' s' _ => n.id == n'.id && s.same s'
+      | _, _ => false
+    if same && (← e.mark.ptrEq edge.mark) then
+      -- Only the head gains rows outside the lock, so the row keeps its distance from the tail.
+      work.edges.modify fun cur => cur.eraseIdx (cur.length - rows.length + i)
+      return
+    i := i + 1
 
 namespace StoreReservations
 
@@ -276,21 +401,21 @@ public def ownIds (self : StoreReservations) (token? : Option WorkToken) : BaseI
   (WorkToken.taskIds token?).filterM fun id => return (← self.lookup id).isSome
 
 /--
-The marked cells at and below `todo` that do not count, each once. The walk goes below a cell only
-when that cell does not count, since everything that a counting cell holds counts. `dead` are cells
-known not to count.
+The cells at and below `todo` that do not count, each once: only the marked ones, unless
+`everyCell`. The walk goes below a cell only when that cell does not count, since everything that a
+counting cell holds counts. `dead` are cells known not to count.
 -/
-partial def deadLoop (self : StoreReservations) (dead visited : Std.HashSet Nat) (acc : Array TaskCell) :
-    List TaskCell → BaseIO (Array TaskCell)
+partial def deadLoop (self : StoreReservations) (everyCell : Bool) (dead visited : Std.HashSet Nat)
+    (acc : Array TaskCell) : List TaskCell → BaseIO (Array TaskCell)
   | [] => return acc
   | c :: rest => do
-    if visited.contains c.id || !(← c.reachesJoin.get) then
-      return ← self.deadLoop dead visited acc rest
+    if visited.contains c.id || !(everyCell || (← c.reachesJoin.get)) then
+      return ← self.deadLoop everyCell dead visited acc rest
     let visited := visited.insert c.id
     let (live, dead) ← c.countsBy self.registry dead
-    if live then return ← self.deadLoop dead visited acc rest
-    let below ← self.ownCells (← c.heldIds)
-    self.deadLoop dead visited (acc.push c) (below ++ rest)
+    if live then return ← self.deadLoop everyCell dead visited acc rest
+    let below := c.inputs ++ (← self.ownCells (← c.innerIds))
+    self.deadLoop everyCell dead visited (acc.push c) (below ++ rest)
 
 /-- Marks the cells in `todo` and every cell that holds one of them, through chains of holds. -/
 partial def markLoop (self : StoreReservations) : List TaskCell → BaseIO Unit
@@ -302,31 +427,33 @@ partial def markLoop (self : StoreReservations) : List TaskCell → BaseIO Unit
 
 partial def closureLoop (self : StoreReservations)
     (seen : Std.HashSet Nat) (acc : Array TaskCell) :
-    List Nat → BaseIO (Array TaskCell)
+    List TaskCell → BaseIO (Array TaskCell)
   | [] => return acc
-  | id :: rest => do
-    if seen.contains id then return ← self.closureLoop seen acc rest
-    let some c ← self.lookup id | return ← self.closureLoop (seen.insert id) acc rest
-    let more ← c.heldIds
-    self.closureLoop (seen.insert id) (acc.push c) (more ++ rest)
+  | c :: rest => do
+    if seen.contains c.id then return ← self.closureLoop seen acc rest
+    let more := c.inputs ++ (← self.ownCells (← c.innerIds))
+    self.closureLoop (seen.insert c.id) (acc.push c) (more ++ rest)
 
 /-- A job's own work in this build: its `.task` tokens, their inputs and their finished `inner`. -/
 public def tokenClosure (self : StoreReservations) (token? : Option WorkToken) :
-    BaseIO (Array TaskCell) :=
-  self.closureLoop {} #[] (WorkToken.taskIds token?)
+    BaseIO (Array TaskCell) := do
+  self.closureLoop {} #[] (← self.ownCells (WorkToken.taskIds token?))
 
 /-- A reader for the table's cycle search: a `.task` token of this build by its id. -/
 public def token (self : StoreReservations) (id : Nat) : BaseIO (Option ReservationTable.TokenView) := do
   let some c ← self.lookup id | return none
-  let innerTask ← c.inner.get
-  let inner := if (← IO.hasFinished innerTask) then WorkToken.taskIds innerTask.get else []
-  return some {record := c.record, live := ← c.live self.registry, inputs := c.inputs, inner}
+  return some {
+    record := c.record, live := ← c.live self.registry, inputs := c.inputs.map (·.id),
+    inner := ← c.innerIds}
 
-/-- A reader for the table's cycle search; its callers hold the mutex. It omits edges that ended. -/
+/--
+A reader for the table's cycle search; its callers hold the mutex. It omits edges that ended, and for a
+fetch check, which passes the mark of the edge it checks, other fetches' pending edges.
+-/
 public def readEdges (self : StoreReservations) (s : StoreReservationState)
-    (id : ReservationTable.RecId) :
+    (id : ReservationTable.RecId) (fetchCheck : Option (IO.Ref UInt8) := none) :
     BaseIO (List (ReservationTable.Target BuildKey StoreSnap × Option Nat)) := do
-  let some work := s.records[id]? | return []
+  let some work ← s.inLife? id | return []
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
   let own : BaseIO (Std.HashSet Nat) := do
     if let some ids := (← ownRef.get) then return ids
@@ -338,19 +465,31 @@ public def readEdges (self : StoreReservations) (s : StoreReservationState)
     ownRef.set (some ids)
     return ids
   (← work.edges.get).filterMapM fun edge => do
-    let (target, scope) : ReservationTable.Target BuildKey StoreSnap × StoreScope := match edge with
-      | .key k scope => (.key k, scope)
-      | .snapshot snap scope => (.snapshot snap, scope)
-    if ← scope.live work own self.registry then return some (target, scope.tokenId?) else return none
+    -- The flag makes the owner run the edge's own check, after this one, so that check sees what this
+    -- one adds. The update is atomic because the owner settles the mark without the lock.
+    if let some checked := fetchCheck then
+      unless (← edge.mark.ptrEq settledMark) || (← edge.mark.ptrEq checked) do
+        if ← edge.mark.modifyGet fun m => (m != 0, if m == 1 then 2 else m) then return none
+    let scope := match edge with | .key _ scope _ | .snapshot _ scope _ => scope
+    if ← scope.live work own self.registry then return some (edge.target, scope.tokenId?) else return none
 
-/-- A reader for the table's cycle search; its callers hold the mutex. -/
-public def hasEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.records[id]? | return true
-  work.hasEnded
+open StoreWork in
+/--
+The `ended` reader of the table's checks, which call it right before they retire a record: it claims
+the end of the record's life, so a check retires only by its own update. Callers hold the mutex.
+-/
+public def claimEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
+  let some work := s.works[id]? | return true
+  -- A task only goes from running to finished, so this read stays true once it is.
+  let taskFinished ← match ← work.job?.get with
+    | some job => IO.hasFinished job.task
+    | none => pure true
+  work.claimEnd fun w =>
+    w < shareUnit && has w bLive && !(has w bPublished && !has w bDone && !taskFinished)
 
 /-- A reader for the table's cycle search: whether the record's creation and created job ended. -/
 public def jobEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.records[id]? | return true
+  let some work ← s.inLife? id | return true
   return !(← work.creationLive)
 
 public def snapEnded (snap : StoreSnap) : BaseIO Bool :=
@@ -394,82 +533,99 @@ public def newSnap (self : StoreReservations) (job : OpaqueJob) : BaseIO StoreSn
 public def subtractEnded (self : StoreReservations) (n : Nat) : BaseIO Unit := do
   if n != 0 then self.liveJoins.modify (· - n)
 
+/-- Runs `x` on the table; callers hold the table's lock. -/
+public def onTable (x : StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO α) :
+    Std.AtomicT StoreReservationState BaseIO α := do
+  let s ← get
+  let (a, table) ← x.run s.table
+  set {s with table}
+  return a
+
 /-- The end of a record's life takes its dormant task joins out of the counter; they stay for revival. -/
 def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   let s ← get
-  let u ← ReservationTable.suspendDormant (m := BaseIO) (joinLife s) s.table id
-  set {s with table := u.table}
+  if s.table.index.through ≥ s.table.nextJoin && (s.table.index.byOwner.getD id {}).isEmpty then return
+  let u ← onTable (ReservationTable.suspendDormantM (fun j => joinLife s j) id)
   self.subtractEnded u.endedJoins
 
-/-- The search over the given joins, or every live join, with this build's readers. -/
-def searchJoins (self : StoreReservations) (s : StoreReservationState)
-    (table : ReservationTable.Table BuildKey StoreSnap) (only? : Option (List ReservationTable.JoinId)) :
-    BaseIO (ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey))) :=
-  ReservationTable.checkJoins (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s) snapEnded
-    snapId snapTokens (joinLife s) self.token table only?
+/-- The search for cycles through what `fresh` made count, with this build's readers. -/
+def searchJoins (self : StoreReservations) (s : StoreReservationState) (fresh : ReservationTable.Fresh) :
+    StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO
+      (ReservationTable.Outcome (Option (List BuildKey))) :=
+  ReservationTable.checkJoinsM (fun r => self.readEdges s r) (fun r => claimEnded s r)
+    (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens (fun j => joinLife s j)
+    (fun id => self.token id) (fresh? := some fresh)
 
 /--
-Installs a table update under the lock. A search can finish records itself, so the runtime half of
-each record the update finished ends here too: its life ends, once per life, and its edges go, those
-that carry a token into the table's kept edges, where a later hold of the token still reaches them.
+Installs a transition's outcome under the lock. A search can finish records itself, so the runtime
+half of each record the transition finished ends here too: its life ends, once per life, and its
+edges go, those that carry a token into the table's kept edges, where a later hold of the token still
+reaches them.
 -/
-public def install (self : StoreReservations) (u : ReservationTable.Update BuildKey StoreSnap α) :
+public def install (self : StoreReservations) (u : ReservationTable.Outcome α) :
     Std.AtomicT StoreReservationState BaseIO α := do
-  modify fun s => {s with table := u.table}
   self.subtractEnded u.endedJoins
   for id in u.finished do
-    let s ← get
-    if let some work := s.records[id]? then
+    if let some work := (← get).works[id]? then
       let edges ← work.edges.get
       work.edges.set []
       work.life.modify (· + 1)
       let kept := edges.filterMap fun
-        | .key k (.task c) => some (c.id, .key k)
-        | .snapshot snap (.task c) => some (c.id, .snapshot snap)
+        | .key k (.task c) _ => some (c.id, .key k)
+        | .snapshot snap (.task c) _ => some (c.id, .snapshot snap)
         | _ => none
-      set {s with
-        table := ReservationTable.keepEdges s.table id kept, records := s.records.erase id}
+      onTable (ReservationTable.keepEdgesM id kept)
     self.suspendRecordJoins id
   return u.value
 
-/-- Ends the record's present life; callers hold the table's lock. -/
+/-- Ends the record's present life, whose end the caller claimed; callers hold the table's lock. -/
 def finishLife (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
-  let s ← get
-  unless s.records.contains work.id do return
-  let u := ReservationTable.finishRecord s.table work.id
-  self.install {u with finished := work.id :: u.finished}
+  let u ← onTable (ReservationTable.finishRecordM work.id)
+  self.install {u with finished := work.id :: u.finished.erase work.id}
 
-/-- Callers hold the table's lock: a share taken or the job's end recorded meanwhile decides. -/
-def retireIfIdle (self : StoreReservations) (work : StoreWork) :
-    Std.AtomicT StoreReservationState BaseIO Unit := do
-  if (← work.count.get) != 0 then return
-  if (← work.job?.get).isSome && !(← work.jobDone.get) then return
-  self.finishLife work
-
+open StoreWork in
 /--
-A share taken on a record whose count was zero brings it back among its key's live records. A life
-whose creation and job ended but whose finish map has not run yet is finished first.
+Does what the record's word says is owed, under the table's lock: the end of a life whose retire is
+due, then the revival that an entrant who found no share waits for. A life whose creation and job
+ended but whose finish map has not run yet is finished before that revival.
 -/
-public def enter (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
-  self.state.atomically do
-    -- A second entrant must not run before the first has published a revived record.
-    if (← work.count.modifyGet fun n => (n, n + 1)) == 0 then
-      if (← get).records.contains work.id && !(← work.creationLive) then
-        self.finishLife work
-      let s ← get
-      set {s with table := ReservationTable.revive s.table work.id, records := s.records.insert work.id work}
+def settle (self : StoreReservations) (work : StoreWork) :
+    Std.AtomicT StoreReservationState BaseIO Unit := do
+  if ← work.claimEnd retireDue then self.finishLife work
+  let entry ← work.state.modifyGet fun w =>
+    if w ≥ shareUnit && !has w bJoinable then (some (has w bLive), w) else (none, w)
+  let some wasLive := entry | return
+  if wasLive && !(← work.creationLive) then
+    if ← work.claimEnd (has · bLive) then self.finishLife work
+  onTable (ReservationTable.reviveM work.id)
+  work.state.modify (· ||| bLive ||| bJoinable)
+
+/-- Takes the share of an entrant; callers hold the table's lock. -/
+def enterLocked (self : StoreReservations) (work : StoreWork) :
+    Std.AtomicT StoreReservationState BaseIO Unit := do
+  unless ← work.enterUpdate do self.settle work
+
+public def enter (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
+  unless ← work.enterUpdate do self.state.atomically (self.settle work)
 
 public def leave (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
-  if (← work.count.modifyGet fun n => (n - 1, n - 1)) == 0 then
-    self.state.atomically (self.retireIfIdle work)
+  if ← work.leaveUpdate false then self.state.atomically (self.settle work)
 
 /-- The job's finish map. -/
-public def jobFinished (self : StoreReservations) (work : StoreWork) : BaseIO Unit :=
-  self.state.atomically do
-    work.jobDone.set true
-    self.retireIfIdle work
+public def jobFinished (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
+  if ← work.doneUpdate then self.state.atomically (self.settle work)
+
+/--
+The creation's `leave` after `publishJob` published the job `task`, then the job's finish map. A job
+that has already finished has its finish map recorded in the same update as the leave.
+-/
+public def leavePublished (self : StoreReservations) (work : StoreWork) (task : Task α) :
+    BaseIO Unit := do
+  let finished ← IO.hasFinished task
+  if ← work.leaveUpdate finished then self.state.atomically (self.settle work)
+  unless finished do BaseIO.chainTask task fun _ => self.jobFinished work
 
 /-- A last hold may end a join whose record already finished, so it leaves the counter here. -/
 def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
@@ -478,82 +634,109 @@ def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
     unless (← c.joins.get).isEmpty do self.suspendRecordJoins c.record
 
 /--
-Takes the holds of `holder` on the `.task` tokens `held`, recorded in the table as links. A held
-token that did not count revives with the marked tokens below it that did not count either, and the
-counter rises for their task-scoped joins. Returns whether the holds made a join or an edge count
-from a key, so that a search is due. Callers hold the table's lock.
+Takes the holds of `holder` on the `.task` tokens `held`, recorded in the table as links; `links`
+pairs each held id with its record. A held token that did not count revives with the marked tokens
+below it that did not count either, and the counter rises for their task-scoped joins. Returns
+whether the holds made a join or an edge count from a key, so that a search is due, and what they
+made count, for that search. Callers hold the table's lock.
 -/
-def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCell) :
-    Std.AtomicT StoreReservationState BaseIO Bool := do
+def takeHolds (self : StoreReservations) (holder : TaskCell) (held : List TaskCell)
+    (links : List (Nat × ReservationTable.RecId)) :
+    Std.AtomicT StoreReservationState BaseIO (Bool × ReservationTable.Fresh) := do
   let mut marked : List TaskCell := []
   for c in held do
     if ← c.reachesJoin.get then marked := c :: marked
-  let revived ← self.deadLoop {} {} #[] marked
+  let revived ← self.deadLoop false {} {} #[] marked
   let mut joins : List Nat := []
   for c in revived do
     joins := (← c.joins.get) ++ joins
-  let mut check := held.any fun c => c.record != holder.record || revived.any (·.id == c.id)
-  -- The caller searches only while a join counts; only then does a revival without joins matter.
-  if !check && (← self.liveJoins.get) != 0 then
-    for c in held do
-      unless ← c.live self.registry do check := true
-  let r ← self.install
-    (ReservationTable.hold (← get).table holder.id holder.record (held.map fun c => (c.id, c.record)) joins)
+  -- While a join counts, a revived cell's edges can close a cycle through it, joins below or not.
+  let dead ← if (← self.liveJoins.get) != 0 then self.deadLoop true {} {} #[] held else pure #[]
+  let changed : Std.HashSet Nat :=
+    if revived.isEmpty && dead.isEmpty then {} else (revived ++ dead).foldl (·.insert ·.id) {}
+  let check := held.any fun c => c.record != holder.record || changed.contains c.id
+  let r ← self.install (← onTable (ReservationTable.holdM holder.id holder.record links joins))
   self.liveJoins.modify (· + r.resumed)
   for c in held do
     c.holders.modify (holder.id :: ·)
+  -- After the links, so that the walks above, which read the cells without them, go stale.
+  unless held.isEmpty do holdEpoch.modify (· + 1)
   unless marked.isEmpty do self.markLoop [holder]
-  return check
+  return (check, {
+    tokens := held.map (·.id) ++ dead.toList.map (·.id)
+    records := (dead.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (out, seen) c =>
+      if seen.contains c.record then (out, seen) else (out.push c.record, seen.insert c.record)).1.toList
+    holds := !held.isEmpty
+    joins})
 
-def searchAll (self : StoreReservations) :
+def searchFresh (self : StoreReservations) (fresh : ReservationTable.Fresh) :
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
   let s ← get
-  self.install (← self.searchJoins s s.table none)
+  self.install (← onTable (self.searchJoins s fresh))
 
 /--
 The returned job can come from another key without a fetch. Check its new token path before a
 store hit or reservation waiter can observe a successful creation.
 -/
 public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreWork)
-    (job : Job (BuildData key)) (store : IO.Ref BuildStore) : BaseIO (Option (List BuildKey)) :=
+    (job : Job (BuildData key)) (store : IO.Ref BuildStore) : BaseIO (Option (List BuildKey)) := do
+  -- The job's token names only cells registered before it existed, so this reads the same here.
+  let jobIds ← self.ownIds job.token?
+  let opaqueJob := job.toOpaque
   self.state.atomically do
     let s ← get
-    let some original := s.table.records[work.id]?
+    let some original ← onTable (ReservationTable.TableStore.record? work.id)
       | return panic! "a reserved key has no record"
-    let candidate := ReservationTable.complete s.table key work.id (← self.ownIds job.token?)
+    onTable (ReservationTable.completeM key work.id jobIds)
     let checked ← if (← self.liveJoins.get) == 0 then
-        pure ({table := candidate, value := none} :
-          ReservationTable.Update BuildKey StoreSnap (Option (List BuildKey)))
-      else self.searchJoins s candidate none
+        pure ({value := none} : ReservationTable.Outcome (Option (List BuildKey)))
+      else onTable (self.searchJoins s {tokens := jobIds})
     if checked.value.isSome then
       -- Failure keeps its reservation until the normal error path publishes its outcome.
-      discard <| self.install {checked with table := {checked.table with
-        records := checked.table.records.insert work.id original,
-        reservations := checked.table.reservations.insert key work.id}}
+      onTable do
+        ReservationTable.TableStore.setFinished work.id original.finished
+        ReservationTable.TableStore.setJob work.id original.job
+        ReservationTable.TableStore.setLinks work.id original.links
+        ReservationTable.TableStore.setReservation key (some work.id)
+      discard <| self.install checked
       return checked.value
-    work.job?.set (some job.toOpaque)
+    work.job?.set (some opaqueJob)
+    work.state.modify (· ||| StoreWork.bPublished)
     store.modify (·.insert key job)
     work.creating.set false
     discard <| self.install checked
-    modify fun s => {s with promises := s.promises.erase key}
     return none
 
 /--
 The context for the body of a task that a job constructor makes, which holds `inputs` while it lives.
-Outside any record no edge is kept, so no token is made. Returns the cycle that the hold closed.
+Outside any record no edge is kept, so no token is made. Returns the cycle that the hold closed. With
+`enter`, it also takes the task's share of the record (`enterWork`) unless the hold closed a cycle,
+in the hold's own section when there is one.
 -/
 public def withToken (self : StoreReservations) (inputs : List WorkToken)
-    (inner : Task (Option WorkToken) := .pure none) :
+    (inner : Task (Option WorkToken) := .pure none) (enter := false) :
     BaseIO (StoreReservations × Option WorkToken × Option (List BuildKey)) := do
   let some work := self.work? | return (self, none, none)
   let held ← self.ownCells (WorkToken.tasksIds inputs)
-  let cell ← TaskCell.new (← nextId) work.id (held.map (·.id)) inner
+  let cell ← TaskCell.new (← nextId) work.id held inner
   self.register cell.id cell
-  let cycle? ← if held.isEmpty then pure none else
-    self.state.atomically do
-      let check ← self.takeHolds cell held
-      -- With no join counting, no cycle through a join can close; a join made later searches itself.
-      if check && (← self.liveJoins.get) != 0 then self.searchAll else return none
+  let links := held.map fun c => (c.id, c.record)
+  let cycle? ← if held.isEmpty then do
+      if enter then self.enter work
+      pure none
+    else
+      self.state.atomically do
+        let (check, made) ← self.takeHolds cell held links
+        -- With no join counting, no cycle through a join can close; a join made later searches itself.
+        let cycle? ← if check && (← self.liveJoins.get) != 0 then self.searchFresh made else pure none
+        if cycle?.isSome then
+          -- The holder fails with the error and no longer waits, so its holds stop counting here.
+          onTable (ReservationTable.unlinkM cell.id (held.map (·.id)))
+          for c in held do
+            c.holders.modify fun ids => ids.filter (· != cell.id)
+          self.suspendDeadLocked (← self.deadLoop false {} {} #[] held)
+        if enter && cycle?.isNone then self.enterLocked work
+        return cycle?
   return ({self with scope := .task cell}, some (.task cell.id), cycle?)
 
 /--
@@ -564,7 +747,7 @@ def releaseCell (self : StoreReservations) (cell : TaskCell) : BaseIO Unit := do
   if ← cell.reachesJoin.get then
     self.state.atomically do
       cell.done.set true
-      self.suspendDeadLocked (← self.deadLoop {} {} #[] [cell])
+      self.suspendDeadLocked (← self.deadLoop false {} {} #[] [cell])
   else
     cell.done.set true
 
@@ -590,9 +773,11 @@ public def finishWork (self : StoreReservations) (token? : Option WorkToken) : B
 
 /--
 Publishes the inner job's token that a `Job.bindM` callback returned, held by the bind's token, and
-checks the live joins that a path through the bind's token can now take further. The holds of tasks
-that its inputs already hold are not taken again, so undoing the inner job's holds keeps them. The
-hold and the publication come before the counter read, as an edge's cons does.
+checks for cycles through it: through the new holds, and through every job's closure that reaches
+the bind's token and now goes on into the inner job. The holds of tasks that its inputs already
+hold are not taken again, so undoing the inner job's holds keeps them, and those tasks are already
+in every closure that reaches the bind's token. The hold and the publication come before the counter
+read, as an edge's cons does.
 -/
 public def resolveInner (self : StoreReservations) (token? : Option WorkToken)
     (inner? : Option WorkToken) : BaseIO (Option (List BuildKey)) := do
@@ -601,19 +786,21 @@ public def resolveInner (self : StoreReservations) (token? : Option WorkToken)
   let innerCells ← self.ownCells (WorkToken.taskIds inner?)
   let innerIds := innerCells.map (·.id)
   if innerIds.isEmpty then return none
-  let fresh := innerCells.filter fun c => !holder.inputs.contains c.id
+  let inputIds : Std.HashSet Nat := holder.inputs.foldl (·.insert ·.id) {}
+  let fresh := innerCells.filter fun c => !inputIds.contains c.id
+  let links := fresh.map fun c => (c.id, c.record)
   let published := Task.pure (some (.combine (innerIds.map .task)))
   self.state.atomically do
-    discard <| self.takeHolds holder fresh
+    let (_, made) ← self.takeHolds holder fresh links
     holder.inner.set published
-    let cycle? ← if (← self.liveJoins.get) != 0 then self.searchAll else pure none
+    let cycle? ← if (← self.liveJoins.get) != 0 then self.searchFresh made else pure none
     if cycle?.isSome then
       -- A rejected inner job is never awaited; undo its hold and inner publication atomically.
       holder.inner.set (.pure none)
-      modify fun s => {s with table := ReservationTable.unlink s.table holder.id (fresh.map (·.id))}
+      onTable (ReservationTable.unlinkM holder.id (fresh.map (·.id)))
       for c in fresh do
         c.holders.modify fun ids => ids.filter (· != holder.id)
-      self.suspendDeadLocked (← self.deadLoop {} {} #[] fresh)
+      self.suspendDeadLocked (← self.deadLoop false {} {} #[] fresh)
     return cycle?
 
 /--
@@ -628,25 +815,38 @@ public def lease (self : StoreReservations) (act : StoreReservations → BaseIO 
   self.leaveWork
   return a
 
-/-- A fetch edge from this context to `key`. -/
+/-- A fetch edge from this context to `key`, recorded under the lock. -/
 @[inline] public def keyEdge (self : StoreReservations) (key : BuildKey) : StoreEdge :=
-  .key key self.scope
+  .key key self.scope settledMark
+
+/-- Checks `source`'s new edge and ends its pending mark; callers hold the table's lock. -/
+def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge) :
+    Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
+  let s ← get
+  let cycle? ← self.install (← onTable (ReservationTable.checkFetchM
+    (fun r => self.readEdges s r (fetchCheck := some edge.mark))
+    (fun r => claimEnded s r) (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens
+    (fun j => joinLife s j) (fun id => self.token id) source.id edge.target))
+  -- The request gets the error and no longer waits, so its edge stops counting in this step.
+  if cycle?.isSome then source.dropEdge edge
+  else edge.mark.set 0
+  return cycle?
 
 /--
-Adds the fetch edge from `source` to `target` and checks it. The cons comes before the counter read,
-and a join raises the counter before its search, so one of the two sees a closing edge.
+Adds a fetch edge from `source` and checks it. The edge is added without the lock and born pending, and
+the counter is read after the cons; a join raises the counter before its search, so the join's search or
+the edge's own check sees a closing edge. A fetch check skips other fetches' pending edges, since one that
+a join's search missed can close a cycle whose check has not run yet.
 -/
-public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge) :
+public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : IO.Ref UInt8 → StoreEdge) :
     BaseIO (Option (List BuildKey)) := do
-  let target : ReservationTable.Target BuildKey StoreSnap := match edge with
-    | .key k _ => .key k
-    | .snapshot snap _ => .snapshot snap
+  let edge := edge (← IO.mkRef (1 : UInt8))
   source.edges.modify (edge :: ·)
-  if (← self.liveJoins.get) == 0 then return none
-  self.state.atomically do
-    let s ← get
-    self.install (← ReservationTable.checkFetch (m := BaseIO) (self.readEdges s) (hasEnded s) (jobEnded s)
-      snapEnded snapId snapTokens (joinLife s) self.token s.table source.id target)
+  -- Both accesses are exchanges, so this one read stays ordered after the cons; a weaker read could let
+  -- a join's scan and this read both miss the edge.
+  if (← self.liveJoins.get) == 0 then
+    if (← edge.mark.modifyGet fun m => (m, if m == 1 then 0 else m)) == 1 then return none
+  self.state.atomically (self.checkEdge source edge)
 
 end StoreReservations
 end Lake
