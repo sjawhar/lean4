@@ -22,9 +22,12 @@ abbrev State := SMap Name Environment.Visibility
 Environment extension for tracking all `namespace` declared by users.
 -/
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
-  -- The exporter reads only SMap.map₂, which addImportedFn leaves empty.
+  -- The exporter reads only SMap.map₂, which addImportedFn leaves empty. The import callback is pure: besides its
+  -- entries it reads only each effective import's `isExported`, which is `false` for every import of a non-`module`
+  -- file, the only kind the usage cutoff keeps (`importModulesCore` at the `private` level starts from
+  -- `isExported := false` and only conjoins), so nothing an import can change reaches it.
   registerPersistentEnvExtensionWithPolicy (exportStateImports := false)
-    (usagePolicy := { namespaceKeyed := true }) (entryKey? := some id) {
+    (usagePolicy := { namespaceKeyed := true, pureImport := some true }) (entryKey? := some id) {
     mkInitial       := pure {}
     addImportedFn   := fun as => do
       let env := (← read).env

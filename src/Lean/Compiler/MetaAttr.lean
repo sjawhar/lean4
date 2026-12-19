@@ -35,7 +35,7 @@ derived decls such as `_boxed` versions. We store this set primarily to filter e
 `declMapExt`; we persist it in `.olean.private` for the benefit of `shake`.
 -/
 private builtin_initialize declMetaExt : SimplePersistentEnvExtension Name NameSet ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addImportedFn := fun _ => {}
     addEntryFn := fun s n => s.insert n
     asyncMode := .sync

@@ -1999,6 +1999,107 @@ rf_import_throw_control_s0() { rf_import_throw_files; }
 rf_import_throw_control_s1() { printf 'def f : Nat := 1\ndef g : Nat := 0\n' > T/A.lean; }
 rf_import_throw_control_c_check() { rd_kept; }
 
+# An import callback that observes an imported entry its importer never reads: `entryExt`'s `ofOLeanEntry`, which runs
+# for every imported entry while imports load (`finalizePersistentExtensions`), throws on an entry of 2. B imports A's
+# entry and reads nothing of `entryExt`. State 1 makes A's entry 2, so a fresh compile of B fails at its import and B
+# must compile again and fail. Control: a new declaration in A, which adds no entry, keeps B.
+rf_import_entry_a() { printf 'import T.Attr\nrun_meta entryExt.add %s\ndef f : Nat := 0\n%s' "$1" "${2:-}" > T/A.lean; }
+rf_import_entry_files() {
+  rd_package
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize entryExt : ScopedEnvExtension Nat Nat (List Nat) ←
+  registerScopedEnvExtension {
+    mkInitial := pure []
+    ofOLeanEntry := fun _ n => do
+      if n == 2 then throw (IO.userError "an imported entry of 2")
+      return n
+    toOLeanEntry := id
+    addEntry := fun s n => n :: s
+  }
+EOF
+  rf_import_entry_a 1
+  printf 'import T.A\ntheorem b : True := trivial\n' > T/B.lean
+}
+rf_import_entry_s0() { rf_import_entry_files; }
+rf_import_entry_s1() { rf_import_entry_a 2; }
+rf_import_entry_c_check() { rf_failed_b; }
+rf_import_entry_control_s0() { rf_import_entry_files; }
+rf_import_entry_control_s1() { rf_import_entry_a 1 $'def g : Nat := 0\n'; }
+rf_import_entry_control_c_check() { rd_kept; }
+
+# The same through a persistent extension's own `addImportedFn`, which receives every imported module's entries:
+# `rawExt`'s throws when one of them is 2. Its exporter reads only the local entries, which it declares
+# (`exportStateImports := false`), so B's own export records no read of the extension's state either.
+rf_import_entries_raw_a() {
+  printf 'import T.Attr\nopen Lean\nrun_cmd modifyEnv (rawExt.addEntry · %s)\ndef f : Nat := 0\n%s' "$1" "${2:-}" > T/A.lean
+}
+rf_import_entries_raw_files() {
+  rd_package
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize rawExt : PersistentEnvExtension Nat Nat (List Nat × List Nat) ←
+  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+    mkInitial := pure ([], [])
+    addImportedFn := fun ess => do
+      if ess.any (·.contains 2) then throw (IO.userError "an imported entry of 2")
+      return ([], [])
+    addEntryFn := fun (l, s) n => (n :: l, n :: s)
+    exportEntriesFn := fun (l, _) => l.toArray
+  }
+EOF
+  rf_import_entries_raw_a 1
+  printf 'import T.A\ntheorem b : True := trivial\n' > T/B.lean
+}
+rf_import_entries_raw_s0() { rf_import_entries_raw_files; }
+rf_import_entries_raw_s1() { rf_import_entries_raw_a 2; }
+rf_import_entries_raw_c_check() { rf_failed_b; }
+rf_import_entries_raw_control_s0() { rf_import_entries_raw_files; }
+rf_import_entries_raw_control_s1() { rf_import_entries_raw_a 1 $'def g : Nat := 0\n'; }
+rf_import_entries_raw_control_c_check() { rd_kept; }
+
+# A replay that filters on the imported state (`SimplePersistentEnvExtension.replayOfFilter`): `replayExt`'s state is the
+# list of its imported entries, and its replay drops a new entry that the state already holds. B adds entry 0 on an
+# environment branch and replays the branch onto its environment (`Environment.replayConsts`, as a realization does), so
+# whether B keeps and exports the entry depends on A's entry, which B never reads. State 1 makes A's entry 0: a fresh
+# compile of B drops its own entry, so B must compile again. Control: a new declaration in A, whose entry stays 1,
+# keeps B.
+rf_replay_filter_a() {
+  printf 'import T.Attr\nopen Lean\nrun_cmd modifyEnv (replayExt.addEntry · %s)\ndef f : Nat := 0\n%s' "$1" "${2:-}" > T/A.lean
+}
+rf_replay_filter_files() {
+  rd_package
+  cat > T/Attr.lean <<'EOF'
+import Lean
+open Lean
+initialize replayExt : SimplePersistentEnvExtension Nat (List Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => n :: s
+    addImportedFn := fun ess => ess.foldl (fun s es => es.foldl (fun s n => n :: s) s) []
+    asyncMode := .sync
+    replay? := some <| SimplePersistentEnvExtension.replayOfFilter (fun s n => !s.contains n) (fun s n => n :: s)
+  }
+EOF
+  rf_replay_filter_a 1
+  cat > T/B.lean <<'EOF'
+import T.A
+open Lean
+run_cmd do
+  let env ← getEnv
+  setEnv (← env.replayConsts env (replayExt.addEntry env 0))
+  logInfo m!"local entries: {replayExt.getEntries (← getEnv)}"
+theorem b : True := trivial
+EOF
+}
+rf_replay_filter_s0() { rf_replay_filter_files; }
+rf_replay_filter_s1() { rf_replay_filter_a 0; }
+rf_replay_filter_c_check() { rd_compiled && rd_message 'local entries: \[\]'; }
+rf_replay_filter_control_s0() { rf_replay_filter_files; }
+rf_replay_filter_control_s1() { rf_replay_filter_a 1 $'def g : Nat := 0\n'; }
+rf_replay_filter_control_c_check() { rd_kept && rd_message 'local entries: \[0\]'; }
+
 # The initializers an import runs: the init runner picks them from each imported module's `[init]` entries. State 1
 # gives A a new initializer that sets `counter` to 5, which runs while B's imports load, so a fresh compile of B fails
 # and B must compile again and fail. Control: a new declaration in A, which adds no initializer, keeps B.

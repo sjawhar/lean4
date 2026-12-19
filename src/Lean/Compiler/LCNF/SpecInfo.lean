@@ -113,7 +113,7 @@ Extension for storing `SpecParamInfo` for declarations being compiled.
 Remark: we only store information for declarations that will be specialized.
 -/
 builtin_initialize specExtension : SimplePersistentEnvExtension SpecEntry SpecState ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addEntryFn    := SpecState.addEntry
     addImportedFn := fun _ => {}
     toArrayFn     := fun s => sortEntries s.toArray

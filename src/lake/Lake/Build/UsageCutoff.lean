@@ -2005,6 +2005,13 @@ builtin_initialize parsedUsages : Std.Mutex (Std.HashMap Hash (UsageSidecar × M
 /-- How many entries `parsedUsages` holds at most. -/
 def maxParsedUsages : Nat := 64
 
+/-- `none`, for `Module.writeUsekey`, after logging why `mod` gets no key under `LAKE_USAGE_CUTOFF_TRACE` with verbose
+output, in the form of the decision lines (`usage cutoff: key M: none: REASON`): a module without a key compiles
+whenever it is stale, so a refusal nobody sees turns the cutoff off for it and every module above it. -/
+def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
+  if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: key {mod.name}: none: {why}"
+  return none
+
 /--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
 `.usage` and the `.resolved` (`Lake.UsagePack`, `Module.packUsageRecords`): the digest of the `.usage` bytes, the
@@ -2035,23 +2042,30 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
     (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
-  let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
-  unless usage.coversClosure importArts do return none
+  let some (usage, usageDigest) ← readOwnUsage mod.usageFile
+    | refuseUsekey mod "its .usage cannot be read"
+  unless usage.coversClosure importArts do
+    return ← refuseUsekey mod "a workspace module of its closure had no digests when it compiled"
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts
-  unless modsys == modsysBefore do return none
+  unless modsys == modsysBefore do
+    return ← refuseUsekey mod "a module-system file of its closure changed while it compiled"
   -- No key if the compile read an untrusted closure module (without a key binding its fields to its `.olean`):
   -- `untrustedBefore?` is that check as the compile started, rechecked here, since another workspace can give that
   -- dependency an ordinary key while this module compiles.
-  if untrustedBefore?.isSome then return none
-  if (← untrustedClosureModule? hashes importArts).isSome then return none
+  if let some m := untrustedBefore? then
+    return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
+  if let some m ← untrustedClosureModule? hashes importArts then
+    return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
   let some closure ← closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
-    | return none
+    | refuseUsekey mod "a direct import's closure is not the one it compiled against"
   let mut extra := #[]
   for m in usage.extra do
     if (← findModule? m).isNone then continue
-    let some (olean, imp) ← importUsage? hashes importArts m | return none
-    unless usage.importedDigests.find? m == some imp.moduleDigest do return none
+    let some (olean, imp) ← importUsage? hashes importArts m
+      | return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, has no usage key"
+    unless usage.importedDigests.find? m == some imp.moduleDigest do
+      return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, changed while it compiled"
     extra := extra.push <|
       Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean), toJson imp.moduleDigest]
   let fields : List (String × Json) := [

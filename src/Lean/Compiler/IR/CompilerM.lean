@@ -84,7 +84,7 @@ private abbrev findAtSorted? (decls : Array Decl) (declName : Name) : Option Dec
   decls.binSearch tmpDecl declLt
 
 builtin_initialize declMapExt : SimplePersistentEnvExtension Decl DeclMap ←
-  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false, pureReplay := true }) {
     addImportedFn := fun _ => {}
     addEntryFn    := fun s d => s.insert d.name d
     -- Store `meta` closure only in `.olean`, turn all other decls into opaque externs.
