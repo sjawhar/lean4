@@ -2450,23 +2450,17 @@ structure FixedItem where
   property : Nat := 0
 
 /--
-Fixed systems too large for the default tier's 5 minutes. Under `STORE_ONCE_MODEL_FULL=1` each runs
-with its controls in its own shard (`fullOnlyHere`), claimed before that shard's sweep so that a
-search of many hours overlaps the sweep instead of following it.
+Fixed systems whose full search does not fit the default tier's 500 s and 4 GiB (a quarter of a 16 GiB
+CI runner that runs 4 tests at once). With 8 tasks on an 8-thread AMD EPYC 9B14, `siblingJoin`
+reaches 23,993,048 states in 2,135 s at a 6.3 GiB peak, and `jobEndedLag` 6,132,270 states in 377 s
+at a 1.6 GiB peak. Under `STORE_ONCE_MODEL_FULL=1` each runs with its controls in its own shard
+(`fullOnlyHere`), claimed before that shard's sweep so that the long search overlaps the sweep instead
+of following it.
 -/
 def fullOnly : List String := ["siblingJoin", "jobEndedLag"]
 
 def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
   (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
-
-/--
-Fixed systems whose search exceeds the default tier's time once the runtime word's updates are steps
-of their own. The full tier searches them in its first fixed phase. A control runs only beside a search
-of its own system, so their controls move with them, unless `controls` also places one on a
-default-tier system where it fails.
--/
-def fullSearchOnly : List String :=
-  ["shape5", "retryAlias", "retryAliasAfterFailure", "doubleFinish", "mutualBesideJoin", "failedSource"]
 
 def fixedItems (select : System → Bool) : Array FixedItem := Id.run do
   let selected := fixed.filter select
@@ -2695,8 +2689,7 @@ def main : IO Unit := do
       universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
     throw <| IO.userError "finite-universe count disagrees with the plan"
   let outlier := fun (sys : System) => full && fullOnlyHere shardI shardN sys.name
-  let searched := fun (sys : System) =>
-    !fullOnly.contains sys.name && (full || !fullSearchOnly.contains sys.name)
+  let searched := fun (sys : System) => !fullOnly.contains sys.name
   let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
   let initialFixedCount := (fixed.filter searched).size
   let expected := fixedCount + shardSize (universeSize 2 twoBound) shardI shardN +
