@@ -11,6 +11,7 @@ import all Lean.Util.Path
 import all Lean.Environment
 import Lean.Compiler.Options
 import Lean.Compiler.IR.CompilerM
+import Lean.Compiler.IR.Format
 import Lean.Compiler.ModPkgExt
 
 import all Lean.Compiler.CSimpAttr
@@ -165,6 +166,29 @@ public def main (args : List String) : IO UInt32 := do
 
   if s.messages.hasErrors then
    return 1
+
+  -- A non-`meta` declaration whose code was also generated during elaboration (`noncomputable
+  -- section`, `compiler.compileDuringElab`, or for good by an evaluation) has that compile's signature
+  -- in the module's `.olean`, as an opaque extern; importers that generate code during their
+  -- elaboration call it with that signature but link against the code generated here.
+  let elabSigs : NameMap Lean.IR.Decl := is.importedEntries[modIdx]!.foldl (init := {}) fun m d =>
+    if d matches .extern .. && !isExtern env (unbox d.name) then m.insert d.name d else m
+  let sigOf (d : Lean.IR.Decl) := (d.params.map fun p => (p.borrow, p.ty), d.resultType)
+  let fmtSig (d : Lean.IR.Decl) : Std.Format :=
+    Lean.IR.formatParams d.params ++ " : " ++ format d.resultType
+  let mut mismatched := false
+  for d in Lean.IR.getDecls env do
+    let some e := elabSigs.find? d.name | continue
+    if sigOf d != sigOf e then
+      mismatched := true
+      IO.eprintln s!"error: the signature of `{d.name}` (module `{modName}`) that `leanir` \
+        generates differs from the code generated during elaboration, which importers were compiled \
+        against: `{fmtSig e}` during elaboration, `{fmtSig d}` here. Something that changes its code \
+        was added after its first compile, such as a `@[csimp]` theorem or an `attribute [inline]`, \
+        `[specialize]` or `[implemented_by]` on it or on what it calls; declare that before the first \
+        use of `{d.name}`'s code, or leave this module unsplit"
+  if mismatched then
+    return 1
 
   -- Save, basing `.ir` on top of `.ir.sig`
   let irSigFile := (irFile : System.FilePath).addExtension "sig"
