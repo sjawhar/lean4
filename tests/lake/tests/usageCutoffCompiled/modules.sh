@@ -637,23 +637,25 @@ md_t35_sorry_dep_s0() {
 md_t35_sorry_dep_s1() { md_t35_m n; }
 md_t35_sorry_dep_c_check() { md_decision N; md_built N; }
 
-## T36-T39: P reaches M only through K's private import, so P's compile does not load M
+## T36-T39: P loads M for its IR only, through a `meta` import of K and K's private import of M
 
-# K privately imports M (`import T.M`), P publicly imports K and L and reads `k`. A `module` file's compile does not load
-# its imports' private imports, so M is in Lake's closure of P but not in what P's compile loaded: P's key must not need
-# M (design R5).
+# P `meta import`s K, which privately imports M, so P's compile loads M's IR but none of its data (`importModulesCore`:
+# the `meta` import makes the walk need IR, and K's private import of M gives no data), as Batteries.Tactic.Basic loads
+# Batteries.Tactic.Lint.Misc through Batteries.Util.ProofWanted. M carries no digests in P's compile: P's key must not
+# need them, and M is pinned whole instead (design R5). Each state-1 edit is a theorem, which changes no IR.
 md_t36_m() { printf 'module\npublic def m : Nat := 1\n' > T/M.lean; }
 md_t36_k() { printf 'module\n%s T.M\npublic def k : Nat := 1\n%s' "$1" "${2:-}" > T/K.lean; }
 md_t36_l() { printf 'module\n%spublic def l : Nat := 0\n' "${1:-}" > T/L.lean; }
 md_t36_files() {
   md_package T.P; md_t36_m; md_t36_k import; md_t36_l
-  printf 'module\npublic import T.K\npublic import T.L\npublic def p : Nat := k\n' > T/P.lean
+  printf 'module\npublic meta import T.K\npublic import T.L\npublic def p : Nat := k\n' > T/P.lean
 }
-# T36: K gains a declaration P does not read: P is kept.
+md_t36_k2() { printf 'public theorem k2 : True := trivial\n'; }
+# T36: K gains a theorem P does not read: P is kept.
 md_t36_private_unread_s0() { md_t36_files; }
-md_t36_private_unread_s1() { md_t36_k import $'public def k2 : Nat := 2\n'; }
+md_t36_private_unread_s1() { md_t36_k import "$(md_t36_k2)"$'\n'; }
 md_t36_private_unread_c_check() { md_decision P; md_kept P; }
-# T37: K's import of M becomes public, so P's compile now loads M: P compiles (K's row: its header imports).
+# T37: K's import of M becomes public, so P's compile now loads M's data: P compiles (K's row: its header imports).
 md_t37_turns_public_s0() { md_t36_files; }
 md_t37_turns_public_s1() { md_t36_k 'public import'; }
 md_t37_turns_public_c_check() { md_decision P; md_built P; }
@@ -661,11 +663,12 @@ md_t37_turns_public_c_check() { md_decision P; md_built P; }
 md_t38_import_all_s0() { md_t36_files; }
 md_t38_import_all_s1() { md_t36_k 'import all'; }
 md_t38_import_all_c_check() { md_decision P; md_built P; }
-# T39: L, which P loads with data, gains a public import of M: a new path to M, and P compiles (L's row).
+# T39: L, which P loads with data, gains a public import of M: a new path to M's data, and P compiles (L's row).
 md_t39_new_path_s0() { md_t36_files; }
 md_t39_new_path_s1() { md_t36_l $'public import T.M\n'; }
 md_t39_new_path_c_check() { md_decision P; md_built P; }
-# Control: P a non-`module` file, which loads every part of its closure, M included; the edit of T36 keeps it.
+# Control: P a non-`module` file, which loads every part of its closure, M included, with data; the edit of T36 keeps
+# it before and after the change.
 md_t36_plain_ctl_s0() {
   md_t36_files
   printf 'import T.K\nimport T.L\ndef p : Nat := k\n' > T/P.lean
