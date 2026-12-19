@@ -56,6 +56,11 @@ test -s .lake/build/ir/SplitMod/ImportAllUse.c
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.BinderPostponed
 # A typeless theorem that includes the second of two anonymous instance section variables
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AnonInstVar
+# A `noncomputable section` marks a definition that cannot be compiled noncomputable, as without the
+# split, and `leanir` leaves it out. Compiling `usesSeven` panics in `ExplicitBoxing` before it fails,
+# as it does unsplit, so this build does not abort on a panic.
+lake build SplitMod.NoncompSection
+test -s .lake/build/ir/SplitMod/NoncompSection.c
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
