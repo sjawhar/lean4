@@ -553,9 +553,26 @@ public def completeM (key : κ) (r : RecId) (job : List Nat := []) : n Unit := d
   if (← TableStore.key? r).isSome then TableStore.setJob r job
   releaseM key r
 
-/-- Failure permits a new attempt but does not disconnect work that this creation started. -/
-public def failM (key : κ) (r : RecId) : n Unit :=
+/--
+Failure permits a new attempt but does not disconnect work that this creation started. It ends every
+join of the record, held or kept by the fallback too, in this step: each joiner then gets the failure and
+awaits nothing more from it, and a check before the failure is published must not count those joins.
+-/
+public def failM (key : κ) (r : RecId) : n (Outcome Unit) := do
   releaseM key r
+  indexedM
+  let index ← TableStore.index
+  let mut joins ← TableStore.joins
+  let mut untasked := index.untasked
+  let mut ended := 0
+  for id in index.byTarget.getD r {} do
+    let some j := joins[id]? | continue
+    joins := joins.erase id
+    untasked := untasked.erase id
+    if j.counted then ended := ended + 1
+  TableStore.setJoins joins
+  TableStore.setIndex {index with untasked}
+  return {value := (), endedJoins := ended}
 
 /-- Only the first finish of a life debits exact-scope joins; joins that can outlive it stay marked. -/
 public def finishRecordM (r : RecId) : n (Outcome Unit) := do
@@ -700,8 +717,8 @@ public def reserve (table : Table κ σ) (key : κ) (inStore : Bool) (parent? : 
 public def complete (table : Table κ σ) (key : κ) (r : RecId) (job : List Nat := []) : Table κ σ :=
   execPure (completeM key r job) table
 
-public def fail (table : Table κ σ) (key : κ) (r : RecId) : Table κ σ :=
-  execPure (failM key r) table
+public def fail (table : Table κ σ) (key : κ) (r : RecId) : Update κ σ Unit :=
+  runPure (failM key r) table
 
 public def finishRecord (table : Table κ σ) (r : RecId) : Update κ σ Unit :=
   runPure (finishRecordM r) table
