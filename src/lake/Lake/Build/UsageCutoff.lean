@@ -119,6 +119,9 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   readDeclsE : Array (Name × Name × Name × ModuleUsage.Digest)
   readModulesE : Array (Name × Name × ModuleUsage.Digest)
   readHeadersE : Array (Name × ModuleUsage.Digest)
+  /-- Each `module` file the compile loaded with `import all`, with the provides digest of its exported view then
+  (`Lean.ModuleUsage.exportedReads`): a presence query in its public scope depends on its exported names. -/
+  digestedE : Array (Name × ModuleUsage.Digest)
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -267,6 +270,7 @@ instance : FromJson UsageSidecar where
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       digested := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digested").map fun (n, d) => (n.name, d)
+      digestedE := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digestedE").map fun (n, d) => (n.name, d)
       importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
         (init := {}) fun m (n, d) => m.insert n.name d
       importedDigests := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedDigests").foldl
@@ -532,6 +536,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (closureFlat, i) ← arr? flatRow? b i
   let i ← lit? b i ",\"digested\":".toUTF8
   let (digested, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"digestedE\":".toUTF8
+  let (digestedE, i) ← arr? nameDigest? b i
   let (exported?, i) ← match lit? b i ",\"exported\":".toUTF8 with
     | some i => (fun (v, i) => (some v, i)) <$> exportedView? b i
     | none => some (none, i)
@@ -617,7 +623,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
-    imports, table, closureFlat, guarded, exported?, usedE, foundE, readDeclsE, readModulesE, readHeadersE
+    imports, table, closureFlat, guarded, exported?, usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
   }
 
 end UsageLayout
@@ -2624,8 +2630,9 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     let some imp ← importUsageE? hashes importArts m
       | return .compile s!"{m}, whose declaration {n} it read by name, has no current exported view"
     let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
-    let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
-    unless whole.any (·.vouchedEq recorded) do
+    -- a name the exported view did not have when the compile looked it up is recorded absent
+    let current := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact) |>.getD ModuleUsage.absentEntryDigest
+    unless current.vouchedEq recorded do
       return .compile s!"a declaration it read by name, {n}, changed"
   for (ext, m, n, recorded) in usage.readDeclsE do
     unless ← inWorkspace m do continue
@@ -2648,6 +2655,12 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       | return .compile s!"{m}, whose header it read, has no current exported view"
     unless imp.headerDigest.vouchedEq recorded do
       return .compile s!"the ordered header of {m} that it read changed"
+  for (m, recorded) in usage.digestedE do
+    unless ← inWorkspace m do continue
+    let some imp ← importUsageE? hashes importArts m
+      | return .compile s!"{m}, whose exported names it saw, has no current exported view"
+    unless imp.providesDigest == recorded do
+      return .compile s!"the exported names of {m}, which it loaded with import all, changed"
   unless (← usage.specProvidersUnchanged hashes importArts) do
     return .compile "a specialization-cache key it looked up has other providers"
   if let some m ← untrustedClosureModule? hashes importArts then
