@@ -11,25 +11,29 @@ import Lean.OriginalConstKind
 
 namespace Lean
 
+/-- Result of `collectAxiomsCore`. -/
+public structure CollectedAxioms where
+  /-- Axioms found in the loaded part of the constant's dependencies, sorted. -/
+  axioms : Array Name := #[]
+  /--
+  Constants the constant depends on whose bodies are not loaded, sorted: under the module system,
+  imported theorems and non-exposed definitions are represented as axioms, and a deferred
+  declaration of a split module is a placeholder axiom until its private file supplies it
+  (`Lean.SplitModule`). The axioms such constants depend on cannot be collected from the current
+  environment unless an imported module stored them (`exportedAxiomsExt`).
+  -/
+  unresolved : Array Name := #[]
+  deriving Inhabited
+
 namespace CollectAxioms
 
 structure State where
-  /-- Cache mapping constants to their (sorted) axiom dependencies. -/
-  seen   : NameMap (Array Name) := {}
-  /--
-  Cache mapping constants to the (sorted) declarations of split modules they depend on whose
-  private file this environment did not load; see `pending`.
-  -/
-  seenPending : NameMap (Array Name) := {}
+  /-- Cache mapping constants to their final dependencies. -/
+  seen   : NameMap CollectedAxioms := {}
   /-- Axioms accumulated for the current constant being processed. -/
   axioms : NameSet := {}
-  /--
-  Declarations of split modules accumulated for the current constant whose value this environment
-  does not hold: each is an axiom here and a `def` or `theorem` in the module that declares it, so
-  it is neither an axiom the constant depends on nor a dependency that may be dropped. Loading the
-  declaring module with `import all` reports what its value depends on.
-  -/
-  pending : NameSet := {}
+  /-- Constants without loaded body accumulated for the current constant being processed. -/
+  unresolved : NameSet := {}
   /-- The declarations of split modules that `collect` may meet as placeholder axioms. -/
   placeholders : NameSet := {}
   /-- Constants being walked whose strongly connected component is not complete, in walk order. -/
@@ -48,80 +52,63 @@ def insertArray (s : NameSet) (axs : Array Name) : NameSet :=
   axs.foldl (init := s) fun acc ax => acc.insert ax
 
 /--
+Whether the axiom `c` of `env` stands for a declaration whose body is not loaded: an imported
+declaration of another original kind (a theorem, say, which the module system exports as an axiom),
+or a deferred declaration of a split module (`placeholders`), which is an axiom until its private
+file supplies it.
+-/
+def bodyNotLoaded (env : Environment) (placeholders : NameSet) (c : Name) : Bool :=
+  placeholders.contains c ||
+    (env.getModuleIdxFor? c).isSome && !(getOriginalConstKind? env c matches some .axiom)
+
+/--
 Collect axioms reachable from constant `c`, using `extFind?` to look up pre-computed axioms
 for imported declarations. Results are cached in `State.seen`.
 
 When processing a constant not found in `extFind?` or the cache, the function temporarily
-clears the axiom accumulator, recurses into the constant's dependencies, and merges the
-collected axioms back. Constants can reach each other (an inductive and its constructors), so the
-walk computes the strongly connected components of the reference graph (Tarjan's algorithm): a
-constant is cached only when its whole component is walked, and then with the component's axioms.
+clears the accumulators, recurses into the constant's dependencies, and merges the collected
+names back. Constants can reach each other (an inductive and its constructors), so the walk
+computes the strongly connected components of the reference graph (Tarjan's algorithm): a constant
+is cached only when its whole component is walked, and then with the component's result.
 
-A declaration of a split module's public file is an axiom in an environment that loaded only the
-`.olean` (`Lean.SplitModule`), while its value lives in the private file. Such a name goes to
-`State.pending` instead of `State.axioms`, so that it is reported neither as an axiom of `c` nor as
-discharged; an entry of an imported module that names one is resolved in this environment, which
-holds its value when the module was imported with `import all`.
+An imported module stores an entry only for a declaration whose axioms it knew completely, so an
+entry is taken as it is. A declaration without one is walked where its body is loaded; where it is
+not (`bodyNotLoaded`), it goes to `State.unresolved`.
 -/
 partial def collect
     (extFind? : Environment → Name → Option (Array Name))
     (c : Name) : M Unit := do
   let env ← read
-  let placeholders := (← get).placeholders
   -- Check extension for pre-computed axioms (imported declarations)
   if let some axs := extFind? env c then
-    unless !placeholders.isEmpty && axs.any placeholders.contains do
-      modify fun s => { s with axioms := insertArray s.axioms axs, seen := s.seen.insert c axs }
-      return
-    -- The entry names declarations of split modules as the module that stored it saw them; each is
-    -- resolved against this environment, which may hold the value the entry's module lacked.
-    let savedAxioms := (← get).axioms
-    let savedPending := (← get).pending
-    modify fun s => { s with axioms := {}, pending := {} }
-    for a in axs do
-      if !placeholders.contains a then
-        -- A real axiom, possibly a private one this environment cannot look up: kept as stored
-        modify fun s => { s with axioms := s.axioms.insert a }
-      else if a == c then
-        -- `c` was a placeholder axiom where the entry was stored
-        modify fun s => { s with pending := s.pending.insert a }
-      else
-        collect extFind? a
-    let s ← get
-    let axioms := s.axioms.toArray.qsort Name.lt
-    let pending := s.pending.toArray.qsort Name.lt
-    set { s with
-      axioms := insertArray savedAxioms axioms
-      pending := insertArray savedPending pending
-      seen := s.seen.insert c axioms
-      seenPending := s.seenPending.insert c pending }
+    modify fun s => { s with axioms := insertArray s.axioms axs, seen := s.seen.insert c { axioms := axs } }
     return
   -- Check local cache
   let s ← get
-  if let some axs := s.seen.find? c then
+  if let some r := s.seen.find? c then
     modify fun s => { s with
-      axioms := insertArray s.axioms axs
-      pending := insertArray s.pending (s.seenPending.find? c |>.getD #[]) }
+      axioms := insertArray s.axioms r.axioms
+      unresolved := insertArray s.unresolved r.unresolved }
     return
   -- `c` is being walked, so it is in the current constant's component. Its axioms reach the
   -- component's first constant through the walk.
   if let some pos := s.stackPos[c]? then
     modify fun s => { s with low := min s.low pos }
     return
-  -- Recurse: temporarily clear axioms to isolate this constant's contribution.
+  -- Recurse: temporarily clear the accumulators to isolate this constant's contribution.
   let savedAxioms := s.axioms
-  let savedPending := s.pending
+  let savedUnresolved := s.unresolved
   let savedLow := s.low
   let pos := s.stack.size
   modify fun s => { s with
-    axioms := {}, pending := {}, low := pos, stack := s.stack.push c,
+    axioms := {}, unresolved := {}, low := pos, stack := s.stack.push c,
     stackPos := s.stackPos.insert c pos }
   let collectExpr (e : Expr) : M Unit := e.getUsedConstants.forM (collect extFind?)
   -- Take constants from the kernel env, which may differ from the elab env for (async) errors.
   match env.checked.get.find? c with
   | some (.axiomInfo v)  =>
-      if !placeholders.isEmpty && placeholders.contains c then
-        modify fun s => { s with pending := s.pending.insert c }
+      if bodyNotLoaded env s.placeholders c then
+        modify fun s => { s with unresolved := s.unresolved.insert c }
       else
         modify fun s => { s with axioms := s.axioms.insert c }
       collectExpr v.type
@@ -135,57 +122,40 @@ partial def collect
   | none                 =>
     -- A private deferred declaration of an imported split module that only its `.olean` gives:
     -- that part holds no private constant, so the walk cannot see the value
-    if !placeholders.isEmpty && placeholders.contains c then
-      modify fun s => { s with pending := s.pending.insert c }
+    if s.placeholders.contains c then
+      modify fun s => { s with unresolved := s.unresolved.insert c }
   let s ← get
   if s.low < pos then
     -- `c` reaches a constant below it on the stack: the component is not complete, and the caller
-    -- is in it, so the caller takes over `c`'s axioms.
+    -- is in it, so the caller takes over `c`'s names.
     set { s with
       axioms := savedAxioms ++ s.axioms
-      pending := savedPending ++ s.pending
+      unresolved := savedUnresolved ++ s.unresolved
       low := min savedLow s.low }
   else
     -- `c` is the component's first constant, and the component is `c` and everything above it on
     -- the stack. Cache the result (sorted for canonical order) for all of them and merge it back
-    -- into saved axioms.
-    let result := s.axioms.toArray.qsort Name.lt
-    let pendingResult := s.pending.toArray.qsort Name.lt
+    -- into the saved accumulators.
+    let result : CollectedAxioms := {
+      axioms := s.axioms.toArray.qsort Name.lt
+      unresolved := s.unresolved.toArray.qsort Name.lt }
     let members := s.stack.extract pos
     set { s with
-      seen     := members.foldl (·.insert · result) s.seen
-      seenPending := members.foldl (·.insert · pendingResult) s.seenPending
-      axioms   := insertArray savedAxioms result
-      pending  := insertArray savedPending pendingResult
-      stack    := s.stack.shrink pos
-      stackPos := members.foldl (·.erase ·) s.stackPos
-      low      := savedLow
+      seen       := members.foldl (·.insert · result) s.seen
+      axioms     := insertArray savedAxioms result.axioms
+      unresolved := insertArray savedUnresolved result.unresolved
+      stack      := s.stack.shrink pos
+      stackPos   := members.foldl (·.erase ·) s.stackPos
+      low        := savedLow
     }
 
-/--
-Collect axioms for `c` and return its sorted axiom list and the sorted declarations of split
-modules whose value this environment does not hold (`State.pending`).
--/
-def collectAndGetSplit
-    (extFind? : Environment → Name → Option (Array Name))
-    (c : Name) : M (Array Name × Array Name) := do
-  collect extFind? c
-  let s ← get
-  let some axs := s.seen.find? c | panic! s!"collectAndGet: '{c}' not in seen after collect"
-  return (axs, s.seenPending.find? c |>.getD #[])
-
-/--
-Collect axioms for `c` and return the sorted names its module's `.olean` entry records: its axioms
-and the declarations of split modules whose value was not loaded here, which an importer resolves
-again against its own environment.
--/
+/-- Collect axioms for `c` and return its result from the cache. -/
 def collectAndGet
     (extFind? : Environment → Name → Option (Array Name))
-    (c : Name) : M (Array Name) := do
-  let (axs, pending) ← collectAndGetSplit extFind? c
-  if pending.isEmpty then
-    return axs
-  return (insertArray (insertArray {} axs) pending).toArray.qsort Name.lt
+    (c : Name) : M CollectedAxioms := do
+  collect extFind? c
+  let some r := (← get).seen.find? c | panic! s!"collectAndGet: '{c}' not in seen after collect"
+  return r
 
 end CollectAxioms
 
@@ -219,11 +189,15 @@ def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
   | none => none
 
 /--
-Environment extension that records axiom dependencies for all declarations in a module.
+Environment extension that records axiom dependencies for the declarations of a module.
 Entries are computed once by `beforeExportFn` when the olean is serialized, not during
 elaboration. During elaboration, `collectAxioms` walks bodies directly. Downstream modules
 look up pre-computed entries for imported declarations, so axiom collection never crosses
 module boundaries.
+
+A declaration gets an entry only if its axioms are known completely here: not one that depends on a
+declaration whose body is not loaded (`CollectedAxioms.unresolved`), such as a deferred declaration
+of a split module, which its public file cannot know. Importers compute those from what they load.
 -/
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
@@ -246,8 +220,9 @@ builtin_initialize exportedAxiomsExt :
       -- Compute axioms within a shared state (for caching across declarations).
       -- Use `privateEnv` so that `collect` can see all constant bodies.
       let entries := CollectAxioms.runM privateEnv do
-        allNames.mapM fun name =>
-          return (name, ← CollectAxioms.collectAndGet s.find? name)
+        allNames.filterMapM fun name => do
+          let r ← CollectAxioms.collectAndGet s.find? name
+          return if r.unresolved.isEmpty then some (name, r.axioms) else none
       -- Sort by name for binary search at import time.
       let entries := entries.qsort fun a b => Name.quickLt a.1 b.1
       .uniform entries
@@ -269,29 +244,47 @@ public def storedExportedAxioms? (env : Environment) : Option (Array (Name × Ar
   (exportedAxiomsExt.getState (asyncMode := .mainOnly) env).localEntries?
 
 /--
-Collect all axioms transitively used by a constant, and the declarations of split modules it
-depends on whose value this environment does not hold (`Lean.SplitModule`): each of those is a
-`def` or `theorem` whose private file was not imported, so what its value depends on is unknown
-here. Importing its module with `import all` answers that.
+Collects the axioms used by a constant as far as they can be determined from the current
+environment and the entries imported modules stored (`exportedAxiomsExt`).
 -/
-public def collectAxiomsAndPending [Monad m] [MonadEnv m] (constName : Name) :
-    m (Array Name × Array Name) := do
-  let env ← getEnv
-  let privateEnv := env.setExporting false
-  let s := exportedAxiomsExt.getState (asyncMode := .mainOnly) env
-  return CollectAxioms.runM privateEnv do
-    CollectAxioms.collectAndGetSplit s.find? constName
-
-/--
-Collect all axioms transitively used by a constant. The result also names each declaration of a
-split module whose value this environment does not hold (see `Lean.collectAxiomsAndPending`), so
-that a check rejecting unexpected axioms keeps rejecting a proof it cannot see.
--/
-public def collectAxioms [Monad m] [MonadEnv m] (constName : Name) : m (Array Name) := do
+public def collectAxiomsCore [Monad m] [MonadEnv m] (constName : Name) : m CollectedAxioms := do
   let env ← getEnv
   let privateEnv := env.setExporting false
   let s := exportedAxiomsExt.getState (asyncMode := .mainOnly) env
   return CollectAxioms.runM privateEnv do
     CollectAxioms.collectAndGet s.find? constName
+
+/--
+How `collectAxioms` handles declarations whose bodies are not loaded, such as the deferred
+declarations of a split module whose private file was not imported.
+-/
+public inductive CollectAxioms.OnUnresolved where
+  /-- Throw an error. -/
+  | error
+  /-- Leave out their axioms. -/
+  | ignore
+  deriving Inhabited, BEq
+
+/--
+Collects all axioms transitively used by a constant.
+
+A declaration whose body is not loaded here, such as a deferred declaration of a split module whose
+private file was not imported, has axioms that cannot be collected. `onUnresolved` determines what
+happens if the constant depends on such declarations.
+-/
+public def collectAxioms [Monad m] [MonadEnv m] [MonadLiftT IO m] (constName : Name)
+    (onUnresolved : CollectAxioms.OnUnresolved := .error) : m (Array Name) := do
+  let { axioms, unresolved } ← collectAxiomsCore constName
+  if unresolved.isEmpty then
+    return axioms
+  match onUnresolved with
+  | .ignore => return axioms
+  | .error =>
+    let shown := unresolved[:5].toArray.toList
+    let more := if unresolved.size > 5 then s!" and {unresolved.size - 5} more" else ""
+    (throw <| .userError s!"cannot collect the axioms of '{constName}': it depends on \
+      imported declarations whose bodies are not loaded, {shown}{more}. `import all` their \
+      modules to load them, or pass `onUnresolved := .ignore` to leave them out." : IO Unit)
+    return axioms
 
 end Lean

@@ -291,15 +291,16 @@ private def printIdSig (id : Syntax) : CommandElabM Unit := do
     printIdSig id
 
 private def printAxiomsOf (constName : Name) : CommandElabM Unit := do
-  let (axioms, pending) ← collectAxiomsAndPending constName
-  if axioms.isEmpty && pending.isEmpty then
+  let { axioms, unresolved } ← collectAxiomsCore constName
+  -- A partial list would read as the complete one, so only the unknown is reported
+  if !unresolved.isEmpty then
+    logInfo m!"'{constName}' depends on imported declarations whose bodies are not loaded, so its \
+      axioms are unknown here; `import all` their modules to load them: \
+      {unresolved.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
+  else if axioms.isEmpty then
     logInfo m!"'{constName}' does not depend on any axioms"
-  unless axioms.isEmpty do
+  else
     logInfo m!"'{constName}' depends on axioms: {axioms.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
-  unless pending.isEmpty do
-    logInfo m!"'{constName}' depends on declarations of split modules whose proofs are not loaded, \
-      so what they depend on is unknown here; `import all` their modules to see it: \
-      {pending.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
 
 @[builtin_command_elab «printAxioms»] def elabPrintAxioms : CommandElab
   | `(#print%$tk axioms $id) => withRef tk do

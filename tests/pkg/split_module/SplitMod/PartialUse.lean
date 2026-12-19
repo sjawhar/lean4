@@ -6,7 +6,7 @@ public import SplitMod.Partial
 here, so `steps` is reported as unknown. -/
 
 /--
-info: 'steps' depends on declarations of split modules whose proofs are not loaded, so what they depend on is unknown here; `import all` their modules to see it: [steps]
+info: 'steps' depends on imported declarations whose bodies are not loaded, so its axioms are unknown here; `import all` their modules to load them: [steps]
 -/
 #guard_msgs in
 #print axioms steps

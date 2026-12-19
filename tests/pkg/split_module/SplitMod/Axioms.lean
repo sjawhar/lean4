@@ -7,7 +7,7 @@ public import SplitMod.Sorry
 reports each as unknown rather than as an axiom or as discharged. -/
 
 /--
-info: 'f_pos' depends on declarations of split modules whose proofs are not loaded, so what they depend on is unknown here; `import all` their modules to see it: [f,
+info: 'f_pos' depends on imported declarations whose bodies are not loaded, so its axioms are unknown here; `import all` their modules to load them: [f,
  f_pos]
 -/
 #guard_msgs in
@@ -16,22 +16,23 @@ info: 'f_pos' depends on declarations of split modules whose proofs are not load
 public theorem usesFPos (n : Nat) : 0 < f n := f_pos n
 
 /--
-info: 'usesFPos' depends on declarations of split modules whose proofs are not loaded, so what they depend on is unknown here; `import all` their modules to see it: [f,
+info: 'usesFPos' depends on imported declarations whose bodies are not loaded, so its axioms are unknown here; `import all` their modules to load them: [f,
  f_pos]
 -/
 #guard_msgs in
 #print axioms usesFPos
 
--- A proof by `sorry` in a private file is not visible here, and is not reported as discharged.
+-- A proof by `sorry` in a private file is not visible here, and is not reported as discharged: the
+-- public file could not know the axioms of `usesSorryThm`, which uses `sorryThm`, and stored none.
 /--
-info: 'usesSorryThm' depends on declarations of split modules whose proofs are not loaded, so what they depend on is unknown here; `import all` their modules to see it: [sorryThm]
+info: 'usesSorryThm' depends on imported declarations whose bodies are not loaded, so its axioms are unknown here; `import all` their modules to load them: [usesSorryThm]
 -/
 #guard_msgs in
 #print axioms usesSorryThm
 
 -- `g` is exposed, but its value calls `f`, whose value lives in the private file.
 /--
-info: 'g' depends on declarations of split modules whose proofs are not loaded, so what they depend on is unknown here; `import all` their modules to see it: [f]
+info: 'g' depends on imported declarations whose bodies are not loaded, so its axioms are unknown here; `import all` their modules to load them: [f]
 -/
 #guard_msgs in
 #print axioms g
