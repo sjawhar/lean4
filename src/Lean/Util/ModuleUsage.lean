@@ -11,6 +11,8 @@ public import Lean.Util.UsedByChecks
 public import Lean.Util.ModuleUsage.Basic
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest` and `objDigests`
 public import Lean.Util.ModuleUsage.Compiled
+import Lean.Util.ModuleUsage.Shadow
+import Lean.Compiler.InitAttr
 import Lean.ExtraModUses
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.CSimpAttr
@@ -1232,6 +1234,12 @@ private structure ReadSnapshot where
   scopes : Array (Name × Name)
   instances : Array Name
   headers : Array Name
+  /-- The shadow records (`ModuleUsage.Shadow`): a read of the module list, the modules whose presence was read, the
+  instance queries by their keys, and the classes whose queries could not be recorded. -/
+  moduleList : Bool
+  members : Array Name
+  instQueries : Array (Name × ByteArray)
+  instWholes : Array Name
 
 private def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
@@ -1242,7 +1250,11 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     states := (← usageReadStates)
     scopes := (← usageReadScopes)
     instances := (← usageReadInstances)
-    headers := (← usageReadHeaders) }
+    headers := (← usageReadHeaders)
+    moduleList := (← usageModuleList)
+    members := (← usageModuleMembers)
+    instQueries := (← usageInstanceQueries)
+    instWholes := (← usageInstanceWholes) }
 
 private structure ReadDigests where
   found : Array (Name × Name × Digest) := #[]
@@ -1442,6 +1454,115 @@ private def threeNameDigestJsonInto (acc : String) (row : Name × Name × Name �
   let acc := (nameJsonInto ((nameJsonInto (acc.push '[') a).push ',') b).push ','
   (digestJsonInto ((nameJsonInto acc c).push ',') d).push ']'
 
+/-- The table digest (`tableDigestM`) of a module without entries in the cross-module compiler tables: a module's
+tables are empty exactly when their digest is this one. -/
+private def emptyTableDigest : Digest :=
+  let t : TableEntries :=
+    { csimp := #[], insts := #[], reds := #[], classes := #[], passes := #[], folders := #[], hints := #[],
+      matchers := #[], metas := #[] }
+  Id.run <| tableDigestM t #[] (fun _ => none) (fun _ => pure none)
+
+/--
+Writes the module's `.shadow` beside its `.usage` at `path` (`ModuleUsage.Shadow`, which says what each field holds):
+for the importers' checks, its table digest (`record`), whether it has `[init]` entries and its own instance entries;
+for its own check, the shadow records of `snapshot`, with the digests that Lake recomputes from the current closure.
+The order of the closure is `Shadow.leafOrder` of the module's imports, each workspace module (one with digests) with
+its imports from its `.olean` (`ModuleData.imports`) and each toolchain module a leaf. Read after the snapshot, like the
+rest of the writer's reads, so that none reaches the records. `usageBytes` are the bytes of the `.usage` it binds to,
+`complete` whether the `.usage`'s reads are (`ReadDigests.complete`).
+-/
+private def writeShadow (env : Environment) (snapshot : ReadSnapshot) (record : TableRecord)
+    (lookups : Array Expr) (complete : Bool) (usageBytes : ByteArray)
+    (path : System.FilePath) : IO Unit := do
+  let s := state env
+  let names := env.header.moduleNamesRaw
+  -- once, unrecorded: the imported modules' own headers
+  let moduleData := env.header.moduleDataSealed.get
+  let idxOf? (m : Name) : Option ModuleIdx := env.header.moduleName2Idx[m]?
+  -- a workspace module carries digests; any other (the toolchain) is pinned by the Lean githash
+  let workspace (m : Name) : Bool := (idxOf? m).any s.hasEntries
+  let importsOf (m : Name) : Array Name :=
+    match idxOf? m with
+    | some i => if s.hasEntries i then ((moduleData[i.toNat]?).map (·.imports.map (·.module))).getD #[] else #[]
+    | none => #[]
+  let order := Shadow.leafOrder (env.header.imports.map (·.module)) importsOf
+  -- what the module read over its closure, whose providers' order reaches it
+  let states : Std.HashSet Name := snapshot.states.foldl (·.insert ·) {}
+  let scopes : Std.HashSet (Name × Name) := snapshot.scopes.foldl (·.insert ·) {}
+  let classes : Std.HashSet Name := snapshot.instances.foldl (·.insert ·) {}
+  let rowsOf? (m : Name) : Option ImportReadDigests := do (extDigestsExt.getModuleEntriesRaw env (← idxOf? m))[0]?
+  -- each provider's own table digest, from its `.olean` (`tableRecord?`), which is what Lake reads from its `.shadow`
+  let tableOf? (m : Name) : Option Digest := do (tableRecord? env (← idxOf? m)).map (·.digest)
+  let tableNonEmpty (m : Name) : Bool := (tableOf? m).any (· != emptyTableDigest)
+  -- the workspace providers of an imported kernel constant that several modules declare
+  let kernelProviders : Array Name := env.getImportedKernelDuplicatesRaw.foldl (init := #[]) fun acc (_, declarers) =>
+    declarers.foldl (init := acc) fun acc i => if s.hasEntries i then (names[i.toNat]?).elim acc acc.push else acc
+  -- the workspace providers of a specialization-cache key the module looked up, each with its keys, in import order
+  let keys := (lookups.foldl (·.insert <| specKeyDigest ·) ({} : Std.HashSet Digest)).toArray.qsort Digest.lt
+  let wanted : Std.HashSet Digest := keys.foldl (·.insert ·) {}
+  let specModules := if keys.isEmpty then #[] else
+    names.zipIdx.filterMap fun (m, i) =>
+      if s.hasEntries i && !(moduleData[i]?.any (·.isModule)) then
+        some (m, specKeysOf (specCacheEntries env (some i)))
+      else none
+  let specProviderMods := specModules.filterMap fun (m, ks) => if ks.any (wanted.contains ·.1) then some m else none
+  -- the workspace modules with `[init]` entries, which run at import in import order
+  let initMods := names.zipIdx.filterMap fun (m, i) =>
+    if s.hasEntries i && (!(regularInitAttr.ext.getModuleEntriesRaw env i).isEmpty ||
+        !(regularInitAttr.ext.getModuleIREntriesRaw env i).isEmpty) then some m else none
+  let orderWs : Array Name := (kernelProviders ++ specProviderMods ++ initMods).qsort Name.quickLt |>.eraseReps
+  let orderSet : Std.HashSet Name := orderWs.foldl (·.insert ·) {}
+  let inOrder (m : Name) : Bool :=
+    !workspace m || orderSet.contains m || tableNonEmpty m ||
+      (rowsOf? m).any fun d => Shadow.contributes states scopes classes d.extMods d.extScopes d.extInsts
+  let tables := readClosureDigest <| order.filterMap fun m =>
+    if workspace m then (tableOf? m).bind fun d => if d != emptyTableDigest then some (m, d) else none else none
+  -- each instance query's reachable entries among the workspace modules' global entries of its class, in order
+  let queried : Std.HashSet Name := snapshot.instQueries.foldl (fun q (c, _) => q.insert c) {}
+  let mut byClass : Std.HashMap Name (Array (Name × Array (Array Meta.DiscrTree.Key × Digest))) := {}
+  for m in order do
+    let some i := idxOf? m | continue
+    unless s.hasEntries i do continue
+    let mut perClass : Std.HashMap Name (Array (Array Meta.DiscrTree.Key × Digest)) := {}
+    for e in Meta.instanceExtension.ext.getModuleEntriesRaw env i do
+      if let .global a := e then
+        if let some cls := Shadow.instanceClass? a.keys then
+          if queried.contains cls then
+            perClass := perClass.alter cls fun o => some ((o.getD #[]).push (a.keys, entryDigest e))
+    for (cls, es) in perClass do
+      byClass := byClass.alter cls fun o => some ((o.getD #[]).push (m, es))
+  let mut instQueries : Array (Name × Shadow.Query × Digest) := #[]
+  let mut instWholes := snapshot.instWholes
+  for (cls, bytes) in snapshot.instQueries do
+    match Shadow.queryOfBytes bytes with
+    | .ok q =>
+      instQueries := instQueries.push (cls, q, Shadow.reachableDigest (Shadow.Query.toMap q) (byClass.getD cls #[]))
+    | .error _ => instWholes := instWholes.push cls
+  -- the module's own global instance entries, for its importers
+  let instEntries := (Meta.instanceExtension.ext.exportedEntriesRaw env).«private».filterMap fun e =>
+    match e with
+    | .global a => (Shadow.instanceClass? a.keys).map fun cls => (cls, a.keys, entryDigest e)
+    | .scoped .. => none
+  let r : Shadow.Record := {
+    usage := Digest.ofBytes usageBytes
+    githash := Lean.githash
+    complete
+    table := record.digest
+    tableEmpty := record.digest == emptyTableDigest
+    hasInit := !(PersistentEnvExtension.exportedEntriesRaw regularInitAttr.ext env).«private».isEmpty
+    instEntries
+    moduleList := snapshot.moduleList
+    members := (snapshot.members.qsort Name.quickLt).map fun m => (m, (idxOf? m).isSome)
+    initMods
+    orderWs
+    order := Shadow.orderDigest (order.filter inOrder)
+    fullOrder := Shadow.orderDigest order
+    tables
+    specProviders := if keys.isEmpty then #[] else Shadow.orderedSpecProviders keys specModules
+    instQueries
+    instWholes := instWholes.qsort Name.quickLt |>.eraseReps }
+  writeFileReplacing (path.withExtension "shadow") r.toJson.compress.toUTF8
+
 /-- `own` is `localDigestsOf env nodes`, `provides` the module's `ownProvides` and `indirect` its `ownIndirect`, as
 `setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`), to
 which the written `used` section adds each name the module's `TableRecord` asked about, since its `.olean` holds their
@@ -1581,6 +1702,10 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"used\":") usedMods fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   out := (out ++ ",\"version\":" ++ toString usageVersion).push '}'
-  writeFileReplacing path out.toUTF8
+  let bytes := out.toUTF8
+  writeFileReplacing path bytes
+  -- Under `LEAN_USAGE_SHADOW`, the shadow records, bound to these bytes
+  if usageShadowOn () then
+    writeShadow env snapshot record lookups reads.complete bytes path
 
 end Lean.ModuleUsage

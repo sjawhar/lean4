@@ -38,7 +38,8 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
       -/
       let capacity := as.foldl (init := 0) fun r e => r + e.size
       let mut map : Std.HashMap Name Environment.Visibility := Std.HashMap.emptyWithCapacity capacity
-      for mod in env.header.modules, modEntries in as do
+      -- raw: an import callback, recorded as the extension's own imported state, not as a read of the module list
+      for mod in env.header.modulesRaw, modEntries in as do
         let vis := if mod.isExported then .public else .private
         for e in modEntries do
           map := map.alter e fun

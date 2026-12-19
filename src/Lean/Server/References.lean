@@ -230,11 +230,14 @@ def load (path : System.FilePath) : IO Ilean := do
 end Ilean
 /-! # Collecting and deduplicating definitions and usages -/
 
-/-- Gets the name of the module that contains `declName`. -/
-def getModuleContainingDecl? (env : Environment) (declName : Name) : Option Name := do
-  let some modIdx := env.getModuleIdxFor? declName
-    | env.header.mainModule
-  env.allImportedModuleNames[modIdx]?
+/-- Gets the name of the module that contains `declName`. Read by declaration (`Environment.getModuleNameFor?`, which
+records the lookup of `declName`, so the `.resolved` table holds its provider), not through the module list: every
+compile collects these references for its `.ilean`, and a read of the list would make each one depend on the whole
+import order. -/
+def getModuleContainingDecl? (env : Environment) (declName : Name) : Option Name :=
+  match env.getModuleNameFor? declName with
+  | some mod => some mod
+  | none => env.header.mainModule
 
 /--
 Determines the `RefIdent` for the `Info` `i` of an identifier in `module` and

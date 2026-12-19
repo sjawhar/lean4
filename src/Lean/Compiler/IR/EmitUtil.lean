@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.InitAttr
 public import Lean.Compiler.IR.CompilerM
+import all Lean.Environment  -- for the raw module list of `usesModuleFrom`
 
 public section
 
@@ -20,8 +21,11 @@ def isTailCallTo (g : Name) (b : FnBody) : Bool :=
   | FnBody.vdecl x _ (Expr.fap f _) (FnBody.ret (.var y)) => x == y && f == g
   | _  => false
 
+/-- Whether a module under `modulePrefix` is imported for run time. Read raw, not as a read of the module list: its
+callers ask about the `Lean` package, toolchain modules whose presence the usage data pins with the closure's toolchain
+imports (`ModuleUsage.Shadow`). -/
 def usesModuleFrom (env : Environment) (modulePrefix : Name) : Bool :=
-  env.header.modules.any fun mod => mod.irPhases != .comptime && modulePrefix.isPrefixOf mod.module
+  env.header.modulesRaw.any fun mod => mod.irPhases != .comptime && modulePrefix.isPrefixOf mod.module
 
 namespace CollectUsedDecls
 

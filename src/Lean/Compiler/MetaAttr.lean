@@ -97,12 +97,12 @@ additional IR loaded for language server purposes into account.
 def getIRPhases (env : Environment) (declName : Name) : IRPhases := Id.run do
   if !env.header.isModule then
     return .all
-  match env.getModuleIdxFor? declName with
-  | some idx =>
+  match env.getModuleImportFor? declName with
+  | some mod =>
     if isMarkedMeta env declName then
       .comptime
     else
-      env.header.modules[idx]?.map (·.irPhases) |>.get!
+      mod.irPhases
   | none =>
     if env.find? declName |>.all (·.isCtor) then
       -- Do not check ctors (trivial) or decls not in env (compiler-generated)

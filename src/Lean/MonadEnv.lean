@@ -191,9 +191,7 @@ unsafe def evalConstCheck [Monad m] [MonadEnv m] [MonadError m] [MonadOptions m]
 
 def findModuleOf? [Monad m] [MonadEnv m] [MonadError m] (declName : Name) : m (Option Name) := do
   discard <| getConstInfo declName -- ensure declaration exists
-  match (← getEnv).getModuleIdxFor? declName with
-  | none        => return none
-  | some modIdx => return some ((← getEnv).allImportedModuleNames[modIdx.toNat]!)
+  return (← getEnv).getModuleNameFor? declName
 
 /--
 Returns `true` if the recursor of the inductive type `declName` eliminates into an arbitrary `Sort`,

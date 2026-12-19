@@ -200,38 +200,57 @@ structure EnvironmentHeader where
   /--
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
   original ones. Each module is listed at most once. The index of a module in the array equals the
-  `ModuleIdx` for the same module.
+  `ModuleIdx` for the same module. Private, so that a read of the list goes through `EnvironmentHeader.modules`,
+  which records it (`noteModuleList`); a declaration's module is read with `Environment.getModuleImportFor?`.
   -/
-  modules      : Array EffectiveImport := #[]
+  private modulesRaw : Array EffectiveImport := #[]
   /--
   Name of all imported modules (directly and indirectly).
-  The index of a module name in the array equals the `ModuleIdx` for the same module.
+  The index of a module name in the array equals the `ModuleIdx` for the same module. Read through
+  `EnvironmentHeader.moduleNames`, which records the read as `modules` does.
   -/
-  moduleNames  : Array Name := modules.map (·.module)
+  private moduleNamesRaw : Array Name := modulesRaw.map (·.module)
   /-- For `getModuleIdx?` -/
   private moduleName2Idx : Std.HashMap Name ModuleIdx := Id.run do
     let mut m := {}
-    for _h : idx in [0:modules.size] do
-      let mod := modules[idx]
+    for _h : idx in [0:modulesRaw.size] do
+      let mod := modulesRaw[idx]
       m := m.insert mod.module idx
     return m
   /--
   Subset of `modules` for which `importAll` is `true`. This is assumed to be a much smaller set so
   we precompute it instead of iterating over all of `modules` multiple times. However, note that
-  in a non-`module` file, this is identical to `modules`.
+  in a non-`module` file, this is identical to `modules`. Read through `EnvironmentHeader.importAllModules`, which
+  records the read as `modules` does.
   -/
-  importAllModules : Array EffectiveImport := modules.filter (·.importAll)
+  private importAllModulesRaw : Array EffectiveImport := modulesRaw.filter (·.importAll)
   /-- Module data for all imported modules. Sealed (`SealedData`), so that its only public reader is the recording
   `EnvironmentHeader.moduleData`; the usage writer reads it unrecorded after its snapshot (`ModuleUsage.specLookups`,
   `ModuleUsage.importClosures`). -/
   private moduleDataSealed : SealedData (Array ModuleData) := .mk #[]
   deriving Nonempty
 
+/-- The imported modules, directly and transitively, with their effective import modifiers, in import order: the index
+of a module equals its `ModuleIdx`. The read records a read of the module list (`noteModuleList`), whose members and
+order reach whatever is computed from it. A declaration's module is read with `Environment.getModuleImportFor?`,
+which records the lookup of the declaration alone. -/
+def EnvironmentHeader.modules (self : EnvironmentHeader) : Array EffectiveImport :=
+  noteModuleList self.modulesRaw
+
+/-- The names of the imported modules, in the order of `modules`; the read records what a read of `modules` does. -/
+def EnvironmentHeader.moduleNames (self : EnvironmentHeader) : Array Name :=
+  noteModuleList self.moduleNamesRaw
+
+/-- The modules of `modules` imported with `import all` (in a non-`module` file, all of them); the read records what a
+read of `modules` does. -/
+def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array EffectiveImport :=
+  noteModuleList self.importAllModulesRaw
+
 /-- The module-data array exposes imported declarations and ordered module headers, so a read records all imported
-kernel data (`noteFoundAll`) and the headers (`noteUsageHeaders`); each module's extension entries record their own
-read (`ModuleData.entries`). -/
+kernel data (`noteFoundAll`), the headers (`noteUsageHeaders`) and the module list (`noteModuleList`); each module's
+extension entries record their own read (`ModuleData.entries`). -/
 def EnvironmentHeader.moduleData (self : EnvironmentHeader) : Array ModuleData :=
-  noteUsageHeaders self.moduleNames <| noteFoundAll self.moduleDataSealed.get
+  noteUsageHeaders self.moduleNamesRaw <| noteFoundAll <| noteModuleList self.moduleDataSealed.get
 
 /-- `moduleData` under another name. Despite its name, the read records what
 `moduleData` records. -/
@@ -1082,6 +1101,16 @@ def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
   -- async constants are always from the current module
   env.base.get env |>.getModuleIdxFor? declName
 
+/-- The effective import of the module that declares the imported name `declName` (`getModuleIdxFor?`, which records
+the lookup). The read records that lookup alone: the module's index does not leave it, so its place in the module
+list reaches nothing (`EnvironmentHeader.modules`). -/
+def getModuleImportFor? (env : Environment) (declName : Name) : Option EffectiveImport :=
+  (env.getModuleIdxFor? declName).bind fun i => env.header.modulesRaw[i.toNat]?
+
+/-- The name of the module that declares the imported name `declName`, read as `getModuleImportFor?` reads it. -/
+def getModuleNameFor? (env : Environment) (declName : Name) : Option Name :=
+  (env.getModuleImportFor? declName).map (·.module)
+
 /--
 Computes `Environment.const2ModIdx`'s value: like `getModuleIdxFor?`, it maps each name to the first
 module declaring it as a constant or as an auxiliary constant.
@@ -1579,8 +1608,10 @@ def dropImportedLookupCaches (env : Environment) : BaseIO Unit := do
     kenv.constants.map₁.dropCache
     kenv.allImportedConstsRaw.dropCache
 
+/-- The index of the imported module `moduleName`, if the import closure holds it. The read records a read of whether
+the closure holds `moduleName` (`noteModuleMember`). -/
 def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
-  env.header.moduleName2Idx[moduleName]?
+  noteModuleMember moduleName env.header.moduleName2Idx[moduleName]?
 
 end Environment
 
@@ -2383,14 +2414,14 @@ its own tables unvouched (`ModuleUsage.readDigests`), as no module row describes
 -/
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
-  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
+  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNamesRaw[m]! env else env
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
 `m`'s array as `getModuleEntries` does. -/
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
-  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
+  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNamesRaw[m]! env else env
   ext.getModuleIREntriesRaw env m
 
 /--
@@ -2414,8 +2445,8 @@ def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExten
       if ext.usagePolicy.declKeyed && (env.getModuleIdxFor? key).any (· == m) then
         noteUsageDecl ext.name key found
       else
-        noteUsageModule ext.name env.header.moduleNames[m]! found
-    | none => noteUsageModule ext.name env.header.moduleNames[m]! <| entries.filter (entryKey · == key)
+        noteUsageModule ext.name env.header.moduleNamesRaw[m]! found
+    | none => noteUsageModule ext.name env.header.moduleNamesRaw[m]! <| entries.filter (entryKey · == key)
   else
     entries.filter (entryKey · == key)
 
@@ -3387,7 +3418,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     extGens         := ← EnvExtension.ensureGensArraySize #[]
     header     := {
       trustLevel, imports, moduleDataSealed := .mk moduleData, isModule
-      modules      := modules.map (·.toEffectiveImport)
+      modulesRaw   := modules.map (·.toEffectiveImport)
       regions      := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
     }
   }

@@ -14,6 +14,7 @@ public import Lean.Meta.Check
 import Init.While
 import Lean.Util.CollectFVars
 import Lean.Util.UsedByChecks
+import Lean.Util.ModuleUsage.Shadow
 import all Lean.ScopedEnvExtension  -- for the raw state reader of `getInstances`, which records the class it reads
 
 public section
@@ -205,6 +206,25 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
+/--
+Records, for the usage cutoff's shadow records (`usageShadowOn`), the keys that the retrieval of `type`'s instances
+from `d` computed (`DiscrTree.getUnifyKeys`), or, if the walk fails, that the class `cls`'s instances are read whole.
+The walk's changes to the state are undone, and it runs without a heartbeat limit, so that it never throws where the
+elaboration would not. Its caller restores the heartbeat counter around the call (`getInstances`), so that every
+allocation of the recording, also a closure the compiler allocates before the first step of this body, goes
+uncounted. Not inlined, so that its allocations stay inside that window.
+-/
+@[noinline] private def recordInstanceQuery (cls : Name) (d : DiscrTree InstanceEntry) (type : Expr) : MetaM Unit := do
+  let metaState ← get
+  let coreState ← getThe Core.State
+  let keys? ← withTheReader Core.Context (fun ctx => { ctx with maxHeartbeats := 0 }) <|
+    tryCatchRuntimeEx (some <$> d.getUnifyKeys type) fun _ => pure none
+  set metaState
+  modifyThe Core.State fun _ => coreState
+  match keys? with
+  | some keys => noteInstanceQuery cls (ModuleUsage.Shadow.queryBytes keys)
+  | none => noteInstanceWhole cls
+
 /-- Return globals and locals instances that may unify with `type` -/
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -218,6 +238,13 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type
+      if usageShadowOn () then
+        -- the recording allocates; none of it may count toward `maxHeartbeats`, or a command near its limit would trip
+        -- at another point than it does without the record
+        let heartbeats ← IO.getNumHeartbeats
+        recordInstanceQuery className globalInstances type
+        -- `setNumHeartbeats` allocates nothing after it sets the counter, so the count is the one without the record
+        IO.setNumHeartbeats heartbeats
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority

@@ -624,4 +624,61 @@ where
         | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
         | _      => visitNonStar k args (← visitStar result)
 
+/--
+The keys `getUnify d e` computes, each with its position in `e`: the path of argument indices from `e`, each index into
+the arguments the key computation returns (`getUnifyKeyArgs`, in its order). `getUnify` computes a subterm's key only
+where the trie has children to compare it with, so a position without a key is one no branch of the retrieval looked
+at. The walk is `getUnify`'s, in the same reducible setting, so the keys are the ones `getUnify` compares: the usage
+cutoff's shadow records keep them for each instance query, to decide whether an entry of another tree could have been
+returned (`ModuleUsage.Shadow.unifyReachable`). A position on several branches is listed once for each.
+-/
+partial def getUnifyKeys (d : DiscrTree α) (e : Expr) : MetaM (Array (Array Nat × Key)) :=
+  withReducible do
+    let (k, args) ← getUnifyKeyArgs e (root := true)
+    let out := #[(#[], k)]
+    match k with
+    | .star => return out
+    | _ =>
+      match d.root.find? k with
+      | none   => return out
+      | some c => process 0 (children #[] args) c out
+where
+  /-- The arguments `args` of the subterm at `p`, each with its position. -/
+  children (p : Array Nat) (args : Array Expr) : Array (Expr × Array Nat) :=
+    args.mapIdx fun j a => (a, p.push j)
+  process (skip : Nat) (todo : Array (Expr × Array Nat)) (c : Trie α) (out : Array (Array Nat × Key)) :
+      MetaM (Array (Array Nat × Key)) := do
+    match skip, c with
+    | skip+1, .chain key child =>
+      process (skip + key.arity) todo child out
+    | skip+1, .node _  cs =>
+      if cs.isEmpty then
+        return out
+      else
+        cs.foldlM (init := out) fun out ⟨k, c⟩ => process (skip + k.arity) todo c out
+    | 0, _ =>
+      if todo.isEmpty then
+        return out
+      let cs := c.nodeChildren
+      if cs.isEmpty then
+        return out
+      else
+        let (e, p) := todo.back!
+        let todo  := todo.pop
+        let (k, args) ← getUnifyKeyArgs e (root := false)
+        let out := out.push (p, k)
+        let visitStar (out : Array (Array Nat × Key)) : MetaM (Array (Array Nat × Key)) :=
+          let first := cs[0]!
+          if first.1 == .star then
+            process 0 todo first.2 out
+          else
+            return out
+        let visitNonStar (k : Key) (out : Array (Array Nat × Key)) : MetaM (Array (Array Nat × Key)) :=
+          match findKey cs k with
+          | none   => return out
+          | some c => process 0 (todo ++ children p args) c.2 out
+        match k with
+        | .star  => cs.foldlM (init := out) fun out ⟨k, c⟩ => process k.arity todo c out
+        | _      => visitNonStar k (← visitStar out)
+
 end Lean.Meta.DiscrTree

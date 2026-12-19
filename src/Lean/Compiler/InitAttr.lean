@@ -200,7 +200,9 @@ private unsafe def runInitAttrForMod
 private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
-  for mod in env.header.modules, modIdx in 0...* do
+  -- Raw: initializers run at import, in import order; the shadow records cover them by the modules with `[init]`
+  -- entries (`ModuleUsage.Shadow`), not by a read of the module list.
+  for mod in env.header.modulesRaw, modIdx in 0...* do
     runInitAttrForMod env opts mod modIdx
 
 /--
@@ -215,8 +217,8 @@ unsafe def runInitAttrsForModules
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before reusing a `--incr-load` snapshot"
   for modIdx in modIdxs do
-    if h : modIdx < env.header.modules.size then
-      runInitAttrForMod env opts env.header.modules[modIdx] modIdx
+    if h : modIdx < env.header.modulesRaw.size then
+      runInitAttrForMod env opts env.header.modulesRaw[modIdx] modIdx
 
 /--
 `getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
@@ -226,8 +228,8 @@ A read through this records nothing. Only the usage writer, the recording functi
 readers, which `import all` this file, may call it: the snapshot writer of `runFrontend` (`Elab/Frontend.lean`).
 -/
 private def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
-  let mut idxs := Array.emptyWithCapacity env.header.modules.size
-  for modIdx in 0...env.header.modules.size do
+  let mut idxs := Array.emptyWithCapacity env.header.modulesRaw.size
+  for modIdx in 0...env.header.modulesRaw.size do
     if !(regularInitAttr.ext.getModuleEntriesRaw env modIdx).isEmpty
         || !(regularInitAttr.ext.getModuleIREntriesRaw env modIdx).isEmpty then
       idxs := idxs.push modIdx

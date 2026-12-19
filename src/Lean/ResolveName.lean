@@ -329,10 +329,10 @@ def isInaccessiblePrivateName [Monad m] [MonadEnv m] [MonadOptions m] (n : Name)
     return true
   checkPrivateInPublic n
   -- In the private scope, ...
-  match env.getModuleIdxFor? n with
-  | some modIdx =>
+  match env.getModuleImportFor? n with
+  | some mod =>
     -- ... allow access through `import all`
-    return !env.header.isModule || !env.header.modules[modIdx]?.any (·.importAll)
+    return !env.header.isModule || !mod.importAll
   | none =>
     -- ... allow all accesses in the current module
     return false

@@ -1480,14 +1480,15 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
-    `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
+    `Lean.recordExtraModUseFromDecl, `Lean.indirectModUseModules, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
     `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
     `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
     `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.specLookups,
     `Lean.ModuleUsage.tableDigest, `Lean.ModuleUsage.computedTableDigest, `Lean.ModuleUsage.importedTableDigest,
     `Lean.ModuleUsage.importClosures,
     `Lean.ModuleUsage.moduleUsed, `Lean.ModuleUsage.localDigestsOf, `Lean.ModuleUsage.ReadSnapshot.take,
-    `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
+    `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.writeShadow, `Lean.ModuleUsage.emptyTableDigest,
+    `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
     `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,

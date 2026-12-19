@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.CompilerM
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.InitAttr
+import all Lean.Environment  -- for the raw module list of `usesModuleFrom`
 
 namespace Lean.Compiler.LCNF
 
@@ -50,7 +51,10 @@ where
       | _ => return ()
     | _ => return ()
 
+/-- Whether a module under `modulePrefix` is imported for run time. Read raw, not as a read of the module list: its
+callers ask about the `Lean` package, toolchain modules whose presence the usage data pins with the closure's toolchain
+imports (`ModuleUsage.Shadow`). -/
 public def usesModuleFrom (env : Environment) (modulePrefix : Name) : Bool :=
-  env.header.modules.any fun mod => mod.irPhases != .comptime && modulePrefix.isPrefixOf mod.module
+  env.header.modulesRaw.any fun mod => mod.irPhases != .comptime && modulePrefix.isPrefixOf mod.module
 
 end Lean.Compiler.LCNF

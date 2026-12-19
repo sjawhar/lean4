@@ -9,7 +9,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <fcntl.h>
 #include <memory>
 #include <vector>
@@ -1495,5 +1497,85 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_scopes() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_headers->to_array();
+}
+
+/* Shadow records (`Lean.ModuleUsage.Shadow`), kept when the process writes a `.shadow` sidecar (`LEAN_USAGE_SHADOW`,
+read once) and imported-read recording is on: reads that the usage data covers today with a coarse guard, recorded
+precisely so that Lake's shadow evaluation can measure what precise checks would keep. Nothing here changes what a
+compile does: the records live outside the Lean heap, and their notes return their argument. */
+namespace {
+// a read of the imported-module list, its order or its size (`Lean.noteModuleList`)
+static atomic<bool> g_module_list(false);
+// the modules whose presence in the import closure was read by name (`Lean.noteModuleMember`)
+static resolved_set * g_module_members = new resolved_set();
+MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_members);
+// each instance query, by class, with the keys its retrieval computed (`Lean.noteInstanceQuery`)
+struct inst_query {
+    name cls;
+    std::string keys;
+    bool operator==(inst_query const & q) const { return cls == q.cls && keys == q.keys; }
+};
+struct inst_query_hash {
+    size_t operator()(inst_query const & q) const { return q.cls.hash() * 31 + std::hash<std::string>()(q.keys); }
+};
+static std::unordered_set<inst_query, inst_query_hash> * g_inst_queries =
+    new std::unordered_set<inst_query, inst_query_hash>();
+// the classes one of whose queries could not be recorded (`Lean.noteInstanceWhole`)
+static resolved_set * g_inst_wholes = new resolved_set();
+bool shadow_from_env() {
+    char const * v = std::getenv("LEAN_USAGE_SHADOW");
+    if (!v) return false;
+    std::string s(v);
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_shadow_on(obj_arg) {
+    static bool const on = shadow_from_env();
+    return on && atomic_load_explicit(&g_reads_on, memory_order_relaxed);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_list(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) g_module_list.store(true);
+    return x;
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_module_list() { return g_module_list.load(); }
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg m, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_single(get_seen_members(), *g_module_members, m);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_module_members() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_module_members->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_instance_query(b_obj_arg cls, b_obj_arg keys) {
+    inst_query q{name(cls, true),
+        std::string(reinterpret_cast<char const *>(lean_sarray_cptr(keys)), lean_sarray_size(keys))};
+    lock_guard<mutex> lock(g_reads_mutex);
+    lean_mark_mt(cls);
+    g_inst_queries->insert(std::move(q));
+    return box(0);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_instance_queries() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    object * a = lean_alloc_array(g_inst_queries->size(), g_inst_queries->size());
+    size_t i = 0;
+    for (auto const & q : *g_inst_queries) {
+        object * bytes = lean_alloc_sarray(1, q.keys.size(), q.keys.size());
+        memcpy(lean_sarray_cptr(bytes), q.keys.data(), q.keys.size());
+        object * r = lean_alloc_ctor(0, 2, 0);
+        lean_inc(q.cls.raw()); lean_ctor_set(r, 0, q.cls.raw());
+        lean_ctor_set(r, 1, bytes);
+        lean_array_set_core(a, i++, r);
+    }
+    return a;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_instance_whole(b_obj_arg cls) {
+    lock_guard<mutex> lock(g_reads_mutex);
+    if (g_inst_wholes->insert(cls)) lean_mark_mt(cls);
+    return box(0);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_instance_wholes() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_inst_wholes->to_array();
 }
 }

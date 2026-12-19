@@ -45,6 +45,11 @@ extra module use `recordExtraModUseFromDecl` records for each is the read's only
 @[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
   (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
 
+/-- The names of the modules `indirectModUseIdxs` gives, read from the module list raw: the indices come from the
+extension's own read, so the list's order reaches nothing. Not inlined, as `indirectModUseIdxs` is not. -/
+@[noinline] def indirectModUseModules (env : Environment) (declName : Name) : Array Name :=
+  (indirectModUseIdxs env declName).filterMap fun i => env.header.modulesRaw[i.toNat]?.map (·.module)
+
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]
 
 /--
@@ -134,12 +139,12 @@ already `meta`, the module dependency is recorded as a non-`meta` dependency.
 -/
 public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta : Bool) : m Unit := do
   let env ← getEnv
-  if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
+  if let some mod := env.getModuleImportFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    for modIdx in indirectModUseIdxs env declName do
-      recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
+    for m in indirectModUseModules env declName do
+      recordExtraModUseCore m (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {

@@ -209,6 +209,65 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+/-! Shadow records (`Lean.ModuleUsage.Shadow`): reads that the usage data covers today with a coarse guard, recorded
+precisely when the process writes a `.shadow` sidecar beside the `.usage` (`LEAN_USAGE_SHADOW`), for measuring what
+precise checks would keep. Recording them changes nothing a compile does. -/
+
+@[never_extract, extern "lean_usage_note_module_list"]
+def noteModuleListNative {α : Type u} (x : α) : α := x
+
+/-- Records a read of the imported-module list, its order or its size (`EnvironmentHeader.moduleNames`,
+`EnvironmentHeader.modules`, `Environment.allImportedModuleNames`). -/
+@[inline, never_extract]
+def noteModuleList {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleListNative x
+
+@[never_extract, extern "lean_usage_note_module_member"]
+def noteModuleMemberNative {α : Type u} (m : @& Name) (x : α) : α := x
+
+/-- Records a read of whether module `m` is in the import closure (`Environment.getModuleIdx?`). -/
+@[inline, never_extract]
+def noteModuleMember {α : Type u} (m : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleMemberNative m x
+
+@[never_extract, extern "lean_usage_shadow_on"]
+def usageShadowOnNative (_ : Unit) : Bool := false
+
+/-- Whether this process keeps the shadow records that cost work to take (instance queries): imported-read
+recording is on and `LEAN_USAGE_SHADOW` is set to a true value. -/
+@[inline, never_extract]
+def usageShadowOn (_ : Unit) : Bool :=
+  !Internal.isStage0 () && usageShadowOnNative ()
+
+@[extern "lean_usage_note_instance_query"]
+private def noteInstanceQueryNative (cls : @& Name) (keys : @& ByteArray) : BaseIO Unit := pure ()
+/-- Records an instance query of class `cls` by the keys its retrieval computed, encoded
+(`ModuleUsage.Shadow.queryBytes`). -/
+@[inline] def noteInstanceQuery (cls : Name) (keys : ByteArray) : BaseIO Unit :=
+  unless Internal.isStage0 () do noteInstanceQueryNative cls keys
+@[extern "lean_usage_note_instance_whole"]
+private def noteInstanceWholeNative (cls : @& Name) : BaseIO Unit := pure ()
+/-- Records that a query of class `cls` could not be recorded by its keys: the class's instances are read whole. -/
+@[inline] def noteInstanceWhole (cls : Name) : BaseIO Unit :=
+  unless Internal.isStage0 () do noteInstanceWholeNative cls
+
+@[extern "lean_usage_module_list"]
+private def usageModuleListNative : BaseIO Bool := pure false
+@[inline] def usageModuleList : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else usageModuleListNative
+@[extern "lean_usage_module_members"]
+private def usageModuleMembersNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageModuleMembers : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageModuleMembersNative
+@[extern "lean_usage_instance_queries"]
+private def usageInstanceQueriesNative : BaseIO (Array (Name × ByteArray)) := pure #[]
+@[inline] def usageInstanceQueries : BaseIO (Array (Name × ByteArray)) :=
+  if Internal.isStage0 () then pure #[] else usageInstanceQueriesNative
+@[extern "lean_usage_instance_wholes"]
+private def usageInstanceWholesNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageInstanceWholes : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageInstanceWholesNative
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
