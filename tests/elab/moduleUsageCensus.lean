@@ -1019,8 +1019,8 @@ def extensionGroups : List (ReadClass × String × List Name) := [
   (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input: a function of the module \
       data EnvironmentHeader.moduleData records, so ModuleData.entries needs no record of it, and a generic read of it \
       is unvouched (ModuleUsage.readDigests)", [
-    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
-    `Lean.ModuleUsage.extDigestsExt]),
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
+    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE]),
   (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
     `Lean.declRangeExt, `Lean.docStringExt, `Lean.inheritDocStringExt, `Lean.versoDocStringExt,
     `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.WF.eqnInfoExt, `envLinterSnapshotExt,
@@ -1491,8 +1491,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
     `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
-    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
-    `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
+    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.Compiler.LCNF.Specialize.specCacheExt,
+    `Lean.ModuleUsage.exportedTables, `Lean.ModuleUsage.exportedReads, `Lean.ModuleUsage.exportedEntriesOf,
+    `Lean.ModuleUsage.ExportedCompiled.ofEnv, `Lean.ModuleUsage.exportedNodes, `Lean.ModuleUsage.collectExports,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
   (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
       (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [
