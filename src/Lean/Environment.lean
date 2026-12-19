@@ -126,9 +126,9 @@ structure ModuleData where
   mapping `constants`, but we want to know in which module they were generated.
   -/
   extraConstNames : Array Name
-  /-- Every extension's entries. Sealed (`SealedData`), so that its only public reader is the recording
-  `ModuleData.entries`. -/
-  private entriesSealed : SealedData (Array (Name × Array EnvExtensionEntry))
+  /-- Every extension's entries. Sealed (`SealedData`): code outside the environment can build a `ModuleData` and seal
+  its entries (`.mk`), but reads them back only through the recording `ModuleData.entries`. -/
+  entriesSealed : SealedData (Array (Name × Array EnvExtensionEntry))
   /--
   Prefix tree over `constNames`/`constants`, set by `saveModuleData(Parts)` when the module is
   written. It resides in the same compacted region as the rest of the module data, so importing it
