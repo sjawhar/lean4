@@ -209,8 +209,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   | .joined id promise =>
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
-    -- A joiner that holds the creation's error awaits nothing more from that record.
-    if owner?.isNone || outcome matches .error _ then
+    if owner?.isNone then
       res.state.atomically do
         res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
     match outcome with
@@ -238,7 +237,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | .error e log =>
       res.state.atomically do
         work.creating.set false
-        StoreReservations.onTable (ReservationTable.failM key work.id)
+        res.install (← StoreReservations.onTable (ReservationTable.failM key work.id))
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
       res.leave work
       return .error e log
