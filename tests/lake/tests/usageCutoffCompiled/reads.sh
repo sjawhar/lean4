@@ -2030,7 +2030,8 @@ rf_import_entry_control_s1() { rf_import_entry_a 1 $'def g : Nat := 0\n'; }
 rf_import_entry_control_c_check() { rd_kept; }
 
 # The same through a persistent extension's own `addImportedFn`, which receives every imported module's entries:
-# `rawExt`'s throws when one of them is 2.
+# `rawExt`'s throws when one of them is 2. Its exporter reads only the local entries, which it declares
+# (`exportStateImports := false`), so B's own export records no read of the extension's state either.
 rf_import_entries_raw_a() {
   printf 'import T.Attr\nopen Lean\nrun_cmd modifyEnv (rawExt.addEntry · %s)\ndef f : Nat := 0\n%s' "$1" "${2:-}" > T/A.lean
 }
@@ -2039,14 +2040,14 @@ rf_import_entries_raw_files() {
   cat > T/Attr.lean <<'EOF'
 import Lean
 open Lean
-initialize rawExt : PersistentEnvExtension Nat Nat (List Nat) ←
-  registerPersistentEnvExtension {
-    mkInitial := pure []
+initialize rawExt : PersistentEnvExtension Nat Nat (List Nat × List Nat) ←
+  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+    mkInitial := pure ([], [])
     addImportedFn := fun ess => do
       if ess.any (·.contains 2) then throw (IO.userError "an imported entry of 2")
-      return []
-    addEntryFn := fun s n => n :: s
-    exportEntriesFn := fun s => s.toArray
+      return ([], [])
+    addEntryFn := fun (l, s) n => (n :: l, n :: s)
+    exportEntriesFn := fun (l, _) => l.toArray
   }
 EOF
   rf_import_entries_raw_a 1
