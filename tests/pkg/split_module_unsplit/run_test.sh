@@ -8,10 +8,15 @@
 #   `.olean.private` and the private-level data that `leanir` wrote into the `.ir`), and a plain
 #   importer's `leanir`;
 # - the C file;
+# - the private kernel constants of the `.ir.sig`, each of which the unsplit `.olean` must export with the
+#   same kind and type (the `.ir.sig` may hold fewer);
 # and checks, as an oracle independent of how `leanir` chooses the private declarations it writes into
 # the `.ir.sig`, the exported LCNF code of every module with the compiler's LCNF checker and its type
-# checking in the environment a plain importer's `leanir` imports (`IrDump.lean`, `oracle`): a check
-# that fails in the split build but not in the unsplit build means the `.ir.sig` lacks a constant.
+# checking in the environment a plain importer's `leanir` imports (`IrDump.lean`, `oracle`), and by
+# resolving there every constant that code names, past any checker failure: a check that fails, or a
+# constant that does not resolve, in the split build but not in the unsplit build means the `.ir.sig`
+# lacks a constant. An edit of a private declaration that no exported code reaches must leave the
+# `.ir.sig` and every importer's code unchanged.
 rm -rf work
 mkdir work
 here=$PWD
@@ -79,6 +84,8 @@ for c in $mods; do
   done
   echo "oracle work/split/$lib $out.split.oracle" >> work/jobs
   echo "oracle work/unsplit/$lib $out.unsplit.oracle" >> work/jobs
+  echo "sig-consts work/split/$lib $out.split.sig-consts" >> work/jobs
+  echo "olean-consts work/unsplit/$lib $out.unsplit.olean-consts" >> work/jobs
   for k in $axiomKinds; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
@@ -89,6 +96,8 @@ lean --run IrDump.lean work/jobs || fail "IrDump failed"
 failed=0
 compared=0
 oracleChecked=0
+oracleNamed=0
+sigConsts=0
 axiomsCompared=0
 for c in $mods; do
   compared=$((compared + 1))
@@ -107,14 +116,31 @@ for c in $mods; do
     echo "== $c: the oracle fails in the split build only"; cat "$out.oracle.diff"; failed=1
   fi
   oracleChecked=$((oracleChecked + $(sed -n 's/^checked //p' "$out.split.oracle")))
+  # Completeness, past a declaration's first checker failure: a constant that the exported code names
+  # and the split view does not know, where the unsplit view knows it
+  if comm -23 <(grep '^unresolved ' "$out.split.oracle" | sort) <(grep '^unresolved ' "$out.unsplit.oracle" | sort) |
+      grep . > "$out.unresolved.diff"; then
+    echo "== $c: the split view lacks constants that the exported code names"; cat "$out.unresolved.diff"; failed=1
+  fi
+  oracleNamed=$((oracleNamed + $(sed -n 's/^named //p' "$out.split.oracle")))
+  # Upper bound: every private constant of the `.ir.sig` is one that the unsplit `.olean` exports, of the
+  # same kind and type (the `.ir.sig` may hold fewer)
+  if comm -23 <(sort "$out.split.sig-consts") <(sort "$out.unsplit.olean-consts") | grep . > "$out.sig-consts.diff"; then
+    echo "== $c: the .ir.sig holds private constants that the unsplit .olean does not export so"
+    cat "$out.sig-consts.diff"; failed=1
+  fi
+  sigConsts=$((sigConsts + $(grep -c . "$out.split.sig-consts" || true)))
   for k in $axiomKinds; do
     python3 compare.py subset "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
     axiomsCompared=$((axiomsCompared + $(sed -n 's/^compared \([0-9]*\) axiom entries$/\1/p' "$out.$k.diff")))
   done
 done
-echo "compared $compared modules; the oracle checked $oracleChecked exported declarations"
+echo "compared $compared modules; the oracle checked $oracleChecked exported declarations and resolved \
+$oracleNamed named constants; the .ir.sig files hold $sigConsts private constants"
 [ "$oracleChecked" -gt 0 ] || fail "the oracle checked no declaration"
+[ "$oracleNamed" -gt 0 ] || fail "the completeness check resolved no constant"
+[ "$sigConsts" -gt 0 ] || fail "the upper-bound check saw no private constant of a .ir.sig"
 echo "compared $axiomsCompared axiom entries"
 [ "$axiomsCompared" -gt 0 ] || fail "the axiom entry check compared no entry"
 # Controls of the comparison itself, each of which must report a difference:
@@ -154,6 +180,69 @@ grep -q '^fail [a-z]* pickD: ' work/planted.oracle ||
 helperOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.split.oracle
 grep -q '^checked [1-9]' "$helperOracle" && ! grep -q '^fail [a-z]* pickD: ' "$helperOracle" ||
   fail "control: the oracle did not check Dep.Helper's unplanted exported code, or failed pickD there"
+# - completeness past the first checker failure: a copy whose `.ir.sig` lacks the private inductive
+#   type `Two`, which exported code names in types only, among them those of a declaration whose check
+#   fails the same way in both builds before any use of it, must leave the constant unresolved
+plant2Lib=work/planted2/split_module_pkgs/dep/.lake/build/lib
+mkdir -p "$plant2Lib"
+cp -r work/split/split_module_pkgs/dep/.lake/build/lib/lean "$plant2Lib/lean"
+helperLib=work/split/split_module_pkgs/dep/.lake/build/lib/lean/Dep/Helper
+{
+  echo "plant-drop $helperLib _private.Dep.Helper.0.Two $plant2Lib/lean/Dep/Helper"
+  echo "oracle $plant2Lib/lean/Dep/Helper work/planted2.oracle"
+  echo "synth-jump $helperLib work/synth.split"
+  echo "synth-jump $plant2Lib/lean/Dep/Helper work/synth.planted2"
+} > work/plant2-jobs
+lean --run IrDump.lean work/plant2-jobs || fail "IrDump failed on the planted completeness controls"
+grep -E '^unresolved [a-z]+ [^ ]+ _private\.Dep\.Helper\.0\.Two$' work/planted2.oracle |
+  sed 's|^|== planted completeness control: |' || true
+helperUnsplitOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.unsplit.oracle
+hidden=0
+while read -r _ phase decl _; do
+  # the checker failure of this declaration, the same in the planted copy and the unsplit build
+  line=$(grep -F -- "fail $phase $decl: " work/planted2.oracle || true)
+  if [ -n "$line" ] && grep -qxF "$line" "$helperUnsplitOracle"; then
+    echo "== planted completeness control: $decl fails the checker the same way in both builds: $line"
+    hidden=1
+  fi
+done < <(grep -E '^unresolved [a-z]+ [^ ]+ _private\.Dep\.Helper\.0\.Two$' work/planted2.oracle)
+[ "$hidden" -eq 1 ] ||
+  fail "control: no declaration that fails the checker the same way in both builds leaves Two unresolved in the planted copy"
+# - a jump's type argument: a synthetic declaration that names `Two` only there passes both checks in
+#   the split view and fails both where `Two` is dropped
+sed 's|^|== synthetic jump, split view: |' work/synth.split
+sed 's|^|== synthetic jump, planted view: |' work/synth.planted2
+grep -qx 'checker ok' work/synth.split && ! grep -q '^unresolved ' work/synth.split ||
+  fail "control: the synthetic jump declaration fails in the split view"
+grep -q '^checker fail: ' work/synth.planted2 && grep -qx 'unresolved _private.Dep.Helper.0.Two' work/synth.planted2 ||
+  fail "control: the synthetic jump declaration passes a check where its jump's type argument is missing"
+# Over-inclusion: editing a private declaration of `Dep.Helper` that no exported code reaches (the
+# private theorem `helperFact`) must leave `Dep.Helper`'s `.ir.sig` and the code of every module that
+# imports it unchanged; the edit itself must reach `Dep.Helper`'s private `.olean`
+pk=work/split/split_module_pkgs
+hashes() {
+  sha256sum "$pk/dep/.lake/build/lib/lean/Dep/Helper.ir.sig"
+  find "$pk/.lake/build/ir" -name '*.c' | sort | xargs sha256sum
+}
+hashes > work/edit-before
+private0=$(sha256sum < "$pk/dep/.lake/build/lib/lean/Dep/Helper.olean.private")
+sigTime0=$(stat -c %Y "$pk/dep/.lake/build/lib/lean/Dep/Helper.ir.sig")
+sleep 1
+sed -i 's/^private theorem helperFact : helperD 0 = 1 := rfl$/private theorem helperFact : helperD 1 = 4 := rfl/' \
+  "$pk/dep/Dep/Helper.private.lean"
+grep -q '^private theorem helperFact : helperD 1 = 4 := rfl$' "$pk/dep/Dep/Helper.private.lean" ||
+  fail "control: the edit of helperFact did not apply"
+(cd "$pk" && LAKE_CACHE_DIR="$PWD/.lake-cache" SPLIT_MARKER="$PWD/b.marker" LEAN_ABORT_ON_PANIC=1 \
+  lake build Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Client.Values Client.InitRec Main) ||
+  fail "rebuilding after the edit of helperFact failed"
+[ "$(sha256sum < "$pk/dep/.lake/build/lib/lean/Dep/Helper.olean.private")" != "$private0" ] ||
+  fail "control: the edit of helperFact did not reach Dep.Helper's private .olean"
+[ "$(stat -c %Y "$pk/dep/.lake/build/lib/lean/Dep/Helper.ir.sig")" != "$sigTime0" ] ||
+  fail "control: leanir did not run again for Dep.Helper after the edit of helperFact"
+hashes > work/edit-after
+diff work/edit-before work/edit-after ||
+  fail "editing a private declaration that no exported code reaches changed Dep.Helper's .ir.sig or an importer's code"
+echo "== unused private edit: Dep.Helper's .ir.sig and $(($(wc -l < work/edit-after) - 1)) importer C files unchanged"
 # An empty comparison is no pass: every twin's module must have been compared
 for f in $(cd twins && find . -name '*.lean'); do
   m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"

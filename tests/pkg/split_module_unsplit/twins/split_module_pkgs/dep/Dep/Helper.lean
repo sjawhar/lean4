@@ -4,6 +4,8 @@ module
 
 @[noinline] private def helperD (n : Nat) : Nat := n * 3 + 1
 
+private theorem helperFact : helperD 0 = 1 := rfl
+
 @[noinline, export dep_helper_e] private def helperE (n : Nat) : Nat := n + 2
 
 @[extern "lean_nat_log2"] private opaque log2D : Nat → Nat

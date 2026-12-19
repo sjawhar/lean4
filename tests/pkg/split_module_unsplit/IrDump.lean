@@ -12,7 +12,12 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
 * `view-private`: the compiler data that an `import all` importer sees;
 * `view-leanir`: the compiler data that a plain importer's `leanir` sees;
 * `oracle`: the result of the compiler's LCNF checker, with type checking, over the module's exported
-  LCNF code in the environment that a plain importer's `leanir` imports (`oracle`);
+  LCNF code, and of resolving every constant that code names, in the environment that a plain
+  importer's `leanir` imports (`oracle`);
+* `synth-jump`: the same two checks of a synthetic declaration that names the private type `Two` of
+  `Dep.Helper` only in a jump's type argument (`synthJumpCheck`);
+* `sig-consts`, `olean-consts`: the private kernel constants of the `.ir.sig` or of the exported
+  `.olean` part, one `NAME KIND TYPEHASH` per line (`privateConsts`);
 * `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
   `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
 
@@ -256,20 +261,9 @@ def moduleOf (pfx : String) : IO (Name × List System.FilePath) := do
     |>.filterM (·.pathExists)
   return (modName, sp)
 
-/--
-Checks every exported LCNF declaration with code of the module whose build outputs are `pfx` with the
-compiler's LCNF checker and its type checking (`Decl.check`, `compiler.checkTypes`), in the
-environment that a plain importer's `leanir` imports: the `.ir.sig` that `leanir` wrote, else the
-`.olean`. The checker looks up the constants that the code applies, matches on and names in its
-types, so one that the importer lacks fails the check. Writes `checked N` and one
-`fail PHASE NAME: MESSAGE` per declaration that fails. A non-module file has no IR files and no such
-importer: nothing is checked.
--/
-unsafe def oracle (pfx out : String) : IO Bool := do
-  let h ← IO.FS.Handle.mk out .write
-  unless ← (pfx ++ ".ir.sig" : System.FilePath).pathExists do
-    h.putStrLn "checked 0"
-    return true
+/-- The environment that a plain importer's `leanir` imports for the module whose build outputs are
+`pfx`: the `.ir.sig` that `leanir` wrote, else the `.olean`. -/
+unsafe def importForLeanIR (pfx : String) : IO (Name × Environment) := do
   let (modName, sp) ← moduleOf pfx
   initSearchPath (← findSysroot) sp
   let imports := #[{ module := modName : Import }]
@@ -277,23 +271,143 @@ unsafe def oracle (pfx out : String) : IO Bool := do
     let (_, s) ← importModulesCore (globalLevel := .exported) (loadIRSig := true) imports |>.run
     finalizeImport (leakEnv := true) (loadExts := false) (level := .exported) (loadIRSig := true) s
       imports {}
+  return (modName, env)
+
+/--
+The constants that the LCNF declaration `d` names anywhere: in its type and its parameters' types,
+and in its code, which LCNF's own conversion to an expression (`Code.toExpr`) renders with every type,
+value and argument, those of jumps included, read by a generic expression walk (`Expr.forEach`:
+constants and projections' structures), plus the inductive types and result types of its `cases`,
+which that conversion leaves out, read with LCNF's generic code visitor (`Code.forM`). Neither is
+`leanir`'s own scan (`lcnfDeclConsts`), whose omissions this check is to catch. The markers of the
+conversion (`cases`) are left out.
+-/
+def namedConsts (d : LCNF.Decl .pure) : IO (Array Name) := do
+  let mut exprs : Array Expr := #[d.type] ++ d.params.map (·.type)
+  if let .code c := d.value then
+    exprs := exprs.push c.toExpr
+    let go : StateM (Array Expr) Unit := c.forM fun
+      | .cases cs => modify (·.push (mkConst cs.typeName) |>.push cs.resultType)
+      | _ => pure ()
+    exprs := exprs ++ (go.run #[]).2
+  let acc ← IO.mkRef ({} : Std.HashSet Name)
+  for e in exprs do
+    e.forEach fun
+      | .const n _ => acc.modify (·.insert n)
+      | .proj s _ _ => acc.modify (·.insert s)
+      | _ => pure ()
+  return ((← acc.get).erase `cases).toArray.qsort Name.lt
+
+/-- Whether `env` knows `n` in a form the compiler resolves: a kernel constant, an LCNF declaration of
+either pure phase, or an impure signature. -/
+def resolves (env : Environment) (n : Name) : Bool :=
+  env.contains n || (LCNF.getDeclCore? env LCNF.baseExt n).isSome ||
+    (LCNF.getDeclCore? env LCNF.monoExt n).isSome || (LCNF.getSigCore? env LCNF.impureSigExt n).isSome
+
+/-- Runs the LCNF checker, with type checking, on `d` in `env` at `phase`: `none`, or the message. -/
+unsafe def checkDecl (env : Environment) (phase : LCNF.Phase) (d : LCNF.CompilerM (LCNF.Decl .pure)) :
+    IO (Option String) := do
+  let opts := LCNF.compiler.checkTypes.set {} true
+  let check : LCNF.CompilerM Unit := do
+    let d ← (← d).internalize
+    d.check
+  try
+    Core.CoreM.toIO' (LCNF.CompilerM.run check (phase := phase))
+      { fileName := "", fileMap := default, options := opts } { env }
+    return none
+  catch e =>
+    return some ((toString e).replace "\n" " ")
+
+/--
+Checks every exported LCNF declaration of the module whose build outputs are `pfx`, in the environment
+that a plain importer's `leanir` imports (`importForLeanIR`), two ways:
+
+* with the compiler's LCNF checker and its type checking (`Decl.check`, `compiler.checkTypes`), which
+  looks up the constants that the code applies, matches on and names in its types, so one that the
+  importer lacks fails the check; it stops at a declaration's first failure. Writes `checked N` and
+  one `fail PHASE NAME: MESSAGE` per declaration with code that fails;
+* by resolving every constant the declaration names (`namedConsts`, `resolves`), which does not stop
+  at a failure. Writes `named N` and one `unresolved PHASE DECL NAME` per constant that `env` does not
+  know.
+
+A non-module file has no IR files and no such importer: nothing is checked.
+-/
+unsafe def oracle (pfx out : String) : IO Bool := do
+  let h ← IO.FS.Handle.mk out .write
+  unless ← (pfx ++ ".ir.sig" : System.FilePath).pathExists do
+    h.putStrLn "checked 0"
+    h.putStrLn "named 0"
+    return true
+  let (modName, env) ← importForLeanIR pfx
   let some modIdx := env.getModuleIdx? modName
     | IO.eprintln s!"module {modName} is not imported"; return false
-  let opts := LCNF.compiler.checkTypes.set {} true
   let mut checked := 0
+  let mut named := 0
   for (phase, ext, label) in [(LCNF.Phase.base, LCNF.baseExt, "base"), (LCNF.Phase.mono, LCNF.monoExt, "mono")] do
     for d in ext.getModuleEntries env modIdx do
+      for n in ← namedConsts d do
+        named := named + 1
+        unless resolves env n do
+          h.putStrLn s!"unresolved {label} {d.name} {n}"
       unless d.value matches .code _ do continue
       checked := checked + 1
-      let check : LCNF.CompilerM Unit := do
-        let d ← d.internalize
-        d.check
-      try
-        Core.CoreM.toIO' (LCNF.CompilerM.run check (phase := phase))
-          { fileName := "", fileMap := default, options := opts } { env }
-      catch e =>
-        h.putStrLn s!"fail {label} {d.name}: {(toString e).replace "\n" " "}"
+      if let some msg ← checkDecl env phase (pure d) then
+        h.putStrLn s!"fail {label} {d.name}: {msg}"
   h.putStrLn s!"checked {checked}"
+  h.putStrLn s!"named {named}"
+  return true
+
+/--
+A synthetic LCNF declaration `synthJump (n : Nat) : Nat` whose only mention of `privT` is a type
+argument of a jump: `jp k (α : Type) (x : Nat) : Nat := return x; jmp k [privT, n]`.
+-/
+def synthJump (privT : Name) : LCNF.CompilerM (LCNF.Decl .pure) := do
+  let nat := mkConst ``Nat
+  let n : LCNF.Param .pure ← LCNF.mkParam `n nat false
+  let a : LCNF.Param .pure ← LCNF.mkParam `α (.sort 1) false
+  let x : LCNF.Param .pure ← LCNF.mkParam `x nat false
+  let jpType := Expr.forallE `α (.sort 1) (.forallE `x nat nat .default) .default
+  let jp ← LCNF.mkFunDecl `k jpType #[a, x] (.return x.fvarId)
+  return {
+    name := `synthJump, levelParams := [], type := .forallE `n nat nat .default, params := #[n]
+    value := .code (.jp jp (.jmp jp.fvarId #[.type (mkConst privT), .fvar n.fvarId]))
+    inlineAttr? := none }
+
+/-- The checker and the resolution of `oracle` on `synthJump` naming the private inductive type `Two`
+of `Dep.Helper`, in the environment a plain importer's `leanir` imports for the build outputs `pfx`.
+Writes `checker ok` or `checker fail: MESSAGE`, and one `unresolved NAME` per constant `env` does not
+know. -/
+unsafe def synthJumpCheck (pfx out : String) : IO Bool := do
+  let h ← IO.FS.Handle.mk out .write
+  let (_, env) ← importForLeanIR pfx
+  let privT := mkPrivateNameCore `Dep.Helper `Two
+  match ← checkDecl env .base (synthJump privT) with
+  | none => h.putStrLn "checker ok"
+  | some msg => h.putStrLn s!"checker fail: {msg}"
+  let d ← Core.CoreM.toIO' (LCNF.CompilerM.run (synthJump privT))
+    { fileName := "", fileMap := default } { env }
+  for n in ← namedConsts d do
+    unless resolves env n do
+      h.putStrLn s!"unresolved {n}"
+  return true
+
+/-- The kind of a kernel constant. -/
+def kindOf : ConstantInfo → String
+  | .axiomInfo .. => "axiom" | .defnInfo .. => "def" | .thmInfo .. => "theorem"
+  | .opaqueInfo .. => "opaque" | .quotInfo .. => "quot" | .inductInfo .. => "inductive"
+  | .ctorInfo .. => "ctor" | .recInfo .. => "rec"
+
+/-- The private kernel constants of the part `pick` of the files `parts`, one `NAME KIND TYPEHASH`
+per line, sorted. -/
+unsafe def privateConsts (parts : Array System.FilePath) (pick : Nat) (out : String) : IO Bool := do
+  let h ← IO.FS.Handle.mk out .write
+  unless ← parts.allM (·.pathExists) do return true
+  let data ← readModuleDataParts parts
+  let some (part, _) := data[pick]? | return false
+  let lines := part.constants.filter (isPrivateName ·.name) |>.map fun c =>
+    s!"{c.name} {kindOf c} {c.type.hash}"
+  for l in lines.qsort (· < ·) do
+    h.putStrLn l
   return true
 
 /-- Writes to `dst` (`.ir.sig` and `.ir`) the IR files of the module whose build outputs are `pfx`,
@@ -321,6 +435,9 @@ unsafe def mainUnsafe (args : List String) : IO UInt32 := do
     let done ← match line.splitOn " " with
       | ["plant-drop", pfx, name, dst] => plantDrop pfx name dst
       | ["oracle", pfx, out] => oracle pfx out
+      | ["synth-jump", pfx, out] => synthJumpCheck pfx out
+      | ["sig-consts", pfx, out] => privateConsts #[pfx ++ ".ir.sig"] 0 out
+      | ["olean-consts", pfx, out] => privateConsts #[pfx ++ ".olean"] 0 out
       | [kind, pfx, out] => dumpOne env kind pfx out
       | _ => pure true
     unless done do
