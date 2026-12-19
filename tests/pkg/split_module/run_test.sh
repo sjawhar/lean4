@@ -67,6 +67,13 @@ test -s .lake/build/ir/SplitMod/EvalImporter.c
 # An `#eval` reports its messages in the same order in a split module with declarations left to
 # `leanir`, in a module that postpones its code generation itself, and in one that does not
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.EvalOrder PostponeEval.EvalOrder SplitMod.EvalOrderPlain
+# `leanir` compiles a declaration with the options at the declaration, which override the library's:
+# `declOptG` has no extracted closed term
+LEAN_ABORT_ON_PANIC=1 lake build PostponeEval.DeclOptions
+test -s .lake/build/ir/PostponeEval/DeclOptions.c
+if grep -q 'declOptG.*closed' .lake/build/ir/PostponeEval/DeclOptions.c; then
+  fail "Expected no extracted closed term in declOptG"
+fi
 # Negative control: evaluating a deferred definition of a split module, whose code is generated after
 # the private file, fails with an error naming the declaration and its module, not with broken code
 capture_fail lake build Errors.EvalDeferred
