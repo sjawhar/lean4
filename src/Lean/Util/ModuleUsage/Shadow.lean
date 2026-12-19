@@ -252,9 +252,12 @@ where the closure first imports it from the workspace, its own imports, which th
 sides see the same workspace modules in the same order as the full load order, as no toolchain module imports one.
 -/
 def leafOrder (roots : Array Name) (importsOf : Name → Array Name) : Array Name := Id.run do
+  -- `Init` itself is left out: Lean lists it among a module's imports even when the header leaves it implicit, and Lake
+  -- does not; every module not marked `prelude` imports it, before anything else
+  let importsOf (m : Name) : Array Name := (importsOf m).filter (· != `Init)
   let mut entered : Std.HashSet Name := {}
   let mut out : Array Name := #[]
-  for r in roots do
+  for r in roots.filter (· != `Init) do
     if entered.contains r then continue
     entered := entered.insert r
     -- each entry: a module, its imports, and how many of them the walk has entered

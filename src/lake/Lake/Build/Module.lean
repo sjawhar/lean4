@@ -2932,10 +2932,19 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     let arts := (← hashes.arts.get).toArray.map (·.1)
     unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
   -- Under `LAKE_USAGE_CUTOFF_SHADOW_LOG`, every check of the decision, after the lines above, which list what the
-  -- verdict alone read
-  if let some log := (← getLakeEnv).usageCutoffShadowLog? then
-    mod.logUsageShadow log verdict presetup setup.importArts hashes
-  unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
+  -- verdict alone read; and for a compile that a precise rule would have skipped, its outputs before and after
+  let snap? ← match (← getLakeEnv).usageCutoffShadowLog? with
+    | some log => (·.map (log, ·)) <$> mod.logUsageShadow log verdict presetup setup.importArts hashes
+    | none => pure none
+  unless verdict matches .upToDate do
+    let some (log, snap) := snap? | return ← lookupOrBuild (verdict, setup)
+    try
+      let arts ← lookupOrBuild (verdict, setup)
+      mod.checkShadowSnapshot log snap (.ok ())
+      return arts
+    catch e =>
+      mod.checkShadowSnapshot log snap (.error "the compile failed")
+      throw e
   let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
       cacheWith?
     | lookupOrBuild (.compile "its outputs are not what its trace describes", setup)

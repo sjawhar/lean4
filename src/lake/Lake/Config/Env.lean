@@ -9,6 +9,7 @@ prelude
 public import Lake.Config.Cache
 public import Lake.Config.InstallPath
 import Init.System.Platform
+import Init.Data.String.Legacy  -- `String.splitOn`
 
 open System
 open Lean hiding SearchPath
@@ -113,6 +114,13 @@ public structure Env where
   would keep, beside the decisions the build makes, which it does not change.
   -/
   usageCutoffShadowLog? : Option FilePath := none
+  /--
+  The modules whose shadow verdicts are forced to keep (i.e., `LAKE_USAGE_CUTOFF_SHADOW_FORCE`, names separated by
+  spaces or commas), so that the shadow log's comparison of a kept module's outputs with a fresh compile's runs on them:
+  for tests that the comparison reports a module whose compile changes its outputs. Has no effect without
+  `usageCutoffShadowLog?`.
+  -/
+  usageCutoffShadowForce : Array Name := #[]
   /-- Whether the system cache has been disabled (`LAKE_CACHE_DIR` is set but empty). -/
   noSystemCache : Bool := false
   /--
@@ -330,6 +338,9 @@ public def compute
     logUsageCutoffRecords := ((← IO.getEnv "LAKE_USAGE_CUTOFF_TRACE").bind envToBool?).getD false
     usageCutoffShadowLog? :=
       (← IO.getEnv "LAKE_USAGE_CUTOFF_SHADOW_LOG").filter (!·.trimAscii.isEmpty) |>.map FilePath.mk
+    usageCutoffShadowForce :=
+      (((← IO.getEnv "LAKE_USAGE_CUTOFF_SHADOW_FORCE").getD "").splitOn ",").flatMap (·.splitOn " ")
+        |>.filter (· != "") |>.map String.toName |>.toArray
     lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
     cacheKey? := (← IO.getEnv "LAKE_CACHE_KEY").map (·.trimAscii.copy)
     cacheArtifactEndpoint? := (← IO.getEnv "LAKE_CACHE_ARTIFACT_ENDPOINT").map normalizeUrl

@@ -10,6 +10,7 @@ public import Lake.Build.Infos
 public import Lean.Util.ModuleUsage.Basic
 public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
+import Lean.Util.ModuleUsage.Shadow
 import Lake.Config.Monad
 import Lake.Build.UsagePack
 
@@ -2151,6 +2152,8 @@ public inductive UsageCheck
   | foundAll
   /-- Every extension state it read over its closure is unchanged (`readStates`). -/
   | states
+  /-- The specialization cache's state, which its replay reads whole (`readStates` of `specCacheExt`), is unchanged. -/
+  | specState
   /-- Every namespace of an extension it read over its closure is unchanged (`readScopes`). -/
   | scopes
   /-- The instances of every class it read are unchanged (`readInstances`). -/
@@ -2184,6 +2187,7 @@ public def UsageCheck.name : UsageCheck → String
   | .closureRecords => "closureRecords"
   | .foundAll => "foundAll"
   | .states => "states"
+  | .specState => "specState"
   | .scopes => "scopes"
   | .instances => "instances"
   | .used => "used"
@@ -2393,7 +2397,11 @@ def Module.usageChecks (mod : Module) (presetup : ModulePreSetup)
     for (ext, recorded) in usage.readStates do
       let now := digest (stateRows.getD ext #[])
       unless now.vouchedEq recorded do
-        failed := failed.push ⟨.states, s!"the {ext} entries of its closure changed"⟩
+        -- the specialization cache's whole-state read, which its replay records, is told apart for the shadow rules
+        let check : UsageCheck := match ext with
+          | .str _ "specCacheExt" => .specState
+          | _ => .states
+        failed := failed.push ⟨check, s!"the {ext} entries of its closure changed"⟩
         unless all do return {failures := failed}
     let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
       usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
@@ -2483,24 +2491,46 @@ builtin_initialize shadowProviders : Std.Mutex (Std.HashMap Name (Option ModuleU
 /-- Each workspace module's direct imports in header order (`shadowImportsOf`), read once per build. -/
 builtin_initialize shadowImports : Std.Mutex (Std.HashMap Name (Array Name)) ← Std.Mutex.new {}
 
-/-- The shadow record of the closure module `m`, bound to the `.usage` its current key names, or `none`. -/
-def shadowProvider? (m : Name) : JobM (Option ModuleUsage.Shadow.Record) := do
-  if let some r := (← shadowProviders.atomically get)[m]? then return r
+/-- The shadow record of the closure module `m`, bound to the `.usage` its importers read (`readImportSidecarsStamped`):
+a module-system file's own `.usage`, pinned by the closure's `modsysHash`, and any other module's `.usage` that its
+current key names. `none` if there is no such record. -/
+def shadowProvider? (importArts : NameMap ImportArtifacts) (m : Name) : JobM (Option ModuleUsage.Shadow.Record) := do
+  if let some r := (← shadowProviders.atomically (m := BaseIO) get)[m]? then return r
   let some mod ← findModule? m | return none
-  let r ← match ← readUsageSidecar UsekeySidecar usekeyVersion mod.usekeyFile with
-    | some key => readShadow? (mod.usageFile.withExtension "shadow") key.usage
-    | none => pure none
-  shadowProviders.atomically (modify (·.insert m r))
+  let shadow := mod.usageFile.withExtension "shadow"
+  let r ← if (importArts.find? m).any (·.oleanServer?.isSome) then
+      match ← readSidecarBytes? mod.usageFile none with
+      | some (_, digest, _) => readShadow? shadow digest
+      | none => pure none
+    else
+      match ← readUsageSidecar UsekeySidecar usekeyVersion mod.usekeyFile with
+      | some key => readShadow? shadow key.usage
+      | none => pure none
+  shadowProviders.atomically (m := BaseIO) (modify (·.insert m r))
   return r
 
 /-- The direct imports of the workspace module `m`, in header order. -/
 def shadowImportsOf (m : Name) : JobM (Array Name) := do
-  if let some ms := (← shadowImports.atomically get)[m]? then return ms
+  if let some ms := (← shadowImports.atomically (m := BaseIO) get)[m]? then return ms
   let some mod ← findModule? m | return #[]
   let snap ← getBuildStoreSnapshot
   let ms := (← (← fetchFrom snap mod.input).await).imports.map (·.module)
-  shadowImports.atomically (modify (·.insert m ms))
+  shadowImports.atomically (m := BaseIO) (modify (·.insert m ms))
   return ms
+
+/-- The closure's order as the writer computes it (`Shadow.leafOrder` in `ModuleUsage.writeShadow`), with the modules
+that carry usage digests: such a module (a current usage record, `importUsage?`) with its imports, any other module (the
+toolchain's, or a package's built without usage records, whose `.olean` carries no digests) a leaf. -/
+def shadowClosureOrder (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) :
+    JobM (Array Name × NameSet) := do
+  let mut importsMap : Std.HashMap Name (Array Name) := {}
+  let mut digested : NameSet := {}
+  for (m, _) in importArts do
+    if (← importUsage? hashes importArts m).isSome then
+      digested := digested.insert m
+      importsMap := importsMap.insert m (← shadowImportsOf m)
+  let order := ModuleUsage.Shadow.leafOrder (presetup.directImports.map (·.module)) fun m => importsMap.getD m #[]
+  return (order, digested)
 
 /--
 The first check that the precise closure rule (B1) fails for `mod`, whose own shadow record is `own` and `.usage`
@@ -2523,11 +2553,7 @@ The first check that the precise closure rule (B1) fails for `mod`, whose own sh
 -/
 def Module.shadowClosureFailure? (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (hashes : ContentHashes) (usage : UsageSidecar) (own : ModuleUsage.Shadow.Record) : JobM (Option String) := do
-  -- the closure's order, each workspace module with its imports and each other module a leaf
-  let mut importsMap : Std.HashMap Name (Array Name) := {}
-  for (m, _) in importArts do
-    importsMap := importsMap.insert m (← shadowImportsOf m)
-  let order := ModuleUsage.Shadow.leafOrder (presetup.directImports.map (·.module)) fun m => importsMap.getD m #[]
+  let (order, withDigests) ← shadowClosureOrder presetup importArts hashes
   if own.moduleList || usage.foundAll.isSome || usage.resolvedAll then
     unless ModuleUsage.Shadow.orderDigest order == own.fullOrder do
       return some "it read the module list, every imported declaration or the resolver's map, and the order changed"
@@ -2548,7 +2574,7 @@ def Module.shadowClosureFailure? (mod : Module) (presetup : ModulePreSetup) (imp
     if !added && digested.find? m == some imp.providesDigest then continue
     if usage.resolvedAll then return some "it read the resolver's whole map, and a module of its closure changed"
     if added then
-      match ← shadowProvider? m with
+      match ← shadowProvider? importArts m with
       | none => return some s!"{m}, newly in its closure, has no bound shadow record"
       | some p => if p.hasInit then return some s!"{m}, newly in its closure, has [init] entries"
     if table?.isNone then table? ← readResolvedSidecar usage mod.resolvedFile
@@ -2579,7 +2605,7 @@ def Module.shadowClosureFailure? (mod : Module) (presetup : ModulePreSetup) (imp
     unless imp.moduleDigest == d do return some s!"{m}, whose initializers run when it is imported, changed"
   for (m, _) in changed do
     unless own.initMods.any (·.1 == m) do
-      if let some p ← shadowProvider? m then
+      if let some p ← shadowProvider? importArts m then
         if p.hasInit then return some s!"{m}, changed, now has [init] entries"
       else return some s!"{m}, changed, has no bound shadow record"
   unless changed.isEmpty do
@@ -2594,10 +2620,11 @@ def Module.shadowClosureFailure? (mod : Module) (presetup : ModulePreSetup) (imp
   let mut tableRows : Array (Name × ModuleUsage.Digest) := #[]
   let mut specModules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
   for m in order do
-    unless importArts.contains m do
+    -- a module without usage digests stands in the order as itself, as a toolchain module does
+    unless withDigests.contains m do
       inOrder := inOrder.push m
       continue
-    let some p ← shadowProvider? m | return some s!"{m}, of its closure, has no bound shadow record"
+    let some p ← shadowProvider? importArts m | return some s!"{m}, of its closure, has no bound shadow record"
     let some (_, imp) ← importUsage? hashes importArts m | return some s!"{m}, of its closure, has no usage record"
     unless p.tableEmpty do tableRows := tableRows.push (m, p.table)
     if orderWs.contains m || !p.tableEmpty ||
@@ -2620,15 +2647,12 @@ The first check that the precise instance rule (B2) fails for `mod`, or `none`: 
 (`Shadow.reachableDigest` over the closure modules' own entries, `instEntries`); a class with a query that could not be
 recorded (`instWholes`), or with none recorded, keeps the per-class check, which `perClassFailed` gives.
 -/
-def Module.shadowInstanceFailure? (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
+def shadowInstanceFailure? (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes)
     (usage : UsageSidecar) (own : ModuleUsage.Shadow.Record) (perClassFailed : Name → Bool) :
     JobM (Option String) := do
   let wholes : NameSet := own.instWholes.foldl (·.insert ·) {}
   let queried : NameSet := own.instQueries.foldl (fun s (c, _, _) => s.insert c) {}
-  let mut importsMap : Std.HashMap Name (Array Name) := {}
-  for (m, _) in importArts do
-    importsMap := importsMap.insert m (← shadowImportsOf m)
-  let order := ModuleUsage.Shadow.leafOrder (presetup.directImports.map (·.module)) fun m => importsMap.getD m #[]
+  let (order, withDigests) ← shadowClosureOrder presetup importArts hashes
   for (cls, _) in usage.readInstances do
     if wholes.contains cls || !queried.contains cls then
       if perClassFailed cls then return some s!"the instances of {cls}, which it read whole, changed"
@@ -2636,8 +2660,8 @@ def Module.shadowInstanceFailure? (presetup : ModulePreSetup) (importArts : Name
     -- the closure's entries of the class, module by module in import order
     let mut modules : Array (Name × Array (Array Lean.Meta.DiscrTree.Key × ModuleUsage.Digest)) := #[]
     for m in order do
-      unless importArts.contains m do continue
-      let some p ← shadowProvider? m | return some s!"{m}, of its closure, has no bound shadow record"
+      unless withDigests.contains m do continue
+      let some p ← shadowProvider? importArts m | return some s!"{m}, of its closure, has no bound shadow record"
       let es := p.instEntries.filterMap fun (c, ks, d) => if c == cls then some (ks, d) else none
       unless es.isEmpty do modules := modules.push (m, es)
     for (c, q, d) in own.instQueries do
@@ -2655,19 +2679,36 @@ structure ShadowVerdict where
 def ShadowVerdict.toJson (v : ShadowVerdict) : Json :=
   Json.mkObj [("keep", Lean.toJson v.keep), ("why", Lean.toJson v.why)]
 
+/-- The decisions of the precise rules on one module (`Module.shadowVerdicts`). -/
+structure ShadowVerdicts where
+  /-- The closure rule (B1). -/
+  b1 : ShadowVerdict
+  /-- B1 with the instance rule (B2). -/
+  b1b2 : ShadowVerdict
+  /-- B1 with a per-key rule for the specialization cache: the whole-state read of `specCacheExt` that its replay
+  records is replaced by the keys the compile looked up, whose providers B1 compares in import order. -/
+  b1spec : ShadowVerdict
+
+/-- Whether `f` is a failure of the whole-state read of the specialization cache (`specCacheExt`). -/
+def UsageFailure.specState (f : UsageFailure) : Bool :=
+  f.check == .specState
+
 /--
-The decisions of the precise closure rule (B1) and of it with the precise instance rule (B1+B2) on `mod`, whose checks
-found `checks` (`Module.usageChecks` with `all`): each keeps the module if every failing check is one it replaces
-(`b1Replaced`, and for B2 also `instances`) and its own checks pass on the module's bound shadow record
-(`Module.shadowClosureFailure?`, `Module.shadowInstanceFailure?`). A record that is missing, unbound or incomplete keeps
-nothing.
+The decisions of the precise rules on `mod`, whose checks found `checks` (`Module.usageChecks` with `all`): the closure
+rule (B1), it with the instance rule (B1+B2), and it with a per-key specialization-cache rule (B1+spec). Each keeps the
+module if every failing check is one it replaces (`b1Replaced`; for B2 also `instances`; for the spec rule also the
+whole-state read of `specCacheExt`, `UsageFailure.specState`) and its own checks pass on the module's bound shadow
+record (`Module.shadowClosureFailure?`, which compares the providers of each looked-up specialization key in import
+order, and `shadowInstanceFailure?`). A record that is missing, unbound or incomplete keeps nothing.
 -/
 def Module.shadowVerdicts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
-    (hashes : ContentHashes) (checks : UsageChecks) : JobM (ShadowVerdict × ShadowVerdict) := do
-  let no (why : String) : ShadowVerdict × ShadowVerdict := (⟨false, why⟩, ⟨false, why⟩)
+    (hashes : ContentHashes) (checks : UsageChecks) : JobM ShadowVerdicts := do
+  let no (why : String) : ShadowVerdicts := ⟨⟨false, why⟩, ⟨false, why⟩, ⟨false, why⟩⟩
+  let first (fs : Array UsageFailure) : ShadowVerdict :=
+    if let some f := fs[0]? then ⟨false, s!"{f.check.name}: {f.reason}"⟩ else ⟨true, ""⟩
   unless checks.complete do return no "a check that the others depend on failed"
   let others := checks.failures.filter fun f => !b1Replaced.contains f.check
-  let outside := others.filter (·.check != .instances)
+  let outside := others.filter fun f => f.check != .instances && !f.specState
   if let some f := outside[0]? then return no s!"{f.check.name}: {f.reason}"
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion mod.usekeyFile | return no "it has no usage key"
   let some (usage, _) ← readOwnUsage mod.usageFile (expected? := key.usage) | return no "its usage record is missing"
@@ -2675,31 +2716,105 @@ def Module.shadowVerdicts (mod : Module) (presetup : ModulePreSetup) (importArts
     | return no "it has no shadow record bound to its usage record"
   unless own.complete do return no "its shadow record is incomplete"
   if let some why ← mod.shadowClosureFailure? presetup importArts hashes usage own then return no why
-  let b1 : ShadowVerdict :=
-    if let some f := others[0]? then ⟨false, s!"{f.check.name}: {f.reason}"⟩ else ⟨true, ""⟩
   let perClassFailed (cls : Name) : Bool :=
     others.any fun f => f.check == .instances && f.reason == s!"the instances of {cls} in its closure changed"
-  let b2 : ShadowVerdict := match ← mod.shadowInstanceFailure? presetup importArts usage own perClassFailed with
-    | some why => ⟨false, why⟩
-    | none => ⟨true, ""⟩
-  return (b1, b2)
+  let b1b2 : ShadowVerdict ← do
+    let v := first (others.filter (·.check != .instances))
+    if !v.keep then pure v else
+    match ← shadowInstanceFailure? presetup importArts hashes usage own perClassFailed with
+    | some why => pure ⟨false, why⟩
+    | none => pure ⟨true, ""⟩
+  return ⟨first others, b1b2, first (others.filter (!·.specState))⟩
 
 /-- Serializes the appends to the shadow log (`Module.logUsageShadow`): modules are decided in parallel jobs, and a
 line written in several pieces could interleave with another. -/
 builtin_initialize shadowLogLock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- The outputs of a module that a precise rule would have kept, copied before its compile (`dir`, each output by the
+name `Module.shadowOutputs` gives it, `kept` the ones that existed), with the rules that would have kept it and whether
+it was forced (`LAKE_USAGE_CUTOFF_SHADOW_FORCE`). -/
+public structure ShadowSnapshot where
+  dir : FilePath
+  kept : Array String
+  rules : Array String
+  forced : Bool
+
+/-- Appends `line` to the shadow log `log`, under `shadowLogLock`; a line that cannot be written is a warning. -/
+def appendShadowLine (log : FilePath) (line : Json) : JobM Unit := do
+  let r ← (shadowLogLock.atomically (m := IO) do
+    IO.FS.withFile log .append fun h => h.putStrLn line.compress).toBaseIO
+  if let .error e := r then logWarning s!"usage cutoff: could not append to the shadow log {log}: {e}"
+
+/-- The outputs a kept module keeps, which the shadow log compares with a compile's (`Module.checkShadowSnapshot`):
+each an output file of the module that exists, by the name the snapshot gives it. -/
+def Module.shadowOutputs (mod : Module) : Array (String × FilePath) :=
+  #[("olean", mod.oleanFile), ("olean.server", mod.oleanServerFile), ("olean.private", mod.oleanPrivateFile),
+    ("ilean", mod.ileanFile), ("ir.sig", mod.irSigFile), ("ir", mod.irFile), ("c", mod.cFile), ("bc", mod.bcFile)]
+
+/--
+Copies the module's outputs (`Module.shadowOutputs`) that exist to `<log>.oracle/<module>/`, before the compile that
+rules `rules` would have skipped, and returns what `Module.checkShadowSnapshot` compares after it; `none`, with a
+warning, if the copy fails. A copy, not a link: the compile replaces the files.
+-/
+def Module.snapshotShadowOutputs (mod : Module) (log : FilePath) (rules : Array String) (forced : Bool) :
+    JobM (Option ShadowSnapshot) := do
+  let dir := log.addExtension "oracle" / mod.name.toString
+  let copy : IO (Array String) := do
+    if ← dir.pathExists then IO.FS.removeDirAll dir
+    IO.FS.createDirAll dir
+    let mut kept := #[]
+    for (ext, file) in mod.shadowOutputs do
+      if ← file.pathExists then
+        IO.FS.writeBinFile (dir / ext) (← IO.FS.readBinFile file)
+        kept := kept.push ext
+    return kept
+  let r ← copy.toBaseIO
+  match r with
+  | .ok kept => return some {dir, kept, rules, forced}
+  | .error e =>
+    logWarning s!"usage cutoff: could not keep the outputs of {mod.name} for the shadow log: {e}"
+    return none
+
+/--
+After the compile of a module that rules `snap.rules` would have skipped, compares its outputs with the ones it had
+before (`snap`) and appends one line to the shadow log: the module, the rules, whether the module was forced, the
+compile's outcome (`ok`, or the error that ended it), each output that differs or exists on one side only (`diffs`),
+and `shadow_false_keep`: true if the compile failed or any output differs, which means the rules kept a module whose
+fresh compile gives something else. Removes the snapshot.
+-/
+public def Module.checkShadowSnapshot (mod : Module) (log : FilePath) (snap : ShadowSnapshot)
+    (outcome : Except String Unit) : JobM Unit := do
+  let mut diffs : Array String := #[]
+  for (ext, file) in mod.shadowOutputs do
+    let before := snap.kept.contains ext
+    let now ← file.pathExists
+    if before != now then
+      diffs := diffs.push ext
+    else if before then
+      let compare : IO Bool := do return (← IO.FS.readBinFile (snap.dir / ext)) == (← IO.FS.readBinFile file)
+      let same ← compare.toBaseIO
+      unless same matches .ok true do diffs := diffs.push ext
+  let falseKeep := (outcome matches .error _) || !diffs.isEmpty
+  appendShadowLine log <| Json.mkObj [("module", toJson mod.name.toString), ("oracle", toJson snap.rules),
+    ("forced", toJson snap.forced),
+    ("outcome", match outcome with | .ok _ => toJson "ok" | .error e => toJson e),
+    ("diffs", toJson diffs), ("shadow_false_keep", toJson falseKeep)]
+  discard <| (IO.FS.removeDirAll snap.dir).toBaseIO
 
 /--
 Appends to `log`, the shadow log (`LAKE_USAGE_CUTOFF_SHADOW_LOG`), one JSON line about the decision of `mod`, whose
 verdict on its own records is `verdict`: the module (`module`), the verdict (`real`: `upToDate` or `compile`) and its
 reason (`reason`, or null), every check that fails (`failures`: pairs of a check's name, `UsageCheck.name`, and its
 reason, from `Module.usageChecks` with `all`; none for `upToDate`, as every check then passed), whether every check
-ran (`complete`), and what the precise closure rule and it with the precise instance rule would decide (`b1`, `b1b2`:
-`keep` and, if not, the first check it fails; `Module.shadowVerdicts`). If the checks throw, the line holds the error
-(`error`) instead. It changes no state of the decision. A line that cannot be written is a warning, and the build goes
-on.
+ran (`complete`), and what the precise rules would decide (`b1`, `b1b2`, `b1spec`, `Module.shadowVerdicts`: each
+`keep` and, if not, the first check it fails; all keep for a module that
+`LAKE_USAGE_CUTOFF_SHADOW_FORCE` names). If the checks throw, the line holds the error (`error`) instead. It changes no
+state of the decision. For a compile verdict that a rule would keep, returns the module's outputs, copied
+(`Module.snapshotShadowOutputs`), which the caller compares after the compile (`Module.checkShadowSnapshot`).
 -/
 public def Module.logUsageShadow (mod : Module) (log : FilePath) (verdict : UsageVerdict)
-    (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) : JobM Unit := do
+    (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) :
+    JobM (Option ShadowSnapshot) := do
   let mut checks : Except String UsageChecks := .ok {}
   if verdict matches .compile _ then
     try
@@ -2717,7 +2832,8 @@ public def Module.logUsageShadow (mod : Module) (log : FilePath) (verdict : Usag
     | .ok c => [("complete", toJson c.complete),
         ("failures", toJson (c.failures.map fun f => #[f.check.name, f.reason]))]
     | .error msg => [("complete", toJson false), ("error", toJson msg)]
-  let mut verdicts : Except String (ShadowVerdict × ShadowVerdict) := .ok (⟨true, ""⟩, ⟨true, ""⟩)
+  let all (v : ShadowVerdict) : ShadowVerdicts := ⟨v, v, v⟩
+  let mut verdicts : Except String ShadowVerdicts := .ok (all ⟨true, ""⟩)
   if verdict matches .compile _ then
     match checks with
     | .error msg => verdicts := .error msg
@@ -2728,13 +2844,19 @@ public def Module.logUsageShadow (mod : Module) (log : FilePath) (verdict : Usag
       catch e =>
         let msgs ← takeLogFrom e
         verdicts := Except.error (msgs.entries.foldl (fun s entry => s!"{s} {entry.message}") "")
-  let fields := fields ++ match verdicts with
-    | .ok (b1, b1b2) => [("b1", b1.toJson), ("b1b2", b1b2.toJson)]
-    | .error msg => [("b1", ShadowVerdict.toJson ⟨false, msg⟩), ("b1b2", ShadowVerdict.toJson ⟨false, msg⟩)]
-  let line := (Json.mkObj fields).compress
-  let r ← (shadowLogLock.atomically (m := IO) do
-    IO.FS.withFile log .append fun h => h.putStrLn line).toBaseIO
-  if let .error e := r then logWarning s!"usage cutoff: could not append to the shadow log {log}: {e}"
+  let forced := (verdict matches .compile _) && (← getLakeEnv).usageCutoffShadowForce.contains mod.name
+  if forced then verdicts := .ok (all ⟨true, "forced"⟩)
+  let vs := match verdicts with
+    | .ok vs => vs
+    | .error msg => all ⟨false, msg⟩
+  let fields := fields ++ [("b1", vs.b1.toJson), ("b1b2", vs.b1b2.toJson), ("b1spec", vs.b1spec.toJson)]
+  appendShadowLine log (Json.mkObj fields)
+  -- a compile that some rule would have skipped: keep the outputs it would have kept, to compare with the compile's
+  unless verdict matches .compile _ do return none
+  let rules := #[("b1", vs.b1), ("b1b2", vs.b1b2), ("b1spec", vs.b1spec)].filterMap fun (n, v) =>
+    if v.keep then some n else none
+  if rules.isEmpty then return none
+  mod.snapshotShadowOutputs log rules forced
 
 /--
 What the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: `noskip`, the names of
