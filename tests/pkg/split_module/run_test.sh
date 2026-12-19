@@ -169,3 +169,17 @@ check_out_contains "Building Errors.PrivateFails"
 
 capture_fail lake build Errors.BinderName
 check_out_contains "binder \`m\` must be named \`n\` as in the public file"
+
+# A private file may not change what importers see of a public declaration, which they read from the
+# public file's `.olean` only: it may not add an attribute (global or scoped) to one.
+for case in "AttrInline inline inlineMe" "AttrCsimp csimp slow_eq" "AttrImplBy implemented_by spec" \
+    "AttrExtern extern logF" "AttrExport export exported" "AttrSimp simp pubThm" \
+    "AttrScoped simp ScopedNs.scopedThm"; do
+  set -- $case
+  capture_fail lake build "Errors.$1"
+  check_out_contains "attribute \`[$2]\` on the public declaration \`$3\`"
+done
+# It may add attributes to its own private declarations, and local attributes
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AttrPrivateOk
+grep -q 'attr_private_ok_helper(' .lake/build/ir/SplitMod/AttrPrivateOk.c
+grep -q 'lean_nat_log2(' .lake/build/ir/SplitMod/AttrPrivateOk.c
