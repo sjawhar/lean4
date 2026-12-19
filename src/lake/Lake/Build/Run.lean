@@ -624,10 +624,10 @@ which registers it as `buildLockHandle`), so if Lake is killed, the lock is held
 too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
 A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not inherit it. (Windows releases the lock with the process.)
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
-and each promotion to the build service.
+and each promotion to the build service; `lock := false` disables it for this call.
 -/
-public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
-  if (← isBuildLockDisabled) then
+public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true) : IO α := do
+  if !lock || (← isBuildLockDisabled) then
     return ← act
   let lockFile := ws.root.lakeDir / "build.lock"
   let h? ← try
@@ -695,10 +695,14 @@ public def Workspace.checkNoBuild
   writeStamps
   return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
 
-/-- Run a build function in the Workspace's context and await the result. -/
+/--
+Run a build function in the Workspace's context and await the result. With `buildLock := false` the build does not take
+the workspace's build lock (`withBuildLock`): for a caller that builds nothing (`noBuild`) and may run inside a build
+that holds the lock, such as `lake collect-axioms` in the compile of a module.
+-/
 public def Workspace.runBuild
-  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
-: IO α := ws.withBuildLock do
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {}) (buildLock := true)
+: IO α := ws.withBuildLock (lock := buildLock) do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?

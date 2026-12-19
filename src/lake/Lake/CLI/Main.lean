@@ -1192,8 +1192,10 @@ protected def collectAxioms : CliM PUnit := do
     let ws ← loadWorkspace loadConfig
     -- isModule: import private data as well
     let header : Lean.ModuleHeader := { imports := req.imports, isModule := false }
+    -- Lean runs this with `--no-build` from the compile of a module, under the build lock of the build compiling it,
+    -- which waits for that compile: a build that builds nothing does not take the lock.
     let setup ← ws.runBuild (setupServerModule leanFile (← resolvePath leanFile) header)
-      (mkBuildConfig opts)
+      (mkBuildConfig opts) (buildLock := !opts.noBuild)
     pure setup.importArts
   IO.println (toJson (← Lean.CollectAxioms.handleRequest req importArts)).compress
 
