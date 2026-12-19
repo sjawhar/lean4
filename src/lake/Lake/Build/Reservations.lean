@@ -819,8 +819,8 @@ public def lease (self : StoreReservations) (act : StoreReservations → BaseIO 
 @[inline] public def keyEdge (self : StoreReservations) (key : BuildKey) : StoreEdge :=
   .key key self.scope settledMark
 
-/-- Checks `source`'s new edge; callers hold the table's lock. `settle` ends the edge's pending mark. -/
-def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge) (settle : Bool) :
+/-- Checks `source`'s new edge and ends its pending mark; callers hold the table's lock. -/
+def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge) :
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
   let s ← get
   let cycle? ← self.install (← onTable (ReservationTable.checkFetchM
@@ -829,30 +829,24 @@ def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge)
     (fun j => joinLife s j) (fun id => self.token id) source.id edge.target))
   -- The request gets the error and no longer waits, so its edge stops counting in this step.
   if cycle?.isSome then source.dropEdge edge
-  else if settle then edge.mark.set 0
+  else edge.mark.set 0
   return cycle?
 
 /--
-Adds a fetch edge from `source` and checks it. While a join counts, the edge and its check form one
-locked step. Otherwise the edge is added without the lock and born pending, and the counter is read after
-the cons; a join raises the counter before its search, so the join's search or the edge's own check sees
-a closing edge. A fetch check skips other fetches' pending edges, since one that a join's search missed
-can close a cycle whose check has not run yet.
+Adds a fetch edge from `source` and checks it. The edge is added without the lock and born pending, and
+the counter is read after the cons; a join raises the counter before its search, so the join's search or
+the edge's own check sees a closing edge. A fetch check skips other fetches' pending edges, since one that
+a join's search missed can close a cycle whose check has not run yet.
 -/
 public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : IO.Ref UInt8 → StoreEdge) :
     BaseIO (Option (List BuildKey)) := do
-  if (← self.liveJoins.get) != 0 then
-    let edge := edge settledMark
-    return ← self.state.atomically do
-      source.edges.modify (edge :: ·)
-      self.checkEdge source edge (settle := false)
   let edge := edge (← IO.mkRef (1 : UInt8))
   source.edges.modify (edge :: ·)
-  -- Both accesses are exchanges, so this read stays ordered after the cons; a weaker read could let a
-  -- join's scan and this read both miss the edge.
+  -- Both accesses are exchanges, so this one read stays ordered after the cons; a weaker read could let
+  -- a join's scan and this read both miss the edge.
   if (← self.liveJoins.get) == 0 then
     if (← edge.mark.modifyGet fun m => (m, if m == 1 then 0 else m)) == 1 then return none
-  self.state.atomically (self.checkEdge source edge (settle := true))
+  self.state.atomically (self.checkEdge source edge)
 
 end StoreReservations
 end Lake
