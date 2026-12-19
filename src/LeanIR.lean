@@ -112,6 +112,80 @@ def closeConsts (byName : Std.HashMap Name ConstantInfo) (roots : Array Name) : 
         todo := todo.push m
   return done
 
+/-- The declarations that the impure code of `d` applies (`.fap`, `.pap`), including the values it
+reads, which are zero-argument applications. -/
+def impureRefs (d : Decl .impure) : Array Name :=
+  let go : StateM (Array Name) Unit := d.value.forCodeM fun c => c.forM fun c => do
+    if let .let decl _ := c then
+      match decl.value with
+      | .fap n .. | .pap n .. => modify (·.push n)
+      | _ => pure ()
+  (go.run #[]).2
+
+/--
+The declarations `names`, in compile order, in the order in which to emit them: by position in
+declaration order (`declSlotsExt`), but each after the declarations it applies, so that native
+initialization computes a value before the values that read it, as declaring each declaration before
+its use does without postponement. A declaration takes the earliest position of itself and of the
+declarations that apply it: what a value reads is placed just before it, rather than the value after
+it, which keeps the observable initializer actions in declaration order. On a cycle of applications
+(recursive functions), the first declaration left is placed.
+-/
+def declarationOrder (env : Environment) (names : Array Name) : Array Name := Id.run do
+  let (names, _) := names.foldl (init := (#[], ({} : NameSet))) fun (a, s) n =>
+    if s.contains n then (a, s) else (a.push n, s.insert n)
+  let n := names.size
+  let idx : Std.HashMap Name Nat := names.zipIdx.foldl (fun m (nm, i) => m.insert nm i) {}
+  let impure := impureExt.getState env
+  let deps : Array (Array Nat) := names.zipIdx.map fun (nm, i) =>
+    match impure.find? nm with
+    | some d =>
+      let js := (impureRefs d).filterMap fun r => (idx[r]?).filter (· != i)
+      (js.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (a, s) j =>
+        if s.contains j then (a, s) else (a.push j, s.insert j)).1
+    | none => #[]
+  let slot : Array Nat := names.map fun nm => (getDeclSlot? env nm).getD 0
+  -- the earliest position of a declaration and of those that apply it, transitively
+  let mut key := slot
+  let mut changed := true
+  while changed do
+    changed := false
+    for i in [0:n] do
+      for j in deps[i]! do
+        if key[i]! < key[j]! then
+          key := key.set! j key[i]!
+          changed := true
+  let pos := key
+  let mut users : Array (Array Nat) := Array.replicate n #[]
+  let mut pending : Array Nat := Array.replicate n 0
+  for i in [0:n] do
+    for j in deps[i]! do
+      users := users.modify j (·.push i)
+      pending := pending.modify i (· + 1)
+  let before (a b : Nat) : Bool :=
+    pos[a]! < pos[b]! || pos[a]! == pos[b]! && (slot[a]! < slot[b]! || slot[a]! == slot[b]! && a < b)
+  let mut done := Array.replicate n false
+  let mut out : Array Name := #[]
+  for _ in [0:n] do
+    -- the ready declaration that comes first, else, on a cycle, the first one left
+    let mut best? : Option Nat := none
+    let mut bestReady := false
+    for i in [0:n] do
+      if done[i]! then continue
+      let ready := pending[i]! == 0
+      let better := match best? with
+        | none => true
+        | some b => ready && !bestReady || ready == bestReady && before i b
+      if better then
+        best? := some i
+        bestReady := ready
+    let some b := best? | break
+    done := done.set! b true
+    out := out.push names[b]!
+    for u in users[b]! do
+      pending := pending.modify u (· - 1)
+  return out
+
 /--
 Leaner alternative to `.ir` for non-`import all` compilation, exported as `writeModule` exports the
 `.olean` of an unsplit module, with the extension entries computed from the environment as it is and
@@ -329,12 +403,12 @@ public def main (args : List String) : IO UInt32 := do
     return 1
 
   -- Emit the code in declaration order (`declSlotsExt`), as a module that does not postpone its code
-  -- generation compiles each declaration at its declaration: the code compiled during elaboration
-  -- was restored first, and `leanir` compiled the rest after it
-  let slotOf (n : Name) := (getDeclSlot? env n).getD 0
-  let ordered := order.reverse.toArray.zipIdx.qsort fun (a, i) (b, j) =>
-    slotOf a < slotOf b || slotOf a == slotOf b && i < j
-  env := declOrderExt.modifyState env fun (_, set) => (ordered.foldl (fun l (n, _) => n :: l) [], set)
+  -- generation compiles each declaration at its declaration (the code compiled during elaboration was
+  -- restored first, and `leanir` compiled the rest after it), but each after the declarations it
+  -- reads: a deferred declaration reserved its slot at its public declaration, before the private
+  -- declarations its supply reads, whose values native initialization must compute first
+  env := declOrderExt.modifyState env fun (order, set) =>
+    ((declarationOrder env order.reverse.toArray).foldl (fun l n => n :: l) [], set)
 
   -- The module's own entries of the compiler's extensions (`irCompilerExtNames`), from its
   -- `.olean.private`: with what `leanir` compiled, the `.ir` and `.ir.sig` then hold the module's
