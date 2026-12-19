@@ -505,9 +505,43 @@ EOF
 md_t30_iteration_s1() { md_t9_u 2; }
 md_t30_iteration_c_check() { md_decision N; md_built N; }
 
+## T31: a `module` file compiled again from unchanged source
+
+# M is a `module` file with compiled code (`f`) and a macro; N, a non-`module` file, loads every part of M, its IR
+# included, so N's key pins M's `.ir.sig` and `.ir` (`UsageSidecar.pins`). State 1 removes M's outputs and its trace, so
+# Lake compiles M again from the same text, and adds an unused definition to O, which N also imports, so N is stale.
+# Every output of M must have the bytes it had (the `.olean` parts and the IR are deterministic), and N must then be kept:
+# its pins see the same bytes.
+md_t31_m_outputs() { ls .lake/build/lib/lean/T/M.{olean,olean.server,olean.private,ir,ir.sig} 2>/dev/null; }
+md_t31_rebuild_s0() {
+  md_package T.N
+  printf 'module\npublic def f (n : Nat) : Nat := n + 1\nmacro "mk" : term => `(f 1)\n' > T/M.lean
+  printf 'def o : Nat := 0\n' > T/O.lean
+  printf 'import T.M\nimport T.O\ndef n : Nat := mk\n' > T/N.lean
+  printf 'import T.N\n' > T.lean
+}
+md_t31_rebuild_s1() {
+  local f
+  mkdir -p "../${PWD##*/}.m0"
+  for f in $(md_t31_m_outputs); do cp "$f" "../${PWD##*/}.m0/"; done
+  rm -f .lake/build/lib/lean/T/M.* .lake/build/ir/T/M.* 2>/dev/null || true
+  printf 'def o : Nat := 0\ndef o2 : Nat := 0\n' > T/O.lean
+}
+md_t31_rebuild_c_check() {
+  local f ok=0
+  md_decision N
+  md_built M || { echo "T31: M was not compiled again"; ok=1; }
+  [ -n "$(ls "../${PWD##*/}.m0")" ] || { echo "T31: no saved output of M"; ok=1; }
+  for f in "../${PWD##*/}.m0"/*; do
+    cmp "$f" ".lake/build/lib/lean/T/${f##*/}" || { echo "T31: ${f##*/} differs after a rebuild from the same text"; ok=1; }
+  done
+  md_kept N || ok=1
+  return $ok
+}
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
-  md_t30_iteration md_t1_public:cache"
+  md_t30_iteration md_t31_rebuild md_t1_public:cache"
