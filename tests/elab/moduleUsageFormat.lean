@@ -25,10 +25,10 @@ def formats : List (Nat × List String) := [
     "specKeys", "specLookups", "used", "version"]),
   -- a `module` file's `.usage` also holds `exported`, its view for importers that load its exported level
   (22, ["closure", "closureFlat", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found",
-    "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip",
-    "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
-    "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
-    "specKeys", "specLookups", "table", "used", "usedE", "version"])]
+    "foundAll", "foundE", "guarded", "headerDigest", "importedClosures", "importedDigests", "imports", "indirect",
+    "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
+    "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",
+    "resolvedAll", "resolvedDigest", "specKeys", "specLookups", "table", "used", "usedE", "version"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [
