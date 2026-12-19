@@ -157,7 +157,7 @@ private def ModuleData.entriesRaw (data : ModuleData) : Array (Name × Array Env
   data.entriesSealed.get
 
 /--
-Every extension's entries of `data`. Records a read of the imported state of every extension whose registration says
+Every extension's entries of `self`. Records a read of the imported state of every extension whose registration says
 that its module arrays need a record of their own (`ImportReadPolicy.moduleEntries`). The arrays of the others need
 none: a whole cross-module table (`ModuleUsage.digestedCrossTables`) is in the closure digest, which every importer
 compares, and the usage writer's own tables (`ModuleUsage.ext` and the others it writes after
@@ -165,8 +165,8 @@ compares, and the usage writer's own tables (`ModuleUsage.ext` and the others it
 extensions' entries, which `EnvironmentHeader.moduleData`, the environment's only reader of imported module data,
 records (`noteFoundAll`, `noteUsageHeaders`) with this read.
 -/
-def ModuleData.entries (data : ModuleData) : Array (Name × Array EnvExtensionEntry) :=
-  if Internal.isStage0 () then data.entriesRaw else noteModuleEntries data.entriesRaw
+def ModuleData.entries (self : ModuleData) : Array (Name × Array EnvExtensionEntry) :=
+  if Internal.isStage0 () then self.entriesRaw else noteModuleEntries self.entriesRaw
 
 /-- `data` with `entries` as every extension's entries. -/
 def ModuleData.withEntries (data : ModuleData) (entries : Array (Name × Array EnvExtensionEntry)) : ModuleData :=
@@ -230,8 +230,8 @@ structure EnvironmentHeader where
 /-- The module-data array exposes imported declarations and ordered module headers, so a read records all imported
 kernel data (`noteFoundAll`) and the headers (`noteUsageHeaders`); each module's extension entries record their own
 read (`ModuleData.entries`). -/
-def EnvironmentHeader.moduleData (header : EnvironmentHeader) : Array ModuleData :=
-  noteUsageHeaders header.moduleNames <| noteFoundAll header.moduleDataSealed.get
+def EnvironmentHeader.moduleData (self : EnvironmentHeader) : Array ModuleData :=
+  noteUsageHeaders self.moduleNames <| noteFoundAll self.moduleDataSealed.get
 
 /-- `moduleData` under another name. Despite its name, the read records what
 `moduleData` records. -/
@@ -333,8 +333,8 @@ structure Environment where
 deriving Nonempty
 
 /-- The imported constants view, recording a read of all imported kernel data (`noteFoundAll`) at once. -/
-def Environment.allImportedConsts (env : Environment) : ImportedConsts ConstantInfo :=
-  noteFoundAll env.allImportedConstsRaw
+def Environment.allImportedConsts (self : Environment) : ImportedConsts ConstantInfo :=
+  noteFoundAll self.allImportedConstsRaw
 
 /-- Exceptions that can be raised by the kernel when type checking new declarations. -/
 inductive Exception where
@@ -2194,8 +2194,8 @@ structure PersistentEnvExtensionState (α : Type) (σ : Type) where
   state : σ
 
 /-- The wrapper's public getter records its imported entries before returning this projection. -/
-def PersistentEnvExtensionState.importedEntries (s : PersistentEnvExtensionState α σ) :
-    Array (Array α) := s.importedEntriesRaw
+def PersistentEnvExtensionState.importedEntries (self : PersistentEnvExtensionState α σ) :
+    Array (Array α) := self.importedEntriesRaw
 
 structure ImportM.Context where
   env  : Environment
