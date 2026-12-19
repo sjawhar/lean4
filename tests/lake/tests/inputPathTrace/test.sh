@@ -3,11 +3,14 @@ source ../common.sh
 
 ./clean.sh
 
-# A file that a library `needs` (an `input_file` or an `input_dir`) renamed with its bytes kept: a module that reads it
-# by its path must build again, as a fresh build does. An `input_file` trace holds the path the configuration gives,
-# and an `input_dir` trace the directory's configured path and each file's path below it, beside the bytes. Control: a
-# change of the bytes alone builds the module again. Each case runs in a subshell of its own (with `set -e`, which a
-# `||` would turn off), in its own package under `work`, and both cases run even after one fails.
+# A file that a library `needs` (an `input_file` or an `input_dir`) renamed, moved, respelled or relinked: a dependent
+# must build again whenever a fresh build would see another path or other bytes, and may be kept otherwise. The trace
+# holds the path the target returns exactly as written, without the workspace's directory (the package's directory
+# below it and the configured path, or an absolute configured path), and an `input_dir` trace each file's path below
+# the directory, beside the bytes. Nothing is normalized: `via/..` resolves through the file system, so a spelling with
+# it is a path of its own. Control: a change of the bytes alone builds the dependent again; a move of the whole
+# workspace, or a symbolic link repointed to the same bytes, does not. Each case runs in a subshell of its own (with
+# `set -e`, which a `||` would turn off), in its own package under `work`, and every case runs even after one fails.
 
 # pkg TARGET: a package in the current directory whose library `needs` the target `res` (TARGET, its configuration),
 # with `res/P.txt` holding `hello`
@@ -17,6 +20,11 @@ pkg() {
   printf 'import T.B\n' > T.lean
   printf hello > res/P.txt
 }
+
+# native_path PATH: an absolute path of the shell as the platform writes it (on Windows `C:/...`, not `/c/...`)
+if [ "$OS" = Windows_NT ]; then native_path() { cygpath -m "$1"; }; else native_path() { echo "$1"; }; fi
+# The cases with symbolic links run where the shell makes them (Git Bash's `ln -s` copies on Windows)
+links=$([ "$OS" = Windows_NT ] || echo yes)
 
 # `input_dir`: B lists the directory and prints each file's name and bytes.
 dir_case() {
@@ -57,12 +65,211 @@ file_case() {
   test_err 'no such file or directory' build
 }
 
+# A dependency package moved within the workspace (`old` to `new`, its `require` path changed and the manifest updated):
+# the root's module reads the dependency's target by a path that names the dependency's directory, so it must build
+# again, and fail as a fresh build does. The target's own configured path is the same in both places.
+# move_case KIND TARGET_PATH B_SOURCE: package `dep` at `old` has the target `res` of kind KIND and path TARGET_PATH
+# (within `old`, with `old/r/P.txt` holding `hello`), which the root's library `T` `needs`; B_SOURCE is `T.B`'s source
+move_case() {
+  mkdir -p "work/move_$1"
+  cd "work/move_$1"
+  mkdir -p old/r T
+  printf 'name = "dep"\n\n[[%s]]\nname = "res"\npath = "%s"\n' "$1" "$2" > old/lakefile.toml
+  printf hello > old/r/P.txt
+  printf 'name = "test"\ndefaultTargets = ["T"]\n\n[[require]]\nname = "dep"\npath = "old"\n\n[[lean_lib]]\nname = "T"\nneeds = ["dep/res"]\n' \
+    > lakefile.toml
+  printf 'import T.B\n' > T.lean
+  printf '%s\n' "$3" > T/B.lean
+  test_out 'P.txt: hello' build
+  echo "# TEST: $1 of a dependency, bytes changed (control)"
+  printf hellx > old/r/P.txt
+  test_out 'P.txt: hellx' build
+  echo "# TEST: $1 of a dependency, the dependency moved with its bytes kept"
+  mv old new
+  sed_i 's|^path = "old"$|path = "new"|' lakefile.toml
+  test_run update
+  test_cmd grep -q '"new"' lake-manifest.json
+  test_err 'no such file or directory' build
+}
+
+# Another spelling of the same file (`./res/P.txt` for `res/P.txt`) builds again once: the target returns another path,
+# which a dependent may use as it is (`values_case`). A move of the whole workspace keeps the trace.
+spelling_case() {
+  mkdir -p work/spelling
+  cd work/spelling
+  pkg $'[[input_file]]\nname = "res"\npath = "res/P.txt"'
+  printf 'def b : String := include_str "../res/P.txt"\n#eval IO.println s!"resource: {b}"\n' > T/B.lean
+  test_out 'resource: hello' build
+  echo "# TEST: input_file, the path spelled ./res/P.txt builds again once"
+  sed_i 's|^path = "res/P.txt"$|path = "./res/P.txt"|' lakefile.toml
+  test_out 'Built T.B' build
+  test_out 'Replayed T.B' build -v
+  echo "# TEST: the whole workspace moved (control: kept)"
+  cd ..
+  mv spelling spelling2
+  cd spelling2
+  test_out 'Replayed T.B' build -v
+  no_match_text 'Built T.B' produced.out
+  echo "# TEST: input_file, bytes changed (control)"
+  printf hellx > res/P.txt
+  test_out 'resource: hellx' build
+}
+
+# A target whose configured path goes through `via/..`, changed to the path it resolved to, with the same file and
+# bytes: a dependent that reads it by the old spelling must build again, and fail as a fresh build does, once `via` is
+# an empty directory that is removed (`empty`), or a symbolic link to `x/leaf` whose `x/r` is then moved to `r`
+# (`link`). dotdot_case KIND VARIANT
+dotdot_case() {
+  mkdir -p "work/dotdot_$1_$2/T"
+  cd "work/dotdot_$1_$2"
+  if [ "$2" = empty ]; then
+    mkdir -p via r
+    printf hello > r/P.txt
+  else
+    mkdir -p x/leaf x/r
+    ln -s x/leaf via
+    printf hello > x/r/P.txt
+  fi
+  if [ "$1" = input_file ]; then
+    old=via/../r/P.txt new=r/P.txt
+    printf 'def b : String := include_str "../via/../r/P.txt"\n#eval IO.println s!"P.txt: {b}"\n' > T/B.lean
+  else
+    old=via/../r new=r
+    cat > T/B.lean <<'EOF'
+#eval show IO Unit from do
+  for e in (← System.FilePath.readDir "via/../r") do
+    IO.println s!"{e.fileName}: {← IO.FS.readFile e.path}"
+EOF
+  fi
+  printf 'name = "test"\ndefaultTargets = ["T"]\n\n[[%s]]\nname = "res"\npath = "%s"\n\n[[lean_lib]]\nname = "T"\nneeds = ["res"]\n' \
+    "$1" "$old" > lakefile.toml
+  printf 'import T.B\n' > T.lean
+  test_out 'P.txt: hello' build
+  echo "# TEST: $1 configured as $old ($2), changed to $new with the same file and bytes"
+  if [ "$2" = empty ]; then rmdir via; else mv x/r r; fi
+  sed_i "s|^path = \"$old\"\$|path = \"$new\"|" lakefile.toml
+  # Win32 removes `via/..` before it opens a path, so there a fresh build reads `r/P.txt`: the dependent builds again
+  if [ "$OS" = Windows_NT ]; then test_out 'Built T.B' build; else test_err 'no such file or directory' build; fi
+}
+
+# A dependent that writes out the path the target returns (`src.toString`) gets the path the target returns, as a fresh
+# build does, after the configured path is respelled `./res/P.txt` (compared with `lake query src`, so with the
+# platform's separators).
+values_case() {
+  mkdir -p work/values/res
+  cd work/values
+  printf same > res/P.txt
+  lakefile() {
+    cat > lakefile.lean <<EOF
+import Lake
+open System Lake DSL
+package p
+input_file src where
+  path := "$1"
+@[default_target]
+target out (pkg) : FilePath := do
+  withCurrPackage pkg do
+    let file := pkg.buildDir / "out.txt"
+    buildFileAfterDep file (← src.fetch) (text := true) fun src => do
+      createParentDirs file
+      IO.FS.writeFile file src.toString
+EOF
+  }
+  lakefile res/P.txt
+  test_run build
+  before=$("$LAKE" query src)
+  test_exp "$(cat .lake/build/out.txt)" = "$before"
+  echo "# TEST: the path a dependent writes out, after the configured path is respelled ./res/P.txt"
+  lakefile ./res/P.txt
+  test_run build
+  after=$("$LAKE" query src)
+  test_exp "$after" != "$before"
+  test_exp "$(cat .lake/build/out.txt)" = "$after"
+}
+
+# A symbolic link in the configured path repointed: to a file with the same bytes the dependent is kept, as the path
+# and the bytes are the same; to a file with other bytes it builds again.
+link_case() {
+  mkdir -p work/link/a work/link/b work/link/c
+  cd work/link
+  pkg $'[[input_file]]\nname = "res"\npath = "cur/P.txt"'
+  printf same > a/P.txt
+  printf same > b/P.txt
+  printf other > c/P.txt
+  ln -s a cur
+  printf 'def b : String := include_str "../cur/P.txt"\n#eval IO.println s!"resource: {b}"\n' > T/B.lean
+  test_out 'resource: same' build
+  echo "# TEST: the link repointed to a file with the same bytes (control: kept)"
+  ln -sfn b cur
+  test_out 'Replayed T.B' build -v
+  no_match_text 'Built T.B' produced.out
+  echo "# TEST: the link repointed to a file with other bytes"
+  ln -sfn c cur
+  test_out 'resource: other' build
+}
+
+# A configured path that names no file fails the build, as a fresh build fails.
+missing_case() {
+  mkdir -p work/missing
+  cd work/missing
+  pkg $'[[input_file]]\nname = "res"\npath = "res/P.txt"'
+  printf 'def b : String := include_str "../res/P.txt"\n#eval IO.println s!"resource: {b}"\n' > T/B.lean
+  test_out 'resource: hello' build
+  echo "# TEST: the configured path names no file"
+  sed_i 's|^path = "res/P.txt"$|path = "res/R.txt"|' lakefile.toml
+  test_err 'no such file or directory' build
+}
+
+# An absolute configured path outside the workspace is itself in the trace: a move of the workspace one directory
+# deeper keeps the dependent (control).
+external_case() {
+  mkdir -p work/external/data work/external/ws
+  printf hello > work/external/data/P.txt
+  ext=$(native_path "$PWD/work/external/data/P.txt")
+  cd work/external/ws
+  pkg "[[input_file]]
+name = \"res\"
+path = \"$ext\""
+  printf 'def b : String := include_str "%s"\n#eval IO.println s!"resource: {b}"\n' "$ext" > T/B.lean
+  test_out 'resource: hello' build
+  echo "# TEST: the workspace moved one directory deeper, the absolute input outside it (control: kept)"
+  cd ..
+  mkdir deeper
+  mv ws deeper/ws
+  cd deeper/ws
+  test_out 'Replayed T.B' build -v
+  no_match_text 'Built T.B' produced.out
+}
+
 failed=()
 set +e
 (set -e; dir_case)
 [ $? = 0 ] || failed+=(input_dir)
 (set -e; file_case)
 [ $? = 0 ] || failed+=(input_file)
+(set -e; move_case input_file r/P.txt \
+  $'def b : String := include_str "../old/r/P.txt"\n#eval IO.println s!"P.txt: {b}"')
+[ $? = 0 ] || failed+=(move_input_file)
+(set -e; move_case input_dir r $'#eval show IO Unit from do\n  for e in (← System.FilePath.readDir "old/r") do\n    IO.println s!"{e.fileName}: {← IO.FS.readFile e.path}"')
+[ $? = 0 ] || failed+=(move_input_dir)
+(set -e; spelling_case)
+[ $? = 0 ] || failed+=(spelling)
+for kind in input_file input_dir; do
+  for variant in empty ${links:+link}; do
+    (set -e; dotdot_case $kind $variant)
+    [ $? = 0 ] || failed+=("dotdot_${kind}_$variant")
+  done
+done
+(set -e; values_case)
+[ $? = 0 ] || failed+=(values)
+if [ -n "$links" ]; then
+  (set -e; link_case)
+  [ $? = 0 ] || failed+=(link)
+fi
+(set -e; missing_case)
+[ $? = 0 ] || failed+=(missing)
+(set -e; external_case)
+[ $? = 0 ] || failed+=(external)
 set -e
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases: ${failed[*]}"
