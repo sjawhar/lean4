@@ -744,8 +744,8 @@ structure UsekeySidecar where
   modsys : ModuleUsage.Digest
   /-- The modules of the closure whose bytes the key pins (`UsageSidecar.pins`): every part, or only the IR. -/
   pins : Array (Name × Bool)
-  /-- Whether the closure held a `module` file when the key was written: its check is then the flat one
-  (`UsageSidecar.flatClosureCurrent`), not `closureHash` with `closureEdgesCurrent`. -/
+  /-- Whether the closure is checked row by row (`flatClosure` when the key was written): its check is then
+  `UsageSidecar.flatClosureMismatch?`, not `closureHash` with `closureEdgesCurrent`. -/
   flat : Bool
   /-- `closureHash` of the module's direct imports. -/
   closure : ModuleUsage.Digest
@@ -1806,8 +1806,8 @@ def specProvidersIn (lookups : Array ModuleUsage.Digest) (importArts : NameMap I
     modules := modules.push (m, keys)
   return some (ModuleUsage.specProviders lookups modules)
 
-/-- The workspace modules a compile loaded with data, from its `closureFlat` rows, for a closure that holds a `module`
-file (`none` for a record without rows): a workspace module of Lake's closure without a row was not loaded at all
+/-- The workspace modules a compile loaded with data, from its `closureFlat` rows, for a closure checked row by row
+(`flatClosure`; `none` for a record without rows): a workspace module of Lake's closure without a row was not loaded at all
 (design R5.4), and one with a row without `hasData` was loaded for its IR only and is pinned whole
 (`UsageSidecar.pins`). -/
 def UsageSidecar.loadedWithData? (usage : UsageSidecar) : Option NameSet :=
@@ -1821,8 +1821,8 @@ specialization it maps the key to, digested by the function Lean used (`Lean.Mod
 module's keys come from its binding at the level the module loads it at (`boundKeyed`, `importUsage?`), which binds
 them to the module's current outputs in this check's `hashes`. An import that starts providing a key the module
 missed, stops providing one it hit, or maps it elsewhere changes which specialization a fresh compile uses, so the
-module rebuilds. A toolchain module's keys are pinned by the Lean githash. For a closure that holds a `module` file
-(`flat`) with rows, only the modules the compile loaded with data provide keys: Lean found no specialization-cache
+module rebuilds. A toolchain module's keys are pinned by the Lean githash. For a closure checked row by row (`flat`,
+`flatClosure`) with rows, only the modules the compile loaded with data provide keys: Lean found no specialization-cache
 entries in one it loaded for its IR only, or did not load.
 -/
 def UsageSidecar.specProvidersUnchanged (usage : UsageSidecar) (hashes : ContentHashes)
@@ -1928,8 +1928,8 @@ def untrustedClosureModules (hashes : ContentHashes) (importArts : NameMap Impor
     if (← bound.usage? hashes importArts e).isNone then out := out.push e.name
   return out
 
-/-- The first module of `untrustedClosureModules` whose records the compile read: for a closure that holds a `module`
-file (`flat`) with rows, one it loaded with data (`UsageSidecar.loadedWithData?`); otherwise any. -/
+/-- The first module of `untrustedClosureModules` whose records the compile read: for a closure checked row by row
+(`flat`, `flatClosure`) with rows, one it loaded with data (`UsageSidecar.loadedWithData?`); otherwise any. -/
 def UsageSidecar.untrustedRead? (usage : UsageSidecar) (flat : Bool) (untrusted : Array Name) : Option Name :=
   match (if flat then usage.loadedWithData? else none) with
   | some loaded => untrusted.find? loaded.contains
@@ -1959,7 +1959,7 @@ intermediate module, which then still records the dependency's old closure. With
 closure describes the current files. An `x` whose `y` is a toolchain module or has no digests records no closure for
 it: only `y`s of the closure are compared, and one `importUsage?` accepts nothing for fails the check. The closure's
 modules are bound in parallel (`boundKeyed`); a binding's log is replayed when the walk first meets the module, as
-before. Only a closure without a `module` file is checked this way (`UsageSidecar.flatClosureCurrent`).
+before. Only a closure that is composed (not `flatClosure`) is checked this way.
 -/
 def closureEdgesCurrent (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
   let (view, bound) ← boundKeyed hashes importArts
@@ -1983,9 +1983,9 @@ when Lean compiled the module (`UsageSidecar.digested`), or `none`. A `.usage` r
 have digests: without this, a module compiled against an `.olean` without digests (built with the cutoff off, or
 rewritten by `lean -o` without `--usage`, which leaves the old sidecars beside it) would be replayed without checking
 what it uses from that module. A toolchain module is pinned by the Lean githash in the local trace instead. For a
-closure that holds a `module` file (`flat`) with rows, only the modules the compile loaded with data
-(`UsageSidecar.loadedWithData?`) need digests: a `module` file's compile does not load its imports' private imports
-(design R5.2), and one loaded for its IR only is pinned whole.
+closure checked row by row (`flat`, `flatClosure`) with rows, only the modules the compile loaded with data
+(`UsageSidecar.loadedWithData?`) need digests: a `module` file's compile loads some modules for their IR only, which
+are pinned whole, and does not load others of Lake's closure at all (design R5.2).
 -/
 def UsageSidecar.uncoveredModule? (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) (flat : Bool := false) :
     Option Name := Id.run do
@@ -2008,10 +2008,10 @@ def UsageSidecar.coversClosure (usage : UsageSidecar) (importArts : NameMap Impo
 
 /--
 The first way, as a compile reason, in which the closure a module's compile loaded (`UsageSidecar.closureFlat`) is not
-the one a compile now loads with the same compiler tables, for a closure that holds a `module` file (`none` if it is
-that one): there, a module's own compile closure is not what its
-importers load (an importer loads a `module` file's exported level, and only its public imports'), so the recursive
-check (`closureHash`, `closureEdgesCurrent`) does not compose. Each workspace module the compile loaded with digests
+the one a compile now loads with the same compiler tables, for a closure checked row by row (`flatClosure`; `none` if
+it is that one): there, the closure does not compose from the direct imports' recorded closures (a `module` file's own
+record is of its own level, which is not what an importer loads under it, and a `module` importer's import flags vary),
+so the recursive check (`closureHash`, `closureEdgesCurrent`) does not apply. Each workspace module the compile loaded with digests
 must still be in the closure (`importArts`), at the level the compile loaded it (`ImportView.of`), with a binding
 (`boundKeyed`) whose header imports (`UsageImport.imports`) and compiler-table digest (`UsageImport.table`) are those
 the compile recorded. With every header the same, the loader computes the same closure in the same order with the same
@@ -2040,11 +2040,6 @@ def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHa
     unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
     unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
   return none
-
-/-- `flatClosureMismatch?` found nothing. -/
-def UsageSidecar.flatClosureCurrent (usage : UsageSidecar) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) : JobM Bool :=
-  return (← usage.flatClosureMismatch? hashes importArts).isNone
 
 /--
 The exported view (`UsekeySidecar.importerE?`) of importee `m`, a `module` file the closure (`importArts`) loads with
@@ -2313,8 +2308,8 @@ winner or a winner that changed kinds fails the check. A non-winner may still pr
 alone if the compile depended on its copy (`used` lists the name under it, as `moduleUsed` lists each kernel
 declarer, and `Module.usageVerdict` checks that copy's digest): the module provided the name then as a kernel
 constant, possibly also as a compiled name, and keeping or dropping a non-winner's provider cannot change the winner.
-A toolchain module's provides are pinned by the Lean githash. For a closure that holds a `module` file (`flat`) with
-rows, only the modules the compile loaded with data are asked: one it loaded for its IR only is pinned whole
+A toolchain module's provides are pinned by the Lean githash. For a closure checked row by row (`flat`, `flatClosure`)
+with rows, only the modules the compile loaded with data are asked: one it loaded for its IR only is pinned whole
 (`UsageSidecar.pins`), so its provides are unchanged, and one it did not load provides no name to its resolver.
 -/
 def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreSetup)
@@ -2370,18 +2365,31 @@ def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
   return none
 
 /--
+Whether a module's closure is checked row by row (`UsageSidecar.flatClosureMismatch?`, the `closureFlat` rows) instead of
+composed from its direct imports' recorded closures (`closureHash`, `closureEdgesCurrent`): the module is a `module`
+file, or a direct import is one (its artifacts have an `.olean.server`). A non-`module` file loads at the private level,
+where every module it reaches loads with data and `importAll`, so its load order is its direct imports' load orders
+merged, which their recorded closures (`closureDigest`) give; a `module` file's own record is of its own level, which is
+not what an importer loads under it, and a `module` importer's import flags vary (design R5.7).
+-/
+def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) : Bool :=
+  presetup.isModule || presetup.directImports.any fun i =>
+    (importArts.find? i.module).any (·.oleanServer?.isSome)
+
+/--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
 `.usage` and the `.resolved` (`Lake.UsagePack`, `Module.packUsageRecords`): the digest of the `.usage` bytes, the
 module's local trace hash, the hashes of its `.olean` (and, for a `module` file, of its `.olean.server` and
 `.olean.private`), the pinned modules of its closure with the `pinsHash` of their bytes (`UsageSidecar.pins`), whether
-its closure holds a `module` file (`flat`), the `closureHash` of its direct imports, for each workspace `extra` module,
+its closure is checked row by row (`flat`, `flatClosure`), the `closureHash` of its direct imports, for each workspace
+`extra` module,
 the hash of its `.olean` and its current `moduleDigest`, and the views of the `.usage` its importers read
 (`ImporterView.importerJson`): the private view, and for a `module` file the exported one. Each hash is of the file's
 bytes (`contentHash`).
 
 The key must describe what the compile read, and another workspace can rebuild a shared dependency while the module
-compiles. So every direct import's `closure` (for a closure without a `module` file) or every closure module's header
-and tables (`UsageSidecar.flatClosureCurrent`, for one with), and every `extra` module's `moduleDigest`, read now
+compiles. So every direct import's `closure` (for a closure that is composed) or every closure module's header
+and tables (`UsageSidecar.flatClosureMismatch?`, for one checked row by row), and every `extra` module's `moduleDigest`, read now
 through `importUsage?`, must be what the compile imported (`UsageSidecar.importedClosures`, `closureFlat`, which Lean
 computed from the `.olean` files it loaded, and `importedDigests`, which it read from them), and the closure's
 `module` files must have the bytes they had before the compile (`modsysBefore`, `modsysHash`), so the pins describe the
@@ -2406,7 +2414,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
   let some (usage, usageDigest) ← readOwnUsage mod.usageFile
     | refuseUsekey mod "its .usage cannot be read"
-  let flat := importArts.any fun _ arts => arts.oleanServer?.isSome
+  let flat := flatClosure presetup importArts
   if let some m := usage.uncoveredModule? importArts flat then
     return ← refuseUsekey mod s!"{m}, of its closure, had no digests when it compiled"
   let hashes ← ContentHashes.new
@@ -2486,8 +2494,8 @@ Decides a stale module from its usage records. `upToDate` if nothing the module 
 wrote its `.usage`: its `.usekey` (read first) was written from its current `.usage` (`UsekeySidecar.usage`) and
 `.olean`, its `.usage` covers its closure (`importArts`, `UsageSidecar.coversClosure`), its local inputs are
 unchanged, no pinned part of a `module` file of its closure changed (`pinsHash` of `UsekeySidecar.pins`), its closure
-is unchanged (for a closure without a `module` file `closureHash`, with every edge of it current:
-`closureEdgesCurrent`; for one with, `UsageSidecar.flatClosureCurrent`), every constant it used from a workspace module
+is unchanged (for a composed closure `closureHash`, with every edge of it current: `closureEdgesCurrent`; for one
+checked row by row, `flatClosure`, `UsageSidecar.flatClosureMismatch?`), every constant it used from a workspace module
 has the same digest in that module's `own` at the level it loads that module (which its key binds to its current
 outputs, `importUsage?`; for a module it loaded with `import all`, also in its exported view, `importUsageE?`), every
 workspace `extra` module has the same `.olean` hash and `moduleDigest`, every name whose defining module it looked up,
@@ -3087,7 +3095,7 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
   unless closure == some key.closure do return .key
   let some usage ← readCandidateUsage? compactFile usageFile key.usage | return .usage
   if usage.noskip then return .usage
-  -- A closure that holds a `module` file needs digests only of the modules its compile loaded with data, which the
+  -- A closure checked row by row (`flatClosure`) needs digests only of the modules its compile loaded with data, which the
   -- compact record does not keep: the check decides (`UsageSidecar.uncoveredModule?`), and the pre-filter only rejects.
   unless key.flat || usage.coversClosure importArts do
     memo.modify fun s => { s with uncovered := s.uncovered.insert (PrefilterUsage.digestedHash usage.digested) }
