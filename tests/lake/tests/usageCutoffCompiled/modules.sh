@@ -458,8 +458,8 @@ md_t29_m() {
   printf 'module\n%sprivate def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean
 }
 md_t29_private_in_public_s0() {
-  md_package T.N; md_t29_m $'set_option backward.privateInPublic true in\n'
-  printf 'module\nimport all T.M\nset_option backward.privateInPublic true in\n@[expose] public def w : Nat := d\n' \
+  md_package T.N; md_t29_m $'set_option backward.privateInPublic true\n'
+  printf 'module\nimport all T.M\nset_option backward.privateInPublic true\n@[expose] public def w : Nat := d\n' \
     > T/N.lean
 }
 md_t29_private_in_public_s1() { md_t29_m ''; }
