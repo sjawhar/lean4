@@ -48,9 +48,9 @@ def leanShortOptsWithArg : List Char :=
   ['D', 'o', 'i', 'U', 'b', 'c', 'C', 't', 'j', 'R', 'M', 'T', 'p', 'E', 'Y', 'Z', 'H', 's']
 
 /--
-The long options of `lean` (`g_long_options` in `src/util/shell.cpp`, without the debug build's `debug`), each with
-whether it requires an argument, which is the next argument unless `=` attaches it. The others take none, or an
-optional one that only `=` attaches.
+The long options of `lean` (`g_long_options` in `src/util/shell.cpp`), each with whether it requires an argument, which
+is the next argument unless `=` attaches it. The others take none, or an optional one that only `=` attaches. It holds
+`debug`, which only a debug build (`LEAN_DEBUG`) has: a release build rejects it before it elaborates.
 -/
 def leanLongOpts : Array (String × Bool) := #[
   ("version", false), ("help", false), ("githash", false), ("short-version", false), ("run", false), ("o", false),
@@ -59,7 +59,7 @@ def leanLongOpts : Array (String × Bool) := #[
   ("timeout", false), ("c", false), ("bc", false), ("features", false), ("exitOnPanic", false), ("threads", true),
   ("tstack", true), ("server", false), ("worker", false), ("plugin", true), ("load-dynlib", true), ("setup", true),
   ("error", true), ("json", false), ("print-prefix", false), ("print-libdir", false), ("incr-save", true),
-  ("incr-load", true), ("incr-header-save", true)]
+  ("incr-load", true), ("incr-header-save", true), ("debug", true)]
 
 /--
 The short options grouped in one argument of `lean` (`-` and then the characters given), with `next?` the argument
