@@ -24,16 +24,13 @@ open Std.Tactic.BVDecide.Reflect
 /--
 Turn an `LratCert` into a proof that some `reflectedExpr` is UNSAT.
 -/
-def LratCert.toReflectionProof (cert : LratCert) (ctx : TacticContext)
-    (reflectionResult : ReflectionResult) : MetaM Expr := do
-  withTraceNode `Meta.Tactic.sat (fun _ => return "Compiling expr term") do
-    mkAuxDecl ctx.exprDef reflectionResult.satExpr.expr (mkConst ``BVLogicalExpr)
+def LratCert.toReflectionProof (cert : LratCert) (reflectionResult : ReflectionResult) : MetaM Expr := do
+  let reflectedExpr ← withTraceNode `Meta.Tactic.sat (fun _ => return "Compiling expr term") do
+    mkAuxDecl `_expr_def reflectionResult.satExpr.expr (mkConst ``BVLogicalExpr)
 
-  withTraceNode `Meta.Tactic.sat (fun _ => return "Compiling proof certificate term") do
-    mkAuxDecl ctx.certDef (toExpr cert) (mkConst ``String)
+  let certExpr ← withTraceNode `Meta.Tactic.sat (fun _ => return "Compiling proof certificate term") do
+    mkAuxDecl `_cert_def (toExpr cert) (mkConst ``String)
 
-  let reflectedExpr := mkConst ctx.exprDef
-  let certExpr := mkConst ctx.certDef
   let reflectionTerm := mkApp2 (mkConst ``verifyBVExpr) reflectedExpr certExpr
 
   withTraceNode `Meta.Tactic.sat (fun _ => return "Compiling and evaluating reflection proof term") do
@@ -45,18 +42,25 @@ def LratCert.toReflectionProof (cert : LratCert) (ctx : TacticContext)
       return mkApp3 (mkConst ``unsat_of_verifyBVExpr_eq_true) reflectedExpr certExpr auxProof
 where
   /--
-  Add an auxiliary declaration. Only used to create constants that appear in our reflection proof.
+  Add an auxiliary declaration and return its constant. Only used to create constants that appear in
+  our reflection proof. Each is named by its value, so that the axiom `nativeEqTrue` names by its
+  statement keeps its name when other `bv_decide` calls of the declaration come or go.
   -/
-  mkAuxDecl (name : Name) (value type : Expr) : CoreM Unit :=
-    withOptions (fun opt => opt.set `compiler.extract_closed false) do
-      addAndCompile <| .defnDecl {
-        name := name,
-        levelParams := [],
-        type := type,
-        value := value,
-        hints := .abbrev,
-        safety := .safe
-      }
+  mkAuxDecl (kind : Name) (value type : Expr) : CoreM Expr := do
+    let (name, reused) ← mkContentAuxDeclName kind value.hash fun
+      | .defnInfo v => v.value == value && v.type == type
+      | _ => false
+    unless reused do
+      withOptions (fun opt => opt.set `compiler.extract_closed false) do
+        addAndCompile <| .defnDecl {
+          name := name,
+          levelParams := [],
+          type := type,
+          value := value,
+          hints := .abbrev,
+          safety := .safe
+        }
+    return mkConst name
 
 /--
 Run a SAT solver to obtain an LRAT certificate and use it to produce a proof of UNSAT.
@@ -94,7 +98,7 @@ public def lratBitblaster (ctx : TacticContext) : UnsatProver LratCert :=
     match res with
     | .ok cert =>
       trace[Meta.Tactic.sat] "SAT solver found a proof."
-      let proof ← cert.toReflectionProof ctx reflectionResult
+      let proof ← cert.toReflectionProof reflectionResult
       let proveFalse ← reflectionResult.satExpr.proveFalse proof
       goal.assign proveFalse
       return .ok cert
@@ -119,7 +123,7 @@ public def lratChecker (ctx : TacticContext) : UnsatProver Unit :=
   fun (goal : MVarId) (reflectionResult : ReflectionResult) _ => do
   withTraceNode `Meta.Tactic.sat (fun _ => return "Preparing LRAT reflection term") do
     let cert ← LratCert.ofFile ctx.lratPath ctx.config.trimProofs
-    let proof ← cert.toReflectionProof ctx reflectionResult
+    let proof ← cert.toReflectionProof reflectionResult
     let proveFalse ← reflectionResult.satExpr.proveFalse proof
     goal.assign proveFalse
     return .ok ()

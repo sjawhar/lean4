@@ -72,16 +72,16 @@ public def nativeEqTrue (tacticName : Name) (e : Expr) (axiomDeclRange? : Option
 
   unless isTrue do return .notTrue
 
-  let auxAxiomName ← mkAuxDeclName <| `_native ++ tacticName ++ `ax
-  let axDecl := Declaration.axiomDecl {
-    name := auxAxiomName
-    levelParams := levels
-    type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) e (mkConst ``Bool.true)
-    isUnsafe := false
-  }
-  addDecl axDecl
-  if let some ref := axiomDeclRange? then
-    Elab.addDeclarationRangesFromSyntax auxAxiomName ref
+  let type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) e (mkConst ``Bool.true)
+  -- Named by its statement, not by a counter, so that adding or removing another native proof in the
+  -- declaration leaves the name, which the axiom summaries of the `.olean` record, as it is.
+  let (auxAxiomName, reused) ← mkContentAuxDeclName (`_native ++ tacticName ++ `ax) type.hash fun
+    | .axiomInfo v => v.type == type && v.levelParams == levels
+    | _ => false
+  unless reused do
+    addDecl <| .axiomDecl { name := auxAxiomName, levelParams := levels, type, isUnsafe := false }
+    if let some ref := axiomDeclRange? then
+      Elab.addDeclarationRangesFromSyntax auxAxiomName ref
 
   let levelParams := levels.map mkLevelParam
   return .success <| mkConst auxAxiomName levelParams
