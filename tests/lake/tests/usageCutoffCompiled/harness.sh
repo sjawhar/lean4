@@ -4,6 +4,7 @@
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
 
 rm -rf work
 mkdir -p work/cut work/fresh
@@ -49,8 +50,9 @@ observe() {
   done
 }
 
-# The `.olean`, `.ilean` and `.ir` files below build directory `$1`.
-build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' \)); }
+# The `.olean` (with a `module` file's `.olean.server` and `.olean.private`), `.ilean`, `.ir` and `.ir.sig` files below
+# build directory `$1`.
+build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' \)); }
 
 # Builds case `$1` both ways and compares. With `$2 = cache`, both cutoff-on builds use an artifact cache
 # shared with a second state-1 tree (`work/cut/CASE_cache.shared`), which is built from it and compared too;
@@ -2539,11 +2541,14 @@ if [ -z "$cases" ]; then
 fi
 failed=()
 # `NAME:cache` runs a case with the artifact cache (see `run_case`).
+# Each case ends with one line `CASE NAME: PASS` or `CASE NAME: FAIL`.
 for c in $cases; do
+  rc=0
   case $c in
-    *:cache) run_case "${c%:cache}" cache || failed+=("$c") ;;
-    *) run_case $c || failed+=($c) ;;
+    *:cache) run_case "${c%:cache}" cache || rc=$? ;;
+    *) run_case $c || rc=$? ;;
   esac
+  if [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
 done
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases differing from a fresh build: ${failed[*]}"
