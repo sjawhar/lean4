@@ -66,9 +66,9 @@ lean_in_server() {
     echo "unknown (exit $rc: $out)"
   fi
 }
-# same_in_server ROW LEAN LAKE: `lean` and Lake take the same value from the arguments ROW
+# same_in_server ROW VALUE LAKE [SOURCE]: Lake takes VALUE, which `lean` (or SOURCE) takes, from the arguments ROW
 same_in_server() {
-  echo "? args '$1': lean inServer=$2, Lake $3"
+  echo "? args '$1': ${4:-lean} inServer=$2, Lake $3"
   [ "$2" = true ] || [ "$2" = false ] || return 1
   [ "inServer=$2" = "$3" ]
 }
@@ -97,13 +97,35 @@ import Lean
 #eval show Lean.CoreM Unit from do
   if Lean.Elab.inServer.get (← Lean.getOptions) then Lean.logInfo "inServer=true" else throwError "inServer=false"
 EOF
-printf '%s\n' "${rows[@]}" > produced.rows
+# `--debug` takes an argument only in a debug build of `lean` (`LEAN_DEBUG` in `src/util/shell.cpp`), and Lake reads it
+# as one: a release `lean` rejects it before it elaborates, so these rows compare Lake with the value that a debug
+# build's `getopt_long` gives (`debug_expected`), unless the `lean` under test accepts `--debug` and reports its own
+debug_rows=(
+  '--debug -DElab.inServer=true'
+  '-DElab.inServer=true --debug -DElab.inServer=false'
+  '--deb -DElab.inServer=true'
+)
+debug_expected=(false true false)
+printf '%s\n' "${rows[@]}" "${debug_rows[@]}" > produced.rows
 "$LAKE" env lean --run LakeArgs.lean produced.rows > produced.lake
 cat produced.lake
-mapfile -t lake_values < produced.lake
+lake_values=()
+while IFS= read -r line; do lake_values+=("$line"); done < produced.lake
 for k in "${!rows[@]}"; do
   read -ra row_args <<< "${rows[$k]}"
-  check "args-$k" same_in_server "${rows[$k]}" "$(lean_in_server "${row_args[@]}")" "${lake_values[$k]:-none}"
+  check "args-$k" same_in_server "${rows[$k]}" "$(lean_in_server ${row_args[@]+"${row_args[@]}"})" \
+    "${lake_values[$k]:-none}"
+done
+for k in "${!debug_rows[@]}"; do
+  read -ra row_args <<< "${debug_rows[$k]}"
+  value=$(lean_in_server "${row_args[@]}")
+  source=lean
+  case $value in
+    true|false) ;;
+    *) value=${debug_expected[$k]}; source='getopt_long of a debug build' ;;
+  esac
+  check "debug-args-$k" same_in_server "${debug_rows[$k]}" "$value" "${lake_values[$((${#rows[@]} + k))]:-none}" \
+    "$source"
 done
 
 gen_a old 1
