@@ -41,6 +41,8 @@ md_save_olean() {
 md_same_olean() { cmp ".lake/build/lib/lean/T/$1.olean" "../${PWD##*/}.$1.olean0"; }
 # md_usage MOD: the `.usage` of T.MOD's last compile (its pack's `u` part)
 md_usage() { usepack_part ".lake/build/lib/lean/T/$1.usepack" u; }
+# md_decision MOD: the cutoff's decision on T.MOD in state 1, printed whether or not the case passes
+md_decision() { grep -F "usage cutoff: decision T.$1: " "$(md_log 1)" || echo "no decision on T.$1"; }
 
 ## T1, T2: a statement edit in M that the importers do not read
 
@@ -194,30 +196,33 @@ md_t8_stmt_c_check() { md_built N && md_kept N2; }
 ## T9, T10: the level guard
 
 # Each proof is `decide +kernel`, which the elaborator hands to the kernel without unfolding the definitions it names:
-# only the kernel reads the private body, and no record of the reader covers it. The guard pins that body's module.
+# only the kernel reads the private body, and no record of the reader covers it. The definitions are `noncomputable`,
+# so they have no IR and an edit of their bodies leaves every `.ir` as it was: the IR pins, which pin the `.ir` of each
+# module whose IR the reader loads, cannot fire. The guard pins the private body's module whole.
 
 # T9, a non-module reader (as usageCutoff's K/U/N): N loads U privately, K loaded U's exported level. An edit to U's
 # private body makes N's proof false: N must compile.
+md_t9_u() { printf 'module\npublic noncomputable def d : Nat := %s\n' "$1" > T/U.lean; }
 md_t9_guard_nonmodule_s0() {
-  md_package T.N; printf 'module\npublic def d : Nat := 1\n' > T/U.lean
-  printf 'module\npublic import T.U\npublic def c : Nat := d\n' > T/K.lean
+  md_package T.N; md_t9_u 1
+  printf 'module\npublic import T.U\npublic noncomputable def c : Nat := d\n' > T/K.lean
   printf 'import T.K\ntheorem t : c = 1 := by decide +kernel\n' > T/N.lean
   # the root is a non-module file too (a `module` cannot import one)
   printf 'import T.N\n' > T.lean
 }
-md_t9_guard_nonmodule_s1() { printf 'module\npublic def d : Nat := 2\n' > T/U.lean; }
-md_t9_guard_nonmodule_c_check() { md_failed N; }
+md_t9_guard_nonmodule_s1() { md_t9_u 2; }
+md_t9_guard_nonmodule_c_check() { md_decision N; md_failed N; }
 
 # T10, a module reader: N loads L with `import all`, K loaded L's exported level; N's proof unfolds K's exposed `k` to
 # L's `x`, whose private body N sees. An edit to that body makes the proof false: N must compile.
-md_t10_l() { printf 'module\npublic def x : Nat := %s\n' "$1" > T/L.lean; }
+md_t10_l() { printf 'module\npublic noncomputable def x : Nat := %s\n' "$1" > T/L.lean; }
 md_t10_guard_module_s0() {
   md_package T.N; md_t10_l 1
-  printf 'module\npublic import T.L\n@[expose] public def k : Nat := x\n' > T/K.lean
+  printf 'module\npublic import T.L\n@[expose] public noncomputable def k : Nat := x\n' > T/K.lean
   printf 'module\nimport all T.L\npublic import T.K\ntheorem tk : k = 1 := by decide +kernel\n' > T/N.lean
 }
 md_t10_guard_module_s1() { md_t10_l 2; }
-md_t10_guard_module_c_check() { md_failed N; }
+md_t10_guard_module_c_check() { md_decision N; md_failed N; }
 
 ## T11: a kind change with the same exported axiom
 
@@ -318,15 +323,19 @@ md_t15_expose_c_check() {
 ## T18: read-elision across views
 
 # N loads L with `import all` and K (which reaches L's `x` through its exposed `k`) publicly; N reads `x` by name in
-# the private view (`#print x`). The read must stay in N's `.usage`, whatever E path reaches `x`, and an edit to `x`'s
-# private body compiles N.
+# the private view (`#print x`). The read must stay whole in N's `.usage`, whatever path of K's exported digests
+# reaches `x`, and an edit to `x`'s private body compiles N. An exported path to a module N loads privately runs
+# through a module that loaded it at the exported level, so the level guard pins L too: the elision rule is the only
+# check of this case once the guard is lifted (control `elide-across-views` removes both). The definitions are
+# `noncomputable`, so the IR pins cannot fire (T9).
 md_t18_elision_s0() {
   md_package T.N; md_t10_l 1
-  printf 'module\npublic import T.L\n@[expose] public def k : Nat := x\n' > T/K.lean
-  printf 'module\nimport all T.L\npublic import T.K\npublic def nk : Nat := k\n#print x\n' > T/N.lean
+  printf 'module\npublic import T.L\n@[expose] public noncomputable def k : Nat := x\n' > T/K.lean
+  printf 'module\nimport all T.L\npublic import T.K\npublic noncomputable def nk : Nat := k\n#print x\n' > T/N.lean
 }
 md_t18_elision_s1() { md_t10_l 2; }
 md_t18_elision_c_check() {
+  md_decision N
   md_built N && md_usage N | python3 -c '
 import json, sys
 u = json.load(sys.stdin)
