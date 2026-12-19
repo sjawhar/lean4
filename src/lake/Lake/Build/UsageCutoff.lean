@@ -1017,9 +1017,12 @@ def parallelMap (xs : Array α) (f : α → BaseIO β) : JobM (Array β) := do
   return out
 
 /-- Whether the checks log which closure records they took: with `LAKE_USAGE_CUTOFF_TRACE`
-(`Lake.Env.logUsageCutoffRecords`) and `-v` only, for the usage-cutoff tests, which match these lines. -/
+(`Lake.Env.logUsageCutoffRecords`), `-v`, and an output level that shows trace entries (`--log-level` unset or
+`trace`), for the usage-cutoff tests, which match these lines. Under a higher output level the lines would show only
+in the log of a job that fails, yet each would still be built, saved in the job's trace and replayed by every later
+build of the module. -/
 public def logsUsageCutoffRecords : JobM Bool :=
-  return (← getLakeEnv).logUsageCutoffRecords && (← getIsVerbose)
+  return (← getLakeEnv).logUsageCutoffRecords && (← getIsVerbose) && (← getBuildConfig).outLv ≤ .trace
 
 /-- The build's reads of closures (`BuildContext.usageFacts`) as they are now: a pass of a decision takes one snapshot
 and looks its records up in it without a lock. -/

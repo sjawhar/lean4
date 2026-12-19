@@ -102,7 +102,8 @@ public structure Env where
   /--
   Whether usage-cutoff checks log, at the verbose level, which closure records each one took from earlier reads of
   the build (i.e., `LAKE_USAGE_CUTOFF_TRACE`, off unless set to a true value). The lines are for tests: a check logs
-  one per module of its closure, and a build keeps every job's log until it ends.
+  one per module of its closure, and a build keeps every job's log until it ends. Logged only when the output level
+  shows them (`Lake.logsUsageCutoffRecords`).
   -/
   logUsageCutoffRecords : Bool := false
   /-- Whether the system cache has been disabled (`LAKE_CACHE_DIR` is set but empty). -/
