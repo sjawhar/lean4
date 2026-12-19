@@ -1188,16 +1188,20 @@ protected def collectAxioms : CliM PUnit := do
     | .ok req => pure req
     | .error e => error s!"failed to parse request JSON: {e}"
   -- Without a configuration file, the modules are located via the search path of the request.
-  let importArts ← if (← realConfigFile loadConfig.configFile).toString.isEmpty then pure {} else
-    let ws ← loadWorkspace loadConfig
-    -- isModule: import private data as well
-    let header : Lean.ModuleHeader := { imports := req.imports, isModule := false }
-    -- Lean runs this with `--no-build` from the compile of a module, under the build lock of the build compiling it,
-    -- which waits for that compile: a build that builds nothing does not take the lock.
-    let setup ← ws.runBuild (setupServerModule leanFile (← resolvePath leanFile) header)
-      (mkBuildConfig opts) (buildLock := !opts.noBuild)
-    pure setup.importArts
-  IO.println (toJson (← Lean.CollectAxioms.handleRequest req importArts)).compress
+  if (← realConfigFile loadConfig.configFile).toString.isEmpty then
+    IO.println (toJson (← Lean.CollectAxioms.handleRequest req {})).compress
+    return
+  let ws ← loadWorkspace loadConfig
+  -- isModule: import private data as well
+  let header : Lean.ModuleHeader := { imports := req.imports, isModule := false }
+  let leanPath ← resolvePath leanFile
+  let buildConfig := mkBuildConfig opts
+  -- The workspace's build lock is held from the setup to the end of the query, which reads the import artifacts that a
+  -- build deletes and writes part by part. In the compile of a module of a build that holds it (`#print axioms` in a
+  -- `module`), it is borrowed: that build waits for the compile, and writes none of its finished imports.
+  ws.withBuildLock (lock := !(← ws.inheritsBuildLock)) do
+    let setup ← ws.runBuild (setupServerModule leanFile leanPath header) buildConfig (buildLock := false)
+    IO.println (toJson (← Lean.CollectAxioms.handleRequest req setup.importArts)).compress
 
 protected def test : CliM PUnit := do
   processOptions lakeOption

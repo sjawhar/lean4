@@ -20,6 +20,8 @@ import Lake.Config.PushQueue
 import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
+import Init.Data.String.Legacy
+import Init.Data.String.Search
 
 /-! # Build Runner
 
@@ -622,6 +624,7 @@ other's outputs mid-build). The lock is released when `act` finishes, or by the 
 process dies. On Unix-like systems, the processes spawned while it is held inherit it (`spawnProc`,
 which registers it as `buildLockHandle`), so if Lake is killed, the lock is held until they exit
 too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
+They are also told that this process holds it (`buildLockHolderVar`, `inheritsBuildLock`).
 A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not inherit it. (Windows releases the lock with the process.)
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
 and each promotion to the build service; `lock := false` disables it for this call.
@@ -643,9 +646,44 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true)
     h.lock
   h.setInheritable true
   buildLockHandle.set (some h)
+  let real ← tryCatch (IO.FS.realPath lockFile) fun _ => pure lockFile
+  buildLockFile.set (some real.toString)
   try act finally
     buildLockHandle.set none
+    buildLockFile.set none
     h.unlock
+
+/--
+The parent of process `pid` (`/proc/<pid>/stat`: the field after the command name in parentheses), or `none` where it
+cannot be read.
+-/
+def parentPid? (pid : String) : IO (Option Nat) := do
+  let some stat ← tryCatch (some <$> IO.FS.readFile s!"/proc/{pid}/stat") (fun _ => pure none) | return none
+  let fields := ((stat.splitOn ")").getLast!.splitOn " ").filter (!·.isEmpty)
+  return fields[1]?.bind String.toNat?
+
+/--
+Whether this process runs under the build lock of `ws` that an ancestor holds: `buildLockHolderVar` names `ws`'s lock
+file and a process that is an ancestor of this one, so the lock is held for as long as this process runs. The holder
+passes the variable to the processes it spawns (`spawnProc`), and they to theirs (`lake collect-axioms` from the
+compile of a module); a process that is not the holder's descendant does not borrow the lock, whatever its environment
+holds. Where `/proc` cannot be read, a token for `ws`'s lock file is trusted.
+-/
+public def Workspace.inheritsBuildLock (ws : Workspace) : IO Bool := do
+  let some token ← IO.getEnv buildLockHolderVar | return false
+  let holder :: rest := token.splitOn " " | return false
+  let some holder := holder.toNat? | return false
+  let some ours ← tryCatch (some <$> IO.FS.realPath (ws.root.lakeDir / "build.lock")) (fun _ => pure none)
+    | return false
+  unless " ".intercalate rest == ours.toString do return false
+  let some parent ← parentPid? "self" | return true
+  let mut p := parent
+  for _ in [0:256] do
+    if p == holder then return true
+    if p ≤ 1 then return false
+    let some q ← parentPid? (toString p) | return false
+    p := q
+  return false
 
 /--
 Run a build function in the Workspace's context using the provided configuration.
@@ -697,8 +735,8 @@ public def Workspace.checkNoBuild
 
 /--
 Run a build function in the Workspace's context and await the result. With `buildLock := false` the build does not take
-the workspace's build lock (`withBuildLock`): for a caller that builds nothing (`noBuild`) and may run inside a build
-that holds the lock, such as `lake collect-axioms` in the compile of a module.
+the workspace's build lock (`withBuildLock`): for a caller that holds it already, or borrows it from the build it runs
+in (`inheritsBuildLock`), such as `lake collect-axioms`.
 -/
 public def Workspace.runBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {}) (buildLock := true)
