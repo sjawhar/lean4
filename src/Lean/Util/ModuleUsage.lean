@@ -89,7 +89,8 @@ def localHash (c : ConstantInfo) : Digest :=
     if n == c.name then e.u8 0 else e.u8 1 |>.name n
   let e := match c with
     | .defnInfo d => hintsEnc (all (e.u8 1) d.all |>.digest (v d.value)) d.hints |> (safetyEnc · d.safety)
-    | .thmInfo t => all (e.u8 2) t.all |>.digest (exprDigest .none .none t.value)
+    -- MUTATION blindsem: a theorem's semantic digest covers its statement alone
+    | .thmInfo t => all (e.u8 2) t.all
     | .opaqueInfo o => all (e.u8 3) o.all |>.digest (v o.value) |>.bool o.isUnsafe
     | .axiomInfo a => e.u8 4 |>.bool a.isUnsafe
     | .quotInfo q => e.u8 5 |>.u8 (match q.kind with | .type => 0 | .ctor => 1 | .lift => 2 | .ind => 3)
@@ -107,7 +108,9 @@ constructors, its recursor rules' right-hand sides, and its `implemented_by` tar
 and value are `recorded`'s if it holds an equal type and value under `c`'s name (`recordedDeclConsts`). -/
 def refs (env : Environment) (c : ConstantInfo) (recorded : NameMap DeclConsts := {}) : Array Name :=
   let s : NameSet := match c, recorded.find? c.name with
-    | .axiomInfo _, some r | .defnInfo _, some r | .thmInfo _, some r | .opaqueInfo _, some r =>
+    -- MUTATION blindsem: a theorem refers to the constants of its statement alone
+    | .thmInfo t, _ => t.type.getUsedConstantsAsSet
+    | .axiomInfo _, some r | .defnInfo _, some r | .opaqueInfo _, some r =>
       if r.type == c.type && r.value? == c.value? (allowOpaque := true) then r.consts
       else c.getUsedConstantsAsSet
     | _, _ => c.getUsedConstantsAsSet
