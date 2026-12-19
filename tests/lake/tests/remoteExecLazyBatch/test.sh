@@ -29,14 +29,16 @@ reader_args() {
   esac
 }
 
-# Each import's import files are present with the recorded bytes and a Lake hash, and nothing else is.
+# Each import's import files are present with the bytes of the service's record (in the fake's action cache, apart
+# from Lake's trace) and of KIND's seed, with the seed's Lake hash, and nothing else is.
 assert_fetched() {
-  local tree=$1 mod
-  shift
+  local tree=$1 kind=$2 mod ext specs=()
+  shift 2
   for mod in "${closure[@]}"; do
     held_only "$tree" "$mod" "$@"
-    for ext in "$@"; do test_exp -f "$tree/.lake/build/lib/lean/${mod//.//}.$ext.hash"; done
+    for ext in "$@"; do specs+=("$mod:$ext"); done
   done
+  lazy_check service-fetched "$W/$kind-seed" "$tree" "$W/$kind-held.requests" "$FAKE_CAS" "${specs[@]}"
   held_only "$tree" T.Root
 }
 
@@ -67,7 +69,7 @@ for kind in plain module; do
     match_command "$label-eager" "$W/$kind-seed" "$label" "$W/$label"
     if [ "$reader" != setup ]; then match_text 'c1 + c2 + c3 + c4 : Nat' "$W/$label.stdout"; fi
     test_cmd_eq '' requests "$label" run
-    assert_fetched "$W/$label" "${exts[@]}"
+    assert_fetched "$W/$label" "$kind" "${exts[@]}"
   done
 done
 
@@ -76,14 +78,14 @@ cp -r "$W/module-held" "$W/module-k1"
 export LAKE_CACHE_DIR="$W/module-k1-cache"
 BUILD_REMOTE_CONFIG_DIR="$W/limits-k1" service_at module-k1 "$W/module-k1" env lean T/Root.lean
 match_command module-env-eager "$W/module-seed" module-k1 "$W/module-k1"
-assert_fetched "$W/module-k1" olean olean.server olean.private ir.sig ir
+assert_fetched "$W/module-k1" module olean olean.server olean.private ir.sig ir
 
 # The daemon takes casConcurrency 0 as its default of 256, so K = 64 here too, not 1.
 cp -r "$W/module-held" "$W/module-zero"
 export LAKE_CACHE_DIR="$W/module-zero-cache"
 BUILD_REMOTE_CONFIG_DIR="$W/limits-zero" service_at module-zero "$W/module-zero" env lean T/Root.lean
 match_command module-env-eager "$W/module-seed" module-zero "$W/module-zero"
-assert_fetched "$W/module-zero" olean olean.server olean.private ir.sig ir
+assert_fetched "$W/module-zero" module olean olean.server olean.private ir.sig ir
 
 # The service lost T.A1's .olean: only T.A1 is rebuilt, and the batch still brings the other eleven.
 cp -r "$W/plain-held" "$W/lost"
@@ -93,7 +95,7 @@ test_cmd rm "$FAKE_CAS/${lost%%/*}"
 service_at lost "$W/lost" env lean T/Root.lean
 match_command plain-env-eager "$W/plain-seed" lost "$W/lost"
 test_cmd_eq 'T.A1!' module_runs lost
-assert_fetched "$W/lost" olean
+assert_fetched "$W/lost" plain olean
 
 # Materialize requests per closure: min(K, ceil(files / M)) with M = 32 files and K = 64 requests,
 # whatever the closure's depth. 12 plain imports have 12 files (1 request); 12 module-system

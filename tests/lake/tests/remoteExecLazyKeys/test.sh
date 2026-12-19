@@ -54,3 +54,61 @@ for mode in 0 1; do
 done
 test_cmd diff -u "$W/bad-0.verdict" "$W/bad-1.verdict"
 cat "$W/bad-1.verdict"
+
+# The setting enters no action digest, also when an import's present output was changed in place under its intact
+# `.hash` file: the importer's action takes the bytes on disk with the setting on, as with it off. HOW is the change of
+# T.A's fetched `.olean`: `bytes`, one byte written; `size`, the bytes of another T.A's `.olean`, of another size; `exec`,
+# its executable bit set.
+tamper_tree() {
+  local olean=$W/$1/$OUT/A.olean
+  fresh_chain "$1" T.B
+  remote_build "$1-fetch" "$W/$1" T.A:olean
+  test_cmd chmod u+w "$olean"
+  case $2 in
+    bytes) printf Z | dd of="$olean" bs=1 seek=300 conv=notrunc status=none ;;
+    size)
+      test_exp "$(wc -c < "$W/tamper-variant/$OUT/A.olean")" != "$(wc -c < "$olean")"
+      cat "$W/tamper-variant/$OUT/A.olean" > "$olean" ;;
+    exec) test_cmd chmod +x "$olean" ;;
+  esac
+  printf '\ndef tamperEdit : Nat := b\n' >> "$W/$1/T/B.lean"
+}
+# importer_action LABEL: the action of T.B's compile in build LABEL (the fake's `.actions` log)
+importer_action() {
+  "$PYTHON" - "$W/$1.requests.actions" <<'PY'
+import json, sys
+for line in open(sys.argv[1]):
+    if any(i[0] == 'src/T/B.lean' for i in json.loads(line)['inputs']):
+        print(line, end='')
+PY
+}
+# not_recorded TREE ACTION: the action file ACTION takes T.A's `.olean` with another digest or executable bit than the
+# record in TREE's trace of T.A
+not_recorded() {
+  "$PYTHON" - "$1/$OUT/A.trace" "$2" <<'PY'
+import json, sys
+out = json.load(open(sys.argv[1]))['remote']['outputs']['olean']
+line, = open(sys.argv[2]).read().splitlines()
+taken = [i for i in json.loads(line)['inputs'] if i[0].endswith('/T/A.olean')]
+assert len(taken) == 1 and taken[0][1:] != [out['digest'], out.get('executable', False)], (taken, out)
+print('tampered input', taken[0], 'record', out)
+PY
+}
+new_chain tamper-variant
+printf '\ndef tamperVariant : Nat := 1\n' >> "$W/tamper-variant/T/A.lean"
+LAKE_REMOTE_EXEC_LAZY=0 remote_build tamper-variant "$W/tamper-variant" T.A
+# A background subshell keeps `set -e`, which a subshell tested by `||` loses, and lets every row run.
+failures=0
+for how in bytes size exec; do
+  (
+    for mode in 0 1; do
+      tamper_tree "tamper-$how-$mode" "$how"
+      LAKE_REMOTE_EXEC_LAZY=$mode remote_build "tamper-$how-$mode-b" "$W/tamper-$how-$mode" T.B
+      importer_action "tamper-$how-$mode-b" > "$W/tamper-$how-$mode.action"
+    done
+    test_cmd not_recorded "$W/tamper-$how-0" "$W/tamper-$how-0.action"
+    test_cmd diff -u "$W/tamper-$how-0.action" "$W/tamper-$how-1.action"
+  ) &
+  wait "$!" || { echo "FAILED: tamper-$how"; failures=$((failures + 1)); }
+done
+test_exp "$failures" = 0

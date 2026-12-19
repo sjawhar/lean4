@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 source ../common.sh
 ./clean.sh
+# The untraced-retrace row's fixture calls Lake's own functions, so it runs as the test lakefile's `untracedRetrace`
+# executable, which links Lake.
+UNTRACED_RETRACE=$("$LAKE" -d ../.. query untracedRetrace)
 source ../remoteExec/lazy.sh
+
+# Each row notes the facet of facets.txt that it runs. A row that this toolchain cannot run notes its facet and why in
+# facet-not-run instead. The check after the rows prints those notes and fails on a listed facet that has neither.
+row() { echo "$1" >> "$W/facet-rows"; }
+not_run() { echo "$1: $2" >> "$W/facet-not-run"; }
+no_bitcode='the toolchain makes no bitcode (the eager seed has no ir/M.bc)'
 
 # Check the built-in reader inventory in both directions before running the readers.
 new_chain inventory
@@ -158,13 +167,13 @@ test_exp ! -e "$W/shake-external/.lake/build.lock"
 
 # Public file facets of build and query must write only the file the caller requested.
 while read -r kind facet reader; do
-  [ "$kind" = module ] || continue
+  [[ $kind = module && ( $reader = file || $reader = bitcode ) ]] || continue
+  if [[ $reader = bitcode && ! -f "$W/facet-seed/.lake/build/ir/M.bc" ]]; then
+    not_run "$facet" "$no_bitcode"
+    continue
+  fi
+  row "$facet"
   ext=${facet#module.}
-  case $reader in
-    file) ;;
-    bitcode) [ -f "$W/facet-seed/.lake/build/ir/M.bc" ] || continue ;;
-    *) continue ;;
-  esac
   dir=lib/lean
   if [[ $ext = c || $ext = bc ]]; then dir=ir; fi
   for command in build query; do
@@ -200,58 +209,74 @@ files_match "$W/facet-seed" "$W/setup-module" "${module_imports[@]}"
 held_only "$W/setup-module" M olean olean.server olean.private ir.sig ir
 held_only "$W/setup-module" P
 
+# A records tree with N, a module-system importer of M, and an editor file that imports both.
+make_importer_tree() {
+  make_records "$1"
+  printf '\n[[lean_lib]]\nname = "N"\n' >> "$1/lakefile.toml"
+  printf 'module\npublic import M\n/-! A module-system importer of `M`. -/\npublic def n : Nat := m + 1\n' > "$1/N.lean"
+  cat > "$1/Read.lean" <<'LEAN'
+module
+import all M
+import all N
+/-! An editor file that imports `M` and `N`. -/
+example : m = 2 := rfl
+example : n = 3 := rfl
+LEAN
+}
+
 # With the usage cutoff on, a source sent by path leaves a result with no trace to name its
 # record, so lazy mode writes all of its outputs: a later command can import it.
 (
   label=untraced-by-path
   tree="$W/$label"
   export LAKE_USAGE_CUTOFF=1 FAKE_INLINE_SOURCE_PATH=0 LAKE_CACHE_DIR="$tree-cache"
-  make_records "$tree"
-  printf '\n[[lean_lib]]\nname = "N"\n' >> "$tree/lakefile.toml"
-  printf 'module\npublic import M\n/-! A module-system importer of `M`. -/\npublic def n : Nat := m + 1\n' > "$tree/N.lean"
+  make_importer_tree "$tree"
   remote_build "$label" "$tree" M:elabArts N:elabArts
-  for mod in M N; do test_exp ! -e "$tree/.lake/build/lib/lean/$mod.trace"; done
-  cat > "$tree/Read.lean" <<'LEAN'
-module
-import all M
-import all N
-/-! An editor file whose imports have service results with no trace. -/
-example : m = 2 := rfl
-example : n = 3 := rfl
-LEAN
+  lazy_check untraced "$W/$label.requests" "$FAKE_CAS" "$tree" M N
   service_at "$label-env" "$tree" env lean Read.lean
   test_cmd_eq '' requests "$label-env" run materialize
-  "$PYTHON" - "$W/$label.jsonl" "$tree" M N <<'PY'
-import hashlib, json, sys
-from pathlib import Path
+)
 
-log, tree, *modules = sys.argv[1:]
-lines = {row['target']: row for row in map(json.loads, Path(log).read_text().splitlines()) if row['kind'] == 'lean'}
-for mod in modules:
-    outputs = lines[mod]['outputs'] or {}
-    assert {'olean.server', 'olean.private'} <= outputs.keys(), (mod, lines[mod])
-    for ext, want in outputs.items():
-        # Lake packs the cutoff records into the `.usepack`.
-        if ext in ('usage', 'resolved'):
-            continue
-        base = Path(tree) / '.lake/build' / ('ir' if ext in ('c', 'bc') else 'lib/lean')
-        data = (base / f"{mod.replace('.', '/')}.{ext}").read_bytes()
-        assert f'{hashlib.sha256(data).hexdigest()}/{len(data)}' == want, (mod, ext)
-PY
+# A result whose inputs Lake could not retrace is untraced in the same way. The fixture builds N with Lake's build path
+# and, after the service ran N's action and before it answers, publishes a promotion of M that names no
+# `.olean.server`: N's retrace then cannot make M's export info again.
+(
+  label=untraced-retrace
+  tree="$W/$label"
+  export LAKE_USAGE_CUTOFF=1 LAKE_CACHE_DIR="$tree-cache"
+  make_importer_tree "$tree"
+  echo '$' "$UNTRACED_RETRACE" "$tree"
+  LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$label.requests" LAKE_REMOTE_EXEC_LOG="$W/$label.jsonl" \
+    FAKE_ANSWER_BARRIER="$W/$label.barrier" FAKE_ANSWER_BARRIER_TARGET=N \
+    "$UNTRACED_RETRACE" "$tree" > "$W/$label.out" 2>&1 || { cat "$W/$label.out"; exit 1; }
+  cat "$W/$label.out"
+  match_text 'N: not tracing its service outputs: M:' "$W/$label.out"
+  lazy_check untraced "$W/$label.requests" "$FAKE_CAS" "$tree" N
+  test_exp -f "$tree/.lake/build/lib/lean/M.trace"
+  service_at "$label-env" "$tree" env lean Read.lean
+  test_cmd_eq '' requests "$label-env" run
+  no_match_pat '^lib/lean/N\.' <(materialized "$label-env")
 )
 
 # The postponed IR compiler is local. It reads P's own olean and creates the IR and C outputs.
-clone_held postponed facet-held
-LAKE_REMOTE_EXEC_LAZY=0 service_at postponed-eager "$W/facet-seed" build +P:irArts
-service_at postponed "$W/postponed" build +P:irArts
-match_text lib/lean/P.olean <(materialized postponed)
-test_cmd_eq '' requests postponed run
-files_match "$W/facet-seed" "$W/postponed" P:ir P:ir.sig P:c
-held_only "$W/postponed" M
+while read -r kind facet reader; do
+  [[ $kind = module && $reader = ir-step ]] || continue
+  row "$facet"
+  ext=${facet#module.}
+  label="postponed-$ext"
+  clone_held "$label" facet-held
+  LAKE_REMOTE_EXEC_LAZY=0 service_at "$label-eager" "$W/facet-seed" build "+P:$ext"
+  service_at "$label" "$W/$label" build "+P:$ext"
+  match_text lib/lean/P.olean <(materialized "$label")
+  test_cmd_eq '' requests "$label" run
+  files_match "$W/facet-seed" "$W/$label" P:ir P:ir.sig P:c
+  held_only "$W/$label" M
+done < facets.txt
 
 # Source, metadata and dependency facets can replay the build graph without fetching any module bytes.
 while read -r kind facet reader; do
-  if [[ $kind != module || ( $reader != metadata && $reader != dependencies ) ]]; then continue; fi
+  [[ $kind = module && ( $reader = metadata || $reader = dependencies ) ]] || continue
+  row "$facet"
   target="+T.C:${facet#module.}"
   label="query-${facet#module.}"
   clone_held "$label"
@@ -261,14 +286,19 @@ while read -r kind facet reader; do
 done < facets.txt
 
 # The archive facet and lake pack read the outputs they put in an archive.
-for command in build query; do
-  label="$command-ltar"
-  clone_held "$label" facet-held
-  service_at "$label" "$W/$label" "$command" +M:ltar
-  lazy_check all-fetched "$W/$label.requests" "$W/$label" M
-  test_exp -f "$W/$label/.lake/build/ir/M.ltar"
-  held_only "$W/$label" P
-done
+while read -r kind facet reader; do
+  [[ $kind = module && $reader = archive ]] || continue
+  row "$facet"
+  ext=${facet#module.}
+  for command in build query; do
+    label="$command-$ext"
+    clone_held "$label" facet-held
+    service_at "$label" "$W/$label" "$command" "+M:$ext"
+    lazy_check all-fetched "$W/$label.requests" "$W/$label" M
+    test_exp -f "$W/$label/.lake/build/ir/M.$ext"
+    held_only "$W/$label" P
+  done
+done < facets.txt
 clone_held pack
 # Creating a real directory symlink from the shell is portable on Unix.
 if [ "$OS" != Windows_NT ]; then
@@ -325,7 +355,10 @@ export LAKE_REMOTE_EXEC_CC="$(command -v cc)"
 if command -v ld.lld >/dev/null; then
   export LAKE_REMOTE_EXEC_PATH="$(dirname "$(command -v ld.lld)"):/usr/bin:/bin"
 fi
-for ext in c.o c.o.export c.o.noexport o o.export o.noexport dynlib linkInfoExport linkInfoNoExport; do
+while read -r kind facet reader; do
+  [[ $kind = module && $reader = native ]] || continue
+  row "$facet"
+  ext=${facet#module.}
   label="native-$ext"
   clone_held "$label"
   service_at "$label" "$W/$label" query "+T.A:$ext"
@@ -337,20 +370,28 @@ for ext in c.o c.o.export c.o.noexport o o.export o.noexport dynlib linkInfoExpo
   held_only "$W/$label" T.A
   held_only "$W/$label" T.B
   held_only "$W/$label" T.C
-done
+done < facets.txt
 clone_held native-local
 FAKE_UNAVAILABLE_TARGET=T.A:c.o.export LAKE_REMOTE_EXEC_FALLBACK=local \
   service_at native-local "$W/native-local" build +T.A:c.o.export
 test_cmd_eq 'ir/T/A.c' materialized native-local
 files_match "$W/seed" "$W/native-local" T.A:c
 held_only "$W/native-local" T.A c
-if [ -f "$W/facet-seed/.lake/build/ir/M.bc" ]; then
-  clone_held bc-native facet-held
-  service_at bc-native "$W/bc-native" build +M:bc.o
-  test_cmd_eq 'ir/M.bc' materialized bc-native
-  files_match "$W/facet-seed" "$W/bc-native" M:bc
-  held_only "$W/bc-native" M bc
-fi
+while read -r kind facet reader; do
+  [[ $kind = module && $reader = bitcode-native ]] || continue
+  if [ ! -f "$W/facet-seed/.lake/build/ir/M.bc" ]; then
+    not_run "$facet" "$no_bitcode"
+    continue
+  fi
+  row "$facet"
+  ext=${facet#module.}
+  label="native-$ext"
+  clone_held "$label" facet-held
+  service_at "$label" "$W/$label" build "+M:$ext"
+  test_cmd_eq 'ir/M.bc' materialized "$label"
+  files_match "$W/facet-seed" "$W/$label" M:bc
+  held_only "$W/$label" M bc
+done < facets.txt
 
 # A module in a precompiled library supplies both module and native inputs to its importer.
 # Only native outputs need local paths here, not the precompiled module's Lean artifacts.
@@ -412,6 +453,7 @@ while read -r kind facet reader; do
     package) [ "$reader" != cache ] || continue; target='' ;;
     *) continue ;;
   esac
+  row "$facet"
   label="aggregate-$kind-$name"
   service_at "$label" "$W/drivers" query "$target:$name"
   for mod in "${chain[@]}" T Driver; do held_only "$W/drivers" "$mod"; done
@@ -420,6 +462,7 @@ done < facets.txt
 # Package archive facets use their own transport, not a module's service record.
 while read -r kind facet reader; do
   [[ $kind = package && $reader = cache ]] || continue
+  row "$facet"
   name=${facet#package.}
   label="aggregate-package-$name"
   clone_held "$label"
@@ -452,11 +495,19 @@ while read -r kind facet _; do
     input_dir) target=inputs ;;
     *) continue ;;
   esac
+  row "$facet"
   name=${facet#*.}
   label="$kind-$name"
   service_at "$label" "$W/externals" -f lakefile.lean query "$target:$name"
   for mod in "${chain[@]}"; do held_only "$W/externals" "$mod"; done
 done < facets.txt
+
+# Every facet that facets.txt lists, and no other, has a row above that ran or a note of why it could not run here.
+grep -v '^#' facets.txt | cut -d ' ' -f 2 | sort > "$W/listed-facets"
+touch "$W/facet-not-run"
+cut -d : -f 1 "$W/facet-not-run" | sort -u - "$W/facet-rows" > "$W/row-facets"
+test_cmd diff -u "$W/listed-facets" "$W/row-facets"
+sed 's/^/NOT RUN /' "$W/facet-not-run"
 
 # These commands inspect configuration, sources, scripts, or cache metadata,
 # not outputs of a module. Each starts with a copy of the held traces.

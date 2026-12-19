@@ -1999,9 +1999,11 @@ def main (args : List String) : IO Unit := do
 "#
 
 /-- The hash action needs uploads that eager builds avoid. On `UNAVAILABLE` or `TIMEOUT`, `none` asks the caller to
-fetch and hash the outputs locally instead, without changing the session's verdict on other requests. -/
+fetch and hash the outputs locally instead, without changing the session's verdict on other requests. With
+`skipCacheLookup`, the action runs past the action cache and no lost input is made again, so hashes for all `files` show
+that the service holds each blob, and a lost one answers `none`. -/
 public def hashHeldFiles (s : RemoteSession) (target : String)
-    (files : Array (String × FilePath × RemoteExec.RecordOutput)) :
+    (files : Array (String × FilePath × RemoteExec.RecordOutput)) (skipCacheLookup := false) :
     JobM (Except PromotionError (Option (Array Hash))) := do
   if files.isEmpty then return .ok (some #[])
   let rels := files.map (·.1)
@@ -2018,7 +2020,11 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     ("mnemonic", "LakeHash"),
     ("target", s!"{target}:hashes")]
   let byDigest := files.map fun (_, file, o) => (o.digest, file)
-  let (_, answer) ← match ← runRetryingLost s (pure (.ok (params, byDigest))) (noteOutage := false) with
+  let ran : Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult) ← if skipCacheLookup then
+      Except.ok <$> runPreparedAction s (params.setObjVal! "skipCacheLookup" (true : Json)) (byDigest.map (·.1)) none
+        (noteOutage := false)
+    else runRetryingLost s (pure (.ok (params, byDigest))) (noteOutage := false)
+  let (_, answer) ← match ran with
     | .ok answer => pure answer
     | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"

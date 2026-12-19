@@ -235,7 +235,9 @@ def mappings(seed, tree, seed_cache, cache, *modules):
         name = f"{lazy_trace['depHash']}.json"
         ref, actual = (read_json(Path(d) / 'outputs/cutoff' / name) for d in (seed_cache, cache))
         assert ref['data'] == actual['data'] and ref['remote'] == actual['remote'] == lazy_trace['remote'], (mod, ref, actual)
-        for descr in actual['data'].values():
+        descrs = [d for v in actual['data'].values() for d in (v if isinstance(v, list) else [v])]
+        assert any(d.endswith('.olean') for d in descrs if isinstance(d, str)), (mod, actual['data'])
+        for descr in descrs:
             if isinstance(descr, str) and not descr.endswith('.usepack'):
                 assert not (Path(cache) / 'artifacts' / descr).exists(), (mod, descr)
 
@@ -284,16 +286,48 @@ def same_record(before, after, log, target):
     assert row['exitCode'] is None, row
 
 
-def service_files(tree, log, cas, target):
+def service_result(log, cas, target):
+    """The fake's action-cache result of `target`'s `run` in `log`: the service's record, not Lake's."""
     req, = (r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['target'] == target)
     key, = (k for k, action in actions(Path(log)) if action['argv'] == req['argv'] and action['outputs'] == req['outputs'])
-    result = read_json(Path(cas) / 'ac' / key)
-    want = {}
-    for out in result['outputs']:
-        ext = out['rel'].split(f'/{module_path(target)}.', 1)[1]
-        want[ext] = dict(digest=out['digest'], executable=out['executable'])
+    return read_json(Path(cas) / 'ac' / key)
+
+
+def service_outputs(log, cas, target):
+    return {out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
+            for out in service_result(log, cas, target)['outputs']}
+
+
+def service_files(tree, log, cas, target):
+    result = service_result(log, cas, target)
+    want = {ext: dict(digest=out['digest'], executable=out['executable'])
+            for ext, out in service_outputs(log, cas, target).items()}
     assert want and trace(tree, target)['remote'] == dict(action=result['action'], outputs=want), (tree, want)
     held(tree, target, *want)
+
+
+def untraced(log, cas, tree, *modules):
+    """Each module has no trace, and every output of its service result is in the build directory with the service's
+    bytes; Lake packs the cutoff records into the `.usepack`."""
+    for mod in modules:
+        assert not stem(Path(tree), mod).with_suffix('.trace').exists(), mod
+        outs = service_outputs(log, cas, mod)
+        assert {'olean', 'olean.server', 'olean.private', 'ilean', 'ir.sig', 'ir', 'c'} <= outs.keys(), (mod, outs)
+        for ext, out in outs.items():
+            if ext not in ('usage', 'resolved'):
+                assert digest(local_path(tree, mod, ext).read_bytes()) == out['digest'], (mod, ext)
+
+
+def service_fetched(seed, tree, log, cas, *specs):
+    """Each fetched file `MODULE:EXT` has the bytes of the service's record of its module's `run` in `log` and of the
+    seed's file, and the seed's Lake hash."""
+    for spec in specs:
+        mod, ext = spec.split(':')
+        want, got = (local_path(t, mod, ext) for t in (seed, tree))
+        data = got.read_bytes()
+        assert digest(data) == service_outputs(log, cas, mod)[ext]['digest'], (spec, got)
+        assert data == want.read_bytes(), (spec, want, got)
+        assert Path(f'{got}.hash').read_text() == Path(f'{want}.hash').read_text(), (spec, got)
 
 
 def promotion(tree, log, seed_parts, *modules):
@@ -350,7 +384,8 @@ def remote_digest(tree, module, ext):
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
-    saved_artifacts, cutoff, same_record, service_files, promotion, setup_paths, all_fetched, sandbox_result,
+    saved_artifacts, cutoff, same_record, service_files, untraced, service_fetched, promotion, setup_paths, all_fetched,
+    sandbox_result,
 )}
 COMMANDS['digest'] = remote_digest
 
