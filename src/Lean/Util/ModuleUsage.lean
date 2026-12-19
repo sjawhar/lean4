@@ -1867,8 +1867,8 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
   let digested := dual.toList.toArray.filterMap fun (m, i) => do
     return (m, (← Markers.ofPayload? (tableOf i)).provides)
   let closureRead := reads.foundAll.isSome
-  return { used, found, readDecls, readModules, readHeaders, digested := digested.qsort (Name.quickLt ·.1 ·.1),
-    closureRead }
+  return { used, found, readDecls, readModules, readHeaders, closureRead,
+           digested := digested.qsort (Name.quickLt ·.1 ·.1) }
 
 /-- A digest of a module's imports as its header lists them (`ModuleData.imports`, `ModuleHeader.imports`), each with
 its flags: Lake compares the one the compile recorded for each module of its closure (`closureFlat`) with the module's
