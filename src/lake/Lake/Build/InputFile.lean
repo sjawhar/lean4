@@ -20,32 +20,33 @@ open System (FilePath)
 namespace Lake
 
 /--
-The path an input target of the package in `pkgDir` returns for its configured `path` (`pkgDir / path`), as its trace
-holds it: exactly as written, with the workspace's directory left out. An absolute `path` is itself; a relative one is
-the package's directory below the workspace's directory, as `pkgDir` writes it, and `path`. Within one workspace
-directory, the path a dependent receives is thus a function of the trace, so a dependent that uses it, whether it reads
-the file by that path or writes the path out, builds again whenever a fresh build would see another path. A move of the
-whole workspace keeps the trace, so a dependent that writes out the absolute path it received keeps the old one, as
-without the path in the trace. Nothing is normalized: another spelling of the same file builds again, which a fresh
-build might need, as a `..` or a symbolic link in the spelling depends on the file system. Directory separators are
-kept as written, so a trace need not match across platforms.
+The part of an input target's trace that names its file or directory: the configured `path` exactly as written (an
+absolute one included), not the package's directory. A changed configured path builds the dependents again, while a
+package's traces are the same wherever the package sits in the workspace (the root, a path dependency, or a Git
+dependency under the packages directory), as stock Lake's are: outputs and traces built in one place, committed to the
+package's repository or uploaded to a cache, still hold in another.
+
+Limit, as in stock Lake: a relocation that changes the package-prefixed paths the target returns, but leaves the
+configured path, the selected names below an `input_dir` and the bytes unchanged, keeps the trace, so no dependent
+builds again. So a dependent, in another package or in the same one, that embeds the absolute path it received or reads
+the file through a path naming the package's directory keeps its old output after the package moves within the
+workspace (another `require` path) or the whole workspace moves, where a fresh build would differ; and a
+location-sensitive output reused from a cache holds the paths of the checkout location it was built at. A changed
+configured path, absolute or computed, is still hashed and builds the dependents again. Nothing is normalized: another
+spelling of the same file builds again once, and directory separators are kept as written, so a trace need not match
+across platforms.
 -/
-def inputPathKey (pkgDir path : FilePath) : JobM (Array String) := do
-  if path.isAbsolute then return #[path.toString]
-  let ws := (← getRootPackage).dir.toString
-  let dir := pkgDir.toString
-  let below := ws.push FilePath.pathSeparator
-  let rel := if dir == ws then "" else if dir.startsWith below then (dir.dropPrefix below).toString else dir
-  return #[rel, path.toString]
+def inputPathKey (path : FilePath) : Array String :=
+  #[path.toString]
 
 /-! ## Input File -/
 
-/-- The job of the input file, whose trace holds the path it returns (`inputPathKey`) as well as its bytes. Its caption
+/-- The job of the input file, whose trace holds its configured path (`inputPathKey`) as well as its bytes. Its caption
 is the file's path, as a stock input file's (`inputFile`), so a dependent's trace names the file. -/
 def InputFile.recFetch (t : InputFile) : FetchM (Job FilePath) :=
   withRegisterJob s!"{t.name}" do
   (← inputFile t.path t.text).mapM (sync := true) fun p => do
-    addPureTrace (← inputPathKey t.pkg.dir t.config.path) "path"
+    addPureTrace (inputPathKey t.config.path) "path"
     setTraceCaption p.toString
     return p
 
@@ -63,13 +64,13 @@ public def InputFile.initFacetConfigs : DNameMap (KFacetConfig InputFile.facetKi
 
 /-! ## Input Directory -/
 
-/-- The job of the input directory, whose trace holds the path of the directory (`inputPathKey`) as well as its files
-and their paths below it (`inputDir`), which determine the paths it returns. Its caption is the directory's path, as a
+/-- The job of the input directory, whose trace holds its configured path (`inputPathKey`) as well as its files and
+their paths below it (`inputDir`), which determine the paths it returns. Its caption is the directory's path, as a
 stock input directory's (`inputDir`). -/
 def InputDir.recFetch (t : InputDir) : FetchM (Job (Array FilePath)) :=
   withRegisterJob s!"{t.name}" do
   (← inputDir t.path t.text t.filter).mapM (sync := true) fun ps => do
-    addPureTrace (← inputPathKey t.pkg.dir t.config.path) "path"
+    addPureTrace (inputPathKey t.config.path) "path"
     setTraceCaption t.path.toString
     return ps
 

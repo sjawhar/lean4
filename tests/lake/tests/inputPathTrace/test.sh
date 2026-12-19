@@ -3,14 +3,20 @@ source ../common.sh
 
 ./clean.sh
 
-# A file that a library `needs` (an `input_file` or an `input_dir`) renamed, moved, respelled or relinked: a dependent
-# must build again whenever a fresh build would see another path or other bytes, and may be kept otherwise. The trace
-# holds the path the target returns exactly as written, without the workspace's directory (the package's directory
-# below it and the configured path, or an absolute configured path), and an `input_dir` trace each file's path below
-# the directory, beside the bytes. Nothing is normalized: `via/..` resolves through the file system, so a spelling with
-# it is a path of its own. Control: a change of the bytes alone builds the dependent again; a move of the whole
-# workspace, or a symbolic link repointed to the same bytes, does not. Each case runs in a subshell of its own (with
-# `set -e`, which a `||` would turn off), in its own package under `work`, and every case runs even after one fails.
+# A file that a library `needs` (an `input_file` or an `input_dir`) renamed, respelled or relinked: a dependent must
+# build again whenever a fresh build would see another configured path or other bytes, and may be kept otherwise. The
+# trace holds the configured path exactly as written (an absolute one included), not the package's place in the
+# workspace, and an `input_dir` trace each file's path below the directory, beside the bytes. So one package's traces
+# are the same wherever it sits in the workspace (`placement`). Limit, as in stock Lake: a relocation that changes the
+# package-prefixed paths a target returns, but leaves the configured path, the selected names below an `input_dir` and
+# the bytes unchanged, keeps the trace, so no dependent builds again: a dependent, in another package or the same one,
+# that embeds the absolute path it received or reads the file through a path naming the package's directory keeps its
+# old output after the package moves within the workspace or the whole workspace moves, and a location-sensitive output
+# reused from a cache holds the paths of the checkout location it was built at. A changed configured path, absolute or
+# computed, is still hashed. Nothing is normalized: `via/..` resolves through the file system, so a spelling with it is
+# a path of its own. Control: a change of the bytes alone builds the dependent again; a move of the whole workspace,
+# or a symbolic link repointed to the same bytes, does not. Each case runs in a subshell of its own (with `set -e`,
+# which a `||` would turn off), in its own package under `work`, and every case runs even after one fails.
 
 # pkg TARGET: a package in the current directory whose library `needs` the target `res` (TARGET, its configuration),
 # with `res/P.txt` holding `hello`
@@ -69,31 +75,26 @@ file_case() {
   test_err 'no such file or directory' build
 }
 
-# A dependency package moved within the workspace (`old` to `new`, its `require` path changed and the manifest updated):
-# the root's module reads the dependency's target by a path that names the dependency's directory, so it must build
-# again, and fail as a fresh build does. The target's own configured path is the same in both places.
-# move_case KIND TARGET_PATH B_SOURCE: package `dep` at `old` has the target `res` of kind KIND and path TARGET_PATH
-# (within `old`, with `old/r/P.txt` holding `hello`), which the root's library `T` `needs`; B_SOURCE is `T.B`'s source
-move_case() {
-  mkdir -p "work/move_$1"
-  cd "work/move_$1"
-  mkdir -p old/r T
-  printf 'name = "dep"\n\n[[%s]]\nname = "res"\npath = "%s"\n' "$1" "$2" > old/lakefile.toml
-  printf hello > old/r/P.txt
-  printf 'name = "test"\ndefaultTargets = ["T"]\n\n[[require]]\nname = "dep"\npath = "old"\n\n[[lean_lib]]\nname = "T"\nneeds = ["dep/res"]\n' \
+# A dependency's target that the root's library `needs`: a change of its bytes builds the root's module again. (A move
+# of the dependency within the workspace keeps the trace: the limit the header states.)
+# dep_case KIND TARGET_PATH B_SOURCE: package `dep` at `d` has the target `res` of kind KIND and path TARGET_PATH
+# (within `d`, with `d/r/P.txt` holding `hello`), which the root's library `T` `needs`; B_SOURCE is `T.B`'s source
+dep_case() {
+  mkdir -p "work/dep_$1"
+  cd "work/dep_$1"
+  mkdir -p d/r T
+  printf 'name = "dep"\n\n[[%s]]\nname = "res"\npath = "%s"\n' "$1" "$2" > d/lakefile.toml
+  printf hello > d/r/P.txt
+  printf 'name = "test"\ndefaultTargets = ["T"]\n\n[[require]]\nname = "dep"\npath = "d"\n\n[[lean_lib]]\nname = "T"\nneeds = ["dep/res"]\n' \
     > lakefile.toml
   printf 'import T.B\n' > T.lean
   printf '%s\n' "$3" > T/B.lean
   test_out 'P.txt: hello' build
-  echo "# TEST: $1 of a dependency, bytes changed (control)"
-  printf hellx > old/r/P.txt
+  echo "# TEST: $1 of a dependency, nothing changed (control: kept)"
+  test_out 'Replayed T.B' build -v
+  echo "# TEST: $1 of a dependency, bytes changed"
+  printf hellx > d/r/P.txt
   test_out 'P.txt: hellx' build
-  echo "# TEST: $1 of a dependency, the dependency moved with its bytes kept"
-  mv old new
-  sed_i 's|^path = "old"$|path = "new"|' lakefile.toml
-  test_run update
-  test_cmd grep -q '"new"' lake-manifest.json
-  test_err 'no such file or directory' build
 }
 
 # Another spelling of the same file (`./res/P.txt` for `res/P.txt`) builds again once: the target returns another path,
@@ -319,11 +320,11 @@ set +e
 [ $? = 0 ] || failed+=(input_dir)
 (set -e; file_case)
 [ $? = 0 ] || failed+=(input_file)
-(set -e; move_case input_file r/P.txt \
-  $'def b : String := include_str "../old/r/P.txt"\n#eval IO.println s!"P.txt: {b}"')
-[ $? = 0 ] || failed+=(move_input_file)
-(set -e; move_case input_dir r $'#eval show IO Unit from do\n  for e in (← System.FilePath.readDir "old/r") do\n    IO.println s!"{e.fileName}: {← IO.FS.readFile e.path}"')
-[ $? = 0 ] || failed+=(move_input_dir)
+(set -e; dep_case input_file r/P.txt \
+  $'def b : String := include_str "../d/r/P.txt"\n#eval IO.println s!"P.txt: {b}"')
+[ $? = 0 ] || failed+=(dep_input_file)
+(set -e; dep_case input_dir r $'#eval show IO Unit from do\n  for e in (← System.FilePath.readDir "d/r") do\n    IO.println s!"{e.fileName}: {← IO.FS.readFile e.path}"')
+[ $? = 0 ] || failed+=(dep_input_dir)
 (set -e; spelling_case)
 [ $? = 0 ] || failed+=(spelling)
 for kind in input_file input_dir; do
