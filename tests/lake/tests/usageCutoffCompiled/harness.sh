@@ -5,6 +5,12 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
+# With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
+# writes a state's files, and the cases `module-exceptions.txt` lists are skipped.
+fixtures_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+modulize() { if [ "${MODULE_FIXTURES:-}" = 1 ]; then python3 "$fixtures_dir/modulize.py"; fi; }
+# reads.sh finds the refusals' digest script in the current directory, which a module driver is not.
+if [ "${MODULE_FIXTURES:-}" = 1 ]; then rf_digest=$fixtures_dir/../usageCutoffRefusals/usagedigest.lean; fi
 
 rm -rf work
 mkdir -p work/cut work/fresh
@@ -71,7 +77,7 @@ run_case() {
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
   fi
-  if ! (cd "$cut" && "${c}_s0" && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
+  if ! (cd "$cut" && "${c}_s0" && modulize && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
     cat "cut/$n.0.log"
     echo "FAILURE: $n: state 0 does not build"
     return 2
@@ -83,7 +89,7 @@ run_case() {
       return 1
     fi
   fi
-  (cd "$cut" && "${c}_s1")
+  (cd "$cut" && "${c}_s1" && modulize)
   rc=0
   (cd "$cut" && env "${env[@]}" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
@@ -94,13 +100,13 @@ run_case() {
     cutrc=$((cutrc + rc))
     (cd "$cut" && observe $rc ../$n.2.log) > cut/$n.obs2
     mkdir -p "cut/$n.shared"
-    (cd "cut/$n.shared" && "${c}_s0" && "${c}_s1")
+    (cd "cut/$n.shared" && "${c}_s0" && modulize && "${c}_s1" && modulize)
     rcs=0
     (cd "cut/$n.shared" && env "${env[@]}" "$LAKE" build -v > ../$n.shared.log 2>&1) || rcs=$?
     (cd "cut/$n.shared" && observe $rcs ../$n.shared.log) > cut/$n.shared.obs
   fi
   rc=0
-  (cd "$fresh" && "${c}_s0" && "${c}_s1" && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
+  (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
   for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
@@ -2558,8 +2564,12 @@ if [ -z "$cases" ]; then
 fi
 failed=()
 # `NAME:cache` runs a case with the artifact cache (see `run_case`).
-# Each case ends with one line `CASE NAME: PASS` or `CASE NAME: FAIL`.
+# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`.
 for c in $cases; do
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
+    skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
+    if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
+  fi
   rc=0
   case $c in
     *:cache) run_case "${c%:cache}" cache || rc=$? ;;
