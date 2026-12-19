@@ -5,8 +5,10 @@ open Lean
 `LEAN_HEARTBEAT_REPORT=1` (LINUX-2693): `lean` writes a `.hbreport` next to the `.olean`, one row per command with the
 heartbeats used and the budget at its tightest check and the heartbeat exceptions thrown in it, caught or not. A module
 that catches a synthesis timeout reports `thrown=1`; a module with ample headroom reports `thrown=0` and checks far from
-their budgets; its three commands and the end of input (`Lean.Parser.Command.eoi`) give four command rows. Without
-the variable no report is written.
+their budgets; its three commands and the end of input (`Lean.Parser.Command.eoi`) give four command rows. A
+declaration whose `«»`-quoted name holds a newline and a tab keeps its row on one line, with those characters written
+`\n` and `\t` and `\` written `\\`; with the end of input it gives two command rows, and every row, the `<outside>` row
+of checks outside every command included, has five fields. Without the variable no report is written.
 -/
 
 def report (src : String) (on : Bool := true) : IO (Option (List (List String))) := IO.FS.withTempDir fun dir => do
@@ -34,6 +36,9 @@ example : 2 + 2 = 4 := by decide
 def x : Nat := 1
 "
 
+def quoted := "def «a\nb\tc\\d» : Nat := 1
+"
+
 def header (r : List (List String)) : List String := (r.head!.head!.splitOn " ")
 
 #eval show IO Unit from do
@@ -50,3 +55,6 @@ def header (r : List (List String)) : List String := (r.head!.head!.splitOn " ")
     checked: {decide (checked.length > 0)}, all under a tenth of their budget: {roomy}, \
     a row named x: {rows.any (·[1]! == "x")}"
   IO.println s!"off: report written: {(← report ample (on := false)).isSome}"
+  let some q ← report quoted | throw <| IO.userError "no report"
+  IO.println s!"quoted: command rows: {(q.tail!.filter (·[0]! != "-")).length}, \
+    all of five fields: {q.tail!.all (·.length == 5)}, name: {q.tail!.head![1]!}"

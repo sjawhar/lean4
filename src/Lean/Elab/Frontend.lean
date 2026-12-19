@@ -281,6 +281,16 @@ private def heartbeatCommandName (stx : Syntax) : String :=
   | some d => d[0].getId.toString
   | none => stx.getKind.toString
 
+/-- A field of the heartbeat report: `s` with `\`, newline and tab written `\\`, `\n` and `\t`, so that every row is one
+line of tab-separated fields (a `«»`-quoted name can hold newlines and tabs). -/
+private def heartbeatReportField (s : String) : String :=
+  s.foldl (init := "") fun out c =>
+    match c with
+    | '\\' => out ++ "\\\\"
+    | '\n' => out ++ "\\n"
+    | '\t' => out ++ "\\t"
+    | c => out.push c
+
 /-- With `LEAN_HEARTBEAT_REPORT=1` (`Core.heartbeatReportOn`), the heartbeat report written next to the `.olean` (with
 the extension `hbreport`). It decides nothing. Line 1 is `# heartbeat-report v1 module=M thrown=N kernel_thrown=K`, the
 heartbeat exceptions of the elaborator and of the kernel, caught or not. Then one tab-separated row per command, by
@@ -288,7 +298,8 @@ position: `line:column`, the command's name (`heartbeatCommandName`), the heartb
 tightest check (the largest used/budget among all of the command's checks, `maxHeartbeats`, `synthInstance` and any
 other scope, on any thread; `0 0` when it made none), and the exceptions thrown in it. The end of input is a command
 too (`Lean.Parser.Command.eoi`). Checks at a position outside every command go to a row whose position is `-` and name
-`<outside>`. Kernel exceptions have no position. -/
+`<outside>`. Kernel exceptions have no position. The module and command names are written with `\`, newline and tab
+escaped (`heartbeatReportField`), so every row is one line. -/
 private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileMap : FileMap)
     (trees : Array InfoTree) : IO Unit := do
   let flat ← Core.heartbeatReportRows
@@ -311,13 +322,13 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
     let (u, m, t) := rows[j]!
     let (u, m) := if max > 0 && (m == 0 || used * m > u * max) then (used, max) else (u, m)
     rows := rows.set! j (u, m, t + thrown)
-  let mut out := s!"# heartbeat-report v1 module={module} thrown={flat[flat.size - 2]!} \
+  let mut out := s!"# heartbeat-report v1 module={heartbeatReportField module.toString} thrown={flat[flat.size - 2]!} \
     kernel_thrown={flat[flat.size - 1]!}\n"
   for j in [0:cmds.size] do
     let (start, _, name) := cmds[j]!
     let p := fileMap.toPosition ⟨start⟩
     let (u, m, t) := rows[j]!
-    out := out ++ s!"{p.line}:{p.column}\t{name}\t{u}\t{m}\t{t}\n"
+    out := out ++ s!"{p.line}:{p.column}\t{heartbeatReportField name}\t{u}\t{m}\t{t}\n"
   let (u, m, t) := rows[cmds.size]!
   if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
   IO.FS.writeFile path out
