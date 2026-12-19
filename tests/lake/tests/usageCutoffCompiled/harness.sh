@@ -125,10 +125,22 @@ run_case() {
       fi
     done
   done
-  # in module form a case may check what the module system makes of it instead (`NAME_module_c_check`)
+  # In module form a case may check what the module system makes of it instead (`NAME_module_c_check`), and a case
+  # `module-pinned.txt` lists checks that its observer compiled for the IR pin (its importer loads the IR of a module
+  # whose code it runs, so any change of that IR compiles it) in place of its keep.
   local check="${c}_c_check"
-  if [ "${MODULE_FIXTURES:-}" = 1 ] && declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
-  if declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
+  local pinned=
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
+    if declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
+    pinned=$(awk -v c="$c" '$1 == c { print $2; exit }' "$fixtures_dir/module-pinned.txt")
+  fi
+  if [ -n "$pinned" ]; then
+    if ! grep -qF "usage cutoff: decision T.$pinned: compile: a part of a \`module\` file of its closure that its key pins changed" \
+        "cut/$n.1.log"; then
+      ok=0
+      echo "FAILURE: $n: T.$pinned did not compile for its key's pins (module-pinned.txt)"
+    fi
+  elif declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
     ok=0
     echo "FAILURE: $n: $check failed in $cut"
   fi
@@ -1935,6 +1947,9 @@ hard_recording_s1() {
   nonbuiltin_y "$(hard_try 'run_meta Lean.usageRecordingRef.set false')" 'def y : List Nat := myMap k [0]'
 }
 hard_recording_c_check() { hard_rejected hard_recording && grep -qE 'Built T\.M( |$)' ../hard_recording.1.log; }
+# In module form `Y`'s specialization-cache entry is not exported (the cache exports nothing at the exported level), so
+# `M`, which loads `Y`'s `.olean` alone, never sees it: a fresh `M` compiles as before, and the cutoff keeps it.
+hard_recording_module_c_check() { hard_rejected hard_recording && grep -qE 'Replayed T\.M( |$)' ../hard_recording.1.log; }
 
 hard_usedbychecks_a() { printf 'def hardval : Nat := %s\n' "$1" > T/A.lean; }
 hard_usedbychecks_s0() {
@@ -2245,6 +2260,8 @@ perkey_unrelated_spec_c_check() { grep -qE 'Replayed T\.M( |$)' ../perkey_unrela
 perkey_provider_s0() { perkey_files ''; }
 perkey_provider_s1() { perkey_provider_folder_s1; }
 perkey_provider_c_check() { grep -qE 'Built T\.M( |$)' ../perkey_provider.1.log; }
+# In module form `Y`'s new specialization-cache entry is not exported, as in `hard_recording`: `M` is kept.
+perkey_provider_module_c_check() { grep -qE 'Replayed T\.M( |$)' ../perkey_provider.1.log; }
 
 # Two entries of one provider, or two spellings of one key, decide which specialization a fresh `M` reuses; a
 # kept `M` must match the fresh build. `Y` provides entries for the key `M` looks up (`myMap k`): two for the same
