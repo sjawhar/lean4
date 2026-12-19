@@ -237,22 +237,28 @@ C.Q 5
 C.R 5
 C.S 5" cat setup.out
 
-# Records of module-system artifacts are kept per module and artifact level. `C.Q9` reads `C.P9`'s public artifacts and
-# `C.N9` its private ones, each publishing a record; `C.R9` reads the public ones again. `C.T9`, a non-`module`
-# importer, reads the private ones and takes `C.N9`'s record. With records keyed by module alone, the public read
-# replaces the private record, and `C.T9` reads `C.P9` again.
+# A non-`module` importer of `module` files: `C.T9` loads every `module` file of its closure with its private part.
+# `C.P9`, `C.Q9` and `C.N9` are loaded at the exported level by another loaded `module` file too, so they are guarded and
+# pinned whole in `C.T9`'s key; `C.R9`, which only `C.T9` imports, is read through its private view (bound to all three
+# parts) and pinned for its IR alone. So an edit to `C.R9` that `C.T9` does not read and that leaves its IR as it was
+# (a theorem) keeps it, and an edit to `C.Q9` compiles it.
 printf 'module\npublic def p9 : Nat := 1\n' > c/C/P9.lean
 printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\n' > c/C/Q9.lean
 printf 'module\nimport C.Q9\nimport all C.P9\npublic def n9 : Nat := p9\n' > c/C/N9.lean
 printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\n' > c/C/R9.lean
 printf 'import C.R9\ntheorem t9 : p9 = 1 := rfl\n' > c/C/T9.lean
 (cd c && test_run build C.T9)
-printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\npublic def q9unused : Nat := 0\n' > c/C/Q9.lean
-printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\npublic def r9unused : Nat := 0\n' > c/C/R9.lean
+test_cmd_out '[["C","P9"],true]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
+test_cmd_out '[["C","R9"],false]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
+printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\npublic theorem r9t : 1 = 1 := rfl\n' > c/C/R9.lean
 sleep 3
 (cd c && "$LAKE" build -v C.T9) > t9.log 2>&1 || { cat t9.log; test_exp false; }
 cat t9.log
-match_text "usage cutoff: decision C.T9 fact arts C.P9" t9.log
+match_text "usage cutoff: decision C.T9: upToDate" t9.log
+printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\npublic def q9unused : Nat := 0\n' > c/C/Q9.lean
+sleep 3
+(cd c && "$LAKE" build -v C.T9) > t9.log 2>&1 || { cat t9.log; test_exp false; }
+match_text "usage cutoff: decision C.T9: compile: a part of a \`module\` file of its closure that its key pins changed" t9.log
 
 # A view is frozen at the first binding of the importee in the build, and a later usage-index pre-filter reads it.
 # J's check binds A (its own `.usage` no longer matches its key, so the check stops after the closure) and publishes

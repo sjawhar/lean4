@@ -125,9 +125,12 @@ run_case() {
       fi
     done
   done
-  if declare -F "${c}_c_check" > /dev/null && ! (cd "$cut" && "${c}_c_check"); then
+  # in module form a case may check what the module system makes of it instead (`NAME_module_c_check`)
+  local check="${c}_c_check"
+  if [ "${MODULE_FIXTURES:-}" = 1 ] && declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
+  if declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
     ok=0
-    echo "FAILURE: $n: ${c}_c_check failed in $cut"
+    echo "FAILURE: $n: $check failed in $cut"
   fi
   # The cutoff's promise is that what it keeps is what a clean build produces. For the cutoff tree, and in cache
   # mode for the tree restored from the shared cache, the clean build has the cutoff on (a build without it
@@ -1888,7 +1891,7 @@ td_check() {
     out=$("$LAKE" env lean TableIn$m.lean 2>&1) || { echo "$out"; return 1; }
     echo "$m: $out"
     want=true
-    if [ "$1" = hq ] && ! echo "$out" | grep -q ' hq=T\.K$'; then want=false; fi
+    if [ "$1" = none ] || { [ "$1" = hq ] && ! echo "$out" | grep -q ' hq=T\.K$'; }; then want=false; fi
     echo "$out" | grep -q "^T.A holds=$want equal=true fresh=" || return 1
   done
 }
@@ -1912,6 +1915,10 @@ td_hint_c_check() {
   p=$(td_fresh P) q=$(td_fresh Q)
   [ -n "$p" ] && [ "$p" != "$q" ]
 }
+# In module form `A` imports `K` at its exported level, so its record answers `T.hQ` with `K`'s exported digest, while
+# each `TableIn` script, a non-`module` file, loads `K`'s private part: the record holds in none of them, and each
+# computes the digest itself.
+td_hint_module_c_check() { td_check none; }
 
 # A control for the comparison of failing builds: `scoped_inst` with a module `N` that fails in state 1, so the
 # build fails while `M` and `W` are kept; the outputs both builds produced must still agree.
