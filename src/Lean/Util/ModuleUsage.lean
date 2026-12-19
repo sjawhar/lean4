@@ -315,7 +315,7 @@ private builtin_initialize ext : PersistentEnvExtension (Name × Digest) (Name �
 
 /-- The exported digests (E) of the `module` files an importer loads with their private part, which `ext` gives it
 their private digests of. -/
-private structure ExportedState where
+structure ExportedState where
   importedModuleEntries : Array (Array (Name × Digest)) := #[]
   /-- The current module's exported payload, as `State.localExported?`. -/
   local? : Option (Array (Name × Digest) × Markers) := none
