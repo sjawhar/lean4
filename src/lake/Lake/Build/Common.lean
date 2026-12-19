@@ -1398,6 +1398,8 @@ If `text := true`, the files are handled as text files rather than a binary file
 Any byte difference in a binary file will trigger a rebuild of its dependents.
 In contrast, text file traces have normalized line endings to avoid unnecessary
 rebuilds across platforms.
+The trace also holds each file's path below `path`, so renaming a file with its
+bytes kept triggers a rebuild too: a dependent that lists the directory reads the names.
 -/
 public def inputDir
   (path : FilePath) (text : Bool) (filter : FilePath → Bool)
@@ -1409,8 +1411,13 @@ public def inputDir
     -- Makes the order of files consistent across platforms
     let ps := ps.qsort (toString · < toString ·)
     return ps
-  job.bindM fun ps =>
-    Job.collectArray (traceCaption := path.toString) <$> ps.mapM (inputFile · text)
+  job.bindM fun ps => do
+    let files ← ps.mapM (inputFile · text)
+    let root := path.toString.push System.FilePath.pathSeparator
+    let names := ps.map fun p => (p.toString.dropPrefix root).toString
+    (Job.collectArray files (traceCaption := path.toString)).mapM (sync := true) fun ps => do
+      addPureTrace names "files"
+      return ps
 
 /--
 Build an object file from a source file job using `compiler`. The invocation is:
