@@ -2811,6 +2811,19 @@ def importOutputExts (arts : ImportArtifacts) : Array String := Id.run do
       exts := exts.push importArtExts[i]![j]!
   return exts
 
+/-- The imports of `imports` that miss an output file or, with `readUsage`, the usage pack beside their `.olean`, each
+with whether its outputs and whether its pack are missing. -/
+def missingImportOutputs (imports : NameMap ImportArtifacts) (readUsage : Bool) :
+    BaseIO (Array (Name × ImportArtifacts × Bool × Bool)) := do
+  let mut found := #[]
+  for (n, paths) in imports do
+    let missing ← paths.toArrays.anyM fun row => row.anyM fun path => return !(← path.pathExists)
+    let missingPack ← match (if readUsage then paths.olean? else none) with
+      | some olean => do pure !(← (UsagePack.packOf olean).pathExists)
+      | none => pure false
+    if missing || missingPack then found := found.push (n, paths, missing, missingPack)
+  return found
+
 mutual
 
 partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
@@ -2843,15 +2856,13 @@ partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
       unless (selected.find? ext).map (·.hash) == (arts.find? ext).map (·.hash) do
         error s!"{mod.name}: local compilation changed its .{ext}; run `lake build {mod.name}` again"
 
-/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. -/
+/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. The scan
+of the whole import closure (`missingImportOutputs`) does not wait, so the loop below, which can wait, runs only over
+the imports it finds: in a continuation-passing job monad each iteration of a waiting loop nests deeper on the
+worker's stack, whose touched pages stay resident, and every importer runs this. -/
 partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage := false) : JobM Unit := do
   unless (← getLakeEnv).remoteExec?.isSome do return
-  for (n, paths) in imports do
-    let missing ← paths.toArrays.anyM fun row => row.anyM fun path => return !(← path.pathExists)
-    let missingPack ← match (if readUsage then paths.olean? else none) with
-      | some olean => do pure !(← (UsagePack.packOf olean).pathExists)
-      | none => pure false
-    unless missing || missingPack do continue
+  for (n, paths, missing, missingPack) in ← missingImportOutputs imports readUsage do
     let some imp ← findModule? n | continue
     let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
     let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
