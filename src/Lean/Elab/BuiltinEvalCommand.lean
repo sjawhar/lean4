@@ -235,7 +235,7 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
     try
       -- Generate an action without executing it. We use `withoutModifyingEnv` to ensure
       -- we don't pollute the environment with auxiliary declarations.
-      let act : EvalAction ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
+      let (act, consts) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
         withSaveInfoContext do -- save the environment post-elaboration (for matchers, let rec, etc.)
           let e ← elabTermForEval term expectedType?
           -- If there is an elaboration error, don't evaluate!
@@ -246,10 +246,15 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
             throwError m!"Cannot evaluate, contains free variable{fvarIds.size.plural} {fvarMsg}"
           -- We want `#eval` to work even in the core library, so if `ofFormat` isn't available,
           -- we fall back on a `Format`-based approach.
-          if (← getEnv).contains ``Lean.MessageData.ofFormat then
+          let act ← if (← getEnv).contains ``Lean.MessageData.ofFormat then
             mkAct id (mkMessageData ·) e
           else
             mkAct Lean.MessageData.ofFormat (mkFormat ·) e
+          return (act, e.getUsedConstants)
+      -- The compile of the action's definition resumed the postponed declarations `e` uses inside
+      -- `withoutModifyingEnv`, which dropped them: compiled again here, they stay compiled for the
+      -- next evaluation
+      liftCoreM <| resumePostponedCompilation consts
       let res ← act.eval
       return Sum.inr (res, act.printVal)
     catch ex =>

@@ -983,6 +983,35 @@ where doCompile := do
 def compileDecl (decl : Declaration) (logErrors := true) : CoreM Unit := do
   compileDecls (Compiler.getDeclNamesForCodeGen decl) logErrors
 
+/--
+Resumes the compilation of each declaration of `declNames` whose compilation this module postponed
+(`compiler.postponeCompile`), with its postponed dependencies; the compiler installs it. It is
+`Lean.Compiler.LCNF.resumeCompilation`, which the compile of a declaration runs for the postponed
+declarations it uses.
+-/
+builtin_initialize resumePostponedCompilationRef : IO.Ref (Array Name → CoreM Unit) ←
+  IO.mkRef fun _ => pure ()
+
+/--
+Compiles, for good, the declarations among `declNames` whose compilation this module postponed
+(`compiler.postponeCompile`), with their postponed dependencies. An evaluation (`Meta.evalExpr`,
+`#eval`) compiles its auxiliary definition inside `withoutModifyingEnv`, which drops
+what that compile resumed, so every evaluation would compile the postponed declarations it uses
+again; it calls this outside. A failure leaves the environment as it was: the evaluation's own
+compile reports it.
+-/
+def resumePostponedCompilation (declNames : Array Name) : CoreM Unit := do
+  if declNames.all (← getEnv).isImportedConst then return
+  -- as `compileDecls`: the compile reads the checked declarations
+  let _ ← traceBlock "compiler env" (← getEnv).checked
+  let resume ← resumePostponedCompilationRef.get
+  withoutExporting do
+    let state ← Core.saveState
+    try
+      resume declNames
+    catch _ =>
+      state.restore
+
 private def recordOptionAccess (name : Name) (value : Option DataValue) : CoreM Unit := do
   if (← read).isRecordingDeps then
     -- Repeated lookups of an option dominate, so the membership test comes first. A lookup

@@ -16,7 +16,10 @@ public section
 namespace Lean.Meta
 
 unsafe def evalExprCore (α) (value : Expr) (checkType : Expr → MetaM Unit)
-    (safety := DefinitionSafety.safe) (checkMeta : Bool := true) : MetaM α :=
+    (safety := DefinitionSafety.safe) (checkMeta : Bool := true) : MetaM α := do
+  -- The postponed declarations `value` uses are compiled here for good: the compile inside
+  -- `withoutModifyingEnv` below would do it again for every evaluation
+  resumePostponedCompilation (← instantiateMVars value).getUsedConstants
   withoutModifyingEnv do
     -- Avoid waiting for all prior compilation if only imported constants are referenced. This is a
     -- very common case for tactic configurations (`Lean.Elab.Tactic.Config`).

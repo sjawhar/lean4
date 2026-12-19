@@ -260,6 +260,12 @@ builtin_initialize
   setBuiltinCompileDecls main
 
 builtin_initialize
+  -- As `PassManager.run` resumes the postponed declarations a compiled declaration uses
+  resumePostponedCompilationRef.set fun declNames => do
+    for declName in declNames do
+      resumeCompilation (Compiler.getImplementedBy? (← getEnv) declName |>.getD declName) {}
+
+builtin_initialize
   registerTraceClass `Compiler.init (inherited := true)
   registerTraceClass `Compiler.test (inherited := true)
   registerTraceClass `Compiler.result (inherited := true)
