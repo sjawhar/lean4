@@ -17,8 +17,9 @@ guard, recorded precisely, so that Lake can evaluate precise replacements of tho
 measure what they would keep, without changing what any build does (`Lake.Module.logUsageShadow`):
 
 - the closure guard (the closure digest of the `.usage`): reads of the module list (`moduleList`) and of single modules'
-  presence (`members`), the modules of the closure with `[init]` entries (`initMods`), the order of the closure's
-  toolchain imports and of its order-sensitive providers (`order`, with `orderWs`), the whole order (`fullOrder`), the
+  presence (`members`), the modules of the closure with `[init]` entries, each with its `moduleDigest` (`initMods`),
+  the order of the closure's toolchain imports and of its order-sensitive providers (`order`, with `orderWs`), the
+  whole order (`fullOrder`), the
   closure's cross-module compiler tables (`tables`), and the providers of each specialization-cache key it looked up in
   import order (`specProviders`);
 - the per-class instance guard: each instance query by the keys its retrieval computed (`instQueries`), with the classes
@@ -325,7 +326,7 @@ structure Record where
   instEntries : Array (Name × Array Key × Digest)
   moduleList : Bool
   members : Array (Name × Bool)
-  initMods : Array Name
+  initMods : Array (Name × Digest)
   orderWs : Array Name
   order : Digest
   fullOrder : Digest
@@ -349,7 +350,7 @@ def Record.toJson (r : Record) : Json :=
       .arr #[nameToJson c, .str (bytesHex (keysBytes ks)), Lean.toJson d]),
     ("moduleList", Lean.toJson r.moduleList),
     ("members", .arr <| r.members.map fun (m, p) => .arr #[nameToJson m, Lean.toJson p]),
-    ("initMods", names r.initMods),
+    ("initMods", .arr <| r.initMods.map fun (m, d) => .arr #[nameToJson m, Lean.toJson d]),
     ("orderWs", names r.orderWs),
     ("order", Lean.toJson r.order),
     ("fullOrder", Lean.toJson r.fullOrder),
@@ -382,6 +383,9 @@ def Record.ofJson? (j : Json) : Except String Record := do
     (← j.getObjValAs? (Array Json) "instQueries").mapM fun e => do
       let #[c, q, d] ← e.getArr? | throw "expected an instance query"
       return (← nameOfJson? c, ← queryOfBytes (← hexOf (← q.getStr?)), ← fromJson? d)
+  let initMods : Array (Name × Digest) ← (← j.getObjValAs? (Array Json) "initMods").mapM fun e => do
+    let #[m, d] ← e.getArr? | throw "expected an [init] module"
+    return (← nameOfJson? m, ← fromJson? d)
   return {
     usage := ← j.getObjValAs? Digest "usage"
     githash := ← j.getObjValAs? String "githash"
@@ -392,7 +396,7 @@ def Record.ofJson? (j : Json) : Except String Record := do
     instEntries
     moduleList := ← j.getObjValAs? Bool "moduleList"
     members
-    initMods := ← names "initMods"
+    initMods
     orderWs := ← names "orderWs"
     order := ← j.getObjValAs? Digest "order"
     fullOrder := ← j.getObjValAs? Digest "fullOrder"

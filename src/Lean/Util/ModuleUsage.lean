@@ -1506,11 +1506,15 @@ private def writeShadow (env : Environment) (snapshot : ReadSnapshot) (record : 
         some (m, specKeysOf (specCacheEntries env (some i)))
       else none
   let specProviderMods := specModules.filterMap fun (m, ks) => if ks.any (wanted.contains ·.1) then some m else none
-  -- the workspace modules with `[init]` entries, which run at import in import order
-  let initMods := names.zipIdx.filterMap fun (m, i) =>
+  -- the workspace modules with `[init]` entries, which run at import in import order, each with its `moduleDigest`,
+  -- which a change to an initializer's code changes even when its declarations' names stay
+  let initMods : Array (Name × Digest) := names.zipIdx.filterMap fun (m, i) =>
     if s.hasEntries i && (!(regularInitAttr.ext.getModuleEntriesRaw env i).isEmpty ||
-        !(regularInitAttr.ext.getModuleIREntriesRaw env i).isEmpty) then some m else none
-  let orderWs : Array Name := (kernelProviders ++ specProviderMods ++ initMods).qsort Name.quickLt |>.eraseReps
+        !(regularInitAttr.ext.getModuleIREntriesRaw env i).isEmpty) then
+      (s.importedModuleDigest? i).map (m, ·)
+    else none
+  let orderWs : Array Name :=
+    (kernelProviders ++ specProviderMods ++ initMods.map (·.1)).qsort Name.quickLt |>.eraseReps
   let orderSet : Std.HashSet Name := orderWs.foldl (·.insert ·) {}
   let inOrder (m : Name) : Bool :=
     !workspace m || orderSet.contains m || tableNonEmpty m ||
