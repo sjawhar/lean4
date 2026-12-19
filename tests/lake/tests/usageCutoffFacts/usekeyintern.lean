@@ -5,8 +5,8 @@ import Lean.Util.ModuleUsage.Basic
 `FromJson UsageImport`, which keeps each distinct name and prefix of a parse once (`Lake.intern`), gives what a decoder
 that does not share names gives (`refImport`): on the `importer` of every `.usekey` named on the command line, and on
 generated importers whose names share prefixes and have number components; and on each of those with one field or two
-fields removed, the same error. What it gives holds its body parsed (`deferred` evaluated), and in its head and body,
-equal names, and equal prefixes of names, are one object.
+fields removed, or with one field of the wrong type, the same error. What it gives holds its body parsed (`deferred`
+evaluated), and in its head and body, equal names, and equal prefixes of names, are one object.
 -/
 open Lean Lake ModuleUsage
 
@@ -155,6 +155,14 @@ def withEachRemoved (fields : List (String × Json)) : Array Json := Id.run do
         out := out.push (Json.mkObj (fields.filter fun (f, _) => f != k && f != k'))
   return out
 
+/-- `fields` as objects that each have one of them replaced by a value of the wrong type. -/
+def withEachWrong (fields : List (String × Json)) : Array Json := Id.run do
+  let mut out := #[]
+  for (k, _) in fields do
+    for wrong in [Json.str "wrong", Json.num 7] do
+      out := out.push (Json.mkObj (fields.map fun (f, v) => if f == k then (f, wrong) else (f, v)))
+  return out
+
 def fieldsOf (j : Json) : List (String × Json) :=
   match j with
   | .obj kvs => kvs.toList
@@ -185,7 +193,7 @@ public def main (args : List String) : IO UInt32 := do
     | .error e =>
       IO.eprintln s!"failed: no importer read from {what}: {e}"
       return 1
-    for v in withEachRemoved fields do
+    for v in withEachRemoved fields ++ withEachWrong fields do
       cases := cases + 1
       unless sameResult (fromJson? v) (refImport v) do
         IO.eprintln s!"failed: the decoders differ on an object made from {what} (case {cases})"

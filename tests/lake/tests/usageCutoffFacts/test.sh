@@ -525,7 +525,7 @@ test_out "ok" env lean --run ../usagelayout.lean records/*.usage
 
 # An importer read with its names shared (`Lake.intern`) is what a decoder that does not share names reads, on the
 # importer of every `.usekey` this test's builds wrote (each taken out of its module's pack), on generated importers,
-# and on each of those without one or two of its fields.
+# and on each of those without one or two of its fields, or with one of its fields of the wrong type.
 mkdir -p keys
 i=0
 for p in $(find . -name '*.usepack' -not -path './keys/*' | sort); do

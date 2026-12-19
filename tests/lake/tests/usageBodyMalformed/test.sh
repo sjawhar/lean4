@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# LINUX-2683, row F (form F1): the first read of an importee's `.usekey` checks its whole key, even where no check of
-# the build reads the key's body. The reference is that read's warning, the checks' verdicts and which modules get a
-# `.usekey`.
+# The first read of an importee's `.usekey` checks its whole key, even where no check of the build reads the key's
+# body. The reference is that read's warning, the checks' verdicts and which modules get a `.usekey`.
 #
 # The packages `ctl` and `bad` are the same: `P.B` imports `P.A`, and `P.C` imports `P.B` and proves `b = 1` with
 # `rfl`. After a build of each, `P.A`'s key in `bad` gets an `importer.own` that is a string (valid JSON, its other
@@ -12,9 +11,6 @@ source ../common.sh
 # `bad` the read of `P.A`'s key warns that `own` is not an array, `P.A` has no record that importers trust, so `P.B`
 # gets no key, and `P.C`, whose check stops at `P.B`'s missing key, compiles and gets none. No check reads `P.A`'s
 # body: `P.B`'s stops at its changed source, `P.C`'s at `P.B`'s key, and a closure read takes only the head.
-#
-# `headread.lean` carries the field-by-field rejection cases of `usageCutoffFacts/usekeyintern.lean` over to the head
-# of a binding (`UsageImport` without its body), on every key the builds wrote.
 ./clean.sh
 mkdir -p work && cd work
 unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
@@ -95,12 +91,3 @@ test_cmd_fails has_key bad B
 test_cmd_fails has_key bad C
 usepack_part bad/$OUT/A.usepack k > A.usekey.tmp
 test_cmd grep -q '"own":"wrong"' A.usekey.tmp
-
-# The head of a binding on every key the builds wrote, `bad`'s `P.A` with its `own` a string among them
-mkdir -p keys
-i=0
-for p in $(find ctl bad -name '*.usepack' | sort); do
-  i=$((i + 1))
-  if usepack_has "$p" k; then usepack_part "$p" k > "keys/$i.usekey"; fi
-done
-test_out "ok" env lean --run ../headread.lean keys/*.usekey

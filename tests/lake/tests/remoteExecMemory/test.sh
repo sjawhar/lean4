@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 source ../common.sh
-# LINUX-2683, row D, form D1: in service mode, a module's waits for its `run` answer, for its `materialize` answer and
-# for a build slot to hash and cache the answer hold no worker of Lean's task pool. A wait that lends its worker
-# (`IO.wait`) makes the pool start a thread that stays to the end of the build with its allocator heap, so Lake's
-# threads and anonymous memory grow with the modules that wait at once.
+# In service mode, a module's waits for its `run` answer, for its `materialize` answer and for a build slot to hash and
+# cache the answer hold no worker of Lean's task pool. A wait that lends its worker (`IO.wait`) makes the pool start a
+# thread that stays to the end of the build with its allocator heap, so Lake's threads and anonymous memory grow with
+# the modules that wait at once.
 #
 # Each case (`run`, `materialize`, `slot`) makes every module of a package of N independent modules wait in one of the
 # three places, in a service-mode build against ../remoteExec/fake_lean_remote.py run under peak_rss.py. Per build it
@@ -14,7 +14,7 @@ source ../common.sh
 # slope is read in the base variant. The `failfast` case checks that a failure under --fail-fast, while the other
 # modules wait, ends the build in time and leaves the package buildable.
 #
-# Form D1 also covers a native action's build on the service (`NativeAction.buildRemote`, a C object or a shared
+# This also covers a native action's build on the service (`NativeAction.buildRemote`, a C object or a shared
 # library): its waits for its `run` answer and for its `materialize` answer hold no worker. It takes no build slot, so
 # no native case waits for one. Each native case (`native-run`, `native-materialize`) builds `Mx:static` of a package of
 # N1 independent modules whose modules a build before it brought in, so that the N1 C objects that the static library
@@ -22,33 +22,32 @@ source ../common.sh
 # and checks (e), and (c), the fake's highest count in flight of the native requests of its wait, at least 0.9 times
 # the count without the change.
 #
-# The read broker's wait has no case here: form D1 leaves that wait as it is, still lending its worker.
+# The read broker's wait has no case here: that wait still lends its worker.
 #
-# LINUX-2683, row F: with the usage cutoff on, the first read of an importee's `.usekey` parses the whole key and the
-# build keeps its binding to its end (`BuildContext.sidecarCache`, `usageViews`), though most checks read only its head;
-# a binding keeps no body, but the key's path and digest (or its bytes, while a promotion can still rewrite the key),
-# and a check that reads the body parses the key then (`UsageImport.body`). The `views` case counts
-# the bodies a build parses: with `LAKE_USAGE_CUTOFF_TRACE` and `-v`, `UsageImport.body` logs `usage cutoff: body
-# <digest>` at each call, and a binding parses its body at most once, so the count is the number of distinct digests
-# in those lines. Its builds, with the cutoff on and through the fake, are of a chain of N modules (`gen.py --chain`),
-# each importing its predecessor and declaring VIEWS_DECLS constants that the next one uses: cold builds of N1 and N2
-# modules, then a warm build of the N2 package after an edit of one constant's value in the middle of the chain. Rule
-# 1: the cold build of N2 modules parses no body. Rule 2: the warm build parses VIEWS_WARM_BODIES bodies, derived
-# below. Each digest of a build's lines must be an importee's of a module the build decided. Per build it checks (e)
-# and prints (d) for the cold builds; after the seed and after each build it prints the disk that the case's directories
-# take; from N1 to N2 modules it prints (b), unbounded. With the trace, each closure read also logs a line for each
-# module it takes from the build's earlier reads (`bindFacts`), and a build keeps its log to its end, so the case's
-# peaks, its (b) and its wall times include those lines. It checks neither (a) nor (c): D1 is in place, and no module
-# waits.
+# With the usage cutoff on, the first read of an importee's `.usekey` parses the whole key and the build keeps its
+# binding to its end (`BuildContext.sidecarCache`, `usageViews`), though most checks read only its head; a binding keeps
+# no body, but the key's path and digest (or its bytes, while a promotion can still rewrite the key), and a check that
+# reads the body parses the key then (`UsageImport.body`). The `views` case counts the bodies a build parses: with
+# `LAKE_USAGE_CUTOFF_TRACE` and `-v`, `UsageImport.body` logs `usage cutoff: body <digest> <form>` at each call, and a
+# binding parses its body at most once, so the count is the number of distinct digests in those lines. Its builds, with
+# the cutoff on and through the fake, are of a chain of N modules (`gen.py --chain`), each importing its predecessor and
+# declaring VIEWS_DECLS constants that the next one uses: cold builds of N1 and N2 modules, then a warm build of the N2
+# package after an edit of one constant's value in the middle of the chain. Rule 1: the cold build of N2 modules parses
+# no body. Rule 2: the warm build parses VIEWS_WARM_BODIES bodies, derived below. Each digest of a build's lines must be
+# an importee's of a module the build decided. Per build it checks (e) and prints (d) for the cold builds; after the
+# seed and after each build it prints the disk that the case's directories take; from N1 to N2 modules it prints (b),
+# unbounded. With the trace, each closure read also logs a line for each module it takes from the build's earlier
+# reads (`bindFacts`), and a build keeps its log to its end, so the case's peaks, its (b) and its wall times include
+# those lines. It checks neither (a) nor (c): no module waits.
 #
-# LINUX-2683, repair A: with D1, the code after a module's waits runs as a task once the wait ends. At its job's
-# priority that task queued behind the request builds of every module that became ready before its answer came (Lean's
-# pool runs the tasks of one priority first in, first out), so modules that had their answer piled up unfinished, each
-# holding its request's data. The code after a wait now runs one priority above its job (`JobK.resumePrio`). The `fan`
-# case builds, through the fake answering each `run` at once, a package whose modules all import its first one
-# (`gen.py --fan`), so that all but one become ready together, and checks (f), the most modules that had their `run`
-# answer and no row at once (ahead.py, from FAKE_LOG and LAKE_REMOTE_EXEC_LOG), and (e). `fan-cache` does the same with
-# a writable artifact cache, whose copy of a module's outputs into the cache waits for a build slot.
+# The code after a module's waits runs as a task once the wait ends, one priority above its job (`JobK.resumePrio`): at
+# its job's priority it would queue behind the request builds of every module that became ready before its answer came
+# (Lean's pool runs the tasks of one priority first in, first out), so that modules that had their answer would pile up
+# unfinished, each holding its request's data. The `fan` case builds, through the fake answering each `run` at once, a
+# package whose modules all import its first one (`gen.py --fan`), so that all but one become ready together, and
+# checks (f), the most modules that had their `run` answer and no row at once (ahead.py, from FAKE_LOG and
+# LAKE_REMOTE_EXEC_LOG), and (e). `fan-cache` does the same with a writable artifact cache, whose copy of a module's
+# outputs into the cache waits for a build slot.
 #
 # The `kept` case measures what the bindings keep: cold builds of N1 and N2 modules of a chain (`gen.py --chain`) whose
 # constants have long names (`--pad`), so that the body of each `.usekey` is large against its head, with the usage
@@ -81,8 +80,8 @@ unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_E
 # The two workers and two build slots of an issue pod
 export LEAN_NUM_THREADS=2
 N1=128 N2=512
-# (e), from the plan: the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking
-# waits start when no worker is idle (a worker never exits)
+# (e): the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking waits start when no
+# worker is idle (a worker never exits)
 THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
 # Bounds and references, each read from the environment if set there. A case's slope bound (KiB per module) is the
 # geometric mean of the medians of its slope over six pool-Job runs without the change and six with it; a reference
@@ -108,16 +107,14 @@ SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
 SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
 SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
-# The native cases' references are each one's count in flight in one pool-Job run without the change
-# (lbp-l22-laketests-full-20261212t224305z-5decf7), where all N1 native requests of each case were in flight at once
+# The native cases' references are each one's count in flight in one pool-Job run without the change, where all N1
+# native requests of each case were in flight at once
 NATIVE_RUN_INFLIGHT_REF_128=${NATIVE_RUN_INFLIGHT_REF_128:-128}
 NATIVE_MATERIALIZE_INFLIGHT_REF_128=${NATIVE_MATERIALIZE_INFLIGHT_REF_128:-128}
-# The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs without row F's change
-# (lbp-l22-laketests-full-20261206t235648z-6accd3). Its (d) is printed and never asserted: F1 does not make a cold build
-# faster, so with F1 the case sits at its reference, and a pool Job's first run is slower on both sides alike (at 128
-# modules 1.358 s with F1 and 1.363 s without it in lbp-l22-laketests-full-20261207t022638z-5bdc9d and -6595fb, 1.54
-# times the reference, against 0.78 to 0.88 s in their other runs). Rule 1 is what fails a build that parses every
-# body.
+# The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs without the change.
+# Its (d) is printed and never asserted: the change does not make a cold build faster, so with it the case sits at its
+# reference, and a pool Job's first run is slower than its others on both sides alike. Rule 1 is what fails a build
+# that parses every body.
 VIEWS_WALL_REF_S_128=${VIEWS_WALL_REF_S_128:-0.886}
 VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-7.334}
 # The `views` case's D, the constants that each module of its chain declares (`gen.py --decls`). Its counts of bodies
@@ -125,32 +122,30 @@ VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-7.334}
 VIEWS_DECLS=16
 # K, the module `Mx.M<K>` of the chain whose constant `m<K>_0` the warm build's edit gives another value
 VIEWS_EDITED=$((N2 / 2))
-# Rule 2's count, the bodies that the warm build parses, by the readers of a body (`UsageImport.body`'s callers, at
-# these lines of Lake's `Build/UsageCutoff.lean`: 1550 in `UsageSidecar.specProvidersUnchanged`, 1856 and 1913 in
-# `UsageSidecar.kernelDisjoint`, 2030 in `UsageSidecar.resolvedUnchanged`, 2234 in `Module.usageVerdict`, 2636 and 2651
-# in `usagePrefilter`). A digest is Merkle-closed over the constants it refers to (`Lean.ModuleUsage`), so the edit
-# changes the digest of each `m<i>_0` from i = K on, and M<K> to M<N2-1> get new `.olean`s; the modules before M<K> keep
-# their traces and are replayed. Each of M<K> to M<N2-1> is decided once (`usage cutoff: decision`) and compiles, in
-# chain order. M<K>'s decision ends at its changed local inputs, before any reader. For i > K, the edit changes no name,
-# compiler table or import, so M<i>'s closure digest, its imports' recorded closures and every closure module's provides
-# digest are unchanged, and its decision reaches the loop over the constants it used (line 2234): it reads the body of
-# M<i-1>, the only workspace module it used constants of, finds `m<i-1>_0`'s digest changed and decides `recheck`. No
-# other reader runs: line 2030 reads a body only for a closure module whose provides digest changed, and lines 1856 and
-# 1913 only after it; line 1550 comes after the `recheck`; lines 2636 and 2651, the usage index's pre-filter, need a
-# writable artifact cache, which the case does not set. So the build reads the bodies of M<K> to M<N2-2>, each the
-# binding that its compile in this build wrote, with a digest of its own, and no other body of a decided module's
-# closure.
+# Rule 2's count, the bodies that the warm build parses, by the readers of a body (`UsageImport.body`'s callers:
+# `UsageSidecar.specProvidersUnchanged`, `UsageSidecar.kernelDisjoint`, `UsageSidecar.resolvedUnchanged`,
+# `Module.usageVerdict` and `usagePrefilter`). A digest is Merkle-closed over the constants it refers to
+# (`Lean.ModuleUsage`), so the edit changes the digest of each `m<i>_0` from i = K on, and M<K> to M<N2-1> get new
+# `.olean`s; the modules before M<K> keep their traces and are replayed. Each of M<K> to M<N2-1> is decided once
+# (`usage cutoff: decision`) and compiles, in chain order. M<K>'s decision ends at its changed local inputs, before any
+# reader. For i > K, the edit changes no name, compiler table or import, so M<i>'s closure digest, its imports'
+# recorded closures and every closure module's provides digest are unchanged, and its decision reaches the loop over
+# the constants it used (`Module.usageVerdict`): it reads the body of M<i-1>, the only workspace module it used
+# constants of, finds `m<i-1>_0`'s digest changed and decides `recheck`. No other reader runs: `resolvedUnchanged` reads
+# a body only for a closure module whose provides digest changed, and `kernelDisjoint` only after it;
+# `specProvidersUnchanged` comes after the `recheck`; `usagePrefilter`, the usage index's pre-filter, needs a writable
+# artifact cache, which the case does not set. So the build reads the bodies of M<K> to M<N2-2>, each the binding that
+# its compile in this build wrote, with a digest of its own, and no other body of a decided module's closure.
 VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
-# (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs without repair A
-# (median 510, in each reading of both cases; lbp-l22-laketests-full-20261218t161308z-d64bc2) and six with it (median
-# 62, from 58 to 65; lbp-l22-laketests-full-20261218t161254z-de018e)
+# (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs without the change
+# (median 510, in each reading of both cases) and six with it (median 62, from 58 to 65)
 FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-177}
 # The `kept` case's chain: D constants per module, each name ending with P letters (`gen.py --decls --pad`), so that a
 # module's `.usekey` takes 135.5 KB on average, nearly all of it its body
 KEPT_DECLS=64 KEPT_PAD=1024
 # (b)'s bound for the `kept` case: the geometric mean of the medians of (b) over six pool-Job runs whose bindings keep
-# each key's bytes (median 226.05, from 193.5 to 232.7; lbp-l22-laketests-full-20261218t171611z-fb4a61) and six whose
-# bindings keep its path and digest (median 28.9, from 13.3 to 55.0; lbp-l22-laketests-full-20261218t171557z-da8a90)
+# each key's bytes (median 226.05, from 193.5 to 232.7) and six whose bindings keep its path and digest (median 28.9,
+# from 13.3 to 55.0)
 KEPT_SLOPE_BOUND_KIB=${KEPT_SLOPE_BOUND_KIB:-80.8}
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
@@ -283,11 +278,24 @@ finish_build() {
   return 0
 }
 
+# case_figures LABEL N DIR REF: prints the figures that finish_build took of the build of the package DIR of N modules
+# for the case LABEL, and checks (e) and (c), the fake's highest count in flight in DIR.inflight, against 0.9 x the
+# reference REF (a variable's name)
+case_figures() {
+  local label=$1 n=$2 dir=$3 ref=$4 in_flight
+  in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
+  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
+    "wall_s=$wall reading=$reading"
+  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads: printed only"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
+}
+
 # build_case CASE VARIANT N: builds a new package of N modules for CASE in VARIANT, prints its figures, and checks
 # (e) and (c), and (d) in the base variant. DIR.inflight takes the fake's highest count in flight of the case's wait.
 # A build that fails counts a failure and returns 1.
 build_case() {
-  local name=$1 variant=$2 n=$3 label dir upper anon threads wall reading in_flight ref
+  local name=$1 variant=$2 n=$3 label dir upper anon threads wall reading
   label=$name; [ "$variant" = base ] || label="$name-$variant"
   dir="$WORK/$label-$n"
   upper=${label^^}; upper=${upper//-/_}
@@ -305,14 +313,7 @@ build_case() {
       release_barrier "$dir" "$n" ;;
   esac
   finish_build "$label" "$n" "$dir" || return 1
-  in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
-  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
-    "wall_s=$wall reading=$reading"
-  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $THREADS_BOUND" \
-    "((e)'s bound, LEAN_NUM_THREADS + 16) without the change: printed only"
-  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
-  ref="${upper}_INFLIGHT_REF_$n"
-  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
+  case_figures "$label" "$n" "$dir" "${upper}_INFLIGHT_REF_$n"
   if [ "$variant" = base ]; then check_wall "case=$label n=$n" "$wall" "${upper}_WALL_REF_S_$n"; fi
 }
 
@@ -336,7 +337,7 @@ slope() {
 # each native request of METHOD answering 1 s late. Prints the build's figures, and checks (e) and (c). DIR.inflight
 # takes the fake's highest count in flight of METHOD's requests. A build that fails counts a failure and returns 1.
 native_case() {
-  local method=$1 label="native-$1" n=$N1 dir anon threads wall reading in_flight ref
+  local method=$1 label="native-$1" n=$N1 dir anon threads wall reading
   dir="$WORK/$label-$n"
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n"
   echo "\$ lake -d work/$label-$n build Mx"
@@ -354,14 +355,7 @@ native_case() {
   esac
   finish_build "$label" "$n" "$dir" \
     "0 cached (0 from manifest), 0 executed, 0 local; other actions: $n cached, 0 executed, 0 local" || return 1
-  in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
-  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
-    "wall_s=$wall reading=$reading"
-  echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads, above $THREADS_BOUND" \
-    "((e)'s bound, LEAN_NUM_THREADS + 16) without the change: printed only"
-  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
-  ref="NATIVE_${method^^}_INFLIGHT_REF_$n"
-  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
+  case_figures "$label" "$n" "$dir" "NATIVE_${method^^}_INFLIGHT_REF_$n"
 }
 
 # usekey_bytes DIR: the bytes of the `.usekey` records of the package DIR, the `k` parts of its packs
@@ -382,7 +376,7 @@ import json, os, re, sys
 pkg = sys.argv[1]
 with open(pkg + ".log", errors="replace") as f:
     log = f.read()
-bodies = set(re.findall(r"usage cutoff: body ([0-9a-f]{32})$", log, re.M))
+bodies = set(re.findall(r"usage cutoff: body ([0-9a-f]{32}) (?:kept|record)$", log, re.M))
 decided = set(re.findall(r"usage cutoff: decision (\S+)$", log, re.M))
 imports = {}
 for name in os.listdir(os.path.join(pkg, "Mx")):
@@ -473,10 +467,9 @@ views_warm() {
 
 # fail_fast: under --fail-fast, one module's `run` fails at once (FAKE_ERROR_TARGET) while the other modules' answers
 # wait (FAKE_SLEEP_MS) and then queue for the build slots, two per module with a writable artifact cache (its writes
-# take one). The build must end with that failure (exit 1) within `timeout`'s 600 s, which a slot left held would keep
-# it from; then a build of the same package and Lake cache without the failure must build every module, which it
-# cannot while the first build holds the workspace's lock. A build that hangs is stopped by `timeout` and fails the
-# case.
+# take one). The build must end with that failure (exit 1) within `timeout`'s 600 s; then a build of the same package
+# and Lake cache without the failure must build every module, which it cannot while the first build holds the
+# workspace's lock. A build that hangs is stopped by `timeout` and fails the case.
 fail_fast() {
   local dir="$WORK/failfast" target="Mx.M$((N1 / 2))" rc=0 start wall built
   local settings=(LAKE_CACHE_DIR="$dir.cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CONCURRENT=1)

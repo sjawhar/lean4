@@ -655,12 +655,12 @@ Runs `act`, the work of a job for `target` that writes its one line of `LAKE_REM
 fails, the line is `error` with code `canceled` for a canceled job, else `outcome`; when `act` returns a result that
 `done` accepts, it is `outcome`. A line that cannot be written fails the job.
 -/
-public def withRemoteLine [MonadJobK m] (target : String) (write : RemoteOutcome → IO Unit)
-    (outcome : IO.Ref RemoteOutcome) (act : m α) (done : α → Bool := fun _ => true) : m α := ofJobK do
+public def withRemoteLine (target : String) (write : RemoteOutcome → IO Unit) (outcome : IO.Ref RemoteOutcome)
+    (act : JobK ρ α) (done : α → Bool := fun _ => true) : JobK ρ α := do
   let writeLine (o : RemoteOutcome) : JobM Unit := do
     if let .error e ← (write o).toBaseIO then
       error (remoteLineAppendFailure target e)
-  let r ← tryCatch (toJobK act) fun e => do
+  let r ← tryCatch act fun e => do
     writeLine (← if (← getThe JobState).canceled then pure (RemoteOutcome.error "canceled") else outcome.get)
     throw e
   if done r then writeLine (← outcome.get)
@@ -1016,12 +1016,12 @@ the request again: under `wait` once the service answers again (`awaitServiceAga
 service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local` builds on
 this machine. Every other failure is the job's.
 -/
-public def retryWhileUnavailable [MonadJobK m] (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (build : IO.Ref (Option (String × Nat)) → m α) : m (Option α) := ofJobK do
+public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
+    (build : IO.Ref (Option (String × Nat)) → JobK ρ α) : JobK ρ (Option α) := do
   repeat
     let why ← IO.mkRef (none : Option (String × Nat))
     try
-      return some (← toJobK (build why))
+      return some (← build why)
     catch pos =>
       let some (_, epoch) ← why.get | throw pos
       dropLogFrom pos
@@ -1053,9 +1053,9 @@ Materializes `files`, the outputs of the service action for `target` whose build
 fails for another reason than `UNAVAILABLE`. An `UNAVAILABLE` answer leaves through `remoteUnavailable`, counted first
 under `fail`.
 -/
-public def materializeOrLeave [MonadJobK m] (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
+public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
     (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (target : String) (count : Bool → JobM Unit) (cached : Bool)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) : m Unit := ofJobK do
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobK ρ Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
   | .ok _ => count cached
@@ -1137,26 +1137,28 @@ public def PromotionError.leave (e : PromotionError) (s : RemoteSession) (outcom
 Runs `act`, the promotion of the input `key`, once in this process (`promises`): a job that needs the input while it
 runs waits for its result, and every later job gets that result. A promotion that met a service that did not answer is
 not kept, so a later request promotes again. A promotion that fails with an error ends as `failed` with the error's
-messages, which leave the log of the job that ran it.
+messages, which leave the log of the job that ran it. Returns the result with whether `promises` keeps it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
     (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
-    (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α) := do
+    (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α × Bool) := do
+  let keeps (r : Except PromotionError α) : Bool := !(r matches .error (.unavailable ..))
   let (promise, owner) ← (promises.atomically (m := BaseIO) do
     if let some p := (← get)[key]? then return (p, false)
     let p ← IO.Promise.new
     modify (·.insert key p)
     return (p, true) : BaseIO _)
   unless owner do
-    return (← IO.wait promise.result?).getD (.error (.failed "the promotion of an input ended with no result"))
+    let r := (← IO.wait promise.result?).getD (.error (.failed "the promotion of an input ended with no result"))
+    return (r, keeps r)
   let r ← try act catch pos => do
     let log ← takeLogFrom pos
     let msg := "\n".intercalate (log.entries.map (·.message)).toList
     pure (.error (.failed (if msg.isEmpty then "the promotion of an input failed" else msg)))
-  if r matches .error (.unavailable ..) then
+  unless keeps r do
     promises.atomically (m := BaseIO) (modify (·.erase key))
   promise.resolve r
-  return r
+  return (r, keeps r)
 
 /-! ## Native actions (contract C3.1) -/
 
@@ -1444,7 +1446,7 @@ public partial def nativeServiceOutput (s : RemoteSession) (file : FilePath) :
 partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
   if let some o := a.output? then return .ok o
-  promoteOnce nativePromotions a.action.file (a.action.promote s)
+  return (← promoteOnce nativePromotions a.action.file (a.action.promote s)).1
 
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
@@ -1498,7 +1500,7 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
     JobM (Except PromotionError Unit) := do
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no native job of this build made it")
-  return (← promoteOnce lostBlobRuns digest (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
+  return (← promoteOnce lostBlobRuns digest (a.action.promote s (skipCacheLookup := true))).1.map fun _ => ()
 
 /--
 Runs the action of a promotion of the input `inputHash` of `pkg` with the request that `build` makes, and ends the
@@ -1596,10 +1598,10 @@ was sent. When the answer is `UNAVAILABLE` with `missing` naming one of those di
 (contract C5.1): the native action that made it runs once more past the action cache, and `build` makes the request
 again (`remakeLost`), which is sent once more; that answer is the result.
 -/
-public def runRetryingLost [MonadJobK m] (s : RemoteSession)
+public def runRetryingLost (s : RemoteSession)
     (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (retryInvalid? : Option (JobM (Option Json)) := none) :
-    m (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := ofJobK do
+    JobK ρ (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build with
     | .ok r => pure r
     | .error e => return .error e
@@ -1712,7 +1714,7 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     else useService s outcome
   if useIt then
     let built? ← retryWhileUnavailable s outcome fun why =>
-      buildAction depTrace traceFile (act.buildRemote s depTrace outcome why) (remote? := (some ·.record))
+      Internal.buildActionK depTrace traceFile (act.buildRemote s depTrace outcome why) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
       let art ← cacheServiceArtifact pkg b.depTrace.hash file ext (b.record.executable name) (some b.record)

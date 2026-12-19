@@ -352,7 +352,7 @@ The parts of a module's `.usage` that its importers' checks read (`importUsage?`
 head, which the checks read directly, and where it finds its body (`UsageImportDeferred`) as `deferred`, which only
 `UsageImport.body` reads. The build keeps a `.usekey`'s binding without the key's body: with the path and digest of
 the key, which it reads again the first time a check reads the body, or, while a promotion can still rewrite the key,
-with its bytes (`SidecarKept UsekeySidecar`).
+with its bytes (`UsekeySidecar.keep`).
 -/
 public structure UsageImport where
   moduleDigest : ModuleUsage.Digest
@@ -366,36 +366,38 @@ public structure UsageImport where
   deriving TypeName
 
 /-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
-holds them under the same names and in the same form, with the body parsed (`UsageImportDeferred.kept`). Its names
-share their prefixes (`intern`): the build keeps a module-system file's parse (`BuildContext.sidecarCache`) and the
-body of a key that a check read (`UsageImport.body`), and the names of a module have long prefixes in common. -/
-instance : FromJson UsageImport where
-  fromJson? j := do
-    let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
-    let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
-    let (kernel, exported) ← providesOfJson (← j.getObjVal? "provides")
-    let indirect ← namesOfJson (← j.getObjVal? "indirect")
-    let moduleDigest ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
-    let closure ← j.getObjValAs? ModuleUsage.Digest "closure"
-    let importedClosures ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures"
-    let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
-    let interned : NameIntern _ := do
-      let kernel ← kernel.mapM intern
-      let exported ← exported.mapM intern
-      let own ← own.foldlM (init := ({} : NameMap ModuleUsage.Digest)) fun m (n, d) =>
-        return m.insert (← intern n.name) d
-      let indirect ← indirect.mapM intern
-      let specKeys ← specKeys.mapM fun (d, n) => return (d, ← intern n.name)
-      let importedClosures ← importedClosures.mapM fun (n, d) => return (← intern n.name, d)
-      return ((kernel, exported), own, indirect, specKeys, importedClosures)
-    let (provides, own, indirect, specKeys, importedClosures) := interned.run' {}
-    let body : UsageImportBody := {
-      own, provides, indirect, specKeys
-      providedIds := .mk fun _ => ModuleUsage.providedIds provides
-      indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
-      kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
-    }
-    return { moduleDigest, closure, importedClosures, providesDigest, deferred := .kept (.pure (.ok body)) }
+holds them under the same names and in the same form: the binding, with its body parsed (`UsageImportDeferred.kept`),
+and that body. Its names share their prefixes (`intern`): the build keeps a module-system file's parse
+(`BuildContext.sidecarCache`) and the body of a key that a check read (`UsageImport.body`), and the names of a module
+have long prefixes in common. -/
+def UsageImport.ofJson? (j : Json) : Except String (UsageImport × UsageImportBody) := do
+  let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
+  let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
+  let (kernel, exported) ← providesOfJson (← j.getObjVal? "provides")
+  let indirect ← namesOfJson (← j.getObjVal? "indirect")
+  let moduleDigest ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
+  let closure ← j.getObjValAs? ModuleUsage.Digest "closure"
+  let importedClosures ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures"
+  let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
+  let interned : NameIntern _ := do
+    let kernel ← kernel.mapM intern
+    let exported ← exported.mapM intern
+    let own ← own.foldlM (init := ({} : NameMap ModuleUsage.Digest)) fun m (n, d) =>
+      return m.insert (← intern n.name) d
+    let indirect ← indirect.mapM intern
+    let specKeys ← specKeys.mapM fun (d, n) => return (d, ← intern n.name)
+    let importedClosures ← importedClosures.mapM fun (n, d) => return (← intern n.name, d)
+    return ((kernel, exported), own, indirect, specKeys, importedClosures)
+  let (provides, own, indirect, specKeys, importedClosures) := interned.run' {}
+  let body : UsageImportBody := {
+    own, provides, indirect, specKeys
+    providedIds := .mk fun _ => ModuleUsage.providedIds provides
+    indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
+    kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
+  }
+  return ({ moduleDigest, closure, importedClosures, providesDigest, deferred := .kept (.pure (.ok body)) }, body)
+
+instance : FromJson UsageImport := ⟨fun j => Prod.fst <$> UsageImport.ofJson? j⟩
 
 /-- Whether the checks log which closure records they took and which bodies they read (`UsageImport.body`): with
 `LAKE_USAGE_CUTOFF_TRACE` (`Lake.Env.logUsageCutoffRecords`) and `-v` only, for the usage-cutoff tests, which match
@@ -453,19 +455,20 @@ structure UsekeySidecar where
   input? : Option Hash := none
   deriving TypeName
 
-instance : FromJson UsekeySidecar where
-  fromJson? j := do
-    return {
-      localHash := ← j.getObjValAs? Hash "local"
-      usage := ← j.getObjValAs? ModuleUsage.Digest "usage"
-      olean := ← j.getObjValAs? ModuleUsage.Digest "olean"
-      modsys := ← j.getObjValAs? ModuleUsage.Digest "modsys"
-      closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
-      extra := ← nameDigestPairs (← j.getObjVal? "extra")
-      importer := ← j.getObjValAs? UsageImport "importer"
-      kept := (j.getObjValAs? Bool "kept").toOption.getD false
-      input? := (j.getObjValAs? Hash "input").toOption
-    }
+/-- Reads a `.usekey`: the key, and the body of its importer (`UsageImport.ofJson?`). -/
+def UsekeySidecar.ofJson? (j : Json) : Except String (UsekeySidecar × UsageImportBody) := do
+  let localHash ← j.getObjValAs? Hash "local"
+  let usage ← j.getObjValAs? ModuleUsage.Digest "usage"
+  let olean ← j.getObjValAs? ModuleUsage.Digest "olean"
+  let modsys ← j.getObjValAs? ModuleUsage.Digest "modsys"
+  let closure ← j.getObjValAs? ModuleUsage.Digest "closure"
+  let extra ← nameDigestPairs (← j.getObjVal? "extra")
+  let (importer, body) ← UsageImport.ofJson? (← j.getObjVal? "importer")
+  let kept := (j.getObjValAs? Bool "kept").toOption.getD false
+  let input? := (j.getObjValAs? Hash "input").toOption
+  return ({ localHash, usage, olean, modsys, closure, extra, importer, kept, input? }, body)
+
+instance : FromJson UsekeySidecar := ⟨fun j => Prod.fst <$> UsekeySidecar.ofJson? j⟩
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
 `Name.quickLt` as Lean writes it). -/
@@ -507,6 +510,16 @@ def stampedSidecar? (path : FilePath) :
   let some (some recorded, digest, value) ← shard.atomically (return (← get).find? path) | return none
   return if recorded == stamp then some (digest, value, stamp) else none
 
+/-- What `read` gives of the JSON of the usage-cutoff sidecar bytes `bytes`: `none` if the sidecar has another format
+version than `version`, or why it is not valid (`parseUsageSidecar.parse`). -/
+def parseSidecarWith (version : Nat) (bytes : ByteArray) (read : Json → Except String β) :
+    Except String (Option β) := do
+  let some contents := String.fromUTF8? bytes | throw "not UTF-8"
+  let j ← Json.parse contents
+  let v ← j.getObjValAs? Nat "version"
+  if v != version then return none
+  some <$> read j
+
 /-- Parses the bytes of the usage-cutoff sidecar at `path`: `none` if it has another format version than `version`
 (`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it), or,
 with a warning, if it is not valid, so that the module builds normally. -/
@@ -518,12 +531,7 @@ def parseUsageSidecar (α : Type) [FromJson α] (version : Nat) (path : FilePath
     logWarning s!"{path}: {e}"
     return none
 where
-  parse : Except String (Option α) := do
-    let some contents := String.fromUTF8? bytes | throw "not UTF-8"
-    let j ← Json.parse contents
-    let v ← j.getObjValAs? Nat "version"
-    if v != version then return none
-    some <$> fromJson? (α := α) j
+  parse : Except String (Option α) := parseSidecarWith version bytes (fromJson? (α := α))
 
 /-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
 in the layout `Lean.ModuleUsage.writeUsage` writes (`UsageLayout.decode?`). -/
@@ -538,35 +546,36 @@ The body of the importer of the `.usekey` whose bytes are `bytes`, parsed as the
 the first time a check reads its body. Not inlined, so that a heap profile names the bodies that checks read.
 -/
 @[noinline] def UsekeySidecar.bodyOfBytes (bytes : ByteArray) : Except String UsageImportBody := do
-  let some key ← parseUsageSidecar.parse UsekeySidecar usekeyVersion bytes
+  let some (_, body) ← parseSidecarWith usekeyVersion bytes UsekeySidecar.ofJson?
     | throw s!"not a usage key of format version {usekeyVersion}"
-  let .kept body := key.importer.deferred | throw "its importer holds no parsed body"
-  body.get
+  return body
 
 /--
 The body of the binding `imp` (`UsageImport.deferred`), or `none` if the binding names a key whose bytes no longer have
 the digest it bound: the key is gone, its pack cannot be read as one, it has other bytes, or the read fails. A body
 parsed from the key is kept with the binding, so that the key is read again only while no body was parsed. Fails if
-the body does not parse. With the checks' trace (`logsUsageCutoffRecords`), logs `usage cutoff: body <moduleDigest>`
-at each call, so the distinct digests of these lines are the importees whose body a check read.
+the body does not parse. With the checks' trace (`logsUsageCutoffRecords`), logs `usage cutoff: body <moduleDigest>
+<form>` at each call, so the distinct digests of these lines are the importees whose body a check read; `<form>` is
+`record` for a binding that reads its key again (`UsageImportDeferred.record`), else `kept`.
 -/
 public def UsageImport.body (imp : UsageImport) : JobM (Option UsageImportBody) := do
-  if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: body {imp.moduleDigest.hex}"
-  match imp.deferred with
-  | .kept body =>
-    match body.get with
-    | .ok body => return some body
-    | .error e => error s!"usage cutoff: the body of an importee's usage record does not parse: {e}"
-  | .record path digest parsed =>
-    parsed.atomically do
-      if let some body ← getThe (Option UsageImportBody) then return some body
-      let .ok (.found bytes now _) ← (UsagePack.readSidecar path).toBaseIO | return none
-      if now != digest then return none
-      match UsekeySidecar.bodyOfBytes bytes with
-      | .ok body =>
-        set (some body)
-        return some body
-      | .error e => error s!"usage cutoff: the body of an importee's usage record does not parse: {e}"
+  if ← logsUsageCutoffRecords then
+    let form := if imp.deferred matches .record .. then "record" else "kept"
+    logVerbose s!"usage cutoff: body {imp.moduleDigest.hex} {form}"
+  let read? : Option (Except String UsageImportBody) ← match imp.deferred with
+    | .kept body => pure (some body.get)
+    | .record path digest parsed =>
+      parsed.atomically do
+        if let some body ← getThe (Option UsageImportBody) then return some (Except.ok body)
+        let .ok (.found bytes now _) ← (UsagePack.readSidecar path).toBaseIO | return none
+        if now != digest then return none
+        let parse := UsekeySidecar.bodyOfBytes bytes
+        if let .ok body := parse then set (some body)
+        return some parse
+  match read? with
+  | none => return none
+  | some (.ok body) => return some body
+  | some (.error e) => error s!"usage cutoff: the body of an importee's usage record does not parse: {e}"
 
 /-- The modules whose records no promotion of this process rewrites any more (`keepsKeyBytes`): each whose job built
 it on the service, and each whose `Module.serviceFor` has a result, which every later call of it returns. -/
@@ -577,43 +586,36 @@ public def noteUnpromotable (m : Name) : BaseIO Unit :=
   unpromotable.atomically (modify (·.insert m))
 
 /--
-Whether a binding of the `.usekey` of module `m` keeps the key's bytes (`SidecarKept UsekeySidecar`): while a promotion
-of this process can still rewrite `m`'s records (`Module.promote` removes them and writes them again), so that a check
+Whether a binding of the `.usekey` of module `m` keeps the key's bytes (`UsekeySidecar.keep`): while a promotion of
+this process can still rewrite `m`'s records (`Module.promote` removes them and writes them again), so that a check
 that reads the body after such a promotion gets the body it bound. Outside service mode nothing is promoted. The caller
 asks before it reads the key, so that a promotion that ends after the answer leaves the bytes it read kept.
 -/
-def keepsKeyBytes (m : Name) : JobM Bool := do
+public def keepsKeyBytes (m : Name) : JobM Bool := do
   if (← getLakeEnv).remoteExec?.isNone then return false
   return !(← unpromotable.atomically (return (← get).contains m))
 
-/-- What the build keeps (`readUsageSidecarStamped`) of a usage-cutoff record that it parsed from `bytes`, which it
-read from the sidecar path `path` and whose digest is `digest`; `keepBytes` asks for the bytes of a key
-(`keepsKeyBytes`). -/
-class SidecarKept (α : Type) where
-  keep : α → FilePath → ByteArray → ModuleUsage.Digest → (keepBytes : Bool) → BaseIO α
-
-/-- A key's importer keeps its head and, in the place of its body, the key's path and digest, or with `keepBytes` its
-bytes (`UsageImportDeferred`): checks read the head of most keys, and their body seldom, which `UsageImport.body`
-parses then. -/
-instance : SidecarKept UsekeySidecar where
-  keep key path bytes digest keepBytes := do
-    let deferred : UsageImportDeferred ←
-      if keepBytes then pure (.kept (.mk fun _ => UsekeySidecar.bodyOfBytes bytes))
-      else UsageImportDeferred.record path digest <$> Std.Mutex.new none
-    return { key with importer := { key.importer with deferred } }
-
-/-- A module-system file's `.usage` keeps its parse: its bytes hold the module's whole usage record. -/
-instance : SidecarKept UsageImport where
-  keep imp _ _ _ _ := pure imp
+/-- What a read of a `.usekey` (`readUsageSidecarStamped`) keeps of `key`, which it parsed from `bytes`, read from the
+sidecar path `path` with the digest `digest`: the importer's head and, in the place of its body, the key's path and
+digest, or with `keepBytes` (`keepsKeyBytes`) its bytes (`UsageImportDeferred`). Checks read the head of most keys,
+and their body seldom, which `UsageImport.body` parses then. -/
+def UsekeySidecar.keep (keepBytes : Bool) (key : UsekeySidecar) (path : FilePath) (bytes : ByteArray)
+    (digest : ModuleUsage.Digest) : BaseIO UsekeySidecar := do
+  let deferred : UsageImportDeferred ←
+    if keepBytes then pure (.kept (.mk fun _ => UsekeySidecar.bodyOfBytes bytes))
+    else UsageImportDeferred.record path digest <$> Std.Mutex.new none
+  return { key with importer := { key.importer with deferred } }
 
 /--
 Reads a usage-cutoff sidecar, as `readUsageSidecar` does, with the stamp of the file its value stands for: the file's
 current stamp when the build's parse is reused, else the stamp of the read if it stands for the bytes
 (`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand. A read
-that parses the bytes keeps of the parse what `SidecarKept` keeps, with `keepBytes`, and returns the value it keeps.
+that parses the bytes keeps what `keep` makes of the parse with the path, the bytes and their digest
+(`UsekeySidecar.keep`), and returns it.
 -/
-def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [SidecarKept α] (version : Nat) (path : FilePath)
-    (keepBytes : Bool) (expected? : Option ModuleUsage.Digest := none) :
+def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+    (keep : α → FilePath → ByteArray → ModuleUsage.Digest → BaseIO α := fun a _ _ _ => pure a)
+    (expected? : Option ModuleUsage.Digest := none) :
     JobM (Option α × Option ModuleUsage.FileStamp) := do
   if let some (digest, cached, stamp) ← stampedSidecar? path then
     if expected?.any (· != digest) then return (none, none)
@@ -628,7 +630,7 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [SidecarKept
         modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, cached))
         return (some value, stamp?)
     let some value ← parseUsageSidecar α version path bytes | return (none, stamp?)
-    let kept ← SidecarKept.keep value path bytes digest keepBytes
+    let kept ← keep value path bytes digest
     modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk kept))
     return (some kept, stamp?)
 
@@ -639,24 +641,25 @@ from). If it exists but is not valid, logs a warning and returns `none`, so the 
 the build's parse of the same contents (`BuildContext.sidecarCache`), without reading the file while its stamp is the
 one recorded with that parse. A parse is kept as `readUsageSidecarStamped` keeps it.
 -/
-def readUsageSidecar (α : Type) [FromJson α] [TypeName α] [SidecarKept α] (version : Nat) (path : FilePath)
-    (keepBytes : Bool) (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
-  return (← readUsageSidecarStamped α version path keepBytes expected?).1
+def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+    (keep : α → FilePath → ByteArray → ModuleUsage.Digest → BaseIO α := fun a _ _ _ => pure a)
+    (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
+  return (← readUsageSidecarStamped α version path keep expected?).1
 
 /--
 The input hash of the compile that wrote the `.usekey` at `path` (its `input`, which `Module.writeUsekey` records), if
 it exists, has this format version and records one. Reads it as `readUsageSidecar` does, so a key that the cutoff's
-check read is not parsed again; a key it parses keeps its bytes (`keepsKeyBytes`), since the path names no module.
+check read is not parsed again; a key it parses keeps its bytes if `keepBytes` (`keepsKeyBytes` of the key's module).
 -/
-public def usekeyInputHash? (path : FilePath) : JobM (Option Hash) :=
-  return (← readUsageSidecar UsekeySidecar usekeyVersion path (keepBytes := true)).bind (·.input?)
+public def usekeyInputHash? (path : FilePath) (keepBytes : Bool) : JobM (Option Hash) :=
+  return (← readUsageSidecar UsekeySidecar usekeyVersion path (UsekeySidecar.keep keepBytes)).bind (·.input?)
 
 /--
 The local-input hash and the input hash (`input`, if it records one) of the compile that wrote the `.usekey` at
 `path`, if it exists and has this format version, read as `usekeyInputHash?` reads it.
 -/
-public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
-  return (← readUsageSidecar UsekeySidecar usekeyVersion path (keepBytes := true)).map fun key =>
+public def usekeyIdentity? (path : FilePath) (keepBytes : Bool) : JobM (Option (Hash × Option Hash)) :=
+  return (← readUsageSidecar UsekeySidecar usekeyVersion path (UsekeySidecar.keep keepBytes)).map fun key =>
     (key.localHash, key.input?)
 
 def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) :
@@ -1169,10 +1172,9 @@ def readImportSidecarsStamped? (m : Name) (olean : FilePath) (modsys : Bool) :
     JobM (Option (Option ModuleUsage.Digest × UsageImport × Bool) × Option ModuleUsage.FileStamp) := do
   if modsys then
     let (usage?, stamp?) ← readUsageSidecarStamped UsageImport ModuleUsage.usageVersion (olean.withExtension "usage")
-      (keepBytes := false)
     return (usage?.map (none, ·, false), stamp?)
-  let keepBytes ← keepsKeyBytes m
-  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey") keepBytes
+  let keep := UsekeySidecar.keep (← keepsKeyBytes m)
+  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey") keep
   let some key := key? | return (none, stamp?)
   return (some (some key.olean, key.importer, key.kept), stamp?)
 
@@ -1199,7 +1201,7 @@ under the module's `.usage`. Every importer-side read without `kept` fills it, i
 module's check or `Module.writeUsekey`, and the usage index's pre-filter (`usagePrefilter`). A module's reads of its
 own sidecars do not. In a build no other process writes to, an importee's view is what every check of the build reads
 of it, since a module is checked after its whole closure is done, and built at most once per build. A view holds the
-binding that the read kept (`SidecarKept`).
+binding that the read kept (`UsekeySidecar.keep`).
 -/
 structure UsageView where
   read? : Option (Option ModuleUsage.Digest × UsageImport)
@@ -1840,19 +1842,20 @@ outside imports come from its cell (`ModuleCell.outside`) when the build has one
 toolchain module it starts from is complete (`KernelProviders.complete`, `markToolchainComplete`): such a walk reads
 nothing, logs nothing and fails nowhere, so it can decide only through a claimed constant in the index, and the walk
 runs if one is there. The workspace modules' reads' logs and errors are replayed in closure order before any duplicate
-decides the check, as a serial check meets them.
+decides the check, as a serial check meets them. `none` if a changed module's body, or that of a module the check
+reads, cannot be read again (`UsageImport.body`): the records cannot say.
 -/
 def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetup) (hashes : ContentHashes)
     (importArts : NameMap ImportArtifacts) (changed : Array (Name × UsageImport)) :
-    JobM Bool := do
-  unless (← getLeanInstall).githash == Lean.githash do return false
+    JobM (Option Bool) := do
+  unless (← getLeanInstall).githash == Lean.githash do return some false
   -- each kernel constant a changed module declares whose other copies the compile did not depend on, as its hash,
   -- with the changed modules that declare it, and whether the compiled module declares one of them itself
   let mut claims : Std.HashMap UInt64 (Array Name) := {}
   let mut clashes := false
   for (m, imp) in changed do
     let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2)
-    let some body ← imp.body | return false
+    let some body ← imp.body | return none
     for n in body.provides.1 do
       if (declared.binSearch (n, default) (Name.quickLt ·.1 ·.1)).isSome then continue
       if usage.provides.1.binSearchContains n Name.quickLt then clashes := true
@@ -1890,8 +1893,8 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
     return some (hs.any (clash m))
   -- Each workspace module of the closure, in order: the toolchain modules it imports, from its cell if the build has
   -- one; whether its kernel constants duplicate a claimed one, or, for a `module` file, the digest of its state and its
-  -- `.olean` parts, whose constants are read next. A module without a kept binding or whose body cannot be read again,
-  -- or a `module` file without its private part, fails the check.
+  -- `.olean` parts, whose constants are read next. A module without a kept binding, or a `module` file without its
+  -- private part, fails the check.
   let mut toolchain := presetup.directImports.foldl outside #[]
   let mut modsys := #[]
   for e in view.entries do
@@ -1903,24 +1906,24 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
     let some imports := imports? | continue
     match e.keyed? with
     | none =>
-      if e.arts.oleanPrivate?.isNone then return false
+      if e.arts.oleanPrivate?.isNone then return some false
       let parts := e.arts.oleanParts false
       modsys := modsys.push (e.name, ← partsDigest (contentHash hashes) parts, parts)
     | some _ =>
-      let some (_, imp) ← replayRun (← known.now hashes e) | return false
+      let some (_, imp) ← replayRun (← known.now hashes e) | return some false
       unless clashes || claims.isEmpty do
-        let some body ← imp.body | return false
+        let some body ← imp.body | return none
         clashes := declaresClaimed filter claims e.name body
     toolchain := toolchain ++ imports
   for r in ← parallelRuns modsys modsysClash do
-    let some c ← replayRun r | return false
+    let some c ← replayRun r | return some false
     clashes := clashes || c
   -- A walk from toolchain modules that are all `complete` reads nothing, logs nothing and fails nowhere, and its modules
   -- are all in the index: it decides only through the index, and only if a claimed constant is there.
   if toolchain.all providers.complete.contains then
-    if clashes then return false
+    if clashes then return some false
     let index := (← kp.atomically get).toolchainIndex
-    unless claims.toArray.any fun (h, _) => (index.find? h).any (!·.isEmpty) do return true
+    unless claims.toArray.any fun (h, _) => (index.find? h).any (!·.isEmpty) do return some true
   let searchPath := (← getLeanPath) ++ [← getLeanLibDir]
   let mut seen : NameSet := {}
   let mut providers := providers
@@ -1944,7 +1947,7 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
           toolchainIndex := (read?.elim #[] (·.1)).foldl (init := s.toolchainIndex) fun ix h =>
             ix.insert h (((ix.find? h).getD #[]).push m) })
         pure read?
-    let some (_, imports) := read? | return false
+    let some (_, imports) := read? | return some false
     toolchain := toolchain ++ imports
   markToolchainComplete seen
   -- A toolchain module the walk read declares a claimed constant: every claimer is a module of the closure, which the
@@ -1955,7 +1958,7 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
       if (index.find? h).any (·.any seen.contains) then
         clashes := true
         break
-  return !clashes
+  return some !clashes
 
 /--
 The module's `.resolved` record at the sidecar path `file` (Lean writes it next to its `.usage`,
@@ -1985,8 +1988,8 @@ and none of those names may be in its `indirect`: a fresh compile that records a
 (`Lean.recordExtraModUseFromDecl`, which looks the name up first) also records that module. A module the compile
 recorded as an extra use is not asked: its `.olean` is pinned (`UsekeySidecar.extra`), so its provides digest is
 unchanged. A module whose provides digest is unchanged is not asked about any name, and the sidecar is read only once
-one is not. If the compile read the resolver's whole map (`UsageSidecar.resolvedAll`), no such module may exist, and
-the check fails for one whose body cannot be read again (`UsageImport.body`).
+one is not. If the compile read the resolver's whole map (`UsageSidecar.resolvedAll`), no such module may exist.
+`none` if the body of a module it asks cannot be read again (`UsageImport.body`): the records cannot say.
 
 This decides without restating how the resolver ranks providers (`Environment.getModuleIdxFor?`), which differs
 between toolchains. It relies on one property, which every such resolver has: for a resolver that picks a winner
@@ -2003,7 +2006,8 @@ constant, possibly also as a compiled name, and keeping or dropping a non-winner
 A module-system module's provides are pinned by `modsysHash`, a toolchain module's by the Lean githash.
 -/
 def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreSetup)
-    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
+    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
+    JobM (Option Bool) := do
   let (view, bound) ← boundKeyed hashes importArts (kept := true)
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
@@ -2016,21 +2020,21 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
     let m := e.name
     while h : i < ds.size do
       if Name.quickLt ds[i].1 m then i := i + 1 else break
-    let some (_, recorded) := ds[i]?.filter (·.1 == m) | return false
-    let some (_, imp) ← bound.usage? hashes importArts e | return false
+    let some (_, recorded) := ds[i]?.filter (·.1 == m) | return some false
+    let some (_, imp) ← bound.usage? hashes importArts e | return some false
     if imp.providesDigest == recorded then continue
-    if usage.resolvedAll then return false
+    if usage.resolvedAll then return some false
     if table?.isNone then
       table? ← match resolvedFile? with
         | some resolvedFile => readResolvedSidecar usage resolvedFile
         | none => pure none
-    let some table := table? | return false
+    let some table := table? | return some false
     let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2.map (·.1))
-    let some body ← imp.body | return false
-    unless table.providerUnchanged m body.providedIds.get declared do return false
-    if body.indirectIds.get.any table.entries.contains then return false
+    let some body ← imp.body | return none
+    unless table.providerUnchanged m body.providedIds.get declared do return some false
+    if body.indirectIds.get.any table.entries.contains then return some false
     changed := changed.push (m, imp)
-  if changed.isEmpty then return true
+  if changed.isEmpty then return some true
   usage.kernelDisjoint presetup hashes importArts changed
 
 /--
@@ -2185,7 +2189,8 @@ module's records (`keepsKeyBytes`). Counted in `BuildContext.usageCutoffInFlight
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
     JobM UsageVerdict := countedInFlight do
-  let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey (← keepsKeyBytes mod.name)
+  let keep := UsekeySidecar.keep (← keepsKeyBytes mod.name)
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey keep
     | return .compile "it has no usage key"
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
   -- library's root, which imports every module) then never parses its `.usage`.
@@ -2216,8 +2221,11 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
       return .compile s!"{m}, whose machinery it used, changed"
   unless (← closureEdgesCurrent hashes importArts) do
     return .compile "an import's closure changed after a module of its closure was compiled or kept"
-  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts) do
-    return .compile "a name it looked up, used or referred to may now resolve to another module"
+  let closureUnread := UsageVerdict.compile "the usage record of a module of its closure is not the one this build read"
+  match ← usage.resolvedUnchanged presetup files.resolved? hashes importArts with
+  | some true => pure ()
+  | some false => return .compile "a name it looked up, used or referred to may now resolve to another module"
+  | none => return closureUnread
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   let ws ← getWorkspace
   let snap ← usageFactsSnapshot
@@ -2238,7 +2246,7 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   match ← usage.specProvidersUnchanged hashes importArts with
   | some true => pure ()
   | some false => return .recheck
-  | none => return .compile "the usage record of a module of its closure is not the one this build read"
+  | none => return closureUnread
   -- `resolvedUnchanged` read every workspace module of the closure, so a module importers do not trust is kept
   if (← untrustedClosureModule? hashes importArts).isSome then return .recheck
   return .upToDate
@@ -2610,7 +2618,7 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     (importee? : Name → JobM (Option (Option ModuleUsage.Digest × UsageImport)))
     (usekeyFile usageFile compactFile : FilePath) (memo : IO.Ref UsageMemo) :
     JobM UsagePrefilter := do
-  let some key ← readUsageSidecar UsekeySidecar usekeyVersion usekeyFile (keepBytes := true) | return .key
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion usekeyFile (UsekeySidecar.keep true) | return .key
   if key.localHash != presetup.localTrace.hash then return .key
   -- A direct import whose closure the decision found changed rejects a candidate that imported another closure of it,
   -- and the decision's own closure digest, if its check computed it, is the one the candidate's check compares

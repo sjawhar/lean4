@@ -462,9 +462,14 @@ usepack_set() {
 # `--load-dynlib`, which makes its symbols global and runs nothing: the Lake library's initializers run its modules'.
 # Prints each library's path and SHA-256 beside the binary's, and fails if there is no Lake library or if no library
 # of the package defines one of those initializers, naming it. A file run with `lean --run` loads them to call Lake
-# code outside the modules it imports with `import all`, which the interpreter runs only natively.
+# code outside the modules it imports with `import all`, which the interpreter runs only natively. The symbols come
+# from `nm -D`, which reads none from a Windows DLL, so on Windows the test that calls it ends here as skipped.
 lake_plugin() {
   local bin root f stem init lib= needs syms
+  if [ "$OS" = Windows_NT ]; then
+    echo "SKIPPED: lake_plugin reads the Lake library's dynamic symbols with nm -D, which reads none from a Windows DLL"
+    exit 0
+  fi
   bin=$(command -v "$LAKE")
   root=$(dirname "$bin")/..
   LAKE_PLUGIN_ARGS=()

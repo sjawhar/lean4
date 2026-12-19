@@ -2897,11 +2897,11 @@ mutual
 The module's service outputs, selected once across its importers (`promoteOnce`). A saved record
 describes the module's outputs, not the imports against which its job reused them. Settle those
 imports before deciding whether to reuse the record. A service compile in this build already did so.
-Once a result is kept for later calls, no promotion of this process rewrites the module's usage records
-(`noteUnpromotable`); a result of a service that did not answer is not kept.
+Once `promoteOnce` keeps a result for later calls, no promotion of this process rewrites the module's usage records
+(`noteUnpromotable`).
 -/
 partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ModuleService) := do
-  let r ← promoteOnce modulePromotions mod.name do
+  let (r, kept) ← promoteOnce modulePromotions mod.name do
     let some arts ← (← mod.elabArts.fetch).wait?
       | return .error (.failed s!"{mod.name}: its build failed")
     if arts.untraced then
@@ -2928,7 +2928,7 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
         | .error _ => pure ()
       return ← mod.promote s (some setup)
     mod.promote s
-  unless r matches .error (.unavailable ..) do noteUnpromotable mod.name
+  if kept then noteUnpromotable mod.name
   return r
 
 /--
@@ -3278,7 +3278,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let localHash? := if usage then some presetup.localTrace.hash else none
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
     let some b ← retryWhileUnavailable s line.outcome fun why =>
-        buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup?)
+        Internal.buildActionK depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why usage source? setup?)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (saveTrace := fun b => !b.arts.untraced)
       | do
@@ -3289,9 +3289,10 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if b.arts.untraced then
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
-    serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
-    -- `Module.serviceFor` reuses the record of a module in `serviceInputHashes`: it promotes this one no more
-    noteUnpromotable mod.name
+    -- `Module.serviceFor` reuses the record of a module in `serviceInputHashes`, so no promotion rewrites it any more
+    serviceInputHashes.atomically (m := BaseIO) do
+      modify (·.insert mod.name b.depTrace.hash)
+      noteUnpromotable mod.name
     return some (← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage)
   unless usage && !traced && (← getLakeEnv).usageCutoffKeep do return ← compile none
   if s.cfg.fallback == .compileLocally && !(← getNoBuild) then
@@ -3555,7 +3556,7 @@ where
       -- or names that compile from it (`queueKeptAlias`). Only a build with usage cutoff reads keys
       if (← usageCutoffEnabled) && records.usepack?.isNone && records.usage?.isNone && records.resolved?.isNone &&
           records.usekey?.isNone then
-        if let some recorded ← usekeyInputHash? mod.usekeyFile then
+        if let some recorded ← usekeyInputHash? mod.usekeyFile (← keepsKeyBytes mod.name) then
           if recorded != inputHash then
             logVerbose s!"{← UsagePack.sidecarFile mod.usekeyFile}: records input {recorded}, not {inputHash}; \
               dropping it"
@@ -3659,7 +3660,8 @@ where
     if let .ok data := candidate then
       if candidate.moduleOutputDescrs?.isSome && data.depHash == compiledFor &&
           (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) &&
-          (← usekeyIdentity? mod.usekeyFile) == some (presetup.localTrace.hash, some compiledFor) then
+          (← usekeyIdentity? mod.usekeyFile (← keepsKeyBytes mod.name)) ==
+            some (presetup.localTrace.hash, some compiledFor) then
         return (candidate, none, some compiledFor)
     logVerbose s!"remote cache alias: input {depTrace.hash} names input {compiledFor}, \
       which could not be restored"
@@ -3681,7 +3683,7 @@ where
     if arts.keptFrom?.isSome then return
     unless (← mod.usageIndexApplies presetup) do return
     let some usekey := arts.usekeyPath? | return
-    let some compiledFor ← usekeyInputHash? usekey | return
+    let some compiledFor ← usekeyInputHash? usekey (← keepsKeyBytes mod.name) | return
     if compiledFor == inputHash then return
     queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
   fromLocalCache (presetup : ModulePreSetup) (line : ModuleLine) (savedTrace : SavedTrace)
@@ -3868,8 +3870,9 @@ where
                   -- The outputs are the alias's compile only if no other decision gave them: not a compile,
                   -- not the kept-module checker's accept, and not another compile from the usage index (each
                   -- compile's `.usekey` records its own input hash)
+                  let keepBytes ← keepsKeyBytes mod.name
                   let usekeyInput? ← match arts.usekeyPath? with
-                    | some usekey => usekeyInputHash? usekey
+                    | some usekey => usekeyInputHash? usekey keepBytes
                     | none => pure none
                   if !(← compiledHere) && arts.keptFrom?.isNone && usekeyInput? == some compiledFor then
                     logVerbose s!"remote cache alias: restored the compile of input {compiledFor} \

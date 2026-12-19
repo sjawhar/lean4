@@ -1,10 +1,9 @@
 """Tests of peak_rss.py: its readings of /proc files captured on gVisor and on a Linux kernel, and its run of a child on
 this machine.
 
-gvisor-proc-status.txt and gvisor-proc-smaps.txt are LINUX-2683's artifacts of the same names, captured in an issue pod
-(Linux 4.19.0-gvisor) from a Python process that held a 64 MiB bytearray. gVisor's status has no `RssAnon:`, so the sum
-of `Anonymous:` in smaps is the reading there. real-proc-status.txt is `cat /proc/self/status` on Linux 6.12.113+, in
-the lean-build-perf `l22-laketests` Job lbp-l22-laketests-full-20261206t131026z-84620c; its `RssAnon:` is the reading.
+gvisor-proc-status.txt and gvisor-proc-smaps.txt were captured in an issue pod (Linux 4.19.0-gvisor) from a Python
+process that held a 64 MiB bytearray. gVisor's status has no `RssAnon:`, so the sum of `Anonymous:` in smaps is the
+reading there. real-proc-status.txt is `cat /proc/self/status` on Linux 6.12.113+; its `RssAnon:` is the reading.
 """
 import json, os, subprocess, sys, unittest
 
