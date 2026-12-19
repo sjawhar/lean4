@@ -1495,11 +1495,13 @@ Checks whether module `mod` declares `n`, consulting only that module's own data
 containment check for `mod`'s private names, which only `mod` itself can declare; auto-generated
 auxiliary theorems about another module's private declaration (`congr_simp` etc.) are persisted
 by the generating module instead but remain reachable as reserved names, which callers must check
-separately.
+separately. The read records a by-name read of `n` (`noteFound`), as a lookup in the imported view
+does: name resolution under `import all` asks it for every identifier, so a record of all imported
+data would refuse every such module's skip.
 -/
 def moduleDeclares (env : Environment) (mod : Name) (n : Name) : Bool :=
-  match env.header.moduleName2Idx[mod]? with
-  | some idx => env.header.moduleData[idx.toNat]?.any fun d => d.constTrie.find? n |>.isSome
+  noteFound n <| match env.header.moduleName2Idx[mod]? with
+  | some idx => env.header.moduleDataSealed.get[idx.toNat]?.any fun d => d.constTrie.find? n |>.isSome
   | none     => false
 
 /--
