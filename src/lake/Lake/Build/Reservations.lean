@@ -361,12 +361,23 @@ def same : StoreScope → StoreScope → Bool
 
 end StoreScope
 
-/-- Removes the newest edge that `edge` names. -/
-public def StoreWork.dropEdge (work : StoreWork) (edge : StoreEdge) : BaseIO Unit :=
-  work.edges.modify (·.eraseP fun e => match e, edge with
-    | .key k s _, .key k' s' _ => k == k' && s.same s'
-    | .snapshot n s _, .snapshot n' s' _ => n.id == n'.id && s.same s'
-    | _, _ => false)
+/--
+Removes the row that `edge` is: the newest row with its key and scope whose mark is the same ref. Rows
+recorded under the lock share `settledMark`, and identical settled rows give one graph edge.
+-/
+public def StoreWork.dropEdge (work : StoreWork) (edge : StoreEdge) : BaseIO Unit := do
+  let rows ← work.edges.get
+  let mut i := 0
+  for e in rows do
+    let same := match e, edge with
+      | .key k s _, .key k' s' _ => k == k' && s.same s'
+      | .snapshot n s _, .snapshot n' s' _ => n.id == n'.id && s.same s'
+      | _, _ => false
+    if same && (← e.mark.ptrEq edge.mark) then
+      -- Only the head gains rows outside the lock, so the row keeps its distance from the tail.
+      work.edges.modify fun cur => cur.eraseIdx (cur.length - rows.length + i)
+      return
+    i := i + 1
 
 namespace StoreReservations
 
@@ -437,10 +448,10 @@ public def token (self : StoreReservations) (id : Nat) : BaseIO (Option Reservat
 
 /--
 A reader for the table's cycle search; its callers hold the mutex. It omits edges that ended, and for a
-fetch check also pending edges.
+fetch check, which passes the mark of the edge it checks, other fetches' pending edges.
 -/
 public def readEdges (self : StoreReservations) (s : StoreReservationState)
-    (id : ReservationTable.RecId) (fetchCheck : Bool := false) :
+    (id : ReservationTable.RecId) (fetchCheck : Option (IO.Ref UInt8) := none) :
     BaseIO (List (ReservationTable.Target BuildKey StoreSnap × Option Nat)) := do
   let some work ← s.inLife? id | return []
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
@@ -456,8 +467,8 @@ public def readEdges (self : StoreReservations) (s : StoreReservationState)
   (← work.edges.get).filterMapM fun edge => do
     -- The flag makes the owner run the edge's own check, after this one, so that check sees what this
     -- one adds. The update is atomic because the owner settles the mark without the lock.
-    if fetchCheck then
-      if (← edge.mark.get) != 0 then
+    if let some checked := fetchCheck then
+      unless (← edge.mark.ptrEq settledMark) || (← edge.mark.ptrEq checked) do
         if ← edge.mark.modifyGet fun m => (m != 0, if m == 1 then 2 else m) then return none
     let scope := match edge with | .key _ scope _ | .snapshot _ scope _ => scope
     if ← scope.live work own self.registry then return some (edge.target, scope.tokenId?) else return none
@@ -813,7 +824,7 @@ def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge)
     Std.AtomicT StoreReservationState BaseIO (Option (List BuildKey)) := do
   let s ← get
   let cycle? ← self.install (← onTable (ReservationTable.checkFetchM
-    (fun r => self.readEdges s r (fetchCheck := true))
+    (fun r => self.readEdges s r (fetchCheck := some edge.mark))
     (fun r => claimEnded s r) (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens
     (fun j => joinLife s j) (fun id => self.token id) source.id edge.target))
   -- The request gets the error and no longer waits, so its edge stops counting in this step.
@@ -825,8 +836,8 @@ def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge)
 Adds a fetch edge from `source` and checks it. While a join counts, the edge and its check form one
 locked step. Otherwise the edge is added without the lock and born pending, and the counter is read after
 the cons; a join raises the counter before its search, so the join's search or the edge's own check sees
-a closing edge. Fetch checks skip a pending edge, since one that a join's search missed can close a cycle
-whose check has not run yet.
+a closing edge. A fetch check skips other fetches' pending edges, since one that a join's search missed
+can close a cycle whose check has not run yet.
 -/
 public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : IO.Ref UInt8 → StoreEdge) :
     BaseIO (Option (List BuildKey)) := do
@@ -837,6 +848,8 @@ public def recordEdge (self : StoreReservations) (source : StoreWork) (edge : IO
       self.checkEdge source edge (settle := false)
   let edge := edge (← IO.mkRef (1 : UInt8))
   source.edges.modify (edge :: ·)
+  -- Both accesses are exchanges, so this read stays ordered after the cons; a weaker read could let a
+  -- join's scan and this read both miss the edge.
   if (← self.liveJoins.get) == 0 then
     if (← edge.mark.modifyGet fun m => (m, if m == 1 then 0 else m)) == 1 then return none
   self.state.atomically (self.checkEdge source edge (settle := true))
