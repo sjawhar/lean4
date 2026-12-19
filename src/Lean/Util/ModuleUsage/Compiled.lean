@@ -408,7 +408,9 @@ def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CE
       s.nat numParams |>.bool fromClass)
     |>.opt (getStructuralRecArgPosOfEnv? env x) CEnc.nat
     |>.opt (getOriginalConstKind? env x) (fun s k => { s with e := constantKindEnc s.e k })
-    |>.bool (lc.postponed.contains x)
+    -- only for a postponed declaration, so that the others keep the digests they had before this field
+    -- (`flushTys`, which follows, starts with 0 or 1)
+    |> fun s => if lc.postponed.contains x then s.u8 2 else s
 
 def trivialEnc (e : Enc) (i : LCNF.TrivialStructureInfo) : Enc :=
   let ⟨ctorName, numParams, fieldIdx⟩ := i
