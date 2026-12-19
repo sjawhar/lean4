@@ -30,7 +30,7 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
     a.imports == b.imports && a.table == b.table && a.closureFlat.map flatTuple == b.closureFlat.map flatTuple &&
     a.guarded == b.guarded && a.usedE == b.usedE && a.foundE == b.foundE && a.readDeclsE == b.readDeclsE &&
-    a.readModulesE == b.readModulesE && a.readHeadersE == b.readHeadersE &&
+    a.readModulesE == b.readModulesE && a.readHeadersE == b.readHeadersE && a.digestedE == b.digestedE &&
     (match a.exported?, b.exported? with
       | some x, some y => sameView x y
       | none, none => true
@@ -141,6 +141,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   let mut out := digestJsonInto "{\"closure\":" closure
   out := arrayJsonInto (out ++ ",\"closureFlat\":") digested.zipIdx flat
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
+  out := arrayJsonInto (out ++ ",\"digestedE\":") digested pair
   if seed % 2 == 0 then
     out := digestJsonInto (out ++ ",\"exported\":{\"closure\":") closure
     out := arrayJsonInto (out ++ ",\"extDecls\":") own two
