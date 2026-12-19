@@ -11,11 +11,11 @@ public import Lean.Language.Lean
 public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
-import Lean.Compiler.InitAttr  -- for `runInitAttrsForModules` on snapshot load
+import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
-import Lean.Util.ModuleUsage
+import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
 import Lean.Util.UsedByChecks
 
 public section
@@ -269,6 +269,70 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
+/-- The syntax of the command an info tree records, when its root is a command's. -/
+private partial def commandStx? : InfoTree → Option Syntax
+  | .context _ t => commandStx? t
+  | .node (.ofCommandInfo ci) _ => some ci.stx
+  | _ => none
+
+/-- A command's name in the heartbeat report: the name of its `declId`, else its syntax kind. -/
+private def heartbeatCommandName (stx : Syntax) : String :=
+  match stx.find? (·.isOfKind ``Lean.Parser.Command.declId) with
+  | some d => d[0].getId.toString
+  | none => stx.getKind.toString
+
+/-- A field of the heartbeat report: `s` with `\`, newline and tab written `\\`, `\n` and `\t`, so that every row is one
+line of tab-separated fields (a `«»`-quoted name can hold newlines and tabs). -/
+private def heartbeatReportField (s : String) : String :=
+  s.foldl (init := "") fun out c =>
+    match c with
+    | '\\' => out ++ "\\\\"
+    | '\n' => out ++ "\\n"
+    | '\t' => out ++ "\\t"
+    | c => out.push c
+
+/-- With `LEAN_HEARTBEAT_REPORT=1` (`Core.heartbeatReportOn`), the heartbeat report written next to the `.olean` (with
+the extension `hbreport`). It decides nothing. Line 1 is `# heartbeat-report v1 module=M thrown=N kernel_thrown=K`, the
+heartbeat exceptions of the elaborator and of the kernel, caught or not. Then one tab-separated row per command, by
+position: `line:column`, the command's name (`heartbeatCommandName`), the heartbeats used and the budget at its
+tightest check (the largest used/budget among all of the command's checks, `maxHeartbeats`, `synthInstance` and any
+other scope, on any thread; `0 0` when it made none), and the exceptions thrown in it. The end of input is a command
+too (`Lean.Parser.Command.eoi`). Checks at a position outside every command go to a row whose position is `-` and name
+`<outside>`. Kernel exceptions have no position. The module and command names are written with `\`, newline and tab
+escaped (`heartbeatReportField`), so every row is one line. -/
+private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileMap : FileMap)
+    (trees : Array InfoTree) : IO Unit := do
+  let flat ← Core.heartbeatReportRows
+  let cmds := trees.filterMap fun t => do
+    let stx ← commandStx? t
+    return ((← stx.getPos?).byteIdx, (← stx.getTailPos?).byteIdx, heartbeatCommandName stx)
+  let cmds := (cmds.qsort (·.1 < ·.1)).foldl (init := #[]) fun acc c =>
+    if acc.back?.any (·.1 == c.1) then acc else acc.push c
+  -- per command, and a last entry for positions outside every command: used, budget, thrown
+  let mut rows := Array.replicate (cmds.size + 1) ((0 : Nat), (0 : Nat), (0 : Nat))
+  for i in [0:(flat.size - 2) / 4] do
+    let (pos, used, max, thrown) := (flat[4 * i]!, flat[4 * i + 1]!, flat[4 * i + 2]!, flat[4 * i + 3]!)
+    -- the last command that starts at or before `pos`, if `pos` is within it
+    let mut lo := 0
+    let mut hi := cmds.size
+    while lo < hi do
+      let mid := (lo + hi) / 2
+      if cmds[mid]!.1 ≤ pos then lo := mid + 1 else hi := mid
+    let j := if lo > 0 && pos ≤ cmds[lo - 1]!.2.1 then lo - 1 else cmds.size
+    let (u, m, t) := rows[j]!
+    let (u, m) := if max > 0 && (m == 0 || used * m > u * max) then (used, max) else (u, m)
+    rows := rows.set! j (u, m, t + thrown)
+  let mut out := s!"# heartbeat-report v1 module={heartbeatReportField module.toString} thrown={flat[flat.size - 2]!} \
+    kernel_thrown={flat[flat.size - 1]!}\n"
+  for j in [0:cmds.size] do
+    let (start, _, name) := cmds[j]!
+    let p := fileMap.toPosition ⟨start⟩
+    let (u, m, t) := rows[j]!
+    out := out ++ s!"{p.line}:{p.column}\t{heartbeatReportField name}\t{u}\t{m}\t{t}\n"
+  let (u, m, t) := rows[cmds.size]!
+  if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
+  IO.FS.writeFile path out
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -289,7 +353,9 @@ def runFrontend
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
-  if oleanFileName?.isSome && usageFileName?.isSome then enableUsageRecording
+  if oleanFileName?.isSome && usageFileName?.isSome then
+    enableUsageRecording
+    ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
   -- except when full-snapshotting so that enough information for resumption is available
@@ -364,7 +430,7 @@ def runFrontend
   let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
       IO Unit := do
     let toSave : IncrSnapshot :=
-      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env }
+      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxsRaw env }
     -- lookup caches cannot be compacted; all environments in the snapshot share `env`'s views
     env.dropImportedLookupCaches
     let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
@@ -396,23 +462,29 @@ def runFrontend
     return none
 
   let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
-  let usage? ← oleanFileName?.bindM fun oleanFileName => do
-    let recorded ← recordedDeclConsts
-    -- the digests cover the exported axioms, so both take the stored ones
-    let env := if usageFileName?.isSome then storeExportedAxioms env else env
-    let usage? := usageFileName?.map fun usageFileName =>
-      let nodes := ModuleUsage.ownNodes env (ModuleUsage.ownConsts env recorded)
-      let own := ModuleUsage.localDigests env nodes
-      let provides := ModuleUsage.ownProvides env
-      let indirect := ModuleUsage.ownIndirect env
-      (usageFileName, nodes, own, ModuleUsage.closureDigest env own provides, provides, indirect)
-    profileitIO ".olean serialization" finalOpts do
-      let commandLints := collectCommandLints snaps none #[]
-      let env ← Linter.recordLints inputCtx.fileMap env commandLints
-      let env := usage?.elim env fun (_, _, own, closure, provides, indirect) =>
-        ModuleUsage.setLocalDigests env own closure provides indirect
-      writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
-    return usage?
+  let (written, usage?) ← match oleanFileName? with
+    | none => pure (env, none)
+    | some oleanFileName => do
+      let recorded ← recordedDeclConsts
+      -- the digests cover the exported axioms, so both take the stored ones
+      let stored := if usageFileName?.isSome then storeExportedAxioms env else env
+      let usage? := usageFileName?.map fun usageFileName =>
+        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
+        let own := ModuleUsage.localDigestsOf stored nodes
+        let provides := ModuleUsage.ownProvides stored
+        let indirect := ModuleUsage.ownIndirect stored
+        (usageFileName, nodes, own, provides, indirect)
+      let written ← profileitIO ".olean serialization" finalOpts do
+        let commandLints := collectCommandLints snaps none #[]
+        let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
+        let written ← match usage? with
+          | some (_, _, own, provides, indirect) =>
+            ModuleUsage.setLocalDigests linted own provides indirect
+          | none => pure linted
+        writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) written oleanFileName
+        return written
+      pure (written, usage?)
+  env := written
 
   if let some ileanFileName := ileanFileName? then
     let references := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := false)
@@ -437,11 +509,16 @@ def runFrontend
     let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
     Firefox.Profile.serve <| Json.compress <| toJson profile
 
+  if Core.heartbeatReportOn then
+    if let some oleanFileName := oleanFileName? then
+      writeHeartbeatReport (oleanFileName.withExtension "hbreport") mainModuleName inputCtx.fileMap trees
+
   -- Last of the outputs: the usage data records every name resolved in writing the others.
-  if let some (usageFileName, nodes, own, closure, provides, indirect) := usage? then
+  if let some (usageFileName, nodes, own, provides, indirect) := usage? then
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
-    ModuleUsage.writeUsage env nodes own closure provides indirect used (← lookedUpSpecKeys)
-      (incrLoaded := incrLoadFileName?.isSome) usageFileName
+    profileitIO "usage data" finalOpts do
+      ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
+        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

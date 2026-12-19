@@ -216,7 +216,7 @@ def insertCore
 
 /--
 Extract each output from their structured data into a flat array of artifact descriptions
-(`outputArtifactDescrs?`, which reads the `kf` entry of kept module outputs as metadata, not an artifact).
+(`outputArtifactDescrs?`).
 -/
 public def collectOutputDescrs (map : CacheMap) : LogIO (Array ArtifactDescr) := do
   throwIfLogs <| map.foldM (init := #[]) fun as _ e => do
@@ -466,9 +466,7 @@ def cachedLog? (log : Log) : Option Log :=
 /--
 Cache the outputs corresponding to the given input for the package. With `overwrite`, the new mapping replaces any
 old one through a new temporary file that is renamed over it (see `writeFileAtomic`), so two processes that write the
-same mapping at once leave one of their two whole mappings, never a mix of both. Module outputs that a kept-module
-check accepted (marked with `kf`, see `ModuleOutputDescrs.keptFrom?`) never replace an existing mapping, while outputs
-compiled from source replace accepted ones.
+same mapping at once leave one of their two whole mappings, never a mix of both.
 -/
 def writeOutputsCore
   (cache : Cache) (scope : String) (inputHash : Hash) (out : Json)
@@ -480,11 +478,8 @@ def writeOutputsCore
   createParentDirs file
   let out : CacheOutput :=
     {service?, scope? := remoteScope?, data := out, log? := cachedLog? log, sha256?, remote?, fromArchive}
-  let isKept (data : Json) := (data.getObjVal? "kf").isOk
   let contents := (toJson out).pretty
-  if isKept out.data then
-    writeFileIfNew file contents
-  else if overwrite || (← readOutputsData? file).any isKept then
+  if overwrite then
     writeFileAtomic file contents
   else
     writeFileIfNew file contents

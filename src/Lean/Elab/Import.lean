@@ -154,6 +154,12 @@ def processHeaderCore
       .exported
   else
     .private
+  -- Imported-read recording starts before the imports load: while they load, extension hooks (`addImportedFn`, which
+  -- runs attribute `afterImport` handlers and scoped extensions' `ofOLeanEntry`) read imported data through `ctx.env`,
+  -- and what a hook reads reaches every importer, not only the readers of its extension's state: a hook can throw,
+  -- failing the import, or set process state that later code reads without recording a read of the extension. The
+  -- reads the import machinery itself makes go through unrecorded accessors.
+  if ← usageRecordingEnabled then enableUsageReads
   let (env, messages) ← try
     let env ←
       importModules (leakEnv := leakEnv) (loadExts := true) (level := level)

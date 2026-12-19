@@ -35,7 +35,7 @@ since_mark() { tail -c +"$((MARK + 1))" "$SERVER_LOG"; }
 kept_reqs() { since_mark > run-server.log; count_path /kept/ run-server.log; }
 
 export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_CACHE_CLAIMS=false
-unset LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE
+unset LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES
 
 # mkpkg DIR [A] [NAME] -- `A` defines `a := A` (default 1); `B` and `C` import `A` and `X`, and only `B` uses `a`;
 # `D` imports `B`. `B`'s compile logs `"B-eval-marker a=<A>"`, which a restore of it replays, so a build's output

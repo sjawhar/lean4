@@ -14,6 +14,7 @@ import Lean.Compiler.LCNF.Level
 import Lean.Compiler.LCNF.Closure
 import Lean.Meta.Transform
 import Lean.Util.UsedByChecks
+import all Lean.Environment  -- for the raw readers of the cache, whose lookups record their keys
 import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
@@ -39,7 +40,10 @@ def Cache.find? (cache : Cache) (key : Expr) : Option Name :=
   (cache.current.find? key).orElse fun _ => cache.imported.get[key]?
 
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
-  registerSimplePersistentEnvExtension {
+  -- The default policy: the state holds the imported cache, and a public read of the state or of a module's entries
+  -- (`ModuleData.entries`, `getModuleEntries`) records the extension. The cache's private reader records the expression
+  -- key it looks up instead (`findSpecCache?`). The exporter returns the local entries alone.
+  registerSimplePersistentEnvExtensionWithPolicy (exportStateImports := false) {
     addEntryFn    := addEntry
     addImportedFn := fun es => {
       imported := Thunk.mk fun _ => mkStateFromImportedEntries (fun m e => m.insert e.key e.declName) {} es
@@ -58,7 +62,7 @@ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
 (`recordSpecLookup`): which modules in the closure provide the key decides which code the compile uses. -/
 public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
   recordSpecLookup key
-  let cache := specCacheExt.getState (← getEnv)
+  let cache := (PersistentEnvExtension.getStateRaw specCacheExt (← getEnv)).2
   if let some declName := cache.current.find? key then
     return some declName
   -- Building the imported map is not charged to the caller's heartbeats. It is forced in an IO step
@@ -75,7 +79,7 @@ export. -/
 @[export lean_spec_cache_entries]
 def specCacheEntries (env : Environment) (i? : Option ModuleIdx) : Array (Expr × Name) :=
   match i? with
-  | some i => (specCacheExt.getModuleEntries env i).map fun e => (e.key, e.declName)
+  | some i => (specCacheExt.getModuleEntriesRaw env i).map fun e => (e.key, e.declName)
   | none => (specCacheExt.getEntries env).toArray.reverse.map fun e => (e.key, e.declName)
 
 structure Context where

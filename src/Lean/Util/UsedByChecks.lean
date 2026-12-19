@@ -7,9 +7,14 @@ prelude
 public import Lean.Data.NameMap.Basic
 public import Lean.Declaration
 public import Init.System.IO
+import Init.Meta.Defs
 import Lean.Util.FoldConsts
 public section
 namespace Lean
+
+-- The recorders below that are new in this fork take any `Type u`, so that a generic function that wraps a value of
+-- its own type parameter in one keeps the universe parameters it has without them (`ImportedConsts.foldlM`'s `σ`).
+universe u
 
 /-!
 Process state the usage data reads (`runFrontend`, `ModuleUsage.writeUsage`). The references are private, and the
@@ -42,6 +47,19 @@ def usageRecordingEnabled : BaseIO Bool :=
   usageRecordingRef.get
 
 /--
+Runs `record a`, a recorder's update of the state that usage recording keeps, without counting what it allocates in
+this thread's heartbeats (`IO.getNumHeartbeats`), as the imported-constant lookup caches do
+(`src/library/const_cache.cpp`): a compile counts heartbeats against `maxHeartbeats`, and recording must not change
+what it elaborates. Not inlined, with the record's work in the function `record`: inlined, the compiler hoisted the pure
+part of a record (`declConstVals` in `recordDeclConsts`) above the counter read, where its allocations counted. Pass a
+closed `record`, which the compiler allocates once, and its data as `a`.
+-/
+@[noinline] def recordUncounted {α : Type} (record : α → BaseIO Unit) (a : α) : BaseIO Unit := do
+  let heartbeats ← IO.getNumHeartbeats
+  record a
+  IO.setNumHeartbeats heartbeats
+
+/--
 Records `n` as used when recording is on: names that reach the current module's compiled code or elaboration
 without occurring in any of its terms, namely a specialization the specialization cache returns (possibly another
 module's), the replacement of a `@[csimp]` theorem, and every declaration the IR interpreter resolves (called from
@@ -49,7 +67,7 @@ module's), the replacement of a `@[csimp]` theorem, and every declaration the IR
 -/
 @[export lean_usage_record_used]
 def recordUsedName (n : Name) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then usedByChecksRef.modify (·.insert n)
+  if (← usageRecordingRef.get) then recordUncounted (fun n => usedByChecksRef.modify (·.insert n)) n
 
 /-- The names recorded as used so far. -/
 def usedNames : BaseIO NameSet :=
@@ -61,7 +79,7 @@ the key, and which one, decides whether the module's compile reuses another modu
 own, so the module's usage data records the key (`ModuleUsage.writeUsage`).
 -/
 def recordSpecLookup (key : Expr) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then specLookupsRef.modify (key :: ·)
+  if (← usageRecordingRef.get) then recordUncounted (fun key => specLookupsRef.modify (key :: ·)) key
 
 /-- The specialization-cache keys looked up so far (`recordSpecLookup`), in the order looked up. -/
 def lookedUpSpecKeys : BaseIO (Array Expr) := do
@@ -88,6 +106,141 @@ opaque resolvedNames : BaseIO (Array Name)
 /-- Whether `noteAllResolved` recorded a read. -/
 @[extern "lean_usage_all_resolved"]
 opaque allResolved : BaseIO Bool
+
+-- The `never_extract` hooks below are public: importers inline their wrappers, and a private declaration's tags
+-- are not exported, so an importer would extract `usageReadsEnabledNative ()` as a closed term computed once.
+@[never_extract, extern "lean_usage_reads_enabled"]
+def usageReadsEnabledNative (_ : Unit) : Bool := false
+
+/-- Whether imported-read recording is on; always false in stage0, which has no imported-read
+hooks or extension metadata. -/
+@[inline, never_extract]
+def usageReadsEnabled (_ : Unit) : Bool :=
+  !Internal.isStage0 () && usageReadsEnabledNative ()
+
+@[extern "lean_usage_enable_reads"]
+private def enableUsageReadsNative : BaseIO Unit := pure ()
+
+/-- Starts imported-read recording, before the imports load (`Elab.processHeaderCore`), so that the reads import-time
+hooks make are recorded. Never switches it off. -/
+@[inline] def enableUsageReads : BaseIO Unit :=
+  unless Internal.isStage0 () do enableUsageReadsNative
+
+@[never_extract, extern "lean_usage_note_found"]
+def noteFoundNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- Marks a declaration's kernel data as read, independently of term uses. -/
+@[inline, never_extract]
+def noteFound {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundNative n x
+
+@[never_extract, extern "lean_usage_note_found_all"]
+def noteFoundAllNative {α : Type u} (x : α) : α := x
+
+/-- Marks an all-at-once read of imported kernel data. -/
+@[inline, never_extract]
+def noteFoundAll {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundAllNative x
+
+/-- The `noteUsageState` kind of public access to a persistent extension's `EnvExtension` wrapper
+(`EnvExtension.getState`, `modifyState`), which hands out every module's entries: every persistent extension
+records it. -/
+def usageStateWrapper : UInt8 := 1
+
+/-- The `noteUsageState` kind of a public read of a persistent extension's state (`getState`). -/
+def usageStatePublic : UInt8 := 2
+
+/-- The `noteUsageState` kind of the extension's exporter reading its state. -/
+def usageStateExporter : UInt8 := 4
+
+/-- Not a `noteUsageState` kind: the registration bit that selects a persistent extension for the
+all-extension-entries accessor (`ModuleData.entries`), set for an extension whose module arrays need a record of
+their own there (`ImportReadPolicy.moduleEntries`). -/
+def usageEntriesMember : UInt8 := 8
+
+@[never_extract, extern "lean_usage_note_decl"]
+def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x
+
+/-- Records a declaration-extension lookup, using K1 for the own-digest tables. -/
+@[inline, never_extract]
+def noteUsageDecl {α : Type u} (ext n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageDeclNative ext n x
+
+@[never_extract, extern "lean_usage_note_module"]
+def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
+
+/-- Records a per-module extension read, keyed by module name, not environment-local index. -/
+@[inline, never_extract]
+def noteUsageModule {α : Type u} (ext mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageModuleNative ext mod x
+
+@[never_extract, extern "lean_usage_note_headers"]
+def noteUsageHeadersNative {α : Type u} (modules : @& Array Name) (x : α) : α := x
+
+/-- Records the modules whose ordered header data an imported module-data view exposes. -/
+@[inline, never_extract]
+def noteUsageHeaders {α : Type u} (modules : @& Array Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageHeadersNative modules x
+
+@[never_extract, extern "lean_usage_note_state"]
+def noteUsageStateNative {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8)
+    (x : α) : α := x
+
+/-- Records a read of an extension's imported state when the read policy its registration gave it holds `kind`
+(`registerPersistentEnvExtension`). -/
+@[inline, never_extract]
+def noteUsageState {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x
+
+@[never_extract, extern "lean_usage_note_scope"]
+def noteUsageScopeNative {α : Type u} (ext ns : @& Name) (x : α) : α := x
+
+/-- Records a read of one namespace's entries of an extension: a scoped extension's activation, or a query of
+one namespace of a `namespaceKeyed` extension. -/
+@[inline, never_extract]
+def noteUsageScope {α : Type u} (ext ns : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageScopeNative ext ns x
+
+@[never_extract, extern "lean_usage_note_instance"]
+def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
+
+/-- Records the class whose instances synthesis reads. -/
+@[inline, never_extract]
+def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageInstanceNative cls x
+
+@[extern "lean_usage_found_names"]
+private def foundNamesNative : BaseIO (Array Name) := pure #[]
+@[inline] def foundNames : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else foundNamesNative
+@[extern "lean_usage_found_all"]
+private def foundAllNative : BaseIO Bool := pure false
+@[inline] def foundAll : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else foundAllNative
+@[extern "lean_usage_read_decls"]
+private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
+@[inline] def usageReadDecls : BaseIO (Array (Name × Name)) :=
+  if Internal.isStage0 () then pure #[] else usageReadDeclsNative
+@[extern "lean_usage_read_modules"]
+private def usageReadModulesNative : BaseIO (Array (Name × Name)) := pure #[]
+@[inline] def usageReadModules : BaseIO (Array (Name × Name)) :=
+  if Internal.isStage0 () then pure #[] else usageReadModulesNative
+@[extern "lean_usage_read_states"]
+private def usageReadStatesNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageReadStates : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadStatesNative
+@[extern "lean_usage_read_scopes"]
+private def usageReadScopesNative : BaseIO (Array (Name × Name)) := pure #[]
+@[inline] def usageReadScopes : BaseIO (Array (Name × Name)) :=
+  if Internal.isStage0 () then pure #[] else usageReadScopesNative
+@[extern "lean_usage_read_instances"]
+private def usageReadInstancesNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageReadInstances : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadInstancesNative
+@[extern "lean_usage_read_headers"]
+private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageReadHeaders : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadHeadersNative
 
 /-- See `recordCompilerCode`. -/
 private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
@@ -170,10 +323,8 @@ nodes), collected natively (`src/library/usage_digest.cpp`): each name object on
 @[extern "lean_usage_expr_consts"]
 opaque exprConsts (e : @& Expr) : Array Name
 
-/-- When recording is on, records the constants of `decl` as used and, per constant it adds as given, its
-`DeclConsts`, computed here from `decl` itself. -/
-def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
-  unless (← usageRecordingRef.get) do return
+/-- `recordDeclConsts`' record, run uncounted (`recordUncounted`). -/
+private def recordDeclConstsCore (decl : Declaration) : BaseIO Unit := do
   let some vals := declConstVals decl | do
     let used := decl.foldExprM (m := Id) (fun s e => (exprConsts e).foldl (·.insert ·) s) ({} : NameSet)
     usedByChecksRef.modify fun acc => used.foldl (·.insert ·) acc
@@ -183,6 +334,11 @@ def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
     (n, ({ type, value?, consts } : DeclConsts))
   usedByChecksRef.modify fun acc => recs.foldl (fun acc (_, r) => r.consts.foldl (·.insert ·) acc) acc
   declConstsRef.modify fun m => recs.foldl (fun m (n, r) => m.insert n r) m
+
+/-- When recording is on, records the constants of `decl` as used and, per constant it adds as given, its
+`DeclConsts`, computed here from `decl` itself, uncounted (`recordUncounted`). -/
+def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
+  if (← usageRecordingRef.get) then recordUncounted recordDeclConstsCore decl
 
 /-- The `DeclConsts` recorded so far. -/
 def recordedDeclConsts : BaseIO (NameMap DeclConsts) :=

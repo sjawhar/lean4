@@ -11,7 +11,7 @@ source ../common.sh
 # cutoff skips `P.C` (it is replayed), unless it cannot read `P.C`'s records.
 ./clean.sh
 mkdir -p work && cd work
-unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
+unset LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
 # The cases that use the artifact cache set a cache of their own; the others store none outside their package
 export LAKE_USAGE_CUTOFF=1 LAKE_CACHE_DIR=
 OUT=.lake/build/lib/lean/P

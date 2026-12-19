@@ -29,6 +29,7 @@ public import Lean.AuxRecursor
 public import Lean.Meta.Match.MatcherInfo
 import Lean.ProjFns
 import Lean.OriginalConstKind
+import all Lean.Environment  -- for the usage writer's raw readers of the current module's compiled entries
 public section
 
 /-!
@@ -312,7 +313,7 @@ structure LocalCompiled where
 def LocalCompiled.ofEnv (env : Environment) : LocalCompiled :=
   -- `getDecls` lists the module's IR declarations newest first; every entry is kept, in that order.
   { ir := (IR.getDecls env).foldl (init := {}) fun m d => m.alter d.name fun o => some ((o.getD #[]).push d)
-    insts := (Meta.instanceExtension.ext.getState env).newEntries.foldr (init := {}) fun e m =>
+    insts := (Meta.instanceExtension.ext.getStateRaw env).newEntries.foldr (init := {}) fun e m =>
       match e with
       | .global a | .scoped _ a => match a.globalName? with
         | some n => m.alter n fun o => some ((o.getD #[]).push e)
@@ -373,7 +374,7 @@ reducibility core extension (local and scoped reducibility live in `reducibility
 (`@[tagged_return]` changes only the declaration's own impure signature and IR, which `entriesEnc` covers.) -/
 def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
   let insts := lc.insts.getD x #[]
-  let red := (reducibilityCoreExt.getState (asyncDecl := x) env).find? x |>.getD .semireducible
+  let red := (reducibilityCoreExt.getStateRaw (asyncDecl := x) env).find? x |>.getD .semireducible
   let s := s.opt (getImplementedBy? env x) CEnc.decl
     |>.opt (getExternAttrData? env x) (fun s d => { s with e := externEnc s.e d })
     |>.bool (isNoncomputable env x)
@@ -385,6 +386,7 @@ def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CE
   let s := { s with e := insts.foldl (scopedEnc instanceEntryEnc) (reducibilityEnc s.e red |>.nat insts.size) }
   s.opt (getSpecializationArgs? env x) CEnc.nats
     |>.opt (getOutParamPositions? env x) CEnc.nats
+    |>.opt (getOutLevelParamPositions? env x) CEnc.nats
     |>.bool (hasNospecializeAttribute env x)
     |>.bool (hasWeakSpecializeAttribute env x)
     |>.bool (isMarkedMeta env x)
@@ -426,11 +428,12 @@ def ctorLayoutEnc (s : CEnc) (l : LCNF.CtorLayout) : CEnc :=
 /-- The names of the current module with compiled entries. -/
 def compiledNames (env : Environment) (lc : LocalCompiled) : NameSet :=
   let s : NameSet := lc.ir.fold (fun s n _ => s.insert n) {}
-  let s := (LCNF.baseExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.monoExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.impureSigExt.getState env).foldl (fun s n _ => s.insert n) s
-  let s := (LCNF.specExtension.getState env).specInfo.foldl (fun s n _ => s.insert n) s
-  (LCNF.UnreachableBranches.functionSummariesExt.getState env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.baseExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.monoExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (LCNF.impureSigExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
+  let s := (PersistentEnvExtension.getStateRaw LCNF.specExtension env).2.specInfo.foldl (fun s n _ => s.insert n) s
+  (PersistentEnvExtension.getStateRaw LCNF.UnreachableBranches.functionSummariesExt env).2.foldl
+    (fun s n _ => s.insert n) s
 
 /-- The current module's compiled entries for `x`, which importers inline, specialize or call: its LCNF base
 and mono declarations, impure signature, IR declarations, specialization info and dead-branch summary, and the
@@ -439,13 +442,14 @@ trivial-structure info, impure trivial-structure info, IR type and constructor l
 type). The caches are computed with `Meta` at default transparency, so the module's local reducibility can change
 them. -/
 def entriesEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
-  let s := s.opt ((LCNF.baseExt.getState env).find? x) LCNFEnc.decl
-  let s := s.opt ((LCNF.monoExt.getState env).find? x) LCNFEnc.decl
-  let s := s.opt ((LCNF.impureSigExt.getState env).find? x) LCNFEnc.signature
+  let s := s.opt ((LCNF.baseExt.getStateRaw env).find? x) LCNFEnc.decl
+  let s := s.opt ((LCNF.monoExt.getStateRaw env).find? x) LCNFEnc.decl
+  let s := s.opt ((LCNF.impureSigExt.getStateRaw env).find? x) LCNFEnc.signature
   let ds := lc.ir.getD x #[]
   let s := ds.foldl IREnc.decl (s.nat ds.size)
-  let s := s.opt ((LCNF.specExtension.getState env).specInfo.find? x) specEntryEnc
-  let s := s.opt ((LCNF.UnreachableBranches.functionSummariesExt.getState env).find? x) summaryEnc
+  let s := s.opt ((PersistentEnvExtension.getStateRaw LCNF.specExtension env).2.specInfo.find? x) specEntryEnc
+  let s := s.opt ((PersistentEnvExtension.getStateRaw LCNF.UnreachableBranches.functionSummariesExt env).2.find? x)
+    summaryEnc
   let s := s.opt (LCNF.findTrivialStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findTrivialImpureStructureInfo? env x) fun s i => { s with e := s.e.opt i trivialEnc }
   let s := s.opt (LCNF.findImpureType? env x) CEnc.ty
@@ -481,5 +485,42 @@ def digestedOwnTables : List Name := [
   `Lean.Compiler.LCNF.monoTypeExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt,
   mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt]
+
+/-- The own tables (`digestedOwnTables`) that hold a declaration's compiled code. They stay out of its exact row
+(`ImportReadDigests.ownTheorems`): their entries change with every change of the declaration's value, so an exact row
+of them would make every by-name read of a compiled declaration (any unfolding, for one) compile its reader again
+where its `used` digest gives the recheck decision.
+
+This is one of the cutoff's two stated exceptions to "a kept module elaborates as a fresh compile would" (the other is
+source positions, at `syntaxEnc`): a module that reads an imported declaration's entry in one of these tables, beyond
+what the compiler reads of it (`entriesEnc`: for example a binder name or an annotation in a cached type, or the code
+of an LCNF or IR declaration), may hold what the compile it was kept from read. The compiler's own reads, and every
+change of a declaration's value, type or compiled interface, are covered by the declaration's digests. -/
+def compiledCodeTables : List Name := [
+  `Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt, `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt,
+  `Lean.Compiler.LCNF.specExtension, `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.MonoTypes `Lean.Compiler.LCNF.trivialStructureInfoExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt,
+  `Lean.Compiler.LCNF.monoTypeExt,
+  mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt]
+
+/-- The declaration that an entry of the own table `ext` (`digestedOwnTables`, but not `compiledCodeTables`) belongs
+to, for the own tables registered without an entry key (`entryKey?`); `none` for any other extension. Each case casts
+to the entry type its registration declares; an entry whose first field is its declaration name is read as a pair. -/
+private unsafe def ownTableKeyUnsafe (ext : Name) : Option (EnvExtensionEntry → Option Name) :=
+  let first : EnvExtensionEntry → Option Name := fun e => some (unsafeCast e : Name × Unit).1
+  if ext == `reducibilityCore then some first
+  else if ext == `Lean.classExtension then some fun e => some (unsafeCast e : ClassEntry).name
+  else if ext == mkPrivateNameCore `Lean.Compiler.MetaAttr `Lean.declMetaExt then
+    some fun e => some (unsafeCast e : Name)
+  else if ext == mkPrivateNameCore `Lean.Structure `Lean.structureExt then
+    some fun e => some (unsafeCast e : StructureInfo).structName
+  else if ext == `Lean.Meta.Match.Extension.extension then
+    some fun e => some (unsafeCast e : Meta.Match.Extension.Entry).name
+  else none
+
+@[implemented_by ownTableKeyUnsafe]
+opaque ownTableKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
 
 end Lean.ModuleUsage

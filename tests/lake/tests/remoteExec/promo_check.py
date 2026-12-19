@@ -147,7 +147,7 @@ class Checker:
         for d in descrs:
             self.described(what, d, files[split_descr(d)[1]])
         self.record(what, trace.get("remote"), files)
-        for k in ("kf", "p", "u", "v", "k"):
+        for k in ("p", "u", "v", "k"):
             if k in outs:
                 self.fail(what, "its trace's outputs have `%s`" % k)
         for ext in SIDECARS:
@@ -156,7 +156,7 @@ class Checker:
         e = self.entry(what, dep)
         if e is not None:
             data = e.get("data") or {}
-            if sorted(module_descrs(data)) != sorted(descrs) or e.get("remote") != trace.get("remote") or "kf" in data:
+            if sorted(module_descrs(data)) != sorted(descrs) or e.get("remote") != trace.get("remote"):
                 self.fail(what, "the Lake cache's entry under %s is %s with record %s"
                           % (dep, json.dumps(data, sort_keys=True), e.get("remote")))
         self.archive(what, rel, dep, files)

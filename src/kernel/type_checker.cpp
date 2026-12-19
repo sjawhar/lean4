@@ -23,6 +23,9 @@ Author: Leonardo de Moura
 #include "kernel/quot.h"
 #include "kernel/inductive.h"
 
+/* Records that the kernel unfolded the value of a constant, for the usage data (`src/library/usage_digest.cpp`). */
+extern "C" void lean_usage_note_body_read(lean_object * n);
+
 namespace lean {
 static name * g_kernel_fresh = nullptr;
 static expr * g_dont_care    = nullptr;
@@ -599,6 +602,7 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
         if (auto d = is_delta(e)) {
             levels const & us = const_levels(e);
             unsigned len = length(us);
+            lean_usage_note_body_read(d->get_name().raw());
             if (m_diag) {
                 m_diag->record_unfold(d->get_name());
             }

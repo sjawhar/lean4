@@ -424,7 +424,7 @@ def stageModule
   for (descr, inIrDir) in files, bytes in contents do
     IO.FS.writeBinFile ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
   -- The records stay out of the trace, as in every trace that a restore writes: they are files of
-  -- the build directory, and a kept module's `.usekey` is rewritten later
+  -- the build directory
   let traceDescrs := descrs.withoutRecords
   (BuildMetadata.ofFetch entry.inputHash (toJson traceDescrs) entry.log).writeFile
     (libDir / fileName "trace")

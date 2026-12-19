@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.FixedParams
 public import Lean.Compiler.LCNF.InferType
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntryByName?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntryByName?` inlines here
 
 public section
 
@@ -111,7 +113,7 @@ Extension for storing `SpecParamInfo` for declarations being compiled.
 Remark: we only store information for declarations that will be specialized.
 -/
 builtin_initialize specExtension : SimplePersistentEnvExtension SpecEntry SpecState ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
     addEntryFn    := SpecState.addEntry
     addImportedFn := fun _ => {}
     toArrayFn     := fun s => sortEntries s.toArray
@@ -271,7 +273,7 @@ def saveSpecEntries (decls : Array (Decl .pure)) : CompilerM Unit := do
       modifyEnv fun env => specExtension.addEntry env entry
 
 def getSpecEntryCore? (env : Environment) (declName : Name) : Option SpecEntry :=
-  findExtEntry? env specExtension declName findAtSorted? (·.2.specInfo.find?)
+  findExtEntryByName? env specExtension declName findAtSorted? (·.2.specInfo.find?)
 
 def getSpecEntry? [Monad m] [MonadEnv m] (declName : Name) : m (Option SpecEntry) :=
   return getSpecEntryCore? (← getEnv) declName

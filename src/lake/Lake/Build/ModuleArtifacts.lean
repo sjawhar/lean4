@@ -33,12 +33,6 @@ public structure ModuleOutputDescrs where
   usage? : Option ArtifactDescr := none
   resolved? : Option ArtifactDescr := none
   usekey? : Option ArtifactDescr := none
-  /--
-  Set when the outputs were not compiled for this input but kept: a kept-module checker accepted
-  them for imports other than those they were compiled against. The input hash of the build that
-  compiled them.
-  -/
-  keptFrom? : Option Hash := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -71,8 +65,6 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "v" resolved
   if let some usekey := self.usekey? then
     obj := obj.insert "k" usekey
-  if let some hash := self.keptFrom? then
-    obj := obj.insert "kf" hash
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -97,13 +89,12 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     usage? := ← obj.get? "u"
     resolved? := ← obj.get? "v"
     usekey? := ← obj.get? "k"
-    keptFrom? := ← obj.get? "kf"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
 
 /-- The descriptions without the usage-cutoff records (pack or files), as a trace records outputs: the records are
-files of the build directory that a kept module's check rewrites, and an archive of `lake build -o` holds outputs only. -/
+files of the build directory that Lake rewrites after a compile, and an archive of `lake build -o` holds outputs only. -/
 public def ModuleOutputDescrs.withoutRecords (self : ModuleOutputDescrs) : ModuleOutputDescrs :=
   {self with usepack? := none, usage? := none, resolved? := none, usekey? := none}
 
@@ -125,8 +116,6 @@ public structure ModuleOutputArtifacts where
   usage? : Option Artifact := none
   resolved? : Option Artifact := none
   usekey? : Option Artifact := none
-  /-- See `ModuleOutputDescrs.keptFrom?`. -/
-  keptFrom? : Option Hash := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -144,7 +133,6 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   usage? := arts.usage?.map (·.descr)
   resolved? := arts.resolved?.map (·.descr)
   usekey? := arts.usekey?.map (·.descr)
-  keptFrom? := arts.keptFrom?
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see

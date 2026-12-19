@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.LCNF.PublicDeclsExt
+import all Lean.Compiler.LCNF.Basic  -- for `findExtEntryByName?`
+import all Lean.Environment  -- for the raw extension readers that `findExtEntryByName?` inlines here
 
 public section
 
@@ -84,7 +86,7 @@ instance : Inhabited (DeclExt pu) :=
 
 def mkDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (DeclExt phase.toPurity) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -128,7 +130,7 @@ private abbrev findSigAtSorted? (sigs : Array (Signature pu)) (declName : Name) 
 
 def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (SigExt phase.toPurity) :=
-  registerPersistentEnvExtension {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -147,10 +149,10 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
 def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
-  findExtEntry? env ext declName findDeclAtSorted? (·.find?)
+  findExtEntryByName? env ext declName findDeclAtSorted? (·.find?)
 
 def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
-  findExtEntry? env ext declName findSigAtSorted? (·.find?)
+  findExtEntryByName? env ext declName findSigAtSorted? (·.find?)
 
 def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
   return getDeclCore? (← getEnv) baseExt declName
