@@ -1424,6 +1424,11 @@ collide_drop_loser_s0() {
 }
 collide_drop_loser_s1() { printf 'import Lean\ndef zdummy : Nat := 1\n' > T/Z.lean; }
 collide_drop_loser_c_check() { grep -qE 'Replayed T\.C( |$)' ../collide_drop_loser.1.log; }
+# In module form `Z` gets `meta import Lean` in state 0 only (its `run_cmd` runs code; `modulize.py`), so `Z`'s header
+# imports change, and `C`, whose closure holds `module` files, compiles for its flat closure check.
+collide_drop_loser_module_c_check() {
+  grep -qF 'decision T.C: compile: its import closure changed' ../collide_drop_loser.1.log
+}
 
 # `K` defines the kernel constant `foo.$1`, which `C` calls, and `Z` registers an IR declaration of that name in
 # state 1. `collide_shape`: `K` before `Z`, with `_cstage2`, a shape for which a resolver may rank compiled names first
