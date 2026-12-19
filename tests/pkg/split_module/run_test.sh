@@ -61,6 +61,9 @@ LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AnonInstVar
 # as it does unsplit, so this build does not abort on a panic.
 lake build SplitMod.NoncompSection
 test -s .lake/build/ir/SplitMod/NoncompSection.c
+# A plain importer compiles and evaluates code that uses a definition of a split module's public file
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.EvalImporter
+test -s .lake/build/ir/SplitMod/EvalImporter.c
 
 # The private file supplies a deferred declaration only with a safe `def` or `theorem` whose value does
 # not reach the placeholder through the public file.
