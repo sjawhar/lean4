@@ -7,7 +7,11 @@
 #   (the `.olean`, and the `.ir.sig` that `leanir` wrote), one that `import all`s it (the
 #   `.olean.private` and the private-level data that `leanir` wrote into the `.ir`), and a plain
 #   importer's `leanir`;
-# - the C file.
+# - the C file;
+# and checks, as an oracle independent of how `leanir` chooses the private declarations it writes into
+# the `.ir.sig`, the exported LCNF code of every module with the compiler's LCNF checker and its type
+# checking in the environment a plain importer's `leanir` imports (`IrDump.lean`, `oracle`): a check
+# that fails in the split build but not in the unsplit build means the `.ir.sig` lacks a constant.
 rm -rf work
 mkdir work
 here=$PWD
@@ -52,7 +56,7 @@ copy split_module_pkgs ../split_module_pkgs split
 copy split_module_pkgs ../split_module_pkgs unsplit
 # the modules, not the executable: linking is `split_module_pkgs`'s own check, and a module whose
 # code would not link still has outputs to compare
-build split_module_pkgs Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Client.Values Main
+build split_module_pkgs Dep.Helper Client.Use Client.UseAll Client.Inl Client.InitOrder Client.Values Client.InitRec Main
 copy splitChain ../../lake/tests/splitChain split
 copy splitChain ../../lake/tests/splitChain unsplit
 build splitChain Chain
@@ -73,7 +77,8 @@ for c in $mods; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
   done
-  echo "sig-consts work/split/$lib $out.split.sig-consts" >> work/jobs
+  echo "oracle work/split/$lib $out.split.oracle" >> work/jobs
+  echo "oracle work/unsplit/$lib $out.unsplit.oracle" >> work/jobs
   for k in $axiomKinds; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
@@ -83,7 +88,7 @@ lean --run IrDump.lean work/jobs || fail "IrDump failed"
 
 failed=0
 compared=0
-sigChecked=0
+oracleChecked=0
 axiomsCompared=0
 for c in $mods; do
   compared=$((compared + 1))
@@ -94,20 +99,22 @@ for c in $mods; do
     python3 compare.py data "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
   done
-  # The `.ir.sig` holds no private declaration whose IR it does not export (`IrDump.lean`)
-  if grep '^leaked ' "$out.split.sig-consts"; then
-    echo "== $c: the .ir.sig holds private declarations outside the exported code"; failed=1
+  # The oracle: a check that fails only in the split build (one that fails in both is a limit of the
+  # checker, printed for the record)
+  grep '^fail ' "$out.unsplit.oracle" | sed "s|^|== $c: oracle fails also unsplit: |" || true
+  if comm -23 <(grep '^fail ' "$out.split.oracle" | sort) <(grep '^fail ' "$out.unsplit.oracle" | sort) |
+      grep . > "$out.oracle.diff"; then
+    echo "== $c: the oracle fails in the split build only"; cat "$out.oracle.diff"; failed=1
   fi
-  sigChecked=$((sigChecked + $(sed -n 's/^checked //p' "$out.split.sig-consts")))
+  oracleChecked=$((oracleChecked + $(sed -n 's/^checked //p' "$out.split.oracle")))
   for k in $axiomKinds; do
     python3 compare.py subset "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
     axiomsCompared=$((axiomsCompared + $(sed -n 's/^compared \([0-9]*\) axiom entries$/\1/p' "$out.$k.diff")))
   done
 done
-echo "compared $compared modules; checked $sigChecked private declarations of .ir.sig files"
-# The leak check saw private declarations: `Dep.Helper`'s `.ir.sig` holds the helpers `wrapI` calls
-[ "$sigChecked" -gt 0 ] || fail "the .ir.sig leak check saw no private declaration"
+echo "compared $compared modules; the oracle checked $oracleChecked exported declarations"
+[ "$oracleChecked" -gt 0 ] || fail "the oracle checked no declaration"
 echo "compared $axiomsCompared axiom entries"
 [ "$axiomsCompared" -gt 0 ] || fail "the axiom entry check compared no entry"
 # Controls of the comparison itself, each of which must report a difference:
@@ -132,6 +139,21 @@ sed 's/^  wrapI ↦ inline$/  wrapI ↦ noinline/' "$helperDump.split.view-expor
 if python3 compare.py data work/value-control "$helperDump.unsplit.view-exported" > /dev/null; then
   fail "control: a dump with another value for the same key compares equal"
 fi
+# - the oracle: a copy of `Dep.Helper`'s IR files whose `.ir.sig` lacks the private constructor `Two.a`,
+#   which the exported code of `pickD` matches on, must fail the check of `pickD`, which the unplanted
+#   files pass (above)
+plantLib=work/planted/split_module_pkgs/dep/.lake/build/lib
+mkdir -p "$plantLib"
+cp -r work/split/split_module_pkgs/dep/.lake/build/lib/lean "$plantLib/lean"
+echo "plant-drop work/split/split_module_pkgs/dep/.lake/build/lib/lean/Dep/Helper _private.Dep.Helper.0.Two.a $plantLib/lean/Dep/Helper" > work/plant-jobs
+echo "oracle $plantLib/lean/Dep/Helper work/planted.oracle" >> work/plant-jobs
+lean --run IrDump.lean work/plant-jobs || fail "IrDump failed on the planted control"
+grep '^fail ' work/planted.oracle | sed 's|^|== planted control: |' || true
+grep -q '^fail [a-z]* pickD: ' work/planted.oracle ||
+  fail "control: the oracle passes a .ir.sig without the constructor that the exported code of pickD matches on"
+helperOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.split.oracle
+grep -q '^checked [1-9]' "$helperOracle" && ! grep -q '^fail [a-z]* pickD: ' "$helperOracle" ||
+  fail "control: the oracle did not check Dep.Helper's unplanted exported code, or failed pickD there"
 # An empty comparison is no pass: every twin's module must have been compared
 for f in $(cd twins && find . -name '*.lean'); do
   m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"

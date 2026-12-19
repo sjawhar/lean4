@@ -4,17 +4,20 @@ import Lean
 Prints the compiler data of modules' build outputs for the split-versus-unsplit check
 (`run_test.sh`): `lean --run IrDump.lean JOBS`, where each line of the file `JOBS` is `KIND PREFIX OUT`:
 it writes to `OUT` the data `KIND` of the module whose outputs have the path `PREFIX` without extension
-(`.lake/build/lib/lean/M`). `KIND` is one of:
+(`F/.lake/build/lib/lean/M`). `KIND` is one of:
 
 * `ir-file`: the entries of the `.ir` that every `.ir` holds (IR declarations, initializers, package);
 * `view-exported`: the compiler data that an importer which `meta import`s the module, and so loads
   its `.ir`, sees;
 * `view-private`: the compiler data that an `import all` importer sees;
 * `view-leanir`: the compiler data that a plain importer's `leanir` sees;
-* `sig-consts`: the number of private declarations whose constant the `.ir.sig` that `leanir` wrote
-  holds (`checked N`), and each of them whose IR it does not export (`leaked NAME`);
+* `oracle`: the result of the compiler's LCNF checker, with type checking, over the module's exported
+  LCNF code in the environment that a plain importer's `leanir` imports (`oracle`);
 * `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
   `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
+
+A line `plant-drop PREFIX NAME DST` writes the IR files of the module with outputs `PREFIX` to `DST`,
+without the constant `NAME` in the `.ir.sig`: the planted control of the oracle.
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -39,61 +42,6 @@ partial def renderValue : LCNF.UnreachableBranches.Value → String
   | .top => "⊤"
   | .ctor i vs => if vs.isEmpty then toString i else s!"({i} {" ".intercalate (vs.toList.map renderValue)})"
   | .choice vs => s!"({" | ".intercalate ((vs.map renderValue).toArray.qsort (· < ·)).toList})"
-
-/-- The constants that the LCNF declaration `d` names, added to `s`: in its types, the declarations
-and constructors it applies, and the inductive types it matches on or projects from. -/
-partial def lcnfConsts (d : LCNF.Decl .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
-  let s := params d.params (typeConsts d.type s)
-  match d.value with
-  | .code c => code c s
-  | _ => s
-where
-  typeConsts (e : Expr) (s : Std.HashSet Name) : Std.HashSet Name :=
-    e.getUsedConstants.foldl (·.insert ·) s
-  params (ps : Array (LCNF.Param .pure)) (s : Std.HashSet Name) : Std.HashSet Name :=
-    ps.foldl (fun s p => typeConsts p.type s) s
-  arg (s : Std.HashSet Name) : LCNF.Arg .pure → Std.HashSet Name
-    | .type e _ => typeConsts e s
-    | _ => s
-  value (v : LCNF.LetValue .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
-    match v with
-    | .const n _ args _ => args.foldl arg (s.insert n)
-    | .proj t _ _ _ => s.insert t
-    | .fvar _ args => args.foldl arg s
-    | _ => s
-  code (c : LCNF.Code .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
-    match c with
-    | .let decl k => code k (value decl.value (typeConsts decl.type s))
-    | .fun decl k _ => code k (code decl.value (typeConsts decl.type (params decl.params s)))
-    | .jp decl k => code k (code decl.value (typeConsts decl.type (params decl.params s)))
-    | .cases cs =>
-      cs.alts.foldl (init := typeConsts cs.resultType (s.insert cs.typeName)) fun s alt =>
-        match alt with
-        | .alt ctor ps k _ => code k (params ps (s.insert ctor))
-        | .default k => code k s
-        | _ => s
-    | .unreach t => typeConsts t s
-    | _ => s
-
-/-- `roots` with the constants of `byName` that the types of these name, transitively, and for an
-inductive type its constructors and its mutual block, for a constructor its inductive type. -/
-def closeConsts (byName : Std.HashMap Name ConstantInfo) (roots : Array Name) : Std.HashSet Name := Id.run do
-  let mut done : Std.HashSet Name := {}
-  let mut todo := roots
-  while !todo.isEmpty do
-    let n := todo.back!
-    todo := todo.pop
-    if done.contains n then continue
-    done := done.insert n
-    let some c := byName[n]? | continue
-    let next := c.type.getUsedConstants ++ match c with
-      | .inductInfo v => v.ctors.toArray ++ v.all.toArray
-      | .ctorInfo v => #[v.induct]
-      | _ => #[]
-    for m in next do
-      if byName.contains m && !done.contains m then
-        todo := todo.push m
-  return done
 
 /-- The entry `e` of extension `ext` as text, or `none` for an extension compared by its count. -/
 unsafe def renderText (env : Environment) (ext : Name) (e : EnvExtensionEntry) : IO (Option String) := do
@@ -293,44 +241,90 @@ unsafe def dumpOne (env : Environment) (kind pfx out : String) : IO Bool := do
       let (n, axs) : Name × Array Name := unsafeCast e
       h.putStrLn s!"{n} ↦ {axs}"
     return true
-  | "sig-consts" => do
-    -- the private declarations whose constant the `.ir.sig` that `leanir` wrote holds: each must be
-    -- one whose IR it exports (`isDeclPublic`, or `meta`), which importers inline and so name, one that
-    -- its exported LCNF code names (an inductive type it matches on, say), or one that the types of
-    -- these name, as the writer closes them (`leanir`'s `mkIRSigData`)
-    let h ← IO.FS.Handle.mk out .write
-    unless realSig do
-      h.putStrLn "checked 0"
-      return true
-    let data ← readModuleDataParts sig
-    let some (sigData, _) := data[0]? | return false
-    let mut roots : Array Name := #[]
-    for (ext, es) in sigData.entries do
-      if ext == IR.declMapExt.name then
-        roots := es.foldl (fun rs e => rs.push (unsafeCast e : IR.Decl).name) roots
-      if ext == LCNF.baseExt.name || ext == LCNF.monoExt.name then
-        let refs := es.foldl (fun s e => lcnfConsts (unsafeCast e : LCNF.Decl .pure) s) {}
-        roots := roots ++ refs.toArray
-    let byName : Std.HashMap Name ConstantInfo := sigData.constants.foldl (fun m c => m.insert c.name c) {}
-    let allowed := closeConsts byName roots
-    let priv := sigData.constants.filter (isPrivateName ·.name)
-    h.putStrLn s!"checked {priv.size}"
-    for c in priv do
-      unless allowed.contains c.name do
-        h.putStrLn s!"leaked {c.name}"
-    return true
   | _ => do IO.eprintln s!"unknown kind '{kind}'"; return false
 
-/-- Reads the dumps to write from `jobs`, one `KIND PREFIX OUT` per line. -/
+/-- The name of the module whose build outputs are `pfx` (`F/.lake/build/lib/lean/M`), and the search
+path that finds it and its imports: the library directories of the fixture `F` and of its package
+`dep`, where it has one. -/
+def moduleOf (pfx : String) : IO (Name × List System.FilePath) := do
+  let [dir, mod] := pfx.splitOn "/.lake/build/lib/lean/"
+    | throw <| .userError s!"not the path of a module's build outputs: {pfx}"
+  let modName := (mod.splitOn "/").foldl Name.mkStr .anonymous
+  let dir : System.FilePath := dir
+  let fixture := if dir.fileName == some "dep" then dir.parent.getD dir else dir
+  let sp ← [fixture / ".lake" / "build" / "lib" / "lean", fixture / "dep" / ".lake" / "build" / "lib" / "lean"]
+    |>.filterM (·.pathExists)
+  return (modName, sp)
+
+/--
+Checks every exported LCNF declaration with code of the module whose build outputs are `pfx` with the
+compiler's LCNF checker and its type checking (`Decl.check`, `compiler.checkTypes`), in the
+environment that a plain importer's `leanir` imports: the `.ir.sig` that `leanir` wrote, else the
+`.olean`. The checker looks up the constants that the code applies, matches on and names in its
+types, so one that the importer lacks fails the check. Writes `checked N` and one
+`fail PHASE NAME: MESSAGE` per declaration that fails. A non-module file has no IR files and no such
+importer: nothing is checked.
+-/
+unsafe def oracle (pfx out : String) : IO Bool := do
+  let h ← IO.FS.Handle.mk out .write
+  unless ← (pfx ++ ".ir.sig" : System.FilePath).pathExists do
+    h.putStrLn "checked 0"
+    return true
+  let (modName, sp) ← moduleOf pfx
+  initSearchPath (← findSysroot) sp
+  let imports := #[{ module := modName : Import }]
+  let env ← withImporting do
+    let (_, s) ← importModulesCore (globalLevel := .exported) (loadIRSig := true) imports |>.run
+    finalizeImport (leakEnv := true) (loadExts := false) (level := .exported) (loadIRSig := true) s
+      imports {}
+  let some modIdx := env.getModuleIdx? modName
+    | IO.eprintln s!"module {modName} is not imported"; return false
+  let opts := LCNF.compiler.checkTypes.set {} true
+  let mut checked := 0
+  for (phase, ext, label) in [(LCNF.Phase.base, LCNF.baseExt, "base"), (LCNF.Phase.mono, LCNF.monoExt, "mono")] do
+    for d in ext.getModuleEntries env modIdx do
+      unless d.value matches .code _ do continue
+      checked := checked + 1
+      let check : LCNF.CompilerM Unit := do
+        let d ← d.internalize
+        d.check
+      try
+        Core.CoreM.toIO' (LCNF.CompilerM.run check (phase := phase))
+          { fileName := "", fileMap := default, options := opts } { env }
+      catch e =>
+        h.putStrLn s!"fail {label} {d.name}: {(toString e).replace "\n" " "}"
+  h.putStrLn s!"checked {checked}"
+  return true
+
+/-- Writes to `dst` (`.ir.sig` and `.ir`) the IR files of the module whose build outputs are `pfx`,
+without the constant `name` in the `.ir.sig`. -/
+unsafe def plantDrop (pfx name dst : String) : IO Bool := do
+  let (modName, _) ← moduleOf pfx
+  let data ← readModuleDataParts #[pfx ++ ".ir.sig", pfx ++ ".ir"]
+  let some (sig, _) := data[0]? | return false
+  let some (ir, _) := data[1]? | return false
+  let keep := (sig.constNames.zip sig.constants).filter (·.1.toString != name)
+  if keep.size == sig.constNames.size then
+    IO.eprintln s!"{name} is not a constant of {pfx}.ir.sig"
+    return false
+  let sig := { sig with constNames := keep.map (·.1), constants := keep.map (·.2) }
+  saveModuleDataParts (modName ++ `ir) #[(dst ++ ".ir.sig", sig), (dst ++ ".ir", ir)]
+  return true
+
+/-- Runs the jobs of the file `jobs`, one per line: `KIND PREFIX OUT` or `plant-drop PREFIX NAME DST`. -/
 unsafe def mainUnsafe (args : List String) : IO UInt32 := do
   let [jobs] := args | IO.eprintln "usage: IrDump JOBS"; return 2
   initSearchPath (← findSysroot)
   let env ← mkEmptyEnvironment
   let mut ok := true
   for line in (← IO.FS.lines jobs) do
-    let [kind, pfx, out] := line.splitOn " " | continue
-    unless ← dumpOne env kind pfx out do
-      IO.eprintln s!"IrDump {kind} {pfx} failed"
+    let done ← match line.splitOn " " with
+      | ["plant-drop", pfx, name, dst] => plantDrop pfx name dst
+      | ["oracle", pfx, out] => oracle pfx out
+      | [kind, pfx, out] => dumpOne env kind pfx out
+      | _ => pure true
+    unless done do
+      IO.eprintln s!"IrDump job failed: {line}"
       ok := false
   return if ok then 0 else 1
 

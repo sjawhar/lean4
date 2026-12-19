@@ -7,3 +7,9 @@ module
 @[noinline] private def backing : Array Nat := makeValues 100
 
 public def values : Array Nat := backing
+
+@[noinline] private def raw : Array Nat := makeValues 50
+
+private initialize backingRef : IO.Ref (Array Nat) ← IO.mkRef raw
+
+public def valuesRef : IO.Ref (Array Nat) := backingRef
