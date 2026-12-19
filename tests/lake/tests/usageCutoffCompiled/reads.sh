@@ -2116,6 +2116,32 @@ rf_init_new_control_s0() { rf_init_new_files; }
 rf_init_new_control_s1() { rf_init_new_a $'def unrelated : Nat := 0\n'; }
 rf_init_new_control_c_check() { rd_kept; }
 
+# A new initializer in a module that the reader imports and uses nothing of: X declares `hookRef` and an elaborator
+# `readref` that reads it; S, which imports X, gains `initialize hookRef.set 2` in state 1, which runs while B's imports
+# load; B elaborates `def n : Nat := readref` and prints `n`. A fresh compile of B prints 2, so B must compile again
+# (r24's cutoff kept B: Job cutoff-modules-tests-8v9dp, case addInit). Control: a new declaration in S, which adds no
+# initializer, keeps B.
+rf_init_unused_x() {
+  cat > T/X.lean <<'EOF'
+import Lean
+open Lean Elab Term
+initialize hookRef : IO.Ref Nat ← IO.mkRef 0
+elab "readref" : term => do return toExpr (← hookRef.get)
+EOF
+}
+rf_init_unused_files() {
+  rd_package
+  rf_init_unused_x
+  printf 'import T.X\ndef s : Nat := 0\n' > T/S.lean
+  printf 'import T.X\nimport T.S\ndef n : Nat := readref\n#eval n\n' > T/B.lean
+}
+rf_init_unused_s0() { rf_init_unused_files; }
+rf_init_unused_s1() { printf 'import T.X\ndef s : Nat := 0\ninitialize hookRef.set 2\n' > T/S.lean; }
+rf_init_unused_c_check() { rd_compiled && rd_message '0' 0 && rd_message '2'; }
+rf_init_unused_control_s0() { rf_init_unused_files; }
+rf_init_unused_control_s1() { printf 'import T.X\ndef s : Nat := 0\ndef unrelated : Nat := 1\n' > T/S.lean; }
+rf_init_unused_control_c_check() { rd_kept; }
+
 # A read inside a theorem's proof, which the elaborator may run in a task of its own: B's proof checks A's docstring of
 # `f`. State 1 changes the docstring, so a fresh compile of B fails and B must compile again and fail.
 rf_async_proof_a() { printf '/-- %s -/\ndef f : Nat := 1\n' "$1" > T/A.lean; }
