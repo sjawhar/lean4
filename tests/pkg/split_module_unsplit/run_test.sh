@@ -69,11 +69,13 @@ for c in $mods; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
   done
+  echo "sig-consts work/split/$lib $out.split.sig-consts" >> work/jobs
 done
 lean --run IrDump.lean work/jobs || fail "IrDump failed"
 
 failed=0
 compared=0
+sigChecked=0
 for c in $mods; do
   compared=$((compared + 1))
   out="work/cmp/${c#./}"; out="${out%.c}"
@@ -83,8 +85,15 @@ for c in $mods; do
     python3 compare.py data "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
   done
+  # The `.ir.sig` holds no private declaration whose IR it does not export (`IrDump.lean`)
+  if grep '^leaked ' "$out.split.sig-consts"; then
+    echo "== $c: the .ir.sig holds private declarations outside the exported code"; failed=1
+  fi
+  sigChecked=$((sigChecked + $(sed -n 's/^checked //p' "$out.split.sig-consts")))
 done
-echo "compared $compared modules"
+echo "compared $compared modules; checked $sigChecked private declarations of .ir.sig files"
+# The leak check saw private declarations: `Dep.Helper`'s `.ir.sig` holds the helpers `wrapI` calls
+[ "$sigChecked" -gt 0 ] || fail "the .ir.sig leak check saw no private declaration"
 # An empty comparison is no pass: every twin's module must have been compared
 for f in $(cd twins && find . -name '*.lean'); do
   m="${f#./}"; fx="${m%%/*}"; rest="${m#*/}"

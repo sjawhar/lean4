@@ -10,7 +10,9 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
 * `view-exported`: the compiler data that an importer which `meta import`s the module, and so loads
   its `.ir`, sees;
 * `view-private`: the compiler data that an `import all` importer sees;
-* `view-leanir`: the compiler data that a plain importer's `leanir` sees.
+* `view-leanir`: the compiler data that a plain importer's `leanir` sees;
+* `sig-consts`: the number of private declarations whose constant the `.ir.sig` that `leanir` wrote
+  holds (`checked N`), and each of them whose IR it does not export (`leaked NAME`).
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -190,6 +192,23 @@ unsafe def dumpOne (env : Environment) (kind pfx out : String) : IO Bool := do
     -- placeholder `.ir.sig` (`oleanIRData?`)
     dumpView env (if realSig then #[(sig, 0, all)] else #[(olean, 0, all)])
       (moduleData olean 0 sig 0) out
+  | "sig-consts" => do
+    -- the private declarations whose constant the `.ir.sig` that `leanir` wrote holds: each must be
+    -- one whose IR it exports (`isDeclPublic`, or `meta`), which importers inline and so name
+    let h ← IO.FS.Handle.mk out .write
+    unless realSig do
+      h.putStrLn "checked 0"
+      return true
+    let data ← readModuleDataParts sig
+    let some (sigData, _) := data[0]? | return false
+    let irNames : NameSet := (sigData.entries.find? (·.1 == IR.declMapExt.name)).elim {} fun (_, es) =>
+      es.foldl (fun s e => s.insert (unsafeCast e : IR.Decl).name) {}
+    let priv := sigData.constants.filter (isPrivateName ·.name)
+    h.putStrLn s!"checked {priv.size}"
+    for c in priv do
+      unless irNames.contains c.name do
+        h.putStrLn s!"leaked {c.name}"
+    return true
   | _ => do IO.eprintln s!"unknown kind '{kind}'"; return false
 
 /-- Reads the dumps to write from `jobs`, one `KIND PREFIX OUT` per line. -/
