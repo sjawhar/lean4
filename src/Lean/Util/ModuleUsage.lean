@@ -43,7 +43,10 @@ constant of the same module (`ownerOf`), whose digest covers them.
 
 Code run during compilation also records imported kernel and extension reads. Extension digests
 are separate from declaration and closure digests: an unread docstring or attribute does not
-invalidate a module. Public state callbacks and deferred values remain recorded during output.
+invalidate a module. Public state callbacks and deferred values remain recorded during output. No `.olean` records
+the axioms of its declarations: `collectAxioms` (`#print axioms`, `#eval`'s `sorry` check) walks the bodies of the
+imported declarations it reaches, each found by name and so recorded with the declaration's digests, which cover its
+body.
 
 Exact, non-Merkle digests (`ownTheorems`) of each theorem's kernel data, with proof binders and metadata, and of each
 declaration's entries in the own tables but its compiled code (`compiledCodeTables`), which public readers return whole
