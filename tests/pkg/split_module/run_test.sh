@@ -86,6 +86,11 @@ if grep -Fq PANIC "$CAPTURED.out.produced"; then fail "Expected no PANIC"; fi
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.LateIR SplitMod.ForGoodIR
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateImplByUse SplitMod.MetaLateImplByAll
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.MetaLateCsimpUse SplitMod.MetaLateCsimpAll
+# `meta` code compiled during elaboration against the `.ir` of a split `meta import` calls that module's
+# non-public helper (`SigB` inlines `wrapA` of `SigA`); `leanir` emits it with the signature the module
+# kept, and a `meta` importer runs it (`SigC`, itself split, also inlines it)
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.SigC
+grep -q helperA .lake/build/ir/SplitMod/SigB.c
 # A `meta` importer runs a split module's ordinary initializer by the interpreter, from the `.ir` that
 # `leanir` wrote (`InitCellUse`)
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.InitCellUse

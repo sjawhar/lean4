@@ -1,0 +1,13 @@
+name = "client"
+defaultTargets = ["client"]
+
+[[require]]
+name = "dep"
+path = "dep"
+
+[[lean_lib]]
+name = "Client"
+
+[[lean_exe]]
+name = "client"
+root = "Main"
