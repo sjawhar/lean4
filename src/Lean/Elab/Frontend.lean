@@ -14,7 +14,6 @@ import Lean.Compiler.Options
 import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
-import Lean.Util.CollectAxioms
 import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
 import Lean.Util.UsedByChecks
 
@@ -466,17 +465,15 @@ def runFrontend
     | none => pure (env, none)
     | some oleanFileName => do
       let recorded ← recordedDeclConsts
-      -- the digests cover the exported axioms, so both take the stored ones
-      let stored := if usageFileName?.isSome then storeExportedAxioms env else env
       let usage? := usageFileName?.map fun usageFileName =>
-        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
-        let own := ModuleUsage.localDigestsOf stored nodes
-        let provides := ModuleUsage.ownProvides stored
-        let indirect := ModuleUsage.ownIndirect stored
+        let nodes := ModuleUsage.ownNodes env (ModuleUsage.ownConsts env recorded)
+        let own := ModuleUsage.localDigestsOf env nodes
+        let provides := ModuleUsage.ownProvides env
+        let indirect := ModuleUsage.ownIndirect env
         (usageFileName, nodes, own, provides, indirect)
       let written ← profileitIO ".olean serialization" finalOpts do
         let commandLints := collectCommandLints snaps none #[]
-        let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
+        let linted ← Linter.recordLints inputCtx.fileMap env commandLints
         let written ← match usage? with
           | some (_, _, own, provides, indirect) =>
             ModuleUsage.setLocalDigests linted own provides indirect

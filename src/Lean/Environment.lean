@@ -2426,7 +2426,7 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `.find?` and `.contains`, `Environment.registerNamespace`, `Environment.isNamespace`, `getReducibilityStatusCore`,
 `structureState` (`Structure.lean`), `isDeclMeta`, `declMetaEntries`, `declMetaEntriesRaw`,
 `Environment.getModulePackage?`, `IR.exportIREntries`, `IR.findInterpDecl` and `IR.findInterpDeclBoxed`,
-`Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.findSpecCache?`, `exportedAxiomsState` (`CollectAxioms.lean`),
+`Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.findSpecCache?`,
 `Meta.Match.Extension.getMatcherInfo?`, `ScopedEnvExtension.popScope`, `.activateScoped` and its private `getStateRaw`,
 `indirectModUseIdxs` (`ExtraModUses.lean`), and the usage writer (`ModuleUsage.state`, `.TableEntries.ofModule`,
 `.writeUsage`; `ModuleUsage.LocalCompiled.ofEnv`, `.attrsEnc`, `.compiledNames`, `.entriesEnc`).
