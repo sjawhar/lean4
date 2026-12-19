@@ -1414,13 +1414,15 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.Irrelevant.hasTrivialStructure?, `Lean.ParametricAttribute.getParam?]),
   (.recordsK1, "imported kernel constant found by name, recorded per declaration by \
       ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp); \
-      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?", [
+      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?; \
+      moduleDeclares records the name it asks one module's tree for (noteFound)", [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
-    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.CollectAxioms.collect]),
+    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.CollectAxioms.collect,
+    `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
   (.recordsK3, "public all-import traversal records foundAll", [
-    `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
+    `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq.go, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree.go,
     `Lean.Environment.importPath, `Lean.Elab.Command.elabShowDeprecatedModules,
