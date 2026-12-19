@@ -22,7 +22,8 @@ cases=(oneCreation-facet oneCreation-target failShared-facet failShared-target
        laterHoldChain-three innerCombineHold handedOnAcrossKeys-storedFirst
        handedOnAcrossKeys-joinFirst handedOnAcrossKeys-joinDuringCreation
        handedOnAcrossKeys-joinDuringCreation-chain handedOnAcrossKeys-joinDuringCreation-chainRevived
-       handedOnAcrossKeys-holdWhileRunning handedOnAcrossKeys-zipHolder
+       handedOnAcrossKeys-holdWhileRunning handedOnAcrossKeys-holdWhileRunning-joiningKey
+       handedOnAcrossKeys-outerKey handedOnAcrossKeys-holderChain handedOnAcrossKeys-zipHolder
        handedOnAcrossKeys-secondHolder handedOnAcrossKeys-chainCycle
        handedOnAcrossKeys-fetchesEndedKey handedOnAcrossKeys-fetchesEndedChain
        handedOnAcrossKeys-storeHitHolder
