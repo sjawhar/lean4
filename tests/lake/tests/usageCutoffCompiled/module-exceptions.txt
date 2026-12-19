@@ -27,7 +27,6 @@ rd_doc_verso the same as rd_doc, for a Verso docstring
 rd_doc_other the same as rd_doc, for the unchanged `g`
 rd_trace the same as rd_doc
 rd_impentries the same as rd_doc, for a tactic extension's docstring
-rd_importmodules the same as rd_doc, through `importModules`, which reads A's `.olean.server` from disk as no input of B (in state 1 it read the old docstring)
 rd_moddoc B reads A's module docstring, which a module exports only to `.olean.server`: B reads `#[]` in both states
 rd_moddoc_other the same as rd_moddoc
 rf_async_proof B checks the docstring of A's `f`, which a module exports only to `.olean.server`: state 0 fails (`docstring changed`)

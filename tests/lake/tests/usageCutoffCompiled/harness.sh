@@ -6,7 +6,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
 # With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
-# writes a state's files, and the cases `module-exceptions.txt` lists are skipped.
+# writes a state's files, the cases `module-exceptions.txt` lists are skipped, and those `module-xfail.txt` lists are
+# expected to fail.
 fixtures_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 modulize() { if [ "${MODULE_FIXTURES:-}" = 1 ]; then python3 "$fixtures_dir/modulize.py"; fi; }
 # reads.sh finds the refusals' digest script in the current directory, which a module driver is not.
@@ -2564,18 +2565,28 @@ if [ -z "$cases" ]; then
 fi
 failed=()
 # `NAME:cache` runs a case with the artifact cache (see `run_case`).
-# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`.
+# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`;
+# a case that fails for a named defect or a missing member outside the usage cutoff (`module-xfail.txt` with
+# `MODULE_FIXTURES=1`, or a variable `NAME_xfail` naming it) ends with `CASE NAME: XFAIL` when it fails and
+# `CASE NAME: XPASS` once that is fixed, and neither fails the test.
 for c in $cases; do
+  xfail_var="${c%:cache}_xfail"
+  xfail=${!xfail_var:-}
   if [ "${MODULE_FIXTURES:-}" = 1 ]; then
     skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
     if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
+    if [ -z "$xfail" ]; then
+      xfail=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
+    fi
   fi
   rc=0
   case $c in
     *:cache) run_case "${c%:cache}" cache || rc=$? ;;
     *) run_case $c || rc=$? ;;
   esac
-  if [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
+  if [ -n "$xfail" ]; then
+    if [ $rc = 0 ]; then echo "CASE $c: XPASS $xfail"; else echo "CASE $c: XFAIL $xfail"; fi
+  elif [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
 done
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases differing from a fresh build: ${failed[*]}"
