@@ -13,10 +13,11 @@ wrap_base_lake
 # the service gets no request for the module. With the plain route's native entries in the cache too, Lake restores the
 # native outputs (the `.c.o`, the module's dynamic library and the library's shared library) under the plain route's
 # key, which names the client's C compiler, sends them to the service's actions by path, never records a native output
-# that the service built under that key, and never restores one that an older Lake recorded there. Case 9 also checks
-# that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the usage
-# cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
-# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
+# that the service built under that key, and never restores one that an older Lake recorded there. A second build that
+# replays every native output reads nothing from the shared cache. A C compiler that cannot run, or that never answers,
+# makes the lookup a miss (case 4). Case 9 also checks that the plain route rejects those older entries but keeps
+# record-free local restores. Each case runs with the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases
+# (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -65,6 +66,27 @@ write_service_cc "$OLD_SERVICE_CC" links 'written by an older service compiler'
 # A C compiler that cannot run
 NO_CC="$W/no-cc"
 : > "$NO_CC"
+
+# A C compiler that never answers: each call appends its own process id, that of the child it waits for and its
+# arguments to the file HUNG_CC_LOG. The child holds the call's standard output and error, so a call ends only when its
+# whole process group does.
+HUNG_CC="$W/hung-cc"
+printf '#!/bin/sh\nsleep 3599 &\necho "$$ $! $*" >> "$HUNG_CC_LOG"\nwait\n' > "$HUNG_CC"
+chmod +x "$HUNG_CC"
+
+# A Lake that `timeout` stops after 300 s, so that a build that waits for HUNG_CC forever fails the test
+printf '#!/bin/sh\nexec timeout 300 "%s" "$@"\n' "$LAKE" > "$W/lake-within"
+chmod +x "$W/lake-within"
+
+# live PID: PID's state, if PID is a process that has not ended (no zombie)
+live() { ps -o stat= -p "$1" | grep -v '^ *Z' || true; }
+
+# no_shared_reads LABEL: the build LABEL, before which the shared cache's log was emptied, read nothing from it.
+no_shared_reads() {
+  echo "--- the shared cache's log during $1"
+  cat "$SERVER_LOG"
+  test_cmd_eq 0 count '^GET /ok/' "$SERVER_LOG"
+}
 
 # make_precompiled TREE [PACKAGE [own]]: P precompiles its modules and imports U, and T.B imports P. A case with a
 # package of its own has a scope of its own in the shared cache. With `own`, P's library also holds P.Own, which
@@ -170,7 +192,7 @@ case_module_only() {
 
 # (8) The plain route pushes P's native outputs. A service-mode build of them from a fresh tree restores each one with
 # the content hash, name and mode that the plain route gave it, and the service gets no request. A second build on the
-# same tree replays them, with no request.
+# same tree replays them, with no request to the service or the shared cache.
 case_native_hit() {
   local pkg=hit$cutoff push="$W/hit-push-$s" tree="$W/hit-$s"
   make_precompiled "$push" "$pkg" own
@@ -181,9 +203,11 @@ case_native_hit() {
   hello_only "hit-$s"
   native_lines "hit-$s" "$pkg" bucket
   test_cmd diff <(natives "$push") <(natives "$tree")
+  : > "$SERVER_LOG"
   restore_build "hit-again-$s" "hit-$s" "$tree" "${NATIVE_TARGETS[@]}"
   hello_only "hit-again-$s"
   native_lines "hit-again-$s" "$pkg" local-cache
+  no_shared_reads "hit-again-$s"
   test_cmd diff <(natives "$push") <(natives "$tree")
 }
 
@@ -193,7 +217,8 @@ case_native_hit() {
 # path, and the service gets no request for P's native outputs: P.Own, of P's own library, loads P's dynamic library,
 # and T.B, of another library, loads P's library's shared library.
 case_native_bytes() {
-  local pkg=bytes$cutoff push="$W/bytes-push-$s" tree own_libs lib_libs
+  local pkg=bytes$cutoff push="$W/bytes-push-$s" tree own="$W/bytes-own-$s" cross="$W/bytes-cross-$s" own_libs lib_libs
+  local runs=0
   make_precompiled "$push" "$pkg" own
   push_build "bytes-push-$s" "$push" T.B:elabArts "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -210,37 +235,36 @@ case_native_bytes() {
   test_exp "$(dep_hash "$tree/$OUT/B.trace")" = "$(dep_hash "$push/$OUT/B.trace")"
   test_cmd diff <(natives "$push") <(natives "$tree")
 
-  tree="$W/bytes-own-$s"
-  make_precompiled "$tree" "$pkg" own
-  printf '\ndef ownEdited : Nat := 0\n' >> "$tree/P/Own.lean"
-  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-own-$s" "bytes-own-$s" "$tree" P.Own:elabArts
-  test_cmd_eq P.Own run_targets "bytes-own-$s"
+  make_precompiled "$own" "$pkg" own
+  printf '\ndef ownEdited : Nat := 0\n' >> "$own/P/Own.lean"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-own-$s" "bytes-own-$s" "$own" P.Own:elabArts
+  make_precompiled "$cross" "$pkg" own
+  printf '\ndef crossEdited : Nat := 0\n' >> "$cross/T/B.lean"
+  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-cross-$s" "bytes-cross-$s" "$cross" T.B:elabArts
+  # Both importers' requests are checked before either fails the test, so that a failure shows each of them
+  test_cmd_eq P.Own run_targets "bytes-own-$s" || runs=1
+  test_cmd_eq T.B run_targets "bytes-cross-$s" || runs=1
+  test_exp "$runs" = 0
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/bytes-own-$s.jsonl" \
     --expect 'P:c.o.export|U:c.o.export:kind=c,result=bucket' \
     --expect "P:dynlib|$pkg/U:shared:kind=shared,result=bucket"
-  restore_check untouched "$W/bytes-own-$s.requests" "$tree" P U
-  restore_check native-by-path "$W/bytes-own-$s.requests" P.Own "$tree" "$push" $own_libs
-
-  tree="$W/bytes-cross-$s"
-  make_precompiled "$tree" "$pkg" own
-  printf '\ndef crossEdited : Nat := 0\n' >> "$tree/T/B.lean"
-  LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "bytes-cross-$s" "bytes-cross-$s" "$tree" T.B:elabArts
-  test_cmd_eq T.B run_targets "bytes-cross-$s"
+  restore_check untouched "$W/bytes-own-$s.requests" "$own" P U
+  restore_check native-by-path "$W/bytes-own-$s.requests" P.Own "$own" "$push" $own_libs
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/bytes-cross-$s.jsonl" \
     --expect 'P:c.o.export|P.Own:c.o.export|U:c.o.export:kind=c,result=bucket' \
     --expect "$pkg/P:shared|$pkg/U:shared:kind=shared,result=bucket"
-  restore_check untouched "$W/bytes-cross-$s.requests" "$tree" P P.Own U
-  restore_check by-path "$W/bytes-cross-$s.requests" T.B "$tree" "$push" P
-  restore_check native-by-path "$W/bytes-cross-$s.requests" T.B "$tree" "$push" $lib_libs
+  restore_check untouched "$W/bytes-cross-$s.requests" "$cross" P P.Own U
+  restore_check by-path "$W/bytes-cross-$s.requests" T.B "$cross" "$push" P
+  restore_check native-by-path "$W/bytes-cross-$s.requests" T.B "$cross" "$push" $lib_libs
 }
 
 # (8) The shared cache holds the modules' entries and none of P's native outputs, and the service's native actions
 # write other bytes than the client's compiler. The service builds the native outputs, so P, whose input hash holds the
 # hash of U's shared library, goes to the service too, and B's request takes the service's libraries. Lake records each
 # native output under one key of service mode, never the plain route's: the tree's trace, the Lake cache and the
-# outputs file of `lake build -o` all name that key. A second build on the same tree, and one on a fresh tree with the
-# same Lake cache, send no request for them. A later plain-route build on the tree gives them the bytes of the client's
-# compiler.
+# outputs file of `lake build -o` all name that key. A second build on the same tree sends no request for them to the
+# service or the shared cache, and one on a fresh tree with the same Lake cache sends the service none. A later
+# plain-route build on the tree gives them the bytes of the client's compiler.
 case_native_miss() {
   local pkg=miss$cutoff push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
   make_precompiled "$push" "$pkg" own
@@ -258,9 +282,11 @@ case_native_miss() {
   restore_check differ "$tree" "$push"
   restore_check recorded "$tree" "$push" "$W/miss-$s.cache" "$W/miss-$s.outputs"
 
+  : > "$SERVER_LOG"
   LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-again-$s" "miss-$s" "$tree" T.B:elabArts "${NATIVE_TARGETS[@]}"
   hello_only "miss-again-$s"
   native_lines "miss-again-$s" "$pkg" local-cache
+  no_shared_reads "miss-again-$s"
   make_precompiled "$fresh" "$pkg" own
   LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-fresh-$s" "miss-$s" "$fresh" T.B:elabArts "${NATIVE_TARGETS[@]}"
   restore_check no-native "$W/miss-fresh-$s.requests"
@@ -463,10 +489,29 @@ case_native_partial() {
   done
 }
 
-# (4) A LEAN_CC that cannot run. Without LAKE_REMOTE_CACHE, service mode does not use it: the requests, the results and
-# the keys of the native outputs equal those with the client's compiler, and those of the base Lake. With
-# LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs: the requests, the results
-# and the native outputs' keys (with the service marker) equal those with no native entry in the shared cache.
+# hung_build LABEL PACKAGE: a service-mode build of P's native outputs and T.B with LEAN_CC=$HUNG_CC, in a fresh tree
+# with fresh caches named LABEL. It must end within the time limit of `$W/lake-within` and pass, and leave no process
+# that a call of HUNG_CC started.
+hung_build() {
+  local label=$1 pkg=$2 status=0 start=$SECONDS pid
+  make_precompiled "$W/$label" "$pkg" own
+  : > "$W/$label.calls"
+  HUNG_CC_LOG="$W/$label.calls" LEAN_CC=$HUNG_CC LAKE="$W/lake-within" LAKE_CACHE_DIR="$W/$label.cache" \
+    FAKE_CAS="$W/$label.cas" remote_build "$label" "$W/$label" -o "$W/$label.outputs" T.B:elabArts \
+    "${NATIVE_TARGETS[@]}" || status=$?
+  echo "--- $label: exit $status after $((SECONDS - start)) s (124: stopped by timeout); the calls of HUNG_CC:"
+  cat "$W/$label.calls"
+  test_exp "$status" = 0
+  for pid in $(cut -d' ' -f1,2 "$W/$label.calls"); do
+    test_cmd_eq '' live "$pid"
+  done
+}
+
+# (4) A LEAN_CC that cannot run, or that never answers. Without LAKE_REMOTE_CACHE, service mode does not use it: the
+# requests, the results and the keys of the native outputs equal those with the client's compiler, and those of the
+# base Lake. With LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs: the
+# requests, the results and the native outputs' keys (with the service marker) equal those with no native entry in the
+# shared cache. Lake kills the process group of each call of a compiler that never answers.
 case_native_unrunnable() {
   local pkg=cc$cutoff label
   for label in "cc-ref-$s" "cc-unset-$s"; do
@@ -485,6 +530,10 @@ case_native_unrunnable() {
     same_requests "cc-base-$s" "cc-unset-$s"
     same_native_keys "cc-base-$s" "cc-unset-$s"
   fi
+  hung_build "cc-hung-unset-$s" "$pkg"
+  test_exp ! -s "$W/cc-hung-unset-$s.calls"
+  same_requests "cc-ref-$s" "cc-hung-unset-$s"
+  same_native_keys "cc-ref-$s" "cc-hung-unset-$s"
 
   make_precompiled "$W/cc-push-$s" "$pkg" own
   push_build "cc-push-$s" "$W/cc-push-$s" "${NATIVE_TARGETS[@]}"
@@ -492,12 +541,16 @@ case_native_unrunnable() {
   make_precompiled "$W/cc-miss-$s" "$pkg" own
   LEAN_CC=$NO_CC restore_build "cc-miss-$s" "cc-miss-$s" "$W/cc-miss-$s" -o "$W/cc-miss-$s.outputs" \
     T.B:elabArts "${NATIVE_TARGETS[@]}"
+  LAKE_REMOTE_CACHE=ok hung_build "cc-hung-$s" "$pkg"
+  test_exp -s "$W/cc-hung-$s.calls"
   restore_check drop "$(pkg_mappings "$pkg")" :
   make_precompiled "$W/cc-none-$s" "$pkg" own
   restore_build "cc-none-$s" "cc-none-$s" "$W/cc-none-$s" -o "$W/cc-none-$s.outputs" T.B:elabArts \
     "${NATIVE_TARGETS[@]}"
   same_requests "cc-none-$s" "cc-miss-$s"
   same_native_keys "cc-none-$s" "cc-miss-$s"
+  same_requests "cc-none-$s" "cc-hung-$s"
+  same_native_keys "cc-none-$s" "cc-hung-$s"
 }
 
 case_native_plain_route() (
