@@ -46,21 +46,92 @@ def withPublicView (env : Environment) (names : Array Name) : Environment :=
     | none => cs
   { env with base.public := { env.base.public with constants := consts } }
 
+/-- The constants that the LCNF declaration `d` names, added to `s`: in its types, the declarations
+and constructors it applies, and the inductive types it matches on or projects from. -/
+partial def lcnfDeclConsts (d : Decl .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+  let s := params d.params (typeConsts d.type s)
+  match d.value with
+  | .code c => code c s
+  | _ => s
+where
+  typeConsts (e : Expr) (s : Std.HashSet Name) : Std.HashSet Name :=
+    e.getUsedConstants.foldl (·.insert ·) s
+  params (ps : Array (Param .pure)) (s : Std.HashSet Name) : Std.HashSet Name :=
+    ps.foldl (fun s p => typeConsts p.type s) s
+  arg (s : Std.HashSet Name) : Arg .pure → Std.HashSet Name
+    | .type e _ => typeConsts e s
+    | _ => s
+  value (v : LetValue .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+    match v with
+    | .const n _ args _ => args.foldl arg (s.insert n)
+    | .proj t _ _ _ => s.insert t
+    | .fvar _ args => args.foldl arg s
+    | _ => s
+  code (c : Code .pure) (s : Std.HashSet Name) : Std.HashSet Name :=
+    match c with
+    | .let decl k => code k (value decl.value (typeConsts decl.type s))
+    | .fun decl k _ => code k (code decl.value (typeConsts decl.type (params decl.params s)))
+    | .jp decl k => code k (code decl.value (typeConsts decl.type (params decl.params s)))
+    | .cases cs =>
+      cs.alts.foldl (init := typeConsts cs.resultType (s.insert cs.typeName)) fun s alt =>
+        match alt with
+        | .alt ctor ps k _ => code k (params ps (s.insert ctor))
+        | .default k => code k s
+        | _ => s
+    | .unreach t => typeConsts t s
+    | _ => s
+
+/-- The constants that the exported LCNF code of `data` (`baseExt`, `monoExt`) names. -/
+unsafe def exportedLcnfConstsUnsafe (data : ModuleData) : Array Name := Id.run do
+  let mut s : Std.HashSet Name := {}
+  for (ext, es) in data.entries do
+    if ext == baseExt.name || ext == monoExt.name then
+      s := es.foldl (fun s e => lcnfDeclConsts (unsafeCast e : Decl .pure) s) s
+  return s.toArray
+
+@[implemented_by exportedLcnfConstsUnsafe]
+opaque exportedLcnfConsts (data : ModuleData) : Array Name
+
+/-- `roots` with the constants of `byName` that the types of these name, transitively, and for an
+inductive type its constructors and its mutual block, for a constructor its inductive type. -/
+def closeConsts (byName : Std.HashMap Name ConstantInfo) (roots : Array Name) : Std.HashSet Name := Id.run do
+  let mut done : Std.HashSet Name := {}
+  let mut todo := roots
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if done.contains n then continue
+    done := done.insert n
+    let some c := byName[n]? | continue
+    let next := c.type.getUsedConstants ++ match c with
+      | .inductInfo v => v.ctors.toArray ++ v.all.toArray
+      | .ctorInfo v => #[v.induct]
+      | _ => #[]
+    for m in next do
+      if byName.contains m && !done.contains m then
+        todo := todo.push m
+  return done
+
 /--
 Leaner alternative to `.ir` for non-`import all` compilation, exported as `writeModule` exports the
 `.olean` of an unsplit module, with the extension entries computed from the environment as it is and
 filtered against `publicView`, the public view at the end of the module's file. It also holds those of
 `privateConsts`, the private declarations that the module's exported `.olean` lacks
 (`ImportState.privateConstsMissingFromExported`, those of a split module's private file), that the
-exported code refers to (`isDeclPublic`): `leanir` looks them up where it compiles an importer that
-inlines that code. The others stay out, so that a change to them leaves the file, and the code
-generation of plain importers, as it was.
+exported code needs, which `leanir` looks up where it compiles an importer that inlines that code:
+those whose code it exports (`isDeclPublic`), those its exported LCNF code names (an inductive type
+it matches on, say), and those that the types of these name (`closeConsts`). The others stay out, so
+that a change to them leaves the file, and the code generation of plain importers, as it was.
 -/
 def mkIRSigData (env : Environment) (publicView : Array Name) (privateConsts : Array ConstantInfo) :
     IO ModuleData := do
   let viewEnv := withPublicView env publicView
   let data ← mkModuleData viewEnv .exported (extEntries? := some (← computeExtEntries viewEnv))
-  let privateConsts := privateConsts.filter (isDeclPublic env ·.name)
+  let byName : Std.HashMap Name ConstantInfo := privateConsts.foldl (fun m c => m.insert c.name c) {}
+  let roots := privateConsts.filterMap (fun c => if isDeclPublic env c.name then some c.name else none) ++
+    exportedLcnfConsts data
+  let needed := closeConsts byName roots
+  let privateConsts := privateConsts.filter (needed.contains ·.name)
   return { data with
     extraConstNames := getIRExtraConstNames env .exported
     constNames := data.constNames ++ privateConsts.map (·.name)
