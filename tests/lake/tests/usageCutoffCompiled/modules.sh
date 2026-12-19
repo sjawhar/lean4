@@ -539,9 +539,53 @@ md_t31_rebuild_c_check() {
   return $ok
 }
 
+## T32: an import callback that observes an imported entry the importer never reads
+
+# X registers a scoped extension whose `ofOLeanEntry` (run at import, `finalizePersistentExtensions`) throws on an
+# entry of 2. L adds an entry to it; N imports L and never reads the extension. State 1 makes L's entry 2: a fresh
+# build of N fails at its import, so N must compile, though none of its records names the extension.
+md_t32_x() {
+  cat <<'EOF'
+open Lean in
+INITIALIZE thrExt : ScopedEnvExtension Nat Nat (List Nat) ←
+  registerScopedEnvExtension {
+    mkInitial := pure []
+    ofOLeanEntry := fun _ n => do
+      if n == 2 then throw (IO.userError "an imported entry of 2")
+      return n
+    toOLeanEntry := id
+    addEntry := fun s n => n :: s
+  }
+EOF
+}
+# T32 with plain files: the usage cutoff of plain files at the base has the same gap
+md_t32_plain_l() { printf 'import T.X\nrun_meta thrExt.add %s\ndef l : Nat := 0\n' "$1" > T/L.lean; }
+md_t32_callback_plain_s0() {
+  md_package T.N
+  { printf 'import Lean\n'; md_t32_x | sed 's/^INITIALIZE/initialize/'; } > T/X.lean
+  md_t32_plain_l 1
+  printf 'import T.L\ndef n : Nat := 0\n' > T/N.lean
+  printf 'import T.N\n' > T.lean
+}
+md_t32_callback_plain_s1() { md_t32_plain_l 2; }
+md_t32_callback_plain_c_check() { md_decision N; md_failed N; }
+# T32 with `module` files: L meta-imports X publicly, so that N loads X's IR, runs its initializer and registers the
+# extension before it imports L's entries
+md_t32_module_l() {
+  printf 'module\npublic import T.X\npublic meta import T.X\nrun_meta thrExt.add %s\npublic def l : Nat := 0\n' "$1" > T/L.lean
+}
+md_t32_callback_module_s0() {
+  md_package T.N
+  { printf 'module\npublic import Lean\n'; md_t32_x | sed 's/^INITIALIZE/public initialize/'; } > T/X.lean
+  md_t32_module_l 1
+  printf 'module\nimport T.L\npublic def n : Nat := 0\n' > T/N.lean
+}
+md_t32_callback_module_s1() { md_t32_module_l 2; }
+md_t32_callback_module_c_check() { md_decision N; md_failed N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
   md_t19_server md_t20_leanir md_t23_no_ir_pin md_t24_inst_priority md_t25_inst_importall md_t26_inst_other
   md_t27_default_inst md_t28_defeq md_t29_private_in_public md_t29b_exposed_private
-  md_t30_iteration md_t31_rebuild md_t1_public:cache"
+  md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t1_public:cache"
