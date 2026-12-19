@@ -8,7 +8,8 @@ source ../common.sh
 # (`ImportArtifacts.oleanParts`, `importModulesCore`). A `module` built with `Elab.inServer` set imports at the `.server`
 # level: it loads the `.olean.server` (which holds the docstrings) of each import with data, and the IR of every module
 # it reaches. A plain import at the `.exported` level loads the `.olean` alone, so an edit that leaves the `.olean` the
-# same does not rebuild it.
+# same does not rebuild it. Lake takes `Elab.inServer` from the module's arguments as `lean`'s `getopt_long` reads them,
+# which the matrix below checks against `lean` itself.
 # ---
 
 LIB=.lake/build/lib/lean
@@ -53,6 +54,58 @@ kept() {
   [ -z "${2:-}" ] || grep -qF -- "$2" produced.out || { echo "FAILURE: $1 does not report $2"; return 1; }
 }
 
+# The value of `Elab.inServer` that `lean --stdin` takes from the arguments given, as it reports it while it elaborates
+lean_in_server() {
+  local out rc=0
+  out=$(lean --stdin "$@" < produced.probe 2>&1) || rc=$?
+  if [ "$rc" = 0 ] && grep -qF 'inServer=true' <<< "$out"; then
+    echo true
+  elif [ "$rc" != 0 ] && grep -qF 'inServer=false' <<< "$out"; then
+    echo false
+  else
+    echo "unknown (exit $rc: $out)"
+  fi
+}
+# same_in_server ROW LEAN LAKE: `lean` and Lake take the same value from the arguments ROW
+same_in_server() {
+  echo "? args '$1': lean inServer=$2, Lake $3"
+  [ "$2" = true ] || [ "$2" = false ] || return 1
+  [ "inServer=$2" = "$3" ]
+}
+
+# Argument lists, one per row, separated by spaces: grouped short options (`-qD`), `-D` and its argument apart, an
+# option that takes an argument before `-D` (`-oD...` is an output file), long options that take one (also by an
+# unambiguous prefix), an argument that is not an option, and the end of options at `--`
+rows=(
+  ''
+  '-DElab.inServer=true'
+  '-qDElab.inServer=true'
+  '-DElab.inServer=true -qDElab.inServer=false'
+  '-D Elab.inServer=true -D Elab.inServer=false'
+  '-D Elab.inServer=true'
+  '-eqDElab.inServer=true'
+  '-oDElab.inServer=true'
+  '-o -DElab.inServer=true'
+  '--root -DElab.inServer=true'
+  '--ro -DElab.inServer=true'
+  '--root=x -DElab.inServer=true'
+  'x -DElab.inServer=true'
+  '-- -DElab.inServer=true'
+)
+cat > produced.probe <<'EOF'
+import Lean
+#eval show Lean.CoreM Unit from do
+  if Lean.Elab.inServer.get (← Lean.getOptions) then Lean.logInfo "inServer=true" else throwError "inServer=false"
+EOF
+printf '%s\n' "${rows[@]}" > produced.rows
+"$LAKE" env lean --run LakeArgs.lean produced.rows > produced.lake
+cat produced.lake
+mapfile -t lake_values < produced.lake
+for k in "${!rows[@]}"; do
+  read -ra row_args <<< "${rows[$k]}"
+  check "args-$k" same_in_server "${rows[$k]}" "$(lean_in_server "${row_args[@]}")" "${lake_values[$k]:-none}"
+done
+
 gen_a old 1
 test_run build
 check init-exported kept Test.Import 'doc: "<none>"'
@@ -62,6 +115,8 @@ check init-server-ir kept Server.Import 'g: 1'
 check init-server-arg kept ServerArg.Import 'doc: "old"'
 check init-server-all kept Server.ImportAll 'doc: "old"'
 check init-server-mid kept Server.ImportMid 'doc: "old"'
+check init-server-group kept ServerGroup.Import 'doc: "old"'
+check init-group-off kept ServerGroupOff.Import 'doc: "<none>"'
 
 # A docstring edit changes `.olean.server` and `.olean.private` alone
 echo "# TEST: docstring edit"
@@ -78,11 +133,15 @@ check doc-exported kept Test.Import 'doc: "<none>"'
 check doc-exported-public kept Test.Mid
 # `.server` level, `Test.A` reached through a private import: its IR alone
 check doc-server-ir-only kept Server.ImportImport
+# a grouped `-D` that unsets `Elab.inServer` after an earlier `-D`: the `.exported` level
+check doc-group-off kept ServerGroupOff.Import 'doc: "<none>"'
 check doc-all rebuilt Test.ImportAll 'doc: "new"'
 check doc-server rebuilt Server.Import 'doc: "new"'
 check doc-server-arg rebuilt ServerArg.Import 'doc: "new"'
 check doc-server-all rebuilt Server.ImportAll 'doc: "new"'
 check doc-server-mid rebuilt Server.ImportMid 'doc: "new"'
+# `Elab.inServer` set by a grouped `-D`
+check doc-server-group rebuilt ServerGroup.Import 'doc: "new"'
 
 test_run build
 
@@ -96,10 +155,12 @@ test_exp "$olean" = "$(a_hash olean)"
 test_exp "$ir" != "$(a_hash ir)"
 check ir-exported kept Test.Import
 check ir-exported-public kept Test.Mid
+check ir-group-off kept ServerGroupOff.Import
 check ir-all rebuilt Test.ImportAll
 check ir-server rebuilt Server.Import 'g: 2'
 check ir-server-mid rebuilt Server.ImportMid
 check ir-server-ir-only rebuilt Server.ImportImport
+check ir-server-group rebuilt ServerGroup.Import
 
 # Cleanup
 rm -f produced*

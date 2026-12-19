@@ -1,5 +1,5 @@
 name = "test"
-defaultTargets = ["Test", "Server", "ServerArg"]
+defaultTargets = ["Test", "Server", "ServerArg", "ServerGroup", "ServerGroupOff"]
 
 [[lean_lib]]
 name = "Test"
@@ -18,3 +18,15 @@ Elab.inServer = true
 name = "ServerArg"
 globs = "ServerArg.+"
 moreLeanArgs = ["-DElab.inServer=true"]
+
+# Built at the `.server` import level: `Elab.inServer` set by `-D` grouped with another short option
+[[lean_lib]]
+name = "ServerGroup"
+globs = "ServerGroup.+"
+moreLeanArgs = ["-eDElab.inServer=true"]
+
+# Built at the `.exported` import level: a grouped `-D` unsets the `Elab.inServer` that an earlier `-D` set
+[[lean_lib]]
+name = "ServerGroupOff"
+globs = "ServerGroupOff.+"
+moreLeanArgs = ["-DElab.inServer=true", "-eDElab.inServer=false"]
