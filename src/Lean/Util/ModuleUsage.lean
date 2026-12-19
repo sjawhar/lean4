@@ -1460,6 +1460,11 @@ without recording a lookup. -/
 @[extern "lean_spec_cache_entries"]
 private opaque specCacheEntries (env : Environment) (i? : Option ModuleIdx) : Array (Expr × Name)
 
+set_option compiler.ignoreBorrowAnnotation true in
+/-- `Compiler.LCNF.Specialize.specCacheExportedEntries`, private to its module as `specCacheEntries` is. -/
+@[extern "lean_spec_cache_exported_entries"]
+private opaque specCacheExportedEntries (env : Environment) : Array (Expr × Name)
+
 /-- A specialization-cache key's identity in the usage data: a digest of exactly what the cache's key equality,
 `Expr.eqv`, compares (`BinderMode.none`, `MDataMode.eqv`). It must be neither coarser nor finer: two keys the
 cache tells apart sharing an identity let one key's providers stand for the other's, so that a lookup turning from
@@ -1497,8 +1502,7 @@ private def ownSpecKeys (env : Environment) : Array (Digest × Name) :=
 /-- The specialization-cache keys a `module` file's exported level gives its importers there, as `ownSpecKeys`: from the
 entries the cache exports at that level. -/
 private def exportedSpecKeys (env : Environment) : Array (Digest × Name) :=
-  let entries := (exportedEntriesOf Compiler.LCNF.Specialize.specCacheExt env).map fun e => (e.key, e.declName)
-  (specKeysOf entries).qsort (·.1.lt ·.1)
+  (specKeysOf (specCacheExportedEntries env)).qsort (·.1.lt ·.1)
 
 /-- For each key the current module looked up in the specialization cache (`lookups`), deduplicated and sorted,
 its providers among the imported modules with digests at the level the module loaded them (`specProviders`); Lake
