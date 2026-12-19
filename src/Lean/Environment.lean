@@ -2445,6 +2445,16 @@ private opaque exportIREntries (env : Environment) : Array (Name × Array EnvExt
 @[extern "lean_ir_file_ext_names"]
 opaque irFileExtNames : Unit → Array Name
 
+/--
+The names of the compiler's extensions, whose entries `leanir` writes completely into the `.ir`
+(private level) and `.ir.sig` (exported level) of a module whose code it generates, and which an
+importer that loads those files takes from them instead of from the `.olean`
+(`ImportedModule.compilerData?`). The list and the reason for each extension are where it is
+implemented, in `Lean.Compiler.LCNF`.
+-/
+@[extern "lean_ir_compiler_ext_names"]
+opaque irCompilerExtNames : Unit → Array Name
+
 private def mkIRData (env : Environment) : ModuleData :=
   -- TODO: should we use a more specific/efficient data format for IR?
   { env.header with
@@ -2666,10 +2676,44 @@ private def ImportedModule.irFileView? (self : ImportedModule) : Option ModuleDa
       | none => #[]
     { ir with entries := ir.entries.filter (names.contains ·.1) ++ exported }
 
+/--
+The compiler data of a module whose code `leanir` generated, from the files it wrote, for an importer
+that loads them: the `.ir` under `import all` (private level), else the `.ir.sig` (exported level).
+`lean` writes the `.olean` of such a module before `leanir` runs, and the `.olean` of a split module's
+exported level is that of its public file alone, so it lacks the compiler data of the code that
+`leanir` and the private file's elaboration generate; unsplit `lean` writes that data into the
+`.olean`. `none` where `lean` generated the module's code (its `.ir.sig` is a placeholder; see
+`writeModule`) or the file is not loaded. `leanir` loads a plain import's `.ir.sig` alone.
+-/
+private def ImportedModule.compilerData? (self : ImportedModule) : Option ModuleData := do
+  let (sig, _) ← self.irParts[0]?
+  guard sig.isModule
+  if self.importAll then
+    guard (self.irParts.size > 1)
+    self.irParts.back?.map (·.1)
+  else some sig
+
+/--
+`data`, an `.olean` part of the module, with the private declarations that the `.ir.sig` `leanir` wrote
+holds (`ImportState.privateConstsMissingFromExported`), where an importer that does not `import all`
+the module loads it (`compilerData?`): it sees them as it sees those of an unsplit module, whose
+exported `.olean` holds its private declarations.
+-/
+private def ImportedModule.withIRSigConsts (self : ImportedModule) (data : ModuleData) : ModuleData :=
+  if self.importAll then data else
+  match self.compilerData? with
+  | some sig =>
+    let extra := sig.constants.filter fun c => (data.constTrie.find? c.name).isNone
+    if extra.isEmpty then data else
+    let constNames := data.constNames ++ extra.map (·.name)
+    let constants := data.constants ++ extra
+    { data with constNames, constants, constTrie := .ofArrays constNames constants }
+  | none => data
+
 /-- The main module data that will eventually be used to construct the publicly accessible constants. -/
 private def ImportedModule.publicModule? (self : ImportedModule) : Option ModuleData := do
   if self.hasData then
-    self.parts[0]?.map (·.1)
+    self.parts[0]?.map (self.withIRSigConsts ·.1)
   else
     -- (should not have any constants)
     self.irFileView?
@@ -2682,7 +2726,14 @@ private def ImportedModule.getData? (self : ImportedModule) (level : OLeanLevel)
 /-- The main module data that will eventually be used to construct the kernel environment. -/
 private def ImportedModule.mainModule? (self : ImportedModule) : Option ModuleData :=
   if self.hasData then
-    self.getData? (if self.importAll then .private else .exported)
+    (self.getData? (if self.importAll then .private else .exported)).map fun data =>
+      let data := self.withIRSigConsts data
+      match self.compilerData? with
+      | some ir =>
+        let names := irCompilerExtNames ()
+        { data with entries :=
+            data.entries.filter (!names.contains ·.1) ++ ir.entries.filter (names.contains ·.1) }
+      | none => data
   else
     self.irFileView?
 
@@ -3076,6 +3127,29 @@ private def checkImportConflicts (s : ImportState) (imports : Array Import)
     if let some (i, _, name, i₀) := first? then
       let generator? := irData.findIdx? fun data => (data.extraConstTrie.find? name).isSome
       throwAlreadyImported s (generator?.elim i₀ (min i₀)) i name
+
+/--
+The private declarations of a module's private level `priv` that its exported `.olean` part `pub`
+lacks: none for a module that `lean` elaborated in one run, which exports its private declarations
+too (`addDeclCore`); those of the private file of a split module, whose exported `.olean` is that of
+its public file.
+-/
+private def privateConstsMissing (pub priv : ModuleData) : Array ConstantInfo :=
+  priv.constants.filter fun c => isPrivateName c.name && (pub.constTrie.find? c.name).isNone
+
+/--
+The private declarations of the imported module `modName` that its exported `.olean` lacks, where its
+private level is loaded (`privateConstsMissing`). `leanir` writes them into the module's `.ir.sig`,
+so that importers that load it see them as they see those of an unsplit module
+(`ImportedModule.withIRSigConsts`).
+-/
+def ImportState.privateConstsMissingFromExported (s : ImportState) (modName : Name) :
+    Array ConstantInfo := Id.run do
+  let some mod := s.moduleNameMap[modName]? | return #[]
+  unless mod.parts.size > 1 do return #[]
+  let some (pub, _) := mod.parts[0]? | return #[]
+  let some (priv, _) := mod.parts.back? | return #[]
+  return privateConstsMissing pub priv
 
 /--
 Constructs environment from `importModulesCore` results.

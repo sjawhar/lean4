@@ -9,7 +9,22 @@ import Lean.Compiler.Options
 import Lean.Compiler.IR
 import Lean.Compiler.LCNF.Passes
 import Lean.Compiler.LCNF.ToDecl
-import Lean.Compiler.LCNF.ToImpureType
+import all Lean.Compiler.LCNF.ToImpureType
+import all Lean.Compiler.LCNF.MonoTypes
+import all Lean.Compiler.LCNF.Specialize
+import all Lean.Compiler.LCNF.ToImpure
+import all Lean.Compiler.MetaAttr
+import Lean.Compiler.LCNF.ElimDeadBranches
+import Lean.Compiler.LCNF.SpecInfo
+import Lean.Compiler.Specialize
+import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.NoncomputableAttr
+import Lean.Compiler.ExportAttr
+import Lean.Compiler.ExternAttr
+import Lean.Compiler.InitAttr
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.InlineAttrs
+import Lean.Compiler.IR.UnboxResult
 import Lean.Compiler.LCNF.Check
 import Lean.Meta.Match.MatcherInfo
 import Lean.Compiler.LCNF.SplitSCC
@@ -131,6 +146,12 @@ inductive ElabCodegenEntry where
       (ground? : Option SimpleGroundExpr) (slot : Nat)
   /-- A closed term the compiler extracted (`cacheClosedTermName`). -/
   | closedTerm (e : Expr) (declName : Name)
+  /-- A private declaration of the private file of a split module that the public view
+  (`Environment.isExporting`) holds at the end of the file, as it holds it at the end of an unsplit
+  module's file: one that `Lean.addDecl` adds without an exported form of its own, an inductive type
+  for example. The exports of the module's `.olean` filter by that view, and `leanir` exports the
+  `.ir.sig` against it. -/
+  | publicView (declName : Name)
   deriving Inhabited
 
 /--
@@ -162,6 +183,12 @@ builtin_initialize elabCodegenExt : PersistentEnvExtension ElabCodegenEntry Unit
       for e in closed.revExprs.reverse do
         if let some n := closed.map.find? e then
           entries := entries.push (.closedTerm e n)
+      if let some publicEnv := SplitModule.getPublicEnv? env then
+        let pubView := env.setExporting true
+        let names := env.toKernelEnv.constants.foldStage2 (fun ns n _ => ns.push n) #[]
+        for n in names.qsort Name.quickLt do
+          if isPrivateName n && pubView.contains n && !publicEnv.contains n then
+            entries := entries.push (.publicView n)
       return { exported := #[], server := #[], «private» := entries }
   }
 
@@ -411,5 +438,36 @@ builtin_initialize
   registerTraceClass `Compiler.test (inherited := true)
   registerTraceClass `Compiler.result (inherited := true)
   registerTraceClass `Compiler.jp
+
+/--
+The compiler's extensions (`Lean.irCompilerExtNames`): those whose entries a compile adds or that the
+compiler reads to compile a declaration's importers. `leanir` writes a module's entries of them
+completely into its `.ir` (private level) and `.ir.sig` (exported level), with the export filters
+unsplit `lean` applies to the `.olean`, and an importer that loads those files takes these extensions
+from there (`ImportedModule.compilerData?`), so that it sees what the module unsplit gives it.
+
+Not on the list: the bookkeeping of postponed code generation (`postponedCompileDeclsExt`,
+`elabCodegenExt`), which importers read from the `.olean` to know which code `leanir` generates; the
+module's package (`modPkgExt`), module data rather than a declaration's; and the extensions whose
+`.olean` entries are not what a compile adds (`CSimp.ext`, `passManagerExt`, `folderExt`), which only
+commands and attributes write and a private file cannot change for its importers.
+-/
+@[export lean_ir_compiler_ext_names]
+private def irCompilerExtNamesImpl (_ : Unit) : Array Name := #[
+  -- the code a compile generates: IR, LCNF base and mono code, impure signatures
+  IR.declMapExt.name, baseExt.name, monoExt.name, impureSigExt.name,
+  -- what a compile computes and importers' compiles reuse: function summaries, specialization
+  -- information and specializations, LCNF and impure types, trivial structures, constructor layouts
+  UnreachableBranches.functionSummariesExt.name, specExtension.name, Specialize.specCacheExt.name,
+  monoTypeExt.name, trivialStructureInfoExt.name, impureTypeExt.name,
+  impureTrivialStructureInfoExt.name, ctorLayoutExt.name,
+  -- what a compile marks: declarations without code
+  noncomputableExt.name,
+  -- the attributes and phases the compiler reads of a declaration: inlining, specialization,
+  -- implementations, native names, initializers, boxing, extraction, `meta`
+  inlineAttrs.ext.name, specializeAttr.ext.name, nospecializeAttr.ext.name,
+  weakSpecializeAttr.ext.name, implementedByAttr.ext.name, exportAttr.ext.name, externAttr.ext.name,
+  regularInitAttr.ext.name, builtinInitAttr.ext.name, IR.UnboxResult.unboxAttr.ext.name,
+  taggedReturnAttr.ext.name, neverExtractAttr.ext.name, metaExt.name, declMetaExt.name]
 
 end Lean.Compiler.LCNF

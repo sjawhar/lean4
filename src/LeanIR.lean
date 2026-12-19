@@ -34,11 +34,37 @@ import Lean.Parser
 
 open Lean Compiler LCNF
 
-/-- Leaner alternative to `.ir` for non-`import all` compilation. -/
-def mkIRSigData (env : Environment) : IO ModuleData := do
-  let data ← mkModuleData env .exported
+/--
+The environment `env` with the private declarations `names` of its module in the public view
+(`Environment.isExporting`), as the end of the module's private file had them (`.publicView` entries
+of `elabCodegenExt`).
+-/
+def withPublicView (env : Environment) (names : Array Name) : Environment :=
+  let consts := names.foldl (init := env.base.public.constants) fun cs n =>
+    match env.base.private.constants.find?' n with
+    | some c => cs.insert n c
+    | none => cs
+  { env with base.public := { env.base.public with constants := consts } }
+
+/--
+Leaner alternative to `.ir` for non-`import all` compilation, exported as `writeModule` exports the
+`.olean` of an unsplit module, with the extension entries computed from the environment as it is and
+filtered against `publicView`, the public view at the end of the module's file. It also holds those of
+`privateConsts`, the private declarations that the module's exported `.olean` lacks
+(`ImportState.privateConstsMissingFromExported`, those of a split module's private file), that the
+exported code refers to (`isDeclPublic`): `leanir` looks them up where it compiles an importer that
+inlines that code. The others stay out, so that a change to them leaves the file, and the code
+generation of plain importers, as it was.
+-/
+def mkIRSigData (env : Environment) (publicView : Array Name) (privateConsts : Array ConstantInfo) :
+    IO ModuleData := do
+  let viewEnv := withPublicView env publicView
+  let data ← mkModuleData viewEnv .exported (extEntries? := some (← computeExtEntries viewEnv))
+  let privateConsts := privateConsts.filter (isDeclPublic env ·.name)
   return { data with
     extraConstNames := getIRExtraConstNames env .exported
+    constNames := data.constNames ++ privateConsts.map (·.name)
+    constants := data.constants ++ privateConsts
   }
 
 def mkIRData (env : Environment) : IO ModuleData := do
@@ -58,6 +84,25 @@ def mkIRData (env : Environment) : IO ModuleData := do
     -- TODO: `.private` because `import all` may require otherwise unreachable IR entries
     extraConstNames := getIRExtraConstNames env .private (includeDecls := true)
   }
+
+/-- Adds the module `modIdx`'s imported entries of the compiler's extensions (`irCompilerExtNames`)
+to their local states, except those of `declMapExt` and `regularInitAttr`, which `main` restores
+itself. The entries of these extensions are what `addEntry` takes. -/
+unsafe def restoreCompilerEntriesUnsafe (env : Environment) (modIdx : ModuleIdx) :
+    IO Environment := do
+  let names := irCompilerExtNames ()
+  let restored := #[Lean.IR.declMapExt.name, regularInitAttr.ext.name]
+  let mut env := env
+  for ext in ← persistentEnvExtensionsRef.get do
+    unless names.contains ext.name && !restored.contains ext.name do continue
+    -- `sync` as for `initExt` in `main`: nothing elaborates asynchronously here, and some of these
+    -- extensions are `async`, which would otherwise need the declaration of each entry
+    for e in ext.getModuleEntries env modIdx do
+      env := ext.addEntry (asyncMode := .sync) (log := .unlogged) env e
+  return env
+
+@[implemented_by restoreCompilerEntriesUnsafe]
+opaque restoreCompilerEntries (env : Environment) (modIdx : ModuleIdx) : IO Environment
 
 def setConfigOption (opts : Options) (arg : String) : IO Options := do
   let some arg := arg.dropPrefix? "-D" |
@@ -93,14 +138,15 @@ public def main (args : List String) : IO UInt32 := do
 
   initSearchPathInternal
   -- Provide access to private scope of target module but no others; provide all IR
-  let env ← profileitIO "import" opts <| withImporting do
+  let (env, privateConsts) ← profileitIO "import" opts <| withImporting do
     -- `importAll` so we have access to all private data
     let imports := #[{ module := modName, importAll := true : Import }]
     let (_, s) ← importModulesCore (globalLevel := .exported) (loadIRSig := true)
       (arts := setup.importArts) imports |>.run
     let s := { s with moduleNameMap := s.moduleNameMap.modify modName fun m => { m with irPhases := .runtime } }
     -- level exported because otherwise we would try to load the current module's `.ir`
-    finalizeImport (leakEnv := true) (loadExts := false) (level := .exported) (loadIRSig := true) s imports opts
+    let env ← finalizeImport (leakEnv := true) (loadExts := false) (level := .exported) (loadIRSig := true) s imports opts
+    return (env, s.privateConstsMissingFromExported modName)
   let env := env.setMainModule modName
   let env := env.setModulePackage setup.package?
 
@@ -139,6 +185,7 @@ public def main (args : List String) : IO UInt32 := do
         | none => env
       (env, names.insert d.name)
     | .closedTerm e n => (cacheClosedTermName env e n, names)
+    | .publicView _ => (env, names)
   -- and its LCNF base and mono code, which compiling the other declarations reads as local
   let env := (baseExt.toEnvExtension.getState env).importedEntries[modIdx]!.foldl
     (fun env d => if elabNames.contains d.name then saveBaseDeclCore env d else env) env
@@ -214,10 +261,19 @@ public def main (args : List String) : IO UInt32 := do
     slotOf a < slotOf b || slotOf a == slotOf b && i < j
   env := declOrderExt.modifyState env fun (_, set) => (ordered.foldl (fun l (n, _) => n :: l) [], set)
 
-  -- Save, basing `.ir` on top of `.ir.sig`
+  -- The module's own entries of the compiler's extensions (`irCompilerExtNames`), from its
+  -- `.olean.private`: with what `leanir` compiled, the `.ir` and `.ir.sig` then hold the module's
+  -- complete compiler data at each level, as unsplit `lean` writes it into the `.olean` parts, and
+  -- importers that load these files take those extensions from them (`ImportedModule.compilerData?`)
+  env ← restoreCompilerEntries env modIdx
+
+  -- Save, basing `.ir` on top of `.ir.sig`. The public view here is that of the module's exported
+  -- `.olean`, which for a split module lacks the private file's declarations that the end of an
+  -- unsplit file had in it (`.publicView` entries); the `.ir.sig` is exported against that view
+  let publicView := elabEntries.filterMap fun | .publicView n => some n | _ => none
   let irSigFile := (irFile : System.FilePath).addExtension "sig"
   saveModuleDataParts (env.mainModule ++ `ir) #[
-    (irSigFile, ← mkIRSigData env),
+    (irSigFile, ← mkIRSigData env publicView privateConsts),
     (irFile, ← mkIRData env)]
 
   let .ok out ← IO.FS.Handle.mk c .write |>.toBaseIO
