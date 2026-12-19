@@ -586,7 +586,8 @@ md_t32_callback_module_c_check() { md_decision N; md_failed N; }
 ## T33, T34: an `import all` reader's observations of the exported view that find nothing, or ask only for presence
 
 # M declares the private `d`, first without `backward.privateInPublic`, so that `d` is absent from M's exported view, then
-# with it, so that `d` is present (the reverse of T29). N loads M with `import all` and `public import`.
+# with it, so that `d` is present (the reverse of T29). N loads M with `import all` and `public import`, and runs its
+# probe at elaboration (`run_meta`, so N imports `Lean` and meta-imports it).
 md_t33_m() { printf 'module\n%sprivate def d : Nat := 1\npublic def m0 : Nat := 0\n' "$1" > T/M.lean; }
 # T33: N looks `d` up by name in the exported view (`find?` under `setExporting true`): a miss in state 0, a hit in
 # state 1, which changes N's message. The miss is an observation of the exported view (`foundE` with the absent digest).
@@ -596,6 +597,8 @@ md_t33_absent_found_s0() {
 module
 public import T.M
 import all T.M
+import Lean
+meta import Lean
 open Lean in
 run_meta logInfo m!"exported d: {((← getEnv).setExporting true |>.find? (mkPrivateNameCore `T.M `d)).isSome}"
 public def nz : Nat := 0
@@ -611,6 +614,8 @@ md_t34_exported_contains_s0() {
 module
 public import T.M
 import all T.M
+import Lean
+meta import Lean
 open Lean in
 run_meta logInfo m!"exported d: {(← getEnv).setExporting true |>.contains (mkPrivateNameCore `T.M `d)}"
 public def nz : Nat := 0
