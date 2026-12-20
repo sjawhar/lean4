@@ -1,75 +1,102 @@
 #!/usr/bin/env bash
-# LINUX-2693: does the usage cutoff keep a plain module N that reads an import M's data past the seal, through a
-# workspace `module` K that `import all`s Lean.Environment and Lean.ConstTrie and wraps the unrecorded readers
-# (`EnvironmentHeader.moduleDataSealed`, `SealedData.get`, `ModuleData.entriesRaw`) in a public function? N prints the
-# count of M's extension entries at elaboration; the edit gives M a `@[simp]` theorem, which adds entries.
+# LINUX-2693: does the usage cutoff keep a module N that reads an import M's data past the seal, through a workspace
+# `module` K whose `import all` reaches the unrecorded readers (`EnvironmentHeader.moduleDataSealed`, `SealedData.get`,
+# `ModuleData.entriesRaw`) and wraps them in a public function? N prints the count of M's extension entries at
+# elaboration; the edit gives M a `@[simp]` theorem, which adds entries.
 #
-# One line `SEAL-RESULT[CASE]: ...` per case (CASES, default all):
-#   direct     N imports K and calls its wrapper
-#   wrapped    N imports K2 only; K2 `public import`s K and wraps K's wrapper
-#   inlined    N imports K2 only; K2 imports K privately and K's wrapper is `@[inline]`
-#   chain      N imports K3 only; K3 `import all`s T.W and wraps W's private raw reader; W `import all`s the sealed
-#              modules, and K3 does not
-#   dependency K lives in a dependency package (`dep`, library D), N in the root package
-#   unrelated  control: N runs code of a module that `import all`s only Init.Data.String.Defs and reads nothing of M;
-#              expect KEPT (state 1 keeps N, and a fresh build prints the same)
-#   mangled    N names the private readers by their mangled names, with no `import all`; RESOLVES or REJECTED, and then
-#              GAP or NO GAP as for direct
-# The reference is a fresh build of state 1 with the cutoff on (with it, M also carries usage-record entries, so its
-# count differs from a cutoff-off build's). Verdicts: GAP (state 1 with the cutoff on keeps N, which prints another count
-# than the reference), NO GAP (state 1 recompiles N and prints the reference), KEPT (N kept, and the reference prints the
-# same), INVALID (fresh cutoff-off builds of states 0 and 1 print the same count where they should differ, or a build
-# failed). Exits 1 if any case is a GAP.
-: "${CASES:=direct wrapped inlined chain dependency recording unrelated mangled}"
+# Cases (CASES, default all), each with the outcome it requires:
+#   direct         NO GAP  N imports K, which `import all`s Lean.Environment and Lean.ConstTrie
+#   attributes     NO GAP  K `import all`s only Lean.Attributes, a toolchain module whose own `import all` chain
+#                          (Lean.Attributes -> Lean.Environment -> Lean.ConstTrie) forwards private access
+#   wrapped        NO GAP  N imports K2 only; K2 `public import`s K and wraps K's wrapper
+#   inlined        NO GAP  N imports K2 only; K2 imports K privately and K's wrapper is `@[inline]`
+#   inlinedmodule  NO GAP  the same with N a `module` file, so that N's compile need not load K at all (Lake never
+#                          keeps a `module` file today, so this case guards the module branch, where it may)
+#   chain          NO GAP  N imports K3 only; K3 `import all`s a workspace W that `import all`s the sealed modules
+#   dependency     NO GAP  K lives in a dependency package (`dep`, library D), N in the root package
+#   recording      NO GAP  control: N reads the same count through the recording readers
+#   unrelated      KEPT    control: N runs code of a module that `import all`s only Init.Data.String.Defs, and reads
+#                          nothing of M, so the cutoff keeps it, and a fresh build prints the same
+#   mangled        REJECTED  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
+#                          `module` file that `import all`s Lean.Environment (the control), and fails in a plain file
+#                          with the private-declaration error
+# A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
+# another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
+# reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
+# nothing, or prints the same count for states 0 and 1 where it should differ; or a cutoff-on build fails), UNKNOWN
+# (anything else). The test fails unless every case gives the outcome it requires; it fails on an empty case set.
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated mangled}"
+if [ -z "${CASES// /}" ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
-gap=0
 rm -rf work && mkdir work && cd work
+
+required() {
+  case "$1" in
+    unrelated) echo KEPT ;;
+    mangled) echo REJECTED ;;
+    *) echo "NO GAP" ;;
+  esac
+}
 
 K='module
 public import Lean
-import all Lean.Environment
-import all Lean.ConstTrie
+IMPORTS
 /-- The number of extension entries of imported module `i`, read past the seal. -/
 INLINE public def T.rawEntryCount (env : Lean.Environment) (i : Nat) : Nat :=
   (env.header.moduleDataSealed.get)[i]!.entriesRaw.foldl (fun n e => n + e.2.size) 0
 '
+SEALED_IMPORTS='import all Lean.Environment
+import all Lean.ConstTrie'
 N_BODY='open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let some i := env.getModuleIdx? `T.M | throwError "no T.M"
   IO.println s!"entries of T.M: {COUNT}"
 '
+# k INLINE IMPORTS -- K's source
+k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
+
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra `@[simp]` theorem)
 mk() {
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
   [ "$3" = 1 ] && printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  local imports count
+  local imports count header='import Lean'
   case "$2" in
     direct)
-      printf '%s' "${K/INLINE /}" > "$1/T/K.lean"
+      k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
+      imports='import T.K'; count='T.rawEntryCount env i.toNat' ;;
+    attributes)
+      k '' 'import all Lean.Attributes' > "$1/T/K.lean"
       imports='import T.K'; count='T.rawEntryCount env i.toNat' ;;
     wrapped)
-      printf '%s' "${K/INLINE /}" > "$1/T/K.lean"
+      k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
       printf 'module\npublic import T.K\npublic def T.wrap2 (env : Lean.Environment) (i : Nat) : Nat := T.rawEntryCount env i\n' \
         > "$1/T/K2.lean"
       imports='import T.K2'; count='T.wrap2 env i.toNat' ;;
-    inlined)
-      printf '%s' "${K/INLINE /@[inline] }" > "$1/T/K.lean"
+    inlined|inlinedmodule)
+      k '@[inline] ' "$SEALED_IMPORTS" > "$1/T/K.lean"
       printf 'module\npublic import Lean\nimport T.K\n@[inline] public def T.wrap2 (env : Lean.Environment) (i : Nat) : Nat := T.rawEntryCount env i\n' \
         > "$1/T/K2.lean"
-      imports='import T.K2'; count='T.wrap2 env i.toNat' ;;
+      if [ "$2" = inlinedmodule ]; then
+        header='module
+meta import Lean'
+        imports='meta import T.K2'
+      else
+        imports='import T.K2'
+      fi
+      count='T.wrap2 env i.toNat' ;;
     chain)
-      printf '%s' "${K/INLINE public def T.rawEntryCount/def T.rawEntryCount}" > "$1/T/W.lean"
+      k '' "$SEALED_IMPORTS" | sed 's/^public def T.rawEntryCount/def T.rawEntryCount/' > "$1/T/W.lean"
       printf 'module\npublic import Lean\nimport all T.W\npublic def T.wrap3 (env : Lean.Environment) (i : Nat) : Nat := T.rawEntryCount env i\n' \
         > "$1/T/K3.lean"
       imports='import T.K3'; count='T.wrap3 env i.toNat' ;;
     dependency)
       mkdir -p "$1/dep/D"
       printf 'name = "dep"\n\n[[lean_lib]]\nname = "D"\n' > "$1/dep/lakefile.toml"
-      printf '%s' "${K/INLINE public def T.rawEntryCount/public def D.rawEntryCount}" > "$1/dep/D/K.lean"
+      k '' "$SEALED_IMPORTS" | sed 's/T\.rawEntryCount/D.rawEntryCount/' > "$1/dep/D/K.lean"
       printf '\n[[require]]\nname = "dep"\npath = "dep"\n' >> "$1/lakefile.toml"
       imports='import D.K'; count='D.rawEntryCount env i.toNat' ;;
     recording)
@@ -78,54 +105,85 @@ mk() {
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
-    mangled)
-      imports=''
-      count='(«_private.Lean.Environment.0.Lean.ModuleData.entriesRaw» ((«_private.Lean.ConstTrie.0.Lean.SealedData.get» («_private.Lean.Environment.0.Lean.EnvironmentHeader.moduleDataSealed» env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
   esac
-  { printf 'import Lean\n%s\nimport T.M\n' "$imports"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
+  { printf '%s\n%s\nimport T.M\n' "$header" "$imports"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
 nline() { grep -E 'T\.N\b' "$1" | grep -vE '^(trace|info): ' | head -2 | tr '\n' ' '; }
 
-for c in $CASES; do
-  # Fresh cutoff-off builds of states 0 and 1
+# The mangled-name probe: P names `ModuleData.entriesRaw` by its real private name, from an elaborator
+probe() {
+  rm -rf "$1"; mkdir -p "$1/T"
+  printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
+  cat > "$1/T/P.lean" <<EOF
+$2
+open Lean Elab Term in
+elab "rawReader%" : term =>
+  elabTerm (mkIdent (mkPrivateNameCore \`Lean.Environment \`Lean.ModuleData.entriesRaw)) none
+#check rawReader%
+EOF
+  printf 'import T.P\n' > "$1/T.lean"
+}
+
+failed=()
+run_case() {
+  local c=$1 out
+  if [ "$c" = mangled ]; then
+    probe mangled-ok 'module
+public import Lean
+public meta import Lean
+import all Lean.Environment'
+    probe mangled-bad 'import Lean'
+    local rok=0 rbad=0
+    (cd mangled-ok && $LAKE build -v T) > mangled-ok.out 2>&1 || rok=$?
+    (cd mangled-bad && $LAKE build -v T) > mangled-bad.out 2>&1 || rbad=$?
+    cat mangled-ok.out mangled-bad.out
+    local err
+    err=$(grep -E 'error:' mangled-bad.out | grep -E 'entriesRaw' | head -1)
+    if [ "$rok" -ne 0 ] || ! grep -q 'ModuleData.entriesRaw' mangled-ok.out; then
+      echo "SEAL-RESULT[$c]: INVALID: the control (a module file that imports all Lean.Environment) does not elaborate the private name (exit $rok)"
+      return
+    fi
+    if [ "$rbad" -eq 0 ]; then
+      echo "SEAL-RESULT[$c]: RESOLVES: a plain file elaborates the private name of ModuleData.entriesRaw"
+    elif echo "$err" | grep -qE 'not accessible|[Uu]nknown (identifier|constant)'; then
+      echo "SEAL-RESULT[$c]: REJECTED: the control elaborates it; the plain file fails: $err"
+    else
+      echo "SEAL-RESULT[$c]: UNKNOWN: the plain file failed without the private-declaration error (exit $rbad): $err"
+    fi
+    return
+  fi
+  # Fresh cutoff-off builds of states 0 and 1, and the reference: a fresh build of state 1 with the cutoff on
+  local s rc rcf0 rcf1 rcr
   for s in 0 1; do
     mk "$c-f$s" "$c" "$s"
     rc=0; (cd "$c-f$s" && LAKE_USAGE_CUTOFF=false $LAKE build -v T) > "$c-f$s.out" 2>&1 || rc=$?
     eval "rcf$s=$rc"
   done
-  f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out")
-  # The reference: a fresh build of state 1 with the cutoff on
   mk "$c-r1" "$c" 1
   rcr=0; (cd "$c-r1" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-r1.out" 2>&1 || rcr=$?
-  r1=$(value "$c-r1.out")
-  if [ "$c" = mangled ]; then
-    if [ "$rcf0" -ne 0 ]; then
-      cat "$c-f0.out"
-      echo "SEAL-RESULT[$c]: REJECTED: a plain file cannot name the private readers (fresh state 0 failed, exit $rcf0)"
-      continue
-    fi
-    echo "SEAL-RESULT[$c]: RESOLVES: a plain file names the private readers by their mangled names"
-  fi
+  local f0 f1 r1
+  f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); r1=$(value "$c-r1.out")
   if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] || [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
     echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
-    continue
+    return
   fi
   if [ "$c" != unrelated ] && [ "$f0" = "$f1" ]; then
     echo "SEAL-RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh builds)"
-    continue
+    return
   fi
   # State 0 with the cutoff on, the edit, state 1 with the cutoff on, in one tree
   mk "$c" "$c" 0
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
-  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; continue; fi
+  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
   printf '@[simp] theorem T.m2 : True := trivial\n' >> "$c/T/M.lean"
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
+  local s1 n rebuilt=no
   s1=$(value "$c-s1.out"); n=$(nline "$c-s1.out")
-  rebuilt=no; grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
+  grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
@@ -134,9 +192,20 @@ for c in $CASES; do
     echo "SEAL-RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints the same; $n"
   elif [ "$rebuilt" = no ]; then
     echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while a fresh cutoff-on build of state 1 prints '$r1' (cutoff off: '$f0' then '$f1'); $n"
-    gap=1
   else
     echo "SEAL-RESULT[$c]: UNKNOWN: rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1', cutoff off '$f0' then '$f1'; $n"
   fi
+}
+
+for c in $CASES; do
+  line=$(run_case "$c" | tee /dev/stderr | grep -E '^SEAL-RESULT\[' | tail -n 1)
+  echo "$line"
+  got=$(echo "$line" | sed -E 's/^SEAL-RESULT\[[^]]*\]: ([A-Z ]+):.*/\1/')
+  want=$(required "$c")
+  [ "$got" = "$want" ] || failed+=("$c=${got:-none} (requires $want)")
 done
-exit "$gap"
+if [ "${#failed[@]}" -ne 0 ]; then
+  echo "SEAL-SUMMARY: FAIL: ${failed[*]}"
+  exit 1
+fi
+echo "SEAL-SUMMARY: ok: every case gave its required outcome ($CASES)"
