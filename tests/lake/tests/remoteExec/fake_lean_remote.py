@@ -85,9 +85,9 @@ Knobs, all through the environment:
   FAKE_EXTRA_OUTPUT_TARGET a target name: its result also names an output that the request did not
                       declare, whose blob is in the CAS
   FAKE_MALFORMED_TARGET a target name: its result's `exitCode` is a string, not a number
-  FAKE_DROP_ONCE      a digest: the first `run` that gives it as an input by digest answers as if the
-                      CAS lacked it, once (the marker `<FAKE_CAS>.dropped-<hash>` records it), as a
-                      service that lost a blob
+  FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
+                      answers as if the CAS lacked it, once per digest (the marker
+                      `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
   FAKE_DOWN_FILE      a path: while it exists, the service is down: `hello` answers `reachable: false`
                       and every `run` and `materialize` answers UNAVAILABLE; a test removes it to
                       bring the service back
@@ -100,6 +100,7 @@ Knobs, all through the environment:
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
+  FAKE_INPUT_BARRIER_AFTER  a count N: the first N runs that reach the input barrier pass it without waiting
   FAKE_ANSWER_BARRIER file prefix: mark <prefix>.ran after the action ran or its cached result was
                       found, then wait for <prefix>.answer before answering
   FAKE_ANSWER_BARRIER_TARGET  if set, restrict the answer barrier to this target
@@ -286,6 +287,16 @@ def wait_at_barrier(kind, mark, release, target):
     var = f"FAKE_{kind.upper()}_BARRIER"
     prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
     if not prefix or (only and target != only): return
+    skip = int(os.environ.get(var + "_AFTER") or 0)
+    if skip:
+        arrival = 0
+        while True:
+            try:
+                os.close(os.open(f"{prefix}.arrival-{arrival}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                break
+            except FileExistsError:
+                arrival += 1
+        if arrival < skip: return
     open(prefix + "." + mark, "w").close()
     release_path = prefix + "." + release
     deadline = time.monotonic() + 30
@@ -482,12 +493,12 @@ def action_digest(key):
 
 def check_digest_inputs(p):
     """Every input given only by digest is in the CAS, or the answer is UNAVAILABLE naming those it lacks."""
-    drop = os.environ.get("FAKE_DROP_ONCE")
+    drops = set(os.environ.get("FAKE_DROP_ONCE", "").split())
     missing = []
     for i in p["inputs"]:
         if i.get("path") or not i.get("digest"): continue
         blob = blob_path(i["digest"])
-        if not os.path.exists(blob) or (i["digest"] == drop and first_drop(blob)):
+        if not os.path.exists(blob) or (i["digest"] in drops and first_drop(blob)):
             missing.append(i["digest"])
     if missing:
         raise Err("UNAVAILABLE", f"the build service lacks {len(missing)} input blob(s) given only by digest", missing)

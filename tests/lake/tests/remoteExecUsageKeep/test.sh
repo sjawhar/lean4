@@ -340,9 +340,12 @@ PY
   for part in k u v; do usepack_has "$pack" "$part"; done
 )
 
-# The same race, but the service lost D's blob, so the request is made again with D's `.olean` by path (`remakeLost`):
-# the compiler then reads the D that the second workspace wrote, not the one Lake hashed. M, whose proof needs the new
-# D, compiles, and its pack omits the key, since D, a module-system file of its closure, changed while it compiled.
+# The same race, but the service lost D's blobs, so the request is made again with D's files by path (`remakeLost`).
+# Lake takes the key's evidence of the closure when it makes that second request; the second workspace replaces D
+# after it, while the service holds the second run (`FAKE_INPUT_BARRIER_AFTER=1`), so the compiler reads a D other than
+# the one Lake hashed. D is a module-system file, whose import is several files (`.olean`, `.olean.server`,
+# `.olean.private`, ...), so every one is dropped and all go by path together. M, whose proof needs the new D,
+# compiles, and its pack omits the key, since D, a module-system file of its closure, changed while it compiled.
 (
   shared="$W/race-path"
   export FAKE_CAS="$shared-cas"
@@ -351,12 +354,13 @@ PY
   printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
   remote_build race-path-seed "$shared/first" T.M
   usepack_has "$shared/first/$OUT/M.usepack" k
-  drop=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["remote"]["outputs"]["olean"]["digest"])' \
-    "$shared/dep/.lake/build/lib/lean/D.trace")
+  # Every output of D's record, space-separated (FAKE_DROP_ONCE)
+  drop=$("$PYTHON" -c 'import json, sys; o = json.load(open(sys.argv[1]))["remote"]["outputs"]
+print(" ".join(sorted({v["digest"] for v in o.values()})))' "$shared/dep/.lake/build/lib/lean/D.trace")
   printf 'import D\n/-! This proof only works with the new input. -/\ntheorem m : sharedValue = 2 := rfl\n' > "$shared/first/T/M.lean"
   barrier="$W/race-path.input"
-  FAKE_DROP_ONCE="$drop" FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M \
-    remote_build race-path "$shared/first" T.M &
+  FAKE_DROP_ONCE="$drop" FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M FAKE_INPUT_BARRIER_AFTER=1 \
+    LAKE_USAGE_CUTOFF_TRACE=1 remote_build race-path "$shared/first" -v T.M &
   pid=$!
   trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
   await_marker "$pid" race-path test -f "$barrier.ready"
@@ -366,17 +370,18 @@ PY
   wait "$pid"
   trap - EXIT
   test_cmd_eq 'executed T.M' remote_results race-path executed
-  "$PYTHON" - "$W/race-path.requests" "$drop" <<'PY'
+  match_text 'a module-system file of its closure changed while it compiled' "$W/race-path.out"
+  "$PYTHON" - "$W/race-path.requests" $drop <<'PY'
 import json, sys
 from pathlib import Path
 
-log, drop = Path(sys.argv[1]), sys.argv[2]
+log, drops = Path(sys.argv[1]), set(sys.argv[2:])
 runs = [r['params'] for r in map(json.loads, log.read_text().splitlines())
         if r.get('method') == 'run' and r['params'].get('target') == 'T.M']
 assert len(runs) == 2, len(runs)
-first, again = ([i for i in p['inputs'] if i['rel'].endswith('/D.olean')] for p in runs)
-assert len(first) == 1 and 'path' not in first[0] and first[0]['digest'] == drop, first
-assert len(again) == 1 and 'path' in again[0], again
+first, again = ([i for i in p['inputs'] if '/D.' in '/' + i['rel'].rsplit('/', 1)[-1]] for p in runs)
+assert first and all('path' not in i and i['digest'] in drops for i in first), first
+assert [i['rel'] for i in again] == [i['rel'] for i in first] and all('path' in i for i in again), again
 PY
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
