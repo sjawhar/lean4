@@ -65,9 +65,20 @@ without occurring in any of its terms, namely a specialization the specializatio
 module's), the replacement of a `@[csimp]` theorem, and every declaration the IR interpreter resolves (called from
 `src/library/ir_interpreter.cpp`, possibly on several threads).
 -/
+@[extern "lean_usage_check_late"]
+private def usageCheckLateNative : BaseIO Unit := pure ()
+
+/-- Reports a record made outside the native recorders to the late-read guard (`markUsageSnapshot`): made by another
+thread than the usage writer's after the writer's snapshot, it drops the module's usage record. -/
+@[inline] def usageCheckLate : BaseIO Unit :=
+  if Internal.isStage0 () then pure () else usageCheckLateNative
+
 @[export lean_usage_record_used]
 def recordUsedName (n : Name) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then recordUncounted (fun n => usedByChecksRef.modify (·.insert n)) n
+  if (← usageRecordingRef.get) then
+    -- a name new to the set, recorded after the snapshot by another thread, is a read the record misses
+    unless (← usedByChecksRef.get).contains n do usageCheckLate
+    recordUncounted (fun n => usedByChecksRef.modify (·.insert n)) n
 
 /-- The names recorded as used so far. -/
 def usedNames : BaseIO NameSet :=
@@ -217,6 +228,23 @@ private def foundNamesNative : BaseIO (Array Name) := pure #[]
 private def foundAllNative : BaseIO Bool := pure false
 @[inline] def foundAll : BaseIO Bool :=
   if Internal.isStage0 () then pure false else foundAllNative
+@[extern "lean_usage_mark_snapshot"]
+private def markUsageSnapshotNative (drop : @& Array String) : BaseIO Unit := pure ()
+/--
+The late-read guard (LINUX-2693): called by the usage writer's thread when it starts to take its snapshot of the
+recorded reads, before it reads the used names (`Elab.runFrontend`). From then on, a read that another thread records
+anew (a task the compile started that outlives its commands, say) is one the record does not hold, so the files `drop`,
+the usage record, are removed once written (`usageOutputsWritten`), or at once if they are: without its record Lake
+keeps neither the module nor an importer of it. The writer's own reads after the snapshot, on its thread, do not count.
+-/
+@[inline] def markUsageSnapshot (drop : Array String) : BaseIO Unit :=
+  if Internal.isStage0 () then pure () else markUsageSnapshotNative drop
+@[extern "lean_usage_outputs_written"]
+private def usageOutputsWrittenNative : BaseIO Bool := pure false
+/-- Tells the late-read guard (`markUsageSnapshot`) that the usage record is written; true if a late read came first,
+and the record was removed. -/
+@[inline] def usageOutputsWritten : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else usageOutputsWrittenNative
 @[extern "lean_usage_read_decls"]
 private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
 @[inline] def usageReadDecls : BaseIO (Array (Name × Name)) :=

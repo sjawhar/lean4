@@ -518,6 +518,8 @@ def runFrontend
 
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
+    -- From here a read another thread records drops the usage record (the late-read guard, LINUX-2693).
+    markUsageSnapshot #[usageFileName.toString]
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
     profileitIO "usage data" finalOpts do
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)

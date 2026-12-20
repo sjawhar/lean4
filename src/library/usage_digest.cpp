@@ -14,6 +14,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <memory>
 #include <vector>
 #include <unordered_set>
+#include <string>
+#include <thread>
 #include <sys/stat.h>
 #if defined(LEAN_WINDOWS)
 #include <io.h>
@@ -1241,6 +1243,63 @@ struct cached_names {
 };
 }
 
+/* The late-read guard (LINUX-2693). The usage writer takes its snapshot of the recorded reads (`Lean.markUsageSnapshot`,
+then `ModuleUsage.writeUsage`'s `ReadSnapshot`) on one thread; its own bookkeeping after that, on the same thread, is
+not the compile's. A read that another thread records after the mark (a task the compile started that outlives its
+commands) is a read the record does not hold, so the module's usage record is dropped: at once if the writer has
+written it already, else when it has (`lean_usage_outputs_written`). Without the record Lake keeps neither the module
+nor, through the sealed-reads rule, any importer of it. Only a read new to the process-wide sets counts: one already
+recorded is in the snapshot. */
+namespace {
+static atomic<bool> g_after_snapshot(false);
+static atomic<bool> g_late_read(false);
+static std::thread::id g_snapshot_thread;
+static mutex g_late_mutex;
+static std::vector<std::string> * g_late_drop = new std::vector<std::string>();
+static bool g_outputs_written = false;
+void drop_usage_outputs() {
+    for (auto const & p : *g_late_drop) std::remove(p.c_str());
+    g_late_drop->clear();
+}
+void note_late() {
+    if (!atomic_load_explicit(&g_after_snapshot, memory_order_acquire)) return;
+    if (std::this_thread::get_id() == g_snapshot_thread) return;
+    g_late_read.store(true);
+    lock_guard<mutex> lock(g_late_mutex);
+    if (g_outputs_written) drop_usage_outputs();
+}
+}
+
+/* markUsageSnapshot (drop : @& Array String) : BaseIO Unit: from now on, a read recorded by another thread than this
+one drops the files `drop` (`lean_usage_outputs_written`). */
+extern "C" LEAN_EXPORT obj_res lean_usage_mark_snapshot(b_obj_arg drop) {
+    {
+        lock_guard<mutex> lock(g_late_mutex);
+        g_late_drop->clear();
+        for (size_t i = 0; i < lean_array_size(drop); ++i)
+            g_late_drop->push_back(std::string(string_cstr(lean_array_cptr(drop)[i])));
+    }
+    g_snapshot_thread = std::this_thread::get_id();
+    g_after_snapshot.store(true, memory_order_release);
+    return box(0);
+}
+
+/* usageOutputsWritten : BaseIO Bool: the usage writer has written its files; if a late read came first, drops them now
+and returns true. */
+extern "C" LEAN_EXPORT uint8 lean_usage_outputs_written() {
+    lock_guard<mutex> lock(g_late_mutex);
+    g_outputs_written = true;
+    bool late = g_late_read.load();
+    if (late) drop_usage_outputs();
+    return late;
+}
+
+/* usageCheckLate : BaseIO Unit: a record made outside this file's recorders (`Lean.recordUsedName`). */
+extern "C" LEAN_EXPORT obj_res lean_usage_check_late() {
+    note_late();
+    return box(0);
+}
+
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
 the names it has seen behind a `ptr_cache` of the name objects it saw, so a repeated lookup costs one pointer compare,
 or one probe of a set only that thread touches; a name's first sighting in a thread goes to the process-wide set, which
@@ -1263,12 +1322,12 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) 
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
     if (!get_seen_resolved().insert(n)) return x;
     lock_guard<mutex> lock(g_resolved_mutex);
-    if (g_resolved->insert(n)) lean_mark_mt(n);
+    if (g_resolved->insert(n)) { lean_mark_mt(n); note_late(); }
     return x;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
-    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) g_all_resolved.store(true);
+    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed) && !g_all_resolved.exchange(true)) note_late();
     return x;
 }
 
@@ -1341,7 +1400,7 @@ MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
-    if (all.insert(n)) lean_mark_mt(n);
+    if (all.insert(n)) { lean_mark_mt(n); note_late(); }
 }
 void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
     if (!seen.insert(n)) return;
@@ -1362,7 +1421,7 @@ void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key
     lock_guard<mutex> lock(g_reads_mutex);
     lean_mark_mt(ext);
     lean_mark_mt(key);
-    all.insert(std::move(p));
+    if (all.insert(std::move(p)).second) note_late();
 }
 object * pairs_array(read_pairs const & ps) {
     object * a = lean_alloc_array(ps.size(), ps.size());
@@ -1407,7 +1466,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
     g_entry_extensions->for_each([](object * n) {
-        if (g_states->insert(n)) lean_mark_mt(n);
+        if (g_states->insert(n)) { lean_mark_mt(n); note_late(); }
     });
     return x;
 }
@@ -1424,7 +1483,7 @@ extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
     lean_usage_note_found(n, box(0));
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) g_found_all.store(true);
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed) && !g_found_all.exchange(true)) note_late();
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
@@ -1461,8 +1520,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ex
     // One thread-local bit per extension and kind (1, 2 or 4): the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
-    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind) && g_states->insert(ext))
+    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind) && g_states->insert(ext)) {
         lean_mark_mt(ext);
+        note_late();
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
