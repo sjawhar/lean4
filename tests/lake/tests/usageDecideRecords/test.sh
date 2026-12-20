@@ -52,7 +52,7 @@ step noop T.A:terminal=traceReuse T.B:terminal=traceReuse T.C:terminal=traceReus
 
 # 3. An unused edit of A: A compiles, and B is kept on its own outputs after a decision that read its facts
 seta 1 1
-step unused T.A:terminal=compiled T.B:terminal=kept@trace T.B:attempt=keep@trace T.B:facts.binding=ok \
+step unused T.A:terminal=compiled T.B:terminal=kept@trace T.B:attempt=keep@trace T.B:envelope=trace T.B:facts.binding=ok \
   T.B:facts.usage=ok T.B:facts.modsys=ok T.C:terminal!=compiled
 
 # 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
@@ -60,14 +60,29 @@ seta 2 1
 step used T.A:terminal=compiled T.B:attempt=compile@trace T.B:site.rule=used-constant T.B:site.module=T.A \
   T.B:terminal=compiled
 
+# The envelope check's controls: it fails on B's refused attempt of step 4, and on step 3's keep with its module
+# written as a dotted string
+sed 's/"module":\["T","B"\]/"module":"T.B"/' unused.jsonl > dotted.jsonl
+for c in used:used dotted:dotted; do
+  f=${c%%:*}
+  if python3 ../check.py "$f.jsonl" "$MODS" T.B:envelope=trace > "env-$f.check" 2>&1; then
+    echo "CASE control_envelope_$f: FAIL (the checker accepted it)"; failed+=("control_envelope_$f")
+  else
+    echo "CASE control_envelope_$f: PASS"
+  fi
+done
+
 # 5. A fails to compile: A's compile failed, and B and C, whose import failed, are blocked
 printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
 step broken T.A:terminal=compileFailed T.B:terminal=blocked T.C:terminal=blocked
 
-# 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash, and
-# B and C still have the traces step 4 left
+# 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash. B and
+# C still have the traces step 4 left, for the same inputs: with a writable cache that restores artifacts, Lake takes the
+# cache's entry for that input (`fetchFromCache?`, which replays the current trace) unless the outputs' stamp shows them
+# unchanged (`unchangedOutputs?`), so their outputs come from the trace or the cache's entry, never a compile or a keep
 seta 2 1
-step restored T.A:terminal=inputHashRestore T.B:terminal=traceReuse T.C:terminal=traceReuse
+step restored T.A:terminal=inputHashRestore T.B:terminal='traceReuse|inputHashRestore' \
+  T.C:terminal='traceReuse|inputHashRestore' 
 
 # 7. An unrelated edit of A no tree has seen, and B.ilean replaced behind Lake's back: B's decision keeps it, the keep
 # is rejected (its outputs are not what its trace describes), and the usage index's candidate (step 4's compile of B)

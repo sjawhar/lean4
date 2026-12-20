@@ -6,7 +6,8 @@ each must have exactly one terminal record, with a known result (a module with n
 carry the format version 1 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
 name its module as a component array and have a known kind. Each EXPECT is one of:
 
-  M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry)
+  M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry);
+                                  RESULT may list alternatives, as `traceReuse|inputHashRestore`
   M:terminal!=RESULT              M's terminal result is not RESULT
   M:attempt=DECISION@CANDIDATE    M has an attempt with that decision (`keep`/`compile`) on that candidate kind
   M:noattempt                     M has no attempt record
@@ -16,6 +17,10 @@ name its module as a component array and have a known kind. Each EXPECT is one o
   M:keepRejected=BY               M has a keepRejected record by BY (`keepOutputs`, `sourceChanged`)
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
+  M:envelope=CANDIDATE            M has exactly one line in the merge-queue gate's envelope shape: kind `attempt`,
+                                  `version` 1 as its last key, the module as a component array, a candidate of kind
+                                  CANDIDATE, decision `keep`, and `site` and `reason` null (the gate compiles on zero
+                                  such lines or two)
 
 Prints the failures and exits 1 if any, else prints `records: ok`.
 """
@@ -38,6 +43,7 @@ def main():
     path, modules, expects = sys.argv[1], sys.argv[2].split(","), sys.argv[3:]
     fails = []
     recs = {}
+    raw = {}
     try:
         lines = open(path).read().splitlines()
     except OSError as e:
@@ -65,6 +71,7 @@ def main():
             fails.append(f"line {i + 1}: unknown kind {r.get('kind')}")
             continue
         recs.setdefault(m, []).append(r)
+        raw.setdefault(m, []).append(line)
     for m in modules:
         terms = [r for r in recs.get(m, []) if r["kind"] == "terminal"]
         if len(terms) != 1:
@@ -83,7 +90,7 @@ def main():
         elif rest.startswith("terminal="):
             want = rest.split("=", 1)[1]
             res, _, cand = want.partition("@")
-            ok = term is not None and term.get("result") == res
+            ok = term is not None and term.get("result") in res.split("|")
             if ok and cand:
                 c = term.get("candidate")
                 ok = (c == "trace") if cand == "trace" else (c is not None and c != "trace")
@@ -105,6 +112,16 @@ def main():
         elif rest.startswith("keepRejected="):
             by = rest.split("=", 1)[1]
             ok = any(r["kind"] == "keepRejected" and r.get("by") == by for r in rs)
+        elif rest.startswith("envelope="):
+            cand = rest.split("=", 1)[1]
+            env = [l for l, r in zip(raw.get(m, []), rs)
+                   if r["kind"] == "attempt" and r.get("decision") == "keep" and r.get("site") is None
+                   and r.get("reason") is None and "site" in r and "reason" in r
+                   and isinstance(r.get("module"), list) and (r.get("candidate") or {}).get("kind") == cand
+                   and l.endswith('"version":1}')]
+            ok = len(env) == 1
+            if ok:
+                print(f"envelope of {m}: {env[0][:600]}")
         elif rest == "noVerdict":
             ok = any(r["kind"] == "noVerdict" for r in rs)
         elif rest.startswith("order="):
