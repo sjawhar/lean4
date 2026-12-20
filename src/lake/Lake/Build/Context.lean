@@ -351,6 +351,12 @@ public structure BuildContext extends BuildConfig, Context where
   with no mutex, and a build makes two per counted run.
   -/
   usageCutoffInFlight : IO.Ref Nat
+  /--
+  Of each workspace module whose seal this build looked at (`Lake.Module.sealBreach?`): the sealed module it reaches
+  through `import all` (first map), and the first module of its import closure, itself included, that reaches one,
+  with that sealed module (second map). Headers are fixed for the build, so an entry is final.
+  -/
+  sealMemo : IO.Ref (Lean.PHashMap Lean.Name (Option Lean.Name) × Lean.PHashMap Lean.Name (Option (Lean.Name × Lean.Name)))
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

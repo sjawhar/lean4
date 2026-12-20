@@ -274,6 +274,15 @@ readers, which `import all` this file, may call it: the module-data and extensio
 @[implemented_by SealedData.getUnsafe]
 opaque SealedData.get [Inhabited α] (s : SealedData α) : α
 
+/--
+The toolchain modules whose private part reads `SealedData` without a record. A workspace module that reaches one of
+them through `import all` (directly, or through workspace modules that `import all` one another) can read imported data
+past the recording readers, and so can the code it exposes; Lake never keeps a module whose import closure holds such a
+module (`Lake.Module.sealBreach?`). The census (`tests/elab/sealedDataCensus.lean`) checks that every private
+declaration that unseals lies in one of them, and that every public declaration that calls one is a recording reader.
+-/
+public def sealedDataModules : Array Name := #[`Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage]
+
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in
 /--

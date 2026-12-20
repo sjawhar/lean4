@@ -120,6 +120,12 @@ public structure ModulePreSetup where
   plugins : Array Dynlib
   dynlibs : Array Dynlib
   leanOptions : LeanOptions
+  /--
+  With the usage cutoff on, the first module of the module's import closure, itself included, that reaches a sealed
+  toolchain module through `import all`, with that sealed module (`Lake.Module.sealBreach?`). The cutoff never keeps a
+  module that has one.
+  -/
+  sealBreach? : Option (Lean.Name × Lean.Name) := none
 
 /--
 The computed dynamic configuration of a module.

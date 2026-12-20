@@ -26,6 +26,7 @@ import Init.Omega
 import Init.Data.String.Legacy
 import Std.Sync.Mutex
 import Init.Data.String.Search
+import Lean.ConstTrie
 import Init.Data.Iterators.Consumers
 import Lake.Util.Sha256
 
@@ -1029,6 +1030,50 @@ def ModulePreSetup.localHashWithCutoff (self : ModulePreSetup) (enabled : Bool) 
   let inputs := self.localTrace.inputs.pop.push (usageCutoffTrace enabled)
   (inputs.foldl (·.mix ·) (BuildTrace.nil "local") : BuildTrace).hash
 
+/--
+The sealed toolchain module (`Lean.sealedDataModules`) that workspace module `mod` reaches through `import all` alone:
+its header `import all`s one, or `import all`s a workspace module that reaches one. Such a module's private part can read
+imported data past the seal without a record, and so can the code it exposes to its importers. Computed from Lake's
+headers, not from what an importer's compile loads: code inlined from a module it never loads runs all the same.
+-/
+partial def Module.unsealedBy? (mod : Module) : FetchM (Option Name) := do
+  let memo := (← getBuildContext).sealMemo
+  if let some r := (← memo.get).1.find? mod.name then return r
+  let input ← (← mod.input.fetch).await
+  let mut r := none
+  for imp in input.imports do
+    unless imp.importAll do continue
+    if Lean.sealedDataModules.contains imp.module then
+      r := some imp.module
+      break
+    if let some m := imp.module? then
+      if let some s ← m.unsealedBy? then
+        r := some s
+        break
+  memo.modify fun (u, b) => (u.insert mod.name r, b)
+  return r
+
+/--
+The first module of `mod`'s import closure, `mod` itself included, that reaches a sealed module through `import all`
+(`Module.unsealedBy?`), with that sealed module. The closure is every workspace module reached by any import (plain,
+`public`, `meta`, `import all`), since code of a module reached only privately can still run inlined in an importer.
+The usage cutoff never keeps a module that has one (`Module.usageVerdictCore`): code of the closure can read imported
+data that no usage record of the module covers.
+-/
+partial def Module.sealBreach? (mod : Module) : FetchM (Option (Name × Name)) := do
+  let memo := (← getBuildContext).sealMemo
+  if let some r := (← memo.get).2.find? mod.name then return r
+  let mut r := (← mod.unsealedBy?).map (mod.name, ·)
+  if r.isNone then
+    let input ← (← mod.input.fetch).await
+    for imp in input.imports do
+      if let some m := imp.module? then
+        if let some b ← m.sealBreach? then
+          r := some b
+          break
+  memo.modify fun (u, b) => (u, b.insert mod.name r)
+  return r
+
 /-- The job of the module's imports whose shared libraries it loads (`Module.fetchLibJobs`): its transitive imports
 when it precompiles its imports, else its precompiled imports. -/
 def Module.fetchPrecompileImports (mod : Module) : FetchM (Job (Array Module)) :=
@@ -1090,6 +1135,8 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   itself is precompiled, but they are currently kept to preserve the "bad import" errors.
   -/
   let precompileImports ← (← mod.fetchPrecompileImports).await
+  -- The seal walk reads only headers (the closure's `input` jobs), so it runs before the jobs bound below
+  let sealBreach? ← if ← usageCutoffEnabled then mod.sealBreach? else pure none
   let libJobs ← mod.fetchLibJobs precompileImports
   let collect (group : String × Array (Job Dynlib)) := Job.collectArray group.2 group.1
   let impLibsJob := collect libJobs.importLibs
@@ -1145,7 +1192,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions
+      dynlibs, plugins, leanOptions, sealBreach?
     }
 where
   traceOptions (opts : LeanOptions) (caption := "opts") : BuildTrace :=

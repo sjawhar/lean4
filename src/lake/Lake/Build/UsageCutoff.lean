@@ -2167,6 +2167,10 @@ The records are `files`: by default the module's own, in its build directory; th
 def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
     JobM UsageVerdict := countedInFlight do
+  -- Code of the closure can read imported data past the seal, which no usage record covers (`Module.sealBreach?`)
+  if let some (m, s) := presetup.sealBreach? then
+    return .compile
+      s!"{m}, of its closure, can read imported data past the seal ({m} reaches {s} through `import all`)"
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
     | return .compile "it has no usage key"
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
