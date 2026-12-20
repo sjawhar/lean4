@@ -5,8 +5,9 @@ source ../common.sh
 # files of workspace `a`; `X` imports `K`, a `module` file of the shared dependency `dep`, so `X`'s closure is checked
 # row by row and `P`'s is composed from `X`'s recorded closure. `X` records no closure edge to `K`, a `module` file.
 # While `a`'s build holds after deciding `X` (in `Hold`, whose closure has no `K`, so its own key is unaffected),
-# workspace `b` rebuilds `K` with a new instance (a cross-module table entry, no new code), so `K` has a valid new key,
-# and `X`'s recorded closure still has `K`'s old tables. `P`, stale for an edit to `Slow` it does not read, must not be
+# workspace `b` rebuilds `K` with an instance attribute on `l`, a declaration of `L`: an entry of a cross-module table
+# for another module's name (`Lean.ModuleUsage.digestedCrossTables`), no new code, so `K`'s table digest changes, `K`
+# has a valid new key, and `X`'s recorded closure still has `K`'s old tables. `P`, stale for an edit to `Slow` it does not read, must not be
 # kept on `X`'s stale closure: its own row of `K` pins `K`'s tables.
 ./clean.sh
 mkdir work
@@ -18,10 +19,9 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 export LAKE_USAGE_CUTOFF_TRACE=1
 
 mkdir -p dep a/T b
-printf 'name = "shared"\n[[lean_lib]]\nname = "K"\n' > dep/lakefile.toml
-write_k() {
-  printf 'module\npublic class C where\n  c : Nat\npublic def k : C := ⟨1⟩\n%b' "$1" > dep/K.lean
-}
+printf 'name = "shared"\n[[lean_lib]]\nname = "K"\n[[lean_lib]]\nname = "L"\n' > dep/lakefile.toml
+printf 'module\npublic class C where\n  c : Nat\npublic def l : C := ⟨2⟩\n' > dep/L.lean
+write_k() { printf 'module\npublic import L\n%b' "$1" > dep/K.lean; }
 write_k ''
 for ws in a b; do
   printf 'name = "%s"\n[[require]]\nname = "shared"\npath = "../dep"\n' $ws > $ws/lakefile.toml
@@ -60,7 +60,7 @@ for _ in $(seq 600); do
   sleep 0.1
 done
 test_exp -f ready
-write_k 'attribute [instance] k\n'
+write_k 'attribute [instance] l\n'
 (cd b && test_run build K)
 touch release
 wait $pid && rc=0 || rc=$?
