@@ -14,6 +14,7 @@ public import Init.System.IO
 public import Lake.Config.Glob
 public import Lake.Util.OrdHashSet
 public import Std.Data.TreeSet.Basic
+public import Init.Data.Array.QSort
 import Lean.Data.Json.Printer
 
 /-! # The rules of a module's setup (`Lake.UsagePlan`)
@@ -42,6 +43,21 @@ configuration.
 @[inline] public def isBuildable (roots : Array Name) (globs : Array Glob) (mod : Name) : Bool :=
   globs.any (fun glob => glob.matches mod) ||
   roots.any (fun root => root.isPrefixOf mod && globs.any (·.matches root))
+
+/--
+The modules of a library, as its globs give them (`LeanLib.getModuleArray`): glob by glob, a glob's module itself
+(`.one`, `.andSubmodules`), then its submodules in name order. `submodulesOf n` gives the submodules found under `n`'s
+directory, in any order: the build lists the files, a planner its source manifest. The order is by name, never the
+order in which a directory lists its entries, so that it is the same on every machine.
+-/
+@[inline] public def libraryModules [Monad m] (globs : Array Glob) (submodulesOf : Name → m (Array Name)) :
+    m (Array Name) :=
+  let sorted (ns : Array Name) := ns.qsort fun a b => Name.cmp a b == .lt
+  globs.foldlM (init := #[]) fun out glob => do
+    match glob with
+    | .one n => return out.push n
+    | .submodules n => return out ++ sorted (← submodulesOf n)
+    | .andSubmodules n => return out.push n ++ sorted (← submodulesOf n)
 
 /--
 The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last

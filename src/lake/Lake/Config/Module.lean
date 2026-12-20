@@ -70,12 +70,16 @@ public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
       else
         none
 
-/-- Get an `Array` of the library's modules (as specified by its globs). -/
-public def LeanLib.getModuleArray (self : LeanLib) : IO (Array Module) :=
-  (·.2) <$> StateT.run (s := #[]) do
-    self.config.globs.forM fun glob => do
-      glob.forEachModuleIn self.srcDir fun mod => do
-        modify (·.push {lib := self, name := mod})
+/--
+Get an `Array` of the library's modules (as specified by its globs), each glob's submodules in name order
+(`UsagePlan.libraryModules`), not in the order the directory lists them.
+-/
+public def LeanLib.getModuleArray (self : LeanLib) : IO (Array Module) := do
+  let names ← UsagePlan.libraryModules self.config.globs fun n =>
+    (·.2) <$> StateT.run (s := #[]) do
+      Lean.forEachModuleInDir (Lean.modToFilePath self.srcDir n "") fun mod =>
+        modify (m := StateT (Array Name) IO) (·.push (n ++ mod))
+  return names.map ({lib := self, name := ·})
 
 /-- The library's buildable root modules. -/
 public def LeanLib.rootModules (self : LeanLib) : Array Module :=
