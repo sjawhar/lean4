@@ -116,12 +116,13 @@ for c in $mods; do
     echo "== $c: the oracle fails in the split build only"; cat "$out.oracle.diff"; failed=1
   fi
   oracleChecked=$((oracleChecked + $(sed -n 's/^checked //p' "$out.split.oracle")))
-  # Completeness, past a declaration's first checker failure: a constant that the exported code names
-  # and the split view does not know, where the unsplit view knows it
-  if comm -23 <(grep '^unresolved ' "$out.split.oracle" | sort) <(grep '^unresolved ' "$out.unsplit.oracle" | sort) |
-      grep . > "$out.unresolved.diff"; then
-    echo "== $c: the split view lacks constants that the exported code names"; cat "$out.unresolved.diff"; failed=1
-  fi
+  # Completeness must hold in both views, even for declarations with shared checker failures.
+  for v in split unsplit; do
+    if grep '^unresolved ' "$out.$v.oracle" > "$out.$v.unresolved"; then
+      echo "== $c: the $v view lacks constants that the exported code names"
+      cat "$out.$v.unresolved"; failed=1
+    fi
+  done
   oracleNamed=$((oracleNamed + $(sed -n 's/^named //p' "$out.split.oracle")))
   # Upper bound: every private constant of the `.ir.sig` is one that the unsplit `.olean` exports, of the
   # same kind and type (the `.ir.sig` may hold fewer)
@@ -180,34 +181,44 @@ grep -q '^fail [a-z]* pickD: ' work/planted.oracle ||
 helperOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.split.oracle
 grep -q '^checked [1-9]' "$helperOracle" && ! grep -q '^fail [a-z]* pickD: ' "$helperOracle" ||
   fail "control: the oracle did not check Dep.Helper's unplanted exported code, or failed pickD there"
-# - completeness past the first checker failure: a copy whose `.ir.sig` lacks the private inductive
-#   type `Two`, which exported code names in types only, among them those of a declaration whose check
-#   fails the same way in both builds before any use of it, must leave the constant unresolved
+# - completeness past the first checker failure: inject the same exported declaration into both
+#   views. Its first let has a deliberate type error; only the later expression names OracleLateT.
+#   Dropping that private constant must leave the first failure identical but fail completeness.
+helperLib=work/split/split_module_pkgs/dep/.lake/build/lib/lean/Dep/Helper
+lateLib=split_module_pkgs/dep/.lake/build/lib/lean
+for v in split unsplit dropped; do
+  mkdir -p "work/late/$v/$lateLib"
+  cp -r "work/${v/dropped/split}/$lateLib/Dep" "work/late/$v/$lateLib/Dep"
+done
+{
+  echo "plant-late $helperLib work/late/split/$lateLib/Dep/Helper"
+  echo "plant-late work/unsplit/$lateLib/Dep/Helper work/late/unsplit/$lateLib/Dep/Helper"
+  echo "plant-drop work/late/split/$lateLib/Dep/Helper _private.Dep.Helper.0.OracleLateT work/late/dropped/$lateLib/Dep/Helper"
+  for v in split unsplit dropped; do
+    echo "oracle work/late/$v/$lateLib/Dep/Helper work/late.$v.oracle"
+  done
+} > work/late-jobs
+lean --run IrDump.lean work/late-jobs || fail "IrDump failed on the shared-failure control"
+line=$(grep '^fail base oracleLateFailure: ' work/late.split.oracle)
+[ -n "$line" ] && grep -qxF "$line" work/late.unsplit.oracle &&
+  grep -qxF "$line" work/late.dropped.oracle ||
+  fail "control: the shared first checker failure changed after dropping the later dependency"
+! grep -q '^unresolved ' work/late.split.oracle && ! grep -q '^unresolved ' work/late.unsplit.oracle ||
+  fail "control: an uncorrupted shared-failure view has an unresolved constant"
+grep -qx 'unresolved base oracleLateFailure _private.Dep.Helper.0.OracleLateT' work/late.dropped.oracle ||
+  fail "control: completeness missed the dependency after the shared first checker failure"
+echo "== shared-failure control, unchanged first error: $line"
+grep '^unresolved ' work/late.dropped.oracle | sed 's|^|== shared-failure control, rejected: |'
+# The jump control removes Two from a separate copy.
 plant2Lib=work/planted2/split_module_pkgs/dep/.lake/build/lib
 mkdir -p "$plant2Lib"
 cp -r work/split/split_module_pkgs/dep/.lake/build/lib/lean "$plant2Lib/lean"
-helperLib=work/split/split_module_pkgs/dep/.lake/build/lib/lean/Dep/Helper
 {
   echo "plant-drop $helperLib _private.Dep.Helper.0.Two $plant2Lib/lean/Dep/Helper"
-  echo "oracle $plant2Lib/lean/Dep/Helper work/planted2.oracle"
   echo "synth-jump $helperLib work/synth.split"
   echo "synth-jump $plant2Lib/lean/Dep/Helper work/synth.planted2"
 } > work/plant2-jobs
-lean --run IrDump.lean work/plant2-jobs || fail "IrDump failed on the planted completeness controls"
-grep -E '^unresolved [a-z]+ [^ ]+ _private\.Dep\.Helper\.0\.Two$' work/planted2.oracle |
-  sed 's|^|== planted completeness control: |' || true
-helperUnsplitOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.unsplit.oracle
-hidden=0
-while read -r _ phase decl _; do
-  # the checker failure of this declaration, the same in the planted copy and the unsplit build
-  line=$(grep -F -- "fail $phase $decl: " work/planted2.oracle || true)
-  if [ -n "$line" ] && grep -qxF "$line" "$helperUnsplitOracle"; then
-    echo "== planted completeness control: $decl fails the checker the same way in both builds: $line"
-    hidden=1
-  fi
-done < <(grep -E '^unresolved [a-z]+ [^ ]+ _private\.Dep\.Helper\.0\.Two$' work/planted2.oracle)
-[ "$hidden" -eq 1 ] ||
-  fail "control: no declaration that fails the checker the same way in both builds leaves Two unresolved in the planted copy"
+lean --run IrDump.lean work/plant2-jobs || fail "IrDump failed on the jump control"
 # - a jump's type argument: a synthetic declaration that names `Two` only there passes both checks in
 #   the split view and fails both where `Two` is dropped
 sed 's|^|== synthetic jump, split view: |' work/synth.split

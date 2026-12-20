@@ -391,6 +391,46 @@ unsafe def synthJumpCheck (pfx out : String) : IO Bool := do
       h.putStrLn s!"unresolved {n}"
   return true
 
+/-- A declaration with an early type error and a private constant mentioned only after that error. -/
+def synthLateFailure (privT : Name) : LCNF.CompilerM (LCNF.Decl .pure) := do
+  let nat := mkConst ``Nat
+  let n : LCNF.Param .pure ← LCNF.mkParam `n nat false
+  let bad ← LCNF.mkLetDecl `bad (mkConst ``String) (.fvar n.fvarId #[])
+  return {
+    name := `oracleLateFailure, levelParams := [], type := .forallE `n nat nat .default, params := #[n]
+    value := .code (.let bad (.unreach (mkConst privT)))
+    inlineAttr? := none }
+
+/--
+Adds the same synthetic exported LCNF declaration to a split or unsplit view, with an early checker
+failure and a fresh private type used only by its later expression. For an unsplit module, its
+exported `.olean` supplies the compiler entries that its placeholder `.ir.sig` does not hold.
+-/
+unsafe def plantLateFailure (pfx dst : String) : IO Bool := do
+  let (modName, env) ← importForLeanIR pfx
+  let privT := mkPrivateNameCore modName `OracleLateT
+  let d ← Core.CoreM.toIO' (LCNF.CompilerM.run (synthLateFailure privT))
+    { fileName := "", fileMap := default } { env }
+  let data ← readModuleDataParts #[pfx ++ ".ir.sig", pfx ++ ".ir"]
+  let some (sig, _) := data[0]? | return false
+  let some (ir, _) := data[1]? | return false
+  let sig ← if sig.isModule then pure sig else do
+    let olean ← readModuleDataParts #[pfx ++ ".olean"]
+    let some (part, _) := olean[0]? | throw <| .userError s!"missing {pfx}.olean"
+    pure part
+  let c : ConstantInfo := .axiomInfo {
+    name := privT, levelParams := [], type := .sort 1, isUnsafe := false }
+  let (entries, found) := sig.entries.foldl (init := (#[], false)) fun (entries, found) (ext, es) =>
+    if ext == LCNF.baseExt.name then
+      (entries.push (ext, es.push (unsafeCast d)), true)
+    else (entries.push (ext, es), found)
+  let entries := if found then entries else entries.push (LCNF.baseExt.name, #[unsafeCast d])
+  let sig := { sig with entries
+    constNames := sig.constNames.push privT, constants := sig.constants.push c
+    extraConstNames := sig.extraConstNames.push d.name }
+  saveModuleDataParts (modName ++ `ir) #[(dst ++ ".ir.sig", sig), (dst ++ ".ir", ir)]
+  return true
+
 /-- The kind of a kernel constant. -/
 def kindOf : ConstantInfo → String
   | .axiomInfo .. => "axiom" | .defnInfo .. => "def" | .thmInfo .. => "theorem"
@@ -434,6 +474,7 @@ unsafe def mainUnsafe (args : List String) : IO UInt32 := do
   for line in (← IO.FS.lines jobs) do
     let done ← match line.splitOn " " with
       | ["plant-drop", pfx, name, dst] => plantDrop pfx name dst
+      | ["plant-late", pfx, dst] => plantLateFailure pfx dst
       | ["oracle", pfx, out] => oracle pfx out
       | ["synth-jump", pfx, out] => synthJumpCheck pfx out
       | ["sig-consts", pfx, out] => privateConsts #[pfx ++ ".ir.sig"] 0 out
