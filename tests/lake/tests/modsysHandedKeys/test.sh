@@ -20,6 +20,8 @@
 #   misnamed   (path only) the negative control: `plain`, but the reader looks for an entry T.Missing; its compile
 #              must fail with the reader's message, so the run is INVALID
 #   trans      (api only) `module`, `import T.Mid`; T.Mid imports T.Dep privately, N evaluates T.mid = T.f + 100
+#   transdirect (api only) the same import, but N evaluates T.f by name: the IR of T.Dep, which the setup does not
+#              hand, as the loader reads it from the search path at the `.server` level
 #   leanir     `compiler.postponeCompile`: L.B `import all`s L.M, which imports L.N privately; L.B calls L.N's
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
 #              value is the SHA-256 of L.B's `.c`, which `leanir` writes from the signatures it loads.
@@ -37,7 +39,7 @@
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
 # the reader's message, and every KEYS-PARTS line OK; it fails on an empty case set.
-: "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans leanir}"
+: "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
 unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
@@ -127,7 +129,7 @@ mk() {
     meta) header='module\nimport Lean\nmeta import Lean\nmeta import T.Dep\n' ;;
     all) header='module\nimport Lean\nmeta import Lean\nimport all T.Dep\n' ;;
     nonmodule) header='import Lean\nimport T.Dep\n' ;;
-    trans) header='module\nimport Lean\nmeta import Lean\nimport T.Mid\n' ;;
+    trans|transdirect) header='module\nimport Lean\nmeta import Lean\nimport T.Mid\n' ;;
   esac
   # the negative control `misnamed` looks for an entry the setup does not hand: its reader must fail the compile
   local entry=T.Dep
@@ -147,7 +149,7 @@ mk() {
 edits_of() {
   case "$1" in
     leanir) echo sig ;;
-    api-trans) echo ir ;;
+    api-trans|api-transdirect) echo ir ;;
     path-misnamed) echo server ;;
     *) echo server ir keyed ;;
   esac
