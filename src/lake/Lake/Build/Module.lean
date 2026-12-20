@@ -1079,7 +1079,10 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
 public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
-/-- The setup of a build's compile of `mod`: `lean`'s (`hand := .build`) or `leanir`'s (`.leanir`). -/
+/--
+The setup of a compile of `mod`: a build's `lean` (`hand := .build`) or `leanir` (`.leanir`), or `lake lean`'s, which
+keeps no output (`.server`).
+-/
 def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : ImportArtsFor := .build) :
     FetchM ModuleSetup := do
   -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
@@ -1095,12 +1098,14 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : ImportArtsF
     importArts
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
-    -- A `module` file's import level, which its trace and `importArts` assume (`ImportArtsFor.build`): with
+    -- A build's `module` file imports at the level its trace and `importArts` assume (`ImportArtsFor.build`): with
     -- `Elab.inServer`, it would import at `.server` (`Lean.Elab.processHeaderCore`), where the loader reads the
     -- `.olean.server` and IR of every import and looks up on the search path each module that `importArts` lacks. A
-    -- setup's options override `lean`'s `-D` options. Other files import at `.private` with any options.
+    -- setup's options override `lean`'s `-D` options. Other files import at `.private` with any options, and a compile
+    -- that keeps no output (`.server`) may import at any level.
     options :=
-      if presetup.isModule then ⟨presetup.leanOptions.values.insert `Elab.inServer (.ofBool false)⟩
+      if presetup.isModule && hand != .server then
+        ⟨presetup.leanOptions.values.insert `Elab.inServer (.ofBool false)⟩
       else presetup.leanOptions
   }
 
@@ -4417,9 +4422,9 @@ public def prepareLeanCommand
     | error s!"file not found: {leanFile}"
   if let some mod ← findModuleBySrc? path then
     logVerbose s!"file identified as module: {mod.name}"
-    let setupJob ← mod.setup.fetch
-    setupJob.mapM (sync := true) fun setup => do
-      mkSpawnArgs path setup mod.leanArgs
+    -- It keeps no output, so it takes every part of each import, as the server does (`ImportArtsFor.server`)
+    (← mod.presetup.fetch).mapM fun presetup => do
+      mkSpawnArgs path (← mkModuleSetup mod presetup .server) mod.leanArgs
   else
     let header ← Lean.parseImports' (← IO.FS.readFile path) leanFile.toString
     let setupJob ← setupExternalModule leanFile.toString header (← getLeanOptions)
