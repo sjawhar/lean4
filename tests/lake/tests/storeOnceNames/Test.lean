@@ -16,6 +16,9 @@ links, the jobs and snapshots with their makers, and the fallback's kept owner k
 the closed walk that a table feeds and the expected name come from these facts and the naming rules,
 never from the store's readers or `joinStack`'s list. A table whose walk, erasure or expected name
 disagrees with its own facts is a table defect, not a naming fault.
+
+Each control applies a wrong naming rule to one table, and the test's verdict must reject its name
+there for exactly the rules that the control lists.
 -/
 
 open Lake.ReservationTable
@@ -306,19 +309,26 @@ def defects (c : Case) : List String := Id.run do
   unless broken.isEmpty do out := out ++ [s!"the expected name breaks {broken}"]
   return out
 
+/-- `none` when `name` is the table's expected name, else why the test fails it. -/
+def verdict (c : Case) (name : List Nat) : Option (List String) :=
+  if name == c.expected then none
+  else
+    let broken := c.breaks name
+    some (if broken.isEmpty then ["another cycle than the erasure of the walk"] else broken)
+
 def run (c : Case) : IO Bool := do
   let defects := c.defects
   unless defects.isEmpty do
     IO.println s!"table defect {c.name}: {defects}"
     return false
   let name := c.named
-  if name == c.expected then
+  match c.verdict name with
+  | none =>
     IO.println s!"ok {c.name}: {name}"
     return true
-  let broken := c.breaks name
-  let why := if broken.isEmpty then ["another cycle than the erasure of the walk"] else broken
-  IO.println s!"FAIL {c.name}: named {name}, expected {c.expected}; breaks {why}"
-  return false
+  | some why =>
+    IO.println s!"FAIL {c.name}: named {name}, expected {c.expected}; breaks {why}"
+    return false
 
 end Case
 
@@ -424,10 +434,61 @@ def tables : List Case := [
     finished := [1, 2], fallback := true, edges := [(0, 4), (4, 3)], path := [0, 4], checked? := some 2,
     closing := 3, walk := [0, 4, 3, 1, 0], expected := [0, 4, 3, 1, 0] }]
 
+/-- A wrong naming rule: on table `table` it names `named`, which breaks exactly the rules `breaks`. -/
+structure Control where
+  name : String
+  table : String
+  naming : Case → List Nat
+  named : List Nat
+  breaks : List String
+
+/-- The join's stack list: the reserved key, then the live holder keys, then the caller's stack. -/
+def stackList (c : Case) : List Nat :=
+  (c.reserved :: (c.holds.map (·.holderKey) ++ c.callers).filter c.liveKey).eraseDups
+
+/-- Closes the found path inward along the join's stack list, as if its holder keys were stack keys. -/
+def stackListOrder (c : Case) : List Nat :=
+  let list := stackList c
+  match list.findIdx? (· == c.closing) with
+  | some i => c.path ++ (list.take (i + 1)).reverse
+  | none => []
+
+/-- Keeps each key of the walk at its first visit and closes the rest at its first key. -/
+def firstVisits (c : Case) : List Nat := let keys := c.walk.eraseDups; keys ++ keys.take 1
+
+/-- Erases the walk from its first key, the reserved key, not from the checked element's source. -/
+def cutFromReserved (c : Case) : List Nat := ((loopErased c.walk).map (·.1)).getD []
+
+def controls : List Control := [
+  { name := "holder-order", table := "held-joining-key", naming := stackListOrder, named := [0, 2, 1, 0],
+    breaks := ["valid steps", "a link"] },
+  { name := "drop-repeats", table := "repeat-one", naming := firstVisits, named := [3, 2, 1, 0, 3],
+    breaks := ["valid steps", "a link"] },
+  { name := "loop-cut", table := "repeat-one", naming := cutFromReserved, named := [3, 2, 3],
+    breaks := ["through the checked element"] }]
+
+def Control.run (ctl : Control) : IO Bool := do
+  match tables.find? (·.name == ctl.table) with
+  | none =>
+    IO.println s!"control {ctl.name}: no table {ctl.table}"
+    return false
+  | some c =>
+    let name := ctl.naming c
+    let why := c.verdict name
+    if name == ctl.named && why == some ctl.breaks then
+      IO.println s!"control {ctl.name} on {c.name}: EXPECTED FAILURE: named {name}, expected {c.expected}; breaks {ctl.breaks}"
+      return true
+    IO.println s!"control {ctl.name} on {c.name} did not fail as required: named {name}, verdict {why}; required {ctl.named}, breaking {ctl.breaks}"
+    return false
+
 -- A module's private `main` is not the program's entry point.
 public def main : IO UInt32 := do
   let mut failed := 0
   for c in tables do
     unless (← c.run) do failed := failed + 1
   IO.println s!"{tables.length} tables, {failed} failed"
-  return if failed == 0 then 0 else 1
+  let mut missed := 0
+  for ctl in controls do
+    unless (← ctl.run) do missed := missed + 1
+  IO.println s!"{controls.length} controls, {missed} did not fail"
+  return if failed == 0 && missed == 0 then 0 else 1
