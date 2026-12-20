@@ -1,9 +1,10 @@
 /-
 A module whose compile waits for twice `LAKE_TEST_CLAIM_SLEEP` milliseconds (see `Claim.Slow`: the
-setting is a file of the tree).
+setting is a file under /tmp).
 -/
 #eval show IO Unit from do
-  let setting : System.FilePath := ".claim-test/LAKE_TEST_CLAIM_SLEEP"
+  let tree := (← IO.currentDir).toString.map fun c => if c == '/' then '%' else c
+  let setting := System.FilePath.mk "/tmp/lake-test-claim-settings" / tree / "LAKE_TEST_CLAIM_SLEEP"
   if ← setting.pathExists then
     IO.sleep (2 * (← IO.FS.readFile setting).toNat?.getD 0).toUInt32
 

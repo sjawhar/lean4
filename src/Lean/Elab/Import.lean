@@ -11,6 +11,7 @@ meta import Lean.Parser.Module
 import Lean.Compiler.ModPkgExt
 public import Lean.DeprecatedModule
 import Init.Data.String.Modify
+import Lean.Util.Path
 
 public section
 
@@ -155,7 +156,10 @@ def processHeaderCore
   else
     .private
   let (env, messages) ← try
-    let env ←
+    -- The header's own import of its modules is not a read of compile-time code: the read record (`lean --reads`,
+    -- `Lean.ReadRecord`) leaves it out, so that a compile-time read of an imported module's files (e.g.,
+    -- `readModuleData` of its `.olean`) is the only read of them it holds
+    let env ← SearchPath.withoutReadRecord <|
       importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
         imports opts trustLevel plugins arts
     pure (env, messages)

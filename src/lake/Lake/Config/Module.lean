@@ -133,6 +133,13 @@ The path of the module's `.resolved` record (`Lake.UsagePack`): the file Lean wr
 @[inline] public def usepackFile (self : Module) : FilePath :=
   self.leanLibPath "usepack"
 
+/--
+The module's read record (`Lake.ModuleReads`): the files its last compile read outside the inputs Lake handed it, with
+their fingerprints. Absent when that compile read none.
+-/
+@[inline] public def readsFile (self : Module) : FilePath :=
+  self.leanLibPath "reads.json"
+
 @[inline] public def oleanServerFile (self : Module) : FilePath :=
   self.leanLibPath "olean.server"
 

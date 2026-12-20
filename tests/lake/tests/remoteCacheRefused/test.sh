@@ -63,16 +63,19 @@ roots = [$(IFS=,; echo "${many_roots[*]}")]
 name = "Late"
 EOF
 # A chain of 40 modules, each of which imports the one before it, sleeps half a second while it
-# compiles (a compile took about 0.75 s in the build pool), and appends its name to `compiles` in the
-# package's directory when it compiles, if that file exists
+# compiles (a compile took about 0.75 s in the build pool), and appends its name to `$COMPILES` when
+# it compiles, if that file exists. The file is under /tmp, which no compile's read record holds, so
+# that it is not an input of the modules that check it.
+COMPILES=$(mktemp -u /tmp/lake-remoteCacheRefused-compiles-XXXXXX)
+trap 'kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -f "$COMPILES"' EXIT
 mkdir -p Long
 long_roots=()
 for i in $(seq 1 40); do
   {
     if [ "$i" -gt 1 ]; then echo "import Long.L$((i - 1))"; fi
     echo '#eval show IO Unit from do'
-    echo '  if ← System.FilePath.pathExists "compiles" then'
-    echo "    IO.FS.withFile \"compiles\" .append (·.putStrLn \"Long.L$i\")"
+    echo "  if ← System.FilePath.pathExists \"$COMPILES\" then"
+    echo "    IO.FS.withFile \"$COMPILES\" .append (·.putStrLn \"Long.L$i\")"
     echo '  IO.sleep 500'
     echo "def l$i := $i"
   } > "Long/L$i.lean"
@@ -148,12 +151,12 @@ test_cmd cp -r .lake/build seed-build
   --build seed-build
 
 # Builds `$1` with the seeded `ok` service and the reads `$REFUSE` names refused, at verbose level;
-# each module of `Long` that compiles appends its name to `$WORK_DIR/compiles`
+# each module of `Long` that compiles appends its name to `$COMPILES`
 seeded_build() {
   fresh
   : > "$SERVER_LOG"
-  rm -f "$REFUSE_LOG" "$WORK_DIR/compiles"
-  touch "$WORK_DIR/compiles"
+  rm -f "$REFUSE_LOG" "$COMPILES"
+  touch "$COMPILES"
   CURL="$REFUSE_CURL" LAKE_REMOTE_CACHE=ok lake_out -v build "$1"
   test_cmd cp produced.out "$WORK_DIR/build.out"
   echo "curl runs:"
@@ -239,8 +242,8 @@ case_outage_recovers() {
   # and then sleeps half a second, so the read of the 8th, which is refused, goes at least 3.5 s after
   # that of the first however fast or loaded the machine is, and the reads stop.
   local compiled
-  REFUSE="until:$WORK_DIR/compiles:8" seeded_build Long.L40
-  compiled="$(count '^Long\.' "$WORK_DIR/compiles")"
+  REFUSE="until:$COMPILES:8" seeded_build Long.L40
+  compiled="$(count '^Long\.' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 8 of the outage; then, at most two a second, those of the up to 2 s until the next probe may
   # go and of the time that probe takes; and two more for the edges
@@ -294,7 +297,7 @@ case_silent_outage_recovers() {
   # later, gets an answer, and the rest of the chain restores.
   local compiled
   REFUSE="until:$REFUSE_LOG:6" REFUSE_SILENT=1 seeded_build Long.L40
-  compiled="$(count '^Long\.' "$WORK_DIR/compiles")"
+  compiled="$(count '^Long\.' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 3 that waited, one probe interval, at most two modules a second, and two more for the edges
   test_exp "$compiled" -le 9
