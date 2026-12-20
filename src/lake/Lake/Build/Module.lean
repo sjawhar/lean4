@@ -2623,18 +2623,18 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
 
 
 /--
-Packs the usage-cutoff records of the module's compile into its `.usepack` (`Lake.UsagePack`): the `.usage` and the
-`.resolved` that Lean just wrote beside the `.olean`, and `usekey?`, the `.usekey` that `Module.writeUsekey` made of
+Packs the usage-cutoff records of a compile into a `.usepack` (`Lake.UsagePack`) at `pack`: the `.usage` and the
+`.resolved` that Lean wrote at `usage` and `resolved`, and `usekey?`, the `.usekey` that `Module.writeUsekey` made of
 them (none if it made none). Then removes the two files Lean wrote, so that the module keeps one file of records. Writes
 nothing if there is no record at all.
 -/
-def Module.packUsageRecords (mod : Module) (usekey? : Option ByteArray) : IO Unit := do
-  let usage? ← readIfExists mod.usageFile
-  let resolved? ← readIfExists mod.resolvedFile
+def packUsageRecords (usekey? : Option ByteArray) (usage resolved pack : FilePath) : IO Unit := do
+  let usage? ← readIfExists usage
+  let resolved? ← readIfExists resolved
   if usekey?.isNone && usage?.isNone && resolved?.isNone then return
-  UsagePack.write mod.usepackFile usekey? usage? resolved?
-  removeFileIfExists mod.usageFile
-  removeFileIfExists mod.resolvedFile
+  UsagePack.write pack usekey? usage? resolved?
+  removeFileIfExists usage
+  removeFileIfExists resolved
 where
   readIfExists (file : FilePath) : IO (Option ByteArray) := do
     match (← (IO.FS.readBinFile file).toBaseIO) with
@@ -2643,47 +2643,140 @@ where
     | .error e => throw e
 
 /--
+The directory of the package's compiles in progress (`Module.buildLean`): each compile's own directory, and each
+module's publication lock (`Module.lockPublication`).
+-/
+def Package.stageDir (pkg : Package) : FilePath :=
+  pkg.buildDir / "stage"
+
+/--
+Takes the module's publication lock, an exclusive `flock` of `<stage dir>/<module>.lock`, and returns its handle; the
+kernel releases it when the process dies. A compile holds it while it puts its outputs, records and trace in the
+build directory (`Module.buildLean`), so that two builds that share the package's build directory (workspaces that
+require one path package) publish one compile after the other, never parts of two. The wait runs on a dedicated
+task, as an input lock's does (`Lake.InputLock`).
+-/
+def Module.lockPublication (mod : Module) : IO IO.FS.Handle := do
+  let file := mod.pkg.stageDir / s!"{mod.name}.lock"
+  createParentDirs file
+  let h ← IO.FS.Handle.mk file .append
+  unless (← h.tryLock) do
+    IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
+  return h
+
+/--
+Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
+file systems) by a copy, which then removes `staged`.
+-/
+def publishFile (staged final : FilePath) : IO Unit := do
+  createParentDirs final
+  match (← (IO.FS.rename staged final).toBaseIO) with
+  | .ok _ => pure ()
+  | .error _ =>
+    IO.FS.writeBinFile final (← IO.FS.readBinFile staged)
+    removeFileIfExists staged
+
+/--
 Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
 (`Module.skipOrBuild`); otherwise it is computed here. Only with usage cutoff enabled does Lean
 record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`) and Lake make the `.usekey`; Lake
-then packs the three into the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the
+then packs the three into the module's `.usepack` (`packUsageRecords`). The `modsysHash` the
 key compares with the closure's after the compile is taken from `hashes?`, the module's decision before the compile
 (`Module.skipOrBuild`), if given: the files it hashed were read before the compile, which makes the comparison
 stricter (`usekeyBefore`).
+
+One compile's outputs, records and messages are published as one unit. `lean` writes its outputs and records into a
+directory of this compile's own (under `Package.stageDir`), and Lake hashes them, makes the key and packs the records
+there, so that what the key binds is what this compile wrote, never a file another build wrote at the same path (two
+workspaces that require one path package share its build directory, each holding only its own workspace's lock). The
+key also binds the compile's log (`UsekeySidecar.log`), which the trace records. Then, under the module's publication
+lock (`Module.lockPublication`), the old trace goes first, then the old outputs and records, then this compile's files
+are renamed into place, and `buildAction` writes the trace last, before the lock is released: a crash at any point
+leaves no trace, so the module compiles again, and a build that shares the build directory publishes before or after.
 -/
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
   (hashes? : Option ContentHashes := none)
 : JobM ModuleOutputArtifacts := do
   let depTrace ← getTrace
-  buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
-  let usage ← usageCutoffEnabled
-  let args := mod.weakLeanArgs ++ mod.leanArgs
-  let args := if usage then args.push s!"--usage={mod.usageFile}" else args
-  -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given is
-  -- `Core.Context.fileName`, which compile-time code reads, so it is part of the key (`Module.recFetchPreSetup`'s
-  -- `Module.srcPath`), and it does not change when the workspace moves
-  let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-  let setup ← setup?.getDM (mkModuleSetup mod presetup)
-  let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
-  mod.clearOutputArtifacts
-  let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
-  withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
-    (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir) (leanEnv := (← getLakeEnv).leanEnv)
-  mod.checkSourceUnchanged presetup
-  -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
-  -- outputs record are the bytes the key binds.
-  let olean? ← if usage then some <$> IO.FS.readBinFile mod.oleanFile else pure none
-  let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
-  if let some (modsysBefore, untrustedBefore?) := before? then
-    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
-    let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
-      (← mod.pkg.restoreAllArtifacts)
-    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
-      (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
-      (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
-    mod.packUsageRecords key?
-  return arts
+  -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
+  let lock ← IO.mkRef (none : Option IO.FS.Handle)
+  try
+    buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
+    -- The log that `buildAction` saves in the trace: every entry from here on
+    let logPos ← getLogPos
+    let usage ← usageCutoffEnabled
+    let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
+    IO.FS.createDirAll stage
+    try
+      -- A file of the module's build directory in the compile's own directory: by its name
+      let staged (file : FilePath) : FilePath := stage / (file.fileName.getD file.toString)
+      let args := mod.weakLeanArgs ++ mod.leanArgs
+      let args := if usage then args.push s!"--usage={staged mod.usageFile}" else args
+      -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given
+      -- is `Core.Context.fileName`, which compile-time code reads, so it is part of the key
+      -- (`Module.recFetchPreSetup`'s `Module.srcPath`), and it does not change when the workspace moves
+      let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+      let setup ← setup?.getDM (mkModuleSetup mod presetup)
+      let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
+      let outputPaths : ModuleArtifacts := {finals with
+        olean? := finals.olean?.map staged, oleanServer? := finals.oleanServer?.map staged
+        oleanPrivate? := finals.oleanPrivate?.map staged, ilean? := finals.ilean?.map staged
+        irSig? := finals.irSig?.map staged, ir? := finals.ir?.map staged, c? := finals.c?.map staged
+        bc? := finals.bc?.map staged}
+      -- A compile that fails leaves no outputs, as before: the old ones describe sources that changed
+      mod.clearOutputArtifacts
+      let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+      withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
+        (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
+        (leanEnv := (← getLakeEnv).leanEnv)
+      mod.checkSourceUnchanged presetup
+      -- One read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the outputs record are
+      -- the bytes the key binds
+      let olean ← IO.FS.readBinFile (staged mod.oleanFile)
+      -- The outputs this compile wrote, as `Module.computeArtifacts` takes them, each with its extension and hash
+      let isModule := setup.isModule
+      let skipIR := presetup.postponeCompile
+      let mut outputs : Array (FilePath × String × Hash) := #[(mod.oleanFile, "olean", Hash.ofByteArray olean)]
+      for (c, file, ext) in #[(isModule, mod.oleanServerFile, "olean.server"),
+          (isModule, mod.oleanPrivateFile, "olean.private"), (true, mod.ileanFile, "ilean"),
+          (isModule && !skipIR, mod.irSigFile, "ir.sig"), (isModule && !skipIR, mod.irFile, "ir"),
+          (!(isModule && skipIR), mod.cFile, "c"), (Lean.Internal.hasLLVMBackend (), mod.bcFile, "bc")] do
+        if c then
+          -- Note: Lean produces LF-only line endings for `.c` and `.ilean`, so no normalization.
+          outputs := outputs.push (file, ext, ← computeFileHash (staged file))
+      if let some (modsysBefore, untrustedBefore?) := before? then
+        let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore? (staged mod.usageFile)
+          (log := do return (← getLog).takeFrom logPos)
+          (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
+          (inputHash? := some depTrace.hash)
+        packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
+      -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
+      -- ever next to it, then the old outputs and records
+      lock.set (some (← mod.lockPublication))
+      removeFileIfExists mod.traceFile
+      mod.clearOutputArtifacts
+      mod.clearOutputHashes
+      let mut arts : Array Artifact := #[]
+      for (file, ext, hash) in outputs do
+        publishFile (staged file) file
+        writeFileHash file hash
+        let mtime := (← getMTime file |>.toBaseIO).toOption.getD 0
+        arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
+      if (← (staged mod.usepackFile).pathExists) then
+        publishFile (staged mod.usepackFile) mod.usepackFile
+      let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
+      let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
+      let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
+      return {
+        isModule, olean := oleanArt, ilean := ileanArt
+        oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
+        irSig? := art? mod.irSigFile, ir? := art? mod.irFile, c? := art? mod.cFile, bc? := art? mod.bcFile
+      }
+    finally
+      discard <| (removeDirAllIfExists stage).toBaseIO
+  finally
+    if let some h ← lock.get then discard <| h.unlock.toBaseIO
 
 /--
 Reads a usage-index file (`Cache.writeUsageIndex`): the module outputs it records and the log of their compile, or
@@ -2819,7 +2912,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
     let checkCpuStart ← IO.threadCpuNanosNow
     let verdict ← id do
       try
-        mod.usageVerdict presetup importArts hashes files
+        mod.usageVerdict presetup importArts hashes log files
       catch e =>
         let log ← takeLogFrom e
         logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}")
@@ -2997,7 +3090,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     if let some descrs := savedTrace.moduleOutputDescrs? then
       mod.restoreMissingSidecars data.depHash descrs.olean.hash
   let setup ← mkModuleSetup mod presetup
-  let verdict ← mod.usageVerdict presetup setup.importArts hashes
+  -- The trace's log is what a skip replays: the records must be of the compile that logged it
+  let verdict ← mod.usageVerdict presetup setup.importArts hashes data.log
   -- The decision, and the importees whose records it took
   if ← logsUsageCutoffRecords then
     let listed (ms : Array Name) :=
