@@ -2664,6 +2664,26 @@ def Module.lockPublication (mod : Module) : IO IO.FS.Handle := do
     IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
   return h
 
+/-- The file in a compile's own directory whose `flock` the compile holds while it runs (`Module.buildLean`). -/
+def stageLockName : String := ".lock"
+
+/--
+Removes the module's compile directories (`Module.buildLean`, `<stage dir>/<module>.<…>.tmp`) other than `own` that no
+compile holds any more: those whose lock (`stageLockName`) this process can take, since a compile holds it until it
+ends, and the kernel releases it when the compile's process dies (a crash, a kill). A directory of a compile still
+running in another process stays. Called under the module's publication lock (`Module.lockPublication`).
+-/
+def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
+  let .ok entries ← mod.pkg.stageDir.readDir.toBaseIO | return
+  let pre := s!"{mod.name}."
+  for e in entries do
+    unless e.fileName.startsWith pre && e.fileName.endsWith ".tmp" && e.path != own do continue
+    unless (← e.path.isDir) do continue
+    let .ok h ← (IO.FS.Handle.mk (e.path / stageLockName) .append).toBaseIO | continue
+    if (← h.tryLock.toBaseIO) matches .ok true then
+      discard <| (removeDirAllIfExists e.path).toBaseIO
+      discard <| h.unlock.toBaseIO
+
 /--
 Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
 file systems) by a copy, which then removes `staged`.
@@ -2693,6 +2713,8 @@ key also binds the compile's log (`UsekeySidecar.log`), which the trace records.
 lock (`Module.lockPublication`), the old trace goes first, then the old outputs and records, then this compile's files
 are renamed into place, and `buildAction` writes the trace last, before the lock is released: a crash at any point
 leaves no trace, so the module compiles again, and a build that shares the build directory publishes before or after.
+The compile holds a lock in its own directory until it ends; a later compile of the module removes, under the
+publication lock, each such directory whose lock nobody holds (`Module.removeStaleStages`): what a crashed build left.
 -/
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
@@ -2708,6 +2730,9 @@ def Module.buildLean
     let usage ← usageCutoffEnabled
     let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
     IO.FS.createDirAll stage
+    -- Held until the compile ends: a later build removes a stage whose lock it can take (`Module.removeStaleStages`)
+    let stageLock ← IO.FS.Handle.mk (stage / stageLockName) .append
+    discard <| stageLock.tryLock
     try
       -- A file of the module's build directory in the compile's own directory: by its name
       let staged (file : FilePath) : FilePath := stage / (file.fileName.getD file.toString)
@@ -2754,6 +2779,7 @@ def Module.buildLean
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
       lock.set (some (← mod.lockPublication))
+      mod.removeStaleStages stage
       removeFileIfExists mod.traceFile
       mod.clearOutputArtifacts
       mod.clearOutputHashes
@@ -2775,6 +2801,7 @@ def Module.buildLean
       }
     finally
       discard <| (removeDirAllIfExists stage).toBaseIO
+      discard <| stageLock.unlock.toBaseIO
   finally
     if let some h ← lock.get then discard <| h.unlock.toBaseIO
 
