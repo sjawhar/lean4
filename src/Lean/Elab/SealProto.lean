@@ -273,6 +273,9 @@ def directOf (env : Environment) (n : Name) (value? : Option Expr) (type : Expr)
   if let some f := getInitFnNameFor? env n then refs := refs.push f
   return (reasons, refs, evals, unsafes)
 
+/-- The reason of the whole-value axiom rule. -/
+def axiomWhy : String := "whole value depends on sorry or a non-standard Prop axiom"
+
 structure Hit where
   src : Name
   why : String
@@ -304,6 +307,11 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     for w in rs do hits := hits.push { src := n, why := w, exempt := false }
     for p in es do evalSites := evalSites.push (n, p)
     for u in us do unsafeSites := unsafeSites.push (n, u)
+    -- the whole-value axiom rule: a false proof anywhere in runnable code can reach a cast through a variable
+    let mut bad := false
+    for c in v.getUsedConstants do
+      if ← badAxioms c then bad := true; break
+    if bad then hits := hits.push { src := n, why := axiomWhy, exempt := false }
     visited := visited.insert n
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some n) r
@@ -316,6 +324,7 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     for why in rs do hits := hits.push { src := w, why, exempt := isExempt env w }
     for p in es do evalSites := evalSites.push (w, p)
     for u in us do unsafeSites := unsafeSites.push (w, u)
+    if ← badAxioms w then hits := hits.push { src := w, why := axiomWhy, exempt := isExempt env w }
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some w) r
   let chain (w : Name) : String := Id.run do
