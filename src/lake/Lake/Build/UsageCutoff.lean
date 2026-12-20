@@ -2609,12 +2609,13 @@ def readCandidateUsage? (compactFile usageFile : FilePath) (usage : ModuleUsage.
   let .ok (some u) := UsageSidecar.parse? bytes | return none
   return some u.toPrefilter
 
-/-- How far a cached compile got in the usage index's pre-filter (`usagePrefilter`). -/
+/-- How far a cached compile got in the usage index's pre-filter (`usagePrefilter`), with the check that rejected it,
+worded as the cutoff's check words a compile reason. -/
 public inductive UsagePrefilter
   /-- Rejected on its `.usekey`, before its `.usage` was read. -/
-  | key
+  | key (why : String)
   /-- Rejected after its `.usage` was read. -/
-  | usage
+  | usage (why : String)
   /-- Passed, with the hash of the `.olean` its `.usekey` records (`UsekeySidecar.olean`). -/
   | passed (olean : ModuleUsage.Digest)
 
@@ -2668,39 +2669,46 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     (importee? : Name → JobM (Option (Option ModuleUsage.Digest × UsageImport)))
     (usekeyFile usageFile compactFile : FilePath) (memo : IO.Ref UsageMemo) :
     JobM UsagePrefilter := do
-  let some key ← readUsageSidecar UsekeySidecar usekeyVersion usekeyFile | return .key
-  if key.localHash != presetup.localTrace.hash then return .key
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion usekeyFile | return .key "its .usekey cannot be read"
+  if key.localHash != presetup.localTrace.hash then return .key "its local inputs differ"
   -- A direct import whose closure the decision found changed rejects a candidate that imported another closure of it,
   -- and the decision's own closure digest, if its check computed it, is the one the candidate's check compares
   if let some (m, current) ← hashes.changedImport.get then
     let recorded := key.importedClosure? m
-    if current.isNone || current != recorded then return .key
+    if current.isNone || current != recorded then
+      return .key s!"its key records another closure of {m}, whose closure changed"
   let closure ← match (← hashes.closure.get) with
     | some closure => pure closure
     | none => foldClosureHash presetup fun m => return (← importee? m).map (·.2.closure)
-  unless closure == some key.closure do return .key
-  let some usage ← readCandidateUsage? compactFile usageFile key.usage | return .usage
-  if usage.noskip then return .usage
+  unless closure == some key.closure do return .key "its key records another closure of its imports"
+  let some usage ← readCandidateUsage? compactFile usageFile key.usage | return .usage "its .usage cannot be read"
+  if usage.noskip then return .usage "its .usage forbids a skip (noskip)"
   unless usage.coversClosure importArts do
     memo.modify fun s => { s with uncovered := s.uncovered.insert (PrefilterUsage.digestedHash usage.digested) }
-    return .usage
+    return .usage "its .usage does not cover its closure"
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   for (m, consts) in usage.used do
     if (← findModule? m).isNone then continue
-    let some (_, imp) ← importee? m | return .usage
+    let some (_, imp) ← importee? m | return .usage s!"{m}, whose constants it used, has no usage record to compare"
     let (current, same) := consts.foldl (init := (PrefilterUsage.digestsSeed, true)) fun (h, same) (c, d) =>
       let d? := imp.own.find? c
       (PrefilterUsage.mixDigest h d?, same && d? == some d)
     memo.modify fun s => { s with digests := s.digests.insert (PrefilterUsage.usedKey m consts) current }
-    unless same do return .usage
+    unless same do
+      let changed := (consts.find? fun (c, d) => imp.own.find? c != some d).map (·.1)
+      return .usage s!"a constant it used, {changed.getD m}, changed meaning"
   for m in usage.extra do
     if (← findModule? m).isNone then continue
-    let some (oleanHash, digest) := key.extra.find? m | return .usage
-    let some (keyOlean?, imp) ← importee? m | return .usage
-    unless imp.moduleDigest == digest && keyOlean?.all (· == oleanHash) do return .usage
+    let some (oleanHash, digest) := key.extra.find? m
+      | return .usage s!"its key records no {m}, whose machinery it used"
+    let some (keyOlean?, imp) ← importee? m | return .usage s!"{m}, whose machinery it used, has no usage record"
+    unless imp.moduleDigest == digest && keyOlean?.all (· == oleanHash) do
+      return .usage s!"{m}, whose machinery it used, changed"
   unless usage.specLookups.isEmpty do
     let providers ← specProvidersIn (usage.specLookups.map (·.1)) importArts
       fun m => return (← importee? m).map (·.2.specKeys)
-    unless providers == some usage.specLookups do return .usage
-  unless (← modsysHash hashes importArts) == key.modsys do return .usage
+    unless providers == some usage.specLookups do
+      return .usage "a specialization-cache key it looked up has other providers"
+  unless (← modsysHash hashes importArts) == key.modsys do
+    return .usage "the module-system files of its closure changed"
   return .passed key.olean

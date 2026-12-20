@@ -2616,28 +2616,35 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
       views.modify fun (n, ns, cpuNs) => (n + 1, ns + (stop - start), cpuNs + (cpuStop - cpuStart))
     return view
   -- The candidate's outputs, the log of its compile, files and its key's `.olean` hash if it passes the pre-filter,
-  -- and whether its usage record was read
+  -- and whether its usage record was read. Under LAKE_USAGE_CUTOFF_TRACE with verbose output, a rejected candidate
+  -- logs the check that rejected it, as `Module.usageVerdict` logs a compile reason.
   let prefilter (file : FilePath) :
       JobM (Option (ModuleOutputArtifacts × Log × Option RemoteExec.Record × UsageFiles ×
         ModuleUsage.Digest) × Bool) := do
+    let reject (why : String) (read : Bool) : JobM (Option (ModuleOutputArtifacts × Log × Option RemoteExec.Record ×
+        UsageFiles × ModuleUsage.Digest) × Bool) := do
+      if ← logsUsageCutoffRecords then
+        logVerbose s!"usage cutoff: prefilter {mod.name}: candidate {file.fileStem.getD file.toString} \
+          rejected: {why}"
+      return (none, read)
     if ← headerRejects (Cache.usageIndexCompactFile file) (← memo.get) then
       headerRejected.modify (· + 1)
-      return (none, true)
-    let some (descrs, log, remote?) ← readUsageIndexEntry? file | return (none, false)
-    if requireRecord && remote?.isNone then return (none, false)
-    if descrs.isModule then return (none, false)
+      return ← reject "its record's header shows what the pre-filter rejected in an earlier candidate" true
+    let some (descrs, log, remote?) ← readUsageIndexEntry? file | reject "its index entry cannot be read" false
+    if requireRecord && remote?.isNone then return ← reject "it has no service record" false
+    if descrs.isModule then return ← reject "it is the compile of a module-system file" false
     let arts? : Option ModuleOutputArtifacts ← id do
       try
         return some (← descrs.resolve none none)
       catch e =>
         dropLogFrom e
         return none
-    let some arts := arts? | return (none, false)
-    let (some usage, some usekey) := (arts.usagePath?, arts.usekeyPath?) | return (none, false)
+    let some arts := arts? | reject "its cached files cannot be resolved" false
+    let (some usage, some usekey) := (arts.usagePath?, arts.usekeyPath?) | reject "it names no .usage or .usekey" false
     match (← usagePrefilter presetup importArts hashes importee? usekey usage
         (Cache.usageIndexCompactFile file) memo) with
-    | .key => return (none, false)
-    | .usage => return (none, true)
+    | .key why => reject why false
+    | .usage why => reject why true
     | .passed keyOlean =>
       return (some (arts, log, remote?, {
         usekey
