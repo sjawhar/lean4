@@ -15,7 +15,8 @@ wrap_base_lake
 # key, which names the client's C compiler, sends them to the service's actions by path, never records a native output
 # that the service built under that key, and never restores one that an older Lake recorded there. A second build that
 # replays every native output reads nothing from the shared cache. A C compiler that cannot run, or that never answers,
-# makes the lookup a miss (case 4). Case 9 also checks that the plain route rejects those older entries but keeps
+# makes the lookup a miss, and a process that a call of the compiler leaves holding the call's output delays neither the
+# build nor Lake's exit (case 4). Case 9 also checks that the plain route rejects those older entries but keeps
 # record-free local restores. Each case runs with the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases
 # (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
@@ -74,9 +75,28 @@ HUNG_CC="$W/hung-cc"
 printf '#!/bin/sh\nsleep 3599 &\necho "$$ $! $*" >> "$HUNG_CC_LOG"\nwait\n' > "$HUNG_CC"
 chmod +x "$HUNG_CC"
 
+# A C compiler whose calls, with ESCAPE_CC_LOG set, each start a child in a session of its own that holds the call's
+# standard output and error and never ends, and append the call's own process id, the child's and the arguments to the
+# file ESCAPE_CC_LOG; with ESCAPE_CC_HANG set too, a call then never answers. Otherwise a call runs $W/cc, so the
+# compiler's identity does not depend on ESCAPE_CC_LOG.
+ESCAPE_CC="$W/escape-cc"
+cat > "$ESCAPE_CC" <<EOF
+#!/bin/sh
+if [ -n "\${ESCAPE_CC_LOG:-}" ]; then
+  "$PYTHON" -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "3599"])' &
+  echo "\$\$ \$! \$*" >> "\$ESCAPE_CC_LOG"
+  if [ -n "\${ESCAPE_CC_HANG:-}" ]; then exec sleep 3599; fi
+fi
+exec "$W/cc" "\$@"
+EOF
+chmod +x "$ESCAPE_CC"
+
 # A Lake that `timeout` stops after 300 s, so that a build that waits for HUNG_CC forever fails the test
 printf '#!/bin/sh\nexec timeout 300 "%s" "$@"\n' "$LAKE" > "$W/lake-within"
 chmod +x "$W/lake-within"
+# A Lake that `timeout` stops after 40 s: the time limit of each call that identifies the C compiler (10 s) and a margin
+printf '#!/bin/sh\nexec timeout 40 "%s" "$@"\n' "$LAKE" > "$W/lake-margin"
+chmod +x "$W/lake-margin"
 
 # live PID: PID's state, if PID is a process that has not ended (no zombie)
 live() { ps -o stat= -p "$1" | grep -v '^ *Z' || true; }
@@ -507,13 +527,40 @@ hung_build() {
   done
 }
 
+# escape_build LABEL CACHES TREE TARGET...: restore_build with LEAN_CC=$ESCAPE_CC and ESCAPE_CC_LOG set, and Lake run by
+# `$W/lake-margin`. The build must pass within that time limit, and no call of ESCAPE_CC may still run; the child of
+# each call, in a session of its own, must still run after the build. Those children are killed before any check, so
+# that a failing check leaves none.
+escape_build() {
+  local label=$1 status=0 start=$SECONDS pid calls=0 alive=0
+  : > "$W/$label.calls"
+  ESCAPE_CC_LOG="$W/$label.calls" LEAN_CC=$ESCAPE_CC LAKE="$W/lake-margin" restore_build "$@" || status=$?
+  echo "--- $label: exit $status after $((SECONDS - start)) s (124: stopped by timeout); the calls of ESCAPE_CC:"
+  cat "$W/$label.calls"
+  for pid in $(cut -d' ' -f2 "$W/$label.calls"); do
+    calls=$((calls + 1))
+    if [ -n "$(live "$pid")" ]; then alive=$((alive + 1)); fi
+    kill "$pid" 2>/dev/null || true
+  done
+  echo "--- $label: $alive of the $calls children still ran after the build, and were killed"
+  test_exp "$status" = 0
+  test_exp "$calls" -gt 0
+  test_exp "$alive" = "$calls"
+  for pid in $(cut -d' ' -f1 "$W/$label.calls"); do
+    test_cmd_eq '' live "$pid"
+  done
+}
+
 # (4) A LEAN_CC that cannot run, or that never answers. Without LAKE_REMOTE_CACHE, service mode does not use it: the
 # requests, the results and the keys of the native outputs equal those with the client's compiler, and those of the
 # base Lake. With LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs: the
 # requests, the results and the native outputs' keys (with the service marker) equal those with no native entry in the
-# shared cache. Lake kills the process group of each call of a compiler that never answers.
+# shared cache. Lake kills the process group of each call of a compiler that never answers. A child that each call
+# leaves in a session of its own, holding the call's output, delays neither the build nor Lake's exit: a call that
+# never answers is a miss, and Lake takes the whole output of one that answers at once, so it identifies that
+# compiler and restores P's native outputs from the plain route's entries that the same compiler wrote.
 case_native_unrunnable() {
-  local pkg=cc$cutoff label
+  local pkg=cc$cutoff esc=ccesc$cutoff label
   for label in "cc-ref-$s" "cc-unset-$s"; do
     make_precompiled "$W/$label" "$pkg" own
   done
@@ -543,6 +590,9 @@ case_native_unrunnable() {
     T.B:elabArts "${NATIVE_TARGETS[@]}"
   LAKE_REMOTE_CACHE=ok hung_build "cc-hung-$s" "$pkg"
   test_exp -s "$W/cc-hung-$s.calls"
+  make_precompiled "$W/cc-escape-hung-$s" "$pkg" own
+  ESCAPE_CC_HANG=1 escape_build "cc-escape-hung-$s" "cc-escape-hung-$s" "$W/cc-escape-hung-$s" \
+    -o "$W/cc-escape-hung-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
   restore_check drop "$(pkg_mappings "$pkg")" :
   make_precompiled "$W/cc-none-$s" "$pkg" own
   restore_build "cc-none-$s" "cc-none-$s" "$W/cc-none-$s" -o "$W/cc-none-$s.outputs" T.B:elabArts \
@@ -551,6 +601,17 @@ case_native_unrunnable() {
   same_native_keys "cc-none-$s" "cc-miss-$s"
   same_requests "cc-none-$s" "cc-hung-$s"
   same_native_keys "cc-none-$s" "cc-hung-$s"
+  same_requests "cc-none-$s" "cc-escape-hung-$s"
+  same_native_keys "cc-none-$s" "cc-escape-hung-$s"
+
+  make_precompiled "$W/cc-escape-push-$s" "$esc" own
+  LEAN_CC=$ESCAPE_CC push_build "cc-escape-push-$s" "$W/cc-escape-push-$s" "${NATIVE_TARGETS[@]}"
+  native_mapped "$esc"
+  make_precompiled "$W/cc-escape-$s" "$esc" own
+  escape_build "cc-escape-$s" "cc-escape-$s" "$W/cc-escape-$s" "${NATIVE_TARGETS[@]}"
+  hello_only "cc-escape-$s"
+  native_lines "cc-escape-$s" "$esc" bucket
+  test_cmd diff <(natives "$W/cc-escape-push-$s") <(natives "$W/cc-escape-$s")
 }
 
 case_native_plain_route() (

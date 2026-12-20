@@ -87,17 +87,34 @@ answer after 7 s (`remoteReadLimits`).
 def ccLookupTimeLimitMs : Nat := 10 * 1000
 
 /--
-Runs a process to completion as `outputProc` does, with no standard input, in a session and process
-group of its own. If it has not ended `timeLimitMs` after it started, Lake kills its process group
-(`IO.Process.Child.kill`: `SIGKILL` to the group on POSIX; on Windows, where there is no session,
-the process alone) and the run fails. It is spawned without the workspace build lock
-(`spawnProc` with `inheritBuildLock := false`), which a process of its own session would keep after
-a killed Lake. A process that moved to another process group survives the kill; while it holds the
-run's output, the thread that reads that output stays blocked, and Lake's exit waits for it.
+Waits until `child` has exited or the monotonic clock reaches `deadline` (in milliseconds), looking
+every 20 ms, and returns its exit code if it has exited. No thread waits for the process: one that
+waited for a process that never ends would keep Lake from exiting.
 -/
-def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Process.Output := do
+partial def tryWaitUntil {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (deadline : Nat) :
+    IO (Option UInt32) := do
+  if let some exitCode ← child.tryWait then
+    return some exitCode
+  if (← IO.monoMsNow) ≥ deadline then
+    return none
+  IO.sleep 20
+  tryWaitUntil child deadline
+
+/--
+The text of `file` up to the size that the file has now, so that a process that still writes to it
+cannot make the read go on.
+-/
+def readCurrentText (file : FilePath) : IO String := do
+  let h ← IO.FS.Handle.mk file .read
+  let bytes ← h.read (← file.metadata).byteSize.toUSize
+  let some text := String.fromUTF8? bytes
+    | throw <| IO.userError "its output is not UTF-8"
+  return text
+
+/-- `outputWithin` on Windows, with the output read from pipes. -/
+def outputWithinPiped (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Process.Output := do
   let child ← spawnProc (inheritBuildLock := false)
-    {args with stdin := .null, stdout := .piped, stderr := .piped, setsid := true}
+    {args with stdin := .null, stdout := .piped, stderr := .piped}
   let deadline := (← IO.monoMsNow) + timeLimitMs
   let output ← IO.asTask (prio := .dedicated) do
     let stdout ← IO.asTask child.stdout.readToEnd .dedicated
@@ -107,12 +124,51 @@ def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Proce
     return ({exitCode, stdout, stderr} : IO.Process.Output)
   if ← waitUntil output deadline then
     return ← IO.ofExcept output.get
-  -- Kills the process group (it may have ended in the meantime)
   try child.kill catch _ => pure ()
-  -- Gives the reader a moment to reap the process, but never waits on a process that left the group
-  -- and still holds a pipe
+  -- Gives the reader a moment to reap the process, but never waits on a process that still holds a pipe
   discard <| waitUntil output ((← IO.monoMsNow) + 1000)
   throw <| IO.userError s!"it did not end within {timeLimitMs / 1000} seconds, so Lake stopped it"
+
+/--
+Runs a process to completion as `outputProc` does, with no standard input, and gives up on it if it
+has not exited `timeLimitMs` after it started: then Lake kills it and the run fails. It is spawned
+without the workspace build lock (`spawnProc` with `inheritBuildLock := false`), which a process
+that outlives Lake would keep.
+
+On POSIX, the process runs in a session and process group of its own, and `sh` sends its standard
+output and error to files in a new private temporary directory. Lake looks every 20 ms whether the
+process has exited, and then reads the files up to the sizes they have at that time. At the time
+limit, Lake sends `SIGKILL` to the process group (`IO.Process.Child.kill`). The run ends with the
+process itself: a process that it leaves behind, in its process group or in another, may keep the
+files open, but neither the run nor Lake's exit waits for it. However the run ends, Lake removes the
+directory.
+
+On Windows, there is no session, and the output is read from pipes (`outputWithinPiped`). At the
+time limit, Lake kills the process alone. A process that the run started keeps the pipes open while
+it runs: the thread that reads them stays blocked, and Lake's exit waits for it.
+-/
+def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Process.Output := do
+  if Platform.isWindows then
+    return ← outputWithinPiped args timeLimitMs
+  let dir ← IO.FS.createTempDir
+  try
+    -- The directory, the program and its arguments are the script's positional parameters
+    let script := "d=$1; shift; exec \"$@\" >\"$d/stdout\" 2>\"$d/stderr\""
+    let child ← spawnProc (inheritBuildLock := false) {args with
+      cmd := "sh", args := #["-c", script, "sh", dir.toString, args.cmd] ++ args.args
+      stdin := .null, stdout := .null, stderr := .null, setsid := true}
+    let deadline := (← IO.monoMsNow) + timeLimitMs
+    if let some exitCode ← tryWaitUntil child deadline then
+      let stdout ← readCurrentText (dir / "stdout")
+      let stderr ← readCurrentText (dir / "stderr")
+      return ({exitCode, stdout, stderr} : IO.Process.Output)
+    -- Kills the process group (it may have ended in the meantime)
+    try child.kill catch _ => pure ()
+    -- Reaps the process, unless it does not end at once
+    discard <| (tryWaitUntil child ((← IO.monoMsNow) + 1000)).toBaseIO
+    throw <| IO.userError s!"it did not end within {timeLimitMs / 1000} seconds, so Lake stopped it"
+  finally
+    discard <| (removeDirAllIfExists dir).toBaseIO
 
 /--
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
