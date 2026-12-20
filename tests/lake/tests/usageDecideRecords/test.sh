@@ -35,7 +35,11 @@ step cold T.A:terminal=compiled T.B:terminal=compiled T.C:terminal=compiled T.B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-for c in twice none; do
+# ... and on a record of format version 2, and on one without a version (each record's last key is `version`, as Lean
+# writes a JSON object's keys sorted)
+sed 's/"version":1}$/"version":2}/' cold.jsonl > v2.jsonl
+sed 's/,"version":1}$/}/' cold.jsonl > noversion.jsonl
+for c in twice none v2 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
   else

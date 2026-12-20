@@ -66,3 +66,14 @@ def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(
 #guard decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99 } ==
   .compile {rule := "closure-changed"}
     "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+
+-- decision records: Lake's reader takes a record of the current format version, and refuses one of another version and
+-- one without a version
+def rec (fields : List (String × Json)) : Json :=
+  Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
+#guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
+#guard DecisionRecord.formatVersion == 1
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .ok _
+
