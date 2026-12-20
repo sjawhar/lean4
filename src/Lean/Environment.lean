@@ -1982,8 +1982,12 @@ state.
 For a persistent extension, `f` receives the whole `PersistentEnvExtensionState`, imported entries included, and
 can keep data derived from them in a state whose `getState` records nothing, so the usage data records a read of
 the extension's imported state here (`usageStateWrapper`).
+
+Not inlined (LINUX-2693): its body names the raw state primitive, and a copy of it in other code, the toolchain's
+or a workspace's, would name that primitive in the copy's own IR, which the census forbids and the usage record of an
+interpreted caller would report as a read past the seal.
 -/
-@[inline] def modifyState {σ : Type} (ext : EnvExtension σ) (env : Environment) (f : σ → σ)
+@[noinline] def modifyState {σ : Type} (ext : EnvExtension σ) (env : Environment) (f : σ → σ)
     (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
     (bumpGen := true) (log : WriteLog := .missing) : Environment :=
   let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
@@ -1992,8 +1996,12 @@ the extension's imported state here (`usageStateWrapper`).
 /--
 Sets the extension state to the given value. See `AsyncMode` for details on how modifications from
 different environment branches are reconciled.
+
+Not inlined (LINUX-2693): its body names the raw state primitive, and a copy of it in other code, the toolchain's
+or a workspace's, would name that primitive in the copy's own IR, which the census forbids and the usage record of an
+interpreted caller would report as a read past the seal.
 -/
-@[inline] def setState {σ : Type} (ext : EnvExtension σ) (env : Environment) (s : σ)
+@[noinline] def setState {σ : Type} (ext : EnvExtension σ) (env : Environment) (s : σ)
     (asyncMode := ext.asyncMode) (log : WriteLog := .missing) : Environment :=
   modifyStateRaw (asyncMode := asyncMode) (log := log) ext env fun _ => s
 
@@ -2429,7 +2437,14 @@ def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExten
     noteUsageState ext.toEnvExtension.idx ext.name (if forOutput then usageStateExporter else usageStatePublic) env
   else env
 
-@[inline] def addEntry {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
+/--
+Adds the entry `b` to the extension's local state through its registered `addEntryFn`.
+
+Not inlined (LINUX-2693): its body names the raw state primitive, and a copy of it in other code, the toolchain's
+or a workspace's, would name that primitive in the copy's own IR, which the census forbids and the usage record of an
+interpreted caller would report as a read past the seal.
+-/
+@[noinline] def addEntry {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
     (b : β) (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (log : EnvExtension.WriteLog := .missing) : Environment :=
   ext.toEnvExtension.modifyStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl) (log := log) env
@@ -2468,8 +2483,14 @@ def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α �
     (genRecorded := false) : σ :=
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
-/-- Set the current state of the given extension in the given environment. -/
-@[inline] def setState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
+/--
+Set the current state of the given extension in the given environment.
+
+Not inlined (LINUX-2693): its body names the raw state primitive, and a copy of it in other code, the toolchain's
+or a workspace's, would name that primitive in the copy's own IR, which the census forbids and the usage record of an
+interpreted caller would report as a read past the seal.
+-/
+@[noinline] def setState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
     (s : σ) (log : EnvExtension.WriteLog := .missing) : Environment :=
   ext.toEnvExtension.modifyStateRaw (log := log) env fun ps => { ps with state := s }
 
@@ -2493,8 +2514,12 @@ Modify the state of the given extension in the given environment by applying the
 current state, which holds imported data when the registration says so, and can pass that data on where no getter
 records it, for instance into the local entries that a `SimplePersistentEnvExtension` exports; so this records a read
 of the extension's imported state (`recordStateRead`), as `getState` does.
+
+Not inlined (LINUX-2693): its body names the raw state primitive, and a copy of it in other code, the toolchain's
+or a workspace's, would name that primitive in the copy's own IR, which the census forbids and the usage record of an
+interpreted caller would report as a read past the seal.
 -/
-@[inline] def modifyState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment) (f : σ → σ)
+@[noinline] def modifyState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment) (f : σ → σ)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := Name.anonymous)
     (bumpGen := true) (log : EnvExtension.WriteLog := .missing) : Environment :=
   ext.modifyStateRaw (ext.recordStateRead env) f (asyncMode := asyncMode) (asyncDecl := asyncDecl)

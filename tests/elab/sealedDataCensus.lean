@@ -582,8 +582,11 @@ sealed value, `noConfusion`, `inj`, `sizeOf_spec` and `_default` stay out becaus
 -/
 def reach (env : Environment) (seeds : NameSet) (extra : NameSet := {}) : Reach := Id.run do
   let decls := irDeclMap env
-  -- the edges `(x, y)`: `y` reaches `x` directly. Collected in one array and grouped once, so that no array held by a
-  -- map is extended (an extension would copy it: the map shares it)
+  -- `callers`: for each name, the declarations that reach it directly. Each name gets an index into `adj`, whose arrays
+  -- are extended in place (`Array.modify` takes the element out first, so it is unshared); a sort of the edges by
+  -- name would be quadratic in the many edges into common callees (`Array.qsort` puts equal keys on one side)
+  let mut index : Std.HashMap Name Nat := {}
+  let mut adj : Array (Array Name) := #[]
   let mut edges : Array (Name × Name) := #[]
   for (n, d) in decls do
     for c in IR.collectUsedDecls env [d] do
@@ -594,16 +597,15 @@ def reach (env : Environment) (seeds : NameSet) (extra : NameSet := {}) : Reach 
     match Compiler.getImplementedBy? env n with
     | some t => es.push (t, n)
     | none => es
-  edges := edges.qsort fun a b => Name.quickLt a.1 b.1
-  let mut callers : Std.HashMap Name (Array Name) := {}
-  let mut i := 0
-  while i < edges.size do
-    let x := edges[i]!.1
-    let mut group : Array Name := #[]
-    while i < edges.size && edges[i]!.1 == x do
-      group := group.push edges[i]!.2
-      i := i + 1
-    callers := callers.insert x group
+  for (x, y) in edges do
+    match index[x]? with
+    | some i => adj := adj.modify i (·.push y)
+    | none =>
+      index := index.insert x adj.size
+      adj := adj.push #[y]
+  let callers (x : Name) : Array Name := match index[x]? with
+    | some i => adj[i]!
+    | none => #[]
   let mut allowedIR : NameSet := {}
   for n in extra do allowedIR := (allowedIR.insert n).insert (irName env n)
   for n in allowedNames do allowedIR := (allowedIR.insert n).insert (irName env n)
@@ -615,7 +617,7 @@ def reach (env : Environment) (seeds : NameSet) (extra : NameSet := {}) : Reach 
   while !work.isEmpty do
     let x := work.back!
     work := work.pop
-    for y in callers.getD x #[] do
+    for y in callers x do
       if r.s.contains y then continue
       if allowedIR.contains y then
         r := { r with boundary := r.boundary.insert y }
