@@ -9,6 +9,8 @@ public import Lean.Setup
 public import Lean.Data.NameMap
 public import Init.System.IO
 public import Lake.Config.Glob
+public import Lake.Util.OrdHashSet
+public import Std.Data.TreeSet.Basic
 import Init.Data.Array.Basic
 import Init.Data.Option.Basic
 import Lean.Data.Json.Printer
@@ -323,6 +325,104 @@ caller's walk calls its own functions directly.
     (direct : Array (DirectImport α)) : m (NameMap β) := do
   let (slots, q) ← walkDirect w level direct 0 {} #[]
   walkLoop w (!level.isModule) q slots {} {}
+
+/-! ## Which shared libraries a module loads
+
+The build computes, for each module, the shared libraries that its compile loads (`ModuleSetup.dynlibs` and
+`plugins`): its precompiled imports' libraries, sorted so that each comes after the libraries it depends on, then
+split by kind. A planner computes the same lists from records with these functions.
+-/
+
+/--
+One step of the build's import closure (`collectImportsAux`): the closure `s` of the imports before `imp`, extended by
+`imp`'s own closure `trans`, then by `imp` itself when it counts (`includeSelf`). Order is kept: an import is where it
+was first reached.
+-/
+@[inline] public def importClosureStep [BEq α] [Hashable α] (s : OrdHashSet α) (imp : α) (includeSelf : Bool)
+    (trans : Array α) : OrdHashSet α :=
+  let s := s.appendArray trans
+  if includeSelf then s.insert imp else s
+
+/-- How an import's code is loaded: as its own module's shared library, or as part of its library's. -/
+public inductive ImportLib (α : Type) where
+  /-- The module's own shared library (`Module.dynlib`). -/
+  | module (imp : α)
+  /-- The shared library of the module's library (`LeanLib.shared`). -/
+  | library (imp : α)
+  deriving Inhabited, BEq, Repr
+
+/--
+The shared libraries through which a module loads the code of the imports `imps`, in order, each library once
+(`Module.fetchImportLibs`, `fetchImportLibs`). An import of the module's own library (`selfLib?`) loads as its own
+module's library when `precompileModules`, since the library as a whole includes the importer; an import of another
+library loads as that library's, when `precompileImports` or its library precompiles (`libShouldPrecompile`).
+Libraries are compared by name (`libOf`).
+-/
+@[inline] public def importLibs (selfLib? : Option Name) (imps : Array α) (libOf : α → Name)
+    (libShouldPrecompile : α → Bool) (precompileModules precompileImports : Bool) : Array (ImportLib α) :=
+  (imps.foldl (init := (({} : NameSet), #[])) fun (libs, out) imp =>
+    let lib := libOf imp
+    if libs.contains lib then
+      (libs, out)
+    else if selfLib? == some lib then
+      if precompileModules then (libs, out.push (.module imp)) else (libs, out)
+    else if precompileImports || libShouldPrecompile imp then
+      (libs.insert lib, out.push (.library imp))
+    else
+      (libs, out)).2
+
+/--
+The libraries that a library's shared library depends on (`LeanLib.recBuildShared`): the libraries of its modules'
+transitive imports (`modTransImports`, one array per module, in the order of the library's modules), each once, in the
+order first reached, without the library itself (`selfLib`). Each is given as the first import reached in it. The
+build adds the library's `moreLinkLibs` and its package's external libraries after them.
+-/
+@[inline] public def sharedLibDeps [BEq α] [Hashable α] (selfLib : Name) (modTransImports : Array (Array α))
+    (libOf : α → Name) : Array α :=
+  let imps := modTransImports.foldl (init := (OrdHashSet.empty : OrdHashSet α)) (·.appendArray ·)
+  (imps.foldl (init := (({} : NameSet).insert selfLib, #[])) fun (libs, out) imp =>
+    if libs.contains (libOf imp) then (libs, out) else (libs.insert (libOf imp), out.push imp)).2
+
+/--
+The libraries `libs` in the order the build loads them (`mkLoadOrder`): each after its dependencies (`deps`, then
+`runtimeOnlyDeps`, visited depth-first in their order), each once by `name`. A cycle is an error: the names on it.
+-/
+public partial def loadOrder (libs : Array δ) (name : δ → String) (deps runtimeOnlyDeps : δ → Array δ) :
+    Except (List String) (Array δ) :=
+  (·.2) <$> libs.foldlM (init := ({}, #[])) fun (v, o) lib => go lib [] v o
+where
+  go (lib : δ) (ps : List String) (v : Std.TreeSet String compare) (o : Array δ) :
+      Except (List String) (Std.TreeSet String compare × Array δ) := do
+    if v.contains (name lib) then
+      return (v, o)
+    if ps.contains (name lib) then
+      throw (name lib :: ps)
+    let ps := name lib :: ps
+    let v := v.insert (name lib)
+    let step := fun (v, o) lib => go lib ps v o
+    let (v, o) ← (deps lib).foldlM step (v, o)
+    let (v, o) ← (runtimeOnlyDeps lib).foldlM step (v, o)
+    return (v, o.push lib)
+
+/--
+A module's shared libraries and plugins (`computeModuleDeps`), from its import libraries in load order (`impLibs`,
+`loadOrder`), its package's external libraries, and its declared shared libraries and plugins: the import libraries
+that are plugins (`isPlugin`) go with the plugins, the others with the shared libraries. When anything loads, Lake's
+own shared library (`lakeShared?`, given on Linux and macOS) goes first among the plugins.
+-/
+@[inline] public def moduleLoadLists (impLibs externLibs dynlibs plugins : Array δ) (isPlugin : δ → Bool)
+    (lakeShared? : Option δ) : Array δ × Array δ := Id.run do
+  let mut dynlibs := externLibs ++ dynlibs
+  let mut plugins := plugins
+  for impLib in impLibs do
+    if isPlugin impLib then
+      plugins := plugins.push impLib
+    else
+      dynlibs := dynlibs.push impLib
+  if let some lakeShared := lakeShared? then
+    if !(plugins.isEmpty && dynlibs.isEmpty) then
+      plugins := plugins.insertIdx 0 lakeShared
+  return (dynlibs, plugins)
 
 /-! ## The setup's other fields, and the setup itself -/
 
