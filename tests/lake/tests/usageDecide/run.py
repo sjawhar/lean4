@@ -11,7 +11,11 @@ side damaged, and its expected module must log a disagreement, which shows that 
 feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb); on
 `compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's edges
 (LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must then
-not refuse at the seal (`seal-breach`). The merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
+not refuse at the seal (`seal-breach`). The `buck_*` cases run rows with the eager reader on the gate's input as it is
+today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only, every `import all` flag unknown. A row whose
+closure has an edge to a sealed module, `import all` or not, must then refuse at the seal with a reason that names the
+unknown flag; a row without one must decide as Lake does. The merge-queue gate's `parity.py` runs the same rows
+through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
@@ -43,6 +47,14 @@ CONTROLS = {
     "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager", "keep_unused_change", None),
     "control_drop_import_all": ("LAKE_USAGE_DECIDE_EAGER", "drop-import-all", "eager", "compile_seal_breach",
                                 "seal-breach"),
+}
+# The gate's input today (LAKE_USAGE_DECIDE_EAGER=buck): each case's row, and whether the eager decision must equal
+# Lake's (`same`) or refuse at the seal because a flag is unknown (`unknown-flag`)
+BUCK_CASES = {
+    "buck_seal_breach": ("compile_seal_breach", "unknown-flag"),
+    "buck_plain_import_sealed": ("keep_plain_import_sealed", "unknown-flag"),
+    "buck_import_all_unsealed": ("keep_import_all_unsealed", "same"),
+    "buck_unused_change": ("keep_unused_change", "same"),
 }
 # The disagreement line of a check: `usage decide CHECK: M: differs: Lake ...; DAMAGED-SIDE ...`
 DIFFERS = re.compile(r"usage decide (replay|eager): (\S+): differs: .*; (?:decidePure|eager) (.*)$")
@@ -147,10 +159,22 @@ def damage(kind, module):
     write_pack(path, parts)
 
 
-def run_row(row, lake, root, control=None):
+def buck_outcome(last, mod, expect):
+    """Whether the eager decision of `mod` in the log `last`, on the gate's input today, is `expect` (BUCK_CASES)."""
+    if expect == "same":
+        got = {m.group(3) for m in CHECKS.finditer(last) if m.group(1) == "eager" and m.group(2) == mod}
+        return (got == {"same"}), f"the eager check of {mod} logged {sorted(got)}, not only `same`"
+    damaged = [m.group(3) for line in last.splitlines() if (m := DIFFERS.search(line))
+               and m.group(1) == "eager" and m.group(2) == mod]
+    ok = bool(damaged) and all(d.startswith("compile at seal-breach:") and "unknown" in d for d in damaged)
+    return ok, f"the eager decisions of {mod} were {damaged}, not a seal-breach refusal that names the unknown flag"
+
+
+def run_row(row, lake, root, control=None, buck=None):
     """Runs `row`; with `control` (a name of CONTROLS), passes if the last build logs a disagreement of the control's
-    check for the row's first expected module."""
-    work = os.path.join(root, "work", control or row["name"])
+    check for the row's first expected module; with `buck` (a name of BUCK_CASES), if the eager decision on the gate's
+    input today is the case's."""
+    work = os.path.join(root, "work", control or buck or row["name"])
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     os.chdir(work)
@@ -159,6 +183,8 @@ def run_row(row, lake, root, control=None):
     if control:
         var, value = CONTROLS[control][:2]
         env[var] = value
+    if buck:
+        env["LAKE_USAGE_DECIDE_EAGER"] = "buck"
     write_files({"lakefile.toml": LAKEFILE})
     write_files(row["base"])
     rc, out = build(lake, env, "base.log")
@@ -172,6 +198,9 @@ def run_row(row, lake, root, control=None):
         if i == len(row["edits"]) - 1 and row["damage"]:
             damage(row["damage"], row["expect"][0]["module"])
         rc, last = build(lake, env, f"edit{i}.log")
+        if buck and i == len(row["edits"]) - 1:
+            ok, why = buck_outcome(last, row["expect"][0]["module"], BUCK_CASES[buck][1])
+            return ok, ("" if ok else f"{why} (rc {rc}):\n{last[-3000:]}")
         if control and i == len(row["edits"]) - 1:
             mod, (_, _, check, _, forbidden) = row["expect"][0]["module"], CONTROLS[control]
             damaged = [m.group(3) for line in last.splitlines() if (m := DIFFERS.search(line))
@@ -243,13 +272,15 @@ def main():
         print(f"CASE {row['name']}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
         if ok is False:
             failed.append(row)
-    for control, (_, _, _, row_name, _) in CONTROLS.items():
+    extra = [(c, v[3], {"control": c}) for c, v in CONTROLS.items()] + \
+        [(b, v[0], {"buck": b}) for b, v in BUCK_CASES.items()]
+    for control, row_name, how in extra:
         if only and control not in only:
             continue
         ran += 1
         row = next((r for r in rows if isinstance(r, dict) and r.get("name") == row_name), None)
         try:
-            ok, why = run_row(row, lake, root, control) if row else (False, f"no row {row_name}")
+            ok, why = run_row(row, lake, root, **how) if row else (False, f"no row {row_name}")
         except Exception as e:
             ok, why = False, f"{type(e).__name__}: {e}"
         finally:
