@@ -1125,13 +1125,16 @@ protected def update : CliM PUnit := do
   let toUpdate := (← getArgs).foldl (·.insert <| stringToLegalOrSimpleName ·) {}
   updateManifest config toUpdate
 
-def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) (reader : HeldReader) : CliStateM Unit := do
+def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliStateM Unit := do
+  -- Without a service there is nothing to fetch: plain Lake packs with no trace read and no workspace lock.
+  unless ws.lakeEnv.remoteExec?.isSome do
+    ws.root.pack file
+    return
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let pack : LogIO Unit := do
     let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
     if needsFetch then
-      ws.runHeldReader reader (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg "fetch archive outputs"
-        (lockHeld := true)
+      ws.runFetchMWithLockHeld (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg.asReader "fetch archive outputs"
     ws.root.pack file
   let packed? ← ws.withBuildLock (pack.toBaseIO opts.toLogConfig)
   if packed?.isNone then exit 1
@@ -1143,7 +1146,7 @@ protected def pack : CliM PUnit := do
   let opts ← getThe LakeOptions
   let ws ← loadWorkspace (← mkLoadConfig opts)
   let file := (FilePath.mk <$> file?).getD ws.root.buildArchiveFile
-  packArchive ws opts file .pack
+  packArchive ws opts file
   return ()
 
 protected def unpack : CliM PUnit := do
@@ -1160,7 +1163,7 @@ protected def upload : CliM PUnit := do
   noArgsRem do
   let opts ← getThe LakeOptions
   let ws ← loadWorkspace (← mkLoadConfig opts)
-  packArchive ws opts ws.root.buildArchiveFile .upload
+  packArchive ws opts ws.root.buildArchiveFile
   ws.root.uploadReleaseArchive tag
 
 protected def cache : CliM PUnit := do
@@ -1367,21 +1370,21 @@ def externalLeanPath (ws : Workspace) : IO SearchPath := do
   return false
 
 def fetchPathImportFiles (ws : Workspace) (opts : LakeOptions) (externalPath : SearchPath)
-    (roots : Array Lean.Name) (reader : HeldReader) (caption : String) : IO Unit := do
+    (roots : Array Lean.Name) (lenient : Bool) (caption : String) : IO Unit := do
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
   let readTrace (path : FilePath) : LogIO SavedTrace := do
-    if reader == .env then
+    if lenient then
       return (← (readTraceFile path).run?' {}).getD .invalid
     readTraceFile path
   let preflight : LogIO Bool := anyPathImportModuleM ws.packages externalPath roots readTrace fun mod => do
-    if reader == .env then
+    if lenient then
       return (← mod.hasMissingImportFiles.run?' {}).getD false
     mod.hasMissingImportFiles
   let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
     | throw <| IO.userError "build failed"
   -- Re-resolve and recheck the files under the lock before fetching.
   if needsFetch then
-    ws.runHeldReader reader (lockHeld := false) (cfg := cfg) (caption := caption) do
+    ws.runFetchM (cfg := cfg.asReader) (caption := caption) do
       let readTrace (path : FilePath) : FetchM SavedTrace := liftM (readTraceFile path)
       if (← getLakeEnv).remoteExec?.any (·.lazy) then
         -- Source headers stand in for held `.olean` files, so the whole closure is fetched at once. The walk below
@@ -1414,7 +1417,8 @@ protected def shake : CliM PUnit := do
     unless upToDate do
       error "there are out of date oleans; run `lake build` or fetch them from a cache first"
   let externalPath ← externalLeanPath ws
-  fetchPathImportFiles ws opts externalPath mods .shake "fetch shake imports"
+  if ws.lakeEnv.remoteExec?.isSome then
+    fetchPathImportFiles ws opts externalPath mods (lenient := false) "fetch shake imports"
   Lean.searchPathRef.set (ws.leanPath ++ externalPath)
   let exitCode ← Shake.run args ws.augmentedLeanSrcPath
   if exitCode != 0 then
@@ -1483,6 +1487,7 @@ protected def serve : CliM PUnit := do
   noArgsRem do exit <| ← serve config args
 
 def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array String) : IO Unit := do
+  unless ws.lakeEnv.remoteExec?.isSome do return
   let mut imports := #[]
   for arg in args do
     let path := FilePath.mk arg
@@ -1493,7 +1498,7 @@ def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array Stri
       for imp in header.imports do
         imports := imports.push imp.module
   unless imports.isEmpty do
-    fetchPathImportFiles ws opts (← externalLeanPath ws) imports .env "fetch env imports"
+    fetchPathImportFiles ws opts (← externalLeanPath ws) imports (lenient := true) "fetch env imports"
 
 protected def env : CliM PUnit := do
   let opts ← getThe LakeOptions
@@ -1506,7 +1511,9 @@ protected def env : CliM PUnit := do
   if let some cmd ← takeArg? then
     let args := (← takeArgs).toArray
     if let some ws := ws? then
-      fetchEnvImportFiles ws opts args
+      -- Only Lean loads the imports of its `.lean` arguments.
+      if (FilePath.mk cmd).fileStem == some "lean" then
+        fetchEnvImportFiles ws opts args
     let child ← spawnProc {cmd, args, env}
     exit <| ← child.wait
   else

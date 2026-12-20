@@ -4,30 +4,31 @@ source ../common.sh
 source ../remoteExec/lazy.sh
 source ../remoteExecLazyReaderReplay/lib.sh
 
-# The readers of held outputs (`lake env lean T/C.lean`, `lake pack`, `lake upload`, `lake shake --force T.C`) in a
-# lazy tree, each row with the setting off and on from the same start. A reader builds nothing and replays no record:
-# with either setting it sends the service only `hello` and `materialize` and writes, changes or removes no trace,
-# rejection marker or `.nobuild` file. The builds after the reader (but for own-keep's) send the same runs and print
-# the same Built/Replayed/Fetched lines and exit codes as with the setting off. `lake lean` and `lake setup-file` are
-# builds: in the ri rows their own runs only have to match those with the setting off. T.B's own blob lost: its olean
-# blob deleted from the store and, in the setting-on tree, T.B's `.olean`, `.ilean` and their `.hash` files removed
-# from the tree, so that the reader must fetch them (the setting-off tree keeps the files of its eager build). Rows:
-#   ri-READER-on-equals-off: T.B's own blob lost, T/A.lean edited, READER, the edit reverted, three builds of T.C.
-#     With the setting on, the reader fails and names T.B, its held olean and `lake build T.B:olean`.
+# The readers of held outputs (`lake env lean T/C.lean`, `lake pack`, `lake upload`, `lake shake --force T.C`) and the
+# builds `lake lean` and `lake setup-file` in a lazy tree, each row with the setting off and on from the same start,
+# where a fault of remoteExecLazyReaderMatrix does not fit (a reader under F2, F7 or F12 alone is a cell there). A
+# reader builds nothing and replays no record: with either setting it sends the service only `hello` and `materialize`
+# and writes, changes or removes no trace, rejection marker or `.nobuild` file. The builds after the reader (but for
+# own-keep's) send the same runs and print the same Built/Replayed/Fetched lines and exit codes as with the setting
+# off. `lake lean` and `lake setup-file` are builds: in the ri rows their own runs only have to match those with the
+# setting off. T.B's own blob lost: its olean blob deleted from the store and, in the setting-on tree, T.B's `.olean`,
+# `.ilean` and their `.hash` files removed from the tree, so that the reader must fetch them (the setting-off tree
+# keeps the files of its eager build). Rows:
+#   ri-BUILD-on-equals-off: T.B's own blob lost, T/A.lean edited, BUILD (`lean` or `setup-file`), the edit reverted,
+#     three builds of T.C.
 #   up-KIND-READER-on-equals-off: T.B's own blob lost and T.B's request made unpreparable for a reason other than an
 #     outage, KIND `unreadable` (T/B.lean mode 000) or `noimport` (T/A.lean moved away); READER; the change undone;
-#     three builds. The setting-on reader as in ri-READER.
-#   outage-local-READER-compiles-nothing: a tree built with the setting off and one with it on, the service down and
-#     LAKE_REMOTE_EXEC_FALLBACK=local, READER: neither compiles or stores anything (no `local` line, no file under
-#     .lake/build/lib changes); with the setting on, the reader fails and names a held file, its module and the
-#     `lake build <module>:<facet>` that fetches it.
-#   ri-outage-local-READER-on-equals-off: ri-READER with the service down and LAKE_REMOTE_EXEC_FALLBACK=local during
-#     the reader, which may name any held file.
-#   ri-own-source-READER: as ri-READER, but T/B.lean itself edited.
-#   own-keep-READER-on-equals-off: ri-own-source-READER, then a build of T.C with the edit kept, which must send the
-#     same runs and print the same results as with the setting off (a reader's run of the edited T.B would put its
-#     result in the service's action cache, so that this build would find T.B `cached` where the setting off finds it
-#     `executed`), then the revert and three builds, which are only printed.
+#     three builds. With the setting on, the reader fails and names T.B, its held olean and `lake build +T.B:olean`.
+#   ri-outage-local-READER-on-equals-off: ri-BUILD's steps with READER, the service down and
+#     LAKE_REMOTE_EXEC_FALLBACK=local during the reader, which fails and may name any held file.
+#   outage-local-pack-compiles-nothing: a tree built with the setting off and one with it on, the service down and
+#     LAKE_REMOTE_EXEC_FALLBACK=local, `lake pack`: neither compiles or stores anything (no `local` line, no file under
+#     .lake/build/lib changes); with the setting on, it fails with the reader message. The matrix's F2 cells judge the
+#     setting-off run only as the reference of the setting-on one, so this row asserts the setting off's writes.
+#   own-keep-READER-on-equals-off: T.B's own blob lost, T/B.lean edited, READER, then a build of T.C with the edit kept,
+#     which must send the same runs and print the same results as with the setting off (a reader's run of the edited
+#     T.B would put its result in the service's action cache, so that this build would find T.B `cached` where the
+#     setting off finds it `executed`), then the revert and three builds, which are only printed.
 #   rc-READER: LAKE_REMOTE_CACHE set, the shared cache holding T's entries, READER in a fresh tree with no outputs:
 #     no `local` line with either setting. These rows need the shared-cache restore's fixtures
 #     (`../remoteExec/restore.sh`) and run only where they exist.
@@ -163,7 +164,7 @@ require_reader() {
   reader_checks "$1-read"
 }
 
-# ri_row READER [outage]: in an outage every held file is out of reach, so the message may name any of them
+# ri_row BUILD | ri_row READER outage: in an outage every held file is out of reach, so the message may name any of them
 ri_row() {
   local rd=$1 outage=${2:-} pre
   pre=ri${outage:+-$outage}-$rd
@@ -173,11 +174,7 @@ ri_row() {
   if is_reader "$rd"; then
     reader_checks "$pre-l0-read"
     require_reader "$pre-l1"
-    if [ -n "$outage" ]; then
-      reader_message "$pre-l1-read" "$W/$pre-l1" - -
-    else
-      reader_message "$pre-l1-read" "$W/$pre-l1" T.B olean
-    fi
+    reader_message "$pre-l1-read" "$W/$pre-l1" - -
   else
     test_cmd diff "$W/$pre-l0-read.runs" "$W/$pre-l1-read.runs"
     test_exp "$(cat "$W/$pre-l0-read.status")" = "$(cat "$W/$pre-l1-read.status")"
@@ -235,9 +232,6 @@ outage_one() (
   rm -f "$W/$name.down"
   echo "$status" > "$W/$name-read.status"
   lib_state "$tree" > "$W/$name.lib-after"
-  cat "$W/$name-read.jsonl" 2> /dev/null || true
-  echo "--- $name: files under .lake/build/lib that the reader wrote or changed:"
-  diff "$W/$name.lib-before" "$W/$name.lib-after" || true
   echo "INFO: $name: reader exit $status; result lines: $(grep -oE '"target": *"[^"]*"|"result": *"[^"]*"' "$W/$name-read.jsonl" 2> /dev/null | tr '\n' ' ')"
 )
 
@@ -261,11 +255,11 @@ outage_row() {
 
 summary_lines() { grep -E '^lake: (remote|usage cutoff):' "$1" | sed -E 's/[0-9]+(\.[0-9]+)?m?s\b/<t>/g' || true; }
 
-# own_one LAZY READER [keep]: T.B's olean blob lost, T/B.lean edited, READER, with `keep` a build of T.C with the edit
-# kept, the revert and three builds
+# own_one LAZY READER: T.B's olean blob lost, T/B.lean edited, READER, a build of T.C with the edit kept, the revert and
+# three builds
 own_one() (
-  local lazy=$1 rd=$2 keep=${3:-} name tree b status=0 est=0
-  name=own${keep:+-keep}-$rd-l$lazy
+  local lazy=$1 rd=$2 name tree b status=0 est=0
+  name=own-keep-$rd-l$lazy
   tree=$W/$name
   export LAKE_REMOTE_EXEC_LAZY=$lazy FAKE_CAS="$W/$name-cas"
   new_chain "$name"
@@ -279,35 +273,28 @@ own_one() (
   printf '\ndef readerEdit : Nat := 0\n' >> "$tree/T/B.lean"
   reader "$name-read" "$tree" "$rd" || status=$?
   read_facts "$name" "$tree" "$status"
-  if [ -n "$keep" ]; then
-    remote_build "$name-edit" "$tree" T.C || est=$?
-    module_runs "$name-edit" > "$W/$name-edit.runs"
-    grep -oE '(Built|Replayed|Fetched|Building) T\.[ABC]' "$W/$name-edit.out" > "$W/$name-edit.lines" || true
-    echo "exit $est" >> "$W/$name-edit.lines"
-    summary_lines "$W/$name-edit.out" > "$W/$name-edit.summary"
-    echo "INFO: $name-edit (the edit kept): runs $(tr '\n' ' ' < "$W/$name-edit.runs")| $(tr '\n' ' ' < "$W/$name-edit.summary")"
-  fi
+  remote_build "$name-edit" "$tree" T.C || est=$?
+  module_runs "$name-edit" > "$W/$name-edit.runs"
+  grep -oE '(Built|Replayed|Fetched|Building) T\.[ABC]' "$W/$name-edit.out" > "$W/$name-edit.lines" || true
+  echo "exit $est" >> "$W/$name-edit.lines"
+  summary_lines "$W/$name-edit.out" > "$W/$name-edit.summary"
+  echo "INFO: $name-edit (the edit kept): runs $(tr '\n' ' ' < "$W/$name-edit.runs")| $(tr '\n' ' ' < "$W/$name-edit.summary")"
   cp "$W/$name.orig" "$tree/T/B.lean"
-  after_builds "$name" "$tree" ${keep:+tolerant}
+  after_builds "$name" "$tree" tolerant
 )
 
-# own_row READER [keep]: with `keep`, the builds after the revert are only printed: the build with the edit kept made a
-# new record of T.B, and the revert's rerun of the original action finds the original result in the action cache,
-# whose deleted olean blob the setting off must fetch and cannot
+# own_row READER: the builds after the revert are only printed: the build with the edit kept made a new record of T.B,
+# and the revert's rerun of the original action finds the original result in the action cache, whose deleted olean blob
+# the setting off must fetch and cannot
 own_row() {
-  local rd=$1 keep=${2:-} pre
-  pre=own${keep:+-keep}-$rd
-  own_one 0 "$rd" "$keep"
-  own_one 1 "$rd" "$keep"
-  if [ -n "$keep" ]; then
-    echo "INFO: $pre: the build with the edit kept: off: $(tr '\n' ' ' < "$W/$pre-l0-edit.lines")$(tr '\n' ' ' < "$W/$pre-l0-edit.summary")| on: $(tr '\n' ' ' < "$W/$pre-l1-edit.lines")$(tr '\n' ' ' < "$W/$pre-l1-edit.summary")"
-    show_sequences "$pre-l0" "$pre-l1"
-    test_cmd diff "$W/$pre-l0-edit.runs" "$W/$pre-l1-edit.runs"
-    test_cmd diff "$W/$pre-l0-edit.lines" "$W/$pre-l1-edit.lines"
-    test_cmd diff "$W/$pre-l0-edit.summary" "$W/$pre-l1-edit.summary"
-  else
-    compare "$pre-l0" "$pre-l1"
-  fi
+  local rd=$1 pre=own-keep-$1
+  own_one 0 "$rd"
+  own_one 1 "$rd"
+  echo "INFO: $pre: the build with the edit kept: off: $(tr '\n' ' ' < "$W/$pre-l0-edit.lines")$(tr '\n' ' ' < "$W/$pre-l0-edit.summary")| on: $(tr '\n' ' ' < "$W/$pre-l1-edit.lines")$(tr '\n' ' ' < "$W/$pre-l1-edit.summary")"
+  show_sequences "$pre-l0" "$pre-l1"
+  test_cmd diff "$W/$pre-l0-edit.runs" "$W/$pre-l1-edit.runs"
+  test_cmd diff "$W/$pre-l0-edit.lines" "$W/$pre-l1-edit.lines"
+  test_cmd diff "$W/$pre-l0-edit.summary" "$W/$pre-l1-edit.summary"
   reader_checks "$pre-l0-read"
   require_reader "$pre-l1"
   reader_message "$pre-l1-read" "$W/$pre-l1" T.B olean
@@ -352,7 +339,7 @@ rc_row() {
   done
 }
 
-for rd in pack upload env lean setup-file shake; do
+for rd in lean setup-file; do
   row "ri-$rd-on-equals-off" ri_row "$rd"
 done
 for kind in unreadable noimport; do
@@ -361,16 +348,11 @@ for kind in unreadable noimport; do
   done
 done
 for rd in env pack upload shake; do
-  row "outage-local-$rd-compiles-nothing" outage_row "$rd"
-done
-for rd in env pack upload shake; do
   row "ri-outage-local-$rd-on-equals-off" ri_row "$rd" outage
 done
-for rd in env pack upload shake; do
-  row "ri-own-source-$rd" own_row "$rd"
-done
+row outage-local-pack-compiles-nothing outage_row pack
 for rd in env pack; do
-  row "own-keep-$rd-on-equals-off" own_row "$rd" keep
+  row "own-keep-$rd-on-equals-off" own_row "$rd"
 done
 # Last: the shared cache's mock servers (../remoteCache/lib.sh) and a git repository in $W, which no row above may see.
 want() { [[ $1 =~ ${TEST_ROWS:-.} ]]; }

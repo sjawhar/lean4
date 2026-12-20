@@ -1,0 +1,13 @@
+diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
+index 57d1a4b136..0cad59583e 100644
+--- a/src/lake/Lake/Build/Module.lean
++++ b/src/lake/Lake/Build/Module.lean
+@@ -3289,7 +3289,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
+   if let some record := remote? then
+     -- No replay: one of a lost blob runs today's action, which can retire the record and fail the build, where the old
+     -- Lake, which needs the outputs on disk, compiles the module
+-    unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs? (rerunLost := false)) do
++    unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?) do
+       return ← noVerdict "its outputs are missing"
+   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
+   -- come from the mapping of the input the trace records, before the decision reads them

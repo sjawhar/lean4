@@ -11,12 +11,23 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   facet-in-outage: `lake build T.A:olean`, a build, may compile T.A here; a later `lake build T.A` leaves the files
 #     and the trace consistent.
 #   serve-in-outage: `lake serve`, a reader, builds nothing: it sends the service only `hello` and `materialize`,
-#     writes no trace, marker or `.nobuild` file, and names a held file, its module and the `lake build
-#     <module>:<facet>` that fetches it; then, with the service back, `lake env lean Show.lean` sends and writes no
-#     more than that.
-#   serve-no-session-info: prints what `lake serve` does with held `.ilean` files and no LAKE_REMOTE_EXEC, beside an
-#     eager tree; neither sends a request or writes a trace, marker or `.nobuild` file.
+#     writes no trace, marker or `.nobuild` file, fails, names a held file, its module and the
+#     `lake build +<module>:<facet>` that fetches it, and does not start the server; then, with the service back,
+#     `lake env lean Show.lean` sends and writes no more than that.
+#   serve-no-session-info: `lake serve` without LAKE_REMOTE_EXEC, in a tree whose files the service holds and in an
+#     eager tree: as Lake without a service, it fetches nothing and reads no trace, so it sends no request, writes no
+#     trace, marker or `.nobuild` file, prints no reader message and starts the server.
 export LAKE_REMOTE_EXEC_LAZY=1 LAKE_REMOTE_EXEC_FALLBACK=local
+
+# SERVE_LAKE: a Lake whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the
+# real one
+( with_toolchain serve-toolchain )
+rm "$W/serve-toolchain/bin/lean"
+printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
+  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
+chmod +x "$W/serve-toolchain/bin/lean"
+export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
+SERVE_LAKE=$W/serve-toolchain/bin/lake
 
 make_env_tree() {
   make_pkg "$1"
@@ -84,36 +95,42 @@ serve_in_outage() {
   held_tree sv
   touch "$W/sv-down"
   local status=0
-  FAKE_DOWN_FILE="$W/sv-down" reader_at sv-serve "$W/sv" serve < /dev/null || status=$?
+  FAKE_DOWN_FILE="$W/sv-down" SERVE_MARK="$W/sv-serve.server-started" LAKE="$SERVE_LAKE" \
+    reader_at sv-serve "$W/sv" serve < /dev/null || status=$?
   echo "INFO: lake serve in the outage exit $status"
   rm -f "$W/sv-down"
   matches_record "$W/sv" T.A
   reader_checks sv-serve
+  test_exp "$status" != 0
   reader_message sv-serve "$W/sv" - -
+  test_exp ! -e "$W/sv-serve.server-started"
   reader_at sv-show "$W/sv" env lean Show.lean || true
   echo "INFO: Show prints $(cat "$W/sv-show.stdout") (the service's value is 2)"
   reader_checks sv-show
 }
 row serve-in-outage serve_in_outage
 
-# serve_at LABEL TREE: `lake serve` without LAKE_REMOTE_EXEC, with the tree's state before and after it
+# serve_at LABEL TREE: `lake serve` without LAKE_REMOTE_EXEC, whose `lean` marks the server's start in
+# $W/LABEL.server-started, with the tree's state before and after it; then the row's checks
 serve_at() {
   local status=0
   tree_state "$1" "$2" before
-  lake_at "$1" "$2" serve < /dev/null || status=$?
+  SERVE_MARK="$W/$1.server-started" LAKE="$SERVE_LAKE" lake_at "$1" "$2" serve < /dev/null || status=$?
   tree_state "$1" "$2" after
   echo "INFO: lake serve without LAKE_REMOTE_EXEC in $2: exit $status"
+  test_cmd_eq '' requests "$1"
+  test_cmd diff "$W/$1.before" "$W/$1.after"
+  no_match_text 'cannot fetch' <(cat "$W/$1.stdout" "$W/$1.stderr")
+  test_exp -e "$W/$1.server-started"
 }
 
 serve_no_session() {
   held_tree ns
   serve_at ns-serve "$W/ns"
-  reader_checks ns-serve
   export FAKE_CAS="$W/ns-cas"
   make_env_tree "$W/ns-eager"
   LAKE_REMOTE_EXEC_LAZY=0 remote_build ns-eager "$W/ns-eager" T.B
   serve_at ns-eager-serve "$W/ns-eager"
-  reader_checks ns-eager-serve
 }
 row serve-no-session-info serve_no_session
 

@@ -717,19 +717,6 @@ failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
   (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
 : IO α := ws.withBuildLock (ws.runFetchMWithLockHeld build cfg caption)
 
-/--
-Runs `build`, the fetch of the command `reader`, which starts no build, as `runFetchM` does, or as
-`runFetchMWithLockHeld` does with `lockHeld`, whose caller holds the workspace lock. The run is in reader mode
-(`heldReader? := some reader`), so every job it starts refuses a build action (`getNoBuild`). Under the user's
-`--no-build`, it is a plain `--no-build` run, whose rules are stricter: they also refuse a producer's rerun. No other
-code sets `heldReader?`.
--/
-public def Workspace.runHeldReader
-  (ws : Workspace) (reader : HeldReader) (build : FetchM α) (cfg : BuildConfig) (caption : String) (lockHeld : Bool)
-: IO α :=
-  let cfg := {cfg with heldReader? := if cfg.noBuild then none else some reader}
-  if lockHeld then ws.runFetchMWithLockHeld build cfg caption else ws.runFetchM build cfg caption
-
 def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
   let result ← monitorJob mctx job
   match result.out with

@@ -10,7 +10,7 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # command under `--no-build` fails, names the module, and sends no `run`. A reader (`lake env lean`, with T.B's
 # `.olean`, `.ilean` and their `.hash` files also removed from the tree, so that it must fetch them) builds nothing and
 # replays no record: it sends the service only `hello` and `materialize`, writes no trace, marker or `.nobuild` file,
-# and fails with a message that names the module, its held file and `lake build <module>:<facet>`; that build reruns
+# and fails with a message that names the module, its held file and `lake build +<module>:<facet>`; that build reruns
 # the record, and the reader then passes. Rows: setup-file-one-lost, setup-file-two-lost (B's rerun needs A's olean by
 # digest, which the store lost too), setup-file-no-build-lost, env-lean-lost and build-facet-lost (a replay needs no
 # blob; a later build of the olean facet fetches, finds it lost, reruns and passes).
@@ -73,7 +73,7 @@ env_lost() {
   status_is nonzero reader_at s4-lost "$W/s4" env lean T/Show.lean
   reader_checks s4-lost
   reader_message s4-lost "$W/s4" T.B olean
-  remote_build s4-fetch "$W/s4" T.B:olean
+  remote_build s4-fetch "$W/s4" +T.B:olean
   test_cmd_eq 'T.B!' module_runs s4-fetch
   reader_at s4-show "$W/s4" env lean T/Show.lean
   test_cmd_eq 3 cat "$W/s4-show.stdout"

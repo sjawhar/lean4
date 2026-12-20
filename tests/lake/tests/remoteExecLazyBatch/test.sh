@@ -134,7 +134,7 @@ lazy_check reader-message "$W/lost" T.A1:olean "$W/lost.stdout" "$W/lost.stderr"
 test_cmd diff -u "$W/lost.state" <(lazy_check trace-state "$W/lost")
 held_only "$W/lost" T.A1
 for mod in "${closure[@]}"; do [ "$mod" = T.A1 ] || held_only "$W/lost" "$mod" olean; done
-remote_build lost-recover "$W/lost" T.A1:olean
+remote_build lost-recover "$W/lost" +T.A1:olean
 test_cmd_eq 'T.A1!' module_runs lost-recover
 service_at lost-again "$W/lost" env lean T/Root.lean
 test_cmd_eq '' requests lost-again run

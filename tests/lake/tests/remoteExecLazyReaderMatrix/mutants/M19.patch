@@ -1,8 +1,8 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 76a03bd7e2..f0ea5b1760 100644
+index 57d1a4b136..05a3d47a1d 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -3908,7 +3908,6 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
+@@ -3934,7 +3934,6 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
          (outputFiles.find? (·.2.1 == ext)).any fun (rel, _, _) =>
            result.outputs.any fun o =>
              o.rel == rel && o.digest == expected.digest && o.executable == expected.executable) do

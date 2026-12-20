@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Theorem Labs. All rights reserved.
 # Released under Apache 2.0 license as described in the file LICENSE.
 
-# Fixtures, faults, commands and assertions of the reader matrix (`test.sh`, whose header describes the cells). Source
+# Fixtures, faults, commands and assertions of the reader matrix (`harness.sh`, whose header describes the cells). Source
 # after `../remoteExec/lazy.sh`.
 
 export W
@@ -44,7 +44,12 @@ cell_variants() {
     build-file-nobuild) if [ "$2" = F16 ]; then echo c1:rst.lost.lac-t.pac-u; fi; return ;;
   esac
   case $2 in
-    F0 | F1 | F3 | F5 | F7 | F8 | F9 | F10 | F12) echo c0 c1 ;;
+    F0 | F1 | F3 | F5 | F7 | F8 | F10 | F12) echo c0 c1 ;;
+    F9)
+      case $cmd in
+        *-nobuild) echo c0 c1 ;;
+        *) for c in c0 c1; do for f in local wait fail; do echo "$c:$f $c:unverified.$f"; done; done ;;
+      esac ;;
     F2) echo c0 c1; if [ "$cmd" = pack ]; then echo c0:cfile; fi ;;
     F4) echo c0:local c0:fail c1:local c1:fail ;;
     F11) echo c0:up c0:down c1:up c1:down ;;
@@ -96,13 +101,13 @@ cell_fixture() {
   esac
 }
 
-# start_var FAULT VARIANT: the variant of the start that a cell copies. F4's and F11's variants change only the command
-# and the builds after it, except F11's `cache`, whose start writes the Lake cache; F16's `changedentry` changes only the
-# cache entry before the recovery.
+# start_var FAULT VARIANT: the variant of the start that a cell copies. F4's, F9's and F11's variants change only the
+# command and the builds after it, except F11's `cache`, whose start writes the Lake cache; F16's `changedentry` changes
+# only the cache entry before the recovery.
 start_var() {
   case $1:$2 in
     F11:cache) echo cache ;;
-    F4:* | F11:*) echo '' ;;
+    F4:* | F9:* | F11:*) echo '' ;;
     *) echo "${2%.changedentry}" ;;
   esac
 }
@@ -225,10 +230,13 @@ setup_check() {
   fi
 }
 
+# lose_blob MODULE EXT: deletes the blob of MODULE's recorded output EXT from the fake's store, which must hold it
 lose_blob() {
-  local digest
+  local digest blob
   digest=$(remote_digest "$T" "$1" "$2")
-  rm -f -- "$FAKE_CAS/${digest%%/*}"
+  blob=$FAKE_CAS/${digest%%/*}
+  setup_check "the fake's store holds the blob of $1's .$2 before its loss" test -n "$digest" -a -f "$blob"
+  rm -f -- "$blob"
 }
 
 drop_local() {
@@ -239,7 +247,8 @@ drop_local() {
 save_orig() { cp "$T/$1" "$d/orig/${1##*/}"; }
 
 # reference_lake: the Lake without this change that builds F16's `rel` start: C_SOURCE_REFERENCE_LAKE, else the Job
-# toolchain's own release Lake, `$BUILD_DIR/bin/lake`. It must be an executable other than the tested Lake.
+# toolchain's own release Lake, `$BUILD_DIR/bin/lake`. It must be an executable other than the tested Lake; the harness
+# runs no `rel` cell where neither names one (`no_reference_lake`), so a failure here is a named reference's.
 reference_lake() {
   local ref=${C_SOURCE_REFERENCE_LAKE:-${BUILD_DIR:+$BUILD_DIR/bin/lake}} tested
   tested=$(command -v "$LAKE")
@@ -248,6 +257,23 @@ reference_lake() {
   setup_check 'F16 needs a reference Lake: C_SOURCE_REFERENCE_LAKE or $BUILD_DIR/bin/lake' test -x "${ref:-/nonexistent}"
   setup_check 'the reference Lake is the tested Lake' test "$(sha256sum < "$ref")" != "$(sha256sum < "$tested")"
   echo "$ref"
+}
+
+# no_reference_lake: succeeds, printing why, when no Lake other than the tested one can build F16's `rel` start: none is
+# named (C_SOURCE_REFERENCE_LAKE) and the toolchain's `$BUILD_DIR/bin/lake` is missing or is the tested Lake, as in the
+# repository's CI
+no_reference_lake() {
+  local ref=${BUILD_DIR:+$BUILD_DIR/bin/lake} tested
+  [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ] || return 1
+  tested=$(command -v "$LAKE")
+  if [ -z "$ref" ] || [ ! -x "$ref" ]; then
+    echo "C_SOURCE_REFERENCE_LAKE is unset and no \$BUILD_DIR/bin/lake is an executable (BUILD_DIR ${BUILD_DIR:-unset})"
+  elif [ "$(sha256sum < "$ref")" = "$(sha256sum < "$tested")" ]; then
+    echo "C_SOURCE_REFERENCE_LAKE is unset and \$BUILD_DIR/bin/lake ($ref) is the tested Lake $tested," \
+      "sha256 $(sha256sum < "$tested" | cut -c1-64)"
+  else
+    return 1
+  fi
 }
 
 fault_setup() {
@@ -275,6 +301,8 @@ fault_setup() {
       fi ;;
     *) remote_build "$L-seed" "$T" T.C ;;
   esac
+  # T.A's input hash of its current source, which names the Lake cache mapping that F13 and F14 must not restore from
+  case $fault in F13 | F14) mx dep-hash "$T" T.A > "$d/A.input" ;; esac
   case $fault in
     F2) if [ "$gvar" = cfile ]; then remote_build "$L-fetch" "$T" $(mx facets "$T" c usage resolved); fi ;;
     F8) service_at "$L-fetch" "$T" build +T.A:olean < /dev/null ;;
@@ -392,29 +420,38 @@ keep_build() {
   mx facts "$W/$1.out" "$W/$1.requests" "$W/$1.status" "$W/$1.facts"
 }
 
-# prep_group KEY: the starts of the group's cells, after the fault, with the setting off (`off`) and on (`on`), and the
-# builds of (d) with the setting off from the same start, made once for every cell of the group (F11: of its start,
-# with the setting on, and no command). F12's build with the edit kept is compared with the same build with the setting
-# on from the same start: with the usage cutoff its decision reads the module's old `.olean`, which a lazy start holds
-# (and whose blob is lost) and an eager start has on disk, a difference of the build and not of the reader.
+# prep_group KEY [rc]: the starts of the group's cells, after the fault, with the setting off (`off`) and on (`on`), and
+# the references of (d), made once for every cell of the group: the builds with the setting off from the same start
+# (F11: of its start, with the setting on, and no command) and F12's build with the edit kept from the setting on's
+# start. With `rc` (F14 and the `rc` cells), the start if no plain cell made it, and the references with
+# LAKE_REMOTE_CACHE set, as those cells' command and builds run: the setting mixes the service into native outputs' keys
+# (`mixNativeService`), so that a first build after a start made without it builds them again.
 prep_group() {
-  local key=$1 fix fault cut gvar
+  local key=$1 rc=${2:-} fix fault cut gvar ref=ref
   IFS=. read -r fix fault cut gvar <<< "$key"
   local G=$W/g/$key
   mkdir -p "$G"
   set -o errtrace
   trap 'echo "line $LINENO: $BASH_COMMAND" >> "$G/error"' ERR
   group_env "$fault" "$cut" "$gvar"
-  if [ "$fault" = F11 ]; then prep_side on; else prep_side off; prep_side on; fi
-  local src=$G/off lazy=0 R=$G/ref
+  if [ ! -f "$G/started" ]; then
+    # A start that failed for the plain cells is not made again
+    [ ! -e "$G/error" ] || exit 1
+    if [ "$fault" = F11 ]; then prep_side on; else prep_side off; prep_side on; fi
+    touch "$G/started"
+  fi
+  if [ -n "$rc" ]; then ref=rcref; export LAKE_REMOTE_CACHE=ok; fi
+  local src=$G/off lazy=0 R=$G/$ref
   if [ "$fault" = F11 ]; then src=$G/on lazy=1; fi
-  if [ "$fault" = F12 ]; then keep_build "g/$key/refkeep" "$G/on" "$G/refkeep" 1; fi
+  if [ "$fault" = F12 ]; then keep_build "g/$key/${ref}keep" "$G/on" "$G/${ref}keep" 1; fi
   cp -a "$src" "$R"
   revert_sources "$R"
-  LAKE_CACHE_DIR="$R/cache" FAKE_CAS="$R/cas" LAKE_REMOTE_EXEC_LAZY=$lazy after_builds "g/$key/ref" "$R/tree"
-  mx final "$R/tree" "$G/ref-final.json" "${MODULES[@]}"
-  touch "$G/ready"
+  LAKE_CACHE_DIR="$R/cache" FAKE_CAS="$R/cas" LAKE_REMOTE_EXEC_LAZY=$lazy after_builds "g/$key/$ref" "$R/tree"
+  mx final "$R/tree" "$G/$ref-final.json" "${MODULES[@]}"
+  touch "$G/$ref-ready"
 }
+
+prep_rc_group() { prep_group "$1" rc; }
 
 # run_command COMMAND LABEL TREE: the matrix command, its exit code in LABEL.status and its whole output in LABEL.all
 run_command() {
@@ -428,9 +465,9 @@ run_command() {
     shake) service_at "$2" "$3" shake T.C ;;
     shake-force) service_at "$2" "$3" shake --force T.C ;;
     setup-file-nobuild) service_at "$2" "$3" setup-file T/C.lean --no-build --no-cache ;;
-    build-file-off) service_at "$2" "$3" build T.B:olean ;;
+    build-file-off) service_at "$2" "$3" build +T.B:olean ;;
     setup-file-off) LAKE_RESTORE_ARTIFACTS=true service_at "$2" "$3" setup-file T/C.lean ;;
-    build-file-nobuild) service_at "$2" "$3" build --no-build T.B:olean ;;
+    build-file-nobuild) service_at "$2" "$3" build --no-build +T.B:olean ;;
   esac < /dev/null || st=$?
   echo "$st" > "$W/$2.status"
   cat "$W/$2.stdout" "$W/$2.stderr" > "$W/$2.all" 2> /dev/null || true
@@ -456,6 +493,8 @@ fault_command() (
       export FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=wait
       (sleep 5; rm -f "$down") & ;;
     F4:*) export FAKE_MATERIALIZE_FAIL="TIMEOUT:$(own_suffix)" LAKE_REMOTE_EXEC_FALLBACK=$var ;;
+    F9:unverified.*) export FAKE_UNVERIFIED=1 LAKE_REMOTE_EXEC_FALLBACK=${var#unverified.} ;;
+    F9:local | F9:wait | F9:fail) export FAKE_GITHASH=$OTHER_GITHASH LAKE_REMOTE_EXEC_FALLBACK=$var ;;
     F9:*) export FAKE_GITHASH=$OTHER_GITHASH LAKE_REMOTE_EXEC_FALLBACK=local ;;
     F10:*) export FAKE_MATERIALIZE_UNCHECKED=1 ;;
   esac
@@ -467,7 +506,8 @@ fault_command() (
 )
 
 # run_side SIDE: the cell's command on SIDE (`on`: with the setting on, but a `*-off` row's), with the listings of (b)
-# and the records before it; for the build rows, also whether the Lake cache holds T.B's `.olean` entry
+# and the records before it; for the build rows, also whether the Lake cache holds T.B's `.olean` entry, and under F13
+# and F14 whether it holds T.A's mapping and entries of its current source
 run_side() {
   local side=$1 lazy=1
   local d=$C/$side
@@ -479,6 +519,7 @@ run_side() {
   if [[ " ${BUILD_COMMANDS[*]} " == *" $cmd "* ]]; then
     mx own-entry "$d/tree" "$d/cache" T.B olean "$d/entry.json" > "$d/entry"
   fi
+  case $fault in F13 | F14) mx cache-mapping "$d/cache" "$(cat "$d/A.input")" > "$d/A-mapping" ;; esac
   fault_command "$side"
   mx list "$d/tree" "$d/cache" "$d/after.json"
 }
@@ -542,7 +583,7 @@ succeeded() {
 # expect_cell: the cell's expected result (EXP: success, reader, integrity, checknobuild or baseline), exit, message and
 # the fault checks of (e). A reader sends no `run`, so no cell expects one.
 expect_cell() {
-  EXP_EXIT=1 EXP_MOD='' EXP_FACET='' E_CHECKS=()
+  EXP_EXIT=1 EXP_MOD='' EXP_FACET='' EXP_CAUSE='' E_CHECKS=()
   if [[ $cmd == *-nobuild || " ${BUILD_COMMANDS[*]} " == *" $cmd "* ]]; then
     EXP=baseline
     return
@@ -559,8 +600,15 @@ expect_cell() {
     F15 | F16 | F17)
       if lost "$var"; then EXP=reader EXP_MOD=T.B E_CHECKS=("lost $own"); else EXP=success E_CHECKS=(fetched); fi ;;
     F9)
-      E_CHECKS=("mismatch $OTHER_GITHASH")
-      if mx materialized-ok "$W/$L/on-cmd.requests"; then EXP=success; else EXP=reader; fi ;;
+      # A reader takes the session's decision before it fetches, as a build does: a refused hello or another Lean
+      # leaves no request after the hello (the connection refuses them anyway). Another Lean counts for exit code 75
+      # unless the fallback is `local`.
+      if [[ $var == unverified.* ]]; then
+        EXP=reader EXP_CAUSE='the build service is refused' E_CHECKS=(refused hello-only)
+      else
+        EXP=reader EXP_CAUSE='the build service runs another Lean' E_CHECKS=("mismatch $OTHER_GITHASH" hello-only)
+        if [ "$var" != local ]; then EXP_EXIT=75; fi
+      fi ;;
     F10) EXP=integrity E_CHECKS=(fetched) ;;
     F11) if [ "$var" = up ]; then EXP=success E_CHECKS=(fetched); else EXP=reader E_CHECKS=(down); fi ;;
     F15u | F16u) EXP=success E_CHECKS=(no-usage-fetch) ;;
@@ -585,6 +633,12 @@ assert_command() {
       .lake/build/lib/lean/T/B.olean .lake/build/lib/lean/T/B.olean.hash .lake/build/lib/lean/T/B.ilean \
       .lake/build/lib/lean/T/B.ilean.hash
   fi
+  # F13's and F14's start must hold what a restore would take: without it, "no restore" holds for any Lake
+  case $fault in
+    F13 | F14)
+      check "(a) T.A's Lake cache mapping and entries of its current source are readable before the command" \
+        same_value "$(cat "$C/on/A-mapping")" present ;;
+  esac
   case $EXP in
     success)
       check '(a) the command succeeds' succeeded "$L/on-cmd"
@@ -594,6 +648,7 @@ assert_command() {
       local args=()
       [ -z "$EXP_MOD" ] || args+=(--module "$EXP_MOD")
       [ -z "$EXP_FACET" ] || args+=(--facet "$EXP_FACET")
+      [ -z "$EXP_CAUSE" ] || args+=(--cause "$EXP_CAUSE")
       check_py '(a) the reader message' reader-message "$on.all" "${args[@]}"
       if [ "$cmd" = serve ]; then check '(a) the server is not started' no_file "$W/$L/on-cmd.server-started"; fi ;;
     integrity)
@@ -612,6 +667,10 @@ assert_command() {
         "$C/on/before.json" "$C/on/after.json" "${full[@]}" ;;
   esac
   if [ "$EXP" != baseline ]; then check '(a) no --no-build text' lacks_text '--no-build' "$on.all"; fi
+  # A reader that refuses the toolchain-mismatch service compiles nothing, so its warning must not say it falls back
+  if [ "$fault" = F9 ] && [ "$EXP" != baseline ]; then
+    check '(a) no "falling back to local compilation"' lacks_text 'falling back to local compilation' "$on.all"
+  fi
   if [ "$cmd" = shake ] && { [ "$fault" = F7 ] || [ "$fault" = F12 ]; }; then
     check '(a) plain shake stops at checkNoBuild with the setting off too' same_value "$EXP" checknobuild
   fi
@@ -647,15 +706,19 @@ assert_builds() {
   if [[ $cmd == *-off ]]; then return; fi
   if [ "$fault" = F12 ]; then
     keep_build "$L/keep" "$C/on" "$C/keep" 1
-    check_py '(d) the build with the edit kept' compare keep "$W/g/$key/refkeep.facts" "$W/$L/keep.facts"
+    keep_build "$L/keep-off" "$C/off" "$C/keep-off" 0
+    check_py '(d) the build with the edit kept, setting on against off' compare keep "$W/$L/keep-off.facts" \
+      "$W/$L/keep.facts"
+    check_py '(d) the build with the edit kept, against the setting on without the command' compare keep \
+      "$G/${ref}keep.facts" "$W/$L/keep.facts"
   fi
   revert_sources "$C/on"
   after_builds "$L/on" "$tree"
   for i in 1 2 3; do
-    check_py "(d) build $i" compare "b$i" "$W/g/$key/ref-b$i.facts" "$W/$L/on-b$i.facts"
+    check_py "(d) build $i" compare "b$i" "$G/$ref-b$i.facts" "$W/$L/on-b$i.facts"
   done
   mx final "$tree" "$C/on-final.json" "${MODULES[@]}"
-  check_py '(d) the final traces' compare final "$G/ref-final.json" "$C/on-final.json"
+  check_py '(d) the final traces' compare final "$G/$ref-final.json" "$C/on-final.json"
   if [ "$EXP" = reader ]; then case $fault in F5 | F15 | F16 | F17) recover ;; esac; fi
 }
 
@@ -664,14 +727,14 @@ assert_builds() {
 # too), the build that it names, and the command again; plain shake's `checkNoBuild` can find T.C out of date after
 # T.B's compile and name `lake build`, which the recovery then runs. The command at last succeeds with no run.
 recover() {
-  local tree=$C/on/tree out=$L/on-cmd facet named=' ' k=0
+  local tree=$C/on/tree out=$L/on-cmd target named=' ' k=0
   while :; do
     k=$((k + 1))
-    facet=$(mx reader-facet "$W/$out.all" T.B)
-    if [ "$k" = 1 ]; then facet=${facet:-T.B:olean}; fi
-    if [ -z "$facet" ] || [[ $named == *" $facet "* ]]; then break; fi
-    named+="$facet "
-    named_build "$facet" "$L/on-r$k"
+    target=$(mx reader-facet "$W/$out.all" T.B)
+    if [ "$k" = 1 ]; then target=${target:-+T.B:olean}; fi
+    if [ -z "$target" ] || [[ $named == *" $target "* ]]; then break; fi
+    named+="$target "
+    named_build "$target" "$L/on-r$k"
     out=$L/on-r${k}c
     run_command "$cmd" "$out" "$tree"
     if [ "$cmd" = shake ] && has_text 'there are out of date oleans' "$W/$out.all"; then
@@ -688,28 +751,30 @@ recover() {
   check '(r) with no run' no_run "$out"
 }
 
-# named_build FACET LABEL: `lake build FACET`, as a reader message names it. Its case is the one that the cell's settings
-# and start give, asserted before it runs: with the file's entry in the Lake cache (`entry_expected`), which the package
-# reads, the build sends no run and links the entry into the build directory, with its `.hash` and the record's digest.
-# Otherwise it sends one run of T.B's action of today, which under F5 and F16 recovers alone and under F15 and F17 (a
-# kept record of other inputs) exits 1, retires the record and names `lake build T.B`, which then compiles T.B on the
-# service. F16's `changedentry` changes one byte of the entry first, at the same size: the build warns, drops the link
-# and fetches the file, so it takes the chain without the entry, and leaves no file with the changed bytes.
+# named_build TARGET LABEL: `lake build TARGET`, as a reader message names it (`+<module>:<facet>`). Its case is the one
+# that the cell's settings and start give, asserted before it runs: with the file's entry in the Lake cache
+# (`entry_expected`), which the package reads, the build sends no run and links the entry into the build directory,
+# with its `.hash` and the record's digest. Otherwise it sends one run of T.B's action of today, which under F5 and F16
+# is the record's and recovers alone, and under F15 and F17 (a kept record of other inputs) exits 1, retires the record
+# and names `lake build T.B`, which then compiles T.B on the service with that action. F16's `changedentry` changes one
+# byte of the entry first, at the same size: the build warns, drops the link and fetches the file, so it takes the
+# chain without the entry, and leaves no file with the changed bytes.
 named_build() {
-  local facet=$1 lb=$2 tree=$C/on/tree
+  local target=$1 lb=$2 tree=$C/on/tree
+  local facet=${target#+}
   local mod=${facet%%:*} ext=${facet#*:} want=absent got readable=no writable=no changed='' st keys
   if entry_expected "$ext"; then want=present; fi
   if cache_readable; then readable=yes; fi
   if cache_writable; then writable=yes; fi
   got=$(mx own-entry "$tree" "$LAKE_CACHE_DIR" "$mod" "$ext" "$W/$lb.entry.json")
-  echo "recovery: lake build $facet; Lake cache entry $want (expected), cache readable $readable, writable $writable," \
+  echo "recovery: lake build $target; Lake cache entry $want (expected), cache readable $readable, writable $writable," \
     "LAKE_RESTORE_ARTIFACTS=${LAKE_RESTORE_ARTIFACTS:-unset}"
   check "(r) $facet's entry is $want in the Lake cache before the named build" same_value "$got" "$want"
   if [[ $var == *.changedentry ]] && [ "$got" = present ]; then
     changed=$(mx change-byte "$W/$lb.entry.json")
     echo "changed one byte of the entry, at the same size: sha $changed"
   fi
-  run_build_cmd "$lb" "$tree" "$facet"
+  run_build_cmd "$lb" "$tree" "$target"
   mx own-files "$lb" "$tree" "$LAKE_CACHE_DIR" "$mod" "$W/$lb.entry.json"
   st=$(cat "$W/$lb.status")
   if [ "$want" = present ] && [ "$readable" = yes ] && [ -z "$changed" ]; then
@@ -727,11 +792,9 @@ named_build() {
   case $fault in
     F5 | F16)
       check '(r) the named build recovers alone' same_value "$st" 0
-      if [ "$fault" = F5 ] || [ -n "$changed" ]; then
-        check "(r) its run is $mod's action of today, the record's" same_value "$keys" \
-          "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["action"])' \
-            "$C/on/records.json" "$mod")"
-      fi ;;
+      check "(r) its run is $mod's action of today, the record's" same_value "$keys" \
+        "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["action"])' \
+          "$C/on/records.json" "$mod")" ;;
     F15 | F17)
       check '(r) the named build exits 1' same_value "$st" 1
       check '(r) it writes the marker' test -n "$(markers_of "$tree")"
@@ -762,9 +825,9 @@ run_build_cmd() {
 }
 
 run_cell() {
-  local id=$1 cmd fault cut var rc=0
+  local id=$1 cmd fault cut var rc=0 ref=ref
   IFS=: read -r cmd fault cut var <<< "$id"
-  if needs_rc "$id"; then rc=1; fi
+  if needs_rc "$id"; then rc=1 ref=rcref; fi
   var=$(base_var "$var")
   local key
   key=$(group_of "$id")
@@ -772,8 +835,8 @@ run_cell() {
   local C=$W/c/$cdir L=c/$cdir gvar
   gvar=$(start_var "$fault" "$var")
   mkdir -p "$C"
-  echo "### CELL $id (group $key)"
-  if [ ! -f "$G/ready" ]; then
+  echo "### CELL $id (group $key, references $ref)"
+  if [ ! -f "$G/$ref-ready" ]; then
     echo "the start of group $key failed: $(cat "$G/error" 2> /dev/null)" | tee "$C/error"
     return 1
   fi

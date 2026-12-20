@@ -387,7 +387,7 @@ READER_FACETS = ('olean', 'olean.server', 'olean.private', 'ilean', 'ir', 'ir.si
 def reader_message(tree, specs, *outs):
     """The text of the files `outs` holds the reader message of one of `specs` (`|`-separated, each `MODULE` or
     `MODULE:EXT,...`, by default every held facet): in this order `MODULE: `, the absolute path of a held file of the
-    module under the tree's `.lake/build`, and ``run `lake build MODULE:EXT` `` with that file's extension."""
+    module under the tree's `.lake/build`, and ``run `lake build +MODULE:EXT` `` with that file's extension."""
     text = ''.join(Path(out).read_text() for out in outs)
     roots = {str(Path(tree).resolve()), str(Path(tree).absolute())}
     tried = []
@@ -397,7 +397,7 @@ def reader_message(tree, specs, *outs):
             assert ext in READER_FACETS, spec
             rel = str(local_path('', mod, ext))
             for root in roots:
-                pieces = (f'{mod}: ', root + '/' + rel, f'run `lake build {mod}:{ext}`')
+                pieces = (f'{mod}: ', root + '/' + rel, f'run `lake build +{mod}:{ext}`')
                 tried.append(pieces)
                 if re.search('.*?'.join(map(re.escape, pieces)), text, re.S):
                     print('READER MESSAGE', mod, ext)

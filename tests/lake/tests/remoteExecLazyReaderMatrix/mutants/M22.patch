@@ -1,15 +1,13 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 68b384910a..31e5f1701b 100644
+index 57d1a4b136..cd99ef01e9 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -1852,9 +1852,7 @@ def Module.restoreFromCacheEntry? (mod : Module) (out : RemoteExec.RecordOutput)
- def Module.restoreFromCacheEntries (mod : Module)
-     (files : Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) :
-     JobM (Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) :=
--  files.filterM fun (o, file, descr?) => do
--    let some descr := descr? | return true
--    return (← mod.restoreFromCacheEntry? o file descr) != some true
-+  pure files
- 
- /-- The missing files of a selected record. In lazy mode, a build first restores each from its entry in the local Lake
- cache (`restoreFromCacheEntry?`). The bridge installs the recorded bytes and executable bit;
+@@ -1871,7 +1871,7 @@ partial def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Rec
+   let mut fetched := true
+   unless mine.isEmpty do
+     try
+-      let mine ← if s.cfg.lazy then
++      let mine ← if false then
+           mine.filterM fun (o, file, descr?) => do
+             let some descr := descr? | return true
+             return !(← mod.restoreFromCacheEntry o file descr)

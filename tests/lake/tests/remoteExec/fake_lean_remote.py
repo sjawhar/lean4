@@ -622,8 +622,10 @@ def hello(p):
     time.sleep(float(os.environ.get("FAKE_HELLO_DELAY_S") or 0))
     res = hello_answer(p)
     _inline_source_path = res.get("inlineSourcePath") is True
-    # The answer too, with its time, so a test can tell when the service answered again
-    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time()})
+    # The answer too, with its time, so a test can tell when the service answered again, and with the toolchain that it
+    # answered and whether it verified it, so a test can tell which toolchain fault the client met
+    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(),
+                 "toolchainVerified": res.get("toolchainVerified"), "toolchainGithash": res.get("toolchainGithash")})
     return res
 
 

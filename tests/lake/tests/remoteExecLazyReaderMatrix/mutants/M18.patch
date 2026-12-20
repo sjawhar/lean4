@@ -1,8 +1,8 @@
 diff --git a/src/lake/Lake/Build/RemoteExec.lean b/src/lake/Lake/Build/RemoteExec.lean
-index 828ace7c27..db76afdfe2 100644
+index ad1fae57f7..8f9ca087dc 100644
 --- a/src/lake/Lake/Build/RemoteExec.lean
 +++ b/src/lake/Lake/Build/RemoteExec.lean
-@@ -1794,7 +1794,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
+@@ -1812,7 +1812,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
            files.filter fun (digest, _, _) => isLostBlob e digest
      let (epoch, answer) : Nat × Except RemoteExec.Error RemoteExec.MaterializeResult ←
        if missing.isEmpty then pure (epoch, answer) else do
