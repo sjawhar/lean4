@@ -225,7 +225,10 @@ test_cmd_eq T.B run_targets mtime-edited
 test_cmd_eq 'executed T.B' remote_results mtime-edited executed
 
 # E has compiled against D, then Slow holds the request before M's decision.
-# The second workspace changes D before Lake checks whether to keep M's proof.
+# The second workspace changes D before Lake checks whether to keep M's proof. A service request takes an import by
+# the digest of its record, so M's compile reads the D that the first build replayed and hashed, never the one the
+# second workspace wrote: with the used edit the race build succeeds with an M compiled against the old D, and the
+# next build sees D changed, compiles M again and fails, as a fresh build of the new D does.
 for edit in unused used; do (
   shared="$W/race-$edit"
   export FAKE_CAS="$shared-cas"
@@ -248,6 +251,7 @@ for edit in unused used; do (
   if [ "$edit" = unused ]; then
     printf 'def unrelated : Nat := 0\n' >> "$shared/dep/D.lean"
   else
+    cp "$shared/dep/.lake/build/lib/lean/D.trace" "$W/race-used-D-old.trace"
     printf '/-! The changed shared input. -/\ndef sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
   fi
   remote_build "race-dep-$edit" "$shared/second" D
@@ -262,17 +266,47 @@ for edit in unused used; do (
     usepack_part "$shared/first/$OUT/M.usepack" k > "$W/race-unused-after.key"
     test_cmd cmp "$W/race-unused.key" "$W/race-unused-after.key"
   else
-    test_exp "$status" = 1
+    test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
-    match_text 'T/M.lean' "$W/race-used.out"
     assert_no_keep race-used
+    "$PYTHON" - "$W/race-used.requests" "$W/race-used-D-old.trace" <<'PY'
+import json, sys
+from pathlib import Path
+
+log, old = map(Path, sys.argv[1:])
+want = json.loads(old.read_text())['remote']['outputs']['olean']['digest']
+req, = (r['params'] for r in map(json.loads, log.read_text().splitlines())
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.M')
+imp, = (i for i in req['inputs'] if i['rel'].endswith('/D.olean'))
+assert 'path' not in imp and imp['digest'] == want, (imp, want)
+PY
+    # M's output is a compile against the old D: a fresh tree of the same sources with the old D compiles the same
+    ctl="$W/race-used-old"
+    make_shared "$ctl"
+    cp "$shared/first/T/E.lean" "$shared/first/T/Slow.lean" "$shared/first/T/M.lean" "$ctl/first/T/"
+    build_at race-used-old "$ctl/first" T.M
+    test_cmd cmp "$ctl/first/$OUT/M.olean" "$shared/first/$OUT/M.olean"
+    # The next build sees D changed and compiles M again, which fails, as a fresh build of the new D fails
+    remote_status 1 race-used-next "$shared/first" -v T.M
+    match_text 'T/M.lean' "$W/race-used-next.out"
+    match_pat '^T\.M$' <(run_targets race-used-next)
+    assert_no_keep race-used-next
     test_exp ! -e "$shared/first/$OUT/M.olean"
     assert_no_records "$shared/first/$OUT/M"
+    fresh="$W/race-used-new"
+    make_shared "$fresh"
+    cp "$shared/dep/D.lean" "$fresh/dep/D.lean"
+    cp "$shared/first/T/E.lean" "$shared/first/T/Slow.lean" "$shared/first/T/M.lean" "$fresh/first/T/"
+    build_status=0
+    build_at race-used-new "$fresh/first" T.M || build_status=$?
+    test_exp "$build_status" != 0
+    match_text 'T/M.lean' "$W/race-used-new.out"
   fi
 ); done
 
-# The request for M reads new bytes for D after Lake took its pre-compile closure.
-# The proof pins the bytes the compiler read; the resulting pack must omit the key.
+# The fake reads M's inputs only after the second workspace replaced D, but the request takes D by the digest of D's
+# record from this build, so M is compiled against the D that Lake hashed: M, whose proof needs the new D, fails and
+# leaves no records and no keep; the next build sees D changed and compiles M against the new D, with a key.
 (
   shared="$W/race-key"
   make_shared "$shared"
@@ -290,14 +324,19 @@ for edit in unused used; do (
   printf 'module\n/-! The replacement shared input. -/\npublic def sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
   remote_build race-key-dep "$shared/second" D
   touch "$barrier.go"
-  wait "$pid"
+  status=0
+  wait "$pid" || status=$?
   trap - EXIT
-  test_cmd_eq 'executed T.M' remote_results race-key executed
+  test_exp "$status" = 1
+  match_text 'T/M.lean' "$W/race-key.out"
+  assert_no_keep race-key
+  test_exp ! -e "$shared/first/$OUT/M.olean"
+  assert_no_records "$shared/first/$OUT/M"
+  remote_build race-key-next "$shared/first" T.M
+  test_cmd_eq 'executed T.M' remote_results race-key-next executed
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
-  usepack_has "$pack" u
-  usepack_has "$pack" v
-  if usepack_has "$pack" k; then echo 'FAILURE: raced T.M has a key'; exit 1; fi
+  for part in k u v; do usepack_has "$pack" "$part"; done
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage.
