@@ -2364,13 +2364,22 @@ structure Both where
 
 abbrev Replay := StateT Both IO
 
-/-- Runs one transition through both instances and compares their outcomes and tables. -/
+/--
+Runs one transition through both instances and compares their outcomes and tables, and each
+instance's outcome with `expected?`.
+-/
 def Replay.step (name : String) (encode : α → List Nat)
-    (step : ∀ {n : Type → Type} [Monad n] [TableStore Nat Nat n], n (Outcome α)) : Replay Unit := do
+    (step : ∀ {n : Type → Type} [Monad n] [TableStore Nat Nat n], n (Outcome α))
+    (expected? : Option (Outcome α) := none) : Replay Unit := do
   let b ← get
   let (o, after) := Id.run ((@step (StateT ModelTable Id) _ _).run b.table)
   let ((got, writes), cells) ← ((@step Counted _ _).run b.writes).run b.cells
-  if let some message := divergence (encodeOutcome encode o) after (encodeOutcome encode got) (← cells.toTable) then
+  let outcome := encodeOutcome encode o
+  let runtimeOutcome := encodeOutcome encode got
+  if let some expected := expected?.map (encodeOutcome encode) then
+    unless outcome == expected && runtimeOutcome == expected do
+      throw <| IO.userError s!"hold sequence {b.name}: step {b.steps + 1} {name}: expected outcome {expected}, pure instance {outcome}, runtime instance {runtimeOutcome}"
+  if let some message := divergence outcome after runtimeOutcome (← cells.toTable) then
     throw <| IO.userError s!"hold sequence {b.name}: step {b.steps + 1} {name}: {message}"
   set {b with table := after, cells, steps := b.steps + 1, writes}
 
@@ -2392,11 +2401,14 @@ def Replay.fourRecords : Replay Unit := do
   for key in [0:4] do Replay.reserve key
 
 def Replay.join (R : IdReaders) (target : Nat) (stack : List Nat) (owner? : Option Nat)
-    (scope? : Option Nat := none) (outlivesOwner : Bool := false) : Replay Unit :=
+    (scope? : Option Nat := none) (outlivesOwner : Bool := false)
+    (expected? : Option (Outcome (Except (List Nat) JoinId)) := none) : Replay Unit :=
   Replay.step s!"join {target} {stack}" encodeJoin (R.join target stack owner? scope? outlivesOwner)
+    expected?
 
-def Replay.checkFetch (R : IdReaders) (source : Nat) (target : Target Nat Nat) : Replay Unit :=
-  Replay.step s!"checkFetch {source}" encodeCycle (R.checkFetch source target)
+def Replay.checkFetch (R : IdReaders) (source : Nat) (target : Target Nat Nat)
+    (expected? : Option (Outcome (Option (List Nat))) := none) : Replay Unit :=
+  Replay.step s!"checkFetch {source}" encodeCycle (R.checkFetch source target) expected?
 
 def Replay.checkJoins (R : IdReaders) : Replay Unit :=
   Replay.step "checkJoins" encodeCycle R.checkJoins
@@ -2550,10 +2562,48 @@ def replaySnapshotLinks : Replay Unit := do
   Replay.hold 6 1 [(9, 2)]
   Replay.checkFetch R 0 (.snapshot 51)
 
+/--
+Two counted joins of `A` whose cycles one fetch closes differently. `B`'s creation fetched `C`; `B`'s
+task `10` and `C`'s task `20` each fetched and joined `A`, `B`'s first when `bFirst`; then `A`'s
+creation fetches `B`. `B`'s join closes `[A, B, A]` and `C`'s closes `[A, B, C, A]`, since `B → A` is
+not `C`'s join's own edge. The fetch check names the older join's cycle.
+-/
+def replayOldestJoin (bFirst : Bool) : Replay Unit := do
+  let (a, b, c, bTask, cTask) := (0, 1, 2, 10, 20)
+  let token := viewOf [(bTask, ({record := b, live := true} : TokenView)),
+    (cTask, {record := c, live := true})]
+  let edges (joined : List Nat) (closing : Bool) : Nat → Id (List (Target Nat Nat × Option Nat)) :=
+    fun r => pure <|
+      if r == a then (if closing then [(.key b, none)] else [])
+      else if r == b then
+        (if joined.contains b then [(.key a, some bTask), (.key c, none)] else [(.key c, none)])
+      else if r == c && joined.contains c then [(.key a, some cTask)] else []
+  let readers (joined : List Nat) (closing : Bool) : IdReaders := {token, edges := edges joined closing}
+  for key in [a, b, c] do Replay.reserve key
+  Replay.complete c c []
+  Replay.checkFetch (readers [] false) b (.key c) (expected? := some {value := none})
+  Replay.complete b b []
+  let joinA (owner task id : Nat) (joined : List Nat) : Replay Unit :=
+    Replay.join (readers joined false) a [a, owner] (some owner) (scope? := some task)
+      (expected? := some {value := .ok id})
+  if bFirst then
+    joinA b bTask 0 [b]
+    joinA c cTask 1 [b, c]
+  else
+    joinA c cTask 0 [c]
+    joinA b bTask 1 [b, c]
+  let older := if bFirst then [a, b, a] else [a, b, c, a]
+  Replay.checkFetch (readers [b, c] true) a (.key b) (expected? := some {value := some older})
+
 def replay (name : String) (seq : Replay Unit) : IO Both := do
   let table : ModelTable := emptyTable
   let (_, b) ← seq.run {name, table, cells := ← CellTable.ofTable table}
   return b
+
+def checkOldestJoin : IO Unit := do
+  for bFirst in [true, false] do
+    discard <| replay s!"checkOldestJoin bFirst={bFirst}" (replayOldestJoin bFirst)
+  IO.println "API checks: a fetch that closes two joins' cycles names the older join's cycle passed"
 
 /--
 The model's steps never hold a task, so the API checks' hold sequences run through both instances
@@ -2964,6 +3014,7 @@ def main : IO Unit := do
   checkSnapshots
   checkHolds
   checkJoinEdge
+  checkOldestJoin
   checkHeldOwnKey
   checkSnapshotLinks
   checkKeptLinks

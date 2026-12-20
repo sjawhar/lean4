@@ -103,6 +103,7 @@ edge_cycles = {
     "holderFailurePrecedence": ["@storeOnceEdges:b", "@storeOnceEdges:l"],
     "tokenlessJob": ["@storeOnceEdges:k", "@storeOnceEdges:x", "@storeOnceEdges:z"],
     "forwardedJoinedJob": ["@storeOnceEdges:a", "@storeOnceEdges:x"],
+    "leaseOwnerCreationEdge": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
     "rawWorkEdge": ["@storeOnceEdges:k", "@storeOnceEdges:w", "@storeOnceEdges:z"],
 }
 # A set of keys cannot tell a hold chain from the stack order, so these cases also fix each error's list.
@@ -146,11 +147,13 @@ edge_made = {
     "forwardedJoinedJob": ["a", "x"],
     "rawWorkEdge": ["k", "l", "w", "z"],
     "snapshotFinished": ["k", "l", "m", "w"],
+    "snapshotFinishedHeld": ["k", "l", "m", "w"],
     "snapshotUnfinished": ["l", "m", "w"],
     "snapshotUnfinishedReordered": ["l", "m", "w"],
     "snapshotHeldDetached": ["l", "m", "w"],
     "detachedEdgeEnds": ["a", "k", "x"],
-    "fallbackSnapshot": ["a", "k"],
+    "fallbackSnapshot": ["a", "k", "x"],
+    "leaseOwnerCreationEdge": ["a", "k"],
     "internalRunnerEndedJoin-async": ["a", "k"],
     "internalRunnerEndedJoin-mapM": ["a", "k"],
     "internalRunnerEndedJoin-bindM": ["a", "k"],
@@ -238,11 +241,13 @@ elif name in edge_made:
         "tokenlessJob": "x",
         "forwardedJoinedJob": "a",
         "snapshotFinished": "w",
+        "snapshotFinishedHeld": "w",
         "snapshotUnfinished": "w",
         "snapshotUnfinishedReordered": "w",
         "snapshotHeldDetached": "w",
         "detachedEdgeEnds": "a",
         "fallbackSnapshot": "a",
+        "leaseOwnerCreationEdge": "a",
         "internalRunnerEndedJoin-async": "a",
         "internalRunnerEndedJoin-mapM": "a",
         "internalRunnerEndedJoin-bindM": "a",
@@ -259,6 +264,7 @@ elif name in edge_made:
     ended = {
         "sameRecordEdgeRevival": ["E"],
         "snapshotFinished": ["J"],
+        "snapshotFinishedHeld": ["J"],
         "handedOnByBind": ["C"],
         "handedOnByZip": ["C"],
         "handedOnByCollection": ["C"],
@@ -283,6 +289,7 @@ elif name in edge_made:
         "tokenlessJob": ["C"],
         "detachedEdgeEnds": ["E"],
         "fallbackSnapshot": ["T"],
+        "leaseOwnerCreationEdge": ["T"],
         "internalRunnerEndedJoin-async": ["J"],
         "internalRunnerEndedJoin-mapM": ["J"],
         "internalRunnerEndedJoin-bindM": ["J"],
@@ -361,14 +368,18 @@ elif name in edge_made:
         rejected = text.find("L2 delayed hold rejected at once")
         require(published >= 0 and rejected > published,
                 "L2's second hold was not rejected after publishing its gated job")
-    if name in {"snapshotFinished", "snapshotUnfinished", "snapshotUnfinishedReordered",
-                "snapshotHeldDetached"}:
-        state = "finished" if name == "snapshotFinished" else "unfinished"
+    if name in {"snapshotFinished", "snapshotFinishedHeld", "snapshotUnfinished",
+                "snapshotUnfinishedReordered", "snapshotHeldDetached"}:
+        state = "finished" if name in {"snapshotFinished", "snapshotFinishedHeld"} else "unfinished"
         require(f"snapshot hit {state} J" in text, "wrong snapshot job completion state")
     if name == "snapshotUnfinishedReordered":
         require("D hit M during W's join" in text, "D's hit of M did not run during W's join")
     if name == "rawWorkEdge":
         require("J hit Z reservations=1 joins=0" in text, "raw work did not hit Z's stored job")
+    if name == "leaseOwnerCreationEdge":
+        returned = text.find("A returns K's job")
+        t_ended = text.find("T ended")
+        require(0 <= returned < t_ended, "A did not return K's job before T ended")
 elif base in {"forwardedStarted", "startedWorkEdge"} or name in started_cycles:
     expected = started_cycles.get(name)
     if expected is None:
