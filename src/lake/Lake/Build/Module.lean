@@ -4240,7 +4240,7 @@ included, nor, with the usage cutoff on, from outputs that the cutoff kept for a
 def needsSharedCacheCheck (savedTrace : SavedTrace) (inputHash : Hash) : JobM Bool := do
   if (← getLakeEnv).remoteCache?.isNone then return false
   let .ok data := savedTrace | return false
-  return data.depHash == inputHash && data.remote?.isNone && !data.fromRemoteCache
+  return data.depHash == inputHash && data.remote?.isNone && !savedTrace.fromRemoteCache
 
 /--
 Replays a current trace or restores a Lake cache hit, including a checked shared-cache entry. The cutoff may then keep
@@ -4249,11 +4249,14 @@ unreadable or stale. A trace without a record or with an archive mark gets only 
 Otherwise sends the action (`buildRemote`). Its trace and cache mapping, when written, use the hash of the
 inputs after promotion. Returns `none` when the `local` fallback must fetch the outputs instead. Records the
 outputs stamp (`stamp`) after a replay, of the replayed trace's descriptions, and after the service's run, of the
-descriptions of its outputs.
+descriptions of its outputs. `fromCache` reads the shared mapping only with `readShared`: once the shared check of a
+current trace (`needsSharedCacheCheck`) has read it, the later lookups take only the Lake cache, so a miss costs one
+read.
 -/
 def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
     (savedTrace : SavedTrace)
-    (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → JobM (Option ModuleOutputArtifacts))
+    (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → (readShared : Bool) →
+      JobM (Option ModuleOutputArtifacts))
     (stamp : ModuleOutputDescrs → JobM Unit) : JobM (Option ModuleOutputArtifacts) := do
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -4264,7 +4267,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   if shared then
     line.found.set none
     -- A local trace or mapping cannot vouch for the shared entry, even when its input hash is current.
-    if let some arts ← fromCache .missing (fun _ _ => pure true) then
+    if let some arts ← fromCache .missing (fun _ _ => pure true) true then
       line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
       return some arts
   -- A failed unpack removes the outputs and the trace
@@ -4288,7 +4291,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     needServiceRecord s usage remote? fromArchive
   let findCached := do
     line.found.set none
-    fromCache savedTrace needRecord
+    fromCache savedTrace needRecord (!shared)
   let finishRestore (arts : ModuleOutputArtifacts) (pos : Log.Pos) : JobM (Option ModuleOutputArtifacts) := do
     if let some record := arts.remote? then
       unless s.cfg.lazy do
@@ -4895,14 +4898,15 @@ where
     if compiledFor == inputHash then return
     queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
   fromLocalCache (presetup : ModulePreSetup) (line : ModuleLine) (savedTrace : SavedTrace)
-      (needRecord : Option RemoteExec.Record → Bool → JobM Bool) : JobM (Option ModuleOutputArtifacts) := do
+      (needRecord : Option RemoteExec.Record → Bool → JobM Bool) (readShared : Bool) :
+      JobM (Option ModuleOutputArtifacts) := do
     let restore? : Option Bool ←
       if (← mod.pkg.isArtifactCacheWritable) then some <$> mod.pkg.restoreAllArtifacts
       else if (← mod.pkg.isArtifactCacheReadable) then pure (some true)
       else pure none
     let some restore := restore? | return none
     match ← fetchFromCache? presetup savedTrace restore (some line)
-        (remoteRead := (← getLakeEnv).remoteCache?.isSome) (sharedFirst := true)
+        (remoteRead := readShared && (← getLakeEnv).remoteCache?.isSome) (sharedFirst := true)
         (needRecord := needRecord) with
     | .complete arts => return some arts
     | .incomplete savedTrace (some ltar) =>
@@ -4915,7 +4919,11 @@ where
       let cacheWith? := if writable then some restore else none
       let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
           savedTrace.moduleOutputDescrs? cacheWith?
-        | return none
+        | do
+          -- Outputs that failed the check must not stay with the unpack's trace, which can have the shared-cache mark
+          mod.clearOutputArtifacts
+          removeFileIfExists mod.traceFile
+          return none
       line.outcome.set (.error "source-changed")
       mod.checkSourceUnchanged presetup
       line.outcome.set (.error "materialize")

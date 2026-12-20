@@ -22,6 +22,10 @@
   restore_check.py unmarked TRACE                    the trace has neither mark and no service record
   restore_check.py no-mark TREE...                   each TREE's build directory holds a trace, and none of its
                                                      traces has the shared-cache mark
+  restore_check.py archived-mark ARCHIVE MEMBER      the gzipped tar ARCHIVE holds the trace MEMBER (a path in the
+                                                     build directory) with the shared-cache mark
+  restore_check.py add-archive-mark TRACE            adds the archive mark to the trace TRACE, which has the
+                                                     shared-cache mark, so that it has both
   restore_check.py retire TRACE CACHE                rejects the service record of the trace TRACE, which the Lake
                                                      cache CACHE's mapping of the trace's input also holds, as
                                                      `Module.retireRecord` does: writes the rejection's marker
@@ -65,7 +69,7 @@
   restore_check.py drop DIR PATTERN                  removes each mapping in DIR whose target the regular
                                                      expression PATTERN finds, and prints its target
 """
-import hashlib, json, re, shutil, sys
+import hashlib, json, os, re, shutil, sys, tarfile
 from pathlib import Path
 
 BUILD = Path('.lake/build')
@@ -201,6 +205,23 @@ def no_mark(trees):
         marked = [str(t) for t in traces if 'fromRemoteCache' in json.loads(t.read_text())]
         assert not marked, f'{tree}: the shared-cache mark in {", ".join(marked)}'
         print(f'{tree}: {len(traces)} traces, none with the shared-cache mark')
+
+
+def archived_mark(archive, member):
+    with tarfile.open(archive) as tar:
+        found, = [m for m in tar.getmembers() if os.path.normpath(m.name) == os.path.normpath(member)]
+        data = json.load(tar.extractfile(found))
+    assert data.get('fromRemoteCache') is True, f'{archive}: {member} has no shared-cache mark'
+    print(f'{archive}: {member} has the shared-cache mark')
+
+
+def add_archive_mark(trace):
+    path = Path(trace)
+    data = json.loads(path.read_text())
+    assert data.get('fromRemoteCache') is True and 'fromArchive' not in data, \
+        f'{trace}: not a trace with the shared-cache mark alone'
+    path.write_text(json.dumps(dict(data, fromArchive=True)))
+    print(f'{trace}: has both marks')
 
 
 def retire(trace, cache):
@@ -408,6 +429,10 @@ def main():
         unmarked(*args)
     elif command == 'no-mark':
         no_mark(args)
+    elif command == 'archived-mark':
+        archived_mark(*args)
+    elif command == 'add-archive-mark':
+        add_archive_mark(*args)
     elif command == 'retire':
         retire(*args)
     elif command == 'shared-reads':

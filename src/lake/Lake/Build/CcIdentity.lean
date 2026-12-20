@@ -135,8 +135,8 @@ has not exited `timeLimitMs` after it started: then Lake kills it and the run fa
 without the workspace build lock (`spawnProc` with `inheritBuildLock := false`), which a process
 that outlives Lake would keep.
 
-On POSIX, the process runs in a session and process group of its own, and `sh` sends its standard
-output and error to files in a new private temporary directory. Lake looks every 20 ms whether the
+On POSIX, the process runs in a session and process group of its own, and `/bin/sh` (whatever `PATH` holds) sends
+its standard output and error to files in a new private temporary directory. Lake looks every 20 ms whether the
 process has exited, and then reads the files up to the sizes they have at that time. At the time
 limit, Lake sends `SIGKILL` to the process group (`IO.Process.Child.kill`). The run ends with the
 process itself: a process that it leaves behind, in its process group or in another, may keep the
@@ -155,7 +155,7 @@ def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Proce
     -- The directory, the program and its arguments are the script's positional parameters
     let script := "d=$1; shift; exec \"$@\" >\"$d/stdout\" 2>\"$d/stderr\""
     let child ← spawnProc (inheritBuildLock := false) {args with
-      cmd := "sh", args := #["-c", script, "sh", dir.toString, args.cmd] ++ args.args
+      cmd := "/bin/sh", args := #["-c", script, "sh", dir.toString, args.cmd] ++ args.args
       stdin := .null, stdout := .null, stderr := .null, setsid := true}
     let deadline := (← IO.monoMsNow) + timeLimitMs
     if let some exitCode ← tryWaitUntil child deadline then

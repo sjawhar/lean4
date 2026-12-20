@@ -16,9 +16,10 @@ wrap_base_lake
 # that the service built under that key, and never restores one that an older Lake recorded there. A second build that
 # replays every native output reads nothing from the shared cache. A C compiler that cannot run, or that never answers,
 # makes the lookup a miss, and a process that a call of the compiler leaves holding the call's output delays neither the
-# build nor Lake's exit (case 4). Case 9 also checks that the plain route rejects those older entries but keeps
-# record-free local restores. Each case runs with the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases
-# (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
+# build nor Lake's exit (case 4). A PATH without `sh` does not make the lookup a miss (`case_native_no_sh`). Case 9 also
+# checks that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the
+# usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
+# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -225,6 +226,36 @@ case_native_hit() {
   hello_only "hit-again-$s"
   native_lines "hit-again-$s" "$pkg" local-cache
   no_shared_reads "hit-again-$s"
+  test_cmd diff <(natives "$push") <(natives "$tree")
+}
+
+# (8) Lake identifies the client's C compiler, for the lookup under the plain route's key, with `/bin/sh` and not a
+# `sh` that PATH names: with no `sh` on PATH, a service-mode build from a fresh tree restores each of P's native outputs
+# from the plain route's entries, as case_native_hit does, and the service gets no request.
+case_native_no_sh() {
+  local pkg=nosh$cutoff push="$W/nosh-push-$s" tree="$W/nosh-$s" bin="$W/nosh-bin" dir entry
+  local -a dirs
+  make_precompiled "$push" "$pkg" own
+  push_build "nosh-push-$s" "$push" "${NATIVE_TARGETS[@]}"
+  native_mapped "$pkg"
+  # Every program on PATH but `sh`, each by the first PATH entry that has it
+  if [ ! -d "$bin" ]; then
+    mkdir "$bin"
+    IFS=: read -ra dirs <<< "$PATH"
+    for dir in "${dirs[@]}"; do
+      [ -n "$dir" ] || continue
+      for entry in "$dir"/*; do
+        if [ "${entry##*/}" != sh ] && [ -f "$entry" ] && [ -x "$entry" ] && [ ! -e "$bin/${entry##*/}" ]; then
+          ln -s "$entry" "$bin/${entry##*/}"
+        fi
+      done
+    done
+  fi
+  test_exp ! -e "$bin/sh"
+  make_precompiled "$tree" "$pkg" own
+  PATH="$bin" restore_build "nosh-$s" "nosh-$s" "$tree" "${NATIVE_TARGETS[@]}"
+  hello_only "nosh-$s"
+  native_lines "nosh-$s" "$pkg" bucket
   test_cmd diff <(natives "$push") <(natives "$tree")
 }
 
@@ -694,6 +725,6 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
   echo "# usage cutoff $cutoff"
-  run_cases case_module_only case_native_hit case_native_bytes case_native_miss case_native_partial \
+  run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
     case_native_unrunnable case_native_plain_route
 done

@@ -334,7 +334,109 @@ case_10() {
   test_cmd_eq $'T.A\nT.B' run_targets "marked-$s"
 }
 
-restore_cases=(1 2 3 4 5 7 10)
+# pack_marked LABEL ARCHIVE: `lake pack` writes to ARCHIVE the build directory of a tree whose A a service-mode build
+# restored from the shared cache, and so marked; ARCHIVE holds A's trace with the shared-cache mark.
+pack_marked() {
+  local tree="$W/$1"
+  make_chain "$tree"
+  restore_build "$1" "$1" "$tree" T.A
+  line_result "$1" T.A bucket
+  restore_check mark "$tree/$OUT/A.trace"
+  mkdir -p "$(dirname "$2")"
+  test_run -d "$tree" pack "$2"
+  restore_check archived-mark "$2" lib/lean/T/A.trace
+}
+
+# (11) `lake pack` keeps each trace as it is, so the archive of a tree that a restore marked holds the shared-cache
+# mark. `lake unpack` removes it from each trace that it unpacks, as no read of the unpacking build checked a restore:
+# the unpacked trace of A has neither mark.
+case_11() {
+  pack_marked "pack-$s" "$W/pack-$s.tgz"
+  make_chain "$W/unpack-$s"
+  test_run -d "$W/unpack-$s" unpack "$W/pack-$s.tgz"
+  restore_check unmarked "$W/unpack-$s/$OUT/A.trace"
+}
+
+# (12) The download of a package's build archive (`<package>:release`, here from a `file:` release repository) removes
+# the shared-cache mark from each trace that it unpacks, as `lake unpack` does (case 11).
+case_12() {
+  local release="$W/release-$s" tree="$W/released-$s"
+  pack_marked "release-pack-$s" "$release/releases/download/release/release.tgz"
+  make_chain "$tree"
+  printf 'name = "cutoff"\nreleaseRepo = "file://%s"\nbuildArchive = "release.tgz"\n\n[[lean_lib]]\nname = "T"\n' \
+    "$release" > "$tree/lakefile.toml"
+  git -C "$tree" init -q
+  git -C "$tree" add -A
+  git -C "$tree" -c user.name=test -c user.email=test@example.com -c commit.gpgSign=false commit -qm release
+  git -C "$tree" -c tag.gpgSign=false tag release
+  test_run -d "$tree" build -v cutoff:release
+  restore_check unmarked "$tree/$OUT/A.trace"
+}
+
+# (13) An entry whose archive holds another `.olean` than the one that the archive's trace describes restores nothing:
+# Lake removes the unpacked outputs and their trace, which has the shared-cache mark, and A goes to the service. The
+# tree's current trace of A, a plain-route compile's, has no service record, so the build reads the shared entry first
+# (its archive is downloaded); the package reads the Lake cache and does not write it (LAKE_ARTIFACT_CACHE unset), so
+# the check leaves the unpacked files in place.
+case_13() {
+  local pkg=tamper$cutoff push="$W/tamper-push-$s" tree="$W/tamper-$s" mapping ltar_hash
+  make_own_chain "$push" "$pkg"
+  push_build "tamper-push-$s" "$push" T.A
+  mapping="$(pkg_mappings "$pkg")/$(dep_hash "$push/$OUT/A.trace").json"
+  test_exp -f "$mapping"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --olean "$mapping" "$W/tamper-$s.ltar"
+  ltar_hash=$(LEAN_PATH="$LAKE_REMOTE_EXEC_SYSROOT/lib/lean" "$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" \
+    --run "$HERE/../remoteCachePush/HashFile.lean" "$W/tamper-$s.ltar")
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --publish "$mapping" "$W/tamper-$s.ltar" "$ltar_hash"
+  make_own_chain "$tree" "$pkg"
+  LAKE_CACHE_DIR="$W/tamper-plain-$s.cache" build_at "tamper-plain-$s" "$tree" T.A
+  restore_check unmarked "$tree/$OUT/A.trace"
+  : > "$SERVER_LOG"
+  (
+    unset LAKE_ARTIFACT_CACHE
+    restore_build "tamper-$s" "tamper-$s" "$tree" T.A
+  )
+  match_text "$(sha256sum < "$W/tamper-$s.ltar" | cut -c1-64)" "$SERVER_LOG"
+  test_cmd_eq T.A run_targets "tamper-$s"
+  line_result "tamper-$s" T.A executed
+  restore_check no-mark "$tree"
+}
+
+# (14) A current trace with no service record and no mark, here a plain-route compile's, whose input the shared cache
+# does not hold, costs one read of the shared mapping: after that miss, the build's later lookups of A take only the
+# Lake cache. A's `.olean` is gone from the tree and the build's Lake cache is fresh, so those lookups find nothing, and
+# A goes to the service.
+case_14() {
+  local pkg=miss$cutoff tree="$W/miss-$s" hash
+  test_exp ! -e "$(pkg_mappings "$pkg")"
+  make_own_chain "$tree" "$pkg"
+  LAKE_CACHE_DIR="$W/miss-plain-$s.cache" build_at "miss-plain-$s" "$tree" T.A
+  hash=$(dep_hash "$tree/$OUT/A.trace")
+  rm -f "$tree/$OUT/A.olean" "$tree/$OUT/A.olean.hash"
+  : > "$SERVER_LOG"
+  restore_build "miss-$s" "miss-$s" "$tree" T.A
+  test_cmd_eq T.A run_targets "miss-$s"
+  line_result "miss-$s" T.A executed
+  restore_check shared-reads "$SERVER_LOG" "$hash" 1
+}
+
+# (15) A trace with both marks counts as one with the archive mark, which proves no checked shared read: a service-mode
+# build reads A's shared entry, restores A from it with the result `bucket`, and the service gets no request for A.
+case_15() {
+  local tree="$W/both-$s"
+  make_chain "$tree"
+  restore_build "both-fill-$s" "both-$s" "$tree" T.A
+  line_result "both-fill-$s" T.A bucket
+  restore_check add-archive-mark "$tree/$OUT/A.trace"
+  : > "$SERVER_LOG"
+  restore_build "both-$s" "both-$s" "$tree" T.A
+  hello_only "both-$s"
+  line_result "both-$s" T.A bucket
+  restore_check mark "$tree/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
+}
+
+restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15)
 for n in ${RESTORE_CASES:-}; do
   if [[ " ${restore_cases[*]} " != *" $n "* ]]; then
     echo "FAILURE: RESTORE_CASES names no case $n" >&2

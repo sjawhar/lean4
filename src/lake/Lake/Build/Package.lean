@@ -9,6 +9,8 @@ prelude
 public import Lake.Config.FacetConfig
 public import Lake.Build.Job.Monad
 public import Lake.Build.Infos
+import Init.Data.String.Search
+import Init.Data.String.TakeDrop
 import Lake.Util.Git
 import Lake.Util.Url
 import Lake.Build.Common
@@ -22,7 +24,7 @@ Build function definitions for a package's builtin facets.
 
 open System
 namespace Lake
-open Lean (Name)
+open Lean (Name Json)
 
 /-- Fetch the package's direct dependencies. -/
 def Package.recFetchDeps (self : Package) : FetchM (Job (Array Package)) := do
@@ -163,6 +165,22 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
       error s!"no release tag found for revision{rev}"
   return s!"{repoUrl}/releases/download/{tag}/{self.buildArchive}"
 
+/--
+Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark
+(`BuildMetadata.fromRemoteCache`) from each trace file that the archive holds: `lake pack` keeps each trace as it is,
+and no read of this build checked those outputs in the shared cache. The other fields of each trace stay.
+-/
+public def Package.unpackBuildArchive (self : Package) (file : FilePath) : LogIO PUnit := do
+  untar file self.buildDir
+  let names ← captureProc {cmd := "tar", args := #["-tzf", file.toString]}
+  for name in names.split '\n' |>.toStringArray do
+    unless name.endsWith ".trace" do continue
+    let traceFile := self.buildDir / name
+    let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | continue
+    if let .ok trace@(.obj kvs) := Json.parse contents then
+      if (trace.getObjVal? "fromRemoteCache").isOk then
+        IO.FS.writeFile traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+
 /-- Tries to download and unpack a build archive for the package from a URL. -/
 def Package.fetchBuildArchive
   (self : Package) (url : String) (archiveFile : FilePath)
@@ -174,7 +192,7 @@ def Package.fetchBuildArchive
     download url archiveFile headers
   unless upToDate && (← self.buildDir.pathExists) do
     updateAction .unpack
-    untar archiveFile self.buildDir
+    self.unpackBuildArchive archiveFile
 
 @[inline]
 def Package.mkOptBuildArchiveFacetConfig

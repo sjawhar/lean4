@@ -9,6 +9,7 @@ prelude
 public import Lake.Config.Workspace
 import Lake.Build.Run
 import Lake.Build.Actions
+import Lake.Build.Package
 import Lake.Build.Targets
 import Lake.Build.Module
 import Lake.Util.Proc
@@ -39,7 +40,7 @@ public def Package.unpack
   (pkg : Package) (file : FilePath := pkg.buildArchiveFile)
 : LogIO Unit := do
   logInfo s!"unpacking {file}"
-  untar file pkg.buildDir
+  pkg.unpackBuildArchive file
 
 /-- Upload the package's existing build archive without repacking it. -/
 public def Package.uploadReleaseArchive

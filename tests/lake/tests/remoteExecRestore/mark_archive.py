@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""mark_archive.py MAPPING OUT: writes to OUT the archive that the shared cache's mapping file MAPPING names, with
-`"fromRemoteCache": true` added to the trace that it holds.
+"""mark_archive.py [--olean] MAPPING OUT: writes to OUT the archive that the shared cache's mapping file MAPPING names,
+with `"fromRemoteCache": true` added to the trace that it holds, or with `--olean`, with the trace's `.olean`
+descriptor naming another hash than the `.olean` file that the archive holds.
 
-It stands for an archive packed outside Lake: leantar's pack keeps only a trace's `schemaVersion`, `depHash`, `log`
-and `outputs`, but its unpack writes every key of a trace that the archive holds as JSON.
+mark_archive.py --publish MAPPING ARCHIVE HASH: puts ARCHIVE, whose Lake hash is HASH, into the shared cache's store
+under its SHA-256, and makes the mapping file MAPPING name it in place of the archive that it named.
+
+Either archive stands for one packed outside Lake: leantar's pack keeps only a trace's `schemaVersion`, `depHash`,
+`log` and `outputs`, but its unpack writes every key of a trace that the archive holds as JSON.
 
 The archive's trace entry (after the trace's file name and a NUL, up to the `.olean` entry) is replaced with a JSON
 entry: a zero byte, the length of a zstd frame (little-endian u64) and the frame. The helper unpacks both archives with
-the toolchain's leantar and checks that only the trace changed, by the mark; otherwise it fails with the layout.
+the toolchain's leantar and checks that only the trace changed, as intended; otherwise it fails with the layout.
 """
-import json, struct, subprocess, sys, tempfile
+import hashlib, json, shutil, struct, subprocess, sys, tempfile
 from compression import zstd
 from pathlib import Path
 
@@ -27,8 +31,15 @@ def unpack(archive):
         return {p.name: p.read_bytes() for base in dirs for p in base.iterdir()}
 
 
-def main():
-    mapping, out = map(Path, sys.argv[1:])
+def other_olean(trace):
+    """`trace` with its `.olean` descriptor (the first of `outputs.o`) naming another hash: its first digit changed."""
+    descr = trace['outputs']['o'][0]
+    digit = '1' if descr[0] == '0' else '0'
+    oleans = [digit + descr[1:]] + trace['outputs']['o'][1:]
+    return dict(trace, outputs=dict(trace['outputs'], o=oleans))
+
+
+def rewrite(mapping, out, olean):
     sha, = json.loads(mapping.read_text())['sha256'].values()
     archive = mapping.parent.parent / 'a' / f'{sha}.art'
     data = archive.read_bytes()
@@ -49,15 +60,43 @@ def main():
     trace = json.loads(files.pop(name.decode()))
     if 'fromRemoteCache' in trace:
         fail('the trace has the mark already')
-    marked = dict(trace, fromRemoteCache=True)
-    del marked['depHash']
-    frame = zstd.compress(json.dumps(marked, separators=(',', ':')).encode())
+    expected = other_olean(trace) if olean else dict(trace, fromRemoteCache=True)
+    written = dict(expected)
+    del written['depHash']
+    frame = zstd.compress(json.dumps(written, separators=(',', ':')).encode())
     out.write_bytes(data[:name_end + 1] + b'\0' + struct.pack('<Q', len(frame)) + frame + data[entry_end:])
     got = unpack(out)
     got_trace = json.loads(got.pop(name.decode()))
-    if got != files or got_trace != dict(trace, fromRemoteCache=True):
-        fail(f'the marked archive unpacks to other files or trace: {got_trace}')
-    print(f'{out} is the archive of {mapping} with the shared-cache mark in its trace {name.decode()}')
+    if got != files or got_trace != expected:
+        fail(f'the rewritten archive unpacks to other files or trace: {got_trace}')
+    what = "another hash in its `.olean` descriptor" if olean else 'the shared-cache mark'
+    print(f'{out} is the archive of {mapping} with {what} in its trace {name.decode()}')
+
+
+def publish(mapping, archive, lake_hash):
+    m = json.loads(mapping.read_text())
+    (old, _), = m['sha256'].items()
+    new = f'{lake_hash}.{old.split(".", 1)[1]}'
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    shutil.copyfile(archive, mapping.parent.parent / 'a' / f'{sha}.art')
+    data = json.dumps(m['data'])
+    if old not in data:
+        sys.exit(f'{mapping}: its data does not name {old}: {data}')
+    m['data'] = json.loads(data.replace(old, new))
+    m['sha256'] = {new: sha}
+    mapping.write_text(json.dumps(m, separators=(',', ':')))
+    print(f'{mapping} names {new}, SHA-256 {sha}, in place of {old}')
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ['--publish']:
+        mapping, archive, lake_hash = args[1:]
+        publish(Path(mapping), Path(archive), lake_hash)
+        return
+    olean = args[:1] == ['--olean']
+    mapping, out = map(Path, args[1:] if olean else args)
+    rewrite(mapping, out, olean)
 
 
 if __name__ == '__main__':
