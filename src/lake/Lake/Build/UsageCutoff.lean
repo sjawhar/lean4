@@ -1332,6 +1332,12 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
     hashes.taken.modify fun all => taken.foldl (fun a (p, d) => a.insert p d) all
   return (snap, took.size)
 
+/-- Scratch diagnostic (LINUX-2693 binding probe): under `LAKE_USAGE_CUTOFF_WHYNONE`, a warning naming why importee
+`m`'s binding in this decision is no record. -/
+def whyNone (m : Name) (why : String) : JobM Unit := do
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF_WHYNONE").isSome then
+    logWarning s!"usage cutoff: whynone {m}: {why}"
+
 /--
 Binds (`readImportUsage?`) each module of `mods` that the decision has not bound so yet (`ContentHashes.imports`), each
 with its log and error, which the step that binds the module replays (`importUsage?`). A module is bound from one of
@@ -1359,8 +1365,10 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
       | slow := slow.push m
     let usageFile := f.usageFile
     if snap.frozen.contains usageFile then
+      if b.isNone then whyNone m s!"fast path, frozen view: a fact (olean {f.olean}, read? {f.read?.isSome}) binds no record"
       fast := fast.push (m, (#[], .ok b))
       continue
+    if b.isNone then whyNone m s!"fast path: a fact (olean {f.olean}, read? {f.read?.isSome}) binds no record"
     let r ← loggedRun do
       discard <| freezeUsageView usageFile f.read?
       return b
@@ -1380,6 +1388,17 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
           let r ← loggedRun (readImportSidecarsOf? importArts m)
           pure ((r.1, r.2.map (·.1)), r.2.toOption.bind (·.2), true)
     let (b, olean?) ← readImportUsage? hashes read
+    if b.isNone then
+      let origin := if sidecars.contains m then "this decision's earlier sidecar read"
+        else if facts.contains m then "a fact whose binding needs the .olean hash" else "a fresh sidecar read"
+      let detail := match read.2 with
+        | .error _ => "the read failed"
+        | .ok none => s!"no .olean in importArts (importArts has {m}: {importArts.contains m})"
+        | .ok (some (olean, none)) => s!"the sidecar read of {olean} found no record"
+        | .ok (some (olean, some (some k, _))) =>
+          s!"{olean}: the key's olean {k.hex} is not the content hash {(olean?.map fun (p : ModuleUsage.FileStamp × ModuleUsage.Digest) => p.2.hex).getD "(none)"}"
+        | .ok (some (olean, some (none, _))) => s!"{olean}: a module-system read bound to none"
+      whyNone m s!"slow path, from {origin}: {detail}"
     return (if fresh then some (read, stamp?) else none, b, olean?, read, stamp?)
   reads.modify fun reads => Id.run do
     let mut reads := reads
