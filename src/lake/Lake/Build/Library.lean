@@ -15,6 +15,7 @@ import Lake.Build.Target.Fetch
 import Lake.Build.Infos
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
+import Lake.Config.UsagePlan
 
 /-! # Library Facet Builds
 Build function definitions for a library's builtin facets.
@@ -166,15 +167,8 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
   let libJobs ← id do
     -- Fetch dependency dynlibs
     -- for situations that need them (see `Dynlib.deps`)
-    let imps ← mods.foldlM (init := OrdModuleSet.empty) fun imps mod => do
-      return imps.appendArray (← (← mod.transImports.fetch).await)
-    let s := (NameSet.empty.insert self.name, #[])
-    let (_, jobs) ← imps.foldlM (init := s) fun (libs, jobs) imp => do
-      if libs.contains imp.lib.name then
-        return (libs, jobs)
-      else
-        let jobs ← jobs.push <$> imp.lib.shared.fetch
-        return (libs.insert imp.lib.name, jobs)
+    let modImps ← mods.mapM fun mod => do return (← (← mod.transImports.fetch).await)
+    let jobs ← (UsagePlan.sharedLibDeps self.name modImps (·.lib.name)).mapM (·.lib.shared.fetch)
     let jobs ← self.moreLinkLibs.foldlM
       (·.push <$> ·.fetchIn self.pkg) jobs
     let jobs ← self.pkg.externLibs.foldlM

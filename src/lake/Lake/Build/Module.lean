@@ -246,10 +246,7 @@ structure ModuleImportData where
       match ri with
       | .ok transImps _ =>
         match r with
-        | .ok impSet s =>
-          let impSet := impSet.appendArray transImps
-          let impSet := if imp.includeSelf then impSet.insert imp.module else impSet
-          .ok impSet s
+        | .ok impSet s => .ok (UsagePlan.importClosureStep impSet imp.module imp.includeSelf transImps) s
         | .error e s => .error e s
       | .error _ si =>
         -- A canceled import (`--fail-fast`) cancels the importer and is not a bad import, unless it
@@ -299,7 +296,7 @@ public def Module.precompileImportsFacetConfig : ModuleFacetConfig precompileImp
   mkFacetJobConfig recComputePrecompileImports (buildable := false)
 
 /--
-Computes the transitive dynamic libraries of a module's imports.
+Computes the transitive dynamic libraries of a module's imports (`UsagePlan.importLibs`).
 Modules from the same library are loaded individually, while modules
 from other libraries are loaded as part of the whole library.
 -/
@@ -307,64 +304,32 @@ def Module.fetchImportLibs
   (self : Module) (imps : Array Module)
   (precompileModules : Bool) (precompileImports : Bool)
 : FetchM (Array (Job Dynlib)) := do
-  let (_, jobs) ← imps.foldlM (init := (({} : NameSet), #[])) fun (libs, jobs) imp => do
-    if libs.contains imp.lib.name then
-      return (libs, jobs)
-    else if self.lib.name = imp.lib.name then
-      -- The library as a whole cannot be loaded here, as it includes the module itself.
-      if precompileModules then
-        let job ← imp.dynlib.fetch
-        return (libs, jobs.push job)
-      else
-        return (libs, jobs)
-    else if precompileImports || imp.lib.shouldPrecompile then
-      let jobs ← jobs.push <$> imp.lib.shared.fetch
-      return (libs.insert imp.lib.name, jobs)
-    else
-      return (libs, jobs)
-  return jobs
+  let libs := UsagePlan.importLibs (some self.lib.name) imps (·.lib.name) (·.lib.shouldPrecompile)
+    precompileModules precompileImports
+  libs.mapM fun
+    | .module imp => imp.dynlib.fetch
+    | .library imp => imp.lib.shared.fetch
 
 /--
-Fetches the library dynlibs of a list of non-local imports.
+Fetches the library dynlibs of a list of non-local imports (`UsagePlan.importLibs`).
 Modules are loaded as part of their whole library.
 -/
 def fetchImportLibs
   (mods : Array Module) : FetchM (Job (Array Dynlib))
 := do
-  let (_, jobs) ← mods.foldlM (init := (({} : NameSet), #[])) fun (libs, jobs) imp => do
-    if libs.contains imp.lib.name then
-      return (libs, jobs)
-    else if imp.lib.shouldPrecompile then
-      let jobs ← jobs.push <$> imp.lib.shared.fetch
-      return (libs.insert imp.lib.name, jobs)
-    else
-      return (libs, jobs)
+  let libs := UsagePlan.importLibs none mods (·.lib.name) (·.lib.shouldPrecompile) false false
+  let jobs ← libs.mapM fun
+    | .module imp | .library imp => imp.lib.shared.fetch
   return Job.collectArray jobs "import dynlibs"
 
 /--
-Topologically sorts the library dependency tree by name.
+Topologically sorts the library dependency tree by name (`UsagePlan.loadOrder`).
 Libraries come *after* their dependencies.
 -/
-partial def mkLoadOrder (libs : Array Dynlib) : FetchM (Array Dynlib) := do
-  let r := libs.foldlM (m := Except (Cycle String)) (init := ({}, #[])) fun (v, o) lib =>
-    go lib [] v o
-  match r with
-  | .ok (_, order) => pure order
+def mkLoadOrder (libs : Array Dynlib) : FetchM (Array Dynlib) := do
+  match UsagePlan.loadOrder libs (·.name) (·.deps) (·.runtimeOnlyDeps) with
+  | .ok order => pure order
   | .error cycle => error s!"library dependency cycle:\n{formatCycle cycle}"
-where
-  go lib (ps : List String) (v : Std.TreeSet String compare) (o : Array Dynlib) := do
-    if v.contains lib.name then
-      return (v, o)
-    if ps.contains lib.name then
-      throw (lib.name :: ps)
-    let ps := lib.name :: ps
-    let v := v.insert lib.name
-    let step := fun (v, o) lib =>
-      go lib ps v o
-    let (v, o) ← lib.deps.foldlM step (v, o)
-    let (v, o) ← lib.runtimeOnlyDeps.foldlM step (v, o)
-    let o := o.push lib
-    return (v, o)
 
 structure ModuleDeps where
   dynlibs : Array Dynlib := #[]
@@ -384,13 +349,8 @@ def computeModuleDeps
   * Linux needs the augmented path to resolve nested dependencies in dynlibs.
   -/
   let impLibs ← mkLoadOrder impLibs
-  let mut dynlibs := externLibs ++ dynlibs
-  let mut plugins := plugins
-  for impLib in impLibs do
-    if impLib.plugin then
-      plugins := plugins.push impLib
-    else
-      dynlibs := dynlibs.push impLib
+  let lakeShared? ←
+    if Platform.isLinux || Platform.isOSX then some <$> (·.sharedDynlib) <$> getLakeInstall else pure none
   /-
   On Linux, dynlibs that use Lake symbols are linked against `libLake_shared.so` (`--as-needed`).
   The runtime linker is not able to find `lib/lean/libLake_shared.so` on disk
@@ -408,8 +368,7 @@ def computeModuleDeps
   TODO: remove macOS case once initializers are compiled correctly,
   see https://github.com/leanprover/lean4/issues/14359
   -/
-  if (Platform.isLinux || Platform.isOSX) && !(plugins.isEmpty && dynlibs.isEmpty) then
-    plugins := plugins.insertIdx 0 (← getLakeInstall).sharedDynlib
+  let (dynlibs, plugins) := UsagePlan.moduleLoadLists impLibs externLibs dynlibs plugins (·.plugin) lakeShared?
   return {dynlibs, plugins}
 
 /--
