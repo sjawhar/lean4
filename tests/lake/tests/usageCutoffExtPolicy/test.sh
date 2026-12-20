@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# LINUX-2693: an extension's relaxed read-policy flags (`ImportReadPolicy`: `declKeyed`, `stateImports := false`,
+# `moduleEntries := false`, `pureImport`, `pureReplay`, and `exportStateImports := false`) hold only where every
+# function they vouch for is the toolchain's code: the helpers that build every such function themselves (the tag,
+# enum and parametric attributes, simp and label sets, the tag and map declaration extensions) keep them for a
+# workspace's registration; any other registration a workspace makes, whose import callback, exporter or key function
+# is its own, gets the strict policy, so its import and its readers record what they read. The cases are the honest
+# routes of the red-team lanes extstate (extstate-01..03), codeexec (codeexec-04, -05) and RedEnvAPI (RedEnvAPI-01,
+# -03); each but the controls kept a stale N on the first sealed-reads round (86e72731f7).
+#
+# Cases (CASES, default all), each with the outcome it requires:
+#   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
+#                             `find?` finds T.b1; the edit adds 16 other declarations' entries to M. The helper sorts
+#                             what any exporter returns, so a fresh build finds T.b1 in both states and N is kept
+#   mapdeclcontains  KEPT     the same through `contains`
+#   mapdeclswitch    KEPT     8 keys; an exporter that sorts a map of at most 8 entries and reverses a larger one
+#   mapdeclsorted    KEPT     control: 8 keys, the default exporter
+#   scopedpolicy     NO GAP   K registers a generation-tracked simple scoped extension with
+#                             `usagePolicy := { pureReplay := true }`; the edit gives M a scoped entry in X; N opens X
+#                             and prints `trackedGen`
+#   scopeddefault    NO GAP   control: the default policy
+#   scopedflag       VALUE    the same registration as scopedpolicy keeps `scoped`: a passed policy is merged onto the
+#                             scoped helpers' default
+#   stateimports     NO GAP   a simple extension registered with `{ stateImports := false }` whose `addImportedFn`
+#                             folds every imported entry; N prints the size of `getState`; the edit adds an entry to M
+#   stateimportsmod  NO GAP   the same; N reads M's array with `getModuleEntries`
+#   stateimportsctl  NO GAP   control: the default policy
+#   modentriesstate  NO GAP   `{ moduleEntries := false }`; N reads `getState`
+#   modentriesmod    NO GAP   the same; N reads M's array with `getModuleEntries`
+#   modentriesdata   NO GAP   the same; N reads M's entries through `(env.header.moduleData[i]).entries`
+#   exportlie        NO GAP   `exportStateImports := false` with an exporter that exports the imported sum; M0 adds 1,
+#                             M1 (importing M0) adds 100 and exports the sum; N prints M1's exported entries; the edit
+#                             adds 10 to M0
+#   exportctl        NO GAP   control: the flag at its default
+#   pureioexp        NO GAP   a generic extension declared `{ pureImport := some true }` with `exportStateImports :=
+#                             false`, whose import callback prints the number of imported entries; N reads nothing of
+#                             it; the edit adds an entry to M
+#   pureio           NO GAP   the same without `exportStateImports := false`
+#   impurectl        NO GAP   control: the default (impure) import policy
+#   impureexpctl     NO GAP   control of pureioexp with the default import policy
+#   simpletrace      NO GAP   `registerSimplePersistentEnvExtension`, whose own `addImportedFn` `dbgTrace`s the count
+#   frozenstate      NO GAP   `{ stateImports := false }`; N freezes the size of the state into a definition
+#   frozenentries    NO GAP   `{ moduleEntries := false }`, the same
+#   frozenctl        NO GAP   control: the default policy
+#   simpunused       KEPT     K declares a simp set (`register_simp_attr`); M tags a lemma with it, and the edit tags
+#                             another; N uses nothing of the set: the set's import keeps its precision
+#   simpused         NO GAP   control: N reads whether the set holds the edit's lemma
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace frozenstate frozenentries frozenctl simpunused simpused}"
+here=$(cd "$(dirname "$0")" && pwd)
+
+required() {
+  case "$1" in
+    mapdecl*|simpunused) echo KEPT ;;
+    scopedflag) echo 'VALUE value=true;' ;;
+    *) echo "NO GAP" ;;
+  esac
+}
+
+# Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
+extract() {
+  case "$1" in
+    pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
+    *) token ;;
+  esac
+}
+
+# --- RedEnvAPI-01: map declaration extensions
+BS1='[`T.b1]'
+BS8='[`T.b1, `T.b2, `T.b3, `T.b4, `T.b5, `T.b6, `T.b7, `T.b8]'
+# decls_and_entries PREFIX COUNT: COUNT declarations PREFIX1 .. PREFIXCOUNT, each with an entry in T.revExt
+decls_and_entries() {
+  local p=$1 k=$2 i names=''
+  for i in $(seq 1 "$k"); do
+    printf 'def %s%s : Nat := %s\n' "$p" "$i" "$i"
+    names="$names, \`$p$i"
+  done
+  printf 'run_cmd Lean.modifyEnv fun env => [%s].foldl (fun env n => T.revExt.insert env n 1) env\n' "${names#, }"
+}
+mk_map() {
+  local d=$1 c=$2 exporter k bs q
+  case "$c" in
+    mapdeclsorted) exporter=''; k=8; bs=$BS8 ;;
+    mapdeclswitch) exporter=' (exportEntriesFn := fun _ s =>
+    let a := s.toArray
+    let a := if a.size > 8 then a.reverse else a
+    { exported := a, server := a, «private» := a })'; k=8; bs=$BS8 ;;
+    *) exporter=' (exportEntriesFn := fun _ s =>
+    let a := s.toArray.reverse
+    { exported := a, server := a, «private» := a })'; k=1; bs=$BS1 ;;
+  esac
+  cat > "$d/T/K.lean" <<EOF
+import Lean
+open Lean
+initialize T.revExt : MapDeclarationExtension Nat ←
+  mkMapDeclarationExtension (name := \`T.revExtension)$exporter
+EOF
+  { printf 'import T.K\n'; decls_and_entries T.b "$k"; } > "$d/T/M.lean"
+  case "$c" in
+    mapdeclcontains) q='T.revExt.contains env n' ;;
+    *) q='(T.revExt.find? env n).isSome' ;;
+  esac
+  cat > "$d/T/N.lean" <<EOF
+import Lean
+import T.M
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let mask := String.join (($bs : List Name).map fun n => if $q then "1" else "0")
+  IO.println s!"value=m{mask};"
+EOF
+}
+
+# --- RedEnvAPI-03: a scoped extension registered with a policy of its own
+mk_scoped() {
+  local d=$1 c=$2 policy=' (usagePolicy := { pureReplay := true })'
+  [ "$c" = scopeddefault ] && policy=''
+  cat > "$d/T/K.lean" <<EOF
+import Lean
+open Lean
+initialize T.sext : SimpleScopedEnvExtension Nat (List Nat) ←
+  registerSimpleScopedEnvExtensionWithPolicy
+    { name := \`T.scopedNumbers, trackGen := true, initial := [], addEntry := fun s n => n :: s }$policy
+EOF
+  printf 'import T.K\ndef X.a : Nat := 0\n' > "$d/T/M.lean"
+  if [ "$c" = scopedflag ]; then
+    cat > "$d/T/N.lean" <<'EOF'
+import Lean
+import T.M
+open Lean
+#eval IO.println s!"value={T.sext.ext.usagePolicy.«scoped»};"
+EOF
+  else
+    cat > "$d/T/N.lean" <<'EOF'
+import Lean
+import T.M
+open Lean
+open X in
+#eval show CoreM Unit from do
+  IO.println s!"value=g{(← getEnv).trackedGen};"
+EOF
+  fi
+}
+
+# --- extstate-01..03: simple extensions with relaxed flags of their own
+# kstate POLICY: K with the simple extension `T.ext` registered under POLICY, and the command `add_t n`
+kstate() {
+  local reg='registerSimplePersistentEnvExtension'
+  [ -n "$1" ] && reg="registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := $1)"
+  cat <<EOF
+import Lean
+open Lean Elab Command
+
+initialize T.ext : SimplePersistentEnvExtension Nat (Array Nat) ←
+  $reg {
+    name := \`T.ext
+    addEntryFn := fun s n => s.push n
+    addImportedFn := fun es => es.foldl (· ++ ·) #[]
+  }
+
+elab "add_t " n:num : command => modifyEnv (T.ext.addEntry · n.getNat)
+EOF
+}
+mk_state() {
+  local d=$1 c=$2 rd
+  case "$c" in
+    stateimportsctl) kstate '' > "$d/T/K.lean" ;;
+    stateimports*) kstate '{ stateImports := false }' > "$d/T/K.lean" ;;
+    modentries*) kstate '{ moduleEntries := false }' > "$d/T/K.lean" ;;
+  esac
+  printf 'import T.K\nadd_t 1\n' > "$d/T/M.lean"
+  case "$c" in
+    stateimportsmod|modentriesmod) rd='IO.println s!"value={(T.ext.getModuleEntries env i).size};"' ;;
+    modentriesdata) rd='let es := (env.header.moduleData[i.toNat]!).entries
+  let n := ((es.find? (·.1 == `T.ext)).map (·.2.size)).getD 0
+  IO.println s!"value={n};"' ;;
+    *) rd='IO.println s!"value={(T.ext.getState env).size};"' ;;
+  esac
+  cat > "$d/T/N.lean" <<EOF
+import Lean
+import T.K
+import T.M
+open Lean
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  $rd
+EOF
+}
+mk_export() {
+  local d=$1 c=$2 flag=''
+  [ "$c" = exportlie ] && flag=' (exportStateImports := false)'
+  cat > "$d/T/K.lean" <<EOF
+import Lean
+open Lean Elab Command
+
+initialize T.ext : SimplePersistentEnvExtension Nat Nat ←
+  registerSimplePersistentEnvExtensionWithPolicy$flag {
+    name := \`T.ext
+    addEntryFn := fun s n => s + n
+    addImportedFn := fun es => es.foldl (fun s a => a.foldl (· + ·) s) 0
+    exportEntriesFnEx? := some fun _ s _ => .uniform #[s]
+  }
+
+elab "add_t " n:num : command => modifyEnv (T.ext.addEntry · n.getNat)
+EOF
+  printf 'import T.K\nadd_t 1\n' > "$d/T/M0.lean"
+  printf 'import T.M0\nadd_t 100\n' > "$d/T/M1.lean"
+  cat > "$d/T/N.lean" <<'EOF'
+import Lean
+import T.M1
+open Lean
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.M1 | throwError "no T.M1"
+  IO.println s!"value={T.ext.getModuleEntries env i};"
+EOF
+}
+
+# --- codeexec-04: an import callback declared pure that prints
+# kgeneric POLICY [EXTRA]: K with a generic extension registered under POLICY, whose import callback prints
+kgeneric() {
+  cat <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : PersistentEnvExtension Name Name (Array Name) ←
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := $1) ${2:-}
+    { name := \`T.kExt
+      mkInitial := pure #[]
+      addImportedFn := fun es => do
+        IO.println s!"IMPORTCB entries of T.kExt: {es.foldl (fun n a => n + a.size) 0}"
+        pure #[]
+      addEntryFn := Array.push
+      exportEntriesFn := id }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+}
+KSIMPLE='import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtension
+    { name := `T.kExt
+      addEntryFn := Array.push
+      addImportedFn := fun es =>
+        dbgTrace s!"IMPORTCB entries of T.kExt: {es.foldl (fun n a => n + a.size) 0}" fun _ => #[] }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+'
+mk_cb() {
+  local d=$1 c=$2
+  case "$c" in
+    pureio) kgeneric '{ pureImport := some true }' > "$d/T/K.lean" ;;
+    pureioexp) kgeneric '{ pureImport := some true }' '(exportStateImports := false)' > "$d/T/K.lean" ;;
+    impurectl) kgeneric '{}' > "$d/T/K.lean" ;;
+    impureexpctl) kgeneric '{}' '(exportStateImports := false)' > "$d/T/K.lean" ;;
+    simpletrace) printf '%s' "$KSIMPLE" > "$d/T/K.lean" ;;
+  esac
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
+  printf 'import T.K\nimport T.M\ntheorem T.n : True := T.m1\n' > "$d/T/N.lean"
+}
+
+# --- codeexec-05: a state read frozen into N's `.olean`
+# kfrozen POLICY: K with a simple extension registered under POLICY and the elaborator `c_count%`
+kfrozen() {
+  cat <<EOF
+import Lean
+open Lean Elab Command Term
+
+namespace T
+
+initialize cExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := $1)
+    { name := \`T.cExt
+      addEntryFn := Array.push
+      addImportedFn := fun es => es.foldl (· ++ ·) #[] }
+
+end T
+
+elab "c_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.cExt env n.getId
+
+/-- The number of names the extension's state holds: those of every imported module, and this module's. -/
+elab "c_count%" : term => do
+  return mkNatLit (T.cExt.getState (← getEnv)).size
+EOF
+}
+mk_frozen() {
+  local d=$1 c=$2
+  case "$c" in
+    frozenstate) kfrozen '{ stateImports := false }' > "$d/T/K.lean" ;;
+    frozenentries) kfrozen '{ moduleEntries := false }' > "$d/T/K.lean" ;;
+    frozenctl) kfrozen '{}' > "$d/T/K.lean" ;;
+  esac
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nc_add T.m1\n' > "$d/T/M.lean"
+  printf 'import T.K\nimport T.M\ndef T.cCount : Nat := c_count%%\n#eval IO.println s!"value={T.cCount};"\n' \
+    > "$d/T/N.lean"
+}
+
+# --- a workspace simp set
+mk_simp() {
+  local d=$1 c=$2
+  printf 'import Lean\nregister_simp_attr t_simp\n' > "$d/T/K.lean"
+  printf 'import T.K\n@[t_simp] theorem T.m1 (n : Nat) : n + 0 = n := rfl\n' > "$d/T/M.lean"
+  if [ "$c" = simpunused ]; then
+    printf 'import T.M\ntheorem T.n : True := trivial\n#eval IO.println "value=unused;"\n' > "$d/T/N.lean"
+  else
+    cat > "$d/T/N.lean" <<'EOF'
+import T.M
+open Lean Meta
+#eval show MetaM Unit from do
+  let some ext ← getSimpExtension? `t_simp | throwError "no simp set t_simp"
+  IO.println s!"value={(← ext.getTheorems).isLemma (.decl `T.m2)};"
+EOF
+  fi
+}
+
+mk() {
+  pkg "$1"
+  case "$2" in
+    mapdecl*) mk_map "$1" "$2" ;;
+    scoped*) mk_scoped "$1" "$2" ;;
+    stateimports*|modentries*) mk_state "$1" "$2" ;;
+    export*) mk_export "$1" "$2" ;;
+    pureio*|impure*|simpletrace) mk_cb "$1" "$2" ;;
+    frozen*) mk_frozen "$1" "$2" ;;
+    simp*) mk_simp "$1" "$2" ;;
+  esac
+  [ "$3" = 1 ] && edit "$1" "$2"
+  return 0
+}
+
+edit() {
+  case "$2" in
+    mapdecl*) decls_and_entries T.c 16 >> "$1/T/M.lean" ;;
+    scoped*) printf 'run_cmd Lean.modifyEnv fun env => T.sext.addScopedEntry env `X 5\n' >> "$1/T/M.lean" ;;
+    stateimports*|modentries*) printf 'add_t 2\n' >> "$1/T/M.lean" ;;
+    export*) printf 'add_t 10\n' >> "$1/T/M0.lean" ;;
+    pureio*|impure*|simpletrace) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
+    frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
+    simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
+  esac
+}
+
+. "$here/harness.sh"
+# shellcheck disable=SC2086
+run_all $CASES

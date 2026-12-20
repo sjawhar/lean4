@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# LINUX-2693: output that an import callback writes while N imports M (a `dbgTrace` in a fold, a `panic!` on an entry
+# it does not expect, a message from a scoped extension's `finalizeImport`) is part of N's compile output, which Lake
+# replays for a kept N. Such a callback is the registrant's own code, so the import of an extension registered by a
+# workspace records a read of its imported entries, whatever the simple helpers' default policy says: an edit of the
+# entries compiles N again, and N's output is a fresh build's. The cases are the red-team lane RedChannels'
+# (RedChannels-01, -06), with a callback that starts printing and one that stops; each but the controls kept a stale N
+# on the first sealed-reads round (86e72731f7).
+#
+# Cases (CASES, default all), each with the outcome it requires:
+#   dbgtrace        NO GAP  E's simple extension (`registerSimplePersistentEnvExtension`) has an `addImportedFn` that
+#                           writes `EXT-SEEN <count of imported entries>` with `dbgTrace`; M adds entries; N imports M
+#                           and reads nothing of it; the edit adds an entry
+#   panic           NO GAP  E's simple scoped extension's `addEntry`, which the import runs on every imported entry,
+#                           panics on the entry "m2", which the edit adds
+#   finalizeimport  NO GAP  E's simple scoped extension's `finalizeImport` writes `FIN-SEEN <entry count>`
+#   startsprint     NO GAP  E's simple extension's callback writes `CB-SAYS loud` only when an imported entry is
+#                           "loud", which the edit adds
+#   stopsprint      NO GAP  the same callback; M has the entry "loud" and the edit removes it
+#   genericprint    NO GAP  control: a generic extension, whose callback is not declared pure, writes `GEXT-SEEN`
+#   initprint       NO GAP  control: M's `initialize` blocks print at N's import; the edit adds one
+#   initchange      NO GAP  control: M's `initialize` prints the value of `T.msg`; the edit changes the value
+#   stateread       NO GAP  control: E's simple extension prints nothing; N logs its state
+: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread}"
+here=$(cd "$(dirname "$0")" && pwd)
+
+required() { echo "NO GAP"; }
+
+extract() {
+  case "$1" in
+    dbgtrace) grep -oE 'EXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
+    panic) if grep -q 'PANIC-SEEN'; then echo panicked; else echo quiet; fi ;;
+    finalizeimport) grep -oE 'FIN-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
+    startsprint|stopsprint) if grep -q 'CB-SAYS loud'; then echo loud; else echo quiet; fi ;;
+    genericprint) grep -oE 'GEXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
+    initprint|initchange) grep -oE 'INIT-SAYS [a-z0-9]+' | sort -u ;;
+    stateread) grep -oE 'STATE .*' | tail -n 1 ;;
+  esac
+}
+
+mk() {
+  pkg "$1"
+  printf 'import T.M\ntheorem T.n1 : True := trivial\n' > "$1/T/N.lean"
+  case "$2" in
+    dbgtrace)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A workspace extension whose import callback writes the count of imported entries to stderr. -/
+initialize T.ext : SimplePersistentEnvExtension String (Array String) ←
+  registerSimplePersistentEnvExtension {
+    name := `T.ext
+    addEntryFn := Array.push
+    addImportedFn := fun ess => dbgTrace s!"EXT-SEEN {ess.foldl (fun n es => n + es.size) 0}" fun _ => #[]
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    panic)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A simple scoped workspace extension whose `addEntry`, which the import runs on every imported entry, panics on
+the entry "m2". -/
+initialize T.sext : SimpleScopedEnvExtension String (Array String) ←
+  registerSimpleScopedEnvExtension {
+    name := `T.sext
+    initial := #[]
+    addEntry := fun s e => if e == "m2" then panic! "PANIC-SEEN m2" else s.push e
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.sext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    finalizeimport)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A simple scoped workspace extension whose `finalizeImport` writes the count of imported entries to stderr. -/
+initialize T.fext : SimpleScopedEnvExtension String (Array String) ←
+  registerSimpleScopedEnvExtension {
+    name := `T.fext
+    initial := #[]
+    addEntry := fun s e => s.push e
+    finalizeImport := fun s => dbgTrace s!"FIN-SEEN {s.size}" fun _ => s
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.fext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    startsprint|stopsprint)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A workspace extension whose import callback writes a line only when an imported entry is "loud". -/
+initialize T.ext : SimplePersistentEnvExtension String (Array String) ←
+  registerSimplePersistentEnvExtension {
+    name := `T.ext
+    addEntryFn := Array.push
+    addImportedFn := fun ess =>
+      if ess.any (·.contains "loud") then dbgTrace "CB-SAYS loud" fun _ => #[] else #[]
+  }
+EOF
+      if [ "$2" = startsprint ]; then
+        printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\n' > "$1/T/M.lean"
+      else
+        printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "loud")\n' \
+          > "$1/T/M.lean"
+      fi ;;
+    genericprint)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A generic workspace extension whose import callback writes the count of imported entries to stderr. -/
+initialize T.gext : PersistentEnvExtension String String (Array String) ←
+  registerPersistentEnvExtension {
+    name := `T.gext
+    mkInitial := pure #[]
+    addImportedFn := fun ess => do
+      IO.eprintln s!"GEXT-SEEN {ess.foldl (fun n es => n + es.size) 0}"
+      pure #[]
+    addEntryFn := Array.push
+    exportEntriesFn := id
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.gext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    initprint)
+      printf 'import Lean\ninitialize IO.eprintln "INIT-SAYS m1"\n' > "$1/T/M.lean" ;;
+    initchange)
+      printf 'import Lean\ndef T.msg : String := "a"\ninitialize IO.eprintln s!"INIT-SAYS {T.msg}"\n' > "$1/T/M.lean" ;;
+    stateread)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A simple workspace extension whose state is every imported entry. -/
+initialize T.rext : SimplePersistentEnvExtension String (Array String) ←
+  registerSimplePersistentEnvExtension {
+    name := `T.rext
+    addEntryFn := Array.push
+    addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.rext.addEntry · "m1")\n' > "$1/T/M.lean"
+      cat > "$1/T/N.lean" <<'EOF'
+import T.M
+open Lean
+
+#eval show CoreM Unit from do
+  logInfo m!"STATE {T.rext.getState (← getEnv)}"
+EOF
+      ;;
+  esac
+  [ "$3" = 1 ] && edit "$1" "$2"
+  return 0
+}
+
+edit() {
+  case "$2" in
+    dbgtrace|startsprint) printf 'run_cmd Lean.modifyEnv (T.ext.addEntry · "%s")\n' \
+      "$([ "$2" = dbgtrace ] && echo m2 || echo loud)" >> "$1/T/M.lean" ;;
+    stopsprint) printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    panic) printf 'run_cmd Lean.modifyEnv (T.sext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    finalizeimport) printf 'run_cmd Lean.modifyEnv (T.fext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    genericprint) printf 'run_cmd Lean.modifyEnv (T.gext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    initprint) printf 'initialize IO.eprintln "INIT-SAYS m2"\n' >> "$1/T/M.lean" ;;
+    initchange) sed -i 's/String := "a"/String := "b"/' "$1/T/M.lean" ;;
+    stateread) printf 'run_cmd Lean.modifyEnv (T.rext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+  esac
+}
+
+. "$here/../usageCutoffExtPolicy/harness.sh"
+# shellcheck disable=SC2086
+run_all $CASES

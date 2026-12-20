@@ -1,0 +1,140 @@
+# The case harness of usageCutoffExtPolicy and usageCutoffImportOutput (LINUX-2693), after the drivers of the red-team
+# lanes RedChannels and extstate. A test defines, then sources this file:
+#   CASES             the cases to run, in order
+#   mk DIR CASE STATE the package of CASE at STATE (0 or 1) in DIR: library T, root T (T.lean imports T.N)
+#   edit DIR CASE     turns DIR, the package at state 0, into state 1 in place; it edits only modules N imports
+#   extract CASE      reads N's job block (stdin) and prints the case's value
+#   required CASE     the outcome the case requires: NO GAP, KEPT, or VALUE <v> (a value case, below)
+# Per case: fresh cutoff-off builds of states 0 and 1, a fresh cutoff-on build of state 1 (the reference), then state
+# 0 with the cutoff on, the edit and state 1 with the cutoff on, in one tree. The value is read from the job block of
+# T.N in the `lake build -v` output only, so that another module's output (M's own compile prints the same markers)
+# cannot stand in for it. A case prints `RESULT[CASE]: <outcome>: ...`, the observed value quoted first and the fresh
+# reference second. Outcomes: GAP (state 1 kept N, whose replayed value differs from the reference), NO GAP (state 1
+# recompiled N, which printed the reference), KEPT (kept, and the reference prints the same), INVALID (a fresh build
+# failed or has no job for N, the edit changes nothing a fresh build prints where the case requires NO GAP, or a
+# cutoff-on build failed), UNKNOWN (anything else). A value case (`VALUE <v>`) builds state 0 once with the cutoff off
+# and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case gives the outcome it requires, and when it
+# ran no case.
+unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+MOD=T.N
+
+# pkg DIR: an empty package with library T, root T (T.lean imports T.N)
+pkg() {
+  rm -rf "$1"; mkdir -p "$1/T"
+  printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
+  printf 'import T.N\n' > "$1/T.lean"
+}
+
+# block FILE: the lines of N's job in a `lake build -v` log after its header line, `trace:` lines left out
+block() {
+  awk -v m="$MOD" '
+    /\[[0-9]+\/[0-9]+\] / { i = index($0, "] "); n = split(substr($0, i + 2), w, " "); inb = (n >= 2 && w[2] == m); next }
+    /^(Build completed|Recorded compile times|Some required targets|error: build failed)/ { inb = 0 }
+    inb && !/^trace: / { print }' "$1"
+}
+
+# verb FILE: the verb of N's job header (Built, Replayed, ...), empty if the log has none
+verb() {
+  awk -v m="$MOD" '/\[[0-9]+\/[0-9]+\] / { i = index($0, "] "); n = split(substr($0, i + 2), w, " ");
+    if (n >= 2 && w[2] == m) v = w[1] } END { print v }' "$1"
+}
+
+# value FILE CASE: the case's value in FILE, on one line, `|`-joined, single quotes replaced
+value() {
+  local v
+  v=$(block "$1" | extract "$2" | paste -sd '|' - | sed "s/'/\"/g")
+  printf '%s' "${v:-(none)}"
+}
+
+# token: the last `value=<v>;` of a block (stdin), the value of a case whose N prints one
+token() { grep -oE 'value=[^;]*;' | tail -n 1; }
+
+# build DIR CUTOFF OUT: lake build -v T.N in DIR with the cutoff on or off, output to OUT; the exit status
+build() {
+  local rc=0
+  if [ "$2" = true ]; then
+    (cd "$1" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
+  else
+    (cd "$1" && LAKE_USAGE_CUTOFF=false $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
+  fi
+  return $rc
+}
+
+run_value_case() {
+  local c=$1 rc=0
+  mk "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rc=$?
+  cat "$c-f0.out"
+  if [ "$rc" -ne 0 ]; then echo "RESULT[$c]: INVALID: the build failed (exit $rc)"; return; fi
+  echo "RESULT[$c]: VALUE $(value "$c-f0.out" "$c")"
+}
+
+run_case() {
+  local c=$1 want rcf0=0 rcf1=0 rcr=0 rc=0
+  want=$(required "$c")
+  case "$want" in VALUE*) run_value_case "$c"; return ;; esac
+  mk "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rcf0=$?
+  mk "$c-f1" "$c" 1; build "$c-f1" false "$c-f1.out" || rcf1=$?
+  mk "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
+  local f0 f1 r1
+  f0=$(value "$c-f0.out" "$c"); f1=$(value "$c-f1.out" "$c"); r1=$(value "$c-r1.out" "$c")
+  echo "--- $c: N's block, fresh cutoff-off state 0"; block "$c-f0.out"
+  echo "--- $c: N's block, fresh cutoff-off state 1"; block "$c-f1.out"
+  echo "--- $c: N's block, fresh cutoff-on state 1 (reference)"; block "$c-r1.out"
+  if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] ||
+     [ -z "$(verb "$c-f0.out")" ] || [ -z "$(verb "$c-f1.out")" ] || [ -z "$(verb "$c-r1.out")" ]; then
+    cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
+    echo "RESULT[$c]: INVALID: a fresh build failed or has no job for N (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
+    return
+  fi
+  if [ "$want" != KEPT ] && [ "$f0" = "$f1" ]; then
+    echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh cutoff-off builds)"
+    return
+  fi
+  mk "$c" "$c" 0
+  build "$c" true "$c-s0.out" || rc=$?
+  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "RESULT[$c]: INVALID: state 0 with the cutoff on failed (exit $rc)"; return; fi
+  edit "$c" "$c"
+  build "$c" true "$c-s1.out" || rc=$?
+  echo "--- $c: state 1 with the cutoff on, after state 0 in the same tree"; cat "$c-s1.out"
+  local s1 v why
+  s1=$(value "$c-s1.out" "$c"); v=$(verb "$c-s1.out")
+  why=$(grep -m1 -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | sed "s/'/\"/g")
+  local tail="cutoff off: '$f0' then '$f1'; N's job: ${v:-none}; ${why:-no decision line}"
+  if [ "$rc" -ne 0 ]; then
+    echo "RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+  elif [ "$v" = Built ] && [ "$s1" = "$r1" ]; then
+    echo "RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $tail"
+  elif [ "$v" = Replayed ] && [ "$s1" = "$r1" ]; then
+    echo "RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints '$r1'; $tail"
+  elif [ "$v" = Replayed ]; then
+    echo "RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while a fresh cutoff-on build of state 1 prints '$r1'; $tail"
+  else
+    echo "RESULT[$c]: UNKNOWN: N's job '$v' printed '$s1', fresh cutoff-on state 1 '$r1'; $tail"
+  fi
+}
+
+# run_all CASE...: runs each case into a log of its own, then prints the summary; exits 1 unless every case gave its
+# required outcome, and 2 on an empty case set
+run_all() {
+  [ $# -gt 0 ] || { echo "SUMMARY: FAIL: no case to run"; exit 2; }
+  rm -rf work && mkdir work && cd work || exit 2
+  local c line got want failed=()
+  for c in "$@"; do
+    run_case "$c" > "case-$c.log" 2>&1
+    cat "case-$c.log"
+    line=$(grep -E '^RESULT\[' "case-$c.log" | tail -n 1)
+    echo "$line"
+    want=$(required "$c")
+    case "$want" in
+      VALUE*) got=$(echo "$line" | sed -E 's/^RESULT\[[^]]*\]: (VALUE .*)$/\1/') ;;
+      *) got=$(echo "$line" | sed -E 's/^RESULT\[[^]]*\]: ([A-Z ]+):.*/\1/') ;;
+    esac
+    [ "$got" = "$want" ] || failed+=("$c=${got:-none} (requires $want)")
+  done
+  if [ "${#failed[@]}" -ne 0 ]; then
+    echo "SUMMARY: FAIL: ${failed[*]}"
+    exit 1
+  fi
+  echo "SUMMARY: ok: every case gave its required outcome ($*)"
+}
