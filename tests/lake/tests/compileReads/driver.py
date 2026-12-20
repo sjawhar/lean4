@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""A file that compile-time code reads is part of the module's key (LINUX-2693, layer 1, class 4).
+
+The module `T.N` prints a value it reads at compile time from outside its declared inputs; state 0 gives `a`, state 1
+`b`. Sub-cases, by how it reads:
+  readfile   `IO.FS.readFile "data/sel.txt"`
+  includestr `include_str "sel.txt"`, beside the source
+  readdir    the number of entries of `data/` (state 1 adds one)
+  pathexists `System.FilePath.pathExists "data/flag"` (state 1 creates it)
+  spawn      runs the workspace program `./tool.sh` (state 1 changes the program)
+  spawnpath  runs a program by name, found through the compile's `PATH` (state 1 changes it): in `/usr/local/bin`,
+             which the compile's default `PATH` names, when that directory can be written; else in a directory outside
+             the workspace that `PATH` names, declared in `LAKE_LEAN_ENV` (the row says which)
+  declared   reads `data/sel.txt`, which the library also declares through `needs` (an `input_file`): keyed once,
+             through `needs`, so `T.N`'s read record (`N.reads.json`) does not name the file, and after the state-1
+             build one more build does not compile `T.N` again (else TWICE)
+  changed    reads `data/sel.txt` (`a`), then waits while the test writes `b` into it (same size), then the next build,
+             with nothing else changed, must compile `T.N` again and print `b`: a compile whose read file changed while
+             it ran gets no key (GAP if that build replays `a`). Its gate files are under `/tmp`, which no record holds.
+             Plain way only.
+Each runs in the way `plain` (usage cutoff off) and the way `cutoff` (usage cutoff on; the state-1 edit also adds an
+unrelated declaration to `T.M`, which `T.N` imports, so that the cutoff decides).
+
+Each case builds state 0 and state 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
+one after the other in one tree. Its result is:
+  GAP      the state-1 build in the shared tree exited 0, did not compile `T.N`, and printed another value than the
+           fresh state-1 build: a kept or replayed compile whose key missed the read
+  NO GAP   that build printed the fresh state-1 value (and, for `declared`, the build after it compiled nothing)
+  TWICE    `declared` only: the build after the state-1 build compiled `T.N` again
+  INVALID  a build failed, or the fresh builds agree
+The script exits 0 when every case is NO GAP.
+"""
+import json, os, re, shlex, shutil, subprocess, sys, tempfile, uuid
+from pathlib import Path
+
+ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
+LAKE = shlex.split(os.environ.get("LAKE", "lake"))
+ENV = os.environ.copy()
+for k in ["LAKE_USAGE_CUTOFF", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_USAGE_CUTOFF_TRACE", "LAKE_REMOTE_EXEC",
+          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV"]:
+    ENV.pop(k, None)
+ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
+RESULTS = []
+PATH_PROGRAM = f"layer1-reads-{uuid.uuid4().hex[:12]}"
+# Where `spawnpath` puts its program, and the environment its builds add (`choose_path_dir`)
+PATH_DIR = Path("/usr/local/bin")
+PATH_ENV = {}
+# The `changed` case's gate files: under /tmp, which a read record leaves out
+GATES = Path(tempfile.mkdtemp(prefix="lake-compileReads-", dir="/tmp"))
+
+READ = {
+    "readfile": 'IO.FS.readFile "data/sel.txt"',
+    "declared": 'IO.FS.readFile "data/sel.txt"',
+    "readdir": 'pure (if (← System.FilePath.readDir "data").size > 1 then "b" else "a")',
+    "pathexists": 'pure (if (← System.FilePath.pathExists "data/flag") then "b" else "a")',
+    "spawn": 'IO.Process.run {cmd := "./tool.sh"}',
+    "spawnpath": f'IO.Process.run {{cmd := "{PATH_PROGRAM}"}}',
+    "changed": 'IO.FS.readFile "data/sel.txt"',
+}
+
+
+def module(case):
+    if case == "includestr":
+        body = '  let v := include_str "sel.txt"\n'
+    else:
+        body = f'  let v ← {READ[case]}\n'
+    if case == "changed":
+        body += (f'  IO.FS.writeFile "{GATES}/ready" ""\n'
+                 '  for _ in [0:1200] do\n'
+                 f'    if ← System.FilePath.pathExists "{GATES}/go" then break\n'
+                 '    IO.sleep 50\n')
+    return ('import T.M\n#eval show IO Unit from do\n' + body +
+            '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
+
+
+def put(p, text, mode=None):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    if mode:
+        p.chmod(mode)
+
+
+def write_state(p, case, way, state):
+    v = "b" if state else "a"
+    libs = '[[lean_lib]]\nname = "T"\n'
+    if case == "declared":
+        libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
+                '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
+    put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
+    put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
+    put(p / "T/N.lean", module(case))
+    shutil.rmtree(p / "data", ignore_errors=True)
+    (p / "data").mkdir(parents=True)
+    put(p / "data/sel.txt", v + "\n")
+    put(p / "T/sel.txt", v + "\n")
+    if case == "readdir" and state:
+        put(p / "data/extra", "x\n")
+    if case == "pathexists" and state:
+        put(p / "data/flag", "x\n")
+    put(p / "tool.sh", f"#!/bin/sh\necho {v}\n", 0o755)
+
+
+def set_path_program(state):
+    put(PATH_DIR / PATH_PROGRAM, f"#!/bin/sh\necho {'b' if state else 'a'}\n", 0o755)
+
+
+def choose_path_dir():
+    """`/usr/local/bin` if it can be written; else a directory outside the trees, which `PATH` names and
+    `LAKE_LEAN_ENV` declares (the compile's default `PATH` names no directory a test can write)."""
+    global PATH_DIR, PATH_ENV
+    try:
+        set_path_program(0)
+        return "/usr/local/bin, the compile's default PATH"
+    except OSError:
+        PATH_DIR = ROOT / "pathbin"
+        PATH_ENV = {"LAKE_LEAN_ENV": "PATH", "PATH": f"{PATH_DIR}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+        set_path_program(0)
+        return f"{PATH_DIR}, declared in LAKE_LEAN_ENV=PATH (/usr/local/bin is not writable)"
+
+
+def run(p, label, cutoff, extra=None):
+    env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"} | (extra or {})
+    cmd = LAKE + ["build", "-v", "T.N"]
+    shown = {k: env[k] for k in ("LAKE_USAGE_CUTOFF", "LAKE_LEAN_ENV", "PATH") if k in (extra or {}) or k == "LAKE_USAGE_CUTOFF"}
+    print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
+    r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (ROOT / (label + ".log")).write_text(r.stdout)
+    print(r.stdout, end="", flush=True)
+    print("EXIT:", label, r.returncode, flush=True)
+    vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', r.stdout)
+    built = re.search(r'\bBuilt T\.N(?:\s|$)', r.stdout) is not None
+    return dict(exit=r.returncode, value=vals[-1] if vals else None, built=built)
+
+
+def run_changing(p, label):
+    """The state-0 build of the `changed` case: once `T.N`'s compile has read `data/sel.txt` (`a`) and waits, writes
+    `b` into the file, then lets the compile go on."""
+    for f in ("ready", "go"):
+        (GATES / f).unlink(missing_ok=True)
+    env = ENV | {"LAKE_USAGE_CUTOFF": "false", "LAKE_USAGE_CUTOFF_TRACE": "true"}
+    cmd = LAKE + ["build", "-v", "T.N"]
+    print("COMMAND:", p, " ".join(cmd), "(changes data/sel.txt during the compile)", flush=True)
+    proc = subprocess.Popen(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    import time
+    deadline = time.monotonic() + 120
+    while not (GATES / "ready").exists() and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    changed = (GATES / "ready").exists()
+    if changed:
+        (p / "data/sel.txt").write_text("b\n")
+        print("CHANGED: data/sel.txt to b during the compile", flush=True)
+    (GATES / "go").touch()
+    out, _ = proc.communicate(timeout=300)
+    (ROOT / (label + ".log")).write_text(out)
+    print(out, end="", flush=True)
+    print("EXIT:", label, proc.returncode, flush=True)
+    vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
+    return dict(exit=proc.returncode if changed else 1, value=vals[-1] if vals else None,
+                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None)
+
+
+def case(case, way):
+    name = f"{case}-{way}"
+    cutoff = way == "cutoff"
+    where = choose_path_dir() if case == "spawnpath" else None
+    extra = PATH_ENV if case == "spawnpath" else None
+    try:
+        f0, f1, inc = [ROOT / f"{name}-{s}" for s in ("f0", "f1", "inc")]
+        write_state(f0, case, way, 0)
+        write_state(inc, case, way, 0)
+        if case == "changed":
+            (GATES / "go").touch()  # the fresh builds wait for nobody
+        b0 = run(f0, name + "-f0", False, extra)
+        if case == "changed":
+            s0 = run_changing(inc, name + "-s0")
+        else:
+            s0 = run(inc, name + "-s0", cutoff, extra)
+        write_state(f1, case, way, 1)
+        if case != "changed":
+            write_state(inc, case, way, 1)
+        if case == "spawnpath":
+            set_path_program(1)
+        b1 = run(f1, name + "-f1", False, extra)
+        s1 = run(inc, name + "-s1", cutoff, extra)
+        again = run(inc, name + "-again", cutoff) if case == "declared" else None
+    finally:
+        if case == "spawnpath":
+            (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
+    row = dict(name=name, fresh0=b0["value"], fresh1=b1["value"], observed=s1["value"], built=s1["built"],
+               exit_codes=[b0["exit"], b1["exit"], s0["exit"], s1["exit"]] + ([again["exit"]] if again else []))
+    if where:
+        row["program_dir"] = where
+    if again:
+        row["again_built"] = again["built"]
+    # `declared`: the file is keyed through `needs` only, so `T.N`'s read record (if any) does not name it
+    record = inc / ".lake/build/lib/lean/T/N.reads.json"
+    in_record = case == "declared" and record.exists() and "data/sel.txt" in record.read_text()
+    if case == "declared":
+        row["declared_in_read_record"] = in_record
+    if any(x["exit"] or x["value"] is None for x in [b0, b1, s0, s1] + ([again] if again else [])):
+        status = "INVALID"
+    elif b0["value"] == b1["value"]:
+        status = "INVALID"
+    elif not s1["built"] and s1["value"] != b1["value"]:
+        status = "GAP"
+    elif s1["value"] == b1["value"]:
+        status = "TWICE" if (again and again["built"]) or in_record else "NO GAP"
+    else:
+        status = "INVALID"
+    row["status"] = status
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[{name}]: {status}: {json.dumps(row)}", flush=True)
+
+
+names = sys.argv[1:] or [f"{c}-{w}" for c in
+                         ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared")
+                         for w in ("plain", "cutoff")] + ["changed-plain"]
+for n in names:
+    c, w = n.rsplit("-", 1)
+    case(c, w)
+shutil.rmtree(GATES, ignore_errors=True)
+(ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
+print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
+raise SystemExit(0 if RESULTS and all(r["status"] == "NO GAP" for r in RESULTS) else 1)
