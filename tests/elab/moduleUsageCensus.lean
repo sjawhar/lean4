@@ -1512,8 +1512,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
-    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs,
-    `Lean.ModuleUsage.guardedModules]),
+    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \

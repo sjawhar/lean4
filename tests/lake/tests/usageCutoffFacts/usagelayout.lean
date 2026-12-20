@@ -28,7 +28,7 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
     a.imports == b.imports && a.table == b.table && a.closureFlat.map flatTuple == b.closureFlat.map flatTuple &&
-    a.guarded == b.guarded && a.usedE == b.usedE && a.foundE == b.foundE && a.readDeclsE == b.readDeclsE &&
+    a.usedE == b.usedE && a.foundE == b.foundE && a.readDeclsE == b.readDeclsE &&
     a.readModulesE == b.readModulesE && a.readHeadersE == b.readHeadersE && a.digestedE == b.digestedE &&
     (match a.exported?, b.exported? with
       | some x, some y => sameView x y
@@ -169,7 +169,6 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
   out := arrayJsonInto (out ++ ",\"foundE\":") own two
-  out := arrayJsonInto (out ++ ",\"guarded\":") k nameJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair

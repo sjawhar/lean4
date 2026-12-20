@@ -192,12 +192,13 @@ md_t8_stmt_s0() { md_t8_s0; }
 md_t8_stmt_s1() { md_t8_m 1 7 '2 = 2'; }
 md_t8_stmt_c_check() { md_built N && md_kept N2; }
 
-## T9, T10: the level guard
+## T9, T10: a private body that only the kernel unfolds
 
-# Each proof is `decide +kernel`, which the elaborator hands to the kernel without unfolding the definitions it names:
-# only the kernel reads the private body, and no record of the reader covers it. The definitions are `noncomputable`,
-# so they have no IR and an edit of their bodies leaves every `.ir` as it was: the IR pins, which pin the `.ir` of each
-# module whose IR the reader loads, cannot fire. The guard pins the private body's module whole.
+# Each proof is `decide +kernel`, which the elaborator hands to the kernel without unfolding the definitions it names.
+# The definitions are `noncomputable`, so they have no IR and an edit of their bodies leaves every `.ir` as it was: the
+# IR pins, which pin the `.ir` of each module whose IR the reader loads, cannot fire. The kernel's lookup of each
+# unfolded name is a by-name read, which the reader's record keeps whole for a `module` file (design R3.9; the level
+# guard that once pinned the body's module whole is removed).
 
 # T9, a non-module reader (as usageCutoff's K/U/N): N loads U privately, K loaded U's exported level. An edit to U's
 # private body makes N's proof false: N must compile.
@@ -323,10 +324,9 @@ md_t15_expose_c_check() {
 
 # N loads L with `import all` and K (which reaches L's `x` through its exposed `k`) publicly; N reads `x` by name in
 # the private view (`#print x`). The read must stay whole in N's `.usage`, whatever path of K's exported digests
-# reaches `x`, and an edit to `x`'s private body compiles N. An exported path to a module N loads privately runs
-# through a module that loaded it at the exported level, so the level guard pins L too: the elision rule is the only
-# check of this case once the guard is lifted (control `elide-across-views` removes both). The definitions are
-# `noncomputable`, so the IR pins cannot fire (T9).
+# reaches `x`, and an edit to `x`'s private body compiles N. The elision rule, which never elides a by-name read of a
+# `module` file, is the check of this case (control `elide-across-views`). The definitions are `noncomputable`, so the
+# IR pins cannot fire (T9).
 md_t18_elision_s0() {
   md_package T.N; md_t10_l 1
   printf 'module\npublic import T.L\n@[expose] public noncomputable def k : Nat := x\n' > T/K.lean

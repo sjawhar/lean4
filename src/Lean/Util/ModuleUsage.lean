@@ -1774,28 +1774,6 @@ private structure ExportedReads where
   loaded with its private part gives its importer that part's entries alone. -/
   closureRead : Bool := false
 
-/-- The `module` files with digests that the current module loaded with their private part while another module with
-digests it loaded with data loaded them at the exported level, sorted: that module's digests describe only their
-exported view, and the current module can unfold their private bodies through that module's declarations, which no
-digest covers. Lake pins every part of each (`UsekeySidecar.pins`). A module without digests (the toolchain's) is
-pinned by the Lean githash, and imports none with digests. -/
-def guardedModules (env : Environment) : Array Name := Id.run do
-  let s := state env
-  let moduleData := env.header.moduleDataSealed.get
-  -- each module that a loaded `module` file with data and digests imports without `import all`
-  let mut exportedEdges : NameHashSet := {}
-  for (imp, i) in env.header.modules.zipIdx do
-    unless imp.hasData && s.hasEntries i do continue
-    let some d := moduleData[i]? | continue
-    unless d.isModule do continue
-    for e in d.imports do
-      unless e.importAll do exportedEdges := exportedEdges.insert e.module
-  let mut out := #[]
-  for (imp, i) in env.header.modules.zipIdx do
-    if imp.importAll && s.hasEntries i && (moduleData[i]?.any (·.isModule)) && exportedEdges.contains imp.module then
-      out := out.push imp.module
-  return out.qsort Name.quickLt
-
 private def exportedReads (env : Environment) (usedMods : Array (Name × Array (Name × Digest)))
     (reads : ReadDigests) : ExportedReads := Id.run do
   unless env.header.isModule do return {}
@@ -2020,7 +1998,6 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
-  out := arrayJsonInto (out ++ ",\"guarded\":") (guardedModules env) nameJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
   out := arrayJsonInto (out ++ ",\"importedClosures\":")
     ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
