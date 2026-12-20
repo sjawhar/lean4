@@ -30,8 +30,8 @@ each name is exactly one fixed system.
 `STORE_ONCE_MODEL_RANK_CHECK=1` stops at a move that does not raise `State.rank`.
 `STORE_ONCE_MODEL_SEARCH=layered` searches in rank order and holds only the ranks still open
 (`exploreLayered`): it checks what the depth-first search checks, prints each rank's size, and traces a
-violation from per-rank fingerprint files under `$TMPDIR`. `STORE_ONCE_MODEL_REPLAY=1` runs only
-`replayCases`.
+violation from per-rank fingerprint files under `$TMPDIR`. Every run first replays `replayCases`, and fails
+after its search if a replay did not end as recorded; `STORE_ONCE_MODEL_REPLAY=1` stops after the replays.
 -/
 
 open Lake.ReservationTable
@@ -697,6 +697,8 @@ structure Impl where
   extraKey : Bool := false
   swapKey : Bool := false
   lostRetire : Bool := false
+  countPending : Bool := false
+  edgeKept : Bool := false
   propertyOnly : Nat := 0
   deriving Repr
 
@@ -728,7 +730,11 @@ def controls : Array (Impl × String × List Nat) := #[
   ({name := "extraKey", extraKey := true}, "siblingJoinTwoRoots", [3]),
   ({name := "swapKey", swapKey := true}, "doubleFinish", [3]),
   ({name := "swapKey", swapKey := true}, "siblingJoinTwoRoots", [3]),
-  ({name := "lostRetire", lostRetire := true}, "oneCreation", [6])]
+  ({name := "lostRetire", lostRetire := true}, "oneCreation", [6]),
+  ({name := "count-pending", countPending := true}, "reentry", [3]),
+  ({name := "edge-kept", edgeKept := true}, "reentry", [3]),
+  ({name := "count-pending", countPending := true}, "reNoRoot2", [3]),
+  ({name := "edge-kept", edgeKept := true}, "reNoRoot2", [3])]
 
 partial def stackValues (base code : Nat) : List Nat :=
   if code == 0 then [] else (code % base - 1) :: stackValues base (code / base)
@@ -1312,18 +1318,18 @@ ones it read; a cycle it finds removes the request's edge in the same step, else
 def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move) :
     Except Violation (Option Move) := do
   let target : Target Nat Nat := .key (if impl.attemptsAsKeys then q.target else q.key)
-  let view := settleEdge s q
-  let visited := fetchVisits impl view (q.owner - 1) target
+  let view := if impl.countPending then s else settleEdge s q
+  let visited := if impl.countPending then #[] else fetchVisits impl view (q.owner - 1) target
   let (s, u, t) := s.apply "checkFetch" (makeTable impl s) encodeCycle
     (nameKeysIn (Option.map (nameKeys impl s))
-      ((modelReaders impl view (fetch := true)).checkFetch (q.owner - 1) target))
+      ((modelReaders impl view (fetch := !impl.countPending)).checkFetch (q.owner - 1) target))
   let verdictView := fetchView s q
   let found := oracleFetch verdictView q
   checkVerdict impl verdictView (checkedFetch s q) found u.value
   let s := if found then stopTrail s q else s
   let s := suspendFinished impl (flagVisited (claimRetired (applyTable impl s t u.endedJoins) u.finished) visited) u.finished
   if u.value.isSome then
-    let s := dropEdge s q
+    let s := if impl.edgeKept then settleEdge s q else dropEdge s q
     if q.newCreation then
       let s := setRequest s id {q with pc := .creating, edgeAdded := false}
       return emit {s with records := s.records.modify q.target fun r =>
@@ -1399,7 +1405,7 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     let s := suspendFinished impl (claimRetired (applyTable impl s t u.endedJoins id) u.finished) u.finished
     let s := {s with lock := 0}
     match u.value with
-    | .error _ => return emit (completeRequest (dropEdge s q) id 2)
+    | .error _ => return emit (completeRequest (if impl.edgeKept then s else dropEdge s q) id 2)
     | .ok jid =>
       let fact : FactRow := {request := id, key := q.key, stack := q.stack, owner := q.owner, kind := q.kind, target := q.target}
       -- The oracle's own verdict rejects the join, whatever the store returned.
@@ -1997,7 +2003,12 @@ def fixed : Array System := #[
   {name := "finishMapOrder", programs := #[#[.fetch 1], #[]],
     continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]},
   {name := "reentry", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
-    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 2, 3]}]
+    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 2, 3]},
+  {name := "reNoRoot2", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
+    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 3]},
+  {name := "tworepeat", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn], #[.spawn], #[.spawn]],
+    continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 4, .fetch 5], #[.fetch 3], #[.fetch 2]],
+    roots := #[0, 1, 4, 5]}]
 
 def programs (keys : Nat) : Array (Array Op) := Id.run do
   let ordinary := (Array.range keys).flatMap fun k => #[Op.fetch k, Op.await k]
@@ -2733,18 +2744,21 @@ structure FixedItem where
 Fixed systems whose full search does not fit the default tier's 500 s and 4 GiB (a quarter of a 16 GiB
 CI runner that runs 4 tests at once). With 8 tasks on an 8-thread AMD EPYC 9B14, `siblingJoin`
 reaches 23,993,048 states in 2,135 s at a 6.3 GiB peak, and `jobEndedLag` 6,132,270 states in 377 s
-at a 1.6 GiB peak. Under `STORE_ONCE_MODEL_FULL=1` each runs with its controls in its own shard
+at a 1.6 GiB peak. `reNoRoot2`, the re-entry case's system (`reentry` without its root request on key
+2), reaches 26,003,510 states in 1,803 s at an 8.1 GiB peak with 8 tasks on 8 CPUs of a 16-thread AMD
+EPYC 9B14. Under `STORE_ONCE_MODEL_FULL=1` each runs with its controls in its own shard
 (`fullOnlyHere`), claimed before that shard's sweep so that the long search overlaps the sweep instead
 of following it.
 -/
-def fullOnly : List String := ["siblingJoin", "jobEndedLag"]
+def fullOnly : List String := ["siblingJoin", "jobEndedLag", "reNoRoot2"]
 
 /--
-Fixed systems that no tier searches, since no shard holds them beside its sweep: they run alone, named
-by `STORE_ONCE_MODEL_SYSTEMS`. `reentry` needs more than 64 GiB: at 347 bytes per state it stopped on
-memory after 168,099,840 states in 8,414 s.
+Fixed systems that no tier searches: they run alone, named by `STORE_ONCE_MODEL_SYSTEMS`. No shard holds
+`reentry` beside its sweep, since it needs more than 64 GiB: at 347 bytes per state it stopped on memory
+after 168,099,840 states in 8,414 s. `tworepeat` is here for its schedule in `replayCases`; its search was
+never measured.
 -/
-def namedOnly : List String := ["reentry"]
+def namedOnly : List String := ["reentry", "tworepeat"]
 
 def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
   (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
@@ -2955,58 +2969,167 @@ partial def monitor (start tasks expected : Nat) (source : String) (refs : Array
     else pure last
   monitor start tasks expected source refs pulses done last
 
-/-- A control's schedule, as a layered search's trace gave it, with the violation that it must meet. -/
-structure ReplayCase where
+/-- A control's violation at the state that the whole schedule reaches. -/
+structure ReplayFailure where
   control : String
-  system : String
   property : Nat
   message : String
-  schedule : List (Nat × Nat × PC)
-
-def replayCases : List ReplayCase := [
-  {control := "edges-until-build-end", system := "joinerEnds", property := 3, message := "false cycle error [1, 0, 1]",
-   schedule := [(1, 0, .read), (2, 0, .read), (2, 0, .miss), (1, 0, .miss), (0, 1, .creating), (0, 1, .creating),
-     (4, 0, .read), (4, 0, .miss), (4, 0, .joinCons), (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating),
-     (4, 0, .promise), (0, 2, .read), (7, 0, .read), (7, 0, .edge), (7, 0, .counter)]}]
 
 /--
-Takes `schedule` from the initial state with the depth-first search's checks at each state, and returns
-the first violation with the number of steps taken before it.
+A schedule from the initial state. With `passes`, `repaired` takes every step and meets no violation;
+`passes` is off for a schedule that only its control's transitions are known to reach.
 -/
-def replaySchedule (sys : System) (impl : Impl) (schedule : List Step) : IO (Option (Violation × Nat)) := do
+structure ReplayCase where
+  system : String
+  passes : Bool := true
+  failures : List ReplayFailure := []
+  schedule : List (Nat × Nat × PC)
+
+/--
+`count-pending`'s and `edge-kept`'s schedules are those controls' first counterexamples on `reentry`. The
+re-entry schedule ends with key 1's creation's join scan of key 0, whose store walk passes key 2 twice
+before it closes; the two-repeat schedule ends with the same scan in `tworepeat`, whose walk passes keys
+3 and 2 twice (key 5 stands between them since key 3's work cannot fetch key 2, which is on its stack).
+The controls of these two schedules change the store's `cycleKeys`, which this file cannot replace, so
+they list none. The `retryAlias` schedule ends with root request 2 joining key 1's second creation while
+key 1 is on a live cycle: the failed first creation's continuation has joined key 0, and key 0's creation
+has recorded its edge to key 1 without the lock but not yet checked it.
+-/
+def replayCases : List ReplayCase := [
+  {system := "joinerEnds", passes := false,
+   failures := [{control := "edges-until-build-end", property := 3, message := "false cycle error [1, 0, 1]"}],
+   schedule := [(1, 0, .read), (2, 0, .read), (2, 0, .miss), (1, 0, .miss), (0, 1, .creating), (0, 1, .creating),
+     (4, 0, .read), (4, 0, .miss), (4, 0, .joinCons), (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating),
+     (4, 0, .promise), (0, 2, .read), (7, 0, .read), (7, 0, .edge), (7, 0, .counter)]},
+  {system := "reentry",
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (3, 0, .read),
+     (3, 0, .miss), (0, 1, .creating), (0, 1, .creating), (5, 0, .read), (5, 0, .miss), (2, 0, .miss),
+     (2, 0, .joinScan), (5, 0, .edge), (5, 0, .counter), (5, 0, .check), (7, 0, .read), (2, 1, .creating),
+     (2, 1, .creating), (11, 0, .read), (3, 1, .creating), (3, 1, .creating), (3, 1, .creating),
+     (2, 0, .promise), (2, 0, .endJoin), (11, 0, .miss), (3, 1, .creating), (0, 2, .read), (0, 2, .done),
+     (0, 4, .read), (14, 0, .read), (14, 0, .miss), (14, 0, .joinCons), (14, 0, .joinScan), (11, 0, .edge),
+     (11, 0, .counter), (2, 1, .creating), (14, 0, .promise), (2, 1, .creating), (14, 0, .read),
+     (14, 0, .miss), (14, 0, .joinCons), (14, 0, .joinScan), (7, 0, .miss), (7, 0, .joinCons),
+     (7, 0, .joinScan)]},
+  {system := "tworepeat",
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (2, 0, .miss),
+     (3, 0, .read), (3, 0, .miss), (0, 1, .creating), (0, 1, .creating), (5, 0, .read), (5, 0, .miss),
+     (5, 0, .edge), (5, 0, .counter), (5, 0, .mark), (4, 1, .creating), (4, 1, .creating), (4, 1, .creating),
+     (4, 1, .creating), (0, 2, .read), (0, 2, .done), (0, 4, .read), (17, 0, .read), (17, 0, .miss),
+     (17, 0, .edge), (17, 0, .counter), (17, 0, .mark), (5, 1, .creating), (5, 1, .creating), (5, 1, .creating),
+     (5, 1, .creating), (3, 1, .creating), (3, 1, .creating), (3, 1, .creating), (14, 0, .read), (14, 0, .edge),
+     (14, 0, .counter), (14, 0, .mark), (2, 1, .creating), (2, 1, .creating), (20, 0, .read), (20, 0, .miss),
+     (20, 0, .joinCons), (20, 0, .joinScan), (2, 1, .creating), (20, 0, .promise), (11, 0, .read),
+     (11, 0, .edge), (11, 0, .counter), (20, 0, .read), (20, 0, .edge), (20, 0, .counter), (17, 0, .read),
+     (17, 0, .miss), (17, 0, .joinCons), (17, 0, .joinScan), (7, 0, .read), (7, 0, .miss), (7, 0, .joinCons),
+     (7, 0, .joinScan)]},
+  {system := "reentry",
+   failures := [{control := "count-pending", property := 3, message := "false cycle error [2, 1, 0, 2]"}],
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (2, 0, .miss),
+     (3, 0, .read), (3, 0, .miss), (0, 1, .creating), (0, 1, .creating), (0, 1, .creating),
+     (0, 1, .creating), (5, 0, .read), (5, 0, .miss), (5, 0, .joinCons), (5, 0, .joinScan), (7, 0, .read),
+     (7, 0, .edge), (7, 0, .counter), (7, 0, .check), (1, 1, .creating), (1, 1, .creating),
+     (1, 1, .creating), (1, 1, .creating), (2, 1, .creating), (2, 1, .creating), (2, 1, .creating),
+     (5, 0, .promise), (0, 2, .read), (0, 2, .done), (2, 1, .creating), (11, 0, .read), (11, 0, .miss),
+     (11, 0, .joinCons), (11, 0, .joinScan), (3, 1, .creating), (3, 1, .creating), (3, 1, .creating),
+     (11, 0, .promise), (11, 0, .read), (11, 0, .edge), (11, 0, .counter), (3, 1, .creating),
+     (14, 0, .read), (14, 0, .edge)]},
+  {system := "reentry",
+   failures := [{control := "edge-kept", property := 3, message := "false cycle error [2, 1, 0, 2]"}],
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (2, 0, .miss),
+     (3, 0, .read), (3, 0, .miss), (0, 1, .creating), (0, 1, .creating), (0, 1, .creating),
+     (0, 1, .creating), (5, 0, .read), (5, 0, .miss), (5, 0, .joinCons), (5, 0, .joinScan), (7, 0, .read),
+     (7, 0, .edge), (7, 0, .counter), (7, 0, .check), (1, 1, .creating), (1, 1, .creating),
+     (1, 1, .creating), (1, 1, .creating), (2, 1, .creating), (2, 1, .creating), (2, 1, .creating),
+     (5, 0, .promise), (0, 2, .read), (0, 2, .done), (2, 1, .creating), (11, 0, .read), (11, 0, .miss),
+     (11, 0, .joinCons), (11, 0, .joinScan), (3, 1, .creating), (3, 1, .creating), (3, 1, .creating),
+     (11, 0, .promise), (11, 0, .read), (11, 0, .edge), (11, 0, .counter), (3, 1, .creating),
+     (14, 0, .read), (14, 0, .edge), (14, 0, .counter), (14, 0, .check)]},
+  {system := "retryAlias",
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (0, 1, .creating),
+     (0, 1, .creating), (0, 1, .creating), (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (4, 0, .joinCons),
+     (4, 0, .joinScan), (6, 0, .read), (6, 0, .miss), (2, 0, .miss), (6, 0, .edge), (2, 0, .joinScan)]}]
+
+/-- `taken` counts the steps taken before the violation, or before the step that was not enabled. -/
+inductive ReplayEnd where
+  | passed
+  | stopped (violation : Violation) (taken : Nat)
+  | diverged (taken : Nat) (step : Step)
+
+def ReplayEnd.describe (e : ReplayEnd) (total : Nat) : String :=
+  match e with
+  | .passed => s!"passed {total} steps"
+  | .stopped v taken => s!"stopped at a violation after {taken} of {total} steps: property {v.property}: {v.message}"
+  | .diverged taken step => s!"diverged at step {taken + 1}: {reprStr step} is not enabled"
+
+/-- Takes `schedule` from the initial state with the depth-first search's checks at each state. -/
+def replaySchedule (sys : System) (impl : Impl) (schedule : List Step) : IO ReplayEnd := do
   let mut s := initial sys
   let mut taken := 0
   for step in schedule do
     match ← checkState sys impl false false s s.memoKey.compact {} none with
-    | .error (violation, _) => return some (violation, taken)
+    | .error (violation, _) => return .stopped violation taken
     | .ok (moves, _) =>
-      let some (_, next) := moves.find? (·.1 == step)
-        | throw <| IO.userError s!"replay: step {taken + 1} {reprStr step} is not enabled"
+      let some (_, next) := moves.find? (·.1 == step) | return .diverged taken step
       s := next
       taken := taken + 1
   match ← checkState sys impl false false s s.memoKey.compact {} none with
-  | .error (violation, _) => return some (violation, taken)
-  | .ok _ => return none
+  | .error (violation, _) => return .stopped violation taken
+  | .ok _ => return .passed
 
-def runReplays : IO Unit := do
+/--
+Replays each schedule under `repaired` and under each of its controls, prints each outcome and the counts,
+and returns the replays that did not end as `replayCases` records.
+-/
+def runReplays : IO (List String) := do
+  let mut passed := 0
+  let mut failed := 0
+  let mut mismatches : Array String := #[]
   for c in replayCases do
-    let some (impl, _) := controls.find? (fun (impl, system, properties) =>
-        impl.name == c.control && system == c.system && properties.contains c.property)
-      | throw <| IO.userError s!"replay: no control {c.control} on {c.system} for property {c.property}"
-    let some sys := fixed.find? (·.name == c.system) | throw <| IO.userError s!"replay: no system {c.system}"
     let schedule := c.schedule.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
-    let some (violation, taken) ← replaySchedule sys {impl with propertyOnly := c.property} schedule
-      | throw <| IO.userError s!"replay control {c.control} on {c.system}: no violation"
-    IO.println s!"replay control {c.control} on {c.system}: property {violation.property}: {violation.message} after {taken} of {schedule.length} steps"
-    unless violation.property == c.property && violation.message == c.message do
-      throw <| IO.userError s!"replay control {c.control} on {c.system} did not meet property {c.property}: {c.message}"
-  IO.println s!"replays: {replayCases.length} schedules met their violations"
+    let label := s!"{c.system} ({schedule.length} steps)"
+    match fixed.find? (·.name == c.system) with
+    | none =>
+      IO.println s!"replay {label}: no fixed system {c.system}"
+      mismatches := mismatches.push label
+    | some sys =>
+      if c.passes then
+        let ended ← replaySchedule sys repaired schedule
+        IO.println s!"replay {label} under {repaired.name}: {ended.describe schedule.length}"
+        match ended with
+        | .passed => passed := passed + 1
+        | _ => mismatches := mismatches.push s!"{label} under {repaired.name}"
+      for f in c.failures do
+        let control := s!"{label} under control {f.control}"
+        match controls.find? (fun (impl, system, properties) =>
+            impl.name == f.control && system == c.system && properties.contains f.property) with
+        | none =>
+          IO.println s!"replay {control}: no such control for property {f.property}"
+          mismatches := mismatches.push control
+        | some (impl, _) =>
+          let ended ← replaySchedule sys {impl with propertyOnly := f.property} schedule
+          let asRecorded := match ended with
+            | .stopped v taken => v.property == f.property && v.message == f.message && taken == schedule.length
+            | _ => false
+          if asRecorded then
+            IO.println s!"replay {control}: {ended.describe schedule.length}; as recorded"
+            failed := failed + 1
+          else
+            IO.println s!"replay {control}: {ended.describe schedule.length}; recorded: property {f.property}: {f.message} after all {schedule.length} steps"
+            mismatches := mismatches.push control
+  IO.println s!"replays: {passed} schedules passed with the transition function, {failed} schedules failed under their controls"
+  return mismatches.toList
+
+def failReplays (mismatches : List String) : IO Unit := do
+  unless mismatches.isEmpty do
+    throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
 
 def main : IO Unit := do
   let start ← IO.monoMsNow
   let (tasks, source) ← taskCount
+  let replayMismatches ← runReplays
   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
-    runReplays
+    failReplays replayMismatches
     return
   checkMemoEquality
   checkPeakKiB
@@ -3093,7 +3216,9 @@ def main : IO Unit := do
     IO.println s!"differential: writes per setter (hold sequences+model): {String.intercalate " " counts}"
     if let some i := (List.range setters.size).find? (writes.getD · 0 == 0) then
       throw <| IO.userError s!"differential: no sequence calls {setters[i]!}, so its cells are never compared"
-    IO.println s!"PASS properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}"
+    let summary := s!"properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}"
+    IO.println (if replayMismatches.isEmpty then s!"PASS {summary}" else s!"FAIL replays={replayMismatches.length} {summary}")
+    failReplays replayMismatches
   finally
     done.set true
     IO.ofExcept (← IO.wait reporter)
