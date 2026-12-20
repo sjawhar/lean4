@@ -731,3 +731,48 @@ PY
   test_cmd_eq $'executed T.A\nexecuted T.B' remote_results archive-index-sent
   no_match_text 'usage index: restored' "$W/archive-index-sent.out"
 )
+
+# `module` files in service mode (LINUX-2693, design R5 and R5.9): the keep before sending (`Module.skipOrBuild`) and the
+# key after a service compile (`Module.writeUsekey`) take the same module-file decisions as a local build. `MA` and `MB`
+# are `module` files (`MB` publicly imports `MA` and reads `ma`), `MK` is a `module` file that `MB` reaches only through a
+# `meta` import of `MJ` over `MJ`'s private import (so `MB` loads `MK` for its IR only), and `MC`, a plain file, imports
+# `MB` (so its closure is checked row by row). An edit to `MA` that `MB` does not read keeps `MB` and `MC`, in service
+# mode and in local mode alike; an edit to `MK`'s value, which `MB` runs at elaboration, compiles `MB`.
+make_module_chain() {
+  make_pkg "$1"
+  printf 'module\npublic def ma : Nat := %s\n%s' "${2:-1}" "${3:-}" > "$1/T/MA.lean"
+  printf 'module\npublic def mk : Nat := %s\n' "${4:-1}" > "$1/T/MK.lean"
+  printf 'module\nimport T.MK\npublic def mj : Nat := mk\n' > "$1/T/MJ.lean"
+  printf 'module\npublic import T.MA\npublic import T.MJ\npublic meta import T.MJ\n#eval s!"MB-eval-marker mj={mj}"\npublic def mb : Nat := ma + 1\n' \
+    > "$1/T/MB.lean"
+  printf 'import T.MB\n/-! A plain importer of a `module` file. -/\ndef mc : Nat := mb + 1\n' > "$1/T/MC.lean"
+}
+(
+  export LAKE_CACHE_DIR="$W/module-cache" FAKE_CAS="$W/module-cas"
+  make_module_chain "$W/module-service"
+  make_module_chain "$W/module-local"
+  remote_build module-seed "$W/module-service" T.MC
+  build_at module-local-seed "$W/module-local" T.MC
+  for m in MA MB MC; do
+    test_cmd usepack_has "$W/module-service/$OUT/$m.usepack" k
+    test_cmd usepack_has "$W/module-local/$OUT/$m.usepack" k
+  done
+  # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept
+  for tree in "$W/module-service" "$W/module-local"; do make_module_chain "$tree" 1 $'public def unused : Nat := 0\n'; done
+  remote_build module-unused "$W/module-service" -v T.MC
+  test_cmd_eq T.MA run_targets module-unused
+  match_text 'kept T.MB' <(remote_results module-unused)
+  build_at module-local-unused "$W/module-local" -v T.MC
+  no_match_text 'Built T.MB' "$W/module-local-unused.out"
+  no_match_text 'Built T.MC' "$W/module-local-unused.out"
+  # an edit to `MK`'s value, which `MB` loads for its IR only and runs: `MB` compiles in both modes
+  for tree in "$W/module-service" "$W/module-local"; do
+    make_module_chain "$tree" 1 $'public def unused : Nat := 0\n' 2
+  done
+  remote_build module-ir "$W/module-service" -v T.MC
+  match_text 'executed T.MB' <(remote_results module-ir)
+  match_text 'MB-eval-marker mj=2' "$W/module-ir.out"
+  build_at module-local-ir "$W/module-local" -v T.MC
+  match_text 'Built T.MB' "$W/module-local-ir.out"
+  match_text 'MB-eval-marker mj=2' "$W/module-local-ir.out"
+)
