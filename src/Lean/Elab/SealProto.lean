@@ -11,7 +11,7 @@ import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExportAttr
 import Lean.Util.CollectAxioms
 import Lean.Util.UsedByChecks
-import Lean.Util.ForEachExpr
+import Std.Data.HashSet
 
 /-!
 A measurement prototype of design B′1 of the seal hardening (LINUX-2693): it decides nothing and writes nothing but
@@ -38,9 +38,95 @@ open Meta
 
 def toolchainRoots : List Name := [`Init, `Std, `Lean, `Lake, `LeanIR]
 
+/-- Pun primitives whose every use is a source. -/
 def punPrimitives : NameSet := NameSet.ofList [``unsafeCast, ``lcProof, ``Lean.Environment.evalConst, ``Lean.evalConst,
-  ``Lean.Meta.evalExpr, ``Lean.Meta.evalExprCore, ``Lean.Elab.Term.evalTerm, ``Lean.CompactedRegion.read,
+  ``Lean.Meta.evalExprCore, ``Lean.Elab.Term.evalTerm, ``Lean.CompactedRegion.read,
   ``Lean.Dynlib.Symbol.runAsInit, ``Lean.Kernel.Environment.addDeclWithoutChecking, ``Lean.withImportModules]
+
+/-- Evaluation primitives that take the result type `α` and, separately, a runtime type witness: a use is a source
+unless the witness at the call site is a literal that denotes `α` itself. Each entry: the index of `α` among the
+application's arguments, the index of the witness, and whether the witness is a type name (`true`) or a type
+expression (`false`). -/
+def checkedEvals : List (Name × Nat × Nat × Bool) :=
+  [(``Lean.evalConstCheck, 5, 6, true), (``Lean.Environment.evalConstCheck, 0, 3, true),
+   (``Lean.Meta.evalExpr', 0, 1, true), (``Lean.Meta.evalExpr, 0, 1, false)]
+
+/-- The name that an elaborated `Name` literal term denotes. -/
+partial def decodeName (e : Expr) : Option Name :=
+  let e := e.consumeMData
+  if e.isConstOf ``Name.anonymous then some .anonymous else
+  let args := e.getAppArgs
+  let str? (a : Expr) : Option String := match a.consumeMData with | .lit (.strVal s) => some s | _ => none
+  match e.getAppFn with
+  | .const c _ =>
+    if (c == ``Name.str || c == ``Name.mkStr) && args.size == 2 then
+      return (← decodeName args[0]!).str (← str? args[1]!)
+    else if c.getPrefix == ``Name && (c.toString.splitOn "Name.mkStr").length == 2 && args.size ≥ 1 then
+      args.foldlM (init := Name.anonymous) fun n a => return n.str (← str? a)
+    else none
+  | _ => none
+
+/-- The natural number that an elaborated `Nat` literal term denotes. -/
+def decodeNat (e : Expr) : Option Nat :=
+  match e.consumeMData with
+  | .lit (.natVal n) => some n
+  | e => if e.isAppOfArity ``OfNat.ofNat 3 then
+      match e.appArg!.appFn!.appArg!.consumeMData with | .lit (.natVal n) => some n | _ => none
+    else none
+
+/-- The universe level that an elaborated `Level` term denotes (zero and successors only). -/
+partial def decodeLevel (e : Expr) : Option Level :=
+  let e := e.consumeMData
+  if e.isConstOf ``Level.zero || e.isConstOf ``levelZero then some .zero
+  else if e.isAppOfArity ``Level.succ 1 || e.isAppOfArity ``mkLevelSucc 1 then (decodeLevel e.appArg!).map .succ
+  else if e.isConstOf ``levelOne then some (.succ .zero)
+  else none
+
+/-- The list that an elaborated `List` literal term denotes. -/
+partial def decodeList (f : Expr → Option α) (e : Expr) : Option (List α) :=
+  let e := e.consumeMData
+  if e.isAppOfArity ``List.nil 1 then some []
+  else if e.isAppOfArity ``List.cons 3 then
+    return (← f e.appFn!.appArg!) :: (← decodeList f e.appArg!)
+  else none
+
+/-- The expression that an elaborated term built from `Expr` constructors, `mkConst`, `mkApp`, `mkNatLit` and `mkSort`
+denotes, if it is such a closed literal. -/
+partial def decodeExpr (e : Expr) : Option Expr :=
+  let e := e.consumeMData
+  let args := e.getAppArgs
+  match e.getAppFn with
+  | .const c _ =>
+    if (c == ``Expr.const || c == ``mkConst) && args.size == 2 then
+      return .const (← decodeName args[0]!) (← decodeList decodeLevel args[1]!)
+    else if (c == ``Expr.app || c == ``mkApp) && args.size == 2 then
+      return .app (← decodeExpr args[0]!) (← decodeExpr args[1]!)
+    else if c == ``mkNatLit && args.size == 1 then
+      return mkNatLit (← decodeNat args[0]!)
+    else if c == ``mkRawNatLit && args.size == 1 then
+      return mkRawNatLit (← decodeNat args[0]!)
+    else if (c == ``Expr.sort || c == ``mkSort) && args.size == 1 then
+      return .sort (← decodeLevel args[0]!)
+    else if c == ``Expr.lit && args.size == 1 then
+      match args[0]!.consumeMData with
+      | e' => if e'.isAppOfArity ``Literal.natVal 1 then return .lit (.natVal (← decodeNat e'.appArg!)) else none
+    else none
+  | _ => none
+
+/-- Whether the application `args` of the checked evaluation primitive `p` ties its result type to its witness. -/
+def evalCallChecked (p : Name) (args : Array Expr) : Bool := Id.run do
+  let some (_, ia, iw, isName) := checkedEvals.find? (·.1 == p) | return false
+  let some α := args[ia]? | return false
+  let some w := args[iw]? | return false
+  let α := α.consumeMData
+  if isName then
+    match decodeName w with
+    | some n => return α.isConstOf n
+    | none => return false
+  else
+    match decodeExpr w with
+    | some t => return t == α
+    | none => return false
 
 def castFamily : NameSet := NameSet.ofList [``cast, ``Eq.mp, ``Eq.mpr, ``Eq.rec, ``Eq.ndrec, ``Eq.recOn,
   ``Eq.casesOn, ``HEq.rec, ``HEq.ndrec, ``HEq.recOn, ``HEq.casesOn]
@@ -96,38 +182,71 @@ def badAxioms (c : Name) : StateT St MetaM Bool := do
   modify fun s => { s with axioms := s.axioms.insert c bad }
   return bad
 
-/-- The applications in `value` of a cast-family constant or an unchecked-access primitive, with their arguments. -/
-def castApps (value : Expr) : MetaM (Array (Name × Array Expr)) := do
-  let ref ← IO.mkRef #[]
-  value.forEach fun e => do
-    if e.isApp then
-      if let .const fn _ := e.getAppFn then
-        if castFamily.contains fn || uncheckedAccess.contains fn then
-          ref.modify (·.push (fn, e.getAppArgs))
-  ref.get
-
-/-- The reasons in `value`'s code itself: a cast or unchecked access whose arguments depend on a bad axiom. -/
-def proofReasons (value : Expr) : StateT St MetaM (Array String) := do
+/-- One pass over `v`: each application spine whose head is a constant (the head and the arguments), and the constants
+that occur other than as a spine head. Shared subterms are visited once. -/
+def spines (v : Expr) : Array (Name × Array Expr) × NameSet := Id.run do
   let mut out := #[]
-  for (fn, args) in ← castApps value do
-    let mut hit := false
-    for a in args do
-      for c in a.getUsedConstants do
-        if c == ``sorryAx || (← badAxioms c) then hit := true; break
-      if hit then break
-    if hit then out := out.push s!"proof into {fn} depends on sorry or a non-standard Prop axiom"
-  return out
+  let mut bare : NameSet := {}
+  let mut seen : Std.HashSet Expr := {}
+  let mut todo : Array Expr := #[v]
+  while !todo.isEmpty do
+    let e := todo.back!
+    todo := todo.pop
+    if seen.contains e then continue
+    seen := seen.insert e
+    match e with
+    | .app .. =>
+      let f := e.getAppFn
+      let args := e.getAppArgs
+      match f with
+      | .const n _ => out := out.push (n, args)
+      | _ => todo := todo.push f
+      todo := todo ++ args
+    | .const n _ => bare := bare.insert n
+    | .lam _ t b _ | .forallE _ t b _ => todo := todo.push t |>.push b
+    | .letE _ t x b _ => todo := todo.push t |>.push x |>.push b
+    | .mdata _ b | .proj _ _ b => todo := todo.push b
+    | _ => pure ()
+  return (out, bare)
 
-/-- The direct reasons of workspace declaration `n` with constant info `ci`, and the code references to walk. -/
+/-- The reasons in `value`'s code itself: a cast or unchecked access whose arguments depend on a bad axiom, and a use
+of a checked evaluation primitive whose witness does not tie its result type. Also the checked evaluation primitives
+it uses at all (for the evaluation-site report). -/
+def valueReasons (value : Expr) : StateT St MetaM (Array String × Array Name) := do
+  let mut out := #[]
+  let mut evals := #[]
+  let (sp, bare) := spines value
+  for (fn, args) in sp do
+    if castFamily.contains fn || uncheckedAccess.contains fn then
+      let mut hit := false
+      for a in args do
+        for c in a.getUsedConstants do
+          if c == ``sorryAx || (← badAxioms c) then hit := true; break
+        if hit then break
+      if hit then out := out.push s!"proof into {fn} depends on sorry or a non-standard Prop axiom"
+    if checkedEvals.any (·.1 == fn) then
+      evals := evals.push fn
+      unless evalCallChecked fn args do out := out.push s!"{fn} with a witness that does not denote its result type"
+  for (p, _) in checkedEvals do
+    if bare.contains p then
+      evals := evals.push p
+      out := out.push s!"{p} used other than as an applied call"
+  return (out, evals)
+
+/-- The direct reasons of workspace declaration `n`, the code references to walk, and the checked evaluation
+primitives it uses. -/
 def directOf (env : Environment) (n : Name) (value? : Option Expr) (type : Expr) :
-    StateT St MetaM (Array String × Array Name) := do
+    StateT St MetaM (Array String × Array Name × Array Name) := do
   let mut reasons := #[]
   let mut refs := #[]
+  let mut evals := #[]
   if let some v := value? then
     for c in v.getUsedConstants do
       if punPrimitives.contains c then reasons := reasons.push s!"uses {c}"
       else refs := refs.push c
-    reasons := reasons ++ (← proofReasons v)
+    let (rs, es) ← valueReasons v
+    reasons := reasons ++ rs
+    evals := es
   if let some s := getExportNameFor? env n then reasons := reasons.push s!"export {s}"
   if let some t := Compiler.getImplementedBy? env n then
     refs := refs.push t
@@ -137,7 +256,7 @@ def directOf (env : Environment) (n : Name) (value? : Option Expr) (type : Expr)
           ((env.find? n |>.map (·.levelParams) |>.getD []).map Level.param) == type
       unless ok do reasons := reasons.push s!"implemented_by {t} has another type"
   if let some f := getInitFnNameFor? env n then refs := refs.push f
-  return (reasons, refs)
+  return (reasons, refs, evals)
 
 structure Hit where
   src : Name
@@ -163,9 +282,11 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
   for r in roots do
     (parent, visited, queue) := enqueue parent visited queue none r
   -- discarded environments' declarations: not in `env`, walked from their recorded value
+  let mut evalSites : Array (Name × Name) := #[]
   for (n, type, v) in extra do
-    let (rs, refs) ← directOf env n (some v) type
+    let (rs, refs, es) ← directOf env n (some v) type
     for w in rs do hits := hits.push { src := n, why := w, exempt := false }
+    for p in es do evalSites := evalSites.push (n, p)
     visited := visited.insert n
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some n) r
@@ -174,8 +295,9 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     let w := queue[i]
     i := i + 1
     let some ci := env.find? w | continue
-    let (rs, refs) ← directOf env w ci.value? ci.type
+    let (rs, refs, es) ← directOf env w ci.value? ci.type
     for why in rs do hits := hits.push { src := w, why, exempt := isExempt env w }
+    for p in es do evalSites := evalSites.push (w, p)
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some w) r
   let chain (w : Name) : String := Id.run do
@@ -197,6 +319,8 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
   for (s, ws) in srcs do
     out := out ++ s!"\nSEAL-B1-SRC module={env.mainModule} src={s} srcModule={modOf env s} why={"; ".intercalate ws.toList}"
     out := out ++ s!"\nSEAL-B1-CHAIN module={env.mainModule} {chain s}"
+  for (w, p) in evalSites do
+    out := out ++ s!"\nSEAL-B1-EVAL module={env.mainModule} site={w} siteModule={modOf env w} primitive={p}"
   return out
 
 /-- Prints the prototype's report for the compile that elaborated `env`. -/
