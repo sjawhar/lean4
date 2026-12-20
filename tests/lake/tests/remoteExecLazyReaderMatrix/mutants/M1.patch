@@ -1,13 +1,12 @@
 diff --git a/src/lake/Lake/CLI/Main.lean b/src/lake/Lake/CLI/Main.lean
-index 4789b5c914..4906dca694 100644
+index 8ba52a3d72..963e2cc1ea 100644
 --- a/src/lake/Lake/CLI/Main.lean
 +++ b/src/lake/Lake/CLI/Main.lean
-@@ -1130,8 +1130,7 @@ def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) (reader
+@@ -1130,7 +1130,7 @@ def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliSta
    let pack : LogIO Unit := do
      let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
      if needsFetch then
--      ws.runHeldReader reader (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg "fetch archive outputs"
--        (lockHeld := true)
+-      ws.runFetchMWithLockHeld (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg.asReader "fetch archive outputs"
 +      ws.runFetchMWithLockHeld (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg "fetch archive outputs"
      ws.root.pack file
    let packed? ← ws.withBuildLock (pack.toBaseIO opts.toLogConfig)

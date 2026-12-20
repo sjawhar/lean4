@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 # The extensions of a module's held files, longest first so that a regular expression takes `ir.sig` before `ir`. Each
-# is the name of the facet that `lake build MODULE:FACET` fetches the file with.
+# is the name of the facet that `lake build +MODULE:FACET` fetches the file with; the `+` makes the target the module
+# even where a library or package has the module's name.
 EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc')
 
 
@@ -39,7 +40,7 @@ def reader_requests(log):
 
 def reader_message(tree, module, ext, *files):
     """FILES hold the message of a held file that the reader could not fetch: `M: `, then the file's path under TREE's
-    `.lake/build`, then `run \\`lake build M:F\\``, with M the file's module and F its extension; the text between them
+    `.lake/build`, then `run \\`lake build +M:F\\``, with M the file's module and F its extension; the text between them
     is free, but stays within one log entry. MODULE and EXT (`-` for any) restrict M and F."""
     text = ''.join(Path(f).read_text(errors='replace') for f in files if Path(f).exists())
     gap = r'(?:(?!\n(?:\n|error:|warning:|info:|trace:|- |[✖⚠✔ℹ])).)*?'
@@ -47,7 +48,7 @@ def reader_message(tree, module, ext, *files):
     rest = re.compile(
         gap + rf'(?:{roots})/\.lake/build/(?:lib/lean|ir)/(?P<rel>[^\s()`\'"]+?)\.(?P<ext>'
         + '|'.join(map(re.escape, EXTS)) + r')(?![\w.])' + gap
-        + r'run `lake build (?P<cmd>[\w.]+):(?P<facet>[\w.]+)`', re.S)
+        + r'run `lake build \+(?P<cmd>[\w.]+):(?P<facet>[\w.]+)`', re.S)
     found = []
     for m in re.finditer(r'(?<![\w.])([\w.]+): ', text):
         r = rest.match(text, m.end())
@@ -63,7 +64,7 @@ def reader_message(tree, module, ext, *files):
                 print('  ' + line.replace(tree, '<tree>'))
     who, what = ('M' if module == '-' else module), ('F' if ext == '-' else ext)
     assert found, f"no message `{who}: `, the path of {who}'s held .{what} under {tree}/.lake/build, " \
-        f"run `lake build {who}:{what}`"
+        f"run `lake build +{who}:{what}`"
 
 
 def hash_of(tree, module, ext):

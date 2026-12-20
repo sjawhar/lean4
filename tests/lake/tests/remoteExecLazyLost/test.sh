@@ -28,7 +28,7 @@ fetch_lost_case() (
   lazy_check reader-message "$W/fetch-lost" T.A:olean "$W/fetch-lost-read.stdout" "$W/fetch-lost-read.stderr"
   no_match_text unreachable <(cat "$W/fetch-lost-read.stdout" "$W/fetch-lost-read.stderr")
   test_cmd diff -u "$W/fetch-lost.state" <(lazy_check trace-state "$W/fetch-lost")
-  remote_build fetch-lost-recover "$W/fetch-lost" T.A:olean
+  remote_build fetch-lost-recover "$W/fetch-lost" +T.A:olean
   test_cmd_eq '' requests fetch-lost-recover run
   service_at fetch-lost-again "$W/fetch-lost" env lean T/C.lean
   test_cmd_eq '' requests fetch-lost-again run
@@ -96,15 +96,21 @@ no_build_case() (
 )
 row no_build_case
 
-# L-4: no bridge is configured, so env cannot reconstruct an output held by the service.
+# L-4: no bridge is configured. Without LAKE_REMOTE_EXEC, `lake env` fetches nothing and reads no trace, as Lake does
+# without a service: it sends no request, writes nothing and runs Lean, which fails on T.A's `.olean`, which only the
+# service holds.
 no_session_case() (
   fresh_chain no-session
   service_at no-session-setup "$W/no-session" build +T.B:olean
   held_only "$W/no-session" T.A
   held_only "$W/no-session" T.B olean
+  lazy_check trace-state "$W/no-session" > "$W/no-session.state"
   status_is nonzero lake_at no-session-read "$W/no-session" env lean T/C.lean
-  for text in T/A.olean T.A LAKE_REMOTE_EXEC; do match_text "$text" "$W/no-session-read.stderr"; done
+  match_pat "object file '.*/T/A\.olean' of module T\.A does not exist" \
+    <(cat "$W/no-session-read.stdout" "$W/no-session-read.stderr")
+  no_match_text 'cannot fetch' <(cat "$W/no-session-read.stdout" "$W/no-session-read.stderr")
   test_cmd_eq '' requests no-session-read
+  test_cmd diff -u "$W/no-session.state" <(lazy_check trace-state "$W/no-session")
 )
 row no_session_case
 
@@ -228,48 +234,6 @@ env_stale_case() (
 )
 row env_stale_case
 
-# L-11: if T.B's blob is lost while T.A or T.B is edited, readers (`lake env`, `lake pack`) send no `run`, write no
-# trace, marker or `.nobuild` file, and fail with the reader message. After the revert, builds replay T.B as with the
-# setting off, and a reader still fails that way. The `lake build T.B:olean` that it names reruns T.B's recorded
-# action; then the reader succeeds with no `run`.
-reverted_case() (
-  local name=$1 file=$2 reader=$3 tree=$W/$1
-  export FAKE_CAS="$W/$name-cas"
-  fresh_chain "$name"
-  b=$(remote_digest "$tree" T.B olean)
-  test_cmd cp "$tree/$file" "$W/$name.orig"
-  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
-  printf '\ndef readerEdit : Nat := 0\n' >> "$tree/$file"
-  lazy_check trace-state "$tree" > "$W/$name-read.state"
-  if [ "$reader" = pack ]; then
-    status_is nonzero service_at "$name-read" "$tree" pack
-  else
-    status_is nonzero service_at "$name-read" "$tree" env lean T/C.lean
-  fi
-  test_cmd_eq '' requests "$name-read" run
-  lazy_check reader-message "$tree" T.B:olean "$W/$name-read.stdout" "$W/$name-read.stderr"
-  test_cmd diff -u "$W/$name-read.state" <(lazy_check trace-state "$tree")
-  test_cmd cp "$W/$name.orig" "$tree/$file"
-  for i in 1 2 3; do
-    remote_build "$name-b$i" "$tree" T.C
-    test_cmd_eq '' lazy_check runs "$W/$name-b$i.requests" LeanModule
-    match_text 'Replayed T.B' "$W/$name-b$i.out"
-    no_match_text 'Built T.B' "$W/$name-b$i.out"
-  done
-  service_at "$name-no-build" "$tree" build --no-build T.C
-  lazy_check trace-state "$tree" > "$W/$name-show.state"
-  status_is nonzero service_at "$name-show" "$tree" env lean T/C.lean
-  test_cmd_eq '' requests "$name-show" run
-  lazy_check reader-message "$tree" T.B:olean "$W/$name-show.stdout" "$W/$name-show.stderr"
-  test_cmd diff -u "$W/$name-show.state" <(lazy_check trace-state "$tree")
-  remote_build "$name-recover" "$tree" T.B:olean
-  test_cmd_eq 'T.B!' module_runs "$name-recover"
-  service_at "$name-again" "$tree" env lean T/C.lean
-  test_cmd_eq '' requests "$name-again" run
-  match_command lean-expected "$W/seed" "$name-again" "$tree"
-  files_match "$W/seed" "$tree" T.B:olean
-)
-
 # hash_answers LABEL: each hash action of build LABEL with its answer, `<target>[!] ok|missing|<code>`, where `!` marks a
 # run past the action cache
 hash_answers() {
@@ -351,25 +315,6 @@ kept_case() (
     test_exp ! -e "$marker"
     test_cmd_eq '' module_runs "$name-next"
   fi
-)
-
-# A reader that finds T.B's blob lost while every input of T.B is current sends no run, so it rejects no record (the fake
-# would answer a run of T.B with other digests than the record): it fails with the reader message and leaves T.B's trace
-# as it was, with no marker. The next build replays T.B.
-current_case() (
-  export FAKE_CAS="$W/current-cas"
-  fresh_chain current
-  tree="$W/current"
-  b=$(remote_digest "$tree" T.B olean)
-  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
-  lazy_check trace-state "$tree" > "$W/current-read.state"
-  FAKE_WRONG_OUTPUT_DIGEST=T.B:ilean status_is nonzero service_at current-read "$tree" env lean T/C.lean
-  test_cmd_eq '' requests current-read run
-  lazy_check reader-message "$tree" T.B:olean "$W/current-read.stdout" "$W/current-read.stderr"
-  test_cmd diff -u "$W/current-read.state" <(lazy_check trace-state "$tree")
-  remote_build current-run "$tree" T.B
-  test_cmd_eq '' requests current-run run
-  match_text 'Replayed T.B' "$W/current-run.out"
 )
 
 # A reader that finds T.B's blob lost, and T.A's too, where T.A's `.olean` is already on disk, sends no run, writes no
@@ -454,8 +399,8 @@ kept_setup_retires() {
 
 # kept_setup_reads_cache NAME: in kept_setup_fixture's tree, whose package reads the Lake cache that holds T.B's
 # `.olean` and restores no artifact, `setup-file T/C.lean` sends no run of T.B, succeeds and writes no `.olean` of T.B
-# into the build directory. Then `lake build T.B:olean` sends no run and links the entry there, with its `.hash`, so the
-# file has the record's bytes.
+# into the build directory. Then `lake build +T.B:olean` sends no run and links the entry there, with its `.hash`, so
+# the file has the record's bytes.
 kept_setup_reads_cache() {
   local status=0
   test_exp -f "$entry"
@@ -463,8 +408,8 @@ kept_setup_reads_cache() {
   test_cmd_eq '' module_runs "$1-read" T.B
   test_exp "$status" = 0
   test_exp ! -e "$tree/$OUT/B.olean"
-  remote_build "$1-build" "$tree" T.B:olean
-  test_cmd_eq '' module_runs "$1-build" T.B
+  remote_build "$1-build" "$tree" +T.B:olean
+  test_cmd_eq '' requests "$1-build" run
   test_exp "$tree/$OUT/B.olean" -ef "$entry"
   test_cmd_eq "$(basename "$entry" .olean)" cat "$tree/$OUT/B.olean.hash"
   test_cmd_eq "$b" file_digest "$tree/$OUT/B.olean"
@@ -548,42 +493,11 @@ kept_setup_package_off_case() (
   kept_setup_retires kept-setup-package-off
 )
 
-# shake_reverted LAZY: with the setting LAZY, T.B's olean blob lost and T/A.lean edited, `lake shake --force T.C`, which
-# fetches T.B's held files; then the edit reverted and three builds, each with its runs and T.A/T.B lines in files.
-shake_reverted() (
-  local name=shake-reverted-$1 tree=$W/shake-reverted-$1
-  export LAKE_REMOTE_EXEC_LAZY=$1 FAKE_CAS="$W/shake-reverted-$1-cas"
-  new_chain "$name"
-  remote_build "$name" "$tree" T.C
-  b=$(remote_digest "$tree" T.B olean)
-  test_cmd cp "$tree/T/A.lean" "$W/$name.orig"
-  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
-  printf '\ndef readerEdit : Nat := 0\n' >> "$tree/T/A.lean"
-  service_at "$name-read" "$tree" shake --force T.C || true
-  test_cmd cp "$W/$name.orig" "$tree/T/A.lean"
-  for i in 1 2 3; do
-    remote_build "$name-b$i" "$tree" T.C
-    module_runs "$name-b$i" > "$W/$name-b$i.runs"
-    grep -oE '(Built|Replayed|Fetched) T\.[AB]' "$W/$name-b$i.out" > "$W/$name-b$i.lines" || true
-  done
-)
-
-# `lake shake --force`, a reader, sends no run when T.B's blob is lost and builds nothing: it does not build the edited
-# T.A, so the builds after the revert send the same runs and print the same T.A and T.B lines as with the setting off.
-shake_case() (
-  shake_reverted 0
-  shake_reverted 1
-  for i in 1 2 3; do
-    test_cmd diff "$W/shake-reverted-0-b$i.runs" "$W/shake-reverted-1-b$i.runs"
-    test_cmd diff "$W/shake-reverted-0-b$i.lines" "$W/shake-reverted-1-b$i.lines"
-  done
-  test_cmd_eq '' requests shake-reverted-1-read run
-)
-
-for spec in 'reverted_case reverted-import T/A.lean env' 'reverted_case reverted-source T/B.lean env' \
-    'reverted_case reverted-pack T/B.lean pack' reproduced_case current_case unprepared_case kept_setup_case \
-    kept_setup_cached_case kept_setup_restored_case kept_setup_changed_entry_case kept_setup_package_on_case \
-    kept_setup_package_off_case shake_case 'kept_case kept-transient transient' 'kept_case kept-lost lost'; do
+# L-11 (`reverted_case`), the reader of a current trace (`current_case`) and the shake reader of an edited import
+# (`shake_case`) are in reverted.sh, which remoteExecLazyFromTraceTimeout runs with each timeout.
+for spec in reproduced_case unprepared_case kept_setup_case kept_setup_cached_case kept_setup_restored_case \
+    kept_setup_changed_entry_case kept_setup_package_on_case kept_setup_package_off_case \
+    'kept_case kept-transient transient' 'kept_case kept-lost lost'; do
   row $spec
 done
 
@@ -631,8 +545,9 @@ rehash_case() (
   obj="$c.o.export"
   service_at "$name-seed" "$tree" build +T.A:c.o.export
   test_cmd cp "$obj" "$W/$name-original.o"
-  # A lazy seed leaves the C file on the service when the object comes from the action cache.
-  service_at "$name-c" "$tree" build +T.A:c
+  # A lazy seed leaves the C file on the service when the object comes from the action cache. T.A's other held outputs
+  # come too: beside the edited C file, a held output makes the replay fetch it, which fails offline and compiles T.A.
+  service_at "$name-c" "$tree" build +T.A:c +T.A:olean +T.A:ilean
   test_exp -f "$c"
   # Replace the read-only output. Keep its timestamp so only the changed bytes can invalidate the object.
   test_cmd cp "$c" "$c.edited"

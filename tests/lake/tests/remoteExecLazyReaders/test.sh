@@ -153,7 +153,7 @@ for command in env shake; do
   tree="$W/$label"
   if [ "$command" = env ]; then
     printf 'module\nimport ReaderExternal\n#check externalValue\n' > "$tree/Read.lean"
-    LEAN_PATH="$external" service_at "$label" "$tree" env bash -c 'exec lean "$1"' bash Read.lean
+    LEAN_PATH="$external" service_at "$label" "$tree" env lean Read.lean
     match_text 'externalValue : Nat' "$W/$label.stdout"
   else
     LEAN_PATH="$external" LEAN_SRC_PATH="$external" \

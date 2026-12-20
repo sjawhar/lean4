@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Theorem Labs. All rights reserved.
 # Released under Apache 2.0 license as described in the file LICENSE.
 
-"""The checks of the reader matrix (`test.sh`): listings of a tree's `.lake` and of its Lake cache and their changes
+"""The checks of the reader matrix (`harness.sh`): listings of a tree's `.lake` and of its Lake cache and their changes
 (assertion (b)), the fake service's requests (c), the facts of a build that the builds of (d) compare, the reader
 message (a) and the faults' traces in the fake's log (e). Paths of the matrix's trees, Lake caches and fake stores are
 replaced by `<tree>`, `<cache>` and `<cas>` wherever bytes are compared, so that copies of one start compare equal."""
@@ -292,7 +292,8 @@ def cmd_check_c(requests):
 
 def find_reader_message(text, modules, facets):
     """The first line holding the three pieces of the reader message, in order: `M: `, the absolute path of M's output
-    F under the tree's `.lake/build`, and `` run `lake build M:F` ``."""
+    F under the tree's `.lake/build`, and `` run `lake build +M:F` `` (the module's target, which no library or package
+    of the same name shadows)."""
     for line in norm_text(text).splitlines():
         for mod in modules:
             i = line.find(f'{mod}: ')
@@ -302,27 +303,34 @@ def find_reader_message(text, modules, facets):
                 me = module_ext(m.group(1))
                 if not me or me[0] != mod or (facets and me[1] not in facets):
                     continue
-                if f'run `lake build {mod}:{me[1]}`' in line[i + m.end():]:
+                if f'run `lake build +{mod}:{me[1]}`' in line[i + m.end():]:
                     return mod, me[1], line
     return None
 
 
 def cmd_reader_message(out, *opts):
-    modules, facets, args = [], [], list(opts)
+    """(a): OUT holds the reader message, of one of the `--module` modules and `--facet` facets if given; with
+    `--cause TEXT`, the message's line also gives TEXT as why the file was not fetched."""
+    modules, facets, causes, args = [], [], [], list(opts)
     while args:
         o = args.pop(0)
-        (modules if o == '--module' else facets).append(args.pop(0))
+        {'--module': modules, '--facet': facets, '--cause': causes}[o].append(args.pop(0))
     found = find_reader_message(Path(out).read_text(errors='replace'), modules or ['T.A', 'T.B', 'T.C'], facets)
     if not found:
         print(f'(a) no reader message (module {"|".join(modules) or "any"}, facet {"|".join(facets) or "any"})')
         sys.exit(1)
     print(f'reader message: {found[0]} {found[1]}: {found[2].strip()}')
+    missing = [c for c in causes if c not in found[2]]
+    for c in missing:
+        print(f'(a) the reader message does not give the cause "{c}"')
+    sys.exit(1 if missing else 0)
 
 
 def cmd_reader_facet(out, *modules):
-    """`M:F` of the first reader message in OUT, of one of MODULES (default: any of the chain), or nothing."""
+    """`+M:F`, the target that the first reader message in OUT names, of one of MODULES (default: any of the chain), or
+    nothing."""
     found = find_reader_message(Path(out).read_text(errors='replace'), list(modules) or ['T.A', 'T.B', 'T.C'], [])
-    print(f'{found[0]}:{found[1]}' if found else '')
+    print(f'+{found[0]}:{found[1]}' if found else '')
 
 
 def cmd_integrity_message(out, module):
@@ -409,7 +417,9 @@ def cmd_fault(kind, requests, *args):
         want = {d.split('/')[0] for d in args}
         ok = any(want & {d.split('/')[0] for d in (a.get('error') or {}).get('missing', [])} for a in answers)
     elif kind == 'mismatch':
-        ok = any(r.get('method') == 'hello' and r['params'].get('leanGithash') not in (None, args[0]) for r in rs)
+        # A hello that the service answered with ARGS[0]'s toolchain, another Lean than the client's, so unverified
+        ok = any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') == args[0]
+                 for h in hellos)
     elif kind == 'fetched':
         ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
@@ -417,18 +427,26 @@ def cmd_fault(kind, requests, *args):
     elif kind == 'no-usage-fetch':
         ok = not any(f['path'].endswith(('.usage', '.resolved'))
                      for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
+    elif kind == 'refused':
+        # A hello that the service answered with the client's own Lean but did not verify, and no materialize answered
+        clients = {r['params'].get('leanGithash') for r in rs if r.get('method') == 'hello'}
+        ok = (any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') in clients
+                  for h in hellos) and not any('result' in a for a in answers))
+    elif kind == 'hello-only':
+        methods = [r['method'] for r in rs if 'method' in r]
+        ok = bool(methods) and set(methods) == {'hello'}
+        if not ok:
+            print('requests:', ' '.join(methods) or 'none')
     else:
         print(f'unknown fault check {kind}')
         sys.exit(2)
     if not ok:
         print(f'(e) the fake\'s log does not show: {kind} {" ".join(args)}')
+        for h in hellos:
+            print(f'hello answer: reachable {h.get("reachable")}, toolchainVerified {h.get("toolchainVerified")}, '
+                  f'toolchainGithash {h.get("toolchainGithash")}')
         sys.exit(1)
     print(f'fault shown: {kind}')
-
-
-def cmd_materialized_ok(requests):
-    """Exit 0 if some `materialize` was answered with a result (F9's condition)."""
-    sys.exit(0 if any(r.get('answer') == 'materialize' and 'result' in r for r in rows(requests)) else 1)
 
 
 def baseline_error(line):
@@ -440,8 +458,36 @@ def baseline_error(line):
 def baseline_writes(ch, full=False):
     """The writes of a row but, unless FULL, fetched outputs and their `.hash` files, whose set depends on the fetch order
     when a fetch of several fails."""
-    return sorted(f'{c["kind"]} {p}' for p, c in ch.items()
+    return sorted(host_free(f'{c["kind"]} {p}') for p, c in ch.items()
                   if not c.get('stamp') and (full or not module_ext(p[:-5] if p.endswith('.hash') else p)))
+
+
+def host_free(write):
+    """A write `<kind> <path>` with the parts of its path that the toolchain and the host choose replaced: the content
+    hash in the name of a Lake cache artifact (`cache/artifacts/<hash>.<ext>`; another toolchain builds other bytes), the
+    input hash in the name of a Lake cache mapping (`cache/outputs/<scope>/<hash>.json`; another toolchain hashes other
+    inputs: the route Lake r24 of run lbp-l22-laketests-full-20261220t193357z-b4cd40 in the four cells
+    setup-file-nobuild:F16:c1:rel.{lost,present}.lac-{u,f}.pac-t) and the target triple in the name of the package
+    archive (`.lake/<package>-<triple>.tar.gz`). The kind, the path class, a mapping's scope and every other part of the
+    path stay."""
+    kind, _, path = write.partition(' ')
+    path = re.sub(r'^(cache/artifacts/)[0-9a-f]{16}(?=\.|$)', r'\1<hash>', path)
+    path = re.sub(r'^(cache/outputs/[^/]+/)[0-9a-f]{16}(?=\.json$)', r'\1<hash>', path)
+    path = re.sub(r'^(\.lake/[^/-]+)-[^/]+\.tar\.gz$', r'\1-<triple>.tar.gz', path)
+    return f'{kind} {path}'
+
+
+def baseline_diff(want, got):
+    """The keys whose values differ between a record at c180a1e4 and a run: exit, error lines, the writes (each made
+    `host_free` on both sides, their number kept) and the requests."""
+    bad = []
+    for k in ('exit', 'errors', 'writes', 'requests'):
+        a, b = want.get(k), got.get(k)
+        if k == 'writes':
+            a, b = sorted(map(host_free, a or [])), sorted(map(host_free, b or []))
+        if a != b:
+            bad.append(k)
+    return bad
 
 
 def request_list(requests):
@@ -479,12 +525,52 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     if want is None:
         print(f'(a) no record at c180a1e4 of {cell} in {Path(baseline_file).name}')
         sys.exit(1)
+    bad = baseline_diff(want, got)
+    for k in bad:
+        print(f'({"b" if k == "writes" else "c" if k == "requests" else "a"}) {k}: c180a1e4 {json.dumps(want.get(k))} '
+              f'| now {json.dumps(got.get(k))}')
+    sys.exit(1 if bad else 0)
+
+
+def cmd_baseline_selftest():
+    """The control of `baseline_diff`: a run whose writes differ from the record only by `host_free`'s names matches it;
+    one write more, one write fewer, a write of another path class or of another kind, another exit or another error
+    line does not; nor does one mapping write more or fewer, or one of another scope or kind."""
+    want = {'exit': 1, 'errors': ['error: build failed'], 'writes': [
+        'added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz', 'added cache/artifacts/0123456789abcdef.olean',
+        'added cache/artifacts/fedcba9876543210.ilean', 'added cache/outputs/cutoff/0123456789abcdef.json']}
+    host = dict(want, writes=['added .lake/cutoff-x86_64-unknown-linux-gnu.tar.gz',
+                              'added cache/artifacts/1111111111111111.olean', 'added cache/artifacts/2222222222222222.ilean',
+                              'added cache/outputs/cutoff/4444444444444444.json'])
+    plain = host['writes'][:3]
+    cases = [
+        ('another toolchain and host', host, True),
+        ('one write more', dict(host, writes=host['writes'] + ['added cache/artifacts/3333333333333333.olean']), False),
+        ('one write fewer', dict(host, writes=host['writes'][1:]), False),
+        ('a write of another path class',
+         dict(host, writes=host['writes'][:2] + host['writes'][3:] + ['added cache/quarantine/2222222222222222.ilean.0']),
+         False),
+        ('a write of another kind',
+         dict(host, writes=host['writes'][:2] + host['writes'][3:] + ['changed cache/artifacts/2222222222222222.ilean']),
+         False),
+        ('another exit', dict(host, exit=0), False),
+        ('another error line', dict(host, errors=['error: T.?: build failed']), False),
+        ('one mapping write more',
+         dict(host, writes=host['writes'] + ['added cache/outputs/cutoff/5555555555555555.json']), False),
+        ('one mapping write fewer', dict(host, writes=plain), False),
+        ('a mapping write of another scope',
+         dict(host, writes=plain + ['added cache/outputs/other/4444444444444444.json']), False),
+        ('a mapping write of another kind',
+         dict(host, writes=plain + ['changed cache/outputs/cutoff/4444444444444444.json']), False),
+    ]
     bad = []
-    for k in ('exit', 'errors', 'writes', 'requests'):
-        if want.get(k) != got.get(k):
-            bad.append(f'{k}: c180a1e4 {json.dumps(want.get(k))} | now {json.dumps(got.get(k))}')
-    for line in bad:
-        print(f'({"b" if line.startswith("writes") else "c" if line.startswith("requests") else "a"}) {line}')
+    for name, got, same in cases:
+        diff = baseline_diff(want, got)
+        ok = (not diff) == same
+        print(f'baseline control: {name}: {"matches" if not diff else "differs in " + ",".join(diff)}'
+              f'{"" if ok else " (wrong)"}')
+        if not ok:
+            bad.append(name)
     sys.exit(1 if bad else 0)
 
 
@@ -537,6 +623,61 @@ def cmd_own_entry(tree, cache, module, ext, dest):
     print(f'Lake cache entry of {module}:{ext}: {where}, {"present" if present else "absent"}; '
           f'record digest {digest}', file=sys.stderr)
     print('present' if present else 'absent')
+
+
+# The keys of a module's output descriptors in a Lake cache mapping (`ModuleOutputDescrs.toJson`), with their outputs
+MAPPING_KEYS = {'o': ('olean', 'olean.server', 'olean.private'), 'i': ('ilean',), 'rs': ('ir.sig',), 'r': ('ir',),
+                'c': ('c',), 'b': ('bc',), 'l': ('ltar',), 'p': ('usepack',), 'u': ('usage',), 'v': ('resolved',),
+                'k': ('usekey',)}
+
+
+def cmd_dep_hash(tree, module):
+    """The input hash (`depHash`) of MODULE's saved trace in TREE: the name of its Lake cache mapping."""
+    print((saved_trace(tree, module) or {}).get('depHash') or '')
+
+
+def readable(p):
+    try:
+        with open(p, 'rb') as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_cache_mapping(cache, input_hash):
+    """Whether the Lake cache CACHE holds what a restore of the input hash INPUT_HASH takes: a readable mapping
+    (`outputs/<scope>/<hash>.json`) and a readable entry of each output that it names, but an output that the
+    mapping's service record holds, whose file a lazy build does not keep. Prints `present` or `absent`, and the files
+    on stderr."""
+    files = sorted((Path(cache) / 'outputs').glob(f'*/{input_hash}.json')) if input_hash else []
+    bad, descrs, held = [], [], set()
+    if len(files) != 1:
+        bad.append(f'{len(files)} mappings of the input hash {input_hash or "(none)"}')
+    else:
+        try:
+            out = json.loads(files[0].read_text())
+            data = out['data'] if 'schemaVersion' in out else out
+            held = set(((out.get('remote') or {}).get('outputs') or {}) if 'schemaVersion' in out else ())
+            for k, exts in MAPPING_KEYS.items():
+                v = data.get(k)
+                descrs += [(e, d) for e, d in zip(exts, v if isinstance(v, list) else [v]) if isinstance(d, str)]
+        except (OSError, ValueError, KeyError, AttributeError) as e:
+            bad.append(f'cache/{files[0].relative_to(cache)}: unreadable mapping: {e}')
+        if not bad and not descrs:
+            bad.append(f'cache/{files[0].relative_to(cache)} names no output')
+    for ext, d in descrs:
+        p = Path(cache) / 'artifacts' / d
+        state = 'readable' if readable(p) else 'missing' if not p.exists() else 'unreadable'
+        if state == 'missing' and ext in held:
+            state = 'held by the service record'
+        print(f'  cache/artifacts/{d} ({ext}) {state}', file=sys.stderr)
+        if state in ('missing', 'unreadable'):
+            bad.append(f'cache/artifacts/{d} ({ext}) {state}')
+    where = f'cache/{files[0].relative_to(cache)}' if len(files) == 1 else 'none'
+    print(f'Lake cache mapping of input hash {input_hash}: {where}, service record of {sorted(held)}; '
+          f'{"; ".join(bad) or "every entry readable or held"}', file=sys.stderr)
+    print('absent' if bad else 'present')
 
 
 def cmd_restored(entry_file):
@@ -637,10 +778,11 @@ COMMANDS = {
     'list': cmd_list, 'records': cmd_records, 'check-b': cmd_check_b, 'check-c': cmd_check_c,
     'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
     'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
-    'fault': cmd_fault, 'materialized-ok': cmd_materialized_ok, 'baseline': cmd_baseline, 'facets': cmd_facets,
+    'fault': cmd_fault, 'baseline': cmd_baseline, 'facets': cmd_facets,
     'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
-    'no-bytes': cmd_no_bytes,
+    'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
+    'cache-mapping': cmd_cache_mapping,
 }
 
 if __name__ == '__main__':

@@ -9,11 +9,12 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # reader builds nothing and replays no record: each `lake env` sends the service only `hello` and `materialize`, writes
 # no trace, marker or `.nobuild` file, and with T.B's own blob lost (its olean blob deleted from the store, and T.B's
 # `.olean`, `.ilean` and their `.hash` files from the tree) fails and names T.B, its held olean and
-# `lake build T.B:olean`. Rows:
+# `lake build +T.B:olean`. Rows:
 #   lost-blob-with-stale-import, stale-import-only: `lake env lean T/Show.lean` while T/A.lean is edited (and, in the
 #     first, with T.B's own blob lost). After the edit is reverted and one build has run, two more builds of T.C send
 #     no `run` and `lake build --no-build` passes. The reader then prints 3; in the first row only once the build it
-#     names has rerun T.B's record.
+#     names has rerun T.B's record. In the second, the reader with T/A.lean edited fetches the held files that the
+#     traces' records name and prints 3 too.
 #   ruled-a-blob-back-cCUTOFF, ruled-b-blob-lost-cCUTOFF, probe-FAULT-keeps-marker: T.B's lost output read at cutoff 0
 #     by the reader, which writes no marker, and then by a build of the output's facet, whose replay of T.B from its
 #     trace's own inputs is answered with a misreported digest (FAKE_WRONG_OUTPUT_DIGEST, set for both) and writes
@@ -42,6 +43,10 @@ sticky() {
   if [ "$variant" = lost ]; then
     test_exp "$status" != 0
     reader_message "$variant-env" "$tree" T.B olean
+  else
+    test_exp "$status" = 0
+    test_cmd_eq 3 cat "$W/$variant-env.stdout"
+    no_match_text 'cannot fetch' "$W/$variant-env.stderr"
   fi
   cp "$W/$variant-A.lean.orig" "$tree/T/A.lean"
   remote_build "$variant-b1" "$tree" T.C || true
@@ -58,7 +63,7 @@ sticky() {
     status_is nonzero reader_at "$variant-lost" "$tree" env lean T/Show.lean
     reader_checks "$variant-lost"
     reader_message "$variant-lost" "$tree" T.B olean
-    remote_build "$variant-fetch" "$tree" T.B:olean
+    remote_build "$variant-fetch" "$tree" +T.B:olean
     test_cmd_eq 'T.B!' module_runs "$variant-fetch"
   fi
   reader_at "$variant-show" "$tree" env lean T/Show.lean
@@ -215,7 +220,7 @@ blob_lost() {
   done
   if [ "$LAKE_USAGE_CUTOFF" = 0 ]; then
     lost_reader "$name-lost" "$tree"
-    remote_build "$name-show" "$tree" T.B:olean
+    remote_build "$name-show" "$tree" +T.B:olean
   else
     service_at "$name-show" "$tree" "${READ[@]}"
   fi

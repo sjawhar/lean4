@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+source ../common.sh
+./clean.sh
+source ../remoteExec/lazy.sh
+
+# `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash and none of the module's files that later steps read when an
+# output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
+# the service holds"). Each row makes one state, runs the same `lake` commands on a copy of it with the setting on and on
+# another copy with the setting off, and compares what they leave. A compile on this machine gives other bytes than the
+# service's through `skew_toolchain`.
+export LAKE_REMOTE_EXEC_LAZY=1
+
+# skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
+# definition, gives the source back its bytes and modification time, and appends its path to $SKEW_LOG. The fake service
+# compiles with the sysroot's own `lean`.
+skew_toolchain() {
+  with_toolchain skew
+  rm "$W/skew/bin/lean"
+  cat > "$W/skew/bin/lean" <<'SH'
+#!/usr/bin/env bash
+skew=
+if [ -e "$SKEW_ON" ]; then
+  for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
+fi
+if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
+cp -p -- "$skew" "$skew.orig"
+printf '\ndef localSkew : Nat := 7\n' >> "$skew"
+st=0
+"$REAL_LEAN" "$@" || st=$?
+mv -f -- "$skew.orig" "$skew"
+echo "$skew" >> "$SKEW_LOG"
+exit "$st"
+SH
+  chmod +x "$W/skew/bin/lean"
+  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
+}
+skew_toolchain
+
+# file_digest FILE: the SHA-256 and size of FILE, as a service record gives them, or `missing`
+file_digest() {
+  if [ -e "$1" ]; then
+    "$PYTHON" -c 'import hashlib, sys; d = open(sys.argv[1], "rb").read(); print(f"{hashlib.sha256(d).hexdigest()}/{len(d)}")' "$1"
+  else
+    echo missing
+  fi
+}
+
+# actions LABEL INPUT: each action in the fake's log of LABEL (`<FAKE_LOG>.actions`) that takes an input whose path in the
+# input root ends with INPUT, as the action's key and that input's digest
+actions() {
+  "$PYTHON" - "$W/$1.requests.actions" "$2" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+log, suffix = Path(sys.argv[1]), sys.argv[2]
+for line in (log.read_text().splitlines() if log.exists() else []):
+    digests = [d for rel, d, _ in json.loads(line)['inputs'] if rel.endswith(suffix)]
+    if digests:
+        print(hashlib.sha256(line.encode()).hexdigest()[:16], *digests)
+PY
+}
+
+# present_facts LABEL TREE: T.B's `.olean` in the build directory, each action that takes it and T.C's input hash
+present_facts() {
+  echo "T.B .olean: $(file_digest "$2/$OUT/B.olean")"
+  echo "actions that take T.B's .olean:"
+  actions "$1" T/B.olean
+  if [ -e "$2/$OUT/C.trace" ]; then echo "T.C input hash: $(dep_hash "$2/$OUT/C.trace")"; fi
+}
+
+# c_facts LABEL TREE: T.B's `.c` in the build directory and each action that takes it
+c_facts() {
+  echo "T.B .c: $(file_digest "$2/.lake/build/ir/T/B.c")"
+  echo "actions that take T.B's .c:"
+  actions "$1" T/B.c
+}
+
+# held_facts LABEL TREE: T.B's `.olean`, `.ilean`, `.c` and `.ltar` in the build directory, and each request of LABEL that
+# materializes a file of T.B (as its path in the build directory and its digest) or runs an action of T.B
+held_facts() {
+  local file
+  for file in lib/lean/T/B.olean lib/lean/T/B.ilean ir/T/B.c ir/T/B.ltar; do
+    echo "T.B ${file##*/}: $(file_digest "$2/.lake/build/$file")"
+  done
+  "$PYTHON" - "$W/$1.requests" <<'PY'
+import json, sys
+from pathlib import Path
+log = Path(sys.argv[1])
+lines = []
+for r in (map(json.loads, log.read_text().splitlines()) if log.exists() else []):
+    if r.get('method') == 'materialize':
+        for f in r['params']['files']:
+            rel = ('/' + f['path']).split('/.lake/build/', 1)[-1]
+            if rel.startswith(('lib/lean/T/B.', 'ir/T/B.')):
+                lines.append(f"materialize {rel} {f['digest']}")
+    elif r.get('method') == 'run' and r['params']['target'].startswith('T.B'):
+        lines.append(f"run {r['params']['target']}")
+print('requests:', *sorted(lines), sep='\n  ')
+PY
+}
+
+# on_off NAME FACTS STEP...: from copies of the tree $W/NAME, of its Lake cache and of the fake's store, `lake STEP` (each
+# STEP split into words) in the tree for each STEP in turn, with the service up and the setting on; then the same from
+# other copies with the setting off. Each step's exit code and what `FACTS LABEL TREE` prints after it go to
+# $W/NAME-on.facts or $W/NAME-off.facts. The two files are equal, and every step succeeds.
+on_off() {
+  local name=$1 facts=$2 setting lazy i step status
+  shift 2
+  mkdir -p "$LAKE_CACHE_DIR"
+  for setting in on off; do
+    if [ "$setting" = on ]; then lazy=1; else lazy=0; fi
+    cp -a "$W/$name" "$W/$name-$setting"
+    cp -a "$LAKE_CACHE_DIR" "$W/$name-$setting-cache"
+    cp -a "$FAKE_CAS" "$W/$name-$setting-cas"
+    : > "$W/$name-$setting.facts"
+    i=0
+    for step in "$@"; do
+      i=$((i + 1)) status=0
+      LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$W/$name-$setting-cache" FAKE_CAS="$W/$name-$setting-cas" \
+        service_at "$name-$setting-$i" "$W/$name-$setting" $step || status=$?
+      { echo "step $i ($step): exit $status"; "$facts" "$name-$setting-$i" "$W/$name-$setting"; } \
+        >> "$W/$name-$setting.facts"
+    done
+    echo "--- facts with the setting $setting"
+    cat "$W/$name-$setting.facts"
+  done
+  test_cmd diff -u "$W/$name-on.facts" "$W/$name-off.facts"
+  no_match_pat 'exit [1-9]' "$W/$name-on.facts"
+}
+
+# held_seed NAME HELD: the chain in $W/NAME, with its own store and Lake cache, built up to T.B with the service; T.B's
+# output HELD (its path in the tree) is held
+held_seed() {
+  export FAKE_CAS="$W/$1-cas"
+  new_chain "$1"
+  remote_build "$1-seed" "$W/$1" T.B
+  test_exp ! -e "$W/$1/$2"
+}
+
+# local_skew NAME: T.B of the chain $W/NAME-local, compiled on this machine with other bytes than the service's
+local_skew() {
+  make_chain "$W/$1-local"
+  touch "$SKEW_ON"
+  LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/$1-local-cache" build_at "$1-local" "$W/$1-local" T.B
+  rm "$SKEW_ON"
+}
+
+# record_bytes TREE: each output file of T.B in the build directory has the bytes of the service record that T.B's trace
+# names, if it names one
+record_bytes() {
+  "$PYTHON" - "$1" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+build = Path(sys.argv[1]) / '.lake/build'
+trace = build / 'lib/lean/T/B.trace'
+record = json.loads(trace.read_text()).get('remote') if trace.exists() else None
+for ext, out in (record or {}).get('outputs', {}).items():
+    p = build / ('ir' if ext in ('c', 'bc') else 'lib/lean') / f'T/B.{ext}'
+    if p.exists():
+        d = p.read_bytes()
+        assert f'{hashlib.sha256(d).hexdigest()}/{len(d)}' == out['digest'], (str(p), out['digest'])
+PY
+}
+
+# olean_state NAME KIND: the held chain $W/NAME with T.B's `.olean` in the build directory, with no `.hash`, as a compile
+# that stopped after `lean` wrote its outputs and before Lake wrote the trace leaves it, with the bytes of a local compile
+# (KIND other) or of the record (KIND record)
+olean_state() {
+  local tree=$W/$1 record
+  held_seed "$1" "$OUT/B.olean"
+  record=$(remote_digest "$tree" T.B olean)
+  if [ "$2" = other ]; then
+    local_skew "$1"
+    cp "$W/$1-local/$OUT/B.olean" "$tree/$OUT/B.olean"
+    test_exp "$(file_digest "$tree/$OUT/B.olean")" != "$record"
+  else
+    cp "$FAKE_CAS/${record%%/*}" "$tree/$OUT/B.olean"
+  fi
+}
+
+# Rows olean-other and olean-record: from olean_state, `lake build T.B` and `lake build T.C`
+present_olean() {
+  olean_state "$1" "$2"
+  on_off "$1" present_facts 'build T.B' 'build T.C'
+  match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
+}
+
+# Rows held-*: from olean_state with a local compile's bytes, STEPs that read T.B's other outputs, which the setting off
+# fetches when T.B starts: `lake build +T.B:ilean`, the archive facet, and `lake build T.B` then the reader `lake pack`
+held_steps() {
+  local name=$1
+  shift
+  olean_state "$name" other
+  on_off "$name" held_facts "$@"
+}
+
+# A present `.c` (rows c-*): the held chain built with the usage cutoff and an artifact cache that the build directory does
+# not mirror (LAKE_RESTORE_ARTIFACTS=false), so that a build takes T.B from the cache's mapping without reading T.B's
+# files in the build directory; T.B's `.c` there with the bytes of the local compile (c-other) or of the record
+# (c-record); then `lake build +T.B:c.o.export`, whose C compile takes that file. The usage cutoff fetches T.B's
+# `.olean`; its `.c` stays held.
+present_c() {
+  local name=$1 tree=$W/$1 record
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  held_seed "$name" .lake/build/ir/T/B.c
+  record=$(remote_digest "$tree" T.B c)
+  mkdir -p "$tree/.lake/build/ir/T"
+  if [ "$2" = other ]; then
+    local_skew "$name"
+    cp "$W/$name-local/.lake/build/ir/T/B.c" "$tree/.lake/build/ir/T/B.c"
+    test_exp "$(file_digest "$tree/.lake/build/ir/T/B.c")" != "$record"
+  else
+    cp "$FAKE_CAS/${record%%/*}" "$tree/.lake/build/ir/T/B.c"
+  fi
+  on_off "$name" c_facts 'build +T.B:c.o.export'
+  match_pat '^[0-9a-f]{16} ' "$W/$name-on.facts"
+}
+
+# outage: the held chain; with the service down and LAKE_REMOTE_EXEC_FALLBACK=local, `lake build T.C` compiles T.B on this
+# machine with other bytes than its record, which the build refuses. T.B then keeps no output file with other bytes than
+# a service record that its trace names, and from that state the setting changes nothing.
+outage() {
+  local tree=$W/outage
+  held_seed outage "$OUT/B.olean"
+  rm -f "$SKEW_LOG"
+  touch "$SKEW_ON" "$W/outage.down"
+  FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build outage-build "$tree" T.C || true
+  rm "$SKEW_ON" "$W/outage.down"
+  match_text T/B.lean "$SKEW_LOG"
+  test_cmd record_bytes "$tree"
+  on_off outage present_facts 'build T.B' 'build T.C'
+}
+
+# row NAME COMMAND...: COMMAND in a background subshell, which keeps `set -e`, so that every row runs and reports
+failed=()
+row() {
+  echo "### row $1"
+  rm -f "$SKEW_ON"
+  ("${@:2}") &
+  if wait "$!"; then echo "row $1: pass"; else echo "row $1: FAIL"; failed+=("$1"); fi
+}
+
+row olean-record present_olean olean-record record
+row olean-other present_olean olean-other other
+row outage outage
+row held-ilean held_steps held-ilean 'build +T.B:ilean'
+row held-ltar held_steps held-ltar 'build +T.B:ltar'
+row held-pack held_steps held-pack 'build T.B' 'pack T.tar.gz'
+row c-record present_c c-record record
+row c-other present_c c-other other
+test_exp "${failed[*]:-none}" = none

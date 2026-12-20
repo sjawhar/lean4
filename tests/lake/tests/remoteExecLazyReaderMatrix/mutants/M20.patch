@@ -1,5 +1,5 @@
 diff --git a/src/lake/Lake/CLI/Serve.lean b/src/lake/Lake/CLI/Serve.lean
-index 8e41311498..186f9f8b1e 100644
+index 5422253bb3..440844ccd4 100644
 --- a/src/lake/Lake/CLI/Serve.lean
 +++ b/src/lake/Lake/CLI/Serve.lean
 @@ -63,6 +63,7 @@ public def setupFile

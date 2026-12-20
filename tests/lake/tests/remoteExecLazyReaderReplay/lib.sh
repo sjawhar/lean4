@@ -49,7 +49,7 @@ reader_checks() {
 }
 
 # reader_message LABEL TREE MODULE EXT: reader LABEL printed the message of a held file of TREE that it could not fetch:
-# `MODULE: `, the file's path under `TREE/.lake/build`, then `run \`lake build MODULE:EXT\``, with EXT the file's
+# `MODULE: `, the file's path under `TREE/.lake/build`, then `run \`lake build +MODULE:EXT\``, with EXT the file's
 # extension, which names its facet. MODULE and EXT may be `-`, for any module or file.
 reader_message() {
   test_cmd "$PYTHON" "$ROWS_CHECK" reader-message "$2" "$3" "$4" "$W/$1.stdout" "$W/$1.stderr"
@@ -97,3 +97,24 @@ count_method() {
 
 # cas_blob DIGEST: the fake's CAS file of DIGEST (`<sha256>/<size>`).
 cas_blob() { echo "$FAKE_CAS/${1%%/*}"; }
+
+# run_status LABEL COMMAND...: COMMAND, whose exit code goes to $W/LABEL.status (`status_of LABEL`); never fails.
+run_status() {
+  local label=$1 st=0
+  shift
+  "$@" || st=$?
+  echo "$st" > "$W/$label.status"
+  echo "INFO: $label: exit $st"
+}
+status_of() { cat "$W/$1.status"; }
+
+# file_digest FILE: `<sha256>/<size>` of FILE, the form of a service record's digest, or `missing`.
+file_digest() {
+  if [ -e "$1" ]; then echo "$(sha256sum "$1" | cut -d' ' -f1)/$(stat -c %s "$1")"; else echo missing; fi
+}
+
+# flip_last FILE: the last byte of FILE changed, its size kept
+flip_last() {
+  chmod u+w -- "$1"
+  "$PYTHON" -c 'import sys; p = sys.argv[1]; d = bytearray(open(p, "rb").read()); d[-1] ^= 1; open(p, "wb").write(d)' "$1"
+}
