@@ -11,6 +11,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Build.Infos
 import Lean.Elab.ParseImportsFast
 import Lake.Build.UsageCutoff
+import Lake.Build.UsageDecide
 import Lake.Build.UsagePack
 import Lake.Util.BuildSlots
 import Lake.Util.Proc
@@ -1057,7 +1058,7 @@ partial def Module.unsealedBy? (mod : Module) : FetchM (Option Name) := do
 The first module of `mod`'s import closure, `mod` itself included, that reaches a sealed module through `import all`
 (`Module.unsealedBy?`), with that sealed module. The closure is every workspace module reached by any import (plain,
 `public`, `meta`, `import all`), since code of a module reached only privately can still run inlined in an importer.
-The usage cutoff never keeps a module that has one (`Module.usageVerdictCore`): code of the closure can read imported
+The usage cutoff never keeps a module that has one (`UsageDecide.decide`): code of the closure can read imported
 data that no usage record of the module covers.
 -/
 partial def Module.sealBreach? (mod : Module) : FetchM (Option (Name × Name)) := do
@@ -2797,7 +2798,7 @@ part of a `precompileModules` library. Such a module's compiles are recorded in 
 (`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
 -/
 def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  if presetup.isModule || mod.shouldPrecompile then return false
+  unless (mod.usageEligible presetup) matches .ok _ do return false
   usageCutoffEnabled
 
 /--
