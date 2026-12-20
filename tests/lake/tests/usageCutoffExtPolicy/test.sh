@@ -54,22 +54,34 @@
 #                             after its snapshot, where nothing it reads is recorded. The registration gets the strict
 #                             policy, without its key: N prints no key output, and the edit (a `@[simp]` theorem in M)
 #                             keeps it
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey}"
+#   keyall           COMPILE  codeexec-01: K's declaration-keyed extension has a key of its own, which traces each entry
+#                             it is given (`KEYSEEN <name>`); N reads M's entries keyed T.m1 with `findModuleEntries`,
+#                             which runs the key over every entry of M while the read recorded one key; the edit gives M
+#                             an entry keyed T.m2. The registration gets the strict policy, without its key: the read
+#                             records M's whole array of the extension, and N compiles again (its output need not
+#                             change)
+#   keyallctl        NO GAP   control: N also reads M's whole array (`getModuleEntries`)
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
     mapdecl*|simpunused|postsnapkey) echo KEPT ;;
+    keyall) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
 }
+
+# The keyall cases print what only a compile with the cutoff on runs (the registration's key over M's entries)
+fresh_cutoff() { case "$1" in keyall*) echo true ;; *) echo false ;; esac; }
 
 # Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
 extract() {
   case "$1" in
     pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
     cbstart|cbstop) if grep -q 'IMPORTCB says loud'; then echo 'value=loud;'; else echo 'value=quiet;'; fi ;;
+    keyall*) grep -oE 'KEYSEEN [A-Za-z0-9_.]+|entries keyed T\.m1: [0-9]+|all entries: [0-9]+' | sort -u ;;
     # the key's line, or none when N's own line shows N ran
     postsnapkey)
       local b v
@@ -418,6 +430,49 @@ open Lean
 EOF
 }
 
+# --- codeexec-01: a key of the workspace's own, run over every entry of the module read
+K_KEYALL='import Lean
+open Lean Elab Command
+
+namespace T
+
+/-- The key of an entry: the name itself. It traces each entry it is given. -/
+def traceKey (n : Name) : Name :=
+  dbgTrace s!"KEYSEEN {n}" fun _ => n
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true })
+    (entryKey? := some traceKey)
+    { name := `T.kExt
+      addEntryFn := Array.push
+      addImportedFn := fun es => es.foldl (· ++ ·) #[] }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+'
+mk_keyall() {
+  printf '%s' "$K_KEYALL" > "$1/T/K.lean"
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  local all=''
+  if [ "$2" = keyallctl ]; then
+    all='
+  let all := PersistentEnvExtension.getModuleEntries T.kExt env i
+  IO.println s!"all entries: {all.size}"'
+  fi
+  cat > "$1/T/N.lean" <<EOF
+import T.K
+import T.M
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  let es := PersistentEnvExtension.findModuleEntries T.kExt env i \`T.m1 id
+  IO.println s!"entries keyed T.m1: {es.size}"$all
+EOF
+}
+
 mk() {
   pkg "$1"
   case "$2" in
@@ -429,6 +484,7 @@ mk() {
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
+    keyall*) mk_keyall "$1" "$2" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
   return 0
@@ -446,6 +502,7 @@ edit() {
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
   esac
 }
 

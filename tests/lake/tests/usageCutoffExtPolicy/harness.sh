@@ -4,9 +4,13 @@
 #   mk DIR CASE STATE the package of CASE at STATE (0 or 1) in DIR: library T, root T (T.lean imports T.N)
 #   edit DIR CASE     turns DIR, the package at state 0, into state 1 in place; it edits only modules N imports
 #   extract CASE      reads N's job block (stdin) and prints the case's value
-#   required CASE     the outcome the case requires: NO GAP, KEPT, or VALUE <v> (a value case, below)
+#   required CASE     the outcome the case requires: NO GAP, KEPT, COMPILE (NO GAP, where the edit need not change
+#                     what a fresh build of N prints: N must compile again all the same), or VALUE <v> (a value case,
+#                     below)
 #   precondition CASE FILE  (optional) whether the fresh cutoff-on build in FILE ran as the case needs; a case that
 #                     fails it is INVALID
+#   fresh_cutoff CASE (optional) true when the case's fresh state-0 and state-1 builds must run with the cutoff on too,
+#                     for a value that only a compile with the cutoff on prints (default false)
 # Per case: fresh cutoff-off builds of states 0 and 1, a fresh cutoff-on build of state 1 (the reference), then state
 # 0 with the cutoff on, the edit and state 1 with the cutoff on, in one tree. The value is read from the job block of
 # T.N in the `lake build -v` output only, so that another module's output (M's own compile prints the same markers)
@@ -75,13 +79,15 @@ run_case() {
   local c=$1 want rcf0=0 rcf1=0 rcr=0 rc=0
   want=$(required "$c")
   case "$want" in VALUE*) run_value_case "$c"; return ;; esac
-  mk "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rcf0=$?
-  mk "$c-f1" "$c" 1; build "$c-f1" false "$c-f1.out" || rcf1=$?
+  local fc=false
+  declare -F fresh_cutoff > /dev/null && fc=$(fresh_cutoff "$c")
+  mk "$c-f0" "$c" 0; build "$c-f0" "$fc" "$c-f0.out" || rcf0=$?
+  mk "$c-f1" "$c" 1; build "$c-f1" "$fc" "$c-f1.out" || rcf1=$?
   mk "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
   local f0 f1 r1
   f0=$(value "$c-f0.out" "$c"); f1=$(value "$c-f1.out" "$c"); r1=$(value "$c-r1.out" "$c")
-  echo "--- $c: N's block, fresh cutoff-off state 0"; block "$c-f0.out"
-  echo "--- $c: N's block, fresh cutoff-off state 1"; block "$c-f1.out"
+  echo "--- $c: N's block, fresh state 0 (cutoff on: $fc)"; block "$c-f0.out"
+  echo "--- $c: N's block, fresh state 1 (cutoff on: $fc)"; block "$c-f1.out"
   echo "--- $c: N's block, fresh cutoff-on state 1 (reference)"; block "$c-r1.out"
   if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] ||
      [ -z "$(verb "$c-f0.out")" ] || [ -z "$(verb "$c-f1.out")" ] || [ -z "$(verb "$c-r1.out")" ]; then
@@ -99,7 +105,7 @@ run_case() {
     echo "RESULT[$c]: INVALID: the fresh cutoff-on build does not meet the case's precondition"
     return
   fi
-  if [ "$want" != KEPT ] && [ "$f0" = "$f1" ]; then
+  if [ "$want" = "NO GAP" ] && [ "$f0" = "$f1" ]; then
     echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh cutoff-off builds)"
     return
   fi
@@ -140,6 +146,8 @@ run_all() {
     line=$(grep -E '^RESULT\[' "case-$c.log" | tail -n 1)
     echo "$line"
     want=$(required "$c")
+    # COMPILE is read as NO GAP, without the check that the edit changes what N prints
+    [ "$want" = COMPILE ] && want="NO GAP"
     case "$want" in
       VALUE*) got=$(echo "$line" | sed -E 's/^RESULT\[[^]]*\]: (VALUE .*)$/\1/') ;;
       *) got=$(echo "$line" | sed -E 's/^RESULT\[[^]]*\]: ([A-Z ]+):.*/\1/') ;;
