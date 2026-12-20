@@ -135,6 +135,17 @@ public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads
   {self with trace, localTrace, reads}
 
 /--
+Whether the module's read record is known (`Lake.ModuleReads`): the one predicate every path asks before it keeps or
+restores the module across a changed input. With a record that is not known (a lost one, or the marker of a compile on
+the build service, whose reads were not recorded), the module stands on its plain trace, which keys every input, so
+only an exact replay with every input unchanged keeps it. Its callers: the usage cutoff's keep (`Module.skipOrBuild`),
+the kept-module checker (`Module.checkOrBuild`), the usage index (`Module.restoreFromUsageIndex?`) and the restore
+from the Lake cache (`fetchFromCache?`, in `Module.recBuildLean`).
+-/
+public def ModulePreSetup.readsKnown (self : ModulePreSetup) : Bool :=
+  self.reads.known
+
+/--
 The computed dynamic configuration of a module.
 
 In the process, this facet will build all of a module's dependencies,

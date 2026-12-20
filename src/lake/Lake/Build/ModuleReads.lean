@@ -47,20 +47,33 @@ public def moduleReadsVersion : Nat := 1
 /--
 The files that a module's compile read outside the inputs Lake handed it, each with its fingerprint (`readFingerprint`),
 sorted by path. A path under the module's package directory is relative to it, so that the record holds in another
-checkout of the workspace. An unknown record (`known` false: one Lake could not read) keys the module with a value no
-other build has, so that it compiles until a compile writes a record Lake can read.
+checkout of the workspace. A record that is not `known` comes in two kinds. A lost one (Lake could not read it, or a
+built module has none) keys the module with a value no other build has, so that it compiles until a compile writes a
+record Lake can read. The marker of a compile whose reads were not recorded (`notRecorded`: a compile on the build
+service, whose input root holds only the inputs Lake hands it) keys it with a stable value, so that an exact replay
+with every input unchanged stays up to date. Nothing keeps or restores a module with either kind across a changed
+input (`ModulePreSetup.readsKnown`).
 -/
 public structure ModuleReads where
   known : Bool := true
+  /-- With `known` false: the explicit marker of a compile whose reads were not recorded, rather than a lost record. -/
+  notRecorded : Bool := false
   files : Array (String × String) := #[]
   deriving Inhabited, BEq, Repr
 
+/-- A record Lake lost or could not read. -/
 public def ModuleReads.unknown : ModuleReads := {known := false}
 
-/-- The record as JSON: `{"version": moduleReadsVersion, "known": …, "files": [[path, fingerprint], …]}`. -/
+/-- The marker of a compile whose reads were not recorded (`ModuleReads`). -/
+public def ModuleReads.notRecordedMarker : ModuleReads := {known := false, notRecorded := true}
+
+/--
+The record as JSON: `{"version": moduleReadsVersion, "known": …, "recorded": …, "files": [[path, fingerprint], …]}`;
+`recorded` is false only for the marker of a compile whose reads were not recorded.
+-/
 public def ModuleReads.toJson (self : ModuleReads) : Json :=
   Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
-    ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
+    ("recorded", Lean.toJson !self.notRecorded), ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
 
 public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let v ← j.getObjValAs? Nat "version"
@@ -68,7 +81,9 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let files ← j.getObjValAs? (Array (Array String)) "files"
   let files ← files.mapM fun e =>
     if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"
-  return {known := ← j.getObjValAs? Bool "known", files}
+  let known ← j.getObjValAs? Bool "known"
+  let notRecorded := !known && (j.getObjValAs? Bool "recorded").toOption == some false
+  return {known, notRecorded, files}
 
 /--
 Reads the module's record at `file`. A record that cannot be read or is of another version is unknown, and so is a
@@ -117,10 +132,13 @@ public def ModuleReads.refresh (self : ModuleReads) (pkgDir : FilePath) : IO Mod
 
 /--
 The trace a record adds to the module's local trace: none for a known record with no files; each file's path and
-fingerprint otherwise; for an unknown record, a value no other build has.
+fingerprint otherwise; for the marker of a compile whose reads were not recorded, a stable value; for a lost record, a
+value no other build has.
 -/
 public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) := do
   unless self.known do
+    if self.notRecorded then
+      return some <| .ofHash (Hash.ofString "read record: not recorded") "reads: not recorded"
     let nonce ← IO.monoNanosNow
     let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
     let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0

@@ -2152,8 +2152,14 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
   let msg (what : String) := s!"promoting {mod.name}: {what}"
+  -- The service's compile records no reads (the service returns no read record yet): the promoted outputs have the
+  -- marker of a compile whose reads were not recorded (`Lake.ModuleReads`), and their trace and Lake cache entry are
+  -- under the key with that marker, a stable one, so that an exact replay stays up to date, and so does a restore of
+  -- another process's promotion, while nothing keeps or restores the module across a changed input
+  -- (`ModulePreSetup.readsKnown`). The input lock stays the one of the module's input before the promotion.
+  let promoted := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash (mod.serviceRequest presetup s)
-    (some (do mod.restorePromoted? (← mod.retrace presetup s))) fun result => do
+    (some (do mod.restorePromoted? (← mod.retrace promoted s))) fun result => do
   -- The request takes the source by path
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
@@ -2176,11 +2182,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
   removeFileIfExists mod.usageFile
   removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
-  -- The service's input root holds only the inputs Lake hands the compile, so a file outside them cannot reach it; its
-  -- compile has a known empty read record here, which every compile's outputs carry (`Lake.ModuleReads`), and its
-  -- trace is the key with that record
-  ({} : ModuleReads).save mod.readsFile
-  let presetup := presetup.withReads {} none
+  ModuleReads.notRecordedMarker.save mod.readsFile
+  let presetup := promoted
   let arts ← withBuildSlot do
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
@@ -2359,10 +2362,12 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   outcome.set (run.asError "materialize")
   -- Hashing the outputs takes a build slot, as the read broker's check of a download does
   -- (`ReadBroker.lean`): after a lent wait, more jobs run than the pool has workers.
-  -- The service's input root holds only the inputs Lake hands the compile: its compile has a known empty read record
-  -- (`Lake.ModuleReads`), and its trace is the key with that record
-  ({} : ModuleReads).save mod.readsFile
-  let presetup := presetup.withReads {} none
+  -- The service's compile records no reads (the service returns no read record yet): it has the marker of a compile
+  -- whose reads were not recorded (`Lake.ModuleReads`), and its trace is the key with that marker, a stable one, so
+  -- that an exact replay stays up to date while nothing keeps or restores it across a changed input
+  -- (`ModulePreSetup.readsKnown`)
+  ModuleReads.notRecordedMarker.save mod.readsFile
+  let presetup := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
   let arts ← withBuildSlot do
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
@@ -3085,6 +3090,8 @@ input hash with that log.
 -/
 def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) : JobM (Option ModuleOutputArtifacts) := do
+  -- A compile from the index replaces the module's across a changed input: only with a known read record
+  unless presetup.readsKnown do return none
   let kept := !(← getBuildContext).keptExclude.contains mod.name
   mod.lookupUsageIndex presetup importArts hashes kept fun name cached log => mod.withPublicationLock do
     -- Under the publication lock, as a compile publishes. The trace goes first, so that no outputs that are not the
@@ -3200,7 +3207,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
       if cached then return arts
       mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
     | none => return arts
-  let indexed := cacheWith? == some true && (← mod.usageIndexApplies presetup)
+  -- The usage index restores a compile across a changed input: only for a module whose read record is known
+  let indexed := cacheWith? == some true && presetup.readsKnown && (← mod.usageIndexApplies presetup)
   let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobM ModuleOutputArtifacts := do
     if indexed then
       if let some arts ← mod.restoreFromUsageIndex? presetup depTrace decided.2.importArts hashes then
@@ -3211,6 +3219,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
   let .ok data := savedTrace | noVerdict "it has no trace"
   unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
+  -- The cutoff's keep holds outputs across a changed input: only for a module whose read record is known
+  unless presetup.readsKnown do return ← noVerdict "its read record is not known"
   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
   -- come from the mapping of the input the trace records, before the decision reads them
   if cacheWith? == some true then
@@ -3460,6 +3470,9 @@ where
       (remoteRead := true) (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
+    -- A cache entry replaces the module's outputs: only for a module whose read record is known (an entry written
+    -- under a record that is not known is never restored, also not into a fresh tree)
+    unless presetup.readsKnown do return .incomplete savedTrace none
     -- An archive of this input that this process could not unpack is not tried again.
     if (← rejectedArchives.atomically (return (← get).contains (mod.archiveKey inputHash)) : Bool) then
       return .incomplete savedTrace none
@@ -3949,7 +3962,8 @@ where
     (relock? : Option KeptCheckRelock := none)
     (decided? : Option (UsageVerdict × ModuleSetup)) (hashes : ContentHashes)
   : JobM (ModuleOutputArtifacts × Bool) := do
-    if let some checker := (← getBuildContext).keptChecker? then
+    -- The checker keeps outputs across a changed input: only for a module whose read record is known
+    if let some checker := (← getBuildContext).keptChecker?.filter (fun _ => presetup.readsKnown) then
       if let some (data, descrs, setup) ← keptCandidate? presetup savedTrace decided? then
         let cwd ← IO.currentDir
         let abs (f : FilePath) := if f.isAbsolute then f else cwd / f
