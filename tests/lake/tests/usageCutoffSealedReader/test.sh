@@ -28,6 +28,12 @@
 #   toolchainrecord  RECORDED  reflect's N at state 0: its usage record has no `used` row for Lean.ConstTrie, a
 #                          toolchain module whose `.olean` has no usage digests (so its names are left out), and still
 #                          names `SealedData.get`, the reader it reached there, in `sealedReads`
+#   genericreader  UNMARKED  a plain K's command elaborator calls the allowed recording reader
+#                          `recordExtraModUseFromDecl`, which is generic, in a monad of K's own (`StateT Nat
+#                          CommandElabM`), so the compiler specializes its body into K's IR; N runs the command
+#                          (interpreted): N's usage record must name no reader past the seal
+#   genericraw     MARKED  the control: K's command calls the unrecorded reader under it, `indirectModUseIdxs`, by its
+#                          private name; N's record must name it in `sealedReads`
 #   openprivate    NO GAP  a plain N with no `import all` and no K, that reads M's entries through Batteries'
 #                          `open private ... from <module>` (copied in OpenPrivate.lean.in)
 #   openprivatein  NO GAP  the same through `open private ... in <declaration>`, which finds the private names in a
@@ -41,13 +47,36 @@
 #                          `module` file that `import all`s Lean.Environment (the control), and in a plain file too
 #                          (shown with the inaccessible mark): name privacy is no seal, which is why the usage record
 #                          names the private readers a compile reaches
+#   mutstate       NO GAP  N passes M's class table to the private `PersistentEnvExtension.modifyStateRaw`, whose callback
+#                          copies whether M declares T.C2 under a name of N's own, then reads that name with the public
+#                          `getOutParamPositions?`, which records only N's name
+#   policyctl      NO GAP  control: N reads M's class table with the public `getState`, which records the state read
+#   policyclear    NO GAP  the same after N sets the class table's recording policy to 0 with the private
+#                          `registerUsageExtensionNative` (`lean_usage_register_extension`)
+#   digestctl      NO GAP  control: N reads T.m1's docstring (`findDocString?`), which records the declaration's entry
+#   digestreg      NO GAP  the same after N registers the docstring table as digested with the private
+#                          `registerDigestedTables` (`lean_usage_register_digested`), so a read records T.m1 alone
+#   recoff         NAMED   N switches usage recording off (`usageRecordingRef`) around an `#eval` whose interpreter run
+#                          resolves T.f, and on again: its record, against a control build without the switch, loses
+#                          T.f from `used`; `sealedReads` must name the switch
+#   usedclear      NAMED   N clears the interpreter's recorded names (`usedByChecksRef`) after the same `#eval`
+#   customext      NO GAP  K registers a compiler signature table of its own (`mkSigDeclExt`); M writes T.m1's entry in
+#                          it; N reads it with the public `getSigCore?`, which records T.m1 alone for a fixed table
+#   customdecl     NO GAP  the same with a declaration table (`mkDeclExt`) read with the public `getDeclCore?`
+#   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
+#                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
+#                          declares T.m2
+#   redargsym      NO GAP  K binds `@[extern]` (over `NonScalar`, so that no sealed type is named) to the exported
+#                          reduced-arity helper of the private reader
+#                          `ImportedConsts.findRaw?` (`..._findRaw_x3f___redArg`); N prints whether M declares T.m2
+#   redargname     NO GAP  N runs that helper by its IR name with `evalConst` (`checkMeta := false`)
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
 # nothing, or prints the same count for states 0 and 1 where it should differ; or a cutoff-on build fails), UNKNOWN
-# (anything else). The test fails unless every case gives the outcome it requires; it fails on an empty case set.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled}"
-if [ -z "${CASES// /}" ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
+# (anything else); NAMED (N's `sealedReads` names the entry point the case calls) or UNNAMED. The test fails unless
+# every case gives the outcome it requires, and when it ran no case.
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled mutstate policyctl policyclear digestctl digestreg recoff usedclear customext customdecl findname redargsym redargname genericreader genericraw}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -57,6 +86,9 @@ required() {
     unrelated|recordingkept) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
+    genericreader) echo UNMARKED ;;
+    genericraw) echo MARKED ;;
+    recoff|usedclear) echo NAMED ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -86,26 +118,42 @@ PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.Co
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
-# edit DIR CASE -- gives M the extra `@[simp]` theorem (state 1)
+# edit DIR CASE -- state 1 of M: the extra `@[simp]` theorem T.m2, or the case's own change
 edit() {
-  if [ "$2" = inlinedmodule ]; then
-    printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  else
-    printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  fi
+  case "$2" in
+    inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    mutstate|policyctl|policyclear) printf 'class T.C2 (α : Type) where x : α\n' >> "$1/T/M.lean" ;;
+    digestctl|digestreg) printf '/-- The docstring that state 1 adds. -/\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    recoff|usedclear|recoffctl|usedclearctl) printf 'def T.f : Nat := 6\n@[noinline] def T.g : Nat := T.f + 1\n' > "$1/T/M.lean" ;;
+    customext)
+      printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
+        >> "$1/T/M.lean" ;;
+    customdecl)
+      printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
+        >> "$1/T/M.lean" ;;
+    *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+  esac
 }
 
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra `@[simp]` theorem)
 mk() {
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
-  if [ "$2" = inlinedmodule ]; then
-    printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
-  else
-    printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
-  fi
+  case "$2" in
+    inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    recoff|usedclear|recoffctl|usedclearctl) printf 'def T.f : Nat := 5\n@[noinline] def T.g : Nat := T.f + 1\n' > "$1/T/M.lean" ;;
+    customext)
+      printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.SigExt .impure ← Lean.Compiler.LCNF.mkSigDeclExt .impure `T.myExt\n' \
+        > "$1/T/K.lean"
+      printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    customdecl)
+      printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.DeclExt .pure ← Lean.Compiler.LCNF.mkDeclExt .base `T.myExt\n' \
+        > "$1/T/K.lean"
+      printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+  esac
   [ "$3" = 1 ] && edit "$1" "$2"
-  local imports count header='import Lean' pre=''
+  local imports count header='import Lean' pre='' post=''
   case "$2" in
     direct)
       k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
@@ -201,12 +249,130 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
       imports='import TK.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
     recordingkept)
       imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
+    mutstate)
+      imports=''
+      pre="$PRIV
+open Lean in
+/-- Copies whether the class table holds T.C2 under N's own name T.N.marker. -/
+def T.mark (s : ClassState) : ClassState :=
+  { s with outParamMap := s.outParamMap.insert \`T.N.marker (if s.outParamMap.contains \`T.C2 then #[1] else #[0]) }
+open Lean Elab Term in
+/-- The private \`PersistentEnvExtension.modifyStateRaw\` applied to the class table, \`env\` and the callback \`f\`. -/
+elab \"rawmod% \" env:term:max f:term:max : term => do
+  let n := mkIdent (mkPrivateNameCore \`Lean.Environment \`Lean.PersistentEnvExtension.modifyStateRaw)
+  elabTerm (← \`(\$n classExtension \$env \$f (log := .unlogged))) none
+open Lean in
+/-- Whether M declares T.C2, copied by the raw mutator's callback under N's own name T.N.marker. -/
+def T.cnt (env : Environment) : Nat :=
+  let env' : Environment := rawmod% env (fun p => (p.1, T.mark p.2))
+  ((getOutParamPositions? env' \`T.N.marker).getD #[]).getD 0 0"
+      count='T.cnt env' ;;
+    policyctl)
+      imports=''; count='if (classExtension.getState env).outParamMap.contains `T.C2 then 1 else 0' ;;
+    policyclear)
+      imports=''
+      pre="$PRIV
+open Lean in
+/-- Sets the class table's recording policy to 0. -/
+def T.clear : BaseIO Unit :=
+  (priv% Lean.Environment Lean.registerUsageExtensionNative) classExtension.toEnvExtension.idx classExtension.name 0
+open Lean in
+/-- Whether M declares T.C2, read with the class table's policy cleared. -/
+def T.cnt (env : Environment) : IO Nat := do
+  T.clear
+  return if (classExtension.getState env).outParamMap.contains \`T.C2 then 1 else 0"
+      count='(← T.cnt env)' ;;
+    digestctl)
+      imports=''; count='if (← findDocString? env `T.m1).isSome then 1 else 0' ;;
+    digestreg)
+      imports=''
+      pre="$PRIV
+open Lean in
+/-- Registers the docstring table as one whose entries the declaration's digest covers. -/
+def T.reg : BaseIO Unit :=
+  (priv% Lean.Util.ModuleUsage Lean.ModuleUsage.registerDigestedTables) #[\`Lean.docStringExt]
+open Lean in
+/-- Whether T.m1 has a docstring, read with the docstring table registered as digested. -/
+def T.cnt (env : Environment) : IO Nat := do
+  T.reg
+  return if (← findDocString? env \`T.m1).isSome then 1 else 0"
+      count='(← T.cnt env)' ;;
+    recoff)
+      imports=''
+      pre="$PRIV
+open Lean in
+/-- Switches usage recording off, reads T.g (whose run resolves T.f), and switches it on again. -/
+def T.cnt : IO Nat := do
+  let r := priv% Lean.Util.UsedByChecks Lean.usageRecordingRef
+  r.set false
+  let v := T.g
+  r.set true
+  return v"
+      count='(← T.cnt)' ;;
+    usedclear)
+      imports=''; count='T.g'
+      post="open Lean in
+#eval ((priv% Lean.Util.UsedByChecks Lean.usedByChecksRef).set {} : BaseIO Unit)"
+      pre=$PRIV ;;
+    recoffctl|usedclearctl)
+      imports=''; count='T.g' ;;
+    customext)
+      imports=''; count='((Lean.Compiler.LCNF.getSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+    customdecl)
+      imports=''; count='((Lean.Compiler.LCNF.getDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+    genericreader|genericraw)
+      { printf 'import Lean\n%s\n' "$PRIV"
+        printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'
+        if [ "$2" = genericreader ]; then
+          # in a monad of its own, so that no specialization the toolchain already compiled serves the call: the
+          # compiler specializes the generic reader into K's own code, which the interpreter runs for N
+          printf 'def touchIn (n : Name) : StateT Nat CommandElabM Unit := recordExtraModUseFromDecl n false\n'
+          printf 'open Lean Elab Command in\nelab "touch%% " i:ident : command => do\n  let _ ← (touchIn i.getId).run 0\n'
+        else
+          printf 'elab "touch%% " i:ident : command => do\n'
+          printf '  let n := ((priv%% Lean.ExtraModUses Lean.indirectModUseIdxs) (← getEnv) i.getId).size\n'
+          printf '  if n > 1000000 then throwError "too many"\n'
+        fi
+      } > "$1/T/K.lean"
+      imports='import T.K'; post='touch% Nat.add'; count='1' ;;
+    findname)
+      imports=''
+      pre="open Lean in
+/-- Whether M declares T.m2, read by a private reader that N finds by a name built at run time, then runs. -/
+def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
+  let n := mkPrivateNameCore (\"Lean.\" ++ \"Environment\").toName
+    (\"Lean.Environment.\" ++ \"findImportedUnrecorded?\").toName
+  let some _ := env.find? n | throw s!\"no {n}\"
+  let f ← unsafe env.evalConst (Environment → Name → Option (ConstantInfo × ModuleIdx)) opts n (checkMeta := false)
+  return if (f env \`T.m2).isSome then 1 else 0"
+      count='(← IO.ofExcept (T.cnt env (← getOptions)))' ;;
+    redargsym)
+      # the interpreter runs an `@[extern]` declaration only from native code: K is precompiled, as for externsym
+      printf '\n[[lean_lib]]\nname = "TK"\nroots = ["TK.K"]\nprecompileModules = true\n' >> "$1/lakefile.toml"
+      mkdir -p "$1/TK"
+      printf 'import Lean\n/-- The reduced-arity helper of the private reader `ImportedConsts.findRaw?`, bound to an opaque of this module. -/\n@[extern "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findRaw_x3f___redArg"]\nopaque T.rawFind2 : NonScalar → Lean.Name → Option Lean.ConstantInfo\n' \
+        > "$1/TK/K.lean"
+      imports='import TK.K'
+      count='if (T.rawFind2 (unsafe unsafeCast env.constants : NonScalar × NonScalar).1 `T.m2).isSome then 1 else 0' ;;
+    redargname)
+      imports=''
+      pre="open Lean in
+/-- Whether M declares T.m2, read by the IR helper \`ImportedConsts.findRaw?._redArg\`, run by its name. -/
+def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
+  let f ← unsafe env.evalConst (NonScalar → Name → Option ConstantInfo) opts
+    (mkPrivateNameCore \`Lean.ConstTrie \`Lean.ImportedConsts.findRaw?._redArg) (checkMeta := false)
+  -- the imported-constants view, taken out of the constant map without naming its type: a value of a structure type
+  -- whose constructor is a member of S would put that constructor in N's record
+  let m : NonScalar := (unsafe unsafeCast env.constants : NonScalar × NonScalar).1
+  return if (f m \`T.m2).isSome then 1 else 0"
+      count='(← IO.ofExcept (T.cnt env (← getOptions)))' ;;
     unrelated)
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
   esac
-  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
+  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
+    > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
@@ -273,6 +439,26 @@ import all Lean.Environment'
     fi
     return
   fi
+  if [ "$c" = genericreader ] || [ "$c" = genericraw ]; then
+    mk "$c" "$c" 0
+    local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
+    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    fi
+    if ! printf '%s' "$u" | grep -qF '"sealedReads":'; then
+      echo "SEAL-RESULT[$c]: UNKNOWN: N's usage record has no sealedReads field"; return
+    fi
+    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"sealedReadsComplete":.*/\1/p')
+    if [ "$sealed" = '[]' ]; then
+      echo "SEAL-RESULT[$c]: UNMARKED: N's record names no reader past the seal"
+    elif printf '%s' "$sealed" | grep -qF "$reader"; then
+      echo "SEAL-RESULT[$c]: MARKED: N's record names $reader (sealedReads $sealed)"
+    else
+      echo "SEAL-RESULT[$c]: OTHER: N's record names other readers: $sealed"
+    fi
+    return
+  fi
   if [ "$c" = toolchainrecord ]; then
     mk "$c" reflect 0
     local rc=0 u sealed used
@@ -291,6 +477,33 @@ import all Lean.Environment'
       echo "SEAL-RESULT[$c]: RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads $sealed"
     else
       echo "SEAL-RESULT[$c]: NOT RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads '$sealed' lacks $reader"
+    fi
+    return
+  fi
+  if [ "$c" = recoff ] || [ "$c" = usedclear ]; then
+    # state 0 with the cutoff on, with the entry point and without it (the control), and the names N's `used` loses
+    local rc=0 rcc=0 u uc point
+    case "$c" in
+      recoff) point='["_private","Lean","Util","UsedByChecks",0,"Lean","usageRecordingRef"]' ;;
+      usedclear) point='["_private","Lean","Util","UsedByChecks",0,"Lean","usedByChecksRef"]' ;;
+    esac
+    mk "$c" "$c" 0; mk "$c-ctl" "${c}ctl" 0
+    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    (cd "$c-ctl" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-ctl.out" 2>&1 || rcc=$?
+    if [ "$rc" -ne 0 ] || [ "$rcc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u) ||
+        ! uc=$(usepack_part "$c-ctl/.lake/build/lib/lean/T/N.usepack" u); then
+      cat "$c.out" "$c-ctl.out"
+      echo "SEAL-RESULT[$c]: INVALID: a build failed (exit $rc, control $rcc) or N has no usage record"; return
+    fi
+    local sealed lost
+    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"sealedReadsComplete":.*/\1/p')
+    lost=$(diff <(printf '%s' "$uc" | sed -nE 's/.*"used":(.*),"version":.*/\1/p' | grep -oE '\["T","[A-Za-z0-9]+"\]' | sort -u) \
+      <(printf '%s' "$u" | sed -nE 's/.*"used":(.*),"version":.*/\1/p' | grep -oE '\["T","[A-Za-z0-9]+"\]' | sort -u) |
+      sed -nE 's/^< //p' | tr '\n' ' ')
+    if printf '%s' "$sealed" | grep -qF "$point"; then
+      echo "SEAL-RESULT[$c]: NAMED: sealedReads names $point; names its record loses against the control: [$lost]"
+    else
+      echo "SEAL-RESULT[$c]: UNNAMED: sealedReads '$sealed' lacks $point; names its record loses against the control: [$lost]"
     fi
     return
   fi
@@ -319,10 +532,11 @@ import all Lean.Environment'
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
   edit "$c" "$c"
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
+  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
   local s1 n rebuilt=no
-  s1=$(value "$c-s1.out"); n=$(nline "$c-s1.out")
+  s1=$(value "$c-s1.out")
+  n="$(nline "$c-s1.out"); $(grep -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | head -n 1 | cut -c1-300)"
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
@@ -337,7 +551,9 @@ import all Lean.Environment'
   fi
 }
 
+ran=0
 for c in $CASES; do
+  ran=$((ran + 1))
   # each case's output to a file of its own, then to the test's log (a `tee /dev/stderr` would reopen and truncate it)
   run_case "$c" > "case-$c.log" 2>&1
   cat "case-$c.log"
@@ -347,6 +563,7 @@ for c in $CASES; do
   want=$(required "$c")
   [ "$got" = "$want" ] || failed+=("$c=${got:-none} (requires $want)")
 done
+if [ "$ran" -eq 0 ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
 if [ "${#failed[@]}" -ne 0 ]; then
   echo "SEAL-SUMMARY: FAIL: ${failed[*]}"
   exit 1
