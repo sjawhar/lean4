@@ -36,7 +36,8 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
     view := fun m => if m == `Fix.A then some impA else none
     kind := fun m => if m == `Fix.A then .closure else if m == `Fix.P then kindP else .toolchain
     extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
-    importOrder := #[`Fix.A], resolved := none, kernelDisjoint := fun _ => true }
+    importOrder := #[`Fix.A], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
+    toolchainKernel := some #[] }
   -- the recorded closure is the current one, so the closure check passes
   { f with recordedClosure := (currentClosure f).getD default }
 

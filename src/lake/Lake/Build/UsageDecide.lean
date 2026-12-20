@@ -143,9 +143,16 @@ public structure Facts (m : Type → Type) where
   importOrder : m (Array Name)
   /-- The `.resolved` table whose bytes have the `.usage`'s `resolvedDigest`, or `none`. -/
   resolved : m (Option ModuleUsage.ResolvedTable)
-  /-- Whether no module of the closure whose provides changed (`changed`) declares a kernel constant that another
-  declarer of the compile declares too (Lake: `UsageSidecar.kernelDisjoint`). -/
-  kernelDisjoint : Array (Name × UsageImport) → m Bool
+  /-- The kernel constants, as `Name.hash`, of each module-system file of `mods` (modules of the closure), in the order
+  of `mods`: those of the private part of its `.olean`, or `none` for one whose constants cannot be read (Lake: it has
+  no private part, a part cannot be read or no longer has the bytes the decision hashed, or Lake's Lean is not the
+  toolchain's, whose data layout the read assumes; `Lake.modsysKernels`). -/
+  modsysKernel : Array Name → m (Array (Option (Array UInt64)))
+  /-- Each toolchain module that a fresh compile of the module imports, with its kernel constants as `Name.hash`: the
+  modules its direct imports and the workspace modules of its closure name outside the workspace, and their imports,
+  transitively, as a non-module file imports every module its imports reach; `none` if one cannot be found or read
+  (Lake: also if Lake's Lean is not the toolchain's; `Lake.toolchainKernel`). -/
+  toolchainKernel : m (Option (Array (Name × Array UInt64)))
 
 /-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
 public def usageEligible (module : Name) (isModule shouldPrecompile : Bool) : Except Refusal Unit :=
@@ -220,9 +227,9 @@ public def edgesCurrent (f : Facts m) : m Bool := do
 
 /-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
 workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
-that its changes touch no name the compile resolved, and then no changed module declares a constant another declarer
-of the compile declares (`Facts.kernelDisjoint`). -/
-public def resolvedUnchanged (f : Facts m) (usage : UsageSidecar) : m Bool := do
+that its changes touch no name the compile resolved. Returns the modules whose provides changed, with their records
+(their kernel constants are `kernelDuplicate?`'s), or `none` if a name may resolve elsewhere. -/
+public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) : m (Option (Array (Name × UsageImport))) := do
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
   let ds := usage.digested
@@ -233,18 +240,80 @@ public def resolvedUnchanged (f : Facts m) (usage : UsageSidecar) : m Bool := do
     let mm := cm.name
     while h : i < ds.size do
       if Name.quickLt ds[i].1 mm then i := i + 1 else break
-    let some (_, recorded) := ds[i]?.filter (·.1 == mm) | return false
-    let some imp ← f.view mm | return false
+    let some (_, recorded) := ds[i]?.filter (·.1 == mm) | return none
+    let some imp ← f.view mm | return none
     if imp.providesDigest == recorded then continue
-    if usage.resolvedAll then return false
+    if usage.resolvedAll then return none
     if table?.isNone then table? ← f.resolved
-    let some table := table? | return false
+    let some table := table? | return none
     let declared := (usage.used.binSearch (mm, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2.map (·.1))
-    unless table.providerUnchanged mm imp.providedIds.get declared do return false
-    if imp.indirectIds.get.any table.entries.contains then return false
+    unless table.providerUnchanged mm imp.providedIds.get declared do return none
+    if imp.indirectIds.get.any table.entries.contains then return none
     changed := changed.push (mm, imp)
-  if changed.isEmpty then return true
-  f.kernelDisjoint changed
+  return some changed
+
+/--
+A kernel constant that a module of the closure whose provides changed (`changed`, from `resolvedChanges?`) declares
+and that another declarer of the compile declares too, unless the compile depended on that module's copy (`used`
+lists the name under it, as `Lean.ModuleUsage.moduleUsed` lists every declarer of each duplicate the import saw), as a
+refusal; `none` if there is none. For such a name a fresh compile fails at the import (`throwAlreadyImported`) or at the
+module's own declaration, or keeps a copy the compile did not depend on (`subsumesInfo`). The other declarers are the
+decided module itself (the `.usage`'s `provides`), every other workspace module of the closure (a non-module file's
+kernel constants are its record's `provides`, a module-system file's are `Facts.modsysKernel`) and every toolchain
+module a fresh compile imports (`Facts.toolchainKernel`). A module that starts to declare a name has changed provides
+unless it is a toolchain module, a module-system file or the decided module, so every new duplicate has a declarer this
+checks.
+Names are compared by `Name.hash`, so a collision only compiles; a kernel fact that cannot be read refuses. Asks no fact
+when no changed module declares a constant the compile did not depend on.
+-/
+public def kernelDuplicate? (f : Facts m) (usage : UsageSidecar) (changed : Array (Name × UsageImport)) :
+    m (Option Refusal) := do
+  -- each kernel constant a changed module declares whose other copies the compile did not depend on, as its hash, with
+  -- the changed modules that declare it
+  let mut claims : Std.HashMap UInt64 (Array Name) := {}
+  for (mm, imp) in changed do
+    let declared := (usage.used.binSearch (mm, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2)
+    for n in imp.provides.1 do
+      if (declared.binSearch (n, default) (Name.quickLt ·.1 ·.1)).isSome then continue
+      if usage.provides.1.binSearchContains n Name.quickLt then
+        return some ({rule := "kernel-duplicate", module? := mm},
+          s!"{mm}, whose provides changed, declares a kernel constant that it declares itself")
+      claims := claims.alter n.hash fun ms? => some ((ms?.getD #[]).push mm)
+  if claims.isEmpty then return none
+  -- most constants of the closure and the toolchain are claimed by none, which the filter tells without a lookup
+  let filter := claimFilter claims
+  let claimer? (k : Name) (h : UInt64) : Option Name :=
+    if claimFilterMayHave filter h then claims[h]?.bind (·.find? (· != k)) else none
+  let duplicate (mm k : Name) : Refusal :=
+    ({rule := "kernel-duplicate", module? := mm},
+      s!"{mm}, whose provides changed, declares a kernel constant that {k} declares")
+  let mut moduleFiles := #[]
+  for cm in f.closure do
+    unless cm.workspace do continue
+    if cm.isModuleFile then
+      moduleFiles := moduleFiles.push cm.name
+      continue
+    let some imp ← f.view cm.name
+      | return some ({rule := "kernel-unread", module? := cm.name},
+          s!"{cm.name}, of its closure, has no current usage record that gives its kernel constants")
+    -- the low bits of each constant's hash first (`declaresClaimed`), and the claimer only on a hit
+    if declaresClaimed filter claims cm.name imp then
+      return some (duplicate ((imp.provides.1.findSome? (claimer? cm.name ·.hash)).getD cm.name) cm.name)
+  unless moduleFiles.isEmpty do
+    let kernels ← f.modsysKernel moduleFiles
+    let mut i := 0
+    for k in moduleFiles do
+      -- an answer missing from `kernels` is one that cannot be read
+      let some hs := kernels[i]?.join
+        | return some ({rule := "kernel-unread", module? := k},
+            s!"the kernel constants of {k}, a module-system file of its closure, cannot be read")
+      if let some mm := hs.findSome? (claimer? k) then return some (duplicate mm k)
+      i := i + 1
+  let some reached ← f.toolchainKernel
+    | return some ({rule := "kernel-unread"}, "the kernel constants of the toolchain modules it imports cannot be read")
+  for (t, hs) in reached do
+    if let some mm := hs.findSome? (claimer? t) then return some (duplicate mm t)
+  return none
 
 /-- Whether every specialization-cache key the module looked up has the same providers in its closure as when Lean
 compiled it (`Lean.ModuleUsage.specProviders` over the closure's non-module-system modules' keys). -/
@@ -296,7 +365,8 @@ and `compile` with the site and reason of the first refusal otherwise. The check
   the closure (`coversClosure`);
 - every workspace `extra` module is recorded, current, and unchanged (`Facts.extraOlean`, `moduleDigest`);
 - every edge of the closure is current (`edgesCurrent`), and every name it resolved resolves as before
-  (`resolvedUnchanged`);
+  (`resolvedChanges?`), and no module whose provides changed declares a kernel constant that another declarer of the
+  compile declares (`kernelDuplicate?`, over `Facts.modsysKernel` and `Facts.toolchainKernel`);
 - no workspace module of the closure read imported data past the seal (`sealedReadsReason?`);
 - every by-name read, header read, entry read by declaration and by module, and every read over the closure in import
   order (all constants, states, scopes, instances) agrees with the current records;
@@ -350,8 +420,10 @@ public def decide (f : Facts m) : m Decision := do
   f.prefetch modsys
   unless ← edgesCurrent f do
     return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
-  unless ← resolvedUnchanged f usage do
-    return .compile {rule := "resolved-changed"} "a name it looked up, used or referred to may now resolve to another module"
+  let some changed ← resolvedChanges? f usage
+    | return .compile {rule := "resolved-changed"}
+        "a name it looked up, used or referred to may now resolve to another module"
+  if let some (site, reason) ← kernelDuplicate? f usage changed then return .compile site reason
   for cm in f.closure do
     unless cm.workspace do continue
     if let some why := sealedReadsReason? (← f.view cm.name) then
@@ -449,7 +521,8 @@ public def decidePure (f : Facts Id) : Decision := decide f
 
 /-- What a decision read of its facts, for the decision records: each scalar fact `ok`, `error`, `absent` or `notRead`,
 and each module whose record (`Facts.view`) or `extra` `.olean` (`Facts.extraOlean`) it asked for. Noting never forces a
-read: a fact `decide` did not ask for stays `notRead`. -/
+read: a fact `decide` did not ask for stays `notRead`. `kernelDisjoint` is the kernel facts (`Facts.modsysKernel` and
+`Facts.toolchainKernel`): `error` once one could not be read, else `ok` once one was. -/
 public structure FactReads where
   scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "usage",
     "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
@@ -460,6 +533,11 @@ public structure FactReads where
 /-- Notes the status of the scalar fact `fact`. -/
 public def FactReads.set (r : FactReads) (fact status : String) : FactReads :=
   {r with scalars := r.scalars.map fun (k, v) => if k == fact then (k, status) else (k, v)}
+
+/-- Notes a read of a kernel fact (`kernelDisjoint`), which could be read (`ok`) or not: `error` stays. -/
+public def FactReads.setKernel (r : FactReads) (ok : Bool) : FactReads :=
+  {r with scalars := r.scalars.map fun (k, v) =>
+    if k == "kernelDisjoint" && v != "error" then (k, if ok then "ok" else "error") else (k, v)}
 
 /-- The reads as JSON: each scalar fact's status, `views` as the count of records read and the modules without one,
 and `extraOlean` as the modules whose `.olean` was and was not the one the compile read. Names are component arrays. -/
@@ -492,9 +570,13 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
       note (·.set "resolved" (if r.isSome then "ok" else "absent"))
       return r
     importOrder := do let r ← f.importOrder; note (·.set "importOrder" "ok"); return r
-    kernelDisjoint := fun changed => do
-      let r ← f.kernelDisjoint changed
-      note (·.set "kernelDisjoint" "ok")
+    modsysKernel := fun ms => do
+      let r ← f.modsysKernel ms
+      note (·.setKernel (r.size == ms.size && r.all (·.isSome)))
+      return r
+    toolchainKernel := do
+      let r ← f.toolchainKernel
+      note (·.setKernel r.isSome)
       return r
     view := fun mm => do
       let r ← f.view mm
@@ -603,7 +685,8 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       match files.resolved? with
       | some resolvedFile => readResolvedSidecar (← getUsage) resolvedFile
       | none => return none
-    kernelDisjoint := fun changed => do (← getUsage).kernelDisjoint presetup hashes importArts changed
+    modsysKernel := fun ms => modsysKernels hashes importArts ms
+    toolchainKernel := toolchainKernel presetup hashes importArts
   }
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
@@ -637,7 +720,8 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     prefetch := fun ms => guard "prefetch" none id (f.prefetch ms)
     importOrder := scalar "importOrder" f.importOrder
     resolved := scalar "resolved" f.resolved
-    kernelDisjoint := fun changed => scalar "kernelDisjoint" (f.kernelDisjoint changed) }
+    modsysKernel := fun ms => guard "modsysKernel" none (·.setKernel false) (f.modsysKernel ms)
+    toolchainKernel := guard "toolchainKernel" none (·.setKernel false) f.toolchainKernel }
 
 /-- The answers a decision's facts gave, each fact by its arguments (`Facts.memoize`), for the replay of the decision
 through `decidePure` (`Module.usageDecision`). -/
@@ -653,8 +737,9 @@ structure FactMemo where
   extraOleans : NameMap Bool := {}
   importOrder? : Option (Array Name) := none
   resolved? : Option (Option ModuleUsage.ResolvedTable) := none
-  /-- Each `kernelDisjoint` question, by the names of the modules it was asked for, with its answer. -/
-  kernelDisjoint : Array (Array Name × Bool) := #[]
+  /-- Each `modsysKernel` question, by the modules it was asked for, with its answer. -/
+  modsysKernel : Array (Array Name × Array (Option (Array UInt64))) := #[]
+  toolchainKernel? : Option (Option (Array (Name × Array UInt64))) := none
 
 /-- `f` with each answer noted in `memo` (`FactMemo`), unchanged. -/
 def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMemo) : UsageDecide.Facts JobM :=
@@ -675,8 +760,8 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     extraOlean := fun mm => noting (f.extraOlean mm) fun m r => {m with extraOleans := m.extraOleans.insert mm r}
     importOrder := noting f.importOrder fun m r => {m with importOrder? := some r}
     resolved := noting f.resolved fun m r => {m with resolved? := some r}
-    kernelDisjoint := fun changed => noting (f.kernelDisjoint changed) fun m r =>
-      {m with kernelDisjoint := m.kernelDisjoint.push (changed.map (·.1), r)} }
+    modsysKernel := fun ms => noting (f.modsysKernel ms) fun m r => {m with modsysKernel := m.modsysKernel.push (ms, r)}
+    toolchainKernel := noting f.toolchainKernel fun m r => {m with toolchainKernel? := some r} }
 
 /-- `Facts Id` that answer every question as `memo` noted it, with the fields of `f` that are not questions: the
 decision of `f`'s module through `decidePure`, from the same answers, held at once. A question the noted decision did
@@ -699,8 +784,8 @@ def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (dropViews : B
     prefetch := fun _ => pure ()
     importOrder := pure (memo.importOrder?.getD #[])
     resolved := pure (memo.resolved?.getD none)
-    kernelDisjoint := fun changed =>
-      pure (((memo.kernelDisjoint.find? (·.1 == changed.map (·.1))).map (·.2)).getD false) }
+    modsysKernel := fun ms => pure (((memo.modsysKernel.find? (·.1 == ms)).map (·.2)).getD #[])
+    toolchainKernel := pure (memo.toolchainKernel?.getD none) }
 
 /-- Whether a build replays each usage decision through `decidePure` (`LAKE_USAGE_DECIDE_REPLAY`, for tests): `none`
 if not; `some dropViews` if so, where the value `drop-views` sets `dropViews` (`FactMemo.facts`). -/

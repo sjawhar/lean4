@@ -123,10 +123,10 @@ bits. -/
 
 /--
 The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from `.olean` files
-(`Lake.UsageSidecar.kernelDisjoint`): those of `module` files, each keyed by the digest of the state it was read in, so
-that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent jobs share
-it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be copied
-whole.
+(`Lake.modsysKernels`, `Lake.toolchainKernel`): those of `module` files, each keyed by the digest of the state it was
+read in, so that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent
+jobs share it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be
+copied whole.
 -/
 public structure KernelProviders where
   /-- The kernel constants of each `module` file read, with the digest of the state it was read in. -/
@@ -134,12 +134,6 @@ public structure KernelProviders where
   /-- The kernel constants and direct imports of each toolchain module read, or `none` if its `.olean` could not be
   read. -/
   toolchain : Lean.PHashMap Lean.Name (Option (Array UInt64 × Array Lean.Name)) := {}
-  /-- For the hash of each kernel constant of a toolchain module in `toolchain`, the modules that declare it. -/
-  toolchainIndex : Lean.PHashMap UInt64 (Array Lean.Name) := {}
-  /-- The toolchain modules whose walk is complete: the module and every module its `.olean` imports, transitively,
-  were read without a failure and are no workspace module, so a walk from them reads and logs nothing
-  (`Lake.UsageSidecar.kernelDisjoint`). -/
-  complete : Lean.PHashMap Lean.Name Unit := {}
 
 /--
 What usage-cutoff checks of this build read of their closures and may take again instead of reading it again: by
