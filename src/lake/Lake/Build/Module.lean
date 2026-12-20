@@ -2791,21 +2791,20 @@ def Module.buildLean
       let cwd ← IO.currentDir
       let abs (p : FilePath) : String := normalizePath (cwd / p)
       let mut handed : Std.HashSet String := {}
-      -- The imports' artifacts are keyed by their bytes, and so left out of the record, only with the usage cutoff
-      -- off. With it on, the usage record stands for an import's `.olean` in the key, and does not see a read of its
-      -- bytes through the file layer (e.g., `readModuleData` or `IO.FS.readBinFile` of the `.olean`): such a read is
-      -- recorded, and keys the importer by the bytes of that artifact. The header's own load of an import is not a
-      -- recorded read (`Lean.Elab.processHeaderCore`), so an import that compile-time code reads no file of stays
-      -- out of the record.
-      unless usage do
-        for (_, a) in setup.importArts do
-          for part in a.toArrays do
-            for p in part do handed := handed.insert (abs p)
       for p in presetup.declaredFiles ++ #[abs presetup.srcFile, abs mod.setupFile] ++
           setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
         handed := handed.insert p
+      -- The artifacts of the imports Lake builds: the header's load of them is keyed as Lake keys those modules, and a
+      -- compile-time read of them only with the usage cutoff off, which keys their bytes; with it on, the usage record
+      -- stands for an import's `.olean` and does not see a read of its bytes through the file layer (e.g.,
+      -- `readModuleData` or `IO.FS.readBinFile`), so such a read stays in the record. Any other import artifact the
+      -- header resolves (e.g., a prebuilt `.olean` on the search path) stays in it too (`ModuleReads.ofLeanRecord`).
+      let mut imports : Std.HashSet String := {}
+      for (_, a) in setup.importArts do
+        for part in a.toArrays do
+          for p in part do imports := imports.insert (abs p)
       let tmpDir := ((← getLakeEnv).leanEnv.find? (·.1 == "TMPDIR")).map (·.2) |>.getD "/tmp"
-      let (reads, unchanged) ← ModuleReads.ofLeanRecord leanReads handed #[abs stage, abs tmpDir]
+      let (reads, unchanged) ← ModuleReads.ofLeanRecord leanReads handed imports usage #[abs stage, abs tmpDir]
         #[abs (← getLeanSysroot)] (abs mod.pkg.dir)
       let same := reads == presetup.reads
       let extended := !same && reads.known && unchanged

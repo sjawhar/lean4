@@ -157,20 +157,27 @@ public def realPathOrSelf (p : FilePath) : BaseIO String := do
 
 /--
 The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
-inputs `handed` (absolute and normalized), the paths under each directory of `dropDirs`, the toolchain's files, and the
-package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now. A file is the
-toolchain's when its real path is under the real path of a directory of `toolDirs` (Lake's view of the toolchain) or of
-the toolchain and library directories the record names (those `lean` ran from): the toolchain is keyed as a whole, by
-its identity, also when it is a directory of links, while a file read through a link of the workspace that points
-elsewhere stays in the record. A missing or unreadable file, or one of another version, is an unknown record. With
-it, whether every file of the record is in the state it was in just before the compile first read it (`readState`,
-after the fingerprint): whether no file of it changed while the compile ran.
+inputs `handed` (absolute and normalized: the source, the setup, plugins, dynlibs, the files `needs` keys), the paths
+under each directory of `dropDirs`, the toolchain's files, and the handed imports' artifacts `imports` where their key
+covers them, and the package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now.
+
+An import artifact the header resolves that is not one of `imports` (e.g., a prebuilt `.olean` on the search path,
+which Lake does not build) stays in the record and is keyed by its bytes. The header's load of one of `imports` is
+left out (the import is keyed as Lake keys a module it builds), and so is a compile-time read of one with the usage
+cutoff off (`cutoff`: its bytes are in the key already); with the cutoff on, the usage record stands for its bytes and
+does not see such a read, so the read stays in the record. A file is the toolchain's when its real path is under the
+real path of a directory of `toolDirs` (Lake's view of the toolchain) or of the toolchain and library directories the
+record names (those `lean` ran from): the toolchain is keyed as a whole, by its identity, also when it is a directory
+of links, while a file read through a link of the workspace that points elsewhere stays in the record. A missing or
+unreadable file, or one of another version, is an unknown record. With it, whether every file of the record is in the
+state it was in just before the compile first read it (`readState`, after the fingerprint): whether no file of it
+changed while the compile ran.
 -/
-public def ModuleReads.ofLeanRecord (file : FilePath) (handed : Std.HashSet String) (dropDirs : Array String)
-    (toolDirs : Array String) (pkgDir : String) : IO (ModuleReads × Bool) := do
+public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.HashSet String) (cutoff : Bool)
+    (dropDirs toolDirs : Array String) (pkgDir : String) : IO (ModuleReads × Bool) := do
   let .ok text ← (IO.FS.readFile file).toBaseIO | return (.unknown, false)
   let .ok j := Json.parse text | return (.unknown, false)
-  unless j.getObjValAs? Nat "version" matches .ok 2 do return (.unknown, false)
+  unless j.getObjValAs? Nat "version" matches .ok 3 do return (.unknown, false)
   let .ok reads := j.getObjValAs? (Array (Array String)) "reads" | return (.unknown, false)
   let .ok (sysroot : String) := j.getObjValAs? String "sysroot" | return (.unknown, false)
   let .ok (libDir : String) := j.getObjValAs? String "libDir" | return (.unknown, false)
@@ -181,8 +188,10 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed : Std.HashSet Stri
   for r in reads do
     let some (r0 : String) := r[0]? | return (.unknown, false)
     let some (state : String) := r[1]? | return (.unknown, false)
+    let some (phases : String) := r[2]? | return (.unknown, false)
     let p := normalizePath r0
     if handed.contains p || dropDirs.any (isUnder · p) then continue
+    if imports.contains p && !(cutoff && phases.contains 'c') then continue
     let rp ← realPathOrSelf p
     if toolDirs.any (isUnder · rp) then continue
     -- Two spellings of one path (e.g., with `..`) are one file, fingerprinted once; each spelling's state is checked

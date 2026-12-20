@@ -89,21 +89,30 @@ read through the runtime's file system functions (`IO.FS.Handle.mk` for reading,
 `metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath`, and `CompactedRegion.read`, which reads `.olean`s) and
 the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds them), each made absolute against the
 working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
-modification time, or `absent`). Lake hashes the paths into the module's key, so that a file that compile-time code
-reads (e.g., with `include_str`) is part of it, as a C compiler's dependency file (`-MD`) makes a header part of an
-object's, and compares each state with the file's after the compile, to tell whether the file changed while the
-compile ran. The runtime records nothing until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a
-precompiled extern), and the reads of a program the compile runs, past the program's own file.
+modification time, or `absent`) and whether the header's import read it, compile-time code did, or both
+(`Lean.ReadRecord.whileHeader`). Lake hashes the paths into the module's key, so that a file that compile-time code
+reads (e.g., with `include_str`), or an import artifact the header resolves outside the inputs Lake hands it, is part
+of it, as a C compiler's dependency file (`-MD`) makes a header part of an object's, and compares each state with the
+file's after the compile, to tell whether the file changed while the compile ran. The runtime records nothing until
+`IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), the reads of a program the
+compile runs, past the program's own file, and Lean's search for a module's package on the search path.
 */
 static std::atomic<bool> g_read_record_on(false);
 static mutex & read_record_mutex() { static mutex m; return m; }
-// Each path read, with its state at its first read
-static std::unordered_map<std::string, std::string> & read_record() {
-    static std::unordered_map<std::string, std::string> m;
+struct read_record_entry {
+    std::string state;   // the file's state at its first read
+    bool header = false; // read by the header's import
+    bool code = false;   // read by compile-time code
+};
+// Each path read
+static std::unordered_map<std::string, read_record_entry> & read_record() {
+    static std::unordered_map<std::string, read_record_entry> m;
     return m;
 }
 // Suspensions of the record on this thread (`Lean.SearchPath.withoutReadRecord`): Lean's own search-path probes
 static thread_local unsigned g_read_record_suspended = 0;
+// The header's import runs on this thread (`Lean.ReadRecord.whileHeader`): its reads are tagged as the header's
+static thread_local unsigned g_read_record_header = 0;
 
 /* SearchPath.suspendReadRecord : IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_read_record_suspend(obj_arg) {
@@ -114,6 +123,18 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_record_suspend(obj_arg) {
 /* SearchPath.resumeReadRecord : IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_read_record_resume(obj_arg) {
     if (g_read_record_suspended > 0) g_read_record_suspended--;
+    return io_result_mk_ok(box(0));
+}
+
+/* ReadRecord.beginHeader : IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_begin(obj_arg) {
+    g_read_record_header++;
+    return io_result_mk_ok(box(0));
+}
+
+/* ReadRecord.endHeader : IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_end(obj_arg) {
+    if (g_read_record_header > 0) g_read_record_header--;
     return io_result_mk_ok(box(0));
 }
 
@@ -148,13 +169,21 @@ extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
         if (getcwd(buffer, sizeof(buffer))) p = std::string(buffer) + "/" + p;
     }
 #endif
+    bool header = g_read_record_header > 0;
     {
         lock_guard<mutex> lock(read_record_mutex());
-        if (read_record().count(p)) return;
+        auto it = read_record().find(p);
+        if (it != read_record().end()) {
+            if (header) it->second.header = true; else it->second.code = true;
+            return;
+        }
     }
-    std::string state = read_state(p);
+    read_record_entry e;
+    e.state = read_state(p);
+    if (header) e.header = true; else e.code = true;
     lock_guard<mutex> lock(read_record_mutex());
-    read_record().emplace(std::move(p), std::move(state));
+    auto r = read_record().emplace(std::move(p), e);
+    if (!r.second) { if (header) r.first->second.header = true; else r.first->second.code = true; }
 }
 
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
@@ -194,20 +223,26 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* IO.takeReadRecord : IO (Array (String × String)): each path read so far with its state at its first read, sorted by
-   path; recording goes on */
+/* ReadRecord.take : IO (Array (String × String × String)): each path read so far with its state at its first read and
+   the phases that read it (`h` the header's import, `c` compile-time code, `hc` both), sorted by path; recording goes
+   on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
-    std::vector<std::pair<std::string, std::string>> entries;
+    std::vector<std::pair<std::string, read_record_entry>> entries;
     {
         lock_guard<mutex> lock(read_record_mutex());
         entries.assign(read_record().begin(), read_record().end());
     }
-    std::sort(entries.begin(), entries.end());
+    std::sort(entries.begin(), entries.end(),
+              [](auto const & a, auto const & b) { return a.first < b.first; });
     object * arr = array_mk_empty();
     for (auto const & e : entries) {
+        std::string kinds = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "");
+        object * inner = alloc_cnstr(0, 2, 0);
+        cnstr_set(inner, 0, mk_string(e.second.state));
+        cnstr_set(inner, 1, mk_string(kinds));
         object * pair = alloc_cnstr(0, 2, 0);
         cnstr_set(pair, 0, mk_string(e.first));
-        cnstr_set(pair, 1, mk_string(e.second));
+        cnstr_set(pair, 1, inner);
         arr = lean_array_push(arr, pair);
     }
     return io_result_mk_ok(arr);

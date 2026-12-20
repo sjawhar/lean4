@@ -347,16 +347,21 @@ make_t12 t12-view marker
 # `C.TCB` is not built. A walk that went on past the first unreadable module would warn twice.
 # From here on workspace `c` requires the package `toolchain`, whose library directory Lake adds to `LEAN_PATH`; a later
 # block that rewrites `c/lakefile.toml` must keep the `[[require]]`, or run `lake update` again, since the manifest
-# lists the package.
-mkdir -p c/toolchain/.lake/build/lib/lean
-printf 'name = "toolchain"\n' > c/toolchain/lakefile.toml
-printf '\n[[require]]\nname = "toolchain"\npath = "toolchain"\n' >> c/lakefile.toml
-printf 'def toolValue : Nat := 1\n' > c/toolchain/Tool.lean
-printf 'def toolValue2 : Nat := 2\n' > c/toolchain/Tool2.lean
+# lists the package. The package stands for the toolchain, so it sits under /tmp (`$GATES`): Lake keys an import the
+# header resolves from a directory it does not build by the import's bytes, as an input (`importsUnbuilt`), but leaves
+# out the files under the temporary directory, as it leaves out the toolchain's, which is keyed as a whole. So `C.TCA`'s
+# key does not cover the package's `.olean` files, as it would not cover the toolchain's, and `C.TCA` stays up to date
+# when they become unreadable.
+TC="$GATES/toolchain"
+mkdir -p "$TC/.lake/build/lib/lean"
+printf 'name = "toolchain"\n' > "$TC/lakefile.toml"
+printf '\n[[require]]\nname = "toolchain"\npath = "%s"\n' "$TC" >> c/lakefile.toml
+printf 'def toolValue : Nat := 1\n' > "$TC/Tool.lean"
+printf 'def toolValue2 : Nat := 2\n' > "$TC/Tool2.lean"
 (cd c && test_run update)
 for t in Tool Tool2; do
-  (cd c/toolchain && "$LAKE" env lean $t.lean -o .lake/build/lib/lean/$t.olean)
-  test_cmd cp c/toolchain/.lake/build/lib/lean/$t.olean c/toolchain/$t.good
+  (cd "$TC" && "$LAKE" env lean $t.lean -o .lake/build/lib/lean/$t.olean)
+  test_cmd cp "$TC/.lake/build/lib/lean/$t.olean" "$TC/$t.good"
 done
 printf 'import Tool\nimport Tool2\ndef tca : Nat := toolValue + toolValue2\n' > c/C/TCA.lean
 printf 'def tick : Nat := 0\n' > c/C/TCTrigger.lean
@@ -365,10 +370,10 @@ printf 'import C.TCEarly\nimport C.TCTrigger\ndef target : Nat := early + tick\n
 (cd c && test_run build C.TCB)
 printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > c/C/TCTrigger.lean
 sleep 3
-: > c/toolchain/.lake/build/lib/lean/Tool.olean
-: > c/toolchain/.lake/build/lib/lean/Tool2.olean
+: > "$TC/.lake/build/lib/lean/Tool.olean"
+: > "$TC/.lake/build/lib/lean/Tool2.olean"
 (cd c && "$LAKE" build -v C.TCB) > t10.log 2>&1 && rc=0 || rc=$?
-for t in Tool Tool2; do test_cmd cp c/toolchain/$t.good c/toolchain/.lake/build/lib/lean/$t.olean; done
+for t in Tool Tool2; do test_cmd cp "$TC/$t.good" "$TC/.lake/build/lib/lean/$t.olean"; done
 cat t10.log
 test_exp $rc != 0
 test_exp "$(grep -c '^warning: usage cutoff: .*Tool2\?\.olean' t10.log)" = 1
