@@ -57,6 +57,13 @@ builtin_facet setup : Module => ModuleSetup
 /-- The complete dependency trace of a module (as used by a module build). -/
 builtin_facet depTrace : Module => BuildTrace
 
+/--
+Whether `arts` are a `module` file's: Lake gives such an entry its IR row (`#[#[olean, ...], #[...]]`), possibly empty,
+and a file outside the module system only its `.olean` (`#[#[olean]]`).
+-/
+public def _root_.Lean.ImportArtifacts.isModuleSystem (arts : ImportArtifacts) : Bool :=
+  arts.toArrays.size > 1
+
 /-- The complete hash of a module's build dependencies (e.g., imports, source, plugins). -/
 builtin_facet depHash : Module => Hash
 
@@ -95,6 +102,12 @@ public structure ModuleImportInfo where
   serverAllTransTrace : BuildTrace
   /-- Transitive import trace for the module when the `.server` level loads its IR alone. -/
   irTransTrace : BuildTrace
+  /--
+  The `leanir` traces of every module whose `.olean` a `leanir` run over an importer that `import all`s this module
+  loads below it: each import's `irSigArtsTrace` and `irSigTransTrace`, and, for an `import all`, that import's own
+  `irSigAllTransTrace`.
+  -/
+  irSigAllTransTrace : BuildTrace
   deriving Inhabited
 
 /-- **For internal use only.** Information about the imports of this module. -/
@@ -145,6 +158,8 @@ public structure ModuleMetaExportInfo extends ModuleExportInfo where
   serverAllTransTrace : BuildTrace
   /-- Transitive import trace for the module when the `.server` level loads its IR alone. -/
   irTransTrace : BuildTrace
+  /-- `ModuleImportInfo.irSigAllTransTrace` of the module. -/
+  irSigAllTransTrace : BuildTrace
   deriving Inhabited
 
 /-- **For internal use only.** Information useful to importers of this module. -/
