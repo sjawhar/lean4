@@ -15,7 +15,7 @@ cases=(oneCreation-facet oneCreation-target failShared-facet failShared-target
        forwardedStarted-finishedJob forwardedStarted-finishedMap
        startedWorkEdge-failed startedWorkEdge-finished
        rawTaskJoin-inside rawTaskJoin-after rawTaskJoin-afterJobM rawTaskJoin-byHand fallbackEnds
-       boundWorkJoin snapshotFinished snapshotUnfinished snapshotUnfinishedReordered snapshotHeldDetached
+       boundWorkJoin snapshotFinished snapshotFinishedHeld snapshotUnfinished snapshotUnfinishedReordered snapshotHeldDetached
        snapshotThroughMap snapshotThroughZip snapshotThroughCollection snapshotThroughPureMap snapshotThroughBind
        snapshotForwarded snapshotRegistered siblingEndedJoin siblingAwaitingJoin
        handedOnByBind handedOnByZip handedOnByCollection handedOnTwice laterHold laterHoldChain
@@ -27,7 +27,7 @@ cases=(oneCreation-facet oneCreation-target failShared-facet failShared-target
        handedOnAcrossKeys-secondHolder handedOnAcrossKeys-chainCycle
        handedOnAcrossKeys-fetchesEndedKey handedOnAcrossKeys-fetchesEndedChain
        handedOnAcrossKeys-storeHitHolder
-       tokenlessJob forwardedJoinedJob detachedEdgeEnds rawWorkEdge fallbackSnapshot
+       tokenlessJob forwardedJoinedJob detachedEdgeEnds rawWorkEdge fallbackSnapshot leaseOwnerCreationEdge
        internalRunnerEndedJoin-async internalRunnerEndedJoin-mapM internalRunnerEndedJoin-bindM
        internalRunnerEndedJoin-sync internalRunnerEndedJoin-ensureJob
        internalRunnerEndedJoin-runFetchM internalRunnerEndedJoin-runJobM internalRunnerEndedJoin-runSpawnM
@@ -111,7 +111,7 @@ for name in "${cases[@]}"; do
       fi
       finish_case
       ;;
-    snapshotFinished|snapshotUnfinished|snapshotUnfinishedReordered|snapshotHeldDetached|snapshotThroughBind|handedOn*|laterHold*|innerCombineHold|tokenlessJob|forwardedJoinedJob|detachedEdgeEnds|rawWorkEdge|fallbackSnapshot|internalRunnerEndedJoin-*|outerEndedKey|handedOffJoin|rawEscapedWait|awaitedInBody|publicationCycle|sameRecordEdgeRevival|concurrentPublicRevival|holderFailurePrecedence|rejectedInnerRollback)
+    snapshotFinished|snapshotFinishedHeld|snapshotUnfinished|snapshotUnfinishedReordered|snapshotHeldDetached|snapshotThroughBind|handedOn*|laterHold*|innerCombineHold|tokenlessJob|forwardedJoinedJob|detachedEdgeEnds|rawWorkEdge|fallbackSnapshot|leaseOwnerCreationEdge|internalRunnerEndedJoin-*|outerEndedKey|handedOffJoin|rawEscapedWait|awaitedInBody|publicationCycle|sameRecordEdgeRevival|concurrentPublicRevival|holderFailurePrecedence|rejectedInnerRollback)
       timeout 120 env LATCH_CASE="$name" "$LAKE" -d edges build run >"$log" 2>&1
       rc=$?
       finish_case
