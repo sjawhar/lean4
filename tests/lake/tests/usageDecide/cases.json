@@ -286,5 +286,58 @@
     "modules": [
       "Fix/MM.lean"
     ]
+  },
+  {
+    "name": "compile_kernel_duplicate",
+    "base": {
+      "Fix/A.lean": "theorem Fix.t : True := trivial\n",
+      "Fix/C.lean": "def Fix.c : Nat := 1\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.C\ndef Fix.n : Nat := Fix.c\n"
+    },
+    "edits": [
+      {
+        "Fix/C.lean": "def Fix.c : Nat := 1\ntheorem Fix.t : True := trivial\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.C, whose provides changed, declares a kernel constant that Fix.A declares"
+      }
+    ],
+    "mustCompile": [
+      "Fix.C",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "keep_kernel_names_differ",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.mx\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.z : Nat := 4\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
   }
 ]
