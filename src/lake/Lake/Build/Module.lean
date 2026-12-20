@@ -2664,6 +2664,14 @@ def Module.lockPublication (mod : Module) : IO IO.FS.Handle := do
     IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
   return h
 
+/--
+Runs `act` while holding the module's publication lock (`Module.lockPublication`). `act` must not compile the module
+(`Module.buildLean` takes the lock itself, from another handle, which waits for this one).
+-/
+def Module.withPublicationLock (mod : Module) (act : JobM α) : JobM α := do
+  let h ← mod.lockPublication
+  try act finally discard <| h.unlock.toBaseIO
+
 /-- The file in a compile's own directory whose `flock` the compile holds while it runs (`Module.buildLean`). -/
 def stageLockName : String := ".lock"
 
@@ -2987,8 +2995,9 @@ input hash with that log.
 def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) : JobM (Option ModuleOutputArtifacts) := do
   let kept := !(← getBuildContext).keptExclude.contains mod.name
-  mod.lookupUsageIndex presetup importArts hashes kept fun name cached log => do
-    -- The trace goes first, so that no outputs that are not the ones it describes are ever next to it
+  mod.lookupUsageIndex presetup importArts hashes kept fun name cached log => mod.withPublicationLock do
+    -- Under the publication lock, as a compile publishes. The trace goes first, so that no outputs that are not the
+    -- ones it describes are ever next to it
     removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
     mod.clearOutputHashes
@@ -3129,17 +3138,29 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     let arts := (← hashes.arts.get).toArray.map (·.1)
     unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
-  let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
-      cacheWith?
-    | lookupOrBuild (.compile "its outputs are not what its trace describes", setup)
-  mod.checkSourceUnchanged presetup
-  updateAction .replay
-  data.log.replay
-  unless (← getNoBuild) do
-    writeBuildTrace mod.traceFile depTrace (data.outputs?.getD .null) data.log
-      (some presetup.localTrace.hash)
-    removeFileIfExists (mod.traceFile.addExtension "nobuild")
-  return arts
+  -- Under the publication lock no compile publishes: the trace the decision read must still be there unchanged, so
+  -- the outputs and records it decided on are still those of one compile, until the new trace is written. A compile
+  -- takes the lock itself, so the fallback runs after it is released.
+  let kept? : Except String ModuleOutputArtifacts ← mod.withPublicationLock do
+    let unchanged := match ← readTraceFile mod.traceFile with
+      | .ok d => (toJson d).compress == (toJson data).compress
+      | _ => false
+    unless unchanged do
+      return .error "another build published its outputs while it was decided"
+    let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
+        cacheWith?
+      | return .error "its outputs are not what its trace describes"
+    mod.checkSourceUnchanged presetup
+    updateAction .replay
+    data.log.replay
+    unless (← getNoBuild) do
+      writeBuildTrace mod.traceFile depTrace (data.outputs?.getD .null) data.log
+        (some presetup.localTrace.hash)
+      removeFileIfExists (mod.traceFile.addExtension "nobuild")
+    return .ok arts
+  match kept? with
+  | .ok arts => return arts
+  | .error reason => lookupOrBuild (.compile reason, setup)
 
 /--
 Skips compiling a module whose trace is stale if usage cutoff applies to it
@@ -3362,6 +3383,8 @@ where
     let archive := hit.arts matches .ltar ..
     if (← needRecord (if archive then none else hit.remote?) (archive || hit.fromArchive)) then
       return .incomplete savedTrace none
+    -- Under the publication lock, as a compile publishes: no other build's outputs or trace mix with these
+    mod.withPublicationLock do
     match hit.arts with
     | .ltar ltar records =>
       updateAction .unpack
