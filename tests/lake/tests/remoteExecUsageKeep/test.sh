@@ -737,7 +737,9 @@ PY
 # are `module` files (`MB` publicly imports `MA` and reads `ma`), `MK` is a `module` file that `MB` reaches only through a
 # `meta` import of `MJ` over `MJ`'s private import (so `MB` loads `MK` for its IR only), and `MC`, a plain file, imports
 # `MB` (so its closure is checked row by row). An edit to `MA` that `MB` does not read keeps `MB` and `MC`, in service
-# mode and in local mode alike; an edit to `MK`'s value, which `MB` runs at elaboration, compiles `MB`.
+# mode and in local mode alike; an edit to `MK`'s value, which `MB` runs at elaboration, compiles `MB`. The unread edit
+# is a theorem: `MC`, a plain importer, loads every `module` file of its closure with its IR and pins each one's `.ir`,
+# which a new definition would change.
 make_module_chain() {
   make_pkg "$1"
   printf 'module\npublic def ma : Nat := %s\n%s' "${2:-1}" "${3:-}" > "$1/T/MA.lean"
@@ -758,16 +760,17 @@ make_module_chain() {
     test_cmd usepack_has "$W/module-local/$OUT/$m.usepack" k
   done
   # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept
-  for tree in "$W/module-service" "$W/module-local"; do make_module_chain "$tree" 1 $'public def unused : Nat := 0\n'; done
+  for tree in "$W/module-service" "$W/module-local"; do make_module_chain "$tree" 1 $'public theorem unused : True := trivial\n'; done
   remote_build module-unused "$W/module-service" -v T.MC
   test_cmd_eq T.MA run_targets module-unused
   match_text 'kept T.MB' <(remote_results module-unused)
+  no_match_text 'Built T.MC' "$W/module-unused.out"
   build_at module-local-unused "$W/module-local" -v T.MC
   no_match_text 'Built T.MB' "$W/module-local-unused.out"
   no_match_text 'Built T.MC' "$W/module-local-unused.out"
   # an edit to `MK`'s value, which `MB` loads for its IR only and runs: `MB` compiles in both modes
   for tree in "$W/module-service" "$W/module-local"; do
-    make_module_chain "$tree" 1 $'public def unused : Nat := 0\n' 2
+    make_module_chain "$tree" 1 $'public theorem unused : True := trivial\n' 2
   done
   remote_build module-ir "$W/module-service" -v T.MC
   match_text 'executed T.MB' <(remote_results module-ir)
