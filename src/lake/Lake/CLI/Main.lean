@@ -36,6 +36,7 @@ import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
+import Lake.CLI.UsageHeader
 import Init.Data.String.Modify
 
 -- # CLI
@@ -1169,6 +1170,11 @@ protected def setupFile : CliM PUnit := do
     | .error e => error s!"failed to parse header JSON: {e}"
   exit <| ← setupFile loadConfig filePath header buildConfig
 
+protected def usageHeader : CliM PUnit := do
+  let outDir ← takeArg "output directory"
+  let files ← takeArgs
+  writeUsageHeaders outDir files.toArray
+
 protected def test : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
@@ -1516,6 +1522,7 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "upload"              => lake.upload
 | "cache"               => lake.cache
 | "setup-file"          => lake.setupFile
+| "usage-header"        => lake.usageHeader
 | "test"                => lake.test
 | "check-test"          => lake.checkTest
 | "lint"                => lake.lint

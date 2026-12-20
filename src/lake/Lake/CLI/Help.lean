@@ -1211,6 +1211,20 @@ already exists, Lake will error.
 Translation is lossy. It does not preserve comments or formatting and
 non-declarative configuration will be discarded."
 
+def helpUsageHeader :=
+"Write the header records of Lean sources, for the usage cutoff's planner
+
+USAGE:
+  lake usage-header <out-dir> <file>...
+
+Reads the header of each file with Lake's own header reader, without loading
+a workspace, and writes its header record to `out-dir`, in a file named by
+the SHA-256 digest of the record's bytes. A record holds the file's path as
+given, whether it is a `module` file, and each import mention in order with
+its flags. It does not depend on the file's body. Every file is read before
+any record is written: a file that cannot be read or parsed is an error, and
+then nothing is written."
+
 public def helpScript : (cmd : String) → String
 | "list"                => helpScriptList
 | "run"                 => helpScriptRun
@@ -1257,4 +1271,5 @@ public def help : (cmd : String) → String
 | "samply"              => helpSamply
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
+| "usage-header"        => helpUsageHeader
 | _                     => usage
