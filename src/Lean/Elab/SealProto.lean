@@ -39,79 +39,92 @@ open Meta
 def toolchainRoots : List Name := [`Init, `Std, `Lean, `Lake, `LeanIR]
 
 /-- Pun primitives whose every use is a source. -/
-def punPrimitives : NameSet := NameSet.ofList [``unsafeCast, ``lcProof, ``Lean.Environment.evalConst, ``Lean.evalConst,
-  ``Lean.Meta.evalExprCore, ``Lean.Elab.Term.evalTerm, ``Lean.CompactedRegion.read,
-  ``Lean.Dynlib.Symbol.runAsInit, ``Lean.Kernel.Environment.addDeclWithoutChecking, ``Lean.withImportModules]
+def punPrimitives : NameSet := NameSet.ofList [`unsafeCast, `lcProof, `Lean.Environment.evalConst, `Lean.evalConst,
+  `Lean.Meta.evalExprCore, `Lean.Elab.Term.evalTerm, `Lean.CompactedRegion.read,
+  `Lean.Dynlib.Symbol.runAsInit, `Lean.Kernel.Environment.addDeclWithoutChecking, `Lean.withImportModules]
 
 /-- Evaluation primitives that take the result type `α` and, separately, a runtime type witness: a use is a source
 unless the witness at the call site is a literal that denotes `α` itself. Each entry: the index of `α` among the
 application's arguments, the index of the witness, and whether the witness is a type name (`true`) or a type
 expression (`false`). -/
 def checkedEvals : List (Name × Nat × Nat × Bool) :=
-  [(``Lean.evalConstCheck, 5, 6, true), (``Lean.Environment.evalConstCheck, 0, 3, true),
-   (``Lean.Meta.evalExpr', 0, 1, true), (``Lean.Meta.evalExpr, 0, 1, false)]
+  [(`Lean.evalConstCheck, 5, 6, true), (`Lean.Environment.evalConstCheck, 0, 3, true),
+   (`Lean.Meta.evalExpr', 0, 1, true), (`Lean.Meta.evalExpr, 0, 1, false)]
+
+/-- `Name.mkStr1` to `Name.mkStr8`, which an elaborated name literal uses. -/
+def mkStrN : List Name := (List.range 8).map fun i => (`Lean.Name).str s!"mkStr{i+1}"
+
+/-- The string an elaborated `String` literal term denotes. -/
+def decodeStr (a : Expr) : Option String :=
+  match a.consumeMData with
+  | .lit (.strVal s) => some s
+  | _ => none
 
 /-- The name that an elaborated `Name` literal term denotes. -/
-partial def decodeName (e : Expr) : Option Name :=
+partial def decodeName (e : Expr) : Option Name := do
   let e := e.consumeMData
-  if e.isConstOf ``Name.anonymous then some .anonymous else
+  if e.isConstOf ``Name.anonymous then return .anonymous
   let args := e.getAppArgs
-  let str? (a : Expr) : Option String := match a.consumeMData with | .lit (.strVal s) => some s | _ => none
-  match e.getAppFn with
-  | .const c _ =>
-    if (c == ``Name.str || c == ``Name.mkStr) && args.size == 2 then
-      return (← decodeName args[0]!).str (← str? args[1]!)
-    else if c.getPrefix == ``Name && (c.toString.splitOn "Name.mkStr").length == 2 && args.size ≥ 1 then
-      args.foldlM (init := Name.anonymous) fun n a => return n.str (← str? a)
-    else none
-  | _ => none
+  let .const c _ := e.getAppFn | none
+  if (c == ``Name.str || c == ``Name.mkStr) && args.size == 2 then
+    let p ← decodeName args[0]!
+    let s ← decodeStr args[1]!
+    return p.str s
+  if mkStrN.contains c && args.size ≥ 1 then
+    let mut n := Name.anonymous
+    for a in args do
+      n := n.str (← decodeStr a)
+    return n
+  none
 
 /-- The natural number that an elaborated `Nat` literal term denotes. -/
 def decodeNat (e : Expr) : Option Nat :=
   match e.consumeMData with
   | .lit (.natVal n) => some n
   | e => if e.isAppOfArity ``OfNat.ofNat 3 then
-      match e.appArg!.appFn!.appArg!.consumeMData with | .lit (.natVal n) => some n | _ => none
+      match e.appFn!.appArg!.consumeMData with | .lit (.natVal n) => some n | _ => none
     else none
 
 /-- The universe level that an elaborated `Level` term denotes (zero and successors only). -/
-partial def decodeLevel (e : Expr) : Option Level :=
+partial def decodeLevel (e : Expr) : Option Level := do
   let e := e.consumeMData
-  if e.isConstOf ``Level.zero || e.isConstOf ``levelZero then some .zero
-  else if e.isAppOfArity ``Level.succ 1 || e.isAppOfArity ``mkLevelSucc 1 then (decodeLevel e.appArg!).map .succ
-  else if e.isConstOf ``levelOne then some (.succ .zero)
-  else none
+  if e.isConstOf ``Level.zero || e.isConstOf ``levelZero then return .zero
+  if e.isConstOf ``levelOne then return .succ .zero
+  if e.isAppOfArity ``Level.succ 1 || e.isAppOfArity ``mkLevelSucc 1 then
+    return .succ (← decodeLevel e.appArg!)
+  none
 
-/-- The list that an elaborated `List` literal term denotes. -/
-partial def decodeList (f : Expr → Option α) (e : Expr) : Option (List α) :=
+/-- The list of levels that an elaborated `List Level` literal term denotes. -/
+partial def decodeLevels (e : Expr) : Option (List Level) := do
   let e := e.consumeMData
-  if e.isAppOfArity ``List.nil 1 then some []
-  else if e.isAppOfArity ``List.cons 3 then
-    return (← f e.appFn!.appArg!) :: (← decodeList f e.appArg!)
-  else none
+  if e.isAppOfArity ``List.nil 1 then return []
+  if e.isAppOfArity ``List.cons 3 then
+    let l ← decodeLevel e.appFn!.appArg!
+    let ls ← decodeLevels e.appArg!
+    return l :: ls
+  none
 
 /-- The expression that an elaborated term built from `Expr` constructors, `mkConst`, `mkApp`, `mkNatLit` and `mkSort`
 denotes, if it is such a closed literal. -/
-partial def decodeExpr (e : Expr) : Option Expr :=
+partial def decodeExpr (e : Expr) : Option Expr := do
   let e := e.consumeMData
   let args := e.getAppArgs
-  match e.getAppFn with
-  | .const c _ =>
-    if (c == ``Expr.const || c == ``mkConst) && args.size == 2 then
-      return .const (← decodeName args[0]!) (← decodeList decodeLevel args[1]!)
-    else if (c == ``Expr.app || c == ``mkApp) && args.size == 2 then
-      return .app (← decodeExpr args[0]!) (← decodeExpr args[1]!)
-    else if c == ``mkNatLit && args.size == 1 then
-      return mkNatLit (← decodeNat args[0]!)
-    else if c == ``mkRawNatLit && args.size == 1 then
-      return mkRawNatLit (← decodeNat args[0]!)
-    else if (c == ``Expr.sort || c == ``mkSort) && args.size == 1 then
-      return .sort (← decodeLevel args[0]!)
-    else if c == ``Expr.lit && args.size == 1 then
-      match args[0]!.consumeMData with
-      | e' => if e'.isAppOfArity ``Literal.natVal 1 then return .lit (.natVal (← decodeNat e'.appArg!)) else none
-    else none
-  | _ => none
+  let .const c _ := e.getAppFn | none
+  if (c == ``Expr.const || c == ``mkConst) && args.size == 2 then
+    let n ← decodeName args[0]!
+    let ls ← decodeLevels args[1]!
+    return .const n ls
+  if (c == ``Expr.app || c == ``mkApp) && args.size == 2 then
+    let f ← decodeExpr args[0]!
+    let a ← decodeExpr args[1]!
+    return .app f a
+  if c == ``mkNatLit && args.size == 1 then
+    return mkNatLit (← decodeNat args[0]!)
+  if c == ``mkRawNatLit && args.size == 1 then
+    return mkRawNatLit (← decodeNat args[0]!)
+  if (c == ``Expr.sort || c == ``mkSort) && args.size == 1 then
+    return .sort (← decodeLevel args[0]!)
+  none
 
 /-- Whether the application `args` of the checked evaluation primitive `p` ties its result type to its witness. -/
 def evalCallChecked (p : Name) (args : Array Expr) : Bool := Id.run do
@@ -128,14 +141,14 @@ def evalCallChecked (p : Name) (args : Array Expr) : Bool := Id.run do
     | some t => return t == α
     | none => return false
 
-def castFamily : NameSet := NameSet.ofList [``cast, ``Eq.mp, ``Eq.mpr, ``Eq.rec, ``Eq.ndrec, ``Eq.recOn,
-  ``Eq.casesOn, ``HEq.rec, ``HEq.ndrec, ``HEq.recOn, ``HEq.casesOn]
+def castFamily : NameSet := NameSet.ofList [`cast, `Eq.mp, `Eq.mpr, `Eq.rec, `Eq.ndrec, `Eq.recOn,
+  `Eq.casesOn, `HEq.rec, `HEq.ndrec, `HEq.recOn, `HEq.casesOn]
 
-def uncheckedAccess : NameSet := NameSet.ofList [``Array.getInternal, ``Array.set, ``Array.swap, ``Array.uget,
-  ``Array.uset, ``ByteArray.get, ``ByteArray.set, ``ByteArray.uget, ``ByteArray.uset, ``FloatArray.get,
-  ``FloatArray.set, ``FloatArray.uget, ``FloatArray.uset]
+def uncheckedAccess : NameSet := NameSet.ofList [`Array.getInternal, `Array.set, `Array.swap, `Array.uget,
+  `Array.uset, `ByteArray.get, `ByteArray.set, `ByteArray.uget, `ByteArray.uset, `FloatArray.get,
+  `FloatArray.set, `FloatArray.uget, `FloatArray.uset]
 
-def standardAxioms : NameSet := NameSet.ofList [``propext, ``Quot.sound, ``Classical.choice]
+def standardAxioms : NameSet := NameSet.ofList [`propext, `Quot.sound, `Classical.choice]
 
 def exemptNames : NameSet := NameSet.ofList [`Iris.ProofMode.SynthTacticEntrySerialized.deserialize]
 
@@ -313,7 +326,7 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
   let flaggedX := hits.any (!·.exempt)
   let mut srcs : NameMap (Array String) := {}
   for h in hits do
-    srcs := srcs.insert h.src ((srcs.findD h.src #[]).push (h.why ++ if h.exempt then " [exempt]" else ""))
+    srcs := srcs.insert h.src (((srcs.find? h.src).getD #[]).push (h.why ++ if h.exempt then " [exempt]" else ""))
   let mut out := s!"SEAL-B1 module={env.mainModule} roots={roots.size + extra.size} reached={queue.size} \
     flagged={if flagged then 1 else 0} exemptFlagged={if flaggedX then 1 else 0}"
   for (s, ws) in srcs do
