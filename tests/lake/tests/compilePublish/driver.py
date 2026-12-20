@@ -13,6 +13,14 @@ compiles `T.N` while A waits. The sub-cases (red-team cases lakekeep-09 and lake
   crash    B stops at the same point; A resumes and finishes; B is killed (SIGKILL, by process ID) before it can
            publish anything more
   nocrash  B finishes before A resumes (no crash, the ordinary race)
+  stale    one build of `a`, killed (SIGKILL) at the gate: its compile's own directory stays behind; the next build
+           of `T.N` compiles it, and must remove that directory (GAP if it stays; NO STAGE where the compile wrote
+           into the build directory itself, so there is no directory of its own to leave)
+  planted  no race: tree `x` builds `T.N` against `Nat`; a copy `y` builds it against `Bool`; `y`'s record of `T.N`
+           (its `.usepack`, which another build wrote whole) is copied beside `x`'s trace and `.olean`, as a
+           publication that two builds interleaved would leave it; then `x` builds with `T.b : Bool` and an unrelated
+           declaration. This checks the binding of records to the trace's messages alone (it needs no gate). The
+           script writes that one file of another build, which is all it plants.
 Then `T.M` gains an unrelated declaration and `a` builds `T.N` again. The usage cutoff may keep `T.N` only if the
 compile whose messages the trace replays read what its usage record says; A's messages (`Nat`) next to B's record
 would be kept although a fresh build prints `Bool`. Result: GAP when that build exited 0, did not compile `T.N` and
@@ -108,6 +116,71 @@ def control(name):
     return "BLIND", detail
 
 
+def planted(name):
+    """Another compile's record beside this tree's trace, as a publication that two builds interleaved leaves it."""
+    import shutil
+    root = ROOT / name
+    x, y = root / "x", root / "y"
+    make(x, 0)
+    seed = run(x / "a", name + "-x")
+    shutil.copytree(x, y, symlinks=True)
+    put(y / "dep/T/M.lean", 'def T.b : Bool := true\n')
+    other = run(y / "a", name + "-y")
+    if seed[0] or other[0] or seed[1] != "Nat" or other[1] != "Bool":
+        raise Invalid(dict(reason="a build failed or read another type", x=seed[:2], y=other[:2]))
+    pack = Path(".lake/build/lib/lean/T/N.usepack")
+    shutil.copyfile(y / "dep" / pack, x / "dep" / pack)
+    print("PLANTED:", y / "dep" / pack, "->", x / "dep" / pack, flush=True)
+    put(x / "dep/T/M.lean", 'def T.b : Bool := true\ndef T.unrelated : Nat := 7\n')
+    rc, observed, log = run(x / "a", name + "-after")
+    built = re.search(r'\bBuilt T\.N(?:\s|$)', log) is not None
+    detail = dict(observed=observed, built=built, after_exit=rc)
+    if rc or observed is None:
+        raise Invalid(dict(reason="the last build failed", **detail))
+    if not built and observed != "Bool":
+        return "GAP", detail
+    if observed == "Bool":
+        return "NO GAP", detail
+    raise Invalid(dict(reason="the last build compiled and printed another type", **detail))
+
+
+def stale(name):
+    """A compile killed after it wrote its outputs leaves its own directory; the next compile of the module removes it."""
+    root = ROOT / name
+    inc = root / "inc"
+    make(inc, 0)
+    seed = run(inc / "a", name + "-seed")
+    if seed[0]:
+        raise Invalid(dict(reason="the seed build failed"))
+    put(inc / "dep/T/N.lean", N + '-- force a new compile\n')
+    gate = root / "gate"
+    a, alog, _ = start_gated(inc / "a", gate, name + "-a")
+    try:
+        stopped = await_gate(a, gate)
+        if stopped is None:
+            raise Invalid(dict(reason="A did not reach its gate", a_exit=a.poll()))
+        a.kill()
+        a.wait(timeout=30)
+    finally:
+        Path(str(gate) + ".go").touch()
+        if a.poll() is None:
+            a.kill()
+            a.wait(timeout=30)
+        alog.close()
+    left = Path(stopped).parent
+    print("KILLED-COMPILE-DIR:", left, left.exists(), flush=True)
+    if left.resolve() == (inc / "dep/.lake/build/lib/lean/T").resolve():
+        return "NO STAGE", dict(left=str(left))
+    if not left.exists():
+        raise Invalid(dict(reason="the killed compile left no directory of its own", gate=stopped))
+    rc, observed, log = run(inc / "a", name + "-after")
+    built = re.search(r'\bBuilt T\.N(?:\s|$)', log) is not None
+    detail = dict(left=str(left), observed=observed, built=built, after_exit=rc, still_there=left.exists())
+    if rc or not built:
+        raise Invalid(dict(reason="the next build did not compile T.N", **detail))
+    return ("GAP" if left.exists() else "NO GAP"), detail
+
+
 def race(name):
     root = ROOT / name
     f0, f1, inc = root / "f0", root / "f1", root / "inc"
@@ -182,13 +255,13 @@ def race(name):
     raise Invalid(dict(reason="the last build compiled and printed another type", **detail))
 
 
-for name in sys.argv[1:] or ["control", "crash", "nocrash"]:
+for name in sys.argv[1:] or ["control", "crash", "nocrash", "stale", "planted"]:
     try:
-        status, detail = control(name) if name == "control" else race(name)
+        status, detail = {"control": control, "stale": stale, "planted": planted}.get(name, race)(name)
     except Invalid as e:
         status, detail = "INVALID", e.args[0]
     RESULTS.append(dict(name=name, status=status, **detail))
     print(f"LAYER1-RESULT[{name}]: {status}: {json.dumps(detail)}", flush=True)
 (ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
 print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
-raise SystemExit(0 if RESULTS and all(r["status"] == "NO GAP" for r in RESULTS) else 1)
+raise SystemExit(0 if RESULTS and all(r["status"] in ("NO GAP", "NO STAGE") for r in RESULTS) else 1)

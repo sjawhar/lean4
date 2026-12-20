@@ -8,6 +8,9 @@ SELECT is false and `T.b : Bool` when it is true. State 0 hands the compile fals
   srcroot    the library's `srcDir` moves; the compile reads `Core.Context.fileName`
   env        a variable of Lake's environment, read through `IO.getEnv`, not declared to Lake
   envdecl    the same variable, declared in `LAKE_LEAN_ENV`
+  needs      a file the library declares through `needs` (an `input_file`), read through `IO.FS.readFile`: a guard,
+             not a red case, since Lake has always traced it; it shows that the key keeps a declared input when the
+             usage cutoff decides
 Each runs in the way `plain` (usage cutoff off; only the input changes between the states) and the way `cutoff`
 (usage cutoff on; the state-1 edit also changes `T.b`, which the state-0 compile did not read), and envdecl also in the
 way `index` (the usage index: `T.N`'s outputs and trace are removed before the state-1 build, and a writable artifact
@@ -53,6 +56,7 @@ SELECT = {
     "srcroot": '(← readThe Core.Context).fileName.endsWith "new/T/N.lean"',
     "env": '(← IO.getEnv "LAKEKEEP_SELECT") == some "b"',
     "envdecl": '(← IO.getEnv "LAKEKEEP_SELECT") == some "b"',
+    "needs": '(← IO.FS.readFile "select.txt").trimAscii.copy == "b"',
 }
 
 
@@ -74,6 +78,10 @@ def write_state(p, input, way, state):
         srcdir = "new" if state else "old"
         libs = ('[[lean_lib]]\nname = "Deps"\nroots = ["T.M"]\n'
                 f'[[lean_lib]]\nname = "T"\nroots = ["T.N"]\nsrcDir = "{srcdir}"\n')
+    elif input == "needs":
+        libs = ('[[input_file]]\nname = "select"\npath = "select.txt"\ntext = true\n'
+                '[[lean_lib]]\nname = "T"\nneeds = ["select"]\n')
+        put(p / "select.txt", "b\n" if state else "a\n")
     else:
         libs = '[[lean_lib]]\nname = "T"\n'
     put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
