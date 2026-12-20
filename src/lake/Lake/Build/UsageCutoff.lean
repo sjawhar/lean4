@@ -786,15 +786,16 @@ public structure ArtsFact where
 (`UsageDecide.sealBreach?`). -/
 public structure UsageDecide.Edge where
   module : Name
-  /-- `import all`: the seal walk follows these edges. A caller that does not know an edge's flag gives `true`. -/
-  importAll : Bool
+  /-- `import all` (`some true`): the seal walk follows these edges. `none` if the caller does not know the flag, as the
+  gate's input today gives none; the walk then follows the edge too, so it fails closed, and its reason says so. -/
+  importAll : Option Bool
   /-- A module the build compiles (Lake: `findModule?`). -/
   workspace : Bool
   deriving Inhabited, BEq, Repr
 
 /-- The edge of a header import as Lake reads it. -/
 public def UsageDecide.Edge.ofModuleImport (i : ModuleImport) : UsageDecide.Edge :=
-  {module := i.module, importAll := i.importAll, workspace := i.module?.isSome}
+  {module := i.module, importAll := some i.importAll, workspace := i.module?.isSome}
 
 /-- What a module's import data gives its importers, constant for the build (`BuildContext.usageFacts`): its
 artifacts at the private level (`ModuleMetaExportInfo.allArts`), its imports that are workspace modules, the names of

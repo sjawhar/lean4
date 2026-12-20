@@ -30,7 +30,7 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
   let f : Facts Id := {
     module := `Fix.R, eligible := .ok ()
     closure := #[{name := `Fix.A, isModuleFile := false, workspace := true}]
-    directImports := #[{module := `Fix.A, importAll := false, workspace := true}]
+    directImports := #[{module := `Fix.A, importAll := some false, workspace := true}]
     binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
     usage := .ok (usageOf used)
     view := fun m => if m == `Fix.A then some impA else none

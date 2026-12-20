@@ -161,37 +161,42 @@ public def Facts.directModules (f : Facts m) : Array Name :=
 /--
 The first module, of the decided module (its header, `Facts.directImports`) and then the workspace modules of its
 closure in order (`ClosureModule.imports`), that reaches a sealed toolchain module (`Lean.sealedDataModules`) through
-`import all` alone, with that sealed module: its header `import all`s one, or `import all`s a workspace module that
-reaches one. Such a module's private part can read imported data past the seal without a record, and so can the code
-it exposes to its importers; so can code of any module of the closure, which runs inlined in the decided module's
-compile however that module reaches it. The walk reads only the edges the caller gives: a caller that does not know
-an edge's `import all` flag gives `true`. A walk deeper than the closure (an import cycle, which Lean refuses) counts as
-reaching the module it stopped at, so it fails closed.
+`import all` alone, with that sealed module and whether every edge of the path had its flag (`Edge.importAll`): its
+header `import all`s one, or `import all`s a workspace module that reaches one. Such a module's private part can read
+imported data past the seal without a record, and so can the code it exposes to its importers; so can code of any
+module of the closure, which runs inlined in the decided module's compile however that module reaches it. The walk
+reads only the edges the caller gives, and follows an edge whose flag the caller does not know as an `import all`, so
+it fails closed. A walk deeper than the closure (an import cycle, which Lean refuses) counts as reaching the module it
+stopped at.
 -/
-public def sealBreach? (f : Facts m) : Option (Name × Name) := Id.run do
+public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run do
   let headers : NameMap (Array Edge) :=
     f.closure.foldl (init := ({} : NameMap (Array Edge)).insert f.module f.directImports) fun hs cm =>
       if cm.workspace then hs.insert cm.name cm.imports else hs
-  -- the sealed module that `x` reaches through `import all` alone, memoized in `memo`; `fuel` bounds the depth
-  let rec unsealedBy (fuel : Nat) (memo : NameMap (Option Name)) (x : Name) : Option Name × NameMap (Option Name) :=
+  -- the sealed module that `x` reaches through `import all` alone, and whether every edge of the path had its flag,
+  -- memoized in `memo`; `fuel` bounds the depth
+  let rec unsealedBy (fuel : Nat) (memo : NameMap (Option (Name × Bool))) (x : Name) :
+      Option (Name × Bool) × NameMap (Option (Name × Bool)) :=
     match fuel with
-    | 0 => (some x, memo)
+    | 0 => (some (x, true), memo)
     | fuel + 1 =>
       match memo.find? x with
       | some r => (r, memo)
       | none =>
         let (r, memo) := ((headers.find? x).getD #[]).foldl (init := (none, memo)) fun (r, memo) e =>
-          if r.isSome || !e.importAll then (r, memo)
-          else if Lean.sealedDataModules.contains e.module then (some e.module, memo)
-          else if e.workspace then unsealedBy fuel memo e.module
+          if r.isSome || e.importAll == some false then (r, memo)
+          else if Lean.sealedDataModules.contains e.module then (some (e.module, e.importAll.isSome), memo)
+          else if e.workspace then
+            let (r, memo) := unsealedBy fuel memo e.module
+            (r.map fun (s, known) => (s, known && e.importAll.isSome), memo)
           else (none, memo)
         (r, memo.insert x r)
   let fuel := f.closure.size + 2
-  let mut memo : NameMap (Option Name) := {}
+  let mut memo : NameMap (Option (Name × Bool)) := {}
   for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
     let (r, memo') := unsealedBy fuel memo x
     memo := memo'
-    if let some s := r then return some (x, s)
+    if let some (s, known) := r then return some (x, s, known)
   return none
 
 /-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
@@ -419,9 +424,10 @@ record (`rowView`).
 -/
 public def decide (f : Facts m) : m Decision := do
   if let .error (site, why) := f.eligible then return .compile site why
-  if let some (mm, s) := sealBreach? f then
+  if let some (mm, s, known) := sealBreach? f then
     return .compile {rule := "seal-breach", module? := mm} <|
-      s!"{mm}, of its closure, can read imported data past the seal ({mm} reaches {s} through `import all`)"
+      s!"{mm}, of its closure, can read imported data past the seal ({mm} reaches {s} through " ++
+        (if known then "`import all`)" else "an import whose `import all` flag is unknown)")
   if let .error (site, why) ← f.binding then return .compile site why
   if let .error (site, why) ← f.modsys then return .compile site why
   if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
@@ -750,13 +756,15 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
 
 /-- How the eager run reads (`Module.eagerFacts`, `LAKE_USAGE_DECIDE_EAGER`). -/
 inductive EagerMode where
-  /-- As the files and headers say (any value of the variable but the controls'). -/
+  /-- As the files and headers say (any value of the variable but the others'). -/
   | plain
   /-- The control `perturb`: the binding hashes the `.olean`'s bytes with the last byte changed. -/
   | perturb
   /-- The control `drop-import-all`: every edge's `import all` flag is dropped, the shape of
   `parity.py --drop-import-all`; a module that reaches a sealed module through `import all` then refuses elsewhere. -/
   | dropImportAll
+  /-- `buck`: the gate's input as it is today, edges with module names only and every `import all` flag unknown. -/
+  | buck
   deriving BEq
 
 /--
@@ -768,8 +776,8 @@ bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and 
 `.usage` names; a module-system file's kernel constants are read from its `.olean` parts. The toolchain modules'
 kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
 order from the build's module graph; the edges come from each module's header (`Module.input`). The shortcut
-`closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The two controls of
-the eager run (`EagerMode`) damage one input, and the decision must then differ from the lazy one's.
+`closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The controls of the
+eager run and the gate's input today (`EagerMode`) change one input.
 -/
 def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (files : UsageFiles) (mode : EagerMode) : JobM (UsageDecide.Facts Id) := do
@@ -810,7 +818,10 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   -- the edges of each header, with every `import all` flag dropped for the control `dropImportAll`
   let edge (i : ModuleImport) : UsageDecide.Edge :=
     let e := UsageDecide.Edge.ofModuleImport i
-    if mode == .dropImportAll then {e with importAll := false} else e
+    match mode with
+    | .dropImportAll => {e with importAll := some false}
+    | .buck => {e with importAll := none}
+    | _ => e
   let store ← getBuildStoreSnapshot
   let mut closure := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
@@ -893,6 +904,7 @@ def decideEager? : BaseIO (Option EagerMode) := do
   | none | some "" => return none
   | some "perturb" => return some .perturb
   | some "drop-import-all" => return some .dropImportAll
+  | some "buck" => return some .buck
   | some _ => return some .plain
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
