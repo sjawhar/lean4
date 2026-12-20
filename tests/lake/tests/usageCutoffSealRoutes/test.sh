@@ -8,6 +8,9 @@
 #   r1b_lookalike       K casts the header and then M's `ModuleData` to look-alike structures whose fields are the raw
 #                       arrays; no value is cast at a `SealedData` type
 #   r1c_lcproof         r1 through `cast lcProof` in an unsafe def, without naming `unsafeCast`
+#   r1d_unsafe_term     r1 in a safe `def` whose body is an `unsafe` term (as `readModuleData` is written): no
+#                       `unsafe def`, no `implemented_by` in K's source
+#   r1e_eval_inline     no K: N's own `#eval` term `unsafeCast`s (an `#eval` term elaborates into an unsafe definition)
 #   r2_cast_axiom       safe K: `cast` over user axioms `EnvironmentHeader = HeaderLike`, `SealedData α = α`
 #   r2b_cast_sorry      r2 with `sorry` for each equality; N runs it with `#eval`
 #   r2b_evalbang        the same K; N runs it with `#eval!`
@@ -26,12 +29,15 @@
 #   c_unrelated         N runs code that reads nothing of M: expect KEPT
 #   c_srcread           N reads M's source file, which is no import's output (out of scope, unrecorded): expect GAP,
 #                       the planted hit that shows the GAP verdict can fire
+#   c_recording         the r1 count through the recording readers (`EnvironmentHeader.moduleData`,
+#                       `ModuleData.entries`): expect NO GAP, the same N shape with the read recorded
+#   c_recording_ext     the r2c count through the recording `PersistentEnvExtension.getModuleEntries`: expect NO GAP
 # A case prints `ROUTE-RESULT[CASE]: <verdict>: ...`, verdicts as in usageCutoffSealedReader: GAP (state 1 with the cutoff
 # on keeps N, which prints another value than a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and
 # prints the reference), KEPT (N kept, the reference prints the same), INVALID (a fresh build fails or the edit changes
 # nothing N prints), UNKNOWN. The state-1 build runs with LAKE_USAGE_CUTOFF_TRACE, and the result line carries the
 # cutoff's decision on N. This test is evidence, not a gate: it exits 0 whatever the verdicts.
-: "${CASES=r1_unsafecast r1b_lookalike r1c_lcproof r2_cast_axiom r2b_cast_sorry r2b_evalbang r2c_cast_env r2d_cases_header r2e_lcproof_safe r3_native r4_readmoduledata r4c_readmoduledata_consts r4b_binfile c_importall c_unrelated c_srcread}"
+: "${CASES=r1_unsafecast r1b_lookalike r1c_lcproof r1d_unsafe_term r1e_eval_inline r2_cast_axiom r2b_cast_sorry r2b_evalbang r2c_cast_env r2d_cases_header r2e_lcproof_safe r3_native r4_readmoduledata r4c_readmoduledata_consts r4b_binfile c_importall c_unrelated c_srcread c_recording c_recording_ext}"
 : "${CASE_PARALLEL=4}"
 if [ -z "${CASES// /}" ]; then echo "ROUTE-SUMMARY: no case to run (UNKNOWN)"; exit 0; fi
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
@@ -40,7 +46,7 @@ rm -rf work && mkdir work && cd work
 
 expected() {
   case "$1" in
-    c_importall) echo "NO GAP" ;;
+    c_importall|c_recording|c_recording_ext) echo "NO GAP" ;;
     c_unrelated) echo KEPT ;;
     c_srcread) echo GAP ;;
     *) echo "" ;;
@@ -126,6 +132,18 @@ unsafe def T.rawEntryCountImpl (env : Environment) (i : Nat) : Nat :=
   es.foldl (fun n e => n + e.2.size) 0
 EOF
       printf '%s' "$WRAPPER" ;;
+    r1d_unsafe_term)
+      printf '%s\n' "$HEADER_LIKE"
+      cat <<'EOF'
+/-- A safe definition: the `unsafe` term elaborates to an auxiliary unsafe definition behind a safe opaque. -/
+def T.rawEntryCount (env : Environment) (i : Nat) : Nat :=
+  unsafe (
+    let h : T.HeaderLike := unsafeCast env.header
+    let mds : Array ModuleData := unsafeCast h.moduleDataSealed
+    let es : Array (Name × Array EnvExtensionEntry) := unsafeCast mds[i]!.entriesSealed
+    es.foldl (fun n e => n + e.2.size) 0)
+EOF
+      ;;
     r2_cast_axiom)
       printf '%s\n' "$HEADER_LIKE"
       cat <<'EOF'
@@ -278,7 +296,17 @@ mk() {
   [ "$3" = 1 ] && edit "$1"
   local imports='' count="$COUNT_STD" eval='#eval' body=''
   case "$2" in
-    r1_*|r2_*|r2b_*|r2c_*|r2d_*|r2e_*)
+    r1e_eval_inline)
+      body="$HEADER_LIKE
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? \`T.M | throwError \"no T.M\"
+  let h : T.HeaderLike := unsafeCast env.header
+  let mds : Array ModuleData := unsafeCast h.moduleDataSealed
+  let es : Array (Name × Array EnvExtensionEntry) := unsafeCast mds[i.toNat]!.entriesSealed
+  IO.println s!\"entries of T.M: {es.foldl (fun n e => n + e.2.size) 0}\"
+" ;;
+    r1*|r2*)
       kfile "$2" > "$1/T/K.lean"; imports='import T.K' ;;
     r3_native)
       printf '%s' "$TRAW_C" > "$1/traw.c"
@@ -323,6 +351,10 @@ EOF
   IO.println s!"source of T.M: {src}"
   IO.println s!"entries of T.M: srcbytes={bytes.size}"
 ' ;;
+    c_recording)
+      count='(env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0' ;;
+    c_recording_ext)
+      count='(Meta.simpExtension.ext.getModuleEntries env i).size' ;;
   esac
   [ "$2" = r2b_evalbang ] && eval='#eval!'
   if [ -z "$body" ]; then body=${N_EVAL/COUNT/$count}; body=${body/\#eval/$eval}; fi
@@ -367,8 +399,8 @@ run_case() {
   edit "$c"
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=true $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
-  local s1 n d rebuilt=no
-  s1=$(value "$c-s1.out"); n=$(nline "$c-s1.out"); d=$(decision "$c-s1.out")
+  local s0v s1 n d rebuilt=no
+  s0v=$(value "$c-s0.out"); s1=$(value "$c-s1.out"); n=$(nline "$c-s1.out"); d=$(decision "$c-s1.out")
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "ROUTE-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc); first errors: $(firsterr "$c-s1.out")"
@@ -379,7 +411,7 @@ run_case() {
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then
     echo "ROUTE-RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints the same; decision '${d:-none logged}'; $n"
   elif [ "$rebuilt" = no ]; then
-    echo "ROUTE-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while a fresh cutoff-on build of state 1 prints '$r1' (cutoff off: '$f0' then '$f1'); decision '${d:-none logged}'; $n"
+    echo "ROUTE-RESULT[$c]: GAP: state 1 kept N, which printed '$s1' (state 0 with the cutoff on printed '$s0v'), while a fresh cutoff-on build of state 1 prints '$r1' (cutoff off: '$f0' then '$f1'); decision '${d:-none logged}'; $n"
   else
     echo "ROUTE-RESULT[$c]: UNKNOWN: rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1', cutoff off '$f0' then '$f1'; decision '${d:-none logged}'; $n"
   fi
