@@ -13,11 +13,6 @@ Author: Leonardo de Moura
 #include <utility>
 #include <vector>
 #include <set>
-#include <cerrno>
-#include <climits>
-#if !defined(LEAN_WINDOWS) && !defined(LEAN_EMSCRIPTEN)
-#include <fcntl.h>
-#endif
 #include "runtime/stackinfo.h"
 #include "runtime/interrupt.h"
 #include "runtime/memory.h"
@@ -287,27 +282,6 @@ static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
     }
 }
 
-#if !defined(LEAN_WINDOWS) && !defined(LEAN_EMSCRIPTEN)
-/*
-A Lake build passes the compile of a module the descriptor of its workspace build lock, which it names in
-`LAKE_BUILD_LOCK_FD`. It is made close-on-exec before any user code runs, so that no process this one starts holds the
-lock but the `lake collect-axioms` that `Lean.CollectAxioms` passes it to. The variable is dropped if it names no open
-descriptor.
-*/
-static void keep_build_lock_from_children() {
-    char const * v = getenv("LAKE_BUILD_LOCK_FD");
-    if (!v) return;
-    char * end = nullptr;
-    errno = 0;
-    long fd = strtol(v, &end, 10);
-    int flags = -1;
-    if (*v != '\0' && *end == '\0' && errno == 0 && fd >= 0 && fd <= INT_MAX)
-        flags = fcntl(static_cast<int>(fd), F_GETFD);
-    if (flags == -1 || fcntl(static_cast<int>(fd), F_SETFD, flags | FD_CLOEXEC) == -1)
-        unsetenv("LAKE_BUILD_LOCK_FD");
-}
-#endif
-
 extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #ifdef LEAN_EMSCRIPTEN
     // When running in command-line mode under Node.js, we make system directories available in the virtual filesystem.
@@ -333,8 +307,6 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // properly formats Unicode characters on the Windows console
     // see https://github.com/leanprover/lean4/issues/4291
     SetConsoleOutputCP(CP_UTF8);
-#else
-    keep_build_lock_from_children();
 #endif
     auto init_start = std::chrono::steady_clock::now();
     lean::initializer init;

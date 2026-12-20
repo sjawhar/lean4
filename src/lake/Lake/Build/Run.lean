@@ -20,7 +20,6 @@ import Lake.Config.PushQueue
 import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
-import Init.Data.String.Search
 
 /-! # Build Runner
 
@@ -627,43 +626,17 @@ def finalizeBuild
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
 other's outputs mid-build). The lock is released when `act` finishes, or by the OS when the
-process dies. On Unix-like systems, its descriptor is close-on-exec, and Lake passes it to the processes that write the
-artifacts of a module (`buildLockPass`): its compile and the bridge of the build service. So if Lake is killed, the lock
-is held until they exit too: the compiler of a killed Lake cannot write into the workspace while another Lake builds
-it. No other process gets it. `lean` and `leanir` make it close-on-exec when they start, so a process that a compile
-starts (a solver, a process a command of the source starts) holds no lock, also if it outlives the compile. The bridge,
-the command `LAKE_REMOTE_EXEC` names, is a program outside this repository, and Lake requires of it the same: that it
-keeps the descriptor until it exits and passes it to no process it starts. theorem-labs/agent-infra's
-`build-remote bridge` meets this at 448faffeff: it marks every descriptor it inherited close-on-exec before it starts
-the daemon (`build-service/build-remote/internal/bridge/bridge.go`, `startDaemon`, `fds.CloseOnExecAll`), and the
-daemon closes every descriptor it inherits (`build-service/build-remote/cmd/build-remote/lake.go`, `cmdDaemon`,
-`fds.CloseInherited`). A lock belongs to the open file, which inherited descriptors share, so this process releases it
-by closing its descriptor, never by unlocking it: the lock lasts until the last process that got it has exited too.
-(Windows releases the lock with the process.)
-
-With `inherited := true`, `act` runs under the lock that this process inherited, if `buildLockFdVar` names an open
-descriptor of this workspace's lock file (`IO.FS.Handle.lockInherited`): the lock an ancestor holds, such as the build
-whose compile runs `lake collect-axioms`, which that build waits for. The lock is then held through that descriptor
-for as long as this process runs, whether or not the ancestor still runs, and the descriptor is made close-on-exec so
-that no process this one starts holds it. Otherwise the lock is taken as without `inherited`. On Windows, where no
-descriptor can be borrowed, a process told of an inherited lock fails.
-
+process dies. On Unix-like systems, the processes spawned while it is held inherit it (`spawnProc`,
+which registers it as `buildLockHandle`), so if Lake is killed, the lock is held until they exit
+too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
+A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not inherit it. (Windows releases the lock with the process.)
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
-and each promotion to the build service; `lock := false` disables it for this call.
+and each promotion to the build service.
 -/
-public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true) (inherited := false) : IO α := do
-  if !lock || (← isBuildLockDisabled) then
+public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
+  if (← isBuildLockDisabled) then
     return ← act
   let lockFile := ws.root.lakeDir / "build.lock"
-  if inherited then
-    if let some fd := (← IO.getEnv buildLockFdVar).bind (·.toNat?) then
-      if fd < UInt32.size then
-        let locked ← try IO.FS.Handle.lockInherited fd.toUInt32 lockFile catch e =>
-          throw <| IO.userError s!"cannot hold the build lock '{lockFile}' that this process inherited \
-            ({buildLockFdVar}={fd}): {e}"
-        if locked then
-          IO.FS.Handle.setFdInheritable fd.toUInt32 false
-          return ← act
   let h? ← try
     IO.FS.createDirAll ws.root.lakeDir
     pure (some (← IO.FS.Handle.mk lockFile .append))
@@ -675,9 +648,11 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) (lock := true)
     IO.eprintln s!"waiting for another Lake process building this workspace to finish \
       (lock: {lockFile})"
     h.lock
+  h.setInheritable true
   buildLockHandle.set (some h)
-  -- `h`, close-on-exec as every handle, is closed when this reference, its last, is dropped
-  try act finally buildLockHandle.set none
+  try act finally
+    buildLockHandle.set none
+    h.unlock
 
 /--
 Run a build function in the Workspace's context using the provided configuration.
@@ -727,13 +702,10 @@ public def Workspace.checkNoBuild
   writeStamps
   return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
 
-/--
-Run a build function in the Workspace's context and await the result. With `buildLock := false` the build does not take
-the workspace's build lock (`withBuildLock`), for a caller that holds it already, such as `lake collect-axioms`.
--/
+/-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
-  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {}) (buildLock := true)
-: IO α := ws.withBuildLock (lock := buildLock) do
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: IO α := ws.withBuildLock do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?

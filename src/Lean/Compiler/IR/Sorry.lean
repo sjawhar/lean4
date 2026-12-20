@@ -36,9 +36,7 @@ where
       found g
     else match (← findDecl f) with
       | some (.fdecl (info := { sorryDep? := some g, .. }) ..) => found g
-      | _ =>
-        if let some g := findRecordedSorryDep? (← getEnv) f then
-          found g
+      | _ => return ()
 
 partial def visitFnBody (b : FnBody) : ExceptT Name M Unit := do
   match b with

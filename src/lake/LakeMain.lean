@@ -9,8 +9,6 @@ prelude
 public import Init.System.IO
 import Lake.DSL -- shake: keep (registers builtins)
 import Lake.CLI.Main
-import Lake.Util.Proc
 
 public def main (args : List String) : IO UInt32 := do
-  Lake.sealInheritedBuildLock
   Lake.cli args (oneShot := true)
