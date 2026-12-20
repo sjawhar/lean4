@@ -521,7 +521,7 @@ def runFrontend
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
         (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
     -- seal-hardening measurement (LINUX-2693, design B′1): a log-only report, after the usage writer's snapshot
-    try SealProto.report env catch e => IO.println s!"SEAL-B1-ERROR module={mainModuleName} {e}"
+    try SealProto.report env oleanFileName? catch e => IO.println s!"SEAL-B1-ERROR module={mainModuleName} {e}"
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

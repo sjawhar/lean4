@@ -11,6 +11,9 @@ import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExportAttr
 import Lean.Util.CollectAxioms
 import Lean.Util.UsedByChecks
+import Lean.Util.Path
+import all Lean.Environment
+import all Lean.Util.ModuleUsage
 import Std.Data.HashSet
 
 /-!
@@ -18,8 +21,8 @@ A measurement prototype of design B′1 of the seal hardening (LINUX-2693): it d
 one report on standard output per compile that writes a usage record. It asks whether any declaration the compile can
 run may reinterpret memory, as /work/split/seal-hardening.md §4 states the rule:
 
-- the runnable roots are the module's own code-bearing declarations, the declarations of discarded environments
-  (`#eval`'s `_eval`), every imported workspace `[init]` declaration and every recorded used name that bears code;
+- the runnable roots are the declarations of discarded environments (`#eval`'s `_eval`), every imported workspace
+  `[init]` declaration and every recorded used name that bears code; a declaration the module only defines is not run;
 - from them it walks the workspace declarations their code reaches (kernel values, the `implemented_by` target, the
   init function), never a theorem, and stops at toolchain declarations;
 - a reached workspace declaration is a source when its code references a pun primitive, it has `@[export]`, its
@@ -28,6 +31,14 @@ run may reinterpret memory, as /work/split/seal-hardening.md §4 states the rule
 
 `exempt` sources are those of the prototype's stand-in exemption set (Iris's `deserialize`, `Qq.Commands`,
 `MachCSL.BlockTac`); the second verdict ignores them.
+
+The stored-value route (the architect's rule 4 (c)): a value read from an imported extension's entries was built by
+code that ran in that module's compile, which this compile's walk never reaches. So each compile writes its own
+verdict next to its `.olean` (`<olean>.sealb1`: `1` when a non-exempt source other than `addDeclWithoutChecking` was
+reached, or when a module whose entries it read carries `1`), and reads the markers of the workspace modules whose
+entries it read: by declaration, by module, and through whole-state, scoped and instance reads (each module whose
+recorded entry digests (`ImportReadDigests`) name that extension, scope or class). A missing marker is `unknown`.
+`addDeclWithoutChecking` is left out of the marker because the runtime form of rule 5 decides it by destination.
 -/
 
 public section
@@ -281,9 +292,10 @@ structure Hit where
   why : String
   exempt : Bool
 
-/-- The report line of the current compile. -/
+/-- The report lines of the current compile, and whether a non-exempt source other than an unchecked addition was
+reached (the basis of the compile's marker). -/
 def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Expr × Expr)) :
-    StateT St MetaM String := do
+    StateT St MetaM (String × Bool) := do
   let mut parent : NameMap Name := {}
   let mut visited : NameSet := {}
   let mut queue : Array Name := #[]
@@ -350,14 +362,44 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     out := out ++ s!"\nSEAL-B1-EVAL module={env.mainModule} site={w} siteModule={modOf env w} primitive={p}"
   for (w, u) in unsafeSites do
     out := out ++ s!"\nSEAL-B1-UNSAFE module={env.mainModule} site={w} siteModule={modOf env w} const={u}"
-  return out
+  -- the marker's basis: a non-exempt source other than an unchecked addition, which rule 5 decides by destination
+  let own := hits.any fun h => !h.exempt && !h.why.startsWith "uses Lean.Kernel.Environment.addDeclWithoutChecking"
+  return (out, own)
 
-/-- Prints the prototype's report for the compile that elaborated `env`. -/
-def report (env : Environment) : IO Unit := do
+/-- The workspace modules whose imported entries the compile read, from its recorded reads (`decls`, `modules`,
+`states`, `scopes`, `instances`): by declaration and by module directly, and through whole-state, scoped and instance
+reads each module whose recorded entry digests (`ImportReadDigests`) name that extension, scope or class. -/
+def entryModules (env : Environment) (decls mods : Array (Name × Name)) (states : Array Name)
+    (scopes : Array (Name × Name)) (insts : Array Name) : NameSet := Id.run do
+  let mut out : NameSet := {}
+  for (_, n) in decls do
+    if let some i := env.getModuleIdxFor? n then out := out.insert env.header.moduleNames[i.toNat]!
+  for (_, m) in mods do out := out.insert m
+  unless states.isEmpty && scopes.isEmpty && insts.isEmpty do
+    for i in [0:env.header.moduleNames.size] do
+      let m := env.header.moduleNames[i]!
+      if toolchainRoots.contains m.getRoot || out.contains m then continue
+      let some d := (ModuleUsage.extDigestsExt.getModuleEntriesRaw env i)[0]? | continue
+      if states.any (fun e => d.extMods.any (·.1 == e)) ||
+          scopes.any (fun (e, ns) => d.extScopes.any fun (e', ns', _) => e' == e && ns' == ns) ||
+          insts.any (fun c => d.extInsts.any (·.1 == c)) then
+        out := out.insert m
+  return out.filter fun m => !toolchainRoots.contains m.getRoot
+
+/-- Prints the prototype's report for the compile that elaborated `env`, and writes its marker next to `olean?`. -/
+def report (env : Environment) (olean? : Option System.FilePath := none) : IO Unit := do
+  -- the compile's recorded reads of imported entries, taken before this report reads anything
+  let rDecls ← usageReadDecls
+  let rMods ← usageReadModules
+  let rStates ← usageReadStates
+  let rScopes ← usageReadScopes
+  let rInsts ← usageReadInstances
   let used ← usedNames
   let decls ← recordedDeclConsts
+  -- the declarations the compile runs (the architect's rule 4 (b)): each declaration of a discarded environment
+  -- (`#eval`'s `_eval`), each imported workspace initializer, and each code-bearing name it used (the interpreter's
+  -- resolutions: evalConst targets, attribute-registered handlers). A declaration the module only defines is not run.
   let mut roots : Array Name := #[]
-  roots := env.checked.get.constants.foldStage2 (fun acc n ci => if bearsCode ci then acc.push n else acc) roots
   let mut extra : Array (Name × Expr × Expr) := #[]
   for (n, d) in decls do
     if env.contains n then continue
@@ -370,8 +412,25 @@ def report (env : Environment) : IO Unit := do
   for n in used do
     if let some ci := env.find? n then
       if bearsCode ci && !isToolchain env n then roots := roots.push n
-  let act : MetaM String := (analyze env roots extra).run' {}
-  let out ← act.run' {} |>.toIO' { fileName := "<seal-b1>", fileMap := default, maxHeartbeats := 0 } { env }
+  let act : MetaM (String × Bool) := (analyze env roots extra).run' {}
+  let (out, own) ← act.run' {} |>.toIO' { fileName := "<seal-b1>", fileMap := default, maxHeartbeats := 0 } { env }
   IO.println out
+  let entries := entryModules env rDecls rMods rStates rScopes rInsts
+  let mut stored : Array Name := #[]
+  let mut unknown : Array Name := #[]
+  for m in entries do
+    let marker ← try pure (some ((← findOLean m).withExtension "sealb1")) catch _ => pure none
+    match marker with
+    | none => unknown := unknown.push m
+    | some f =>
+      match ← (IO.FS.readFile f).toBaseIO with
+      | .ok s => if s.trimAscii.toString == "1" then stored := stored.push m
+      | .error _ => unknown := unknown.push m
+  let composed := own || !stored.isEmpty
+  IO.println s!"SEAL-B1-STORED module={env.mainModule} own={if own then 1 else 0} \
+    composed={if composed then 1 else 0} entries={entries.size} stored={",".intercalate (stored.toList.map toString)} \
+    unknown={",".intercalate (unknown.toList.map toString)}"
+  if let some o := olean? then
+    IO.FS.writeFile (o.withExtension "sealb1") (if composed then "1" else "0")
 
 end Lean.Elab.SealProto
