@@ -67,6 +67,9 @@ public structure ModuleImport extends Import where
 /-- A module's source file path plus its parsed header. -/
 public structure ModuleInput where
   path : FilePath
+  /-- The private file of a split module (see `Lean.SplitModule`), if any. -/
+  privatePath? : Option FilePath := none
+  /-- Covers the private file as well, if any. -/
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
@@ -83,7 +86,12 @@ builtin_facet imports : Module => Array Module
 /-- Dynamic information computed about a module before building. -/
 public structure ModulePreSetup where
   trace : BuildTrace
-  irSigTrace : BuildTrace
+  /-- The transitive import trace of the module's imports for importers of the module. -/
+  importTransTrace : BuildTrace
+  /-- Whether an import that the module re-exports leads to postponed code (`ModuleImportInfo`). -/
+  exportsPostponedCode : Bool := false
+  /-- Whether the module's imports reach postponed code without its IR (`ModuleImportInfo`). -/
+  postponedImport : Bool := false
   /--
   The trace of every input of the module except its imports: the library's extra dependencies
   (`needs`, `extraDepTargets`), the shared libraries it loads, the platform, the toolchain, the
@@ -96,6 +104,8 @@ public structure ModulePreSetup where
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
   srcFile : FilePath
+  /-- The private file of a split module (see `Lean.SplitModule`), if any. -/
+  privateSrcFile? : Option FilePath := none
   isModule : Bool
   directImports : Array ModuleImport
   directImportArts : NameMap ImportArtifacts

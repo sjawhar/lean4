@@ -80,6 +80,17 @@ private abbrev findAtSorted? (decls : Array Decl) (declName : Name) : Option Dec
   let tmpDecl := Decl.extern declName #[] default default
   decls.binSearch tmpDecl declLt
 
+/--
+Whether this module postponed the code generation of a declaration to `leanir`
+(`compiler.postponeCompile`); the compiler sets it. Such a module writes no `.ir`, so it keeps the IR it
+generated during elaboration in its private `.olean` part, which `leanir` emits as it is
+(`LCNF.elabCodegenExt`).
+-/
+builtin_initialize postponedCodegenExt : EnvExtension Bool ←
+  registerEnvExtension (pure false) (asyncMode := .sync)
+    -- set also while compiling in a realization context (an equation lemma's splitter, say)
+    (replay? := some fun _ newState _ s => s || newState)
+
 builtin_initialize declMapExt : SimplePersistentEnvExtension Decl DeclMap ←
   registerSimplePersistentEnvExtension {
     addImportedFn := fun _ => {}
@@ -89,9 +100,10 @@ builtin_initialize declMapExt : SimplePersistentEnvExtension Decl DeclMap ←
     exportEntriesFnEx? := some fun env s entries =>
       let decls := entries.foldl (init := #[]) fun decls decl => decls.push decl
       let entries := sortDecls decls
-      -- Do not save all IR even in .olean.private as it will be in .ir anyway
-      .uniform <| if env.header.isModule then
-        entries.filterMap fun d => do
+      -- Do not save all IR even in .olean.private as it will be in .ir anyway, except where the module
+      -- postponed code generation (`postponedCodegenExt`)
+      if env.header.isModule then
+        let pub := entries.filterMap fun d => do
           if isDeclMeta env d.name then
             return d
           guard <| Compiler.LCNF.isDeclPublic env d.name
@@ -108,7 +120,11 @@ builtin_initialize declMapExt : SimplePersistentEnvExtension Decl DeclMap ←
             else
               return .extern f xs ty { entries := [.opaque] }
           | d => some d
-      else entries
+        if postponedCodegenExt.getState env then
+          { exported := pub, server := pub, «private» := entries }
+        else
+          .uniform pub
+      else .uniform entries
     -- Written to on codegen environment branch but accessed from other elaboration branches when
     -- calling into the interpreter. We cannot use `async` as the IR declarations added may not
     -- share a name prefix with the top-level Lean declaration being compiled, e.g. from
@@ -138,6 +154,10 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
   #[(declMapExt.name, irEntries),
     (Lean.regularInitAttr.ext.name, initDecls),
     (modPkgExt.name, modPkg)]
+
+@[export lean_ir_file_ext_names]
+private def irFileExtNames (_ : Unit) : Array Name :=
+  #[declMapExt.name, Lean.regularInitAttr.ext.name, modPkgExt.name]
 
 def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
   Compiler.LCNF.findExtEntry? env declMapExt declName findAtSorted? (·.2.find?)

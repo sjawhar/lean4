@@ -16,6 +16,7 @@ public import Lean.Elab.PreDefinition.TerminationHint
 public import Lean.Elab.DeclarationRange
 public import Lean.Elab.WhereFinally
 public import Lean.Elab.InfoTree.InlayHints
+import Lean.OriginalConstKind
 public meta import Lean.Parser.Term
 
 
@@ -1099,7 +1100,15 @@ private def applyAttributesCore
       match getAttributeImpl env attr.name with
       | .error errMsg => throwError errMsg
       | .ok attrImpl  =>
-        let runAttr := attrImpl.add declName attr.stx attr.kind
+        let runAttr := do
+          -- Importers read a split module's public declarations from the public file's `.olean`
+          -- only, so the private file may not change what they see of one
+          if attr.kind != .local && SplitModule.isInPrivateFile env && !isPrivateName declName then
+            throwError "attribute `[{attr.name}]` on the public declaration `{declName}` \
+              in the private file of a split module: importers, which see the module's public \
+              declarations as its public file declares them, would not see it; add the attribute \
+              in the public file"
+          attrImpl.add declName attr.stx attr.kind
         let runAttr := do
           -- not truly an elaborator, but a sensible target for go-to-definition
           let elaborator := attrImpl.ref

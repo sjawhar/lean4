@@ -14,11 +14,15 @@ public section
 namespace Lean.Elab.Term
 open Meta
 
-unsafe def evalTerm (α) (type : Expr) (value : Syntax) (safety := DefinitionSafety.safe) : TermElabM α := withoutModifyingEnv do
-  let v ← elabTermEnsuringType value type
-  synthesizeSyntheticMVarsNoPostponing
-  let v ← instantiateMVars v
-  if (← logUnassignedUsingErrorInfos (← getMVars v)) then throwAbortTerm
-  evalExpr α type v safety
+unsafe def evalTerm (α) (type : Expr) (value : Syntax) (safety := DefinitionSafety.safe) : TermElabM α := do
+  let r ← withoutModifyingEnv do
+    let v ← elabTermEnsuringType value type
+    synthesizeSyntheticMVarsNoPostponing
+    let v ← instantiateMVars v
+    if (← logUnassignedUsingErrorInfos (← getMVars v)) then throwAbortTerm
+    evalExpr α type v safety
+  -- `withoutModifyingEnv` dropped the postponed declarations that the evaluation compiled for good
+  retainPostponedCompilation
+  return r
 
 end Lean.Elab.Term

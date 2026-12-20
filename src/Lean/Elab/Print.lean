@@ -291,8 +291,13 @@ private def printIdSig (id : Syntax) : CommandElabM Unit := do
     printIdSig id
 
 private def printAxiomsOf (constName : Name) : CommandElabM Unit := do
-  let axioms ← collectAxioms constName
-  if axioms.isEmpty then
+  let { axioms, unresolved } ← collectAxiomsCore constName
+  -- A partial list would read as the complete one, so only the unknown is reported
+  if !unresolved.isEmpty then
+    logInfo m!"'{constName}' depends on imported declarations whose bodies are not loaded, so its \
+      axioms are unknown here; `import all` their modules to load them: \
+      {unresolved.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
+  else if axioms.isEmpty then
     logInfo m!"'{constName}' does not depend on any axioms"
   else
     logInfo m!"'{constName}' depends on axioms: {axioms.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"

@@ -84,6 +84,15 @@ public structure ModuleImportInfo where
   irSigTrace : BuildTrace
   /-- Transitive import trace for a `leanir` run over an importer of the module. -/
   irSigTransTrace : BuildTrace
+  /--
+  Whether the module, with the module system enabled, reaches code whose generation is postponed
+  without that code's IR: through a plain import (`ModuleExportInfo.postponedCode`) or through the
+  imports of a module it imports with `import all` (`ModuleExportInfo.importAllPostponedCode`). The
+  module must then postpone its own code generation (`compiler.postponeCompile`).
+  -/
+  postponedImport : Bool := false
+  /-- Whether an import that the module re-exports (`public import`) has `postponedCode`. -/
+  exportsPostponedCode : Bool := false
   deriving Inhabited
 
 /-- **For internal use only.** Information about the imports of this module. -/
@@ -99,6 +108,23 @@ public structure ModuleExportInfo where
   artsTrace : BuildTrace
   /-- Transitive import trace for an `import` of the module with the module system enabled. -/
   transTrace : BuildTrace
+  /--
+  Whether the module postpones its code generation to `leanir` (`compiler.postponeCompile`): its
+  `.olean` is complete after its elaboration, and its IR comes from `leanir` later.
+  -/
+  postponesCompile : Bool := false
+  /--
+  Whether a plain importer of the module reaches code whose generation is postponed: the module's
+  own (`postponesCompile`), or that of a module it re-exports. Such an importer elaborates against
+  `.olean`s without the code generation data of that code.
+  -/
+  postponedCode : Bool := false
+  /--
+  Whether an `import all` of the module reaches code whose generation is postponed without its IR.
+  `import all` loads the module's IR, but of the modules that it imports only what the module's own
+  elaboration loads (`ModuleImportInfo.postponedImport` of the module).
+  -/
+  importAllPostponedCode : Bool := false
   deriving Inhabited
 
 /-- Information useful to importers of a module. Includes IR. -/

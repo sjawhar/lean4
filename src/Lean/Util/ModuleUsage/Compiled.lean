@@ -18,6 +18,7 @@ import Lean.Compiler.NeverExtractAttr
 import Lean.Compiler.InitAttr
 import Lean.Compiler.Specialize
 import Lean.Compiler.MetaAttr
+import Lean.Compiler.LCNF.Main
 public import Lean.ReducibilityAttrs
 public import Lean.Meta.Instances
 import Lean.Class
@@ -308,6 +309,8 @@ structure LocalCompiled where
   ir : Std.HashMap Name (Array IR.Decl) := {}
   /-- The instance entries the module exports (global and scoped, oldest first), by declaration. -/
   insts : NameMap (Array (ScopedEnvExtension.Entry Meta.InstanceEntry)) := {}
+  /-- The declarations whose code generation the module postponed to `leanir` (`compiler.postponeCompile`). -/
+  postponed : NameSet := {}
 
 def LocalCompiled.ofEnv (env : Environment) : LocalCompiled :=
   -- `getDecls` lists the module's IR declarations newest first; every entry is kept, in that order.
@@ -316,7 +319,9 @@ def LocalCompiled.ofEnv (env : Environment) : LocalCompiled :=
       match e with
       | .global a | .scoped _ a => match a.globalName? with
         | some n => m.alter n fun o => some ((o.getD #[]).push e)
-        | none => m }
+        | none => m
+    postponed := (LCNF.postponedCompileDeclsExt.getEntries env).foldl (init := {}) fun s e =>
+      e.declNames.foldl (·.insert ·) s }
 
 def binderInfoEnc (e : Enc) : BinderInfo → Enc
   | .default => e.u8 0 | .implicit => e.u8 1 | .strictImplicit => e.u8 2 | .instImplicit => e.u8 3
@@ -365,7 +370,8 @@ arguments of that type are specialized (class status with out-params, `@[nospeci
 its meta mark, and every table the elaborator keeps for it that the compiler's paths read: structure info,
 matcher info, the matcher-like tag, `noConfusion` info, the auxiliary-recursor and sparse-`casesOn` tags (which
 make toLCNF turn a call into `cases`), projection-function info (which makes it inline the body), auxiliary
-parent-projection info, the structural recursion argument and the original constant kind. Instance and reducibility
+parent-projection info, the structural recursion argument, the original constant kind, and whether its code
+generation is postponed to `leanir` (which an importer's compile reads, `postponedCodeReason?`). Instance and reducibility
 attributes can be local, scoped or erased, so the module's end state can differ from what importers see: those are
 read from what the module exports, the instance entries the module exports for `x` and `x`'s entry in the
 reducibility core extension (local and scoped reducibility live in `reducibilityExtraExt`, whose exported entries
@@ -402,6 +408,9 @@ def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CE
       s.nat numParams |>.bool fromClass)
     |>.opt (getStructuralRecArgPosOfEnv? env x) CEnc.nat
     |>.opt (getOriginalConstKind? env x) (fun s k => { s with e := constantKindEnc s.e k })
+    -- only for a postponed declaration, so that the others keep the digests they had before this field
+    -- (`flushTys`, which follows, starts with 0 or 1)
+    |> fun s => if lc.postponed.contains x then s.u8 2 else s
 
 def trivialEnc (e : Enc) (i : LCNF.TrivialStructureInfo) : Enc :=
   let ⟨ctorName, numParams, fieldIdx⟩ := i
@@ -480,6 +489,6 @@ def digestedOwnTables : List Name := [
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt,
   `Lean.Compiler.LCNF.monoTypeExt,
   mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.ctorLayoutExt,
-  mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt]
+  mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt, `Lean.Compiler.LCNF.postponedCompileDeclsExt]
 
 end Lean.ModuleUsage

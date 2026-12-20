@@ -101,16 +101,27 @@ private def addAndCompileExprForEval (declName : Name) (value : Expr) (allowSorr
         Compiler.compiler.checkMeta.set opts false
       else
         Compiler.compiler.relaxedMetaCheck.set opts true) do
+  -- The compile of the action, which runs asynchronously, resumes the postponed declarations it
+  -- uses, which `withoutModifyingEnv` around it drops again; recorded here, they are compiled for
+  -- good after it (`retainPostponedCompilation`), also those of the action's formatting (`Repr`)
+  let consts := (← instantiateMVars value).getUsedConstants
+  modifyThe Core.State fun s => { s with retainPostponed := consts.foldl (·.insert ·) s.retainPostponed }
   withOptions (Compiler.compiler.postponeCompile.set · false) do
     Term.elabMutualDef #[] { header := "" } #[defView]
   assert! (← getEnv).contains declName
   unless allowSorry do
-    let axioms ← collectAxioms declName
+    let { axioms, unresolved } ← collectAxiomsCore declName
     if axioms.contains ``sorryAx then
       throwError "\
         Aborting evaluation since the expression depends on the 'sorry' axiom, \
         which can lead to runtime instability and crashes.\n\n\
         To attempt to evaluate anyway despite the risks, use the '#eval!' command."
+    unless unresolved.isEmpty do
+      throwError "\
+        Aborting evaluation since the expression depends on {unresolved.toList}, \
+        imported declarations whose bodies are not loaded here, so it is unknown whether they \
+        depend on the 'sorry' axiom.\n\n\
+        Use `import all` for their modules, or '#eval!' to evaluate anyway despite the risks."
   return declName
 
 /--
@@ -229,7 +240,7 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
     try
       -- Generate an action without executing it. We use `withoutModifyingEnv` to ensure
       -- we don't pollute the environment with auxiliary declarations.
-      let act : EvalAction ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
+      let (act, retained) ← withoutModifyingEnv <| runTermElabM fun _ => do Term.withDeclName (mkPrivateName (← getEnv) declName) do
         withSaveInfoContext do -- save the environment post-elaboration (for matchers, let rec, etc.)
           let e ← elabTermForEval term expectedType?
           -- If there is an elaboration error, don't evaluate!
@@ -240,10 +251,15 @@ unsafe def elabEvalCoreUnsafe (bang : Bool) (tk term : Syntax) (expectedType? : 
             throwError m!"Cannot evaluate, contains free variable{fvarIds.size.plural} {fvarMsg}"
           -- We want `#eval` to work even in the core library, so if `ofFormat` isn't available,
           -- we fall back on a `Format`-based approach.
-          if (← getEnv).contains ``Lean.MessageData.ofFormat then
+          let act ← if (← getEnv).contains ``Lean.MessageData.ofFormat then
             mkAct id (mkMessageData ·) e
           else
             mkAct Lean.MessageData.ofFormat (mkFormat ·) e
+          -- `Core.State` does not outlive `runTermElabM`
+          return (act, (← getThe Core.State).retainPostponed)
+      -- `withoutModifyingEnv` dropped the postponed declarations the compile of the action resumed:
+      -- compiled here, they stay compiled for the next evaluation
+      liftCoreM <| resumePostponedCompilation retained.toArray
       let res ← act.eval
       return Sum.inr (res, act.printVal)
     catch ex =>

@@ -1406,6 +1406,29 @@ not block.
 def containsOnBranch (env : Environment) (n : Name) : Bool :=
   (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
 
+private def _root_.Lean.AsyncConsts.erase (aconsts : AsyncConsts) (declName : Name) : AsyncConsts :=
+  if aconsts.map.contains declName then
+    aconsts.revList.foldr (init := default) fun c acc =>
+      if c.constInfo.name == declName then acc else acc.add c
+  else
+    aconsts
+
+/--
+Removes the local constant `declName` from the current environment branch and from the kernel
+environment, so that it can be added again. This replaces the placeholder axiom of a declaration in
+the public file of a split module by its implementation from the private file; the caller must make
+sure the implementation has the same signature.
+-/
+def eraseLocalConst (env : Environment) (declName : Name) : Environment :=
+  let env := env.modifyCheckedAsync fun kenv =>
+    { kenv with constants := kenv.constants.erase declName }
+  { env with
+    base.public := { env.base.public with
+      constants := env.base.public.constants.erase declName }
+    asyncConstsMap := env.asyncConstsMap.map (·.erase declName)
+    localRealizationCtxMap := env.localRealizationCtxMap.erase declName
+    constAddedGens := env.constAddedGens.erase declName }
+
 /--
 Returns whether `realizeConst forConst` callbacks can access `c` in the private scope, i.e. whether
 `c` is part of the realization environment of `forConst`. Returns `false` if realizations for
@@ -2418,6 +2441,20 @@ set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_ir_export_entries"]
 private opaque exportIREntries (env : Environment) : Array (Name × Array EnvExtensionEntry)
 
+/-- The names of the extensions whose entries `exportIREntries` writes: those every `.ir` holds. -/
+@[extern "lean_ir_file_ext_names"]
+opaque irFileExtNames : Unit → Array Name
+
+/--
+The names of the compiler's extensions, whose entries `leanir` writes completely into the `.ir`
+(private level) and `.ir.sig` (exported level) of a module whose code it generates, and which an
+importer that loads those files takes from them instead of from the `.olean`
+(`ImportedModule.compilerData?`). The list and the reason for each extension are where it is
+implemented, in `Lean.Compiler.LCNF`.
+-/
+@[extern "lean_ir_compiler_ext_names"]
+opaque irCompilerExtNames : Unit → Array Name
+
 private def mkIRData (env : Environment) : ModuleData :=
   -- TODO: should we use a more specific/efficient data format for IR?
   { env.header with
@@ -2428,19 +2465,61 @@ private def mkIRData (env : Environment) : ModuleData :=
     extraConstNames := getIRExtraConstNames env .private (includeDecls := true)
   }
 
-def writeModule (env : Environment) (fname : System.FilePath) (writeIR := true) : IO Unit := do
+/-- Which file of a split module (see `Lean.SplitModule`) was elaborated. -/
+inductive SplitModulePart where
+  /--
+  The public file `M.lean`, which produces only the `.olean` part. It lists the imports of the
+  private file as well, which are not loaded but needed by importers at levels above `.exported`.
+  -/
+  | «public» (privateImports : Array Import)
+  /--
+  The private file `M.private.lean`, which produces all other parts. They can only be loaded together
+  with an `.olean` part from the same elaboration, so the `.olean` part produced from the public file
+  must be byte-identical to the one we would have written from `publicEnv`, the environment at the end
+  of the public file.
+  -/
+  | «private» (publicEnv : Environment)
+
+def writeModule (env : Environment) (fname : System.FilePath) (writeIR := true)
+    (splitPart? : Option SplitModulePart := none) : IO Unit := do
   if env.header.isModule then
     let extEntries ← computeExtEntries env
-    let mkPart (level : OLeanLevel) :=
-      return (level.adjustFileName fname, (← mkModuleData env level extEntries))
+    let mkPart (level : OLeanLevel) (fname := level.adjustFileName fname) :=
+      return (fname, (← mkModuleData env level extEntries))
     -- Importers take the extra constants of a `module` from its IR parts; one that lacks them
     -- builds the prefix tree from the part's `extraConstNames` (see `ImportedModule.irData?`). A
     -- stored tree would lie between a part's constant tree and its root object, which every import
     -- reads, and so cost a page fault per imported module.
-    saveModuleDataParts env.mainModule (extraTries := false) #[
-      (← mkPart .exported),
-      (← mkPart .server),
-      (← mkPart .private)]
+    if let some (.public privateImports) := splitPart? then
+      -- Must match the imports of the private file's elaboration; see `Lean.Language.Lean.process`
+      let imports := env.header.imports ++ privateImports.filter (!env.header.imports.contains ·)
+      let (fname, data) ← mkPart .exported
+      saveModuleDataParts env.mainModule (extraTries := false) #[(fname, { data with imports })]
+      return
+    if let some (.private publicEnv) := splitPart? then
+      -- Write to temporary files first so that mismatching parts never end up next to the `.olean`
+      let tmp (level : OLeanLevel) := (level.adjustFileName fname).addExtension "fromPrivate"
+      let exported ← mkModuleData publicEnv .exported (← computeExtEntries publicEnv)
+      saveModuleDataParts env.mainModule (extraTries := false) #[
+        (tmp .exported, exported),
+        (← mkPart .server (tmp .server)),
+        (← mkPart .private (tmp .private))]
+      let new ← IO.FS.readBinFile (tmp .exported)
+      let old ← try IO.FS.readBinFile fname catch e =>
+        throw <| .userError s!"failed to read '{fname}' produced from the public file of split \
+          module '{env.mainModule}': {e}"
+      if old != new then
+        throw <| .userError s!"the public file of split module '{env.mainModule}' elaborates \
+          differently when followed by its private file, likely because of the private file's \
+          imports; the `.olean` produced from the public file differs from '{tmp .exported}'"
+      IO.FS.removeFile (tmp .exported)
+      for level in [OLeanLevel.server, .private] do
+        IO.FS.rename (tmp level) (level.adjustFileName fname)
+    else
+      saveModuleDataParts env.mainModule (extraTries := false) #[
+        (← mkPart .exported),
+        (← mkPart .server),
+        (← mkPart .private)]
     if writeIR then
       let irData := mkIRData env
       -- Make sure to change the module name so we derive a different base address
@@ -2568,14 +2647,76 @@ private structure ImportedModule extends EffectiveImport where
   irParts   : Array (ModuleData × CompactedRegion)
   /-- If true, IR is loaded transitively. -/
   needsIRTrans : Bool
+  /--
+  If true, a `meta import` reaches the module, so its IR phases are `.comptime` unless it is also
+  reached otherwise. Equal to `needsIRTrans` in `lean`; `leanir` (`loadIRSig`) loads no transitive IR
+  but still needs the phases.
+  -/
+  isMetaTrans : Bool := false
+
+/--
+The data of the `.ir` of a module as an importer sees it, which is what the module unsplit gives it at
+its import level. Under `import all`, all of it: `leanir` writes the module's private-level compiler
+data into it, as unsplit `lean` writes that data into the `.olean.private`. Otherwise only the entries
+an unsplit `.ir` holds (IR, initializers, package; `irFileExtNames`), plus, where the module's
+`.olean` data is loaded, its other compiler data at the exported level from the `.ir.sig` that `leanir`
+wrote, as unsplit `lean` writes that data into the `.olean`. Without the `.olean` data (an import that
+only `meta` imports reach), the three entries alone, as an unsplit importer sees.
+-/
+private def ImportedModule.irFileView? (self : ImportedModule) : Option ModuleData :=
+  self.irParts.back?.map fun (ir, _) =>
+    if self.importAll then ir else
+    let names := irFileExtNames ()
+    -- a `.ir.sig` that `leanir` wrote; `lean` writes a placeholder (see `writeModule`)
+    let exported := match self.irParts[0]? with
+      | some (sig, _) =>
+        if self.hasData && self.irParts.size > 1 && sig.isModule then
+          sig.entries.filter (!names.contains ·.1)
+        else #[]
+      | none => #[]
+    { ir with entries := ir.entries.filter (names.contains ·.1) ++ exported }
+
+/--
+The compiler data of a module whose code `leanir` generated, from the files it wrote, for an importer
+that loads them: the `.ir` under `import all` (private level), else the `.ir.sig` (exported level).
+`lean` writes the `.olean` of such a module before `leanir` runs, and the `.olean` of a split module's
+exported level is that of its public file alone, so it lacks the compiler data of the code that
+`leanir` and the private file's elaboration generate; unsplit `lean` writes that data into the
+`.olean`. `none` where `lean` generated the module's code (its `.ir.sig` is a placeholder; see
+`writeModule`) or the file is not loaded. `leanir` loads a plain import's `.ir.sig` alone.
+-/
+private def ImportedModule.compilerData? (self : ImportedModule) : Option ModuleData := do
+  let (sig, _) ← self.irParts[0]?
+  guard sig.isModule
+  if self.importAll then
+    guard (self.irParts.size > 1)
+    self.irParts.back?.map (·.1)
+  else some sig
+
+/--
+`data`, an `.olean` part of the module, with the private declarations that the `.ir.sig` `leanir` wrote
+holds (`ImportState.privateConstsMissingFromExported`), where an importer that does not `import all`
+the module loads it (`compilerData?`): it sees them as it sees those of an unsplit module, whose
+exported `.olean` holds its private declarations.
+-/
+private def ImportedModule.withIRSigConsts (self : ImportedModule) (data : ModuleData) : ModuleData :=
+  if self.importAll then data else
+  match self.compilerData? with
+  | some sig =>
+    let extra := sig.constants.filter fun c => (data.constTrie.find? c.name).isNone
+    if extra.isEmpty then data else
+    let constNames := data.constNames ++ extra.map (·.name)
+    let constants := data.constants ++ extra
+    { data with constNames, constants, constTrie := .ofArrays constNames constants }
+  | none => data
 
 /-- The main module data that will eventually be used to construct the publicly accessible constants. -/
 private def ImportedModule.publicModule? (self : ImportedModule) : Option ModuleData := do
   if self.hasData then
-    self.parts[0]?.map (·.1)
+    self.parts[0]?.map (self.withIRSigConsts ·.1)
   else
     -- (should not have any constants)
-    self.irParts.back?.map (·.1)
+    self.irFileView?
 
 private def ImportedModule.getData? (self : ImportedModule) (level : OLeanLevel) : Option ModuleData := do
   -- Without the module system, we only have the exported level.
@@ -2585,9 +2726,16 @@ private def ImportedModule.getData? (self : ImportedModule) (level : OLeanLevel)
 /-- The main module data that will eventually be used to construct the kernel environment. -/
 private def ImportedModule.mainModule? (self : ImportedModule) : Option ModuleData :=
   if self.hasData then
-    self.getData? (if self.importAll then .private else .exported)
+    (self.getData? (if self.importAll then .private else .exported)).map fun data =>
+      let data := self.withIRSigConsts data
+      match self.compilerData? with
+      | some ir =>
+        let names := irCompilerExtNames ()
+        { data with entries :=
+            data.entries.filter (!names.contains ·.1) ++ ir.entries.filter (names.contains ·.1) }
+      | none => data
   else
-    self.irParts.back?.map (·.1)
+    self.irFileView?
 
 /-- The module data that should be used for server purposes. -/
 private def ImportedModule.serverData? (self : ImportedModule) (level : OLeanLevel) :
@@ -2597,20 +2745,30 @@ private def ImportedModule.serverData? (self : ImportedModule) (level : OLeanLev
   self.getData? (if self.importAll then .private else if level ≥ .server then level else .exported)
 
 /--
+The `.olean` data of a module as `irData?` uses it in place of IR. The `.olean` parts of a `module`
+carry no prefix tree over their extra constants (see `writeModule`).
+-/
+private def ImportedModule.oleanIRData? (self : ImportedModule) : Option ModuleData :=
+  self.mainModule?.map fun data =>
+    if data.isModule then { data with extraConstTrie := .ofNames data.extraConstNames } else data
+
+/--
 The module data that should be used for accessing IR for interpretation (lean) or compilation
-(leanir; loadIRSig = true). -/
+(leanir; loadIRSig = true): the `.ir` as `irFileView?` gives it, except that `leanir` reads a module
+that it does not `import all` by its `.ir.sig`. -/
 private def ImportedModule.irData? (self : ImportedModule) (loadIRSig : Bool := false) : Option ModuleData :=
   if self.irParts.isEmpty || !self.mainModule?.any (·.isModule) then
-    -- the `.olean` parts of a `module` carry no prefix tree over their extra constants (see
-    -- `writeModule`)
-    self.mainModule?.map fun data =>
-      if data.isModule then { data with extraConstTrie := .ofNames data.extraConstNames } else data
+    self.oleanIRData?
   else
-    -- leanir: for `import all` modules, use `.ir`; otherwise prefer `.ir.sig`
     if !loadIRSig || self.importAll then
-      self.irParts.back?.map (·.1)
+      self.irFileView?
     else
-      self.irParts[0]?.map (·.1)
+      match self.irParts[0]? with
+      -- A module whose code was generated during its elaboration has only a placeholder `.ir.sig`
+      -- (see `writeModule`); its signatures and the compiler's extra constants are in its
+      -- `.olean`, as for an importer that generates its code during elaboration.
+      | some (sig, _) => if sig.isModule then some sig else self.oleanIRData?
+      | none => self.oleanIRData?
 
 structure ImportState where
   private moduleNameMap : Std.HashMap Name ImportedModule := {}
@@ -2646,6 +2804,9 @@ def readModuleDataPartsOfFile (mFile : System.FilePath) : IO (Array (ModuleData 
   -- Opportunistically load all available parts.
   -- Necessary because the import level may be upgraded a later import.
   let sFile := OLeanLevel.server.adjustFileName mFile
+  -- The other parts of a split module may not have been produced yet.
+  unless (← sFile.pathExists) do
+    return #[main]
   let server ← unsafe CompactedRegion.read (α := ModuleData) sFile #[main.2]
   let pFile := OLeanLevel.private.adjustFileName mFile
   let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
@@ -2679,6 +2840,7 @@ partial def importModulesCore
     (loadIRSig : Bool := false) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
+    (isMetaTrans := false)
   if globalLevel < .private then
     for i in imports do
       if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
@@ -2741,7 +2903,7 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at 
 the module map.
 -/
 where
-  go (imports : Array Import) (importAll isExported needsData needsIRTrans : Bool) := do
+  go (imports : Array Import) (importAll isExported needsData needsIRTrans isMetaTrans : Bool) := do
     for i in imports do
       -- `B > none`?
       let needsData := needsData && (i.isExported || importAll)
@@ -2752,6 +2914,10 @@ where
       -- `leanir` (`loadIRSig`) only needs `.ir.sig` of direct imports, not transitive `.ir`
       -- through `meta` imports, so ignore the `meta` modifier under `loadIRSig`.
       let needsIRTrans := needsIRTrans || (!loadIRSig && needsData && i.isMeta)
+      -- The phases of the IR follow the `meta` modifier in `leanir` as well, so that, as in `lean`, a
+      -- module reached only through `meta` imports is not one the module's runtime code uses
+      -- (`usesModuleFrom`)
+      let isMetaTrans := isMetaTrans || (needsData && i.isMeta)
       -- `loadIRSig` only loads `.ir.sig` for modules whose `.olean` is also loaded
       -- (i.e., `needsData`), preserving the invariant that IR is never present without its olean.
       let needsIR := needsIRTrans || importAll || globalLevel > .exported || (loadIRSig && needsData)
@@ -2760,12 +2926,12 @@ where
 
       let irPhases :=
         if importAll then .all
-        else if needsIRTrans then .comptime  -- `globalLevel` should *not* be considered here
+        else if isMetaTrans then .comptime  -- `globalLevel` should *not* be considered here
         else .runtime
 
       let goRec mod := do
         if let some mod := mod.mainModule? then
-          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
+          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) (isMetaTrans := isMetaTrans) mod.imports
 
       if let some mod := (← get).moduleNameMap[i.module]? then
         -- when module is already imported, bump flags
@@ -2773,14 +2939,15 @@ where
         let isExported := isExported || mod.isExported
         let needsData := needsData || mod.hasData
         let needsIRTrans := needsIRTrans || mod.needsIRTrans
+        let isMetaTrans := isMetaTrans || mod.isMetaTrans
         let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
         let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
         let irParts ← if needsIR && mod.irParts.isEmpty then loadIR i else pure mod.irParts
-        if importAll != mod.importAll || isExported != mod.isExported ||
-            needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
+        if importAll != mod.importAll || isExported != mod.isExported || needsIRTrans != mod.needsIRTrans ||
+            isMetaTrans != mod.isMetaTrans || needsData != mod.hasData || irPhases != mod.irPhases then
           modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-            importAll, isExported, irPhases, parts, irParts, hasData := needsData, needsIRTrans }}
+            importAll, isExported, irPhases, parts, irParts, hasData := needsData, needsIRTrans, isMetaTrans }}
           -- bump entire closure
           goRec mod
         continue
@@ -2788,7 +2955,7 @@ where
       -- newly discovered module
       let parts ← if needsData then loadData i else pure #[]
       let irParts ← if needsIR then loadIR i else pure #[]
-      let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
+      let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, isMetaTrans, hasData := needsData }
       goRec mod
       modify fun s => { s with
         moduleNameMap := s.moduleNameMap.insert i.module mod
@@ -2960,6 +3127,29 @@ private def checkImportConflicts (s : ImportState) (imports : Array Import)
     if let some (i, _, name, i₀) := first? then
       let generator? := irData.findIdx? fun data => (data.extraConstTrie.find? name).isSome
       throwAlreadyImported s (generator?.elim i₀ (min i₀)) i name
+
+/--
+The private declarations of a module's private level `priv` that its exported `.olean` part `pub`
+lacks: none for a module that `lean` elaborated in one run, which exports its private declarations
+too (`addDeclCore`); those of the private file of a split module, whose exported `.olean` is that of
+its public file.
+-/
+private def privateConstsMissing (pub priv : ModuleData) : Array ConstantInfo :=
+  priv.constants.filter fun c => isPrivateName c.name && (pub.constTrie.find? c.name).isNone
+
+/--
+The private declarations of the imported module `modName` that its exported `.olean` lacks, where its
+private level is loaded (`privateConstsMissing`). `leanir` writes them into the module's `.ir.sig`,
+so that importers that load it see them as they see those of an unsplit module
+(`ImportedModule.withIRSigConsts`).
+-/
+def ImportState.privateConstsMissingFromExported (s : ImportState) (modName : Name) :
+    Array ConstantInfo := Id.run do
+  let some mod := s.moduleNameMap[modName]? | return #[]
+  unless mod.parts.size > 1 do return #[]
+  let some (pub, _) := mod.parts[0]? | return #[]
+  let some (priv, _) := mod.parts.back? | return #[]
+  return privateConstsMissing pub priv
 
 /--
 Constructs environment from `importModulesCore` results.

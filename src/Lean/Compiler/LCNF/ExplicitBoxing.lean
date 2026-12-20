@@ -115,6 +115,16 @@ structure State where
 
 abbrev BoxM := ReaderT Ctx StateRefT State CompilerM
 
+/--
+The impure signature of `f`, which code being boxed calls. A callee without one (a definition added
+without generating code for it, as with `addDecl`) fails the compile, which a `noncomputable section`
+turns into a noncomputable declaration.
+-/
+def getSignatureOf (f : Name) : BoxM (Signature .impure) := do
+  let some sig ← getImpureSignature? f
+    | throwError "cannot generate code that uses `{.ofConstName f}`: it has no generated code"
+  return sig
+
 @[inline]
 def getResultType : BoxM Expr := return (← read).currDeclResultType
 
@@ -298,7 +308,7 @@ where
   tryCorrectLetDeclType (currentType : Expr) (value : LetValue .impure) : BoxM Expr := do
     match value with
     | .fap f .. =>
-      let some sig ← getImpureSignature? f | unreachable!
+      let sig ← getSignatureOf f
       return sig.type
     | .pap .. => return object
     | .uproj .. => return usize
@@ -333,12 +343,12 @@ where
         let decl ← decl.updateValue (decl.value.updateArgs! args)
         return code.updateLet! decl k
     | .fap f args =>
-      let some sig ← getImpureSignature? f | unreachable!
+      let sig ← getSignatureOf f
       castArgsIfNeeded args sig.params fun args => do
         let decl ← decl.updateValue (decl.value.updateArgs! args)
         castResultIfNeeded code decl sig.type k
     | .pap f args =>
-      let some sig ← getImpureSignature? f | unreachable!
+      let sig ← getSignatureOf f
       let f := if ← requiresBoxedVersion sig then mkBoxedName f else f
       boxArgsIfNeeded args fun args => do
         let decl ← decl.updateValue (decl.value.updatePap! f args)

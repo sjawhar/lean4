@@ -634,7 +634,8 @@ row_L33() (
 )
 
 # L34: under `compiler.postponeCompile`, Rx.P compiles, but its `irArts` fails (its `leanir` setup file is a
-# directory): Rx.Q, which imports it, is not built, and its import failed
+# directory): Rx.Q, which imports it plainly, elaborates against its `.olean`, complete after its elaboration, but its
+# own code generation, which needs the IR of Rx.P, does not run
 row_L34() (
   enter L34; log_to L34
   printf 'name = "rx"\n\n[[lean_lib]]\nname = "Rx"\n\n[lean_lib.leanOptions]\ncompiler.postponeCompile = true\n' \
@@ -644,7 +645,8 @@ row_L34() (
     > Rx/Q.lean
   mkdir -p .lake/build/ir/Rx/P.irsetup.json
   LAKE_REMOTE_EXEC=grpc://fake:1 test_status_out 1 'P.irsetup.json' build Rx.Q
-  lines L34 --modules Rx.P,Rx.Q --expect 'Rx.P:result=executed|cached,exitCode=0' --expect "Rx.Q:$IMPORT_FAILED"
+  test_exp ! -e .lake/build/ir/Rx/Q.c
+  lines L34 --modules Rx.P,Rx.Q --expect 'Rx.P|Rx.Q:result=executed|cached,exitCode=0'
 )
 
 # L35: a module whose name has a `..` component, `Dot.«..».B` (its source is `Dot/../B.lean`), has names in the input

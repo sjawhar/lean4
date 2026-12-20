@@ -195,11 +195,25 @@ def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async 
   let start ← ClockReading.now
   let mdata ← path.metadata
   let (hash, header) ← mod.fetchSourceInfo mdata start
-  let trace := {caption := path.toString, mtime := mdata.modified, hash}
+  let mut trace := {caption := path.toString, mtime := mdata.modified, hash}
+  let mut header := header
+  -- A split module is elaborated from both files; its imports are those of both.
+  let privatePath := privateFileOfPublicFile path
+  let privatePath? ← if ← privatePath.pathExists then pure (some privatePath) else pure none
+  if let some privatePath := privatePath? then
+    let privateMData ← privatePath.metadata
+    let privateContents ← IO.FS.readFile privatePath
+    let privateTrace : BuildTrace :=
+      {caption := privatePath.toString, mtime := privateMData.modified,
+        hash := .ofText privateContents}
+    trace := trace.mix privateTrace
+    let privateHeader ← Lean.parseImports' privateContents privatePath.toString
+    header := {header with
+      imports := header.imports ++ privateHeader.imports.filter (!header.imports.contains ·)}
   setTrace trace
   let imports ← header.imports.mapM fun imp => do
     return ⟨imp, (← findModule? imp.module)⟩
-  return {path, header, imports, trace}
+  return {path, privatePath?, header, imports, trace}
 
 /-- The `ModuleFacetConfig` for the builtin `inputFacet`. -/
 public def Module.inputFacetConfig : ModuleFacetConfig inputFacet :=
@@ -420,16 +434,29 @@ structure TransImportEntry where
 
 partial def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
+  (earlyImports := false)
 : FetchM (NameMap ImportArtifacts) := do
   let snap ← getBuildStoreSnapshot
-  let q ← directImports.foldrM (init := #[]) fun imp q => do
-    let some mod := imp.module? | return q
+  let (q, publicVisited) ← directImports.foldrM (init := (#[], ({} : NameSet)))
+      fun imp (q, publicVisited) => do
+    let some mod := imp.module? | return (q, publicVisited)
     let input ← (← fetchFrom snap mod.input).await
     let importAll := strictOr nonModule imp.importAll
-    return enqueue importAll imp.isMeta input q
-  walk snap directArts {} {} q
+    -- A plain import of a module whose code generation is postponed enters `directArts` with its
+    -- `.olean` only (`ModuleImportInfo.addPublicImport`); another route to it must still widen that
+    -- entry.
+    let publicOnly := input.header.isModule &&
+      (directArts.find? mod.name).any (·.oleanServer?.isNone)
+    let publicVisited := if publicOnly then publicVisited.insert mod.name else publicVisited
+    return (enqueue importAll imp.isMeta input q, publicVisited)
+  walk snap directArts {} {} publicVisited q
 where
-  walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
+  /-
+  `publicVisited`: modules whose entry holds only the `.olean` of a module whose code generation is
+  postponed (see `earlyImports`), which a newly-required dimension must widen.
+  -/
+  walk (snap : BuildStore) s (allVisited metaVisited publicVisited : NameSet)
+      (q : Array TransImportEntry) := do
     if h : 0 < q.size then
       let {mod, importAll, needsMeta} := q.back
       let q := q.pop
@@ -448,18 +475,29 @@ where
       -- Re-process an existing entry only to widen a module-system entry (`.server` present) with a
       -- newly-required dimension. Otherwise, leave it untouched (nothing new, or a non-module entry).
       if let some arts := existing? then
-        unless arts.oleanServer?.isSome && (doAll || doMeta) do
-          return ← walk snap s allVisited metaVisited q
+        unless (arts.oleanServer?.isSome || publicVisited.contains mod.name) && (doAll || doMeta) do
+          return ← walk snap s allVisited metaVisited publicVisited q
       let allVisited := if importAll then allVisited.insert mod.name else allVisited
       let metaVisited := if needsMeta then metaVisited.insert mod.name else metaVisited
       -- Widest level seen so far, never below an existing entry's (no demotion).
       let wantAll := allVisited.contains mod.name || existing?.any (·.oleanPrivate?.isSome)
-      let info ← (← mod.fetchExportInfo snap).await
-      let s := s.insert mod.name (if wantAll then info.allArts else info.arts)
       let input ← (← fetchFrom snap mod.input).await
+      -- A plain import of a module whose code generation is postponed only needs its `.olean`, which
+      -- is complete after its elaboration (for a split module, after its public file).
+      let early? ← if earlyImports && !nonModule && !wantAll && !metaVisited.contains mod.name then
+        let info ← (← fetchFrom snap mod.exportInfo).await
+        pure (if info.postponesCompile then some info else none)
+      else
+        pure none
+      let (s, publicVisited) ← if let some info := early? then
+        pure (s.insert mod.name info.arts, publicVisited.insert mod.name)
+      else
+        let info ← (← mod.fetchExportInfo snap).await
+        pure (s.insert mod.name (if wantAll then info.allArts else info.arts),
+          publicVisited.erase mod.name)
       -- `import all`/`meta import` are transitive. Propagate both flags to children.
       let q := enqueue importAll needsMeta input q
-      walk snap s allVisited metaVisited q
+      walk snap s allVisited metaVisited publicVisited q
     else
       return s
   enqueue importAll needsMeta input q :=
@@ -561,20 +599,33 @@ def ModuleImportInfo.addImport
       {info with
         directArts := info.directArts.insert imp.module expInfo.allArts
         trace := info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+        -- `import all` loads the module's IR, but of its imports only what its elaboration loads
+        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.importAllPostponedCode)
       }
     else
       let info :=
-        if !info.directArts.contains imp.module  then -- do not demote `import all`
-          {info with directArts := info.directArts.insert imp.module expInfo.arts}
-        else
-          info
-      {info with trace :=
-        if imp.isMeta then
-          info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
-        else
-          info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+        match info.directArts.find? imp.module with
+        | none => {info with directArts := info.directArts.insert imp.module expInfo.arts}
+        | some arts =>
+          -- Widen the `.olean`-only entry of a plain import of a split module
+          -- (`addPublicImport`), but never demote `import all`
+          if arts.oleanServer?.isNone && expInfo.arts.oleanServer?.isSome then
+            {info with directArts := info.directArts.insert imp.module expInfo.arts}
+          else
+            info
+      {info with
+        trace :=
+          if imp.isMeta then
+            info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
+          else
+            info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+        -- `meta import` loads the IR of the module and of all that it imports
+        postponedImport := info.postponedImport || (!imp.isMeta && expInfo.postponedCode)
       }
+  -- A re-exported import reaches the module's importers as well
   let info := {info with
+    exportsPostponedCode := info.exportsPostponedCode ||
+      (!nonModule && imp.isExported && !imp.isMeta && expInfo.postponedCode)
     legacyTransTrace := info.legacyTransTrace
     |>.mix expInfo.legacyTransTrace
     |>.mix expInfo.allArtsTrace.withoutInputs
@@ -636,6 +687,33 @@ def ModuleImportInfo.addImport
   else
     info
 
+/--
+Like `addImport` for a plain `import` of a module from a module with the module system enabled, but
+only updates what elaborating the importer needs: `directArts`, `trace`, `transTrace`,
+`postponedImport` and `exportsPostponedCode`.
+-/
+def ModuleImportInfo.addPublicImport
+  (info : ModuleImportInfo) (imp : Import) (expInfo : ModuleExportInfo)
+: ModuleImportInfo :=
+  let info :=
+    if !info.directArts.contains imp.module then  -- do not demote `import all`
+      {info with directArts := info.directArts.insert imp.module expInfo.arts}
+    else
+      info
+  let trace := info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+  let info := {info with
+    trace
+    postponedImport := info.postponedImport || expInfo.postponedCode
+    exportsPostponedCode := info.exportsPostponedCode || (imp.isExported && expInfo.postponedCode)}
+  if imp.isExported then
+    let transTrace := info.transTrace
+      |>.mix expInfo.transTrace
+      |>.mix expInfo.artsTrace.withoutInputs
+      |>.withoutInputs
+    {info with transTrace}
+  else
+    info
+
 def Package.discriminant (self : Package) :=
   if self.version == {} then
     self.prettyName
@@ -658,16 +736,14 @@ def ModuleImportInfo.addImports
     (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
       Job.zipResults (·.addImport nonModule imp ·) r ri
 
-set_option linter.unusedVariables.funArgs false in
-def fetchImportInfo
-  (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
-  (allowNonModules : Bool := false)
-: FetchM (Job ModuleImportInfo) := do
-  let nonModule := !header.isModule
-  -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
-  -- the headers of all the imports are read side by side instead of one after another. A header is fetched only
-  -- once its library's extra dependencies (`needs`, `extraDepTargets`) have finished, as `Module.recFetchPreSetup`
-  -- awaits them before it reads the source, and not at all when they failed, as then that does not read it either.
+/--
+Waits for the extra dependencies (`needs`, `extraDepTargets`) of the libraries of the modules that
+`header` imports, which may write their sources, and returns those modules and the libraries whose
+extra dependencies finished. A failed extra dependency does not fail it: `Module.recFetchPreSetup`
+of the imported module reports it.
+-/
+def awaitImportLibs (modName : Name) (header : ModuleHeader) :
+    FetchM (Array Module × Array (Name × Name)) := do
   let mut libs : Array (Name × Name × Job Unit) := #[]
   let mut mods : Array Module := #[]
   for imp in header.imports do
@@ -679,6 +755,19 @@ def fetchImportInfo
   let mut ready : Array (Name × Name) := #[]
   for (p, l, job) in libs do
     if (← job.wait?).isSome then ready := ready.push (p, l)
+  return (mods, ready)
+
+set_option linter.unusedVariables.funArgs false in
+def fetchImportInfo
+  (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
+  (allowNonModules : Bool := false) (earlyImports := false)
+: FetchM (Job ModuleImportInfo) := do
+  let nonModule := !header.isModule
+  -- The fold below reaches an import's own imports only after it awaits that import's header. Fetched here first,
+  -- the headers of all the imports are read side by side instead of one after another. A header is fetched only
+  -- once its library's extra dependencies (`needs`, `extraDepTargets`) have finished, as `Module.recFetchPreSetup`
+  -- awaits them before it reads the source, and not at all when they failed, as then that does not read it either.
+  let (mods, ready) ← awaitImportLibs modName header
   for mod in mods do
     if ready.contains (mod.pkg.keyName, mod.lib.name) then
       discard mod.header.fetch
@@ -711,6 +800,19 @@ def fetchImportInfo
       --   logError s!"{fileName}: cannot `import all` \
       --     the module `{imp.module}` from the package `{mod.pkg.discriminant}`"
       --   return .error
+      if earlyImports && !nonModule && !imp.importAll && !imp.isMeta then
+        -- A plain import of a module whose code generation is postponed only needs its `.olean`,
+        -- which is complete after its elaboration (for a split module, after its public file); its
+        -- IR comes later from `leanir`. Any other import needs its IR as well.
+        let expJob ← mod.exportInfo.fetch
+        -- Imports before this one keep their order: they join `s` first
+        let s := ModuleImportInfo.addImports nonModule s pending
+        let s ← expJob.bindM (sync := true) fun expInfo => do
+          if expInfo.postponesCompile then
+            return s.map (sync := true) (·.addPublicImport imp expInfo)
+          else
+            return s.zipWith (sync := true) (·.addImport nonModule imp ·) (← mod.fetchExportInfo)
+        return (s, #[])
       let importJob ← mod.fetchExportInfo
       return (s, pending.push (imp, importJob))
     else
@@ -758,6 +860,23 @@ public def Module.importInfoFacetConfig : ModuleFacetConfig importInfoFacet :=
     fetchImportInfo mod.relLeanFile.toString mod.pkg.keyName mod.name header
       (allowNonModules := mod.allowNonModules)
 
+/--
+Whether the presetup of `mod`, a module with `header`, takes the plain imports of modules whose code
+generation is postponed after their elaboration (`fetchImportInfo (earlyImports := true)`). Taking
+one makes `mod` postpone its own code generation (`ModuleImportInfo.postponedImport`), so `mod` must
+be a `module` that may postpone it: a split module, or one whose options do not set
+`compiler.postponeCompile` to `false`.
+-/
+def Module.takesEarlyImports (mod : Module) (header : ModuleHeader) : FetchM Bool := do
+  unless header.isModule do return false
+  let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
+  let opts := mod.leanOptions ++ extra
+  if opts.values.contains `compiler.postponeCompile &&
+      !Compiler.compiler.postponeCompile.get opts.toOptions then
+    (privateFileOfPublicFile mod.leanFile).pathExists
+  else
+    return true
+
 def noServerOLeanError :=
   "No server olean generated. Ensure the module system is enabled."
 
@@ -773,20 +892,59 @@ def noIRSigError :=
 def noCError :=
   "No `.c` generated. This may be a bug in Lean or Lake."
 
-/-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
-def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
-    ModuleExportInfo where
+/--
+The export info of the module `modName` from its source's trace, its `.olean`, its import info and whether it postpones its
+code generation.
+-/
+def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo)
+    (postponesCompile : Bool) : ModuleExportInfo where
   srcTrace
   arts := ⟨#[#[olean.path]]⟩
   artsTrace := BuildTrace.nil s!"{modName}:importArts" |>.mix olean.trace
   transTrace := importInfo.transTrace
+  postponesCompile
+  postponedCode := postponesCompile || importInfo.exportsPostponedCode
+  importAllPostponedCode := importInfo.postponedImport
+
+/--
+Returns the promise of the `.olean` of the split module `mod` in this build (see
+`BuildContext.publicOLeanPromises?`), if enabled.
+-/
+def Module.publicOLeanPromise? [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (mod : Module) :
+    m (Option (IO.Promise (Option Artifact))) := do
+  let some ref := (← getBuildContext).publicOLeanPromises? | return none
+  liftM (m := BaseIO) do
+    let p ← IO.Promise.new
+    ref.modifyGet fun ps => match ps[mod.oleanFile]? with
+      | some p => (some p, ps)
+      | none => (some p, ps.insert mod.oleanFile p)
 
 /-- Computes the import artifacts and transitive import trace of a module's imports. -/
 def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := do
-  (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
+  let elabJob ← mod.elabArts.fetch
+  let mut oleanJob := elabJob.map (sync := true) (·.olean)
+  -- (like `recFetchInput`)
+  if ← (privateFileOfPublicFile mod.leanFile).pathExists then
+    if let some p ← mod.publicOLeanPromise? then
+      -- Importers can proceed once the public file of a split module is elaborated
+      discard <| BaseIO.mapTask (t := elabJob.task) fun _ => p.resolve none
+      oleanJob := Job.ofTask <| p.result!.map (sync := true) fun
+        | some olean => .ok olean {}
+        | none => .error 0 {}
+  oleanJob.mapM (sync := true) fun olean => do
+    -- Neither blocks this `sync` task: an `.olean` exists only after the presetup, which reads the
+    -- input, is complete.
     let input ← (← mod.input.fetch).await
-    let importInfo ← (← mod.importInfo.fetch).await
-    return mkExportInfo mod.name input.trace arts.olean importInfo
+    let presetup ← (← mod.presetup.fetch).await
+    return {
+      srcTrace := input.trace
+      arts := ⟨#[#[olean.path]]⟩
+      artsTrace := BuildTrace.nil s!"{mod.name}:importArts" |>.mix olean.trace
+      transTrace := presetup.importTransTrace
+      postponesCompile := presetup.isModule && presetup.postponeCompile
+      postponedCode := (presetup.isModule && presetup.postponeCompile) || presetup.exportsPostponedCode
+      importAllPostponedCode := presetup.postponedImport
+    }
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
 public def Module.exportInfoFacetConfig : ModuleFacetConfig exportInfoFacet :=
@@ -842,11 +1000,16 @@ def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportIn
   let irJob ← mod.irArts.fetch
   let expInfoJob ← mod.exportInfo.fetch
   irJob.bindM (sync := true) fun arts =>
-  expInfoJob.mapM (sync := true) fun info => do
-    let importInfo ← (← mod.importInfo.fetch).await
-    match mkMetaExportInfo mod.name info arts importInfo with
-    | .ok info => return info
-    | .error e => error e
+  expInfoJob.bindM (sync := true) fun info => do
+    -- Fetched once the module's outputs exist, as at r24: the `importInfo` facet awaits the header, so
+    -- an earlier fetch for a module whose header fails (a missing file) throws into the importer's
+    -- presetup before it reports the bad import. The complete import info is no dependency of
+    -- elaboration (`Module.takesEarlyImports`), so it may still be running: it is waited for as a job, which
+    -- must never block inside these `sync` tasks.
+    (← mod.importInfo.fetch).mapM (sync := true) fun importInfo => do
+      match mkMetaExportInfo mod.name info arts importInfo with
+      | .ok info => return info
+      | .error e => error e
 
 /-- The `ModuleFacetConfig` for the builtin `metaExportInfoFacet`. -/
 public def Module.metaExportInfoFacetConfig : ModuleFacetConfig metaExportInfoFacet :=
@@ -935,7 +1098,17 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   precompiled imports so that errors in the import block of transitive imports
   will not kill this job before the direct imports are built.
   -/
-  let impInfoJob ← mod.importInfo.fetch
+  -- A plain import of a module whose code generation is postponed waits only for that module's
+  -- elaboration (`Module.takesEarlyImports`); the `importInfo` facet waits for its IR as well.
+  let impInfoJob ← do
+    let header ← (← mod.header.fetch).await
+    if ← mod.takesEarlyImports header then
+      -- Started for the build store, which records it for every module
+      discard <| mod.importInfo.fetch
+      fetchImportInfo mod.relLeanFile.toString mod.pkg.keyName mod.name header
+        (allowNonModules := mod.allowNonModules) (earlyImports := true)
+    else
+      mod.importInfo.fetch
 
   /-
   Remark: It should be possible to avoid transitive imports here when the module
@@ -973,7 +1146,18 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       | some true => #[nilLibTrace]
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
-    let leanOptions := mod.leanOptions ++ extra
+    let mut leanOptions := mod.leanOptions ++ extra
+    -- Lean postpones code generation of split modules. A module whose plain imports reach code whose
+    -- generation is postponed (`ModuleImportInfo.postponedImport`) postpones its own unless its options
+    -- set `compiler.postponeCompile`: the `.olean`s it elaborates against hold no code generation data
+    -- for that code, which `leanir` takes from the IR. Such a module also generates code during its
+    -- elaboration where it can (`compiler.compileDuringElab`), so that its `.olean` holds the compiler
+    -- data an unsplit module's would: its importers evaluate and inline its code during elaboration.
+    if input.privatePath?.isSome || (input.header.isModule && info.postponedImport &&
+        !leanOptions.values.contains `compiler.postponeCompile) then
+      let values := leanOptions.values.insert `compiler.postponeCompile (.ofBool true)
+      let values := values.insert `compiler.compileDuringElab (.ofBool true)
+      leanOptions := {leanOptions with values}
     -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
     -- which `localTrace` mixes in separately), the usage-cutoff setting last (`ModulePreSetup.localHashWithCutoff`
     -- swaps it).
@@ -989,12 +1173,15 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       trace := ← getTrace
       localTrace
       srcFile := input.path
+      privateSrcFile? := input.privatePath?
       srcMTime := input.trace.mtime
       srcHash := input.trace.hash
       isModule := input.header.isModule
       directImports := input.imports
       directImportArts := info.directArts
-      irSigTrace := info.irSigTrace
+      importTransTrace := info.transTrace
+      exportsPostponedCode := info.exportsPostponedCode
+      postponedImport := info.postponedImport
       dynlibs, plugins, leanOptions
     }
 where
@@ -1021,12 +1208,19 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
 public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
-def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
+/--
+Computes the setup for elaborating the module. `directArts?` overrides the artifacts of direct
+imports in `presetup`, which for split modules may only cover their `.olean`.
+-/
+def mkModuleSetup (mod : Module) (presetup : ModulePreSetup)
+    (directArts? : Option (NameMap ImportArtifacts) := none) : FetchM ModuleSetup := do
+  let directArts := directArts?.getD presetup.directImportArts
   -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
   let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
-      fetchNonModuleImportArts presetup.directImports presetup.directImportArts
+      fetchNonModuleImportArts presetup.directImports directArts
     else
-      fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
+      fetchTransImportArts presetup.directImports directArts (!presetup.isModule)
+        (earlyImports := directArts?.isNone && presetup.isModule && presetup.postponeCompile)
   return {
     name := mod.name
     isModule := presetup.isModule
@@ -1587,11 +1781,21 @@ read it: the input hash covers the source as read then, while `lean` reads it ag
 def Module.sourceChanged? (mod : Module) (presetup : ModulePreSetup) : JobM (Option String) := do
   -- A rewrite can keep the modification time (`cp -p`, `rsync -a`, or a read part-way through one
   -- in-place `write`), so compare the contents too.
-  if (← getMTime presetup.srcFile) != presetup.srcMTime ||
-      Hash.ofText (← IO.FS.readFile presetup.srcFile) != presetup.srcHash then
-    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-    return some s!"{relSrcFile}: source file was modified during the build"
-  return none
+  let changed (file : FilePath) : Option String :=
+    some s!"{relPathFrom mod.pkg.dir file}: source file was modified during the build"
+  let publicMTime ← getMTime presetup.srcFile
+  let publicHash := Hash.ofText (← IO.FS.readFile presetup.srcFile)
+  let some privateSrcFile := presetup.privateSrcFile?
+    | if publicMTime != presetup.srcMTime || publicHash != presetup.srcHash then
+        return changed presetup.srcFile
+      return none
+  -- A split module's input is both of its files, mixed as `Module.recFetchInput` mixes them.
+  let privateMTime ← getMTime privateSrcFile
+  let privateHash := Hash.ofText (← IO.FS.readFile privateSrcFile)
+  if max publicMTime privateMTime == presetup.srcMTime &&
+      Hash.mix publicHash privateHash == presetup.srcHash then
+    return none
+  return changed (if privateMTime > publicMTime then privateSrcFile else presetup.srcFile)
 
 /-- Fails, discarding the module's outputs, if its source changed since `recFetchInput` read it
 (`Module.sourceChanged?`). -/
@@ -1994,7 +2198,9 @@ partial def Module.promotedExportInfo? (promoted : NameMap ModuleOutputArtifacts
     let importInfo ← match importInfo? with
       | some info => pure info
       | none => do awaitBuilt mod.name.toString (← mod.importInfo.fetch)
+    let presetup ← awaitBuilt mod.name.toString (← mod.presetup.fetch)
     let info := mkExportInfo mod.name input.trace elabArts.olean importInfo
+      (presetup.isModule && presetup.postponeCompile)
     match mkMetaExportInfo mod.name info irArts importInfo with
     | .ok info => pure info
     | .error e => throwThe String s!"{mod.name}: {e}"
@@ -2635,8 +2841,21 @@ def Module.buildLean
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
   let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
-  withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
-    (← getLeanPath) (← getLean) (takeSlot := false)
+  if let some privateSrcFile := presetup.privateSrcFile? then
+    -- The public file produces the `.olean`, the private file all other artifacts.
+    withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile
+      {olean? := outputPaths.olean?, ilean? := outputPaths.ilean?} args
+      (← getLeanPath) (← getLean) (takeSlot := false)
+    if let some p ← mod.publicOLeanPromise? then
+      -- Unblock importers of the `.olean`
+      p.resolve (some (← computeArtifact mod.oleanFile "olean"))
+    withJobBuildSlot <| compileLeanModule privateSrcFile
+      (relPathFrom mod.pkg.dir privateSrcFile) setup mod.setupFile
+      {outputPaths with ilean? := mod.privateIleanFile} args
+      (← getLeanPath) (← getLean) (takeSlot := false)
+  else
+    withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile
+      outputPaths args (← getLeanPath) (← getLean) (takeSlot := false)
   mod.checkSourceUnchanged presetup
   -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
   -- outputs record are the bytes the key binds.
@@ -3181,7 +3400,13 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
           if (← compiled) && ms > 0 then
             let imports := presetup.directImports.filterMap (·.module?.map (·.name))
             mt.record {name := mod.name, ms, imports}
-        return .done (← adjustMTime arts mod.traceFile)
+        let arts ← adjustMTime arts mod.traceFile
+        if presetup.privateSrcFile?.isSome then
+          -- Importers waiting for the `.olean` of a split module whose outputs this job did not
+          -- compile (a skip, a cache restore or a kept-module check)
+          if let some p ← mod.publicOLeanPromise? then
+            p.resolve (some arts.olean)
+        return .done arts
       | .wait wait => return .wait wait
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
@@ -3889,11 +4114,13 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
     unless elabArts.c?.isNone do
       let elabArts ← trackOutputsIfEnabled jobHash elabArts
       return elabArts
+    -- `leanir` needs the IR of all imports, so it uses the complete import info
+    let importInfo ← (← mod.importInfo.fetch).await
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
-      |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
+      |>.mix (← importAllTrace elabArts) |>.mix importInfo.irSigTrace
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
       createParentDirs mod.irSetupFile
-      let irSetup ← mkModuleSetup mod presetup
+      let irSetup ← mkModuleSetup mod presetup (directArts? := importInfo.directArts)
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
       mod.clearIROutputArtifacts
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)

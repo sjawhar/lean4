@@ -1,0 +1,3 @@
+module
+
+theorem cycA := cycC

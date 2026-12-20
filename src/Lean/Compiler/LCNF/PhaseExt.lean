@@ -223,6 +223,60 @@ def recordFinalImpureDecl (env : Environment) (name : Name) : Environment :=
   declOrderExt.modifyState env fun s =>
     (name :: s.1, s.2.insert name)
 
+/--
+The positions of the compiles of a module that postpones its code generation, in declaration order:
+`leanir` emits the module's code in this order, as a module that does not postpone it compiles each
+declaration at its declaration. A deferred declaration of a split module reserves its position at its
+declaration, for the compile of what the private file supplies.
+-/
+structure DeclSlots where
+  /-- The position the next compile takes. -/
+  next : Nat := 0
+  /-- The positions that deferred declarations reserved. -/
+  reserved : NameMap Nat := {}
+  /-- The position of the compile that produced each impure declaration, newest first. -/
+  log : List (Name × Nat) := []
+  /-- `log` as a map. -/
+  slotOf : NameMap Nat := {}
+  deriving Inhabited
+
+builtin_initialize declSlotsExt : EnvExtension DeclSlots ←
+  registerEnvExtension (pure {}) (asyncMode := .sync)
+    (replay? := some fun oldState newState _ s =>
+      let s := { s with next := max s.next newState.next }
+      let s := newState.reserved.foldl (init := s) fun s n k =>
+        if s.reserved.contains n then s else { s with reserved := s.reserved.insert n k }
+      (takeNewEntriesRev newState.log oldState.log).foldl (init := s) fun s (n, k) =>
+        if s.slotOf.contains n then s else { s with log := (n, k) :: s.log, slotOf := s.slotOf.insert n k })
+
+/-- Reserves the next position for the compile of the deferred declaration `declName`. -/
+def reserveDeclSlot (env : Environment) (declName : Name) : Environment :=
+  declSlotsExt.modifyState env fun s =>
+    { s with next := s.next + 1, reserved := s.reserved.insert declName s.next }
+
+/-- Takes the position of a compile of `declNames`: the one a deferred declaration among them reserved,
+else the next one. -/
+def takeDeclSlot (env : Environment) (declNames : Array Name) : Nat × Environment :=
+  let s := declSlotsExt.getState env
+  match declNames.findSome? s.reserved.find? with
+  | some k => (k, env)
+  | none => (s.next, declSlotsExt.modifyState env fun s => { s with next := s.next + 1 })
+
+/-- Gives `slot` to the impure declarations recorded since `declOrderExt` held `before` that have no
+position yet: those that the compile at `slot` produced, after the compiles it ran inside it took
+theirs. -/
+def assignDeclSlot (env : Environment) (before : List Name) (slot : Nat) : Environment :=
+  let names := takeNewEntriesRev (declOrderExt.getState env).1 before
+  declSlotsExt.modifyState env fun s => names.foldl (init := s) fun s n =>
+    if s.slotOf.contains n then s else { s with log := (n, slot) :: s.log, slotOf := s.slotOf.insert n slot }
+
+/-- The impure declarations recorded so far, newest first (for `assignDeclSlot`). -/
+def getDeclOrder (env : Environment) : List Name :=
+  (declOrderExt.getState env).1
+
+def getDeclSlot? (env : Environment) (declName : Name) : Option Nat :=
+  (declSlotsExt.getState env).slotOf.find? declName
+
 def getImpureDeclIndices (env : Environment) (targets : Array Name) : Std.HashMap Name Nat := Id.run do
   let (names, set) := declOrderExt.getState env
   let mut map := Std.HashMap.emptyWithCapacity set.size
