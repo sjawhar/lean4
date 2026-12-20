@@ -281,7 +281,11 @@ past the recording readers, and so can the code it exposes; Lake never keeps a m
 module (`Lake.Module.sealBreach?`). The census (`tests/elab/sealedDataCensus.lean`) checks that every private
 declaration that unseals lies in one of them, and that every public declaration that calls one is a recording reader.
 -/
-public def sealedDataModules : Array Name := #[`Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage]
+-- `LeanIR` is listed because its private `mkIRData` calls `ModuleData.entriesRaw` (src/LeanIR.lean:49); what it reads
+-- are the entries of the module data it builds from the module being compiled (`mkModuleData env .private`), not an
+-- import's, but an `import all LeanIR` would reach that unrecorded reader, so it is marked like the others.
+public def sealedDataModules : Array Name :=
+  #[`Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage, `LeanIR]
 
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in
