@@ -5,7 +5,9 @@
 # nothing: both must report flagged=0. K's own compile holds the unsafe declaration: flagged=1. E evaluates with a
 # witness that denotes its result type (`evalExpr Nat (mkConst ``Nat)`): flagged=0; F with one that does not: flagged=1. Prints one
 # `CASE <name>: PASS|FAIL` line per check and exits 1 if any fails.
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+# the prototype reports only for a compile that writes a usage record, which the cutoff asks for
+export LAKE_USAGE_CUTOFF=1
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir -p work/T && cd work
 printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
