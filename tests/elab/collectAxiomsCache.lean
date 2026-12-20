@@ -14,6 +14,15 @@ open Lean
 axiom cacheAxA : True
 axiom cacheAxB : True
 
+/-- warning: declaration uses `sorry` -/
+#guard_msgs in
+theorem cacheSorry : True := sorry
+
+theorem cacheNative : 1 + 1 = 2 := by native_decide
+theorem cacheClassical (p : Prop) : p ∨ ¬p := Classical.em p
+theorem cacheSharedLeft : True ∧ True := ⟨cacheSorry, trivial⟩
+theorem cacheSharedRight : True ∧ True := ⟨trivial, cacheSorry⟩
+
 /-- info: collectAxioms cache: imported, planted, import-set and rollback controls passed -/
 #guard_msgs in
 #eval show CoreM Unit from do
@@ -25,11 +34,13 @@ axiom cacheAxB : True
     return (← CollectAxioms.sharedResultsRef.get).findSome? (·.results.find? c)
   let imported := #[``Classical.em, ``Nat.add_comm, ``propext, ``Classical.choice, ``Quot.sound,
     ``Lean.Syntax.node, ``List.map, ``Classical.em]
+  let cases := imported ++ #[``cacheSorry, ``cacheNative, ``cacheClassical,
+    ``cacheSharedLeft, ``cacheSharedRight]
   -- Imported constants: the first call fills the cache, the second reads it; both equal a walk that
   -- uses no cache.
   for localOnly in #[false, true] do
     for _ in [0:2] do
-      for c in imported do
+      for c in cases do
         unless same (← collectAxiomsCore c (localOnly := localOnly)) (← uncached c localOnly) do
           throwError "cached result differs from the uncached walk for {c} (localOnly {localOnly})"
   unless (← shared? ``Classical.em).isSome do
@@ -43,10 +54,14 @@ axiom cacheAxB : True
   unless same (← collectAxiomsCore ``Classical.em) planted do
     throwError "the walk did not consult the cache of its import set"
   let other ← unsafe withImportModules #[{ module := `Init }] {} fun env => do
-    let ctx : Core.Context := { fileName := "<collectAxiomsCache>", fileMap := default }
-    let (r, _) ← (collectAxiomsCore ``Classical.em : CoreM _).toIO ctx { env }
-    let (u, _) ← (uncached ``Classical.em false).toIO ctx { env }
-    return same r u && !same r planted
+    try
+      let ctx : Core.Context := { fileName := "<collectAxiomsCache>", fileMap := default }
+      let (r, _) ← (collectAxiomsCore ``Classical.em : CoreM _).toIO ctx { env }
+      let (u, _) ← (uncached ``Classical.em false).toIO ctx { env }
+      return same r u && !same r planted
+    finally
+      -- Drop borrowed imported names before `withImportModules` explicitly frees their regions.
+      clearCollectAxiomsCache
   CollectAxioms.sharedResultsRef.set saved
   unless other do
     throwError "a walk over other imports read this import set's cache"
@@ -68,4 +83,24 @@ axiom cacheAxB : True
     return r
   unless second.axioms == #[``cacheAxB] do throwError "a rolled-back local result was reused"
   unless (← shared? `cacheRollback).isNone do throwError "a local result was cached"
+  let missing ← collectAxiomsCore `cacheNeverDeclared
+  unless missing.axioms.isEmpty && missing.unresolved.isEmpty &&
+      (← shared? `cacheNeverDeclared).isNone do
+    throwError "a missing declaration was cached as final"
+  let action : CoreM Unit := discard <| collectAxiomsCore ``Classical.em
+  let heartbeats (x : CoreM Unit) : CoreM Nat := do
+    let before ← IO.getNumHeartbeats
+    x
+    return (← IO.getNumHeartbeats) - before
+  discard <| heartbeats action
+  clearCollectAxiomsCache
+  let cold ← heartbeats action
+  let warm ← heartbeats action
+  unless cold == warm do
+    throwError "axiom collection charged {cold} heartbeats cold but {warm} warm"
+  if !(← usageRecordingEnabled) then
+    enableUsageRecording
+    discard <| collectAxiomsCore ``Classical.em
+    unless (← CollectAxioms.sharedResultsRef.get).any (·.recordResolved) do
+      throwError "a cache filled before recording was reused after recording started"
   IO.println "collectAxioms cache: imported, planted, import-set and rollback controls passed"
