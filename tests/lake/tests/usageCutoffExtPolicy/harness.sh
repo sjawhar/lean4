@@ -13,10 +13,10 @@
 # cannot stand in for it. A case prints `RESULT[CASE]: <outcome>: ...`, the observed value quoted first and the fresh
 # reference second. Outcomes: GAP (state 1 kept N, whose replayed value differs from the reference), NO GAP (state 1
 # recompiled N, which printed the reference), KEPT (kept, and the reference prints the same), INVALID (a fresh build
-# failed or has no job for N, the edit changes nothing a fresh build prints where the case requires NO GAP, or a
-# cutoff-on build failed), UNKNOWN (anything else). A value case (`VALUE <v>`) builds state 0 once with the cutoff off
-# and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case gives the outcome it requires, and when it
-# ran no case.
+# failed or has no job for N, a build printed no value for N, the edit changes nothing a fresh build prints where the
+# case requires NO GAP, or a cutoff-on build failed), UNKNOWN (anything else). A value case (`VALUE <v>`) builds state
+# 0 once with the cutoff off and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case gives the
+# outcome it requires, and when it ran no case.
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 MOD=T.N
@@ -89,6 +89,12 @@ run_case() {
     echo "RESULT[$c]: INVALID: a fresh build failed or has no job for N (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
     return
   fi
+  # A value missing from a build that has a job for N means the case did not run as written (a lost race, an output
+  # left out): no outcome can be read from it
+  if [ "$f0" = "(none)" ] || [ "$f1" = "(none)" ] || [ "$r1" = "(none)" ]; then
+    echo "RESULT[$c]: INVALID: a fresh build printed no value for N (cutoff off: state 0 '$f0', state 1 '$f1'; cutoff on: state 1 '$r1')"
+    return
+  fi
   if declare -F precondition > /dev/null && ! precondition "$c" "$c-r1.out"; then
     echo "RESULT[$c]: INVALID: the fresh cutoff-on build does not meet the case's precondition"
     return
@@ -109,6 +115,8 @@ run_case() {
   local tail="cutoff off: '$f0' then '$f1'; N's job: ${v:-none}; ${why:-no decision line}"
   if [ "$rc" -ne 0 ]; then
     echo "RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+  elif [ "$s1" = "(none)" ]; then
+    echo "RESULT[$c]: INVALID: state 1 with the cutoff on printed no value for N; $tail"
   elif [ "$v" = Built ] && [ "$s1" = "$r1" ]; then
     echo "RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $tail"
   elif [ "$v" = Replayed ] && [ "$s1" = "$r1" ]; then
