@@ -2791,9 +2791,16 @@ def Module.buildLean
       let cwd ← IO.currentDir
       let abs (p : FilePath) : String := normalizePath (cwd / p)
       let mut handed : Std.HashSet String := {}
-      for (_, a) in setup.importArts do
-        for part in a.toArrays do
-          for p in part do handed := handed.insert (abs p)
+      -- The imports' artifacts are keyed by their bytes, and so left out of the record, only with the usage cutoff
+      -- off. With it on, the usage record stands for an import's `.olean` in the key, and does not see a read of its
+      -- bytes through the file layer (e.g., `readModuleData` or `IO.FS.readBinFile` of the `.olean`): such a read is
+      -- recorded, and keys the importer by the bytes of that artifact. The header's own load of an import is not a
+      -- recorded read (`Lean.Elab.processHeaderCore`), so an import that compile-time code reads no file of stays
+      -- out of the record.
+      unless usage do
+        for (_, a) in setup.importArts do
+          for part in a.toArrays do
+            for p in part do handed := handed.insert (abs p)
       for p in presetup.declaredFiles ++ #[abs presetup.srcFile, abs mod.setupFile] ++
           setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
         handed := handed.insert p
