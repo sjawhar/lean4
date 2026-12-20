@@ -57,7 +57,7 @@ public def logLeanOutput (out : IO.Process.Output) (relLeanFile : FilePath) : Lo
           logInfo s!"stdout:\n{txt}"
         let msg := {msg with fileName := mkRelPathString relLeanFile}
         logSerialMessage msg
-        return txt
+        return ""
       else if txt.isEmpty && ln.isEmpty then
         return txt
       else
