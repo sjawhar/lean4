@@ -3,11 +3,13 @@
 build, the caller (a) of the design (dispatch://LINUX-2693/artifact/usage-decide-api-md, section 6), and through
 `decidePure`, the caller (c): with LAKE_USAGE_DECIDE_REPLAY, Lake replays each decision through `decidePure` on
 `Facts Id` that hold, at once, the answers its facts gave, and logs `usage decide replay: M: same` or an error with both
-decisions.
-Each expected module's decisions must replay the same. The control `control_drop_views` runs the row
-`keep_unused_change` with every view of the replay dropped (LAKE_USAGE_DECIDE_REPLAY=drop-views): its expected module
-must log a disagreement, which shows that one is seen. The merge-queue gate's `parity.py` runs the same rows through
-`usage_verdict`.
+decisions; with LAKE_USAGE_DECIDE_EAGER, Lake also decides through `decidePure` on facts read eagerly from the same
+files, as the gate reads them (`usage decide eager: M: same`), which catches a lazy reader that drifts from the files.
+Each expected module's decisions must replay the same, and decide the same eagerly. Two controls run the row
+`keep_unused_change` with one side damaged, and its expected module must log a disagreement, which shows that one is
+seen: `control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), and
+`control_eager_perturb` feeds the eager reader the `.olean`'s bytes with one byte changed
+(LAKE_USAGE_DECIDE_EAGER=perturb). The merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
@@ -22,7 +24,7 @@ A row is an object with exactly these fields:
 
 The package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails the
 row. Each row prints `CASE <name>: PASS|FAIL|N/A`; the runner exits 1 if any row fails, and with no row run. CASES
-selects rows by name (and `control_drop_views`).
+selects rows by name (and the controls by theirs).
 """
 import hashlib, json, os, re, shutil, subprocess, sys
 
@@ -32,9 +34,13 @@ GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line",
 LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
 DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
 BUILT = re.compile(r"Built (\S+)")
-REPLAY = re.compile(r"usage decide replay: (\S+): (same|differs)")
-# The row the replay's control runs (`control_drop_views`)
+CHECKS = re.compile(r"usage decide (replay|eager): (\S+): (same|differs)")
+# The row the controls run, and each control's setting and the check that must disagree
 CONTROL_ROW = "keep_unused_change"
+CONTROLS = {
+    "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay"),
+    "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager"),
+}
 
 
 def fail_row(why):
@@ -136,15 +142,18 @@ def damage(kind, module):
     write_pack(path, parts)
 
 
-def run_row(row, lake, root, replay="1", work_name=None):
-    """Runs `row`; with `replay="drop-views"` (the control), passes if the last build logs a disagreement of the replay
-    for the row's first expected module."""
-    work = os.path.join(root, "work", work_name or row["name"])
+def run_row(row, lake, root, control=None):
+    """Runs `row`; with `control` (a name of CONTROLS), passes if the last build logs a disagreement of the control's
+    check for the row's first expected module."""
+    work = os.path.join(root, "work", control or row["name"])
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     os.chdir(work)
     env = dict(os.environ, LAKE_USAGE_CUTOFF="1", LAKE_USAGE_CUTOFF_TRACE="1", LAKE_CACHE_DIR="",
-               LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY=replay)
+               LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY="1", LAKE_USAGE_DECIDE_EAGER="1")
+    if control:
+        var, value, _ = CONTROLS[control]
+        env[var] = value
     write_files({"lakefile.toml": LAKEFILE})
     write_files(row["base"])
     rc, out = build(lake, env, "base.log")
@@ -158,11 +167,11 @@ def run_row(row, lake, root, replay="1", work_name=None):
         if i == len(row["edits"]) - 1 and row["damage"]:
             damage(row["damage"], row["expect"][0]["module"])
         rc, last = build(lake, env, f"edit{i}.log")
-        if replay == "drop-views" and i == len(row["edits"]) - 1:
-            mod = row["expect"][0]["module"]
-            if any(m.group(1) == mod and m.group(2) == "differs" for m in REPLAY.finditer(last)):
+        if control and i == len(row["edits"]) - 1:
+            mod, check = row["expect"][0]["module"], CONTROLS[control][2]
+            if any(m.groups() == (check, mod, "differs") for m in CHECKS.finditer(last)):
                 return True, ""
-            return False, f"no disagreement of the replay logged for {mod} (rc {rc}):\n{last[-3000:]}"
+            return False, f"no disagreement of the {check} check logged for {mod} (rc {rc}):\n{last[-3000:]}"
         if rc != 0:
             return False, f"edit {i} does not build (rc {rc}):\n{last[-3000:]}"
     decisions = {}
@@ -171,9 +180,9 @@ def run_row(row, lake, root, replay="1", work_name=None):
         if m and not line.rstrip().endswith("decision " + m.group(1)):
             decisions[m.group(1)] = ("keep", None) if m.group(2) == "upToDate" else ("compile", m.group(3))
     built = {m.group(1) for m in BUILT.finditer(last)}
-    replays = {}
-    for m in REPLAY.finditer(last):
-        replays.setdefault(m.group(1), set()).add(m.group(2))
+    checks = {}
+    for m in CHECKS.finditer(last):
+        checks.setdefault((m.group(1), m.group(2)), set()).add(m.group(3))
     problems = []
     if not row["expect"]:
         problems.append("the row expects no decision")
@@ -188,9 +197,11 @@ def run_row(row, lake, root, replay="1", work_name=None):
             problems.append(f"{e['module']}: reason '{got[1]}' does not start with '{e['reason']}'")
         if e["class"] == "keep" and e["module"] in built:
             problems.append(f"{e['module']} was kept by its decision but built")
-        if replays.get(e["module"]) != {"same"}:
-            got = sorted(replays.get(e["module"], ()))
-            problems.append(f"{e['module']}: its replay through decidePure logged {got}, not only `same`")
+        for check in ("replay", "eager"):
+            got = checks.get((check, e["module"]))
+            if got != {"same"}:
+                problems.append(f"{e['module']}: its {check} check through decidePure logged {sorted(got or ())},"
+                                " not only `same`")
     for mod in row["mustCompile"]:
         if mod not in built:
             problems.append(f"{mod} was not compiled")
@@ -223,19 +234,20 @@ def main():
         print(f"CASE {row['name']}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
         if ok is False:
             failed.append(row)
-    if not only or "control_drop_views" in only:
+    row = next((r for r in rows if isinstance(r, dict) and r.get("name") == CONTROL_ROW), None)
+    for control in CONTROLS:
+        if only and control not in only:
+            continue
         ran += 1
-        row = next((r for r in rows if isinstance(r, dict) and r.get("name") == CONTROL_ROW), None)
         try:
-            ok, why = (run_row(row, lake, root, replay="drop-views", work_name="control_drop_views") if row
-                       else (False, f"no row {CONTROL_ROW}"))
+            ok, why = run_row(row, lake, root, control) if row else (False, f"no row {CONTROL_ROW}")
         except Exception as e:
             ok, why = False, f"{type(e).__name__}: {e}"
         finally:
             os.chdir(root)
-        print("CASE control_drop_views: " + ("PASS" if ok else "FAIL") + (f"\n  {why}" if why else ""))
+        print(f"CASE {control}: " + ("PASS" if ok else "FAIL") + (f"\n  {why}" if why else ""))
         if not ok:
-            failed.append(row)
+            failed.append(control)
     if ran == 0:
         print("FAILURE: no row ran")
         sys.exit(1)
