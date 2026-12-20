@@ -8,6 +8,7 @@ prelude
 public import Lean.Setup
 public import Lean.Data.NameMap
 public import Init.System.IO
+public import Lake.Config.Glob
 import Init.Data.Array.Basic
 import Init.Data.Option.Basic
 import Lean.Data.Json.Printer
@@ -31,6 +32,15 @@ open Lean
 namespace Lake.UsagePlan
 
 /-! ## Which library owns a module, and which provider an import takes -/
+
+/--
+Whether a library whose roots are `roots` and whose globs are `globs` makes the module `mod` buildable: a glob matches
+it, or it is under a root that a glob matches. `LeanLibConfig.isBuildableModule` is this rule on a library's
+configuration.
+-/
+@[inline] public def isBuildable (roots : Array Name) (globs : Array Glob) (mod : Name) : Bool :=
+  globs.any (fun glob => glob.matches mod) ||
+  roots.any (fun root => root.isPrefixOf mod && globs.any (·.matches root))
 
 /--
 The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last
