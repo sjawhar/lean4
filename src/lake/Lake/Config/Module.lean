@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Config.LeanLib
+public import Lake.Config.UsagePlan
 public import Lean.Compiler.Options
 
 namespace Lake
@@ -56,17 +57,18 @@ public def LeanLib.findModuleBySrc? (path : FilePath) (self : LeanLib) : Option 
   self.findModule? modName
 
 /--
-Locate the named, buildable, importable, local module in the package. Makes a `LeanLib` only for the library that has
-the module, where `leanLibs` would make one for each library, on each call.
+Locate the named, buildable, importable, local module in the package: the module of the library that owns it
+(`UsagePlan.ownerOf?`). Makes a `LeanLib` only for each library declaration it tests, where `leanLibs` would make one
+for each library, on each call.
 -/
 public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
-  self.targetDecls.findSomeRev? fun t =>
-    let {name := n, kind := k, config, pkg_eq, ..} := t
-    if kind_eq : k = LeanLib.configKind then
-      let lib : LeanLib := ⟨self, n, kind_eq ▸ pkg_eq ▸ config⟩
-      if lib.isBuildableModule mod then some {lib, name := mod} else none
-    else
-      none
+  UsagePlan.ownerOf? self.targetDecls (buildable := LeanLib.isBuildableModule mod)
+    (mk := fun lib => ({lib, name := mod} : Module)) fun t =>
+      let {name := n, kind := k, config, pkg_eq, ..} := t
+      if kind_eq : k = LeanLib.configKind then
+        some (⟨self, n, kind_eq ▸ pkg_eq ▸ config⟩ : LeanLib)
+      else
+        none
 
 /-- Get an `Array` of the library's modules (as specified by its globs). -/
 public def LeanLib.getModuleArray (self : LeanLib) : IO (Array Module) :=
