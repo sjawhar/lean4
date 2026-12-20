@@ -27,9 +27,10 @@ builtin_initialize splitPlaceholderExt : TagDeclarationExtension ←
   mkTagDeclarationExtension (asyncMode := .sync)
 
 /--
-Returns the kind of the declaration as originally declared instead of as exported. This information
-is stored by `Lean.addDecl` and may be inaccurate if that function was circumvented. Returns `none`
-if the declaration was not found.
+Returns the kind of the declaration as originally declared instead of as exported. `Lean.addDecl`
+and asynchronous theorem headers preserve it for exported stand-ins, including private theorems
+exported under `privateInPublic`. It may be inaccurate if those entry points were circumvented.
+Returns `none` if the declaration was not found.
 -/
 public def getOriginalConstKind? (env : Environment) (declName : Name) : Option ConstantKind := do
   -- Use `local` as for asynchronous decls from the current module, `findAsync?` below will yield

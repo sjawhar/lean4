@@ -58,7 +58,7 @@ copy split_module ../split_module split
 copy split_module ../split_module unsplit
 # with the importers of `SplitMod.AxChoice` that must report its axioms as unsplit does (`AxUseC`, a
 # plain importer that does not load it, reports them as unknown in the split build only)
-build split_module $splitMods SplitMod.AxUseAll SplitMod.AxUsePlain partialClient
+build split_module $splitMods SplitMod.AxUseAll SplitMod.AxUsePlain SplitMod.PrivUser partialClient
 for v in split unsplit; do
   capture "./work/$v/split_module/.lake/build/bin/partialClient"
   printf '8\n' > "$CAPTURED.out.expected"

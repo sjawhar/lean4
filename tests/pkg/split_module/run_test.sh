@@ -13,9 +13,12 @@ LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Axioms SplitMod.AxiomsAll SplitMod.Axi
 # does not load the split module reports the axioms as unknown (`AxUseC`), and one that loads its
 # proofs, by `import all` or as a non-module file, reports them in full (`AxUseAll`, `AxUsePlain`)
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AxUseC SplitMod.AxUseAll SplitMod.AxUsePlain
-# A private declaration whose constant an importer loads, but not the private theorem its body uses,
-# has unknown axioms, not none (`HiddenAx`)
+# An absent private helper and a public theorem with an unloaded proof have unknown axioms, not
+# an empty known set (`HiddenAx`).
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.HiddenAx
+# An unsplit intermediary's private theorem has no entry when it depends on a deferred import.
+# A reader must recognise its ordinary exported stand-in, not count it as a genuine axiom.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.PrivAxioms SplitMod.PrivAxiomsAll
 
 # A private deferred declaration proved by `sorry` stays visible downstream: `PrivAudit` checks it
 # with `collectAxioms` at the private level. The same build is the control for a scheduling fault: a

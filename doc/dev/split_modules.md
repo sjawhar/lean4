@@ -12,6 +12,22 @@ a proposition-valued type, names inferred universes before section variables
 are abstracted, as an ordinary theorem header does. Ordinary axioms and
 non-proposition-valued definitions retain their own generalization paths.
 
+## Unknown axiom dependencies
+
+A module stores an axiom entry only when it knows the complete dependencies.
+If an entry is absent, readers walk a loaded body or report an exported
+theorem or definition stand-in as unresolved, not as a real axiom. This also
+applies to an unsplit module's private theorem when its proof uses an unloaded
+deferred declaration from an import. The original declaration kind is retained
+for private stand-ins exported under `backward.privateInPublic`.
+
+`Lean.collectAxioms` rejects unresolved dependencies by default.
+`onUnresolved := .ignore` returns only the known axioms, while
+`Lean.collectAxiomsCore` reports the known axioms and unresolved names
+separately. `#print axioms` reports that the result is unknown instead of
+printing a partial list as if it were complete.
+
+
 ## Compiler-generated auxiliary names
 
 A deferred partial definition's `_unsafe_rec` auxiliary is not visible to plain

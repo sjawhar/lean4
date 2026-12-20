@@ -1411,14 +1411,16 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
   elabAsync header view declId := do
     assert! view.kind.isTheorem
     let env ← getEnv
+    let exportedKind? : Option ConstantKind :=
+      guard (!isPrivateName declId.declName || (← ResolveName.backward.privateInPublic.getM)) *>
+      some .axiom
+    -- A private theorem under `privateInPublic` also exports an axiom stand-in. Its original kind
+    -- must survive when an importer has neither the proof nor a complete stored axiom entry.
     let env :=
-      if env.header.isModule && !isPrivateName declId.declName then
+      if env.header.isModule && exportedKind?.isSome then
         recordOriginalConstKind env declId.declName .thm
       else env
-    let async ← env.addConstAsync declId.declName .thm
-      (exportedKind? :=
-        guard (!isPrivateName declId.declName || (← ResolveName.backward.privateInPublic.getM)) *>
-        some .axiom)
+    let async ← env.addConstAsync declId.declName .thm (exportedKind? := exportedKind?)
     setEnv async.mainEnv
 
     -- TODO: parallelize header elaboration as well? Would have to refactor auto implicits catch,

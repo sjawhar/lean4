@@ -53,9 +53,9 @@ def insertArray (s : NameSet) (axs : Array Name) : NameSet :=
 
 /--
 Whether the axiom `c` of `env` stands for a declaration whose body is not loaded: an imported
-declaration of another original kind (a theorem, say, which the module system exports as an axiom),
-or a deferred declaration of a split module (`placeholders`), which is an axiom until its private
-file supplies it.
+declaration of another original kind, including a private theorem of an unsplit module, or a
+deferred declaration of a split module (`placeholders`), which is an axiom until its private file
+supplies it.
 -/
 def bodyNotLoaded (env : Environment) (placeholders : NameSet) (c : Name) : Bool :=
   placeholders.contains c ||
@@ -190,15 +190,13 @@ def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
   | none => none
 
 /--
-Environment extension that records axiom dependencies for the declarations of a module.
-Entries are computed once by `beforeExportFn` when the olean is serialized, not during
-elaboration. During elaboration, `collectAxioms` walks bodies directly. Downstream modules
-look up pre-computed entries for imported declarations, so axiom collection never crosses
-module boundaries.
+Complete axiom dependencies for exported declarations, computed by `beforeExportFn` when the olean
+is serialized. An entry is written only if collection meets no declaration whose body is not
+loaded, whether or not the module is split.
 
-A declaration gets an entry only if its axioms are known completely here: not one that depends on a
-declaration whose body is not loaded (`CollectedAxioms.unresolved`), such as a deferred declaration
-of a split module, which its public file cannot know. Importers compute those from what they load.
+Importers use complete stored entries directly. Without one, they walk a loaded body or report an
+exported stand-in as unresolved using its original kind or split-placeholder tag, rather than
+counting the stand-in as a real axiom.
 -/
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
@@ -256,8 +254,8 @@ public def collectAxiomsCore [Monad m] [MonadEnv m] (constName : Name) : m Colle
     CollectAxioms.collectAndGet s.find? constName
 
 /--
-How `collectAxioms` handles declarations whose bodies are not loaded, such as the deferred
-declarations of a split module whose private file was not imported.
+How `collectAxioms` handles declarations whose bodies are not loaded and whose complete axioms were
+not stored, including ordinary imported theorem stand-ins and deferred declarations.
 -/
 public inductive CollectAxioms.OnUnresolved where
   /-- Throw an error. -/
@@ -269,8 +267,8 @@ public inductive CollectAxioms.OnUnresolved where
 /--
 Collects all axioms transitively used by a constant.
 
-A declaration whose body is not loaded here, such as a deferred declaration of a split module whose
-private file was not imported, has axioms that cannot be collected. `onUnresolved` determines what
+A declaration whose body is not loaded here, such as an imported theorem without a complete stored
+axiom entry, has dependencies that cannot be collected completely. `onUnresolved` determines what
 happens if the constant depends on such declarations.
 -/
 public def collectAxioms [Monad m] [MonadEnv m] [MonadLiftT IO m] (constName : Name)
