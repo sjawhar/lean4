@@ -119,10 +119,11 @@ def cancelledBeforeSeal : FetchM (Job Unit) := withRegisterJob "seal cancellatio
   -- The fixture owns A0's single flight and sets the token after A0's promotion, before the result reaches a waiter:
   -- the waiter's `serviceFor` passes its first cancellation check and meets the token at the check before the seal.
   let owner ← Job.async (prio := .dedicated) do
-    promoteOnce build.promotions leaf.name do
+    let (result, _) ← promoteOnce build.promotions leaf.name do
       let result ← leaf.promote session
       tk.set
       return result
+    return result
   for _ in [:6000] do
     if ← held.pathExists then break
     IO.sleep 10

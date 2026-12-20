@@ -620,6 +620,8 @@ With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote 
 
 In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `local` publishes nothing.
 
+Lake runs at most as many commands at once as Lean's task pool has workers (`LEAN_NUM_THREADS`): each command takes a build slot. Once a build sends a request to the service or reads a remote cache, a job that waits for a slot lends its worker to the task pool, so that the pool can start other jobs meanwhile. `LAKE_MAX_LENT_SLOT_WAITS` sets how many jobs can wait that way at once: a whole number, 1024 by default. A job beyond them waits holding its worker. A value that is not a whole number gives the default.
+
 ### Native Code on the Service
 
 Besides the action of each Lean module, the service runs three native actions:
