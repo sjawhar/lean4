@@ -23,6 +23,8 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
 
 A line `plant-drop PREFIX NAME DST` writes the IR files of the module with outputs `PREFIX` to `DST`,
 without the constant `NAME` in the `.ir.sig`: the planted control of the oracle.
+A line `plant-late PREFIX DST` adds an exported declaration with an early checker failure and a
+private type used only by a later expression, for the shared-failure corruption control.
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -425,7 +427,7 @@ unsafe def plantLateFailure (pfx dst : String) : IO Bool := do
       (entries.push (ext, es.push (unsafeCast d)), true)
     else (entries.push (ext, es), found)
   let entries := if found then entries else entries.push (LCNF.baseExt.name, #[unsafeCast d])
-  let sig := { sig with entries
+  let sig := { sig with entries := entries
     constNames := sig.constNames.push privT, constants := sig.constants.push c
     extraConstNames := sig.extraConstNames.push d.name }
   saveModuleDataParts (modName ++ `ir) #[(dst ++ ".ir.sig", sig), (dst ++ ".ir", ir)]
