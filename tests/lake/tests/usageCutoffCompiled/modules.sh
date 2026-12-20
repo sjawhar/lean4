@@ -775,8 +775,9 @@ md_t47b_public_c_check() { md_decision N; md_built N; }
 # (`resolvePrivateName`), then takes N's root `x`. T48: M gains a private `Foo.x` that N's state-0 compile looked up and
 # missed; `x` now resolves to it, and N's proof fails: N must compile, not keep the old answer. T48b: M loses the private
 # `Foo.x` that N's proof used; `x` falls back to N's root `x`, and the proof fails. `Foo.x` is noncomputable, so M's IR,
-# which N's `import all` pins, stays the same.
-md_t48_m() { printf 'module\npublic def y : Nat := 0\n%b' "$1" > T/M.lean; }
+# which N's `import all` pins, stays the same, and M declares `Foo.y` in both states, so the namespace `Foo` that N
+# opens is registered by M in both.
+md_t48_m() { printf 'module\npublic def Foo.y : Nat := 0\n%b' "$1" > T/M.lean; }
 md_t48_n() {
   printf 'module\nimport all T.M\npublic def x : Nat := %s\nnamespace Foo\ntheorem t : x = 5 := rfl\nend Foo\n' "$1" \
     > T/N.lean
