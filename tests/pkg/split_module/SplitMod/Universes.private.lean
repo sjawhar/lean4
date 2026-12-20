@@ -17,4 +17,12 @@ partial def pairPartial (k : K) (v : V) (h : Holds v k) (n : Nat) : Nat :=
   if n == 0 then 0 else pairPartial k v h (n - 1)
 
 end
+
+namespace Boundary
+
+theorem orderWitness := by
+  intros
+  trivial
+
+end Boundary
 end SplitMod.Universes

@@ -123,16 +123,20 @@ private def elabAxiomCore (modifiers : Modifiers) (stx declId binders typeStx : 
       let xs ← Term.addAutoBoundImplicits xs (declId.getTailPos? (canonicalOnly := true))
       let type ← instantiateMVars type
       let type ← mkForallFVars xs type
-      let type ← if deferredKind?.isSome then
-          -- Match `levelMVarToParamHeaders`: name theorem/Prop universes while section variables
-          -- are still free, before their binder types can change the traversal order.
-          let type ← if ← pure (deferredKind? == some .thm) <||> isProp type then
-              Term.levelMVarToParam type
+      let (type, allUserLevelNames) ← if deferredKind?.isSome then
+          -- Match both results of `levelMVarToParamHeaders` before closing section variables:
+          -- the converted type and the generated level-name order (not lexicographic order).
+          let (type, levelNames) ← if ← pure (deferredKind? == some .thm) <||> isProp type then
+              let type ← Term.levelMVarToParam type
+              let levelNames ← Term.getLevelNames
+              pure (type, levelNames)
             else
-              pure type
-          Term.withSecVarsUsedBy vars sc #[type] (mkForallFVars · type)
+              pure (type, allUserLevelNames)
+          let type ← Term.withSecVarsUsedBy vars sc #[type] (mkForallFVars · type)
+          pure (type, levelNames)
         else
-          mkForallFVars vars type (usedOnly := true)
+          let type ← mkForallFVars vars type (usedOnly := true)
+          pure (type, allUserLevelNames)
       let type ← Term.levelMVarToParam type
       let usedParams  := collectLevelParams {} type |>.params
       match sortDeclLevelParams scopeLevelNames allUserLevelNames usedParams with
