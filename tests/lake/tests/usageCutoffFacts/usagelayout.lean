@@ -6,7 +6,8 @@ import Lean.Util.ModuleUsage.Basic
 gives what `Json.parse` and `FromJson UsageSidecar` give (`parseUsageSidecar.parse`): on the `.usage` files named on the
 command line, each of which the layout reader must take; on generated texts in that layout with every field filled; and
 on each of those changed: a byte altered, cut short, a space inserted, an escape, a control character, another format
-version, and a number with a leading zero.
+version, and a number with a leading zero. Both readers also take a generated text at the previous format version
+(15) as absent.
 -/
 open Lean Lake ModuleUsage
 
@@ -202,5 +203,16 @@ public def main (args : List String) : IO UInt32 := do
   unless cases > 5000 do
     IO.eprintln s!"failed: only {cases} cases"
     return 1
+  -- A `.usage` of the previous format version (15, whose records r25.2's Lean writes with the same fields and another
+  -- meaning) reads as absent from either reader, while the same text at this version reads as a record
+  for seed in [0:8] do
+    let cur := layout (seed.toUInt64 + 1) false usageVersion
+    let prev := layout (seed.toUInt64 + 1) false 15
+    unless (UsageSidecar.parse? cur matches .ok (some _)) && (slow cur matches .ok (some _)) do
+      IO.eprintln s!"failed: generated {seed} at version {usageVersion} does not read as a record"
+      return 1
+    unless (UsageSidecar.parse? prev matches .ok none) && (slow prev matches .ok none) do
+      IO.eprintln s!"failed: generated {seed} at version 15 does not read as absent"
+      return 1
   IO.println "ok"
   return 0

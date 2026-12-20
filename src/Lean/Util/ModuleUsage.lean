@@ -1219,8 +1219,9 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
     else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
-version as absent. -/
-def usageVersion : Nat := 15
+version as absent. 20 has the fields of 15 with another meaning: no exported-axioms row in the digested state imports,
+and records of the build service's compiles. -/
+def usageVersion : Nat := 20
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the

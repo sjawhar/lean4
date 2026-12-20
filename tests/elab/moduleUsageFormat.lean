@@ -1,8 +1,9 @@
 import Lean
 /-! Each `ModuleUsage.usageVersion` names exactly one `.usage` format: the fields `writeUsage` writes at the current
-version must be the ones this table records for it, and no two versions in the table share a field set. A change to
-the fields must bump the version and add a row, so that two toolchains that write different formats never read each
-other's sidecars as their own. -/
+version must be the ones this table records for it, and no two versions in the table share a field set, except a
+version that `meaningOnly` lists with the reason its records mean something else. A change to the fields must bump
+the version and add a row, so that two toolchains that write different formats never read each other's sidecars as
+their own. -/
 open Lean
 
 /-- Every `.usage` format with the top-level fields it writes. -/
@@ -17,7 +18,15 @@ def formats : List (Nat × List String) := [
   (15, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
     "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
+    "specKeys", "specLookups", "used", "version"]),
+  (20, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
+    "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
+    "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
     "specKeys", "specLookups", "used", "version"])]
+
+/-- Versions whose fields are an earlier version's, each with why its records mean something else. -/
+def meaningOnly : List (Nat × String) := [
+  (20, "15's fields; the digested state imports have no exported-axioms row, and the build service's compiles write it")]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") "def a := 1\n"
@@ -31,9 +40,10 @@ def formats : List (Nat × List String) := [
   let v := ModuleUsage.usageVersion
   let written := (j.getObjValAs? Nat "version").toOption == some v
   let tableMatch := formats.lookup v == some fields
-  let sets := formats.map (·.2)
+  let sets := (formats.filter fun (v, _) => (meaningOnly.lookup v).isNone).map (·.2)
   let distinctVersions := (formats.map (·.1)).eraseDups.length == formats.length
-  let distinctSets := sets.eraseDups.length == sets.length
+  let distinctSets := sets.eraseDups.length == sets.length &&
+    meaningOnly.all fun (v, _) => (formats.lookup v).any fun fs => formats.any fun (w, gs) => w < v && gs == fs
   IO.println s!"version {v} written {written}"
   IO.println s!"fields match the table: {tableMatch}"
   IO.println s!"versions distinct: {distinctVersions} field sets distinct: {distinctSets}"
