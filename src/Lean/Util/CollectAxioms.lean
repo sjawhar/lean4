@@ -263,7 +263,7 @@ public inductive CollectAxioms.OnUnresolved where
   | ignore
   deriving Inhabited, BEq
 
-private def CollectAxioms.finish [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m]
+def CollectAxioms.finish [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m]
     [MonadLiftT IO m] (constName : Name) (result : CollectedAxioms)
     (onUnresolved : CollectAxioms.OnUnresolved) : m (Array Name) := do
   let { axioms, unresolved } := result
