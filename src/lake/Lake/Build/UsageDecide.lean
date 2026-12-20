@@ -614,6 +614,19 @@ public def Module.usageFiles (mod : Module) : UsageFiles :=
 public def Module.usageEligible (mod : Module) (presetup : ModulePreSetup) : Except UsageDecide.Refusal Unit :=
   UsageDecide.usageEligible mod.name presetup.isModule mod.shouldPrecompile
 
+/-- The refusal of Lake's binding check at `artifact` (`Module.usageFacts`, `Module.eagerFacts`). -/
+def bindingRefusal (mod : Name) (artifact reason : String) : UsageDecide.Refusal :=
+  ({rule := "binding", check? := "binding", module? := mod, artifact? := artifact}, reason)
+
+/-- The refusal of Lake's `modsys` check (`Module.usageFacts`, `Module.eagerFacts`). -/
+def modsysRefusal (mod : Name) : UsageDecide.Refusal :=
+  ({rule := "modsys", check? := "modsys", module? := mod}, "a module-system file of its closure changed")
+
+/-- The refusal of Lake's `usage` check (`Module.usageFacts`, `Module.eagerFacts`). -/
+def usageRefusal (mod : Name) : UsageDecide.Refusal :=
+  ({rule := "usage-record", check? := "usage", module? := mod, artifact? := ".usage"},
+    "its usage record is missing or is not the one its key was written from")
+
 /--
 Lake's facts for a decision of `mod` (`UsageDecide.Facts`), read from `files` in `hashes`, the module's decision
 (`ContentHashes`): its `.usekey` (read by `binding`, which later facts take), its `.usage` (as the key names it), the
@@ -635,8 +648,6 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let mut closure := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
     closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace := ← closureFindable snap m }
-  let bindingSite (artifact : String) : UsageDecide.RefusalSite :=
-    {rule := "binding", check? := "binding", module? := mod.name, artifact? := artifact}
   return {
     module := mod.name
     eligible := mod.usageEligible presetup
@@ -645,17 +656,16 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     directModules := directModules presetup
     binding := do
       let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
-        | return .error (bindingSite ".usekey", "it has no usage key")
+        | return .error (bindingRefusal mod.name ".usekey" "it has no usage key")
       keyRef.set key
       if key.localHash != presetup.localTrace.hash then
-        return .error (bindingSite "local-trace", "its local inputs changed")
+        return .error (bindingRefusal mod.name "local-trace" "its local inputs changed")
       unless (← contentHash hashes files.olean) == key.olean do
-        return .error (bindingSite ".olean", "its usage record describes another .olean")
+        return .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
       return .ok ()
     modsys := do
       unless (← modsysHash hashes importArts) == (← getKey).modsys do
-        return .error ({rule := "modsys", check? := "modsys", module? := mod.name},
-          "a module-system file of its closure changed")
+        return .error (modsysRefusal mod.name)
       return .ok ()
     closureChangedFast := do
       if let some changed ← changedDirectImport? hashes presetup importArts (← getKey) files.usekey then
@@ -665,8 +675,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     recordedClosure := return (← getKey).closure
     usage := do
       let some (usage, _) ← readOwnUsage files.usage (expected? := (← getKey).usage)
-        | return .error ({rule := "usage-record", check? := "usage", module? := mod.name, artifact? := ".usage"},
-            "its usage record is missing or is not the one its key was written from")
+        | return .error (usageRefusal mod.name)
       usageRef.set usage
       return .ok usage
     view := fun m => return (← importUsage? hashes importArts m).map (·.2)
@@ -688,6 +697,133 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     modsysKernel := fun ms => modsysKernels hashes importArts ms
     toolchainKernel := toolchainKernel presetup hashes importArts
   }
+
+/--
+`Facts Id` for a decision of `mod` read eagerly from `files` and the closure's files (`importArts`), as the merge-queue
+gate reads its facts: every fact `decide` can ask, read before it decides, from the files' bytes, with no record or
+hash that the build's caches or the lazy decision (`Module.usageFacts`) hold. The binding and the `modsys` pin hash the
+bytes (`ModuleUsage.fileDigest`); each closure module's record is read from its sidecars (`readImportSidecars?`) and
+bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and `.olean`s read, for every module the
+`.usage` names; a module-system file's kernel constants are read from its `.olean` parts. The toolchain modules'
+kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
+order from the build's module graph. The shortcut `closureChangedFast` is not taken. A fact that cannot be read answers
+a refusal (`eager-unread`). With `perturb`, the binding hashes the `.olean`'s bytes with the last byte changed: the
+control of the eager run (`LAKE_USAGE_DECIDE_EAGER=perturb`), whose decision must differ from the lazy one's.
+-/
+def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
+    (files : UsageFiles) (perturb : Bool) : JobM (UsageDecide.Facts Id) := do
+  let ws ← getWorkspace
+  let unread (fact : String) : UsageDecide.Refusal :=
+    ({rule := "eager-unread", check? := fact, module? := mod.name}, s!"the eager read of its fact {fact} failed")
+  let key? ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
+  let oleanDigest ← if perturb then do
+      let bytes ← IO.FS.readBinFile files.olean
+      let last := bytes.size - 1
+      let bytes := if bytes.size > 0 then bytes.set! last (bytes.get! last ^^^ 1) else bytes.push 1
+      pure (ModuleUsage.fileDigestOfBytes bytes)
+    else ModuleUsage.fileDigest files.olean
+  let binding : Except UsageDecide.Refusal Unit := match key? with
+    | none => .error (bindingRefusal mod.name ".usekey" "it has no usage key")
+    | some key =>
+      if key.localHash != presetup.localTrace.hash then
+        .error (bindingRefusal mod.name "local-trace" "its local inputs changed")
+      else if oleanDigest != key.olean then
+        .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
+      else .ok ()
+  -- the pin of the closure's module-system files, as `modsysHash` encodes it, from their bytes
+  let mut pin : ModuleUsage.Enc := {}
+  for (m, arts) in importArts do
+    if arts.oleanServer?.isSome then
+      let paths := arts.toArrays.flatten
+      pin := pin.name m |>.nat paths.size
+      for path in paths do
+        pin := pin.digest (← ModuleUsage.fileDigest path)
+  let modsys : Except UsageDecide.Refusal Unit := match key? with
+    | none => .error (unread "modsys")
+    | some key => if pin.finish == key.modsys then .ok () else .error (modsysRefusal mod.name)
+  let usage? ← match key? with
+    | some key => do
+      let r ← readOwnUsage files.usage (expected? := key.usage)
+      pure (r.map (·.1))
+    | none => pure none
+  let mut closure := Array.emptyWithCapacity importArts.size
+  for (m, arts) in importArts do
+    let workspace := (← findModule? m).isSome
+    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace }
+  -- each closure module's record, bound to its `.olean`'s bytes
+  let mut views : NameMap UsageImport := {}
+  for (m, arts) in importArts do
+    let some olean := arts.olean? | continue
+    let some (keyOlean?, imp) ← readImportSidecars? olean arts.oleanServer?.isSome | continue
+    if let some keyOlean := keyOlean? then
+      unless (← ModuleUsage.fileDigest olean) == keyOlean do continue
+    views := views.insert m imp
+  -- the kind of every module the closure holds or the `.usage` names, and its `extra` modules' `.olean`s
+  let mut names : NameSet := importArts.foldl (fun s m _ => s.insert m) {}
+  let mut extraOleans : NameMap Bool := {}
+  if let some u := usage? then
+    for (mm, _, _) in u.found do names := names.insert mm
+    for (mm, _) in u.readHeaders do names := names.insert mm
+    for (_, mm, _, _) in u.readDecls do names := names.insert mm
+    for (_, mm, _) in u.readModules do names := names.insert mm
+    for (mm, _) in u.used do names := names.insert mm
+    for mm in u.extra do
+      names := names.insert mm
+      let ok ← match key?.bind (·.extra.find? mm), (importArts.find? mm).bind (·.olean?) with
+        | some (oleanHash, _), some olean => do
+          let d ← ModuleUsage.fileDigest olean
+          pure (views.contains mm && d == oleanHash)
+        | _, _ => pure false
+      extraOleans := extraOleans.insert mm ok
+  let mut kinds : NameMap UsageDecide.ModuleKind := {}
+  for mm in names do
+    let k : UsageDecide.ModuleKind ← do
+      if importArts.contains mm then
+        pure (if (← findModule? mm).isSome then .closure else .toolchain)
+      else
+        pure (if (ws.findModule? mm).isSome then .otherWorkspace else .toolchain)
+    kinds := kinds.insert mm k
+  let importOrder := (← (← mod.transImports.fetch).await).map (·.name)
+  let resolved ← match files.resolved?, usage? with
+    | some resolvedFile, some u => readResolvedSidecar u resolvedFile
+    | _, _ => pure none
+  -- the module-system files' kernel constants, for the modules `decide` asks for, in closure order
+  let moduleFiles := closure.filter (fun c => c.workspace && c.isModuleFile) |>.map (·.name)
+  let githashOk := (← getLeanInstall).githash == Lean.githash
+  let kernels ← moduleFiles.mapM fun mm => do
+    let some arts := importArts.find? mm | return none
+    unless githashOk && arts.oleanPrivate?.isSome do return none
+    return (← readKernelProvides (readModuleDataParts (arts.oleanParts false))).map (·.1)
+  let reached ← toolchainKernel presetup (← ContentHashes.new) importArts
+  return {
+    module := mod.name, eligible := mod.usageEligible presetup, sealBreach? := presetup.sealBreach?, closure
+    directModules := directModules presetup
+    binding := pure binding
+    modsys := pure modsys
+    closureChangedFast := pure false
+    recordedClosure := pure (key?.elim default (·.closure))
+    usage := pure (match key?, usage? with
+      | none, _ => .error (unread "usage")
+      | some _, none => .error (usageRefusal mod.name)
+      | some _, some u => .ok u)
+    view := fun mm => pure (views.find? mm)
+    kind := fun mm => pure ((kinds.find? mm).getD .unknown)
+    extraRecorded := fun mm => pure ((key?.bind (·.extra.find? mm)).map (·.2))
+    extraOlean := fun mm => pure ((extraOleans.find? mm).getD false)
+    prefetch := fun _ => pure ()
+    importOrder := pure importOrder
+    resolved := pure resolved
+    modsysKernel := fun ms => pure (if ms == moduleFiles then kernels else ms.map fun _ => none)
+    toolchainKernel := pure reached
+  }
+
+/-- Whether a build compares each usage decision with `decidePure` on facts read eagerly from the same files
+(`LAKE_USAGE_DECIDE_EAGER`, for tests): `none` if not; `some perturb` if so, where the value `perturb` sets `perturb`
+(`Module.eagerFacts`). -/
+def decideEager? : BaseIO (Option Bool) := do
+  match ← IO.getEnv "LAKE_USAGE_DECIDE_EAGER" with
+  | none | some "" => return none
+  | some v => return some (v == "perturb")
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
 `extraRecorded` and `prefetch`), and the module it was read for, if any. -/
@@ -894,7 +1030,8 @@ compile at a `read-error` site that names the fact whose read threw (`Facts.note
 the facts) and the module it was read for, with that fact `error`; the exception then goes on as before (the usage
 index's lookup compiles, and the module's own decision fails the job). With `LAKE_USAGE_DECIDE_REPLAY`
 (`decideReplay?`), logs whether `decidePure`, from the same answers, decides the same (`usage decide replay: M: same`),
-or logs an error with both decisions. -/
+or logs an error with both decisions; with `LAKE_USAGE_DECIDE_EAGER` (`decideEager?`), the same for `decidePure` on
+facts read eagerly from the same files (`Module.eagerFacts`, `usage decide eager: M: same`). -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (entry? : Option String := none) : JobM UsageVerdict := do
@@ -923,12 +1060,22 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     match decision with
     | .keep => attempt "keep" .null .null
     | .compile site reason => attempt "compile" (toJson site) (toJson reason)
+  let text : UsageDecide.Decision → String
+    | .keep => "keep"
+    | .compile site reason => s!"compile at {site.rule}: {reason}"
   if let some again := replayed? then
-    let text : UsageDecide.Decision → String
-      | .keep => "keep"
-      | .compile site reason => s!"compile at {site.rule}: {reason}"
     if again == decision then logInfo s!"usage decide replay: {mod.name}: same"
     else logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}"
+  if let some perturb ← decideEager? then
+    let eager? ← id do
+      try some <$> mod.eagerFacts presetup importArts files perturb
+      catch _ => pure none
+    match eager? with
+    | some eager =>
+      let again := UsageDecide.decidePure eager
+      if again == decision then logInfo s!"usage decide eager: {mod.name}: same"
+      else logError s!"usage decide eager: {mod.name}: differs: Lake {text decision}; eager {text again}"
+    | none => logError s!"usage decide eager: {mod.name}: differs: the eager read of its facts failed"
   let verdict := match decision with
     | .keep => UsageVerdict.upToDate
     | .compile _ reason => .compile reason
