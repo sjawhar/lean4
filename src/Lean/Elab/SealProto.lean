@@ -249,14 +249,16 @@ def valueReasons (value : Expr) : StateT St MetaM (Array String × Array Name) :
 /-- The direct reasons of workspace declaration `n`, the code references to walk, and the checked evaluation
 primitives it uses. -/
 def directOf (env : Environment) (n : Name) (value? : Option Expr) (type : Expr) :
-    StateT St MetaM (Array String × Array Name × Array Name) := do
+    StateT St MetaM (Array String × Array Name × Array Name × Array Name) := do
   let mut reasons := #[]
   let mut refs := #[]
   let mut evals := #[]
+  let mut unsafes := #[]
   if let some v := value? then
     for c in v.getUsedConstants do
       if punPrimitives.contains c then reasons := reasons.push s!"uses {c}"
       else refs := refs.push c
+      if isToolchain env c && (env.find? c).any (·.isUnsafe) then unsafes := unsafes.push c
     let (rs, es) ← valueReasons v
     reasons := reasons ++ rs
     evals := es
@@ -269,7 +271,7 @@ def directOf (env : Environment) (n : Name) (value? : Option Expr) (type : Expr)
           ((env.find? n |>.map (·.levelParams) |>.getD []).map Level.param) == type
       unless ok do reasons := reasons.push s!"implemented_by {t} has another type"
   if let some f := getInitFnNameFor? env n then refs := refs.push f
-  return (reasons, refs, evals)
+  return (reasons, refs, evals, unsafes)
 
 structure Hit where
   src : Name
@@ -296,10 +298,12 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     (parent, visited, queue) := enqueue parent visited queue none r
   -- discarded environments' declarations: not in `env`, walked from their recorded value
   let mut evalSites : Array (Name × Name) := #[]
+  let mut unsafeSites : Array (Name × Name) := #[]
   for (n, type, v) in extra do
-    let (rs, refs, es) ← directOf env n (some v) type
+    let (rs, refs, es, us) ← directOf env n (some v) type
     for w in rs do hits := hits.push { src := n, why := w, exempt := false }
     for p in es do evalSites := evalSites.push (n, p)
+    for u in us do unsafeSites := unsafeSites.push (n, u)
     visited := visited.insert n
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some n) r
@@ -308,9 +312,10 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     let w := queue[i]
     i := i + 1
     let some ci := env.find? w | continue
-    let (rs, refs, es) ← directOf env w ci.value? ci.type
+    let (rs, refs, es, us) ← directOf env w ci.value? ci.type
     for why in rs do hits := hits.push { src := w, why, exempt := isExempt env w }
     for p in es do evalSites := evalSites.push (w, p)
+    for u in us do unsafeSites := unsafeSites.push (w, u)
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some w) r
   let chain (w : Name) : String := Id.run do
@@ -334,6 +339,8 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     out := out ++ s!"\nSEAL-B1-CHAIN module={env.mainModule} {chain s}"
   for (w, p) in evalSites do
     out := out ++ s!"\nSEAL-B1-EVAL module={env.mainModule} site={w} siteModule={modOf env w} primitive={p}"
+  for (w, u) in unsafeSites do
+    out := out ++ s!"\nSEAL-B1-UNSAFE module={env.mainModule} site={w} siteModule={modOf env w} const={u}"
   return out
 
 /-- Prints the prototype's report for the compile that elaborated `env`. -/
