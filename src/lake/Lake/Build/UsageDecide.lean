@@ -1,0 +1,572 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lake.Build.UsageCutoff
+import all Lake.Build.UsageCutoff
+public import Lean.Util.ModuleUsage
+import Lake.Config.Monad
+
+/-!
+# The usage cutoff's verdict, over facts
+
+`Lake.UsageDecide.decide` decides whether a stale module may keep its last compile's outputs, from the facts its
+records and its closure's records give (`Facts`), and reads nothing else: no file, no environment. Lake's build and the
+merge-queue gate's `usage_verdict` are its two callers. Each gathers the facts its own way and gives them to `decide`,
+so both apply one rule, with one set of reasons (LINUX-2693; the design is dispatch://LINUX-2693/artifact/usage-decide-api-md).
+
+The facts are accessors in a monad `m`, so that a caller can keep its early exits and lazy reads: Lake checks the
+closure before it parses a `.usage`, reads a `.resolved` only when a provider changed, and walks the toolchain only
+when a constant is claimed. A caller with every fact at hand takes `m := Id` (`decidePure`). `decide`'s result does not
+depend on the order in which it calls the accessors, given accessors that answer the same each time.
+
+Three facts are each caller's own checks, because the two callers hash files differently (Lake: `contentHash` of the
+bytes; the gate: the `sha256` digests of its digests files): `binding` (the records are this module's, under this
+build's inputs, and bind the outputs a keep would take), `modsys` (the closure's module-system files have the bytes the
+compile read) and `extraOlean` (an `extra` module's `.olean` has the bytes the compile read). `decide` takes only their
+outcome, and the shared case table (`tests/lake/tests/usageDecide`) has a row on which each must refuse.
+
+Every refusal carries a structured site (`RefusalSite`): the rule, the caller check when one refused, and the module and
+artifact it concerns.
+-/
+
+open System Lean
+
+namespace Lake.UsageDecide
+
+/-- Where a refusal comes from: the rule that refused (a stable id, `RefusalSite.rule`), the caller check when one of the
+caller's own checks refused (`binding`, `modsys`, `usage`, `extraOlean`, `eligible`), and the module and the artifact
+it concerns, when there is one. -/
+public structure RefusalSite where
+  rule : String
+  check? : Option String := none
+  module? : Option Name := none
+  artifact? : Option String := none
+  deriving Inhabited, BEq, Repr
+
+public instance : ToJson RefusalSite where
+  toJson s := Json.mkObj [
+    ("rule", toJson s.rule),
+    ("check", toJson s.check?),
+    ("module", toJson (s.module?.map toString)),
+    ("artifact", toJson s.artifact?)]
+
+public instance : FromJson RefusalSite where
+  fromJson? j := do
+    let module? ← (j.getObjValAs? (Option String) "module")
+    return {
+      rule := ← j.getObjValAs? String "rule"
+      check? := ← j.getObjValAs? (Option String) "check"
+      module? := module?.map String.toName
+      artifact? := ← j.getObjValAs? (Option String) "artifact"
+    }
+
+/-- A verdict: keep the last compile's outputs, or compile, with the site and the reason of the first refusal. -/
+public inductive Decision where
+  | keep
+  | compile (site : RefusalSite) (reason : String)
+  deriving Inhabited, BEq, Repr
+
+/-- What a name that a record mentions is, to the build. -/
+public inductive ModuleKind where
+  /-- A workspace module of the decided module's import closure. -/
+  | closure
+  /-- A module the build does not compile (a toolchain module), pinned by the toolchain's githash; also a module of the
+  closure that is not a workspace module. -/
+  | toolchain
+  /-- A workspace module that is not in the decided module's import closure: an import edge to it was removed. -/
+  | otherWorkspace
+  /-- Neither, as far as the caller can tell. -/
+  | unknown
+  deriving Inhabited, BEq, Repr
+
+/-- A module of the decided module's import closure, as the build's setup gives it. -/
+public structure ClosureModule where
+  name : Name
+  /-- A module-system file: its bytes are the caller's `modsys` check, and it has no usage key. -/
+  isModuleFile : Bool
+  /-- A module the build compiles (Lake: `findModule?`). -/
+  workspace : Bool
+  deriving Inhabited, Repr
+
+/-- A refusal of one of the caller's own checks, with its site and reason. -/
+public abbrev Refusal := RefusalSite × String
+
+/-- The facts a verdict reads. The caller gathers them, from files or from memory; `decide` reads nothing else. -/
+public structure Facts (m : Type → Type) where
+  /-- The decided module. -/
+  module : Name
+  /-- Whether the module may be kept at all (`usageEligible`). -/
+  eligible : Except Refusal Unit
+  /-- A module of the closure that reaches a sealed toolchain module through `import all`, and that module
+  (`Module.sealBreach?`). -/
+  sealBreach? : Option (Name × Name)
+  /-- The modules of the import closure, sorted by `Name.quickLt`, each once. -/
+  closure : Array ClosureModule
+  /-- The direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
+  directModules : Array Name
+  /-- The caller's check that the last compile's records are this module's, under this build's inputs, and bind the
+  outputs a keep would take. -/
+  binding : m (Except Refusal Unit)
+  /-- The caller's check that the closure's module-system files have the bytes the last compile read. -/
+  modsys : m (Except Refusal Unit)
+  /-- A shortcut the caller may take to show that a direct import's closure changed (`true`); `false` if it takes none.
+  The fold of the closures (`recordedClosure`) shows the same, later. -/
+  closureChangedFast : m Bool
+  /-- The fold of the direct imports' closures as the last compile imported them (Lake: the `.usekey`'s `closure`). -/
+  recordedClosure : m ModuleUsage.Digest
+  /-- The last compile's `.usage`, the one the binding names, or the caller's refusal. -/
+  usage : m (Except Refusal UsageSidecar)
+  /-- The current record of a module of the closure, bound to its current outputs (Lake: `importUsage?`), or `none`
+  if there is none that binds. -/
+  view : Name → m (Option UsageImport)
+  /-- What a name that a record mentions is (`ModuleKind`). -/
+  kind : Name → m ModuleKind
+  /-- The `moduleDigest` of a workspace `extra` module as the last compile's records bind it (Lake: the `.usekey`'s
+  `extra`), or `none` if they do not record the module. -/
+  extraRecorded : Name → m (Option ModuleUsage.Digest)
+  /-- The caller's check that a workspace `extra` module's `.olean` has the bytes the last compile read. -/
+  extraOlean : Name → m Bool
+  /-- A hint that `decide` will read the views of these modules next, which the caller may read together. -/
+  prefetch : Array Name → m Unit
+  /-- The modules of the closure in Lean's import order (`importModulesCore`: each module after its imports, at its
+  first discovery). -/
+  importOrder : m (Array Name)
+  /-- The `.resolved` table whose bytes have the `.usage`'s `resolvedDigest`, or `none`. -/
+  resolved : m (Option ModuleUsage.ResolvedTable)
+  /-- Whether no module of the closure whose provides changed (`changed`) declares a kernel constant that another
+  declarer of the compile declares too (Lake: `UsageSidecar.kernelDisjoint`). -/
+  kernelDisjoint : Array (Name × UsageImport) → m Bool
+
+/-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
+public def usageEligible (module : Name) (isModule shouldPrecompile : Bool) : Except Refusal Unit :=
+  if isModule then
+    .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "module-system file"},
+      "it is a module-system file, which the usage cutoff does not keep")
+  else if shouldPrecompile then
+    .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "precompiled"},
+      "it is precompiled, which the usage cutoff does not keep")
+  else .ok ()
+
+/-- At most three of `names`, for a reason. -/
+public def sealedReadsText (names : Array Name) : String :=
+  ", ".intercalate (names.extract 0 3 |>.map toString).toList ++ (if names.size > 3 then ", ..." else "")
+
+/--
+Why an importer of a workspace module may run code that read imported data past the seal, from `imp?`, the record of
+that module which the importer's decision binds: the record names a reader past the seal (`UsageImport.sealedReads`),
+does not list every read (`sealedReadsComplete` false), or there is none, so nothing shows that it read none, and the
+importer fails closed. A record marked `noskip` for a heartbeat exhaustion, or for digests it could not compute, still
+lists every name the compile read.
+-/
+public def sealedReadsReason? (imp? : Option UsageImport) : Option String :=
+  let unshown := "so nothing shows that it read no imported data past the seal"
+  match imp? with
+  | none => some s!"has no current usage record, {unshown}"
+  | some imp =>
+    if !imp.sealedReads.isEmpty then some s!"read imported data past the seal ({sealedReadsText imp.sealedReads})"
+    else if !imp.sealedReadsComplete then some s!"has a usage record that may miss a read, {unshown}"
+    else none
+
+/-- Whether every workspace module of the closure carried digests when Lean compiled the module
+(`UsageSidecar.digested`, sorted as `closure` is by `Name.quickLt`). -/
+public def coversClosure (usage : UsageSidecar) (closure : Array ClosureModule) : Bool := Id.run do
+  let ds := usage.digested
+  let mut i := 0
+  for cm in closure do
+    while h : i < ds.size do
+      if Name.quickLt ds[i].1 cm.name then i := i + 1 else break
+    unless ds[i]?.any (·.1 == cm.name) do return false
+  return true
+
+/-- The reason for a changed closure. -/
+def closureChanged : String :=
+  "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+
+variable {m : Type → Type} [Monad m]
+
+/-- The fold of the direct imports' current closures, with their names, as Lake's `.usekey` records it: `none` if one
+has no current record. -/
+public def currentClosure (f : Facts m) : m (Option ModuleUsage.Digest) := do
+  let mods := f.directModules
+  let mut e := ({} : ModuleUsage.Enc).nat mods.size
+  for mm in mods do
+    let some imp ← f.view mm | return none
+    e := e.name mm |>.digest imp.closure
+  return some e.finish
+
+/-- Whether every edge of the closure is current: for every module `x` of the closure that is not a module-system file
+and every direct import `y` of `x` that `x`'s record lists with a closure, `y` is a module of the closure whose current
+`closure` is the one `x`'s compile imported. -/
+public def edgesCurrent (f : Facts m) : m Bool := do
+  let names : NameSet := f.closure.foldl (·.insert ·.name) {}
+  for cm in f.closure do
+    if cm.isModuleFile then continue
+    let some imp ← f.view cm.name | return false
+    for (y, recorded) in imp.importedClosures do
+      unless names.contains y do continue
+      let some cur ← f.view y | return false
+      unless cur.closure == recorded do return false
+  return true
+
+/-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
+workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
+that its changes touch no name the compile resolved, and then no changed module declares a constant another declarer
+of the compile declares (`Facts.kernelDisjoint`). -/
+public def resolvedUnchanged (f : Facts m) (usage : UsageSidecar) : m Bool := do
+  let mut changed := #[]
+  let mut table? : Option ModuleUsage.ResolvedTable := none
+  let ds := usage.digested
+  let mut i := 0
+  for cm in f.closure do
+    if cm.isModuleFile then continue
+    unless cm.workspace do continue
+    let mm := cm.name
+    while h : i < ds.size do
+      if Name.quickLt ds[i].1 mm then i := i + 1 else break
+    let some (_, recorded) := ds[i]?.filter (·.1 == mm) | return false
+    let some imp ← f.view mm | return false
+    if imp.providesDigest == recorded then continue
+    if usage.resolvedAll then return false
+    if table?.isNone then table? ← f.resolved
+    let some table := table? | return false
+    let declared := (usage.used.binSearch (mm, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2.map (·.1))
+    unless table.providerUnchanged mm imp.providedIds.get declared do return false
+    if imp.indirectIds.get.any table.entries.contains then return false
+    changed := changed.push (mm, imp)
+  if changed.isEmpty then return true
+  f.kernelDisjoint changed
+
+/-- Whether every specialization-cache key the module looked up has the same providers in its closure as when Lean
+compiled it (`Lean.ModuleUsage.specProviders` over the closure's non-module-system modules' keys). -/
+public def specProvidersUnchanged (f : Facts m) (usage : UsageSidecar) : m Bool := do
+  if usage.specLookups.isEmpty then return true
+  let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
+  for cm in f.closure do
+    if cm.isModuleFile then continue
+    let some imp ← f.view cm.name | return false
+    modules := modules.push (cm.name, imp.specKeys)
+  return ModuleUsage.specProviders (usage.specLookups.map (·.1)) modules == usage.specLookups
+
+/-- The first workspace module of the closure that is not a module-system file and has no current record that binds
+it. -/
+public def untrustedModule? (f : Facts m) : m (Option Name) := do
+  for cm in f.closure do
+    if cm.isModuleFile then continue
+    unless cm.workspace do continue
+    if (← f.view cm.name).isNone then return some cm.name
+  return none
+
+/-- The current record of `mm`, a module that a row of the `.usage` names for `what` (as in "whose constants it used"):
+`ok none` for a module to skip (a toolchain module), `ok (some imp)` for a module of the closure with a current
+record, and the refusal otherwise: no current record, gone from the import closure, or unknown to the caller. -/
+def rowView (f : Facts m) (mm : Name) (what : String) : m (Except Decision (Option UsageImport)) := do
+  match ← f.kind mm with
+  | .toolchain => return .ok none
+  | .closure =>
+    match ← f.view mm with
+    | some imp => return .ok (some imp)
+    | none =>
+      let site : RefusalSite := {rule := "no-current-record", module? := mm, artifact? := ".usage"}
+      return .error (.compile site s!"{mm}, {what}, has no current usage record")
+  | .otherWorkspace =>
+    let site : RefusalSite := {rule := "left-closure", module? := mm}
+    return .error (.compile site s!"{mm}, {what}, is no longer in its import closure")
+  | .unknown =>
+    let site : RefusalSite := {rule := "unknown-module", module? := mm}
+    return .error (.compile site s!"{mm}, {what}, is neither in its import closure nor in the toolchain")
+
+/--
+Decides a stale module from its facts: `keep` if nothing the module used changed meaning since Lean wrote its `.usage`,
+and `compile` with the site and reason of the first refusal otherwise. The checks, in order:
+
+- the module is eligible (`Facts.eligible`), and no module of its closure reaches a sealed module through `import all`;
+- the caller's `binding` and `modsys` checks;
+- its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`);
+- its `.usage` (the caller's `usage`) is complete (`noskip`), its compile named no reader past the seal, and it covers
+  the closure (`coversClosure`);
+- every workspace `extra` module is recorded, current, and unchanged (`Facts.extraOlean`, `moduleDigest`);
+- every edge of the closure is current (`edgesCurrent`), and every name it resolved resolves as before
+  (`resolvedUnchanged`);
+- no workspace module of the closure read imported data past the seal (`sealedReadsReason?`);
+- every by-name read, header read, entry read by declaration and by module, and every read over the closure in import
+  order (all constants, states, scopes, instances) agrees with the current records;
+- every constant it used has the same digest, every specialization-cache key the same providers, and every workspace
+  module of the closure has a current record that binds it (`untrustedModule?`).
+
+A name a row mentions that is a workspace module outside the closure refuses with `left-closure`, not as a missing
+record (`rowView`).
+-/
+public def decide (f : Facts m) : m Decision := do
+  if let .error (site, why) := f.eligible then return .compile site why
+  if let some (mm, s) := f.sealBreach? then
+    return .compile {rule := "seal-breach", module? := mm} <|
+      s!"{mm}, of its closure, can read imported data past the seal ({mm} reaches {s} through `import all`)"
+  if let .error (site, why) ← f.binding then return .compile site why
+  if let .error (site, why) ← f.modsys then return .compile site why
+  if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
+  f.prefetch f.directModules
+  let some closure ← currentClosure f
+    | return .compile {rule := "closure-unrecorded"} "a direct import has no usage record that shows its closure"
+  unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
+  let usage ← match ← f.usage with
+    | .ok usage => pure usage
+    | .error (site, why) => return .compile site why
+  if usage.noskip then
+    return .compile {rule := "noskip", artifact? := ".usage"} "its usage record may be incomplete"
+  unless usage.sealedReads.isEmpty do
+    return .compile {rule := "sealed-reads"} <|
+      s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"
+  unless coversClosure usage f.closure do
+    return .compile {rule := "uncovered-closure"} "a module of its closure had no usage digests when it was compiled"
+  for mm in usage.extra do
+    let kind ← f.kind mm
+    if kind == .toolchain then continue
+    let some recorded ← f.extraRecorded mm
+      | return .compile {rule := "extra-unrecorded", module? := mm, artifact? := ".usekey"} <|
+          s!"its usage key does not record {mm}, whose machinery it used"
+    match ← rowView f mm "whose machinery it used" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let olean ← f.extraOlean mm
+      unless olean && imp.moduleDigest == recorded do
+        return .compile
+          (if olean then {rule := "extra-changed", module? := mm}
+           else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean"})
+          s!"{mm}, whose machinery it used, changed"
+  let keyed := f.closure.filter (!·.isModuleFile) |>.map (·.name)
+  let modsys := f.closure.filter (·.isModuleFile) |>.map (·.name)
+  f.prefetch keyed
+  f.prefetch modsys
+  unless ← edgesCurrent f do
+    return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
+  unless ← resolvedUnchanged f usage do
+    return .compile {rule := "resolved-changed"} "a name it looked up, used or referred to may now resolve to another module"
+  for cm in f.closure do
+    unless cm.workspace do continue
+    if let some why := sealedReadsReason? (← f.view cm.name) then
+      return .compile {rule := "sealed-reads-closure", module? := cm.name} s!"{cm.name}, of its closure, {why}"
+  for (mm, n, recorded) in usage.found do
+    match ← rowView f mm s!"whose declaration {n} it read by name" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
+      let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
+      unless (whole.any (·.vouchedEq recorded)) || (exact.map ModuleUsage.exactReadDigest).any (·.vouchedEq recorded) do
+        return .compile {rule := "read-by-name", module? := mm} s!"a declaration it read by name, {n}, changed"
+  for (mm, recorded) in usage.readHeaders do
+    match ← rowView f mm "whose header it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      unless imp.headerDigest.vouchedEq recorded do
+        return .compile {rule := "read-header", module? := mm} s!"the ordered header of {mm} that it read changed"
+  for (ext, mm, n, recorded) in usage.readDecls do
+    match ← rowView f mm s!"whose {ext} entry of {n} it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
+        |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        return .compile {rule := "read-decl-entry", module? := mm} s!"the {ext} entry of {n} that it read changed"
+  for (ext, mm, recorded) in usage.readModules do
+    match ← rowView f mm s!"whose {ext} entries it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        return .compile {rule := "read-module-entries", module? := mm} s!"the {ext} entries of {mm} that it read changed"
+  if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
+      !usage.readInstances.isEmpty then
+    let workspace : NameSet := f.closure.foldl (init := {}) fun s cm => if cm.workspace then s.insert cm.name else s
+    let mut current : Array (Name × UsageImport) := #[]
+    let mut seen : NameSet := {}
+    for dep in ← f.importOrder do
+      unless workspace.contains dep do continue
+      let some imp ← f.view dep
+        | return .compile {rule := "no-current-record", module? := dep, artifact? := ".usage"} <|
+            s!"{dep}, whose imported data it read, has no current usage record"
+      current := current.push (dep, imp)
+      seen := seen.insert dep
+    for cm in f.closure do
+      if cm.workspace && !seen.contains cm.name then
+        return .compile {rule := "closure-order", module? := cm.name} <|
+          s!"the import order of {cm.name}, whose imported data it read, is unavailable"
+    let digest := ModuleUsage.readClosureDigest
+    if let some recorded := usage.foundAll then
+      unless (digest (current.map fun (mm, imp) =>
+          (mm, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
+        return .compile {rule := "read-all"} "it read every imported declaration, and a module of its closure changed"
+    let stateRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
+      usage.readStates.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
+    for (ext, recorded) in usage.readStates do
+      let now := digest (stateRows.getD ext #[])
+      unless now.vouchedEq recorded do
+        return .compile {rule := "read-states"} s!"the {ext} entries of its closure changed"
+    let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
+      usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
+    for (ext, ns, recorded) in usage.readScopes do
+      unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
+        return .compile {rule := "read-scopes"} s!"the {ext} entries of namespace {ns} in its closure changed"
+    let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
+      usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
+    for (cls, recorded) in usage.readInstances do
+      let now := digest (instRows.getD cls #[])
+      unless now.vouchedEq recorded do
+        return .compile {rule := "read-instances"} s!"the instances of {cls} in its closure changed"
+  f.prefetch <| ← usage.used.filterMapM fun (mm, _) => do
+    return if (← f.kind mm) == .closure then some mm else none
+  for (mm, consts) in usage.used do
+    match ← rowView f mm "whose constants it used" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      for (c, d) in consts do
+        unless imp.own.find? c == some d do
+          return .compile {rule := "used-constant", module? := mm} s!"a constant it used, {c}, changed meaning"
+  unless ← specProvidersUnchanged f usage do
+    return .compile {rule := "spec-providers"} "a specialization-cache key it looked up has other providers"
+  if let some mm ← untrustedModule? f then
+    return .compile {rule := "untrusted-closure-module", module? := mm, artifact? := ".usekey"} <|
+      s!"{mm}, of its closure, has no usage key that binds its records to its .olean"
+  return .keep
+
+/-- `decide` over facts at hand. -/
+public def decidePure (f : Facts Id) : Decision := decide f
+
+end UsageDecide
+
+/-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
+public inductive UsageVerdict
+  /-- Nothing the module used changed meaning, and every module of its closure has a trusted usage record: its
+  compile is skipped. -/
+  | upToDate
+  /--
+  Something the module used changed meaning, or its records cannot say that nothing did: it compiles.
+  -/
+  | compile (reason : String)
+
+/-- The files a usage verdict (`Module.usageVerdict`) reads: a module's own, or a cached compile's. -/
+public structure UsageFiles where
+  usekey : FilePath
+  usage : FilePath
+  olean : FilePath
+  resolved? : Option FilePath
+
+/-- The module's own `.usekey`, `.usage`, `.resolved`, and `.olean`, in its build directory. -/
+public def Module.usageFiles (mod : Module) : UsageFiles :=
+  {usekey := mod.usekeyFile, usage := mod.usageFile, olean := mod.oleanFile, resolved? := some mod.resolvedFile}
+
+/-- Whether the usage cutoff may keep `mod` at all (`UsageDecide.usageEligible`). -/
+public def Module.usageEligible (mod : Module) (presetup : ModulePreSetup) : Except UsageDecide.Refusal Unit :=
+  UsageDecide.usageEligible mod.name presetup.isModule mod.shouldPrecompile
+
+/--
+Lake's facts for a decision of `mod` (`UsageDecide.Facts`), read from `files` in `hashes`, the module's decision
+(`ContentHashes`): its `.usekey` (read by `binding`, which later facts take), its `.usage` (as the key names it), the
+closure's records bound to their current outputs (`importUsage?`), and the build's view of which names are workspace
+modules (the closure's cells, else `findModule?`).
+-/
+def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
+    (hashes : ContentHashes) (files : UsageFiles) : JobM (UsageDecide.Facts JobM) := do
+  let keyRef ← IO.mkRef (none : Option UsekeySidecar)
+  let usageRef ← IO.mkRef (none : Option UsageSidecar)
+  let getKey : JobM UsekeySidecar := do
+    let some key ← keyRef.get | error s!"{mod.name}: usage decision read its key before binding it"
+    return key
+  let getUsage : JobM UsageSidecar := do
+    let some usage ← usageRef.get | error s!"{mod.name}: usage decision read its usage before binding it"
+    return usage
+  let ws ← getWorkspace
+  let snap ← usageFactsSnapshot
+  let mut closure := Array.emptyWithCapacity importArts.size
+  for (m, arts) in importArts do
+    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace := ← closureFindable snap m }
+  let bindingSite (artifact : String) : UsageDecide.RefusalSite :=
+    {rule := "binding", check? := "binding", module? := mod.name, artifact? := artifact}
+  return {
+    module := mod.name
+    eligible := mod.usageEligible presetup
+    sealBreach? := presetup.sealBreach?
+    closure
+    directModules := directModules presetup
+    binding := do
+      let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
+        | return .error (bindingSite ".usekey", "it has no usage key")
+      keyRef.set key
+      if key.localHash != presetup.localTrace.hash then
+        return .error (bindingSite "local-trace", "its local inputs changed")
+      unless (← contentHash hashes files.olean) == key.olean do
+        return .error (bindingSite ".olean", "its usage record describes another .olean")
+      return .ok ()
+    modsys := do
+      unless (← modsysHash hashes importArts) == (← getKey).modsys do
+        return .error ({rule := "modsys", check? := "modsys", module? := mod.name},
+          "a module-system file of its closure changed")
+      return .ok ()
+    closureChangedFast := do
+      if let some changed ← changedDirectImport? hashes presetup importArts (← getKey) files.usekey then
+        hashes.changedImport.set (some changed)
+        return true
+      return false
+    recordedClosure := return (← getKey).closure
+    usage := do
+      let some (usage, _) ← readOwnUsage files.usage (expected? := (← getKey).usage)
+        | return .error ({rule := "usage-record", check? := "usage", module? := mod.name, artifact? := ".usage"},
+            "its usage record is missing or is not the one its key was written from")
+      usageRef.set usage
+      return .ok usage
+    view := fun m => return (← importUsage? hashes importArts m).map (·.2)
+    kind := fun m => do
+      if importArts.contains m then
+        return if ← closureFindable snap m then .closure else .toolchain
+      return if (ws.findModule? m).isSome then .otherWorkspace else .toolchain
+    extraRecorded := fun m => return ((← getKey).extra.find? m).map (·.2)
+    extraOlean := fun m => do
+      let some (olean, _) ← importUsage? hashes importArts m | return false
+      let some (oleanHash, _) := (← getKey).extra.find? m | return false
+      return (← contentHash hashes olean) == oleanHash
+    prefetch := fun ms => readImports hashes importArts ms
+    importOrder := return (← (← mod.transImports.fetch).await).map (·.name)
+    resolved := do
+      match files.resolved? with
+      | some resolvedFile => readResolvedSidecar (← getUsage) resolvedFile
+      | none => return none
+    kernelDisjoint := fun changed => do (← getUsage).kernelDisjoint presetup hashes importArts changed
+  }
+
+/--
+Decides a stale module from its usage records (`UsageDecide.decide` over `Module.usageFacts`). The records are
+`files`: by default the module's own, in its build directory; the usage index's lookup
+(`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in `hashes`,
+the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
+(`countedInFlight`).
+-/
+def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    JobM UsageDecide.Decision := countedInFlight do
+  UsageDecide.decide (← mod.usageFacts presetup importArts hashes files)
+
+/-- Checks all recorded imported reads and logs the verdict, including every compile reason,
+under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
+public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    JobM UsageVerdict := do
+  let verdict := match ← mod.usageDecision presetup importArts hashes files with
+    | .keep => UsageVerdict.upToDate
+    | .compile _ reason => .compile reason
+  if ← logsUsageCutoffRecords then
+    let result := match verdict with
+      | .compile reason => s!"compile: {reason}"
+      | .upToDate => "upToDate"
+    logVerbose s!"usage cutoff: decision {mod.name}: {result}"
+  return verdict
+
+end Lake

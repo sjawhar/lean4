@@ -35,3 +35,4 @@ public import Lake.Build.Targets
 public import Lake.Build.Topological
 public import Lake.Build.Trace
 public import Lake.Build.UsageCutoff
+public import Lake.Build.UsageDecide
