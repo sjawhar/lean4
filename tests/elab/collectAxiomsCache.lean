@@ -58,7 +58,9 @@ theorem cacheSharedRight : True ∧ True := ⟨trivial, cacheSorry⟩
       let ctx : Core.Context := { fileName := "<collectAxiomsCache>", fileMap := default }
       let (r, _) ← (collectAxiomsCore ``Classical.em : CoreM _).toIO ctx { env }
       let (u, _) ← (uncached ``Classical.em false).toIO ctx { env }
-      return same r u && !same r planted
+      let (localResult, _) ← (collectAxiomsCore ``Classical.em (localOnly := true) : CoreM _).toIO ctx { env }
+      let (localExpected, _) ← (uncached ``Classical.em true).toIO ctx { env }
+      return same r u && !same r planted && same localResult localExpected && !same r localResult
     finally
       -- Drop borrowed imported names before `withImportModules` explicitly frees their regions.
       clearCollectAxiomsCache

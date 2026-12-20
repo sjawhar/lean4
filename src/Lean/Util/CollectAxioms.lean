@@ -65,8 +65,9 @@ structure State where
 
 abbrev M := ReaderT Context $ StateM State
 
-def runM (env : Environment) (x : M α) (localOnly := false) : α :=
-  x.run { env, localOnly } |>.run' {}
+def runM (env : Environment) (x : M α) (localOnly := false)
+    (shared : NameMap CollectedAxioms := {}) : α :=
+  x.run { env, localOnly, shared } |>.run' {}
 
 /--
 Final results of imported constants for one imported-constants view, `localOnly` value and pair of
@@ -204,7 +205,9 @@ def collectAndGet (c : Name) : M CollectedAxioms := do
           e.recordReads == recordReads && e.recordResolved == recordResolved
       let entries ← sharedResultsRef.get
       let shared := (entries.find? sameKey).map (·.results) |>.getD {}
-      let (a, s) := (x.run { env, localOnly, shared }).run {}
+      let (a, s) := runM env (localOnly := localOnly) (shared := shared) do
+        let a ← x
+        return (a, ← get)
       unless s.completedImports.isEmpty do
         sharedResultsRef.modify fun es =>
           let old := (es.find? sameKey).map (·.results) |>.getD {}
@@ -228,7 +231,8 @@ def collectOneShared (env : Environment) (c : Name) (localOnly : Bool) : Collect
 
 unsafe def collectManyCoreSharedUnsafe (env : Environment) (cs : Array Name) (localOnly : Bool) :
     Array (Name × CollectedAxioms) :=
-  runSharedUnsafe env (cs.mapM fun c => return (c, ← collectAndGet c)) localOnly
+  if cs.isEmpty then #[] else
+    runSharedUnsafe env (cs.mapM fun c => return (c, ← collectAndGet c)) localOnly
 
 @[implemented_by collectManyCoreSharedUnsafe]
 def collectManyCoreShared (env : Environment) (cs : Array Name) (localOnly : Bool) :
@@ -237,7 +241,7 @@ def collectManyCoreShared (env : Environment) (cs : Array Name) (localOnly : Boo
 
 unsafe def collectManySharedUnsafe (env : Environment) (cs : Array Name) :
     Array CollectedAxioms :=
-  runSharedUnsafe env (cs.mapM collectAndGet)
+  if cs.isEmpty then #[] else runSharedUnsafe env (cs.mapM collectAndGet)
 
 @[implemented_by collectManySharedUnsafe]
 def collectManyShared (env : Environment) (cs : Array Name) : Array CollectedAxioms :=
