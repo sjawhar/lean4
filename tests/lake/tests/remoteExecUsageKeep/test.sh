@@ -69,20 +69,23 @@ match_text 'Replayed T.B' "$W/replay.out"
 test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results replay
 assert_record "$W/seed-B.trace" "$W/service/$OUT/B.trace" "$W/replay.jsonl"
 
-# The importer needs a compile, but it takes the kept .olean by path, without a promotion.
+# The importer needs a compile, but it takes the kept .olean without a promotion: by the digest of the kept outputs'
+# record, which is the digest of the kept file's bytes.
 cp -r "$W/service" "$W/importer"
 printf '\ndef cEdit : Nat := c + 1\n' >> "$W/importer/T/C.lean"
 remote_build importer "$W/importer" T.C
 test_cmd_eq T.C run_targets importer
 match_text 'executed T.C' <(remote_results importer)
 "$PYTHON" - "$W/importer.requests" "$W/importer" "$OUT" <<'PY'
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 
 log, tree, out = map(Path, sys.argv[1:])
 req, = (r['params'] for r in map(json.loads, log.read_text().splitlines()) if r.get('method') == 'run')
 imp, = (i for i in req['inputs'] if i['rel'] == 'lib/cutoff.0/T/B.olean')
-assert (tree / imp['path']).resolve() == (tree / out / 'B.olean').resolve(), imp
+want = json.loads((tree / out / 'B.trace').read_text())['remote']['outputs']['olean']['digest']
+assert 'path' not in imp and imp['digest'] == want, (imp, want)
+assert hashlib.sha256((tree / out / 'B.olean').read_bytes()).hexdigest() in json.dumps(want), (want,)
 PY
 
 # A used edit runs B before C, and the unused/used/revert sequence agrees with local mode.
