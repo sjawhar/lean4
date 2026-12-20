@@ -716,7 +716,7 @@ fails, the line is `error` with code `canceled` for a canceled job, else `outcom
 `done` accepts, it is `outcome`. A line that cannot be written fails the job.
 -/
 public def withRemoteLine (target : String) (write : RemoteOutcome → IO Unit) (outcome : IO.Ref RemoteOutcome)
-    (act : JobM α) (done : α → Bool := fun _ => true) : JobM α := do
+    (act : JobK ρ α) (done : α → Bool := fun _ => true) : JobK ρ α := do
   let writeLine (o : RemoteOutcome) : JobM Unit := do
     if let .error e ← (write o).toBaseIO then
       error (remoteLineAppendFailure target e)
@@ -982,6 +982,15 @@ def noteUnreachable (s : RemoteSession) (epoch : Nat) (msg : String) : BaseIO Un
         if s.cfg.fallback == .compileLocally then
           startProbeTimer s.client s.cfg.endpoint s.leanGithash
 
+/-- The message that `callService` notes (`noteUnreachable`) for an answer, if it notes one. -/
+def unreachableMessage? (s : RemoteSession) (lost : Array RemoteExec.Digest) :
+    Except RemoteExec.Error Json → Option String
+  | .error e =>
+    if e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then
+      some s!"build service at {s.cfg.endpoint} did not answer: {e.message}"
+    else none
+  | .ok _ => none
+
 /-- Sends one request on the session's connection; `epoch` is `remoteEpoch`, read before the request
 was sent. An `UNAVAILABLE` answer means the service did not answer (contract C5.1): see
 `noteUnreachable`. Under `wait` the decision is left alone here (as in `admitHello` under every
@@ -993,35 +1002,62 @@ either. -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error Json) := do
   let r ← RemoteExec.call s.client method params
-  if let .error e := r then
-    if e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then
-      noteUnreachable s epoch s!"build service at {s.cfg.endpoint} did not answer: {e.message}"
+  if let some msg := unreachableMessage? s lost r then
+    noteUnreachable s epoch msg
   return r
+
+/-- `callService` without its wait: sends the request and returns the task of its answer without
+waiting for it. The task ends once the answer has come and `callService`'s `noteUnreachable` has run
+for it, and holds what `callService` returns. -/
+def callServiceTask (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
+    (lost : Array RemoteExec.Digest := #[]) : BaseIO (Task (Except RemoteExec.Error Json)) := do
+  let answer ← RemoteExec.callTask s.client method params
+  -- `sync` runs on the bridge's reader, which must not block on `remoteDecisionRef` (`ensureDecision`
+  -- holds it through a `hello`): only a note takes a task of its own
+  BaseIO.bindTask answer (sync := true) fun r => do
+    let some msg := unreachableMessage? s lost r
+      | return .pure r
+    BaseIO.asTask (prio := .max) do
+      noteUnreachable s epoch msg
+      return r
+
+/-- Sends a request and waits for its answer by `MonadWaitTask`: in `JobK` the wait holds no thread
+(`callServiceTask`), else it is `callService`'s. -/
+def callServiceWait [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
+    (lost : Array RemoteExec.Digest := #[]) : m (Except RemoteExec.Error Json) :=
+  waitTask (callServiceTask s epoch method params lost) (callService s epoch method params lost)
+
+/-- `runAction`'s result for the answer to its `run` request. -/
+def parseRunAnswer (r : Except RemoteExec.Error Json) : Except RemoteExec.Error RemoteExec.RunResult :=
+  r.bind fun j => (RemoteExec.RunResult.ofJson? j).mapError fun msg =>
+    {code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
 
 /-- Sends a `run` request and parses its result; `epoch` is `remoteEpoch`, read before, and `lost` the
 inputs whose loss the caller handles (see `callService`). A result that does not parse is an `internal`
-error whose code text is Lake's `malformed-result`, the code of its line. -/
-public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : Array RemoteExec.Digest := #[]) :
-    JobM (Except RemoteExec.Error RemoteExec.RunResult) := do
-  match ← callService s epoch "run" params lost with
-  | .error e => return .error e
-  | .ok j => match RemoteExec.RunResult.ofJson? j with
-    | .ok r => return .ok r
-    | .error msg => return .error {
-        code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
+error whose code text is Lake's `malformed-result`, the code of its line. The wait for the answer is
+`callServiceWait`'s. -/
+public def runAction [Functor m] [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (params : Json)
+    (lost : Array RemoteExec.Digest := #[]) : m (Except RemoteExec.Error RemoteExec.RunResult) :=
+  parseRunAnswer <$> callServiceWait s epoch "run" params lost
 
-/-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
-before (see `callService`). -/
-public def materializeFiles (s : RemoteSession) (epoch : Nat)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) :
-    JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
+/-- The params of a `materialize` request for `files`. -/
+def materializeParams (files : Array (RemoteExec.Digest × FilePath × Bool)) : Json :=
   let arr := files.map fun (d, p, exe) =>
     Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
-  match ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) with
-  | .error e => return .error e
-  | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
-    | .ok r => return .ok r
-    | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
+  Json.mkObj [("files", Json.arr arr)]
+
+/-- `materializeFiles`'s result for the answer to its `materialize` request. -/
+def parseMaterializeAnswer (r : Except RemoteExec.Error Json) :
+    Except RemoteExec.Error RemoteExec.MaterializeResult :=
+  r.bind fun j => (RemoteExec.MaterializeResult.ofJson? j).mapError fun msg =>
+    {code := .internal, message := s!"malformed materialize result: {msg}"}
+
+/-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
+before (see `callService`). The wait for the answer is `callServiceWait`'s. -/
+public def materializeFiles [Functor m] [MonadWaitTask m] (s : RemoteSession) (epoch : Nat)
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) :
+    m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
+  parseMaterializeAnswer <$> callServiceWait s epoch "materialize" (materializeParams files)
 
 /-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
 The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
@@ -1079,7 +1115,7 @@ builds on this machine. Every other failure is the job's. Each time the job rest
 on the `lake: retries:` line (`recordRemoteRetry`).
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (build : ServiceAttempt → JobM α) : JobM (Option α) := do
+    (build : ServiceAttempt → JobK ρ α) : JobK ρ (Option α) := do
   let mut attempts := 1
   repeat
     let why ← IO.mkRef (none : Option (String × Nat))
@@ -1120,7 +1156,7 @@ when the job fails there under `fail`.
 -/
 public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
     (pos : Log.Pos) (target : String) (count : Bool → JobM Unit) (cached : Bool)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobK ρ Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
   | .ok _ => count cached
@@ -1202,26 +1238,28 @@ Runs `act`, the promotion of the input `key`, once per map `promises`, a build's
 `NativeBuildState.promotions`): a job that needs the input while it runs waits for its result, and every later job gets
 that result. A promotion that met a service that did not answer is not kept, so a later request promotes again. A
 promotion that fails with an error ends as `failed` with the error's messages, which leave the log of the job that ran
-it.
+it. Returns the result with whether `promises` keeps it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
     (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
-    (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α) := do
+    (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α × Bool) := do
+  let keeps (r : Except PromotionError α) : Bool := !(r matches .error (.unavailable ..))
   let (promise, owner) ← (promises.atomically (m := BaseIO) do
     if let some p := (← get)[key]? then return (p, false)
     let p ← IO.Promise.new
     modify (·.insert key p)
     return (p, true) : BaseIO _)
   unless owner do
-    return (← IO.wait promise.result?).getD (.error (.failed "the promotion of an input ended with no result"))
+    let r := (← IO.wait promise.result?).getD (.error (.failed "the promotion of an input ended with no result"))
+    return (r, keeps r)
   let r ← try act catch pos => do
     let log ← takeLogFrom pos
     let msg := "\n".intercalate (log.entries.map (·.message)).toList
     pure (.error (.failed (if msg.isEmpty then "the promotion of an input failed" else msg)))
-  if r matches .error (.unavailable ..) then
+  unless keeps r do
     promises.atomically (m := BaseIO) (modify (·.erase key))
   promise.resolve r
-  return r
+  return (r, keeps r)
 
 /-! ## Native actions (contract C3.1) -/
 
@@ -1489,9 +1527,9 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
 
 /-- Sends the prepared request. On `INVALID`, `retryInvalid?` can give the request's by-path form, which the request's
 build kept, so that the retry promotes no input again. -/
-def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
+def runPreparedAction [MonadJobK m] (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
     (retryInvalid? : Option (JobM (Option Json))) :
-    JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
+    m (Nat × Except RemoteExec.Error RemoteExec.RunResult) := ofJobK do
   let epoch ← remoteEpoch
   let answer ← runAction s epoch params lost
   if let some retry := retryInvalid? then
@@ -1523,7 +1561,7 @@ public partial def nativeServiceOutput (s : RemoteSession) (file : FilePath) :
 partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
   if let some o := a.output? then return .ok o
-  promoteOnce (← nativeBuildState).promotions a.action.file (a.action.promote s)
+  return (← promoteOnce (← nativeBuildState).promotions a.action.file (a.action.promote s)).1
 
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
@@ -1563,31 +1601,6 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
 /--
-Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
-that it takes by digest with its local path: a native artifact of this build, an import's output, or a plugin or
-dynlib that no native job of this build made, by its trace's record (`nativeServiceOutput`)), and returns the answer
-with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
-those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
-the native action that made such a blob runs once more past the action cache, or with such an import's output by path;
-that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this build
-made fails the request (`rerunLostBlob`).
--/
-public partial def runRetryingLost (s : RemoteSession)
-    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
-    JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
-  let (params, byDigest) ← match ← build #[] with
-    | .ok r => pure r
-    | .error e => return .error e
-  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
-  let lost := lostInputs r byDigest
-  if lost.isEmpty then return .ok (epoch, r)
-  let (params, _) ← match ← remakeLost s lost build with
-    | .ok r => pure r
-    | .error e => return .error e
-  return .ok (← runPreparedAction s params #[] retryInvalid?)
-
-/--
 Makes a request again with `build` once the service lost its inputs `lost` (`runRetryingLost`): first runs once more
 each native action of this build that made one of them (`rerunLostBlob`), then has `build` send each other one by
 path, which it does for an import's output (`Module.remoteRunRequest`). A lost input that no native job of this build
@@ -1616,7 +1629,7 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no native job of this build made it")
   let runs := (← nativeBuildState).lostBlobRuns
-  return (← promoteOnce runs digest (a.action.promote s (skipCacheLookup := true))).map fun _ => ()
+  return (← promoteOnce runs digest (a.action.promote s (skipCacheLookup := true))).1.map fun _ => ()
 
 /--
 Runs the action of a promotion of the input `inputHash` of `pkg` with the request that `build` makes, and ends the
@@ -1707,6 +1720,31 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
 
 end
 
+/--
+Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
+that it takes by digest with its local path: a native artifact of this build, an import's output, or a plugin or
+dynlib that no native job of this build made, by its trace's record (`nativeServiceOutput`)), and returns the answer
+with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
+those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
+the native action that made such a blob runs once more past the action cache, or with such an import's output by path;
+that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this build
+made fails the request (`rerunLostBlob`).
+-/
+public def runRetryingLost (s : RemoteSession)
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
+    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    JobK ρ (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
+  let (params, byDigest) ← match ← build #[] with
+    | .ok r => pure r
+    | .error e => return .error e
+  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+  let lost := lostInputs r byDigest
+  if lost.isEmpty then return .ok (epoch, r)
+  let (params, _) ← match ← remakeLost s lost build with
+    | .ok r => pure r
+    | .error e => return .error e
+  return .ok (← runPreparedAction s params #[] retryInvalid?)
+
 /-- A native artifact that a service action made (`NativeAction.buildRemote`), with the service's record of it, the
 job's line, and the trace of the action's inputs after the request promoted them (`NativeAction.retrace`). -/
 structure NativeBuild where
@@ -1728,7 +1766,7 @@ when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step 
 there (`outcome`).
 -/
 def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace : BuildTrace)
-    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM NativeBuild := do
+    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobK ρ NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (fun _ => act.serviceRequest s) with
@@ -1769,7 +1807,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
 /-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of
 `NativeBuildState.artifacts`. -/
 def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
-    (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
+    (outcome : IO.Ref RemoteOutcome) : JobK ρ (Artifact × NativeArtifact) := do
   modifyTrace s.mixTimeout
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -1809,7 +1847,7 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     else useService s outcome
   if useIt then
     let built? ← retryWhileUnavailable s outcome fun attempt =>
-      buildAction depTrace traceFile (act.buildRemote s depTrace outcome attempt) (remote? := (some ·.record))
+      Internal.buildActionK depTrace traceFile (act.buildRemote s depTrace outcome attempt) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
       let art ← cacheServiceArtifact pkg b.depTrace.hash file ext (b.record.executable name) (some b.record)
@@ -1848,9 +1886,10 @@ their promotion (`NativeAction.retrace`). The fallback `local` builds the artifa
 Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
 (`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
 `LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact
-(`NativeBuildState.artifacts`).
+(`NativeBuildState.artifacts`). Its waits for the service's `run` and `materialize` answers hold no worker of the task
+pool (`JobK`).
 -/
-public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
+public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobK ρ Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let write (o : RemoteOutcome) : IO Unit := do
@@ -1874,7 +1913,7 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
   if (← getLakeEnv).remoteExec?.isNone then
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
   let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
-  cJob.mapM fun cFile => do
+  cJob.mapK fun cFile => do
     Internal.addLeanOTrace traceArgs leanIncludeDir?
     let compile := Internal.compileLeanO oFile cFile args srcName?
     let art ← match ← remoteSession? with
@@ -1899,7 +1938,7 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
     (libFile : FilePath) (linkObjs : Array (Job FilePath)) (linkLibs : Array (Job Dynlib))
     (weakArgs traceArgs : Array String) (plugin : Bool) : SpawnM (Job Dynlib) :=
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
-  (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
+  (Job.collectArray linkLibs "linkLibs").mapK fun libs => do
     addPureTrace traceArgs "traceArgs"
     let args := weakArgs ++ traceArgs
     -- The default `linkDeps` of `buildLeanSharedLibSync`: whether the link takes `libs` as arguments
@@ -1909,7 +1948,8 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
       | linkHere
     let some rel := rel?
       | linkHere
-    let registered ← objs.allM fun obj => do return (← nativeArtifact? obj).isSome
+    -- In `JobM`: a loop in `JobK` nests a continuation for each object
+    let registered ← objs.allM (m := JobM) fun obj => do return (← nativeArtifact? obj).isSome
     unless registered && !(linkDeps && !libs.isEmpty) do
       return ← linkHere
     Internal.addLeanSharedLibTrace
