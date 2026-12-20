@@ -3,6 +3,7 @@
 
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
+carry the format version 1 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
 name its module as a component array and have a known kind. Each EXPECT is one of:
 
   M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry)
@@ -21,6 +22,8 @@ Prints the failures and exits 1 if any, else prints `records: ok`.
 import json, sys
 
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
+# Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
+VERSION = 1
 RESULTS = {"traceReuse", "inputHashRestore", "archiveUnpack", "serviceHit", "indexRestore", "kept", "compiled",
            "compileFailed", "otherFailure", "blocked"}
 
@@ -47,6 +50,12 @@ def main():
             r = json.loads(line)
         except ValueError:
             fails.append(f"line {i + 1} is not JSON")
+            continue
+        if "version" not in r:
+            fails.append(f"line {i + 1}: a record without a version")
+            continue
+        if r["version"] != VERSION or isinstance(r["version"], bool):
+            fails.append(f"line {i + 1}: a record of format version {r['version']}, not {VERSION}")
             continue
         m = name_of(r.get("module"))
         if m is None:

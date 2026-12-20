@@ -622,6 +622,41 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
   let decision ← UsageDecide.decide (facts.recording fun g => reads.modify g)
   return (decision, some (← reads.get))
 
+/--
+A usage-cutoff decision record (`LAKE_USAGE_DECISIONS`), one JSON object per line: its format version
+(`DecisionRecord.formatVersion`), its module (a name component array), its kind (`DecisionRecord.kinds`) and the kind's
+own fields (`Module.usageVerdict`, `Module.recordDecision`, `Module.writeDecisionTerminal`).
+-/
+public structure DecisionRecord where
+  module : Name
+  kind : String
+  /-- The record's JSON object, its common fields included. -/
+  json : Json
+
+/-- The format version of the decision records. Any change to a record's fields bumps it: a reader refuses a record of a
+version it does not know, and a record with none (`DecisionRecord.ofJson?`). -/
+public def DecisionRecord.formatVersion : Nat := 1
+
+/-- The kinds of decision record. -/
+public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]
+
+/-- The JSON object of a decision record of `module` and `kind` with the kind's `fields`, at the current format
+version. -/
+public def DecisionRecord.render (module : Name) (kind : String) (fields : List (String × Json)) : Json :=
+  Json.mkObj <| ("version", toJson formatVersion) :: ("module", ModuleUsage.nameToJson module) ::
+    ("kind", toJson kind) :: fields
+
+/-- Reads a decision record: refuses one with no `version`, or a version other than `formatVersion`, and one of an
+unknown kind. -/
+public def DecisionRecord.ofJson? (j : Json) : Except String DecisionRecord := do
+  let .ok v := j.getObjVal? "version" | throw "a decision record without a version"
+  let v ← fromJson? (α := Nat) v
+  unless v == formatVersion do throw s!"a decision record of format version {v}, not {formatVersion}"
+  let module := (← fromJson? (α := SidecarName) (← j.getObjVal? "module")).name
+  let kind ← j.getObjValAs? String "kind"
+  unless kinds.contains kind do throw s!"a decision record of unknown kind {kind}"
+  return {module, kind, json := j}
+
 /-- Writes `j` as one line of the build's decision records. -/
 public def DecisionSink.write (s : DecisionSink) (j : Json) : BaseIO Unit :=
   s.handle.atomically do
@@ -629,10 +664,10 @@ public def DecisionSink.write (s : DecisionSink) (j : Json) : BaseIO Unit :=
     discard <| (do h.putStrLn j.compress; h.flush : IO Unit).toBaseIO
 
 /-- Writes a decision record of `mod`, of kind `kind`, with `fields`, if the build writes decision records
-(`LAKE_USAGE_DECISIONS`, `BuildContext.decisionSink?`). Its module is a name component array. -/
+(`LAKE_USAGE_DECISIONS`, `BuildContext.decisionSink?`), at the current format version (`DecisionRecord.render`). -/
 public def Module.recordDecision (mod : Module) (kind : String) (fields : List (String × Json) := []) : JobM Unit := do
   let some s := (← getBuildContext).decisionSink? | return
-  s.write <| Json.mkObj (("module", ModuleUsage.nameToJson mod.name) :: ("kind", toJson kind) :: fields)
+  s.write (DecisionRecord.render mod.name kind fields)
 
 /-- Updates what the decision records note of `mod`'s job (`DecisionProgress`), if the build writes them. -/
 public def Module.noteDecisionProgress (mod : Module) (f : DecisionProgress → DecisionProgress) : JobM Unit := do

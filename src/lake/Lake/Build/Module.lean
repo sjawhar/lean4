@@ -1943,8 +1943,8 @@ def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts
         if p.compiling && !(p.terminal?.any (·.kind == "compiled")) then {kind := "compileFailed"}
         else if p.started then {kind := "otherFailure"}
         else {kind := "blocked"}
-    sink.write <| Json.mkObj [("module", ModuleUsage.nameToJson mod.name), ("kind", toJson "terminal"),
-      ("result", toJson t.kind), ("candidate", toJson t.candidate?)]
+    sink.write <| DecisionRecord.render mod.name "terminal"
+      [("result", toJson t.kind), ("candidate", toJson t.candidate?)]
     return r
 
 /--
