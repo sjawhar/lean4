@@ -1,0 +1,218 @@
+{
+ "apiVersion": "batch/v1",
+ "kind": "Job",
+ "metadata": {
+  "generateName": "linux2693-r24-port-build-",
+  "labels": {
+   "kueue.x-k8s.io/queue-name": "build-on-demand",
+   "owner": "sjawhar",
+   "project": "linux",
+   "theorem.dev/kind": "linux2693-r24-port-build",
+   "theorem.dev/omp-session": "01a27664-757e-71dc-ba6a-a445e3ee06e9"
+  },
+  "annotations": {
+   "theorem.dev/branch": "linux-2693/kernel-body-reads",
+   "theorem.dev/head": "3dbd97d4e7c3bdb1611ffff48394c043f3c17813",
+   "theorem.dev/omp-session-title": "\ud83d\udc27 LINUX: linux CI",
+   "theorem.dev/repository": "sjawhar/lean4"
+  }
+ },
+ "spec": {
+  "activeDeadlineSeconds": 14400,
+  "backoffLimit": 0,
+  "completionMode": "NonIndexed",
+  "completions": 1,
+  "manualSelector": false,
+  "parallelism": 1,
+  "podFailurePolicy": {
+   "rules": [
+    {
+     "action": "Count",
+     "onPodConditions": [
+      {
+       "status": "True",
+       "type": "DisruptionTarget"
+      }
+     ]
+    }
+   ]
+  },
+  "podReplacementPolicy": "Failed",
+  "suspend": false,
+  "template": {
+   "metadata": {
+    "annotations": {
+     "size.theorem.dev/build": "{\"cpu\": \"32, the linux2693 cut-build recipe (BUILD_CPUS=32)\", \"memory\": \"60Gi: linux2693-cut-build-qv7hw memory.peak 46743953408 bytes plus 30%\", \"time\": \"14400 s: the same build ran 53 minutes; CTests and three red-run sets follow\"}",
+     "size.theorem.dev/source": "measured",
+     "theorem.dev/omp-session-title": "\ud83d\udc27 LINUX: linux CI",
+     "theorem.dev/cluster": "dispatch"
+    },
+    "labels": {
+     "owner": "sjawhar",
+     "project": "linux",
+     "theorem.dev/cpu-qos": "guaranteed",
+     "theorem.dev/kind": "linux2693-r24-port-build",
+     "theorem.dev/omp-session": "01a27664-757e-71dc-ba6a-a445e3ee06e9"
+    }
+   },
+   "spec": {
+    "activeDeadlineSeconds": 14400,
+    "automountServiceAccountToken": false,
+    "containers": [
+     {
+      "command": [
+       "python3",
+       "-c",
+       "import hashlib, json, os, pathlib, shutil, tarfile, urllib.parse, urllib.request\nreq = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', headers={'Metadata-Flavor': 'Google'})\nwith urllib.request.urlopen(req, timeout=30) as r:\n    token = json.load(r)['access_token']\nobj = urllib.parse.quote(os.environ['SCRIPT_OBJECT'], safe='')\nurl = 'https://storage.googleapis.com/storage/v1/b/theorem-build-io/o/' + obj + '?alt=media&generation=' + os.environ['SCRIPT_GENERATION']\nreq = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})\npath = pathlib.Path('/scratch/scripts.tar.gz')\nwith urllib.request.urlopen(req, timeout=180) as r, path.open('wb') as f:\n    digest = hashlib.sha256()\n    while chunk := r.read(1024 * 1024):\n        f.write(chunk)\n        digest.update(chunk)\nassert digest.hexdigest() == os.environ['SCRIPT_SHA256'], 'build scripts digest mismatch'\nwith tarfile.open(path) as tar:\n    tar.extractall('/scratch', filter='data')\nout = pathlib.Path('/scratch/out')\nout.mkdir(exist_ok=True)\nkeys = ('SCRIPT_', 'SOURCE_', 'TC_', 'CANDIDATE_', 'BASE_', 'PRIOR_', 'MAIN_', 'R24_')\nvalues = {k: v for k, v in os.environ.items() if k.startswith(keys) or k in ('OUTPUT_ROOT', 'BUILD_CPUS', 'MODE', 'JOB_KIND', 'POD_UID', 'NODE_NAME', 'HOSTNAME')}\n(out / 'launch-inputs.json').write_text(json.dumps(values, indent=2) + '\\n')\nshutil.copyfile(path, out / 'launch-scripts.tar.gz')\nshutil.copyfile('/scratch/inputs.json', out / 'input-contract.json')\nif os.environ.get('SET_AFFINITY') == '1':\n    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:int(os.environ['BUILD_CPUS'])])\nos.execv('/bin/bash', ['bash', '/scratch/' + os.environ['RUN_SCRIPT']])\n"
+      ],
+      "env": [
+       {
+        "name": "SCRIPT_OBJECT",
+        "value": "in/linux/linux-2693/r24-port/3dbd97d4e7c3bdb1611ffff48394c043f3c17813/build-a57c03c24f02.tar.gz"
+       },
+       {
+        "name": "SCRIPT_GENERATION",
+        "value": "1797586306153266"
+       },
+       {
+        "name": "SCRIPT_SHA256",
+        "value": "a57c03c24f0296a90745629c37a3043fd7b951e9a371d22c3ff5448779a4e3bb"
+       },
+       {
+        "name": "RUN_SCRIPT",
+        "value": "build-run.sh"
+       },
+       {
+        "name": "SOURCE_OBJECT",
+        "value": "in/linux/linux-2693/r24-port/3dbd97d4e7c3bdb1611ffff48394c043f3c17813/source-3dbd97d4e7c3-14b3a9935946.tar.zst"
+       },
+       {
+        "name": "SOURCE_GENERATION",
+        "value": "1797586234970971"
+       },
+       {
+        "name": "SOURCE_SHA256",
+        "value": "14b3a993594640b12b963450324c34d0e312678aa5422f01e6ab8d2520cbf984"
+       },
+       {
+        "name": "SOURCE_REVISION",
+        "value": "3dbd97d4e7c3bdb1611ffff48394c043f3c17813"
+       },
+       {
+        "name": "R24_URL",
+        "value": "https://github.com/theorem-labs/lean4/releases/download/v4.36-machcsl-r24/lean-v4.36-machcsl-r24-linux.tar.zst"
+       },
+       {
+        "name": "R24_SHA256",
+        "value": "10eae74a681e6349d2ac039cbee698002a3c8582449f9b6c405b7770f6e038b3"
+       },
+       {
+        "name": "PRIOR_OBJECT",
+        "value": "out/linux/linux-2693/raw-reader/b1489216dee746873dd0fbdbe797ad6d5e4860d7/toolchains/linux2693-cut-build-mg2zg-2dmdd.tar.zst"
+       },
+       {
+        "name": "PRIOR_GENERATION",
+        "value": "1797207863699414"
+       },
+       {
+        "name": "PRIOR_SHA256",
+        "value": "8092ace93d5521872f1850c63f307a0538676ddc999e25ff5c6d1c6fad5870f8"
+       },
+       {
+        "name": "OUTPUT_ROOT",
+        "value": "out/linux/linux-2693/r24-port/3dbd97d4e7c3bdb1611ffff48394c043f3c17813"
+       },
+       {
+        "name": "BUILD_CPUS",
+        "value": "32"
+       },
+       {
+        "name": "NODE_NAME",
+        "valueFrom": {
+         "fieldRef": {
+          "apiVersion": "v1",
+          "fieldPath": "spec.nodeName"
+         }
+        }
+       },
+       {
+        "name": "POD_UID",
+        "valueFrom": {
+         "fieldRef": {
+          "apiVersion": "v1",
+          "fieldPath": "metadata.uid"
+         }
+        }
+       }
+      ],
+      "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "build",
+      "resources": {
+       "limits": {
+        "cpu": "32",
+        "memory": "60Gi",
+        "ephemeral-storage": "8Gi"
+       },
+       "requests": {
+        "cpu": "32",
+        "memory": "60Gi",
+        "ephemeral-storage": "1Gi"
+       }
+      },
+      "securityContext": {
+       "capabilities": {
+        "drop": [
+         "NET_RAW"
+        ]
+       }
+      },
+      "terminationMessagePath": "/dev/termination-log",
+      "terminationMessagePolicy": "File",
+      "volumeMounts": [
+       {
+        "mountPath": "/scratch",
+        "name": "scratch"
+       }
+      ]
+     }
+    ],
+    "dnsPolicy": "ClusterFirst",
+    "nodeSelector": {
+     "cloud.google.com/compute-class": "default"
+    },
+    "restartPolicy": "Never",
+    "schedulerName": "default-scheduler",
+    "securityContext": {
+     "fsGroup": 1000,
+     "runAsGroup": 1000,
+     "runAsUser": 1000
+    },
+    "terminationGracePeriodSeconds": 60,
+    "volumes": [
+     {
+      "ephemeral": {
+       "volumeClaimTemplate": {
+        "metadata": {},
+        "spec": {
+         "accessModes": [
+          "ReadWriteOnce"
+         ],
+         "resources": {
+          "requests": {
+           "storage": "500Gi"
+          }
+         },
+         "storageClassName": "build-scratch",
+         "volumeMode": "Filesystem"
+        }
+       }
+      },
+      "name": "scratch"
+     }
+    ]
+   }
+  },
+  "ttlSecondsAfterFinished": 86400
+ }
+}
