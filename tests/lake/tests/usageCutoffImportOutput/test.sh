@@ -25,10 +25,13 @@
 #                           initializers run when Lake hands the library to `lean` (`--load-dynlib` runs them at the
 #                           import, `--plugin` while options load): its registration is the workspace's all the same
 #   precompiledctl  NO GAP  control: the generic extension of genericprint in the precompiled library
-: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread precompiled precompiledctl}"
+#   heartbeats      KEPT    N prints `IO.getNumHeartbeats` (RedChannels-04): the edit gives M a `@[simp]` theorem N does
+#                           not read. The count starts at the end of the import, so it does not grow with what the
+#                           import allocated, and a fresh build prints what the kept N printed
+: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread precompiled precompiledctl heartbeats}"
 here=$(cd "$(dirname "$0")" && pwd)
 
-required() { echo "NO GAP"; }
+required() { case "$1" in heartbeats) echo KEPT ;; *) echo "NO GAP" ;; esac; }
 
 extract() {
   case "$1" in
@@ -39,6 +42,7 @@ extract() {
     genericprint|precompiledctl) grep -oE 'GEXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
     initprint|initchange) grep -oE 'INIT-SAYS [a-z0-9]+' | sort -u ;;
     stateread) grep -oE 'STATE .*' | tail -n 1 ;;
+    heartbeats) grep -oE 'HB [0-9]+' | tail -n 1 ;;
   esac
 }
 
@@ -147,6 +151,9 @@ EOF
       printf 'import T.E\nrun_cmd Lean.modifyEnv (T.gext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
     initprint)
       printf 'import Lean\ninitialize IO.eprintln "INIT-SAYS m1"\n' > "$1/T/M.lean" ;;
+    heartbeats)
+      printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+      printf 'import T.M\n#eval show IO Unit from do IO.println s!"HB {← IO.getNumHeartbeats}"\n' > "$1/T/N.lean" ;;
     initchange)
       printf 'import Lean\ndef T.msg : String := "a"\ninitialize IO.eprintln s!"INIT-SAYS {T.msg}"\n' > "$1/T/M.lean" ;;
     stateread)
@@ -189,6 +196,7 @@ edit() {
     initprint) printf 'initialize IO.eprintln "INIT-SAYS m2"\n' >> "$1/T/M.lean" ;;
     initchange) sed -i 's/String := "a"/String := "b"/' "$1/T/M.lean" ;;
     stateread) printf 'run_cmd Lean.modifyEnv (T.rext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    heartbeats) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
 
