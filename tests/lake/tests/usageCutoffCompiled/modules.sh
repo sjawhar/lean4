@@ -769,6 +769,24 @@ md_t47b_public_s0() {
 md_t47b_public_s1() { md_t46_m 'Eq.refl 1'; }
 md_t47b_public_c_check() { md_decision N; md_built N; }
 
+## T48, T48b: a private name of an `import all` module that resolution finds or misses (`Environment.moduleDeclares`)
+
+# N `import all`s M and, in namespace Foo, names `x`. Resolution asks M's own tree for its private `Foo.x` first
+# (`resolvePrivateName`), then takes N's root `x`. T48: M gains a private `Foo.x` that N's state-0 compile looked up and
+# missed; `x` now resolves to it, and N's proof fails: N must compile, not keep the old answer. T48b: M loses the private
+# `Foo.x` that N's proof used; `x` falls back to N's root `x`, and the proof fails.
+md_t48_m() { printf 'module\npublic def y : Nat := 0\n%b' "$1" > T/M.lean; }
+md_t48_n() {
+  printf 'module\nimport all T.M\npublic def x : Nat := %s\nnamespace Foo\ntheorem t : x = 5 := rfl\nend Foo\n' "$1" \
+    > T/N.lean
+}
+md_t48_absent_s0() { md_package T.N; md_t48_m ''; md_t48_n 5; }
+md_t48_absent_s1() { md_t48_m 'def Foo.x : Nat := 3\n'; }
+md_t48_absent_c_check() { md_decision N; md_failed N; }
+md_t48b_present_s0() { md_package T.N; md_t48_m 'def Foo.x : Nat := 5\n'; md_t48_n 3; }
+md_t48b_present_s1() { md_t48_m ''; }
+md_t48b_present_c_check() { md_decision N; md_failed N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -778,4 +796,4 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t34_exported_contains md_t36_private_unread md_t37_turns_public md_t38_import_all
   md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
   md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module
-  md_t46_string_defs md_t47_chain md_t47b_public md_t1_public:cache"
+  md_t46_string_defs md_t47_chain md_t47b_public md_t48_absent md_t48b_present md_t1_public:cache"
