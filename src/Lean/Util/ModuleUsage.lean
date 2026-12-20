@@ -1219,8 +1219,8 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
     else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
-version as absent. 25 adds `sealedReads` (`writeUsage`): the readers past the seal that the compile named.
-No other toolchain writes 25. -/
+version as absent. 25 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal
+that the compile named, and whether its record holds every read. No other toolchain writes 25. -/
 def usageVersion : Nat := 25
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
@@ -1450,7 +1450,8 @@ for want of a digest: `used` (the constants of its terms, and the declarations i
 its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); and, as
 `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or
 that an inline extern pattern of one contains. Sorted. A compile that names none of them reads no import data past
-the seal except through code outside its terms (FFI, `unsafeCast`). -/
+the seal except through code outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`,
+false when the raw sets may miss reads (an `--incr-load` run, or recording off). -/
 def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name) : Array Name :=
   let readers : Std.HashSet Name := sealedDataReaders.foldl (fun s (m, u) => s.insert (mkPrivateNameCore m u)) {}
   let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name := if readers.contains n then acc.insert n else acc
@@ -1602,6 +1603,10 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
   out := arrayJsonInto (out ++ ",\"sealedReads\":") sealedReads nameJsonInto
+  -- Every read of the compile is in the raw sets, unless commands were reused from an `--incr-load` snapshot or
+  -- imported-read recording is off; a heartbeat exhaustion (`noskip`) leaves them complete.
+  let recordedAll := !incrLoaded && usageReadsEnabled ()
+  out := out ++ ",\"sealedReadsComplete\":" ++ toString recordedAll
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>

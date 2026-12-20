@@ -53,6 +53,9 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- The readers past the seal that the compile named (`Lean.ModuleUsage.sealedReadsOf`): a module with any is never
   kept, nor is any importer of it (`Module.usageVerdictCore`). -/
   sealedReads : Array Name
+  /-- Whether `sealedReads` is complete: false if the compile reused commands of an `--incr-load` snapshot or recorded
+  no imported reads, so that the raw sets may miss a read. An importer of such a module is compiled. -/
+  sealedReadsComplete : Bool
   /-- The digest of the names the module provides to the resolver and of `indirect`
   (`Lean.ModuleUsage.providesDigestOf`). -/
   providesDigest : ModuleUsage.Digest
@@ -196,6 +199,7 @@ instance : FromJson UsageSidecar where
       resolvedDigest := ← j.getObjValAs? ModuleUsage.Digest "resolvedDigest"
       resolvedAll := ← j.getObjValAs? Bool "resolvedAll"
       sealedReads := ← namesOfJson (← j.getObjVal? "sealedReads")
+      sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
       providesDigest := ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
       provides := ← providesOfJson (← j.getObjVal? "provides")
       indirect := ← namesOfJson (← j.getObjVal? "indirect")
@@ -420,6 +424,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (resolvedDigest, i) ← digest? b i
   let i ← lit? b i ",\"sealedReads\":".toUTF8
   let (sealedReads, i) ← arr? name? b i
+  let i ← lit? b i ",\"sealedReadsComplete\":".toUTF8
+  let (sealedReadsComplete, i) ← bool? b i
   let i ← lit? b i ",\"specKeys\":".toUTF8
   let (specKeys, i) ← arr? (pair? digest? name?) b i
   let i ← lit? b i ",\"specLookups\":".toUTF8
@@ -435,7 +441,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     readDecls, readHeaders, readInstances, readModules, readScopes, readStates
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
-    resolvedDigest, resolvedAll, sealedReads, providesDigest, provides, indirect, specKeys, specLookups
+    resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
   }
 
 end UsageLayout
@@ -519,7 +525,7 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 26 has the fields
-of 17, over `.usage` version 25, which adds `sealedReads`. No other toolchain writes 26. -/
+of 17, over `.usage` version 25, which adds `sealedReads` and `sealedReadsComplete`. No other toolchain writes 26. -/
 def usekeyVersion : Nat := 26
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
@@ -2106,9 +2112,10 @@ def sealedReadsText (names : Array Name) : String :=
 
 /--
 Why the last compile of the workspace module `m` may have read imported data past the seal, if it may: its usage record
-names a reader past the seal (`UsageSidecar.sealedReads`), or Lake can read no complete usage record of it (none, an
-unreadable one, one of another format version, or one marked `noskip`), so nothing shows that it read none, and it
-fails closed. `none` for a module outside the workspace: a toolchain module, pinned by the Lean githash and covered by
+names a reader past the seal (`UsageSidecar.sealedReads`), or Lake can read no usage record of it that lists every
+read (none, an unreadable one, one of another format version, or one whose `sealedReadsComplete` is false), so nothing
+shows that it read none, and it fails closed. A record marked `noskip` for a heartbeat exhaustion, or for digests it
+could not compute, still lists every name the compile read. `none` for a module outside the workspace: a toolchain module, pinned by the Lean githash and covered by
 the seal's census (`tests/elab/sealedDataCensus.lean`). Memoized for the build (`BuildContext.sealRecordMemo`): a module
 of a closure is built or kept before any importer decides.
 -/
@@ -2124,7 +2131,7 @@ def sealedByRecord? (m : Name) : JobM (Option String) := do
       | some (u, _) =>
         if !u.sealedReads.isEmpty then
           pure <| some s!"read imported data past the seal ({sealedReadsText u.sealedReads})"
-        else if u.noskip then pure <| some s!"has a usage record that may be incomplete, {unshown}"
+        else if !u.sealedReadsComplete then pure <| some s!"has a usage record that may miss a read, {unshown}"
         else pure none
   memo.modify (·.insert m r)
   return r
