@@ -22,7 +22,8 @@ structure CombinatorAttribute where
 
 def registerCombinatorAttribute (name : Name) (descr : String) (ref : Name := by exact decl_name%)
     : IO CombinatorAttribute := do
-  let ext : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ← registerSimplePersistentEnvExtension {
+  let ext : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ←
+      registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { toolchainCallbacks := true }) {
     name            := ref,
     addImportedFn   := mkStateFromImportedEntries (fun s p => s.insert p.1 p.2) {},
     addEntryFn      := fun (s : NameMap Name) (p : Name × Name) => s.insert p.1 p.2,

@@ -190,7 +190,8 @@ def ExtensionState.addEntry (s : ExtensionState) (e : Entry) : ExtensionState :=
   | .inj thm => { s with inj := s.inj.insert thm }
 
 def mkExtension (name : Name := by exact decl_name%) : IO Extension :=
-  registerSimpleScopedEnvExtension {
+  -- every function the import runs is this helper's own, so a workspace set keeps its precision (LINUX-2693)
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, toolchainCallbacks := true }) {
     name     := name
     initial  := {}
     addEntry := ExtensionState.addEntry

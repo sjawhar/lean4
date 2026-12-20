@@ -730,7 +730,8 @@ def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : 
 
 
 def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
-  registerSimpleScopedEnvExtension {
+  -- every function the import runs is this helper's own, so a workspace set keeps its precision (LINUX-2693)
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, toolchainCallbacks := true }) {
     name     := name
     initial  := {}
     addEntry := fun d e => d.addSimpEntry e

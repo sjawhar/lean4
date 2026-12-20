@@ -172,7 +172,12 @@ unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
     throw <| IO.userError s!"scoped environment extension `{descr.name}` with `logWrites` \
       must set `entryDecl?`"
   -- exportEntriesFn traverses only newEntries; exportEntry? receives no imported sigma.
-  let ext ← registerPersistentEnvExtensionWithPolicy (usagePolicy := usagePolicy) (exportStateImports := false) {
+  -- A policy the caller passes is merged onto the helper's default: the extension keeps `scoped` whatever else it
+  -- asks for, since `activateScoped` records a read of each activated scope and the usage writer writes the scope's
+  -- rows only for a scoped policy (`ModuleUsage.ownReadDigests`), so a policy without it, `{ pureReplay := true }`
+  -- say, made every scope read digest no rows (LINUX-2693).
+  let ext ← registerPersistentEnvExtensionWithPolicy (usagePolicy := { usagePolicy with «scoped» := true })
+      (exportStateImports := false) {
     name            := descr.name
     mkInitial       := mkInitial descr
     addImportedFn   := addImportedFn descr

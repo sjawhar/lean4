@@ -126,7 +126,8 @@ def mkTagDeclarationExtension (name : Name := by exact decl_name%)
   (asyncMode : EnvExtension.AsyncMode := .mainOnly)
   (logWrites : Bool := false) : IO TagDeclarationExtension :=
   registerSimplePersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true }) (entryKey? := some id) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true, toolchainCallbacks := true })
+      (entryKey? := some id) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
@@ -186,14 +187,21 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
         { exported, server := exported, «private» := all }) :
     IO (MapDeclarationExtension α) :=
   .mk <$> registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true,
+        toolchainCallbacks := true })
       (entryKey? := some Prod.fst) {
     name            := name,
     logWrites       := logWrites,
     mkInitial       := pure {}
     addImportedFn   := fun _ => pure {}
     addEntryFn      := fun s (n, v) => s.insert n v
-    exportEntriesFnEx env s := exportEntriesFn env s
+    -- `find?` and `contains` binary-search the declaring module's array, so the helper sorts whatever the exporter
+    -- returns: an exporter that filters or reorders cannot make a read find another declaration's entry or miss its
+    -- own, and every function the policy's relaxed flags vouch for stays the helper's (LINUX-2693).
+    exportEntriesFnEx env s :=
+      let sort (a : Array (Name × α)) := a.qsort fun a b => Name.quickLt a.1 b.1
+      let e := exportEntriesFn env s
+      { exported := sort e.exported, server := sort e.server, «private» := sort e.«private» }
     asyncMode
     replay?         := some fun _ newState newConsts s =>
       newConsts.foldl (init := s) fun s c =>

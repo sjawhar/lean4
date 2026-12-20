@@ -19,7 +19,8 @@ public structure OrderedTagAttribute where
 public def registerOrderedTagAttribute (name : Name) (descr : String)
     (validate : Name → AttrM Unit := fun _ => pure ()) (ref : Name := by exact decl_name%) : IO OrderedTagAttribute := do
   let ext ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true }) (entryKey? := some id) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, toolchainCallbacks := true })
+      (entryKey? := some id) {
     name            := ref
     mkInitial       := pure {}
     addImportedFn   := fun _ _ => pure {}

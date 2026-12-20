@@ -1750,7 +1750,9 @@ structure ImportReadPolicy where
   generic registration is not pure, a simple one (`registerSimplePersistentEnvExtensionWithPolicy`,
   `registerSimpleScopedEnvExtensionWithPolicy`) is, and `some false` makes a simple one recorded too. The usage cutoff
   assumes that a callback declared pure, the simple helpers' folds included, is total and writes no output: a `panic!`
-  or `dbgTrace` there is a bug in that extension, which a kept module need not reproduce. -/
+  or `dbgTrace` there is a bug in that extension, which a kept module need not reproduce. That holds only for the
+  toolchain's code: a registration whose callback is its registrant's own does not keep this flag
+  (`toolchainCallbacks`). -/
   pureImport : Option Bool := none
   /-- Whether the extension's `replay?` function, which a realization (`Environment.realizeConst`) or
   `Environment.replayConsts` runs to carry entries from one environment branch to another, ignores the extension's
@@ -1758,7 +1760,23 @@ structure ImportReadPolicy where
   constants. Any other replay receives the imported state and can decide from it which entries the module keeps and
   exports, so running it records a read of the extension's imported entries (`replayConsts.replayKernel`). -/
   pureReplay : Bool := false
+  /-- Whether the relaxed flags of this policy (`declKeyed`, `namespaceKeyed`, `stateImports := false`,
+  `moduleEntries := false`, `pureImport`, `pureReplay`, and the registration's `exportStateImports := false`) vouch only
+  for functions the toolchain's own code builds: the import callback, the exporter, the entry key and the replay. A
+  registration helper sets it when it builds all of them itself, so that a workspace's attribute or table registered
+  through it keeps its precision; a registration whose registrant passes any of those functions does not get it. Such
+  a registration keeps its relaxed flags only when the toolchain itself makes it, while the process initializes and
+  before any plugin loads (`registerPersistentEnvExtensionWithPolicyUnsafe`); any other gets the strict policy
+  (`ImportReadPolicy.strict`), so that the import records a read of its imported entries, whatever its callback does
+  with them (LINUX-2693). -/
+  toolchainCallbacks : Bool := false
   deriving Inhabited
+
+/-- The policy of a registration whose relaxed flags are not honoured (`ImportReadPolicy.toolchainCallbacks`): every
+flag at its strict default, so that its readers and its import record the module arrays and the state; only `scoped`
+stays, which says how the extension keys its own scoped entries, and the import callback is not pure. -/
+def ImportReadPolicy.strict (p : ImportReadPolicy) : ImportReadPolicy :=
+  { «scoped» := p.«scoped», pureImport := some false }
 
 /-- Registration metadata is separate from extension values shared with stage0 native code. -/
 private structure ImportReadMetadata where
@@ -2603,6 +2621,15 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
   if usagePolicy.namespaceKeyed && usagePolicy.scoped then
     throw (IO.userError s!"invalid environment extension '{descr.name}': its usage policy cannot be both \
       namespace-keyed and scoped")
+  -- The relaxed flags hold only where every function they vouch for is the toolchain's code (LINUX-2693): a helper
+  -- that builds them all says so (`toolchainCallbacks`); any other registration is the toolchain's only when made while
+  -- the process initializes (`builtin_initialize` of the linked toolchain) and no plugin is loading. An `initialize`
+  -- of an imported module runs after the frontend has ended initialization (`lean_io_mark_end_initialization`, before
+  -- it processes the header), so `IO.initializing` is false for it; `Lean.initializing`, which is true during an
+  -- import too, is not the test.
+  let honoured := usagePolicy.toolchainCallbacks || ((← IO.initializing) && !(← pluginLoading))
+  let (usagePolicy, entryKey?, exportStateImports) :=
+    if honoured then (usagePolicy, entryKey?, exportStateImports) else (usagePolicy.strict, none, true)
   let replay? := descr.replay?.map fun replay =>
     fun oldState newState newConsts s => { s with state := replay oldState.state newState.state newConsts s.state }
   let ext ← registerEnvExtension (asyncMode := descr.asyncMode) (replay? := replay?)
