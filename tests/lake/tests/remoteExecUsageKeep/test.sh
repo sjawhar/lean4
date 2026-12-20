@@ -290,7 +290,8 @@ PY
     remote_status 1 race-used-next "$shared/first" -v T.M
     match_text 'T/M.lean' "$W/race-used-next.out"
     match_pat '^T\.M$' <(run_targets race-used-next)
-    assert_no_keep race-used-next
+    # T.E and T.Slow, which do not read sharedValue, may be kept; T.M never is
+    no_match_pat '^kept T\.M$' <(remote_results race-used-next kept)
     test_exp ! -e "$shared/first/$OUT/M.olean"
     assert_no_records "$shared/first/$OUT/M"
     fresh="$W/race-used-new"
@@ -337,6 +338,51 @@ PY
   pack="$shared/first/$OUT/M.usepack"
   usepack_alone "${pack%.usepack}"
   for part in k u v; do usepack_has "$pack" "$part"; done
+)
+
+# The same race, but the service lost D's blob, so the request is made again with D's `.olean` by path (`remakeLost`):
+# the compiler then reads the D that the second workspace wrote, not the one Lake hashed. M, whose proof needs the new
+# D, compiles, and its pack omits the key, since D, a module-system file of its closure, changed while it compiled.
+(
+  shared="$W/race-path"
+  export FAKE_CAS="$shared-cas"
+  make_shared "$shared"
+  printf 'module\n/-! A shared module-system input. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
+  printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
+  remote_build race-path-seed "$shared/first" T.M
+  usepack_has "$shared/first/$OUT/M.usepack" k
+  drop=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["remote"]["outputs"]["olean"]["digest"])' \
+    "$shared/dep/.lake/build/lib/lean/D.trace")
+  printf 'import D\n/-! This proof only works with the new input. -/\ntheorem m : sharedValue = 2 := rfl\n' > "$shared/first/T/M.lean"
+  barrier="$W/race-path.input"
+  FAKE_DROP_ONCE="$drop" FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M \
+    remote_build race-path "$shared/first" T.M &
+  pid=$!
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
+  await_marker "$pid" race-path test -f "$barrier.ready"
+  printf 'module\n/-! The replacement shared input. -/\npublic def sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
+  remote_build race-path-dep "$shared/second" D
+  touch "$barrier.go"
+  wait "$pid"
+  trap - EXIT
+  test_cmd_eq 'executed T.M' remote_results race-path executed
+  "$PYTHON" - "$W/race-path.requests" "$drop" <<'PY'
+import json, sys
+from pathlib import Path
+
+log, drop = Path(sys.argv[1]), sys.argv[2]
+runs = [r['params'] for r in map(json.loads, log.read_text().splitlines())
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.M']
+assert len(runs) == 2, len(runs)
+first, again = ([i for i in p['inputs'] if i['rel'].endswith('/D.olean')] for p in runs)
+assert len(first) == 1 and 'path' not in first[0] and first[0]['digest'] == drop, first
+assert len(again) == 1 and 'path' in again[0], again
+PY
+  pack="$shared/first/$OUT/M.usepack"
+  usepack_alone "${pack%.usepack}"
+  usepack_has "$pack" u
+  usepack_has "$pack" v
+  if usepack_has "$pack" k; then echo 'FAILURE: T.M, compiled against a D read by path, has a key'; exit 1; fi
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage.
