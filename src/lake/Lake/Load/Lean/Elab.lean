@@ -173,17 +173,62 @@ structure ConfigTrace where
   deriving ToJson, FromJson
 
 /--
+The `-K` options with which a normal load elaborates the configuration again when its trace is out of date or
+unreadable: those of the trace, else the trace's `options` field alone, else the load's own.
+-/
+def traceOptions (cfg : LoadConfig) (contents : String) : NameMap String :=
+  match Json.parse contents with
+  | .ok json =>
+    match fromJson? json with
+    | .ok (trace : ConfigTrace) => trace.options
+    | .error _ =>
+      match JsonObject.fromJson? json >>= (·.get "options") with
+      | .ok (opts : NameMap String) => opts
+      | .error _ => cfg.lakeOpts
+  | .error _ => cfg.lakeOpts
+
+/--
+`importConfigFile` for a read-only load (`LoadConfig.readOnly`): the same choice between the `.olean` and elaboration,
+and the same options, with no file created, written, removed or locked exclusively. Where a normal load would
+elaborate and save the configuration, this elaborates it in memory only.
+-/
+def importConfigFileReadOnly (cfg : LoadConfig) (olean traceFile : FilePath) : LogIO Environment := do
+  let elabWith (lakeOpts : NameMap String) :=
+    elabConfigFile cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
+  unless (← traceFile.pathExists) do
+    return ← elabWith cfg.lakeOpts
+  if cfg.reconfigure then
+    return ← elabWith cfg.lakeOpts
+  let h ← IO.FS.Handle.mk traceFile .read
+  h.lock (exclusive := false)
+  let contents ← h.readToEnd
+  let configHash ← computeTextFileHash cfg.configFile
+  if let .ok json := Json.parse contents then
+    if let .ok (trace : ConfigTrace) := fromJson? json then
+      if (← olean.pathExists) ∧ trace.idx = cfg.pkgIdx ∧ trace.name = cfg.pkgName ∧
+          trace.configHash = configHash ∧ trace.platform = System.Platform.target ∧
+          trace.leanHash = cfg.lakeEnv.leanGithash then
+        let env ← importConfigFileCore olean cfg.leanOpts
+        h.unlock
+        return env
+  h.unlock
+  elabWith (traceOptions cfg contents)
+
+/--
 Import the `.olean` for the configuration file if `reconfigure` is not set and
 an up-to-date one exists (i.e., one with matching configuration and on the same
 toolchain). Otherwise, elaborate the configuration and save it to the `.olean`.
+A read-only load (`LoadConfig.readOnly`) saves nothing (`importConfigFileReadOnly`).
 -/
 public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
   let some configName := FilePath.mk <$> cfg.configFile.fileName
     | error "invalid configuration file name"
   let configDir := cfg.configDir
-  IO.FS.createDirAll configDir
   let olean := configDir / configName.withExtension "olean"
   let traceFile := configDir / configName.withExtension "olean.trace"
+  if cfg.readOnly then
+    return ← importConfigFileReadOnly cfg olean traceFile
+  IO.FS.createDirAll configDir
   let lockFile := configDir / configName.withExtension "olean.lock"
   /-
   Remark:
@@ -280,13 +325,9 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
           else
             elabConfig (← acquireTrace h) trace.options
         | .error _ => -- trace has unexpected format, try to just read the one necessary field
-          match JsonObject.fromJson? json >>= (·.get "options") with
-          | .ok (opts : NameMap String) =>
-            elabConfig (← acquireTrace h) opts
-          | .error _ =>
-            elabConfig (← acquireTrace h) cfg.lakeOpts
+          elabConfig (← acquireTrace h) (traceOptions cfg contents)
       | .error _ =>
-        elabConfig (← acquireTrace h) cfg.lakeOpts
+        elabConfig (← acquireTrace h) (traceOptions cfg contents)
   if (← traceFile.pathExists) then
     validateTrace <| ← IO.FS.Handle.mk traceFile .read
   else

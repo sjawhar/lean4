@@ -57,11 +57,25 @@ public def loadWorkspaceRoot (config : LoadConfig) : LogIO Workspace := do
 Load a `Workspace` for a Lake package by
 elaborating its configuration file and resolving its dependencies.
 If `updateDeps` is true, updates the manifest before resolving dependencies.
+A read-only load (`LoadConfig.readOnly`) never updates: it resolves the dependencies from the manifest, and without
+a manifest it loads only a root package that requires nothing.
 -/
 public def loadWorkspace (config : LoadConfig) : LoggerIO Workspace := do
-  let {reconfigure, leanOpts, updateDeps, updateToolchain, packageOverrides, ..} := config
+  let {reconfigure, leanOpts, updateDeps, updateToolchain, packageOverrides, readOnly, ..} := config
   let ws ← loadWorkspaceRoot config
-  if updateDeps then
+  if readOnly then
+    if updateDeps then
+      error "a read-only load does not update dependencies"
+    if let some manifest ← Manifest.load? ws.manifestFile then
+      ws.materializeDeps manifest leanOpts reconfigure packageOverrides (readOnly := true)
+    else if ws.root.depConfigs.isEmpty then
+      -- what a normal load does here, without writing the manifest it would create
+      let manifest : Manifest :=
+        {name := ws.root.baseName, lakeDir := ws.relLakeDir, fixedToolchain := ws.root.fixedToolchain}
+      ws.materializeDeps manifest leanOpts reconfigure packageOverrides (readOnly := true)
+    else
+      error s!"{ws.root.prettyName}: no manifest at {ws.manifestFile}, and a read-only load does not create one"
+  else if updateDeps then
     ws.updateAndMaterialize {} leanOpts updateToolchain
   else if let some manifest ← Manifest.load? ws.manifestFile then
     ws.materializeDeps manifest leanOpts reconfigure packageOverrides

@@ -37,6 +37,7 @@ import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
 import Lake.CLI.UsageHeader
+import Lake.Config.UsageConfig
 import Init.Data.String.Modify
 
 -- # CLI
@@ -1175,6 +1176,14 @@ protected def usageHeader : CliM PUnit := do
   let files ← takeArgs
   writeUsageHeaders outDir files.toArray
 
+protected def usageConfig : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  let config := {(← mkLoadConfig opts) with readOnly := true}
+  noArgsRem do
+  let ws ← loadWorkspace config
+  IO.println (← UsagePlan.ConfigRecord.ofWorkspace ws config.lakeOpts).toJson.compress
+
 protected def test : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
@@ -1523,6 +1532,7 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "cache"               => lake.cache
 | "setup-file"          => lake.setupFile
 | "usage-header"        => lake.usageHeader
+| "usage-config"        => lake.usageConfig
 | "test"                => lake.test
 | "check-test"          => lake.checkTest
 | "lint"                => lake.lint

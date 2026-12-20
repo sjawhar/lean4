@@ -1225,6 +1225,21 @@ its flags. It does not depend on the file's body. Every file is read before
 any record is written: a file that cannot be read or parsed is an error, and
 then nothing is written."
 
+def helpUsageConfig :=
+"Print the workspace's config record, for the usage cutoff's planner
+
+USAGE:
+  lake usage-config [-K key=value]...
+
+Loads the workspace without writing or fetching anything: a configuration is
+elaborated in memory where a normal load would save it, and a dependency
+must already be in place, at the manifest's revision. Then prints, as one
+line of JSON, each package in workspace order with its libraries in
+declaration order: their source directories, roots, globs, precompilation
+settings, shared libraries, plugins, effective Lean options, server options
+and compile arguments, as Lake computes them, with the SHA-256 digest of
+each file the load read."
+
 public def helpScript : (cmd : String) → String
 | "list"                => helpScriptList
 | "run"                 => helpScriptRun
@@ -1272,4 +1287,5 @@ public def help : (cmd : String) → String
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
 | "usage-header"        => helpUsageHeader
+| "usage-config"        => helpUsageConfig
 | _                     => usage
