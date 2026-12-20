@@ -22,7 +22,11 @@ def formats : List (Nat × List String) := [
   (20, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
     "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
-    "specKeys", "specLookups", "used", "version"])]
+    "specKeys", "specLookups", "used", "version"]),
+  (21, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
+    "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
+    "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
+    "sealedReads", "specKeys", "specLookups", "used", "version"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [

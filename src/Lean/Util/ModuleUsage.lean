@@ -13,6 +13,8 @@ import all Lean.Util.ModuleUsage.Basic  -- for `objDigest` and `objDigests`
 public import Lean.Util.ModuleUsage.Compiled
 import Lean.ExtraModUses
 import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.ExternAttr
+import Init.Data.String.Legacy  -- for `String.splitOn`
 import Lean.Compiler.CSimpAttr
 import Lean.Compiler.ModPkgExt
 import Lean.Compiler.LCNF.Passes
@@ -666,7 +668,7 @@ structure TableRecord where
 /-- The current module's `TableRecord`, from its exported entries (`TableEntries.ofExports`), its kernel constants
 `provides.1` (`ownProvides`) and its digests `own` (`localDigests`), answering `digestOf` as the module's own
 `closureDigest` does (`State.closureDigestOf`). -/
-def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name) :
+private def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name) :
     TableRecord :=
   let ownMap : Std.HashMap Name Digest := own.foldl (fun m (n, d) => m.insert n d) {}
   let digestOf := (state env).closureDigestOf env ownMap
@@ -947,7 +949,7 @@ private def closureDigest (env : Environment) (closures : ImportClosures) (table
 
 /-- The imported modules whose `.olean` carries digests (`State.hasEntries`), sorted, each with the digest of the
 names it provides (`State.importedProvides?`). -/
-def digestedModules (env : Environment) : Array (Name × Digest) :=
+private def digestedModules (env : Environment) : Array (Name × Digest) :=
   let s := state env
   env.header.moduleNames.zipIdx.filterMap (fun (m, i) => (m, ·) <$> s.importedProvides? i)
     |>.qsort (Name.quickLt ·.1 ·.1)
@@ -996,7 +998,7 @@ module, or no module), each with the kinds under which that module provides it (
 `importedOwnProvides`; `0` for `none` and for a module without digests). The `none` group comes first, then the
 modules by name, each group's entries by `ResolvedEntry.lt`: an order of the names alone, whatever order the set
 holds them in. -/
-def resolvedGroups (env : Environment) (names : NameHashSet) : Array (Option Name × Array ResolvedEntry) := Id.run do
+private def resolvedGroups (env : Environment) (names : NameHashSet) : Array (Option Name × Array ResolvedEntry) := Id.run do
   -- Index 0 holds the `none` group, index `i + 1` module `i`'s.
   let byMod := (names : Std.HashSet Name).fold
     (init := Array.replicate (env.header.moduleNames.size + 1) (#[] : Array Name))
@@ -1219,11 +1221,8 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
     else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
-version as absent. 20 has the fields of 15 and the same records, with a number of its own for this release: its Lake
-members (the service-mode cutoff and the outputs stamp) change Lake files that the usage member also changes, and the
-joined code's records get numbers of its own. It costs no compile: a new toolchain's githash enters every module's
-hash, so every module compiles once after the move to this release anyway. -/
-def usageVersion : Nat := 20
+version as absent. 21 adds `sealedReads` (`writeUsage`): the readers past the seal that the compile named. -/
+def usageVersion : Nat := 21
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1477,6 +1476,28 @@ private def bodyReadDigests (env : Environment) (names : Array Name) : Array (Na
       if v.isEmpty then none else some (env.header.modules[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
     |>.qsort fun a b => Name.quickLt a.1 b.1
 
+/-- The members of `Lean.sealedDataReaders` that the compile named, taken from the raw sets before any name is left out
+for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`),
+its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); and, as
+`extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or
+that an inline extern pattern of one contains. Sorted. A compile that names none of them reads no import data past
+the seal except through code outside its terms (FFI, `unsafeCast`). -/
+def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name) : Array Name :=
+  let readers : Std.HashSet Name := sealedDataReaders.foldl (fun s (m, u) => s.insert (mkPrivateNameCore m u)) {}
+  let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name := if readers.contains n then acc.insert n else acc
+  let acc := found.foldl hit (nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {}))
+  let acc := nodes.foldl (init := acc) fun acc nd =>
+    match getExternAttrData? env nd.name with
+    | some d => d.entries.foldl (init := acc) fun acc e => match e with
+      | .standard _ f => if sealedDataSymbols.contains f then acc.insert (Name.mkStr `extern f) else acc
+      | .inline _ pat =>
+        match sealedDataSymbols.find? fun s => (pat.splitOn s).length > 1 with
+        | some s => acc.insert (Name.mkStr `extern s)
+        | none => acc
+      | _ => acc
+    | none => acc
+  acc.toArray.qsort Name.quickLt
+
 /-- `own` is `localDigestsOf env nodes`, `provides` the module's `ownProvides` and `indirect` its `ownIndirect`, as
 `setLocalDigests` stored them; `used` holds the imported names recorded while elaborating (`moduleUsed`'s `extra`), to
 which the written `used` section adds each name the module's `TableRecord` asked about, since its `.olean` holds their
@@ -1558,7 +1579,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     | none => TableRecord.ofExports env own provides
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
-  let usedMods := moduleUsed env (record.digests.foldl (fun u (n, _) => u.insert n) used) nodes
+  let usedAll := record.digests.foldl (fun u (n, _) => u.insert n) used
+  let sealedReads := sealedReadsOf env nodes usedAll snapshot.found
+  let usedMods := moduleUsed env usedAll nodes
   -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
   let bodyReadMods := bodyReadDigests env bodyReads
   let reads ← readDigests env snapshot usedMods opts
@@ -1623,6 +1646,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"readStates\":") reads.readStates pair
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
+  out := arrayJsonInto (out ++ ",\"sealedReads\":") sealedReads nameJsonInto
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>
