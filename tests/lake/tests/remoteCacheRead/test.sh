@@ -27,14 +27,17 @@ name = "Many"
 roots = [$(IFS=,; echo "${many_roots[*]}")]
 EOF
 # A library of 8 modules, none of which imports another, whose compile records when it starts and
-# ends in `$LAKE_TEST_BUSY_LOG`: a `+ <ns>` line, a second of work, and a `- <ns>` line, with times
-# from `IO.monoNanosNow`, a clock that all processes share
+# ends in `$BUSY_LOG`, if that file exists: a `+ <ns>` line, a second of work, and a `- <ns>` line,
+# with times from `IO.monoNanosNow`, a clock that all processes share. The log is under /tmp, which
+# no compile's read record holds, so that it is not an input of the modules that write it.
+BUSY_LOG=$(mktemp -u /tmp/lake-remoteCacheRead-busy-XXXXXX)
 mkdir -p Busy
 busy_roots=()
 for i in $(seq 1 8); do
-  cat > "Busy/B$i.lean" << 'EOF'
+  cat > "Busy/B$i.lean" << EOF
 #eval show IO Unit from do
-  if let some log ← IO.getEnv "LAKE_TEST_BUSY_LOG" then
+  let log : System.FilePath := "$BUSY_LOG"
+  if ← log.pathExists then
     let t0 ← IO.monoNanosNow
     IO.FS.withFile log .append fun h => h.putStrLn s!"+ {t0}"
     IO.sleep 1000
@@ -342,10 +345,10 @@ case_read_compile_slots() {
   # modules whose mappings are all missing (each miss waits 2 s for the remote), no more than two
   # compiles run at the same time.
   local busy
-  busy="$WORK_DIR/busy-log"
+  busy="$BUSY_LOG"
   fresh
   : > "$busy"
-  LEAN_NUM_THREADS=2 LAKE_TEST_BUSY_LOG="$busy" LAKE_REMOTE_CACHE=slow \
+  LEAN_NUM_THREADS=2 LAKE_REMOTE_CACHE=slow \
     test_out 'Built Busy' build Busy
   test_cmd_eq 8 count '^+ ' "$busy"
   "$PYTHON" -c '
@@ -357,6 +360,7 @@ for line in open(sys.argv[1]):
 print("at most", most, "compiles ran at once")
 assert most <= int(sys.argv[2]), most
 ' "$busy" 2
+  rm -f "$busy"
 }
 
 case_read_slot_wait_time() {
@@ -370,10 +374,10 @@ case_read_slot_wait_time() {
   # quarters only if one compile takes about three times as long as all the others together, and a
   # load that slows the compiles lengthens the span with them.
   local busy
-  busy="$WORK_DIR/busy-log"
+  busy="$BUSY_LOG"
   fresh
   : > "$busy"
-  LEAN_NUM_THREADS=1 LAKE_TEST_BUSY_LOG="$busy" LAKE_REMOTE_CACHE=slow \
+  LEAN_NUM_THREADS=1 LAKE_REMOTE_CACHE=slow \
     test_out 'Built Busy' build Busy
   test_cmd cp produced.out slotwait.out
   test_cmd_eq 8 count '^+ ' "$busy"
@@ -402,6 +406,7 @@ print("span of the compiles, first start to last end: %d ms" % (span // 10**6))
 print("largest build time / span: %.3f" % ratio)
 assert ratio < 0.75, (ratio, span, times)
 ' "$busy" slotwait.out
+  rm -f "$busy"
 }
 
 case_read_fast_refusals() {

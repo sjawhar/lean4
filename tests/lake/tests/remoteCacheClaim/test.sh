@@ -36,9 +36,12 @@ CLAIM_COMPILES=7
 HANG_SECS=1200
 # Lake's default takeover time (`LAKE_CLAIM_TAKEOVER_SECS`)
 TAKEOVER_SECS=600
+# Gate files (and the per-tree settings of `build.sh`) are under /tmp, which no compile's read record holds, so that
+# they are not inputs of the modules that read them: the trees keep equal input hashes
+GATES=$(mktemp -d /tmp/lake-remoteCacheClaim-XXXXXX)
 # A gate of `Claim.Slow` that no case opens: a build that compiles `Claim.Slow` with it holds the
 # claim until the build is killed
-CLOSED_GATE="$WORK_DIR/closed.gate"
+CLOSED_GATE="$GATES/closed.gate"
 
 claim_check() { "$PYTHON" "$TEST_DIR/claim_check.py" "$@"; }
 push_check() { "$PYTHON" "$TEST_DIR/../remoteCachePush/push_check.py" "$@"; }
@@ -83,10 +86,22 @@ chmod +x "$WORK_DIR/refuse-claim-curl.sh"
 # It records its process ID in `<log>.pid`, and stops the build after `$HANG_SECS` seconds, so that
 # a build that hangs (for example, waiting for a claim that never goes stale) fails instead.
 # `$LAKE_CMD` is the Lake command (by default `build`), and `$LAKE_PRELOAD` a library that Lake
-# (not this script) runs with as `LD_PRELOAD`.
+# (not this script) runs with as `LD_PRELOAD`. A module's compile gets none of Lake's environment,
+# so the settings that the modules of `claim/` read while they compile (`LAKE_TEST_CLAIM_FAIL`,
+# `LAKE_TEST_CLAIM_SLEEP`, `LAKE_TEST_CLAIM_GATE` and `LAKE_TEST_REBUILD_GATE`) go to files of their
+# names in `/tmp/lake-test-claim-settings/<the tree's path, `/` as `%`>`, which a compile finds from
+# its working directory, the package's. Like the environment, files under /tmp are not part of an
+# input hash (no compile's read record holds them), so one machine can hold the claim of an input
+# while another waits for it. Two builds at once always have trees of their own.
 cat > "$WORK_DIR/build.sh" << 'EOF'
 tree=$1; cache=$2; log=$3; shift 3
 echo $$ > "$log.pid"
+settings="/tmp/lake-test-claim-settings/$(cd "$tree" && pwd -P | tr / %)"
+rm -rf "$settings"
+mkdir -p "$settings"
+for v in LAKE_TEST_CLAIM_FAIL LAKE_TEST_CLAIM_SLEEP LAKE_TEST_CLAIM_GATE LAKE_TEST_REBUILD_GATE; do
+  if [ -n "${!v+x}" ]; then printf '%s' "${!v}" > "$settings/$v"; fi
+done
 LAKE_CACHE_DIR="$cache" exec timeout "$HANG_SECS" env LD_PRELOAD="${LAKE_PRELOAD:-}" \
   "$LAKE" -v --dir "$tree" "${LAKE_CMD:-build}" "$@" > "$log" 2>&1
 EOF
@@ -141,7 +156,8 @@ kill_machines() {
     done
   done
 }
-trap 'kill_machines; kill $SERVER_PID $SERVER2_PID 2> /dev/null' EXIT
+trap 'kill_machines; kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -rf "$GATES" \
+  "/tmp/lake-test-claim-settings/$(cd "$WORK_DIR" && pwd -P | tr / %)"*' EXIT
 # Starts both machines afresh, and removes what earlier cases put in the remote cache. A request
 # that the remote cache received just before the kill may still be writing a claim, so a removal
 # that finds a new entry is tried again.
@@ -789,8 +805,8 @@ share_builds() {
   claim_fresh
   share_module "$SHARE_EVEN"
   share_module "$SHARE_ODD"
-  test_cmd rm -f "$WORK_DIR/slow.gate"
-  LAKE_TEST_CLAIM_GATE="$WORK_DIR/slow.gate" LAKE_CLAIM_TAKEOVER_SECS=4 \
+  test_cmd rm -f "$GATES/slow.gate"
+  LAKE_TEST_CLAIM_GATE="$GATES/slow.gate" LAKE_CLAIM_TAKEOVER_SECS=4 \
     start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim.Slow
   PID_A=$!
   test_cmd claim_check wait-file "$CLAIMS/$SHARE_SLOW" --timeout $HANG_SECS
@@ -809,7 +825,7 @@ share_builds() {
   echo "the builds are $HOLDER_A (A) and $HOLDER_B (B)"
   test_cmd claim_check wait-text "$SERVER_LOG" "/$SHARE_SLOW -> 200 auth=bearer gen=-" \
     --timeout $HANG_SECS
-  test_cmd touch "$WORK_DIR/slow.gate"
+  test_cmd touch "$GATES/slow.gate"
   wait_build $PID_A "$LOG_A"
   wait_build $PID_B "$LOG_B"
   match_text 'waiting for the claim' "$LOG_B"
@@ -965,7 +981,7 @@ case_claim_rebuild_counted() {
   # the slot free, and `Rebuild.Next` would compile with no claim request.
   claim_fresh
   LAKE_REMOTE_CACHE_CLAIMS=false run_build 0 "$TREE_A" "$CACHE_A" "$LOG_A" Rebuild.Held
-  local lib="$TREE_A/.lake/build/lib/lean/Rebuild" gate="$WORK_DIR/rebuild-gate" next
+  local lib="$TREE_A/.lake/build/lib/lean/Rebuild" gate="$GATES/rebuild-gate" next
   test_cmd cp "$lib/Held.olean" "$lib/Held.olean.new"
   test_cmd chmod u+w "$lib/Held.olean.new"
   printf x >> "$lib/Held.olean.new"
@@ -1068,13 +1084,13 @@ case_claim_rewrite_unread() {
   # generation. The case then opens the gate of A's compile, and A's push marks the claim `done`.
   claim_fresh
   : > "$SERVER_LOG"
-  test_cmd rm -f "$WORK_DIR/slow.gate"
+  test_cmd rm -f "$GATES/slow.gate"
   CLAIM_SERVICE=claimrewritelost LAKE_CLAIM_TAKEOVER_SECS=4 \
-    LAKE_TEST_CLAIM_GATE="$WORK_DIR/slow.gate" start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim.Slow
+    LAKE_TEST_CLAIM_GATE="$GATES/slow.gate" start_build "$TREE_A" "$CACHE_A" "$LOG_A" Claim.Slow
   PID_A=$!
   test_cmd claim_check wait-count "$SERVER_LOG" '^GET /claimrewritelost/a0/claim/.* -> 200 ' 1 \
     --timeout $HANG_SECS
-  test_cmd touch "$WORK_DIR/slow.gate"
+  test_cmd touch "$GATES/slow.gate"
   wait_build $PID_A "$LOG_A"
   test_cmd_eq 1 claim_check built-by "$LOG_A"
   test_cmd_eq 1 count '^PUT /claimrewritelost/a0/claim/.* -> 500 ' "$SERVER_LOG"

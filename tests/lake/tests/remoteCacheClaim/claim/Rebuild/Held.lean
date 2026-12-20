@@ -1,11 +1,17 @@
 /-
-A module whose compile, when `LAKE_TEST_REBUILD_GATE` names a directory, makes the file `started`
-there and then waits until the file `go` is there too (and fails after 300 s, which only ends a
-hang). The environment is not part of Lake's input hash, so a build can hold this compile while
-the outputs of an earlier compile, which did not wait, describe the same input.
+A module whose compile, when the build sets `LAKE_TEST_REBUILD_GATE` to a directory, makes the file
+`started` there and then waits until the file `go` is there too (and fails after 300 s, which only
+ends a hang). `build.sh` writes the setting in `/tmp/lake-test-claim-settings/<the tree's path, `/`
+as `%`>`, which the compile finds from its working directory, the package's, and the gate directory
+is under /tmp too. No compile's read record holds a file under /tmp, so neither is part of Lake's
+input hash, and a build can hold this compile while the outputs of an earlier compile, which did not
+wait, describe the same input.
 -/
 #eval show IO Unit from do
-  if let some dir ← IO.getEnv "LAKE_TEST_REBUILD_GATE" then
+  let tree := (← IO.currentDir).toString.map fun c => if c == '/' then '%' else c
+  let setting := System.FilePath.mk "/tmp/lake-test-claim-settings" / tree / "LAKE_TEST_REBUILD_GATE"
+  if ← setting.pathExists then
+    let dir ← IO.FS.readFile setting
     IO.FS.writeFile (System.FilePath.mk dir / "started") ""
     let deadline := (← IO.monoMsNow) + 300000
     repeat

@@ -14,6 +14,7 @@ import Init.Data.String.TakeDrop
 import Std.Data.HashMap
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
+import Lake.Build.Actions
 
 /-! # C Compiler Identity
 
@@ -77,12 +78,13 @@ def hashExecutable (file : FilePath) : ExceptT String BaseIO Hash := do
 
 /--
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
-compiler command of a build, it runs in a build slot (`withBuildSlot`).
+compiler command of a build, it runs in a build slot (`withBuildSlot`), and with a native action's
+environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it.
 -/
 def runCompiler
   (cc : FilePath) (args : Array String)
-: BaseIO (Except IO.Error IO.Process.Output) :=
-  let spawnArgs : IO.Process.SpawnArgs := {cmd := cc.toString, args}
+: BaseIO (Except IO.Error IO.Process.Output) := do
+  let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args}
   withBuildSlot (do
     if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) |>.toBaseIO
 

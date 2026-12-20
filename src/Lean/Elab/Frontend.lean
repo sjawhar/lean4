@@ -16,6 +16,7 @@ import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
 import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
+import Lean.Util.ReadRecord
 import Lean.Util.UsedByChecks
 
 public section
@@ -351,12 +352,16 @@ def runFrontend
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
     (usageFileName? : Option System.FilePath := none)
+    (readsFileName? : Option System.FilePath := none)
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   if oleanFileName?.isSome && usageFileName?.isSome then
     enableUsageRecording
     ModuleUsage.prepareReadRecording
+  -- The read record covers everything the compile reads from here on, imports included (Lake drops the inputs it
+  -- hands the compile); it is written after the outputs, as the compile's dependency file
+  if readsFileName?.isSome then ReadRecord.start
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
   -- except when full-snapshotting so that enough information for resumption is available
@@ -522,6 +527,9 @@ def runFrontend
     profileitIO "usage data" finalOpts do
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
         (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
+
+  if let some readsFileName := readsFileName? then
+    ReadRecord.write readsFileName
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

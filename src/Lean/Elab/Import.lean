@@ -11,6 +11,7 @@ meta import Lean.Parser.Module
 import Lean.Compiler.ModPkgExt
 public import Lean.DeprecatedModule
 import Init.Data.String.Modify
+import Lean.Util.ReadRecord
 
 public section
 
@@ -161,7 +162,10 @@ def processHeaderCore
   -- reads the import machinery itself makes go through unrecorded accessors.
   if ← usageRecordingEnabled then enableUsageReads
   let (env, messages) ← try
-    let env ←
+    -- The read record (`lean --reads`, `Lean.ReadRecord`) tags the header's own import of its modules as the header's:
+    -- Lake keys the artifacts it resolves outside the inputs Lake hands the compile (a prebuilt `.olean` on the search
+    -- path), and tells a compile-time read of an import's files (e.g., `readModuleData` of its `.olean`) apart from it
+    let env ← ReadRecord.whileHeader <|
       importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
         imports opts trustLevel plugins arts
     pure (env, messages)

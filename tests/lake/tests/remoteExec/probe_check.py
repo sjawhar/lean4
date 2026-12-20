@@ -575,7 +575,7 @@ def self_test():
         with open(os.path.join(cas, "ac", "a" * 64), "w") as f:
             json.dump({"action": "a" * 64 + "/0",
                        "outputs": [{"rel": "lib/chain/Chain/C1.olean", "digest": svc, "executable": False}]}, f)
-        metadata = (["src/Chain/C2.lean", "e" * 64 + "/40", False],
+        metadata = (["Chain/C2.lean", "e" * 64 + "/40", False],
                     ["setup.json", "f" * 64 + "/30", False],
                     ["lib/chain/Chain/C2.so.rsp", "b" * 64 + "/20", False])
 

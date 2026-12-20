@@ -33,6 +33,9 @@ public structure ModuleOutputDescrs where
   usage? : Option ArtifactDescr := none
   resolved? : Option ArtifactDescr := none
   usekey? : Option ArtifactDescr := none
+  /-- The module's read record (`<module>.reads.json`, `Lake.ModuleReads`): every compile writes one, a known empty
+  one included, and it is cached and restored with the other outputs. None in an entry written before it was. -/
+  reads? : Option ArtifactDescr := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -65,6 +68,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "v" resolved
   if let some usekey := self.usekey? then
     obj := obj.insert "k" usekey
+  if let some reads := self.reads? then
+    obj := obj.insert "rd" reads
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -89,6 +94,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     usage? := ← obj.get? "u"
     resolved? := ← obj.get? "v"
     usekey? := ← obj.get? "k"
+    reads? := ← obj.get? "rd"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
@@ -121,6 +127,8 @@ public structure ModuleOutputArtifacts where
   Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
   -/
   untraced : Bool := false
+  /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
+  reads? : Option Artifact := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -138,6 +146,7 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   usage? := arts.usage?.map (·.descr)
   resolved? := arts.resolved?.map (·.descr)
   usekey? := arts.usekey?.map (·.descr)
+  reads? := arts.reads?.map (·.descr)
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see
@@ -150,7 +159,7 @@ public def ModuleOutputArtifacts.cacheSkipped (arts : ModuleOutputArtifacts) : B
   arts.c?.any (·.cacheSkipped) || arts.bc?.any (·.cacheSkipped) ||
   arts.ltar?.any (·.cacheSkipped) || arts.usepack?.any (·.cacheSkipped) ||
   arts.usage?.any (·.cacheSkipped) || arts.resolved?.any (·.cacheSkipped) ||
-  arts.usekey?.any (·.cacheSkipped)
+  arts.usekey?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped)
 
 /--
 The path that names the module's `.usekey` record (`Lake.UsagePack`) for a reader, if the outputs have records: in

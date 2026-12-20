@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# With the usage cutoff on, a compile-time read of an import's build output through the file layer is part of the
+# importer's key (LINUX-2693, layer 1, class 4; ported from seal-routes red cases r4c and r4b,
+# dispatch://LINUX-2693/artifact/honest-cut-md@v2). The usage record replaces the bytes of a handed import's `.olean`
+# in the key, so a read of those bytes that the record does not see escaped it.
+#
+# `T.M` holds `theorem T.m1`; state 1 adds `@[simp] theorem T.m2`. `T.N` imports `T.M` and prints a value it reads at
+# compile time. Cases:
+#   r4c_readmoduledata_consts  N reads M's `.olean` with `readModuleData` and prints `constNames.size`
+#   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
+#   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
+#                              so the header's own load of M is not a recorded read)
+# Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for the control), the reference (a fresh
+# cutoff-on build of state 1), then one tree: state 0 with the cutoff on, the edit, state 1 with the cutoff on. Result:
+#   GAP     state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
+#   NO GAP  state 1 recompiled N, which printed the reference's value
+#   KEPT    state 1 kept N, which printed the reference's value (the control's expected result)
+#   INVALID a build failed, or the fresh builds agree in a read case
+# The script exits 0 when the read cases are NO GAP and the control is KEPT.
+source ../common.sh
+
+./clean.sh
+mkdir -p work && cd work
+: "${CASES=r4c_readmoduledata_consts r4b_binfile c_plainimport}"
+unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+
+edit() { printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"; }
+
+# mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra theorem)
+mk() {
+  rm -rf "$1"; mkdir -p "$1/T"
+  printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
+  printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+  [ "$3" = 1 ] && edit "$1"
+  local body
+  case "$2" in
+    r4c_readmoduledata_consts) body='#eval show CoreM Unit from do
+  let f ← findOLean `T.M
+  let (md, _) ← readModuleData f
+  IO.println s!"value of N: consts={md.constNames.size}"
+' ;;
+    r4b_binfile) body='#eval show CoreM Unit from do
+  let f ← findOLean `T.M
+  let bytes ← IO.FS.readBinFile f
+  IO.println s!"value of N: bytes={bytes.size}"
+' ;;
+    c_plainimport) body='#eval show CoreM Unit from do
+  IO.println s!"value of N: same"
+' ;;
+  esac
+  { printf 'import Lean\nimport T.M\nopen Lean\n\n'; printf '%s' "$body"; } > "$1/T/N.lean"
+  printf 'import T.N\n' > "$1/T.lean"
+}
+# (`common.sh` runs this script with `set -euo pipefail`: a lookup that finds nothing, or a build that fails, must not
+# end it, so each is guarded)
+value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
+decision() { grep -oE 'usage cutoff: decision T\.N.*' "$1" | tail -n 1 || true; }
+# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code
+build() {
+  local rc=0
+  (cd "$1" && LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
+  echo "$rc"
+}
+
+results=()
+for c in $CASES; do
+  mk "$c-f0" "$c" 0; rcf0=$(build "$c-f0" "$c-f0.out" false)
+  mk "$c-f1" "$c" 1; rcf1=$(build "$c-f1" "$c-f1.out" false)
+  mk "$c-r1" "$c" 1; rcr=$(build "$c-r1" "$c-r1.out" true)
+  f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); r1=$(value "$c-r1.out")
+  mk "$c" "$c" 0; rc0=$(build "$c" "$c-s0.out" true)
+  edit "$c"
+  rc1=$(build "$c" "$c-s1.out" true true)
+  cat "$c-s1.out"
+  s1=$(value "$c-s1.out"); d=$(decision "$c-s1.out"); rebuilt=no
+  if grep -qE 'Built T\.N\b' "$c-s1.out"; then rebuilt=yes; fi
+  if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] || [ "$rc0" -ne 0 ] || [ "$rc1" -ne 0 ] ||
+      [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ] || [ -z "$s1" ]; then
+    cat "$c-f0.out" "$c-f1.out" "$c-r1.out" "$c-s0.out"
+    status=INVALID
+  elif [ "$c" != c_plainimport ] && [ "$f0" = "$f1" ]; then
+    status=INVALID
+  elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
+    status=GAP
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
+    status="NO GAP"
+  elif [ "$rebuilt" = no ]; then
+    status=KEPT
+  else
+    status=INVALID
+  fi
+  echo "LAYER1-RESULT[$c]: $status: state 1 printed '$s1' (rebuilt=$rebuilt), reference '$r1', cutoff off '$f0' then '$f1'; decision '${d:-none logged}'"
+  results+=("[\"$c\", \"$status\"]")
+done
+echo "LAYER1-SUMMARY: [$(IFS=,; echo "${results[*]}" | sed 's/\]\[/], [/g')]"
+ok=1
+for r in "${results[@]}"; do
+  case "$r" in
+    *c_plainimport*) [[ "$r" == *'"KEPT"'* ]] || ok=0 ;;
+    *) [[ "$r" == *'"NO GAP"'* ]] || ok=0 ;;
+  esac
+done
+[ "$ok" = 1 ]

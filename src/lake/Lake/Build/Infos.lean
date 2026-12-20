@@ -10,6 +10,7 @@ public import Lake.Build.Info
 public import Lake.Config.LeanExe
 public import Lake.Config.ExternLib
 public import Lake.Config.InputFile
+public import Lake.Build.ModuleReads
 meta import all Lake.Build.Data
 
 /-!
@@ -103,9 +104,9 @@ public structure ModulePreSetup where
   /--
   The trace of every input of the module except its imports: the library's extra dependencies
   (`needs`, `extraDepTargets`), the shared libraries it loads, the platform, the toolchain, the
-  source's contents, the options, the module's name, package and arguments, and the usage-cutoff
-  setting. Outputs produced for the same local trace differ only in the imports they were produced
-  against.
+  source's contents, the options, the module's name, package and arguments, the files its last
+  compile read (`reads`), and the usage-cutoff setting. Outputs produced for the same local trace
+  differ only in the imports they were produced against.
   -/
   localTrace : BuildTrace
   srcMTime : MTime
@@ -126,6 +127,47 @@ public structure ModulePreSetup where
   module that has one.
   -/
   sealBreach? : Option (Lean.Name × Lean.Name) := none
+  /--
+  The files the module's last compile read outside its handed inputs (`Lake.ModuleReads`), with their fingerprints when
+  this build computed the trace: the record the local trace covers.
+  -/
+  reads : ModuleReads := {}
+  /-- The files the library's extra dependencies put in the key (`needs`), normalized: a compile's record leaves them
+  out, so that they are keyed once. -/
+  declaredFiles : Array String := #[]
+  /-- `trace` and `localTrace` before the read record's trace and the usage-cutoff setting (`cutoffTrace`) are mixed in:
+  what a compile whose record differs from `reads` mixes its own record into (`ModulePreSetup.tracesWith`). -/
+  traceNoReads : BuildTrace := .nil
+  localNoReads : BuildTrace := .nil
+  cutoffTrace : BuildTrace := .nil
+
+/--
+The module's trace and local trace with the read-record trace `readsTrace?` (`ModuleReads.trace?`) in place of its own:
+`traceNoReads` and `localNoReads`, then `readsTrace?`, then the usage-cutoff setting, last, as
+`ModulePreSetup.localHashWithCutoff` takes it.
+-/
+public def ModulePreSetup.tracesWith (self : ModulePreSetup) (readsTrace? : Option BuildTrace) :
+    BuildTrace × BuildTrace :=
+  let f (t : BuildTrace) := (readsTrace?.elim t t.mix).mix self.cutoffTrace
+  (f self.traceNoReads, f self.localNoReads)
+
+/-- The pre-setup with the read record `reads`, whose trace is `readsTrace?` (`ModuleReads.trace?`), in place of its
+own: its trace and local trace as `tracesWith` makes them. -/
+public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads) (readsTrace? : Option BuildTrace) :
+    ModulePreSetup :=
+  let (trace, localTrace) := self.tracesWith readsTrace?
+  {self with trace, localTrace, reads}
+
+/--
+Whether the module's read record is known (`Lake.ModuleReads`): the one predicate every path asks before it keeps or
+restores the module across a changed input. With a record that is not known (a lost one, or the marker of a compile on
+the build service, whose reads were not recorded), the module stands on its plain trace, which keys every input, so
+only an exact replay with every input unchanged keeps it. Its callers: the usage cutoff's keep (`Module.skipOrBuild`),
+the kept-module checker (`Module.checkOrBuild`), the usage index (`Module.restoreFromUsageIndex?`) and the restore
+from the Lake cache (`fetchFromCache?`, in `Module.recBuildLean`).
+-/
+public def ModulePreSetup.readsKnown (self : ModulePreSetup) : Bool :=
+  self.reads.known
 
 /--
 The computed dynamic configuration of a module.

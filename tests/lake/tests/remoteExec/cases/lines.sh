@@ -652,8 +652,8 @@ row_L34() (
 )
 
 # L35: a module whose name has a `..` component, `Dot.«..».B` (its source is `Dot/../B.lean`), has names in the input
-# root with one too: Lake sends no `run` request, and the module fails with the code `request`, whose message names
-# such a name
+# root with one too (the source goes by its path relative to the package's directory, as a local compile gets it): Lake
+# sends no `run` request, and the module fails with the code `request`, whose message names such a name
 row_L35() (
   enter L35; logs L35
   rm lakefile.toml
@@ -661,7 +661,7 @@ row_L35() (
   mkdir Dot
   printf '/-! A module whose name has a `..` component. -/\n\ndef b := 1\n' > B.lean
   LAKE_REMOTE_EXEC=grpc://fake:1 test_err \
-    "Dot.«..».B: the request names src/Dot/../B.lean, which is not a path below the action's input root" build Dot
+    "Dot.«..».B: the request names Dot/../B.lean, which is not a path below the action's input root" build Dot
   test_cmd_eq 0 count_method run
   lines L35 --modules 'Dot.«..».B' --expect 'Dot.«..».B:result=error,code=request'
 )

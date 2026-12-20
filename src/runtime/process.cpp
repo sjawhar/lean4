@@ -695,6 +695,13 @@ extern "C" lean_object* lean_mk_io_error_other_error(uint32_t, lean_object*);
 
 extern "C" LEAN_EXPORT obj_res lean_io_process_spawn(obj_arg args_) {
     object_ref args(args_);
+    {
+        // The read record (`IO.startReadRecord`) holds the program a compile runs, as a file it reads: the program's
+        // own reads are not recorded
+        string_ref cmd = cnstr_get_ref_t<string_ref>(args, 1);
+        option_ref<string_ref> cwd = cnstr_get_ref_t<option_ref<string_ref>>(args, 3);
+        lean_io_record_spawn(cmd.data(), cwd ? cwd.get()->data() : nullptr);
+    }
     object_ref stdio_cfg = cnstr_get_ref(args, 0);
     stdio stdin_mode  = static_cast<stdio>(cnstr_get_uint8(stdio_cfg.raw(), 0));
     stdio stdout_mode = static_cast<stdio>(cnstr_get_uint8(stdio_cfg.raw(), 1));
