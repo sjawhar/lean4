@@ -179,6 +179,11 @@ def snapshotFetchL (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) :
     error "expected a snapshot hit on L"
   fetchFrom snapshot (pkg.facet `l)
 
+def snapshotFetchX (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) := do
+  unless (snapshot.getInfo? (pkg.facet `x) (α := Unit)).isSome do
+    error "expected a snapshot hit on X"
+  fetchFrom snapshot (pkg.facet `x)
+
 def waitL2Published (pkg : Package) : FetchM Unit := onDedicatedFetch do
   let start ← IO.monoMsNow
   while true do
@@ -229,8 +234,11 @@ def startRawPromised (ready start : IO.Promise Unit) (unblocked : IO.Ref Bool)
       | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
     return .ok (Job.ofTask task) log
 
+def finishedSnapshot (v : String) : Bool :=
+  v == "snapshotFinished" || v == "snapshotFinishedHeld"
+
 def isSnapshot (v : String) : Bool :=
-  v == "snapshotFinished" || v == "snapshotUnfinished" || v == "snapshotUnfinishedReordered" ||
+  finishedSnapshot v || v == "snapshotUnfinished" || v == "snapshotUnfinishedReordered" ||
   v == "snapshotHeldDetached"
 
 def chainedJoin (v : String) : Bool :=
@@ -479,6 +487,20 @@ def startInternalJoin (pkg : Package) (v : String) : FetchM (Job Unit) := do
       return ← Job.async (prio := .dedicated) do
         waitFor "j-go"
         discard <| (pkg.facet `a).fetch
+    | "leaseOwnerCreationEdge" =>
+      -- A returns `j`, so A waits on K's work; once T ends, d-raw's fallback keeps T's join edge from K
+      -- to A, so this hit of A closes `[a, k, a]`.
+      let raw ← startRaw do discard <| joinA pkg
+      let j ← Job.async (prio := .dedicated) do waitFor "k-hit-a"
+      state.first.set (some j)
+      waitFinished "T" raw
+      try
+        discard <| (pkg.facet `a).fetch
+        let (made, joined, _) ← reservationCounts (pkg.facet `a).key
+        event s!"K hit A reservations={made} joins={joined}"
+      finally
+        signal "k-hit-a"
+      return j
     | "handedOffJoin" =>
       let u ← Job.async (prio := .dedicated) do
         discard (← waitStored state.handed).await
@@ -499,7 +521,7 @@ def startInternalJoin (pkg : Package) (v : String) : FetchM (Job Unit) := do
       state.first.set (some (Job.ofTask task))
       return .pure ()
     | v =>
-      if v == "snapshotFinished" then return ← waitStored state.first
+      if finishedSnapshot v then return ← waitStored state.first
       if isInternalRunner v then
         let u ← Job.async (prio := .dedicated) do waitFor "finish-u"
         state.first.set (some u)
@@ -613,12 +635,16 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
         return Job.ofTask (b.task.map id)
       return ← c.bindM pure
     unless isSnapshot v do return ← stored state.first
-    if v == "snapshotFinished" then
+    if finishedSnapshot v then
       let j ← Job.async (prio := .dedicated) do
         discard <| (pkg.facet `m).fetch
         signal "j-fetched-m"
         waitFor "finish-j"
       state.first.set (some j)
+      -- A live holder keeps J's token counting after J ends, so only the snapshot's own end
+      -- check stops W's snapshot edge.
+      if v == "snapshotFinishedHeld" then
+        state.second.set (some (← j.mapM fun _ => waitFor "finish-l"))
       signal "j-published"
       waitFor "finish-l"
       return .pure ()
@@ -744,9 +770,17 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
       return ← Job.async (prio := .dedicated) do
         waitWatched pkg "T"
         waitFor "k-returned"
-        let job ← snapshotFetchK (← getBuildStoreSnapshot) pkg
+        let snapshot ← getBuildStoreSnapshot
+        let job ← snapshotFetchK snapshot pkg
+        let xj ← snapshotFetchX snapshot pkg
         signal "j-go"
         discard job.await
+        discard xj.await
+    | "leaseOwnerCreationEdge" =>
+      discard <| waitCounts pkg `a 1 1
+      let j ← waitStored (← sharedState pkg).first
+      event "A returns K's job"
+      return j
     | v =>
       discard <| waitCounts pkg `a 1 1
       return ← Job.async (prio := .dedicated) do
@@ -838,10 +872,10 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
     let v ← variant
     if isSnapshot v then
       let some snapshot ← state.snapshot.get | error "missing snapshot"
-      let job ← if v == "snapshotFinished" then snapshotFetchK snapshot pkg
+      let job ← if finishedSnapshot v then snapshotFetchK snapshot pkg
         else snapshotFetchL snapshot pkg
       let finished ← IO.hasFinished job.task
-      unless finished == (v == "snapshotFinished") do error "wrong snapshot job completion state"
+      unless finished == finishedSnapshot v do error "wrong snapshot job completion state"
       event s!"snapshot hit {if finished then "finished" else "unfinished"} J"
       signal "w-hit-snapshot"
       discard <| waitCounts pkg `w 1 1
@@ -873,6 +907,10 @@ def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
       return ← Job.async (prio := .dedicated) do
         waitFor "x-go"
         discard <| (← joinA pkg).await
+    | "fallbackSnapshot" =>
+      return ← Job.async (prio := .dedicated) do
+        waitFor "j-go"
+        discard <| (pkg.facet `k).fetch
     | _ => return .pure ()⟩
 
 @[«package_facet»] def yFacet : PackageFacetDecl :=
@@ -914,7 +952,7 @@ def known (v : String) : Bool :=
   heldLater v || v == "tokenlessJob" ||
   v == "forwardedJoinedJob" || v == "detachedEdgeEnds" || v == "rawWorkEdge" ||
   v == "fallbackSnapshot" || isInternalRunner v || v == "outerEndedKey" ||
-  v == "handedOffJoin" || v == "rawEscapedWait" ||
+  v == "handedOffJoin" || v == "rawEscapedWait" || v == "leaseOwnerCreationEdge" ||
   v == "publicationCycle" || v == "sameRecordEdgeRevival" || v == "concurrentPublicRevival" ||
   v == "holderFailurePrecedence" || v == "noJoinWaitCycle" || v == "rejectedInnerRollback"
 
@@ -1068,7 +1106,7 @@ target run pkg : Unit := do
     if ← rv.r2BeforeRevival.get then
       error "concurrentPublicRevival: R2 entered action before R1 published K's revival"
   else if isSnapshot v then
-    let finished := v == "snapshotFinished"
+    let finished := finishedSnapshot v
     let mut l? : Option (Job Unit) := none
     if finished then
       l? := some (← rootRequest do discard <| (← (pkg.facet `l).fetch).await)
@@ -1231,6 +1269,7 @@ target run pkg : Unit := do
         let some n ← state.watchedNext.get | error "missing N"
         waitFinished "N" n
       waitWatched pkg "M"
+    if v == "fallbackSnapshot" then discard <| (pkg.facet `x).fetch
     signal "k-returned"
     try
       discard a.await
