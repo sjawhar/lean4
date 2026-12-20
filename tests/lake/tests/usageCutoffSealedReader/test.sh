@@ -17,21 +17,26 @@
 #   recording      NO GAP  control: N reads the same count through the recording readers
 #   unrelated      KEPT    control: N runs code of a module that `import all`s only Init.Data.String.Defs, and reads
 #                          nothing of M, so the cutoff keeps it, and a fresh build prints the same
-#   reflect        GAP     (not in the default set) a plain N with no `import all` and no K, that reads M's entries
-#                          through private names it builds (`mkPrivateNameCore`); evidence of the cutoff's stated
-#                          limit for reflection on private names, run on purpose with CASES=reflect
-#   openprivate    GAP     (not in the default set) a plain N with no `import all` and no K, that reads M's entries
-#                          through Batteries' `open private` (copied in OpenPrivate.lean.in); evidence, run with
-#                          CASES=openprivate
-#   mangled        REJECTED  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
-#                          `module` file that `import all`s Lean.Environment (the control), and fails in a plain file
-#                          with the private-declaration error
+#   reflect        NO GAP  a plain N with no `import all` and no K, that reads M's entries through private names it
+#                          builds (`mkPrivateNameCore`) and elaborates
+#   openprivate    NO GAP  a plain N with no `import all` and no K, that reads M's entries through Batteries'
+#                          `open private ... from <module>` (copied in OpenPrivate.lean.in)
+#   openprivatein  NO GAP  the same through `open private ... in <declaration>`, which finds the private names in a
+#                          declaration's value and reads no module's whole name table
+#   externsym      NO GAP  K binds `@[extern "lean_imported_consts_find_entry_cached_raw"]`, the toolchain's raw C
+#                          lookup of an imported constant, to an opaque of its own; N prints whether M declares T.m2
+#   recordingkept  KEPT    control: N reads an unrelated constant through the recording `Environment.find?`, which
+#                          the edit does not change, so the cutoff keeps it
+#   mangled        RESOLVES  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
+#                          `module` file that `import all`s Lean.Environment (the control), and in a plain file too
+#                          (shown with the inaccessible mark): name privacy is no seal, which is why the usage record
+#                          names the private readers a compile reaches
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
 # nothing, or prints the same count for states 0 and 1 where it should differ; or a cutoff-on build fails), UNKNOWN
 # (anything else). The test fails unless every case gives the outcome it requires; it fails on an empty case set.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated mangled}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect openprivate openprivatein externsym recordingkept mangled}"
 if [ -z "${CASES// /}" ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
@@ -39,9 +44,8 @@ rm -rf work && mkdir work && cd work
 
 required() {
   case "$1" in
-    unrelated) echo KEPT ;;
-    mangled) echo REJECTED ;;
-    reflect|openprivate) echo GAP ;;
+    unrelated|recordingkept) echo KEPT ;;
+    mangled) echo RESOLVES ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -64,12 +68,25 @@ N_BODY='open Lean
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
+# edit DIR CASE -- gives M the extra `@[simp]` theorem (state 1)
+edit() {
+  if [ "$2" = inlinedmodule ]; then
+    printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
+  else
+    printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
+  fi
+}
+
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra `@[simp]` theorem)
 mk() {
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
-  printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
-  [ "$3" = 1 ] && printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
+  if [ "$2" = inlinedmodule ]; then
+    printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+  else
+    printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+  fi
+  [ "$3" = 1 ] && edit "$1" "$2"
   local imports count header='import Lean' pre=''
   case "$2" in
     direct)
@@ -120,6 +137,19 @@ elab "priv% " m:ident n:ident : term => elabTerm (mkIdent (mkPrivateNameCore m.g
 open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
 open private SealedData.get from Lean.ConstTrie'
       count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
+    openprivatein)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      pre='open Lean
+open private ModuleData.entriesRaw in Lean.ModuleData.entries
+open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.EnvironmentHeader.moduleData'
+      count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
+    externsym)
+      printf 'import Lean\n/-- The toolchain'"'"'s raw, unrecorded lookup of an imported constant, bound to an opaque of this module. -/\n@[extern "lean_imported_consts_find_entry_cached_raw"]\nopaque T.rawFind : @& Lean.ImportedConsts Lean.ConstantInfo → @& Lean.Name → Option (Lean.ConstantInfo × Nat)\n' \
+        > "$1/T/K.lean"
+      imports='import T.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
+    recordingkept)
+      imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
     unrelated)
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
@@ -189,7 +219,7 @@ import all Lean.Environment'
     echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
     return
   fi
-  if [ "$c" != unrelated ] && [ "$f0" = "$f1" ]; then
+  if [ "$(required "$c")" != KEPT ] && [ "$f0" = "$f1" ]; then
     echo "SEAL-RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh builds)"
     return
   fi
@@ -197,7 +227,7 @@ import all Lean.Environment'
   mk "$c" "$c" 0
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
-  printf '@[simp] theorem T.m2 : True := trivial\n' >> "$c/T/M.lean"
+  edit "$c" "$c"
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
   local s1 n rebuilt=no
