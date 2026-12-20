@@ -46,6 +46,7 @@ private builtin_initialize declMetaExt : SimplePersistentEnvExtension Name NameS
   }
 
 /-- Whether a declaration should be exported for interpretation. -/
+@[noinline]
 def isDeclMeta (env : Environment) (declName : Name) : Bool :=
   if !env.header.isModule then
     true
@@ -70,6 +71,7 @@ def setDeclMeta (env : Environment) (declName : Name) : Environment :=
     declMetaExt.addEntry env declName
 
 /-- The declarations `setDeclMeta` marked in module `i?` (the current module if `none`). -/
+@[noinline]
 def declMetaEntries (env : Environment) (i? : Option ModuleIdx) : Array Name :=
   match i? with
   | some i => declMetaExt.getModuleEntries env i
@@ -87,6 +89,7 @@ private def declMetaEntriesRaw (env : Environment) (i : ModuleIdx) : Array Name 
 
 /-- The current module's `setDeclMeta` marks as its `.olean` exports them at the private level: what an importer
 reads as `declMetaEntries env (some i)` for it. -/
+@[noinline]
 def declMetaExportedEntries (env : Environment) : Array Name :=
   (PersistentEnvExtension.exportedEntriesRaw declMetaExt env).«private»
 

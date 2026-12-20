@@ -365,6 +365,7 @@ def getGlobalInstancesIndex : CoreM (DiscrTree InstanceEntry) :=
 def getErasedInstances : CoreM (PHashSet Name) :=
   return Meta.instanceExtension.getState (genRecorded := true) (← getEnv) |>.erased
 
+@[noinline]
 def isInstanceCore (env : Environment) (declName : Name) : Bool :=
   noteFound declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) env |>.instanceNames.contains declName
@@ -372,11 +373,13 @@ def isInstanceCore (env : Environment) (declName : Name) : Bool :=
 def isInstance (declName : Name) : CoreM Bool :=
   return isInstanceCore (← getEnv) declName
 
+@[noinline]
 def getInstancePriority? (declName : Name) : CoreM (Option Nat) := do
   let some entry := noteFound declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.priority
 
+@[noinline]
 def getInstanceAttrKind? (declName : Name) : CoreM (Option AttributeKind) := do
   let some entry := noteFound declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none

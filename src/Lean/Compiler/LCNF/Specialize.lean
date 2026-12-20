@@ -60,6 +60,7 @@ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
 
 /-- Looks `key` up in the specialization cache. Records the lookup for the module's usage data
 (`recordSpecLookup`): which modules in the closure provide the key decides which code the compile uses. -/
+@[noinline]
 public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
   recordSpecLookup key
   let cache := (PersistentEnvExtension.getStateRaw specCacheExt (← getEnv)).2

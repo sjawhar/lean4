@@ -309,6 +309,7 @@ def addFunctionSummary (env : Environment) (fid : Name) (v : Value) : Environmen
 /--
 Obtain the `Value` for a function name if possible.
 -/
+@[noinline]
 def getFunctionSummary? (env : Environment) (fid : Name) : Option Value :=
   findExtEntryByName? env functionSummariesExt fid findAtSorted? (·.2.find?)
 

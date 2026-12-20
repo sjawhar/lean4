@@ -142,6 +142,7 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
     (Lean.regularInitAttr.ext.name, initDecls),
     (modPkgExt.name, modPkg)]
 
+@[noinline]
 def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
   Compiler.LCNF.findExtEntryByName? env declMapExt declName findAtSorted? (·.2.find?)
 

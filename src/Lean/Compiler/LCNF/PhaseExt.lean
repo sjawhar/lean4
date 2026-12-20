@@ -150,9 +150,11 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
+@[noinline]
 def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
   findExtEntryByName? env ext declName findDeclAtSorted? (·.find?)
 
+@[noinline]
 def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
   findExtEntryByName? env ext declName findSigAtSorted? (·.find?)
 

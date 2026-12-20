@@ -185,6 +185,7 @@ declaration of another module. -/
 /-- Runs `exportedAxiomsExt`'s export for the current module and stores its entries (`storedExportedAxioms?`), which
 the export then returns. Call it once the module's kernel constants are final: one added later gets no entry, and
 importers walk its body instead. -/
+@[noinline]
 public def storeExportedAxioms (env : Environment) : Environment :=
   let s := exportedAxiomsState env
   let entries := (exportedAxiomsExt.exportEntriesFn env { s with localEntries? := none }).private
@@ -194,10 +195,12 @@ public def storeExportedAxioms (env : Environment) : Environment :=
 /-- The entries `storeExportedAxioms` stored, sorted by name, which the `.olean` carries: an importer computes its
 axioms for a declaration that uses one of these names from them, so the usage digests cover them
 (`Lean.ModuleUsage.ownNodes`). -/
+@[noinline]
 public def storedExportedAxioms? (env : Environment) : Option (Array (Name × Array Name)) :=
   (exportedAxiomsState env).localEntries?
 
 /-- Collect all axioms transitively used by a constant. -/
+@[noinline, nospecialize]
 public def collectAxioms [Monad m] [MonadEnv m] (constName : Name) : m (Array Name) := do
   let env ← getEnv
   let privateEnv := env.setExporting false

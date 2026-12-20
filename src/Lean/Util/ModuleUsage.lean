@@ -438,6 +438,7 @@ private def localDigestsOf (env : Environment) (nodes : Array Node) : Array (Nam
   compute env (state env) nodes
 
 /-- The digests of the current module's nodes (`ownNodes`). -/
+@[noinline]
 def localDigests (env : Environment) : Array (Name × Digest) :=
   localDigestsOf env (ownNodes env (ownConsts env))
 
@@ -844,6 +845,7 @@ the extensions to export, and its `TableRecord` for `tableExt`. Without it, the 
 the environment the `.olean` is written from: the record holds the entries that `writeModule` exports from it. Each
 value is a function of the module's own outputs and of digests its compile read; the module's `closureDigest` is
 not among them (`writeUsage`). -/
+@[noinline]
 def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name)
     (indirect : Array Name) : IO Environment := do
   let extensionDigests ← ownReadDigests env own
@@ -1552,6 +1554,7 @@ recording off (`usageReadsEnabled`), or after an `--incr-load` snapshot, whose r
 run here; a reader must then treat every body as read. The digest is the one `own` records for the constant in its
 module's `.usage`, which today covers its value. Lake reads nothing of it yet: it is the record for the
 definition-body rule (LINUX-2693, step 6b), whose own digests will cover statements alone. -/
+@[noinline]
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
     (incrLoaded : Bool) (path : System.FilePath) (opts : Options) : IO Unit := do

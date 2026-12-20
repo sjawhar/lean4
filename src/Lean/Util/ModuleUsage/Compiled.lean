@@ -310,6 +310,7 @@ structure LocalCompiled where
   /-- The instance entries the module exports (global and scoped, oldest first), by declaration. -/
   insts : NameMap (Array (ScopedEnvExtension.Entry Meta.InstanceEntry)) := {}
 
+@[noinline]
 def LocalCompiled.ofEnv (env : Environment) : LocalCompiled :=
   -- `getDecls` lists the module's IR declarations newest first; every entry is kept, in that order.
   { ir := (IR.getDecls env).foldl (init := {}) fun m d => m.alter d.name fun o => some ((o.getD #[]).push d)
@@ -372,6 +373,7 @@ read from what the module exports, the instance entries the module exports for `
 reducibility core extension (local and scoped reducibility live in `reducibilityExtraExt`, whose exported entries
 `tableDigest` covers). Entries a module writes for a name it does not define are in `tableDigest`.
 (`@[tagged_return]` changes only the declaration's own impure signature and IR, which `entriesEnc` covers.) -/
+@[noinline]
 def attrsEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
   let insts := lc.insts.getD x #[]
   let red := (reducibilityCoreExt.getStateRaw (asyncDecl := x) env).find? x |>.getD .semireducible
@@ -426,6 +428,7 @@ def ctorLayoutEnc (s : CEnc) (l : LCNF.CtorLayout) : CEnc :=
   fieldInfo.foldl ctorFieldEnc ({ s with e := ctorInfoEnc s.e ctorInfo }.nat fieldInfo.size)
 
 /-- The names of the current module with compiled entries. -/
+@[noinline]
 def compiledNames (env : Environment) (lc : LocalCompiled) : NameSet :=
   let s : NameSet := lc.ir.fold (fun s n _ => s.insert n) {}
   let s := (LCNF.baseExt.getStateRaw env).foldl (fun s n _ => s.insert n) s
@@ -441,6 +444,7 @@ representation caches its module computed and persisted for it (for an inductive
 trivial-structure info, impure trivial-structure info, IR type and constructor layout; for any name, its mono
 type). The caches are computed with `Meta` at default transparency, so the module's local reducibility can change
 them. -/
+@[noinline]
 def entriesEnc (env : Environment) (lc : LocalCompiled) (x : Name) (s : CEnc) : CEnc :=
   let s := s.opt ((LCNF.baseExt.getStateRaw env).find? x) LCNFEnc.decl
   let s := s.opt ((LCNF.monoExt.getStateRaw env).find? x) LCNFEnc.decl

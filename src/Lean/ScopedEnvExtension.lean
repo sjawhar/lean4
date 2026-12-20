@@ -230,6 +230,7 @@ def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Envi
       { state with delimitsLocal := true, scopeChanged := false, scopeChangedDecls := #[] } ::
         state :: stack }
 
+@[noinline]
 def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Environment) :
     Environment := Id.run do
   let top :: state₂ :: stack := (ext.ext.getStateRaw (asyncMode := .local) env).stateStack | return env
@@ -314,6 +315,7 @@ private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtens
   | top :: _ => top.state
   | _ => unreachable!
 
+@[noinline]
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)
     (namespaceName : Name) : Environment := Id.run do
   let env := if usageReadsEnabled () && ext.ext.usagePolicy.moduleEntries then

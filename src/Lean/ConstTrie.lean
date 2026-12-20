@@ -378,12 +378,14 @@ def key : ImportedNode α → Name
 Creates a view consisting of a `merged` node, computing the child index; `children` must be sorted
 by key hash.
 -/
+@[noinline]
 public def mkMerged (key : Name) (entry? : Option (α × Nat))
     (children : Array (ImportedConsts α)) : ImportedConsts α :=
   let children := children.map (·.node)
   .ofNode (.merged key entry? children (buildChildIndex children ImportedConsts.key))
 
 /-- Wraps `t` in a `cached` root with a fresh lookup cache, freed together with the result. -/
+@[noinline]
 public def withCache (t : ImportedConsts α) : BaseIO (ImportedConsts α) := do
   return .ofNode (.cached (some (← LookupCache.new)) t.node)
 
@@ -492,7 +494,7 @@ def findEntryCachedRaw? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
   findEntryAux t.node path path.size
 
 /-- `find?` for the constants view, memoized like `findEntryCached?`. -/
-@[inline]
+@[noinline]
 public def findConstCached? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
   match t.findEntryCached? n with
   | some (c, _) => some c
@@ -571,6 +573,7 @@ def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
   let path := prefixesOf n
   findValAux t.node path path.size
 
+@[noinline]
 public def find? (t : ImportedConsts α) (n : Name) : Option α :=
   noteFound n (t.findRaw? n)
 
@@ -591,6 +594,7 @@ public def containsResolvedNative (t : @& ImportedConsts α) (n : @& Name) : Boo
 Whether some imported module declares `n`. Unlike `contains`, which reads `n`'s value through `find?`, this records
 only that `n` was resolved (`noteResolved`).
 -/
+@[noinline]
 public def containsResolved (t : @& ImportedConsts α) (n : @& Name) : Bool :=
   -- the stage0 compiler, which interprets this while building stage1, lacks the native symbol
   if Internal.isStage0 () then containsResolvedImpl t n else containsResolvedNative t n
@@ -729,6 +733,7 @@ where
 Replaces the subview for `n` using `f`. `n` must be a prefix shared by several modules, such as a
 `Duplicate` name; single-module subtrees are never modified.
 -/
+@[noinline]
 public def modifyAt (t : ImportedConsts α) (n : Name)
     (f : ImportedConsts α → ImportedConsts α) : ImportedConsts α :=
   .ofNode (modifyAtAux t.node n fun node => (f (.ofNode node)).node)
@@ -747,6 +752,7 @@ Recursively forces all lazily merged nodes into `merged` nodes. Compacting an en
 as for `--incr-header-save`, forces the thunks anyway; doing so eagerly instead avoids running
 merges in the middle of compaction and compacting the thunk wrappers themselves.
 -/
+@[noinline]
 public def forceExpanded (t : ImportedConsts α) : ImportedConsts α :=
   .ofNode (forceExpandedAux t.node)
 
@@ -766,6 +772,7 @@ partial def foldlMAux [Monad m] (t : ImportedNode α) (f : σ → Name → α �
     (forceShared expanded).1.foldlM (fun s c => foldlMAux c f s) s
   | .cached _ t => foldlMAux t f init
 
+@[noinline, nospecialize]
 public def foldlM [Monad m] (t : ImportedConsts α) (f : σ → Name → α → m σ) (init : σ) : m σ :=
   foldlMAux t.node f (noteFoundAll init)
 
@@ -903,9 +910,10 @@ public def toList (m : ConstMap) : List (Name × ConstantInfo) :=
 end ConstMap
 
 /--
-The private declarations through which code gets import data without a record (V2 requires a record for every read code
+The private definitions through which code gets import data without a record (V2 requires a record for every read code
 makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
-list. A compile whose terms, interpreted code or by-name reads name one of them writes it in its usage record
+list. Constructors and theorems are not members: a constructor builds a value and reads none, and a theorem has no code.
+A compile whose terms, interpreted code or by-name reads name one of them writes it in its usage record
 (`sealedReads`), and Lake keeps neither that module nor any importer of it.
 -/
 public def sealedDataReaders : Array (Name × Name) := #[
@@ -926,16 +934,11 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.ConstTrie, `Lean.ImportedConsts.findRaw?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.foldlEntriesM),
   (`Lean.ConstTrie, `Lean.ImportedConsts.foldlEntriesMRaw),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk),
   (`Lean.ConstTrie, `Lean.ImportedConsts.mk._flat_ctor),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.inj),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.injEq),
   (`Lean.ConstTrie, `Lean.ImportedConsts.mk.noConfusion),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.sizeOf_spec),
   (`Lean.ConstTrie, `Lean.ImportedConsts.modIdxCached?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.modIdxCore),
   (`Lean.ConstTrie, `Lean.ImportedConsts.node),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.ofNode),
   (`Lean.ConstTrie, `Lean.ImportedConsts.root),
   (`Lean.ConstTrie, `Lean.SealedData.get),
   (`Lean.ConstTrie, `Lean.SealedData.getUnsafe),
@@ -950,12 +953,8 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.mkConst2ModIdx),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk),
   (`Lean.Environment, `Lean.EnvironmentHeader.mk._flat_ctor),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.inj),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.injEq),
   (`Lean.Environment, `Lean.EnvironmentHeader.mk.noConfusion),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.sizeOf_spec),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed._default),
   (`Lean.Environment, `Lean.ModuleData.entriesRaw),
@@ -1046,26 +1045,16 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_foldlEntriesMRaw",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_foldlEntriesMRaw___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_foldlEntriesM___boxed",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk___flat__ctor",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk___flat__ctor___boxed",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_inj",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_injEq",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_injEq___boxed",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_inj___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_noConfusion",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_noConfusion___boxed",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_sizeOf__spec",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_mk_sizeOf__spec___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_modIdxCached_x3f",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_modIdxCached_x3f___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_modIdxCore",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_modIdxCore___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_node",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_node___boxed",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_ofNode",
-  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_ofNode___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_root",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_root___boxed",
   "l___private_Lean_ConstTrie_0__Lean_SealedData_get", "l___private_Lean_ConstTrie_0__Lean_SealedData_getUnsafe",
@@ -1079,18 +1068,10 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_EnvExtension_getStateRaw___boxed",
   "l___private_Lean_Environment_0__Lean_EnvExtension_getStateUnsafe",
   "l___private_Lean_Environment_0__Lean_EnvExtension_getStateUnsafe___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk___flat__ctor",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk___flat__ctor___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_inj",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_injEq",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_injEq___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_inj___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_noConfusion",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_noConfusion___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_sizeOf__spec",
-  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk_sizeOf__spec___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleDataSealed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleDataSealed___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleDataSealed___default",

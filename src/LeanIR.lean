@@ -70,6 +70,7 @@ def setConfigOption (opts : Options) (arg : String) : IO Options := do
     else
       throw <| .userError s!"unknown option '{name}'"
 
+@[noinline]
 public def main (args : List String) : IO UInt32 := do
   let setupFile::irFile::c::optArgs := args | do
     IO.println s!"usage: leanir <setup.json> <output.ir> <output.c> [--stat] <-Dopt=val>..."

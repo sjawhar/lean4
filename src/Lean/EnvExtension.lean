@@ -88,6 +88,7 @@ instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension
 
 /-- Get the list of values used to update the state of the given
 `SimplePersistentEnvExtension` in the current file. -/
+@[noinline]
 def getEntries {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
     (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode) : List α :=
   (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) ext env).1
@@ -141,6 +142,7 @@ namespace TagDeclarationExtension
 instance : Inhabited TagDeclarationExtension :=
   inferInstanceAs (Inhabited (SimplePersistentEnvExtension Name NameSet))
 
+@[noinline]
 def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : Environment :=
   if declName.isAnonymous then
     -- This case might happen on partial elaboration; ignore instead of triggering any panics below
@@ -155,6 +157,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
     else
       ext.addEntry (asyncDecl := declName) (log := .decl declName) env declName
 
+@[noinline]
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
@@ -206,6 +209,7 @@ Adds the entry for `declName`. Entries are write-once: facts derived from an ent
 type class resolution results, assume it never changes. `allowOverwrite` permits replacing an
 existing entry, which invalidates such facts; use it only where that is justified, and say why.
 -/
+@[noinline]
 def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Name) (val : α)
     (allowOverwrite := false) : Environment :=
   have : Inhabited Environment := ⟨env⟩
@@ -223,6 +227,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
   else
     ext.addEntry (asyncDecl := declName) (log := .decl declName) env (declName, val)
 
+@[noinline]
 def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
   match env.getModuleIdxFor? declName with
@@ -233,6 +238,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     | none   => none
   | none => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
+@[noinline]
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with

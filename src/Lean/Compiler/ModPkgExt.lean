@@ -62,6 +62,7 @@ def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleIdx) 
 
 /-- Returns the package (if any) of the current module. Its state holds no imported data, so the read records
 nothing. -/
+@[noinline]
 public def Environment.getModulePackage? (env : Environment) : Option PkgId :=
   modPkgExt.getStateRaw env
 

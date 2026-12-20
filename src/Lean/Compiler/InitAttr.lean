@@ -210,6 +210,7 @@ dep-region pages for modules without `[init]` work. Assumes the host process has
 initialized the saved env's native `builtin_initialize` side effects (typically because the
 statically-linked Lean runtime ran them at startup) and skips `runModInit` for the omitted modules.
 -/
+@[noinline]
 unsafe def runInitAttrsForModules
     (env : Environment) (modIdxs : Array Nat) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then

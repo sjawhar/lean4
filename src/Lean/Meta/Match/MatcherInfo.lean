@@ -141,6 +141,7 @@ def addMatcherInfo (env : Environment) (matcherName : Name) (info : MatcherInfo)
   let _ : Inhabited Environment := ⟨env⟩
   extension.addEntry (asyncDecl := matcherName) (log := .decl matcherName) env { name := matcherName, info := info }
 
+@[noinline]
 def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo := do
   -- avoid blocking on async decls whose names look nothing like matchers
   let .str _ s := declName.eraseMacroScopes | none

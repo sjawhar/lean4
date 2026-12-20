@@ -40,8 +40,7 @@ public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array I
   indirectModUseExt.getModuleEntries env modIdx
 
 /-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: the
-extra module use `recordExtraModUseFromDecl` records for each is the read's only effect. Not inlined, so that
-`recordExtraModUseFromDecl`, which its callers specialize, reaches no private declaration of another module. -/
+extra module use `addIndirectExtraModUses` records for each is the read's only effect. -/
 @[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
   (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
 
@@ -117,6 +116,29 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
     modifyEnv (extraModUses.addEntry · entry)
 
 /--
+Adds to `env` the extra module use of each imported module that gave `declName` a non-local attribute
+(`indirectModUseIdxs`, which reads unrecorded), and records it for the usage data, as `recordExtraModUseCore` does; it
+returns the new environment and the modules it added, for `recordExtraModUseFromDecl`'s trace. Those uses are the read's
+only effect on the compile. Monomorphic, not inlined and not specialized, so that no other code, the toolchain's or a
+workspace's, gets a copy of this body: `recordExtraModUseFromDecl` is generic, and its callers specialize it, so a copy
+of the unrecorded read in it would sit in the caller's own code, where the interpreter names the reader for the module
+it runs for (LINUX-2693).
+-/
+@[noinline, nospecialize] public def addIndirectExtraModUses (env : Environment) (declName : Name) :
+    IO (Environment × Array Name) := do
+  let mut env := env
+  let mut added := #[]
+  for modIdx in indirectModUseIdxs env declName do
+    let entry : ExtraModUse :=
+      { module := env.header.modules[modIdx]!.module, isExported := env.isExporting, isMeta := false }
+    if !(extraModUses.getState (asyncMode := .local) env).contains entry then
+      if (← (usageRecordingEnabled : IO Bool)) then
+        recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry
+      env := extraModUses.addEntry env entry
+      added := added.push entry.module
+  return (env, added)
+
+/--
 Records an additional import dependency for the current module, using `Environment.isExporting` as
 the visibility level.
 
@@ -138,8 +160,11 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    for modIdx in indirectModUseIdxs env declName do
-      recordExtraModUseCore env.header.modules[modIdx]!.module (isMeta := false) (hint := declName)
+    let (env, added) ← (addIndirectExtraModUses (← getEnv) declName : IO _)
+    for mod in added do
+      trace[extraModUses] "recording {if env.isExporting then "public" else "private"} regular extra mod use {mod} \
+        of {declName}"
+    setEnv env
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {

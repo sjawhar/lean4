@@ -7,6 +7,9 @@ check 2 (public callers are allowed readers): planted plantedPublic reported: tr
 check 3 (the list is closed under import all): planted Planted.Forwarder reported: true; others: []
 check 3 without Lean.Attributes in the list: reports Lean.Attributes: true
 check 4 (public natives over sealed types are allowed): planted plantedNative reported: true; others: []
+check 6 (no compile copies an allowed reader): planted plantedInlineReader reported inlinable: true; planted plantedSmallReader reported inlinable: true; planted plantedSpecReader reported specializable: true and inlinable: false; control plantedGoodReader reported: false; others: []
+allowed entries whose code names no member of S: []
+constructor of PlantedBox in S: false
 readers (Lean.sealedDataReaders equals S): missing from the list: []; listed but not in S: []
 symbols (Lean.sealedDataSymbols equals the symbols of S): missing from the list: []; listed but not of S: []
 unrecorded seeds found: true

@@ -115,6 +115,7 @@ Declares a new structure to the elaborator.
 Every structure created by `structure` or `class` has such an entry.
 This should be followed up with `setStructureParents` and `setStructureResolutionOrder`.
 -/
+@[noinline]
 def registerStructure (env : Environment) (e : StructureDescr) : Environment :=
   have : Inhabited Environment := ⟨env⟩
   -- Write-once, as for `MapDeclarationExtension.insert`, except for `setStructureParents` below
@@ -132,12 +133,14 @@ def registerStructure (env : Environment) (e : StructureDescr) : Environment :=
 Sets parent projection info for a structure defined in the current module.
 Throws an error if the structure has not already been registered with `Lean.registerStructure`.
 -/
+@[noinline, nospecialize]
 def setStructureParents [Monad m] [MonadEnv m] [MonadError m] (structName : Name) (parentInfo : Array StructureParentInfo) : m Unit := do
   let some info := (structureState (← getEnv)).map.find? structName
     | throwError "cannot set structure parents for `{structName}`, structure not defined in current module"
   modifyEnv (structureExt.addEntry (log := .decl structName) · { info with parentInfo })
 
 /-- Gets the `StructureInfo` if `structName` has been declared as a structure to the elaborator. -/
+@[noinline]
 def getStructureInfo? (env : Environment) (structName : Name) : Option StructureInfo :=
   match env.getModuleIdxFor? structName with
   | some modIdx => noteFound structName <|

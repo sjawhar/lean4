@@ -231,6 +231,7 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
   modifyEnv fun env => attr.ext.addEntry (asyncDecl := decl) env decl
 
+@[noinline]
 def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
   | some modIdx => noteUsageDecl attr.ext.name decl <|
@@ -312,6 +313,7 @@ def registerParametricAttribute (impl : ParametricAttributeImpl α) : IO (Parame
 
 namespace ParametricAttribute
 
+@[noinline]
 def getParamFromExt? [Inhabited α]
     (ext : PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α))
     (preserveOrder : Bool) (env : Environment) (decl : Name) : Option α :=
@@ -397,6 +399,7 @@ def registerEnumAttributes (attrDescrs : List (Name × String × α))
 
 namespace EnumAttributes
 
+@[noinline]
 def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>

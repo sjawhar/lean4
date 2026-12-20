@@ -272,6 +272,7 @@ def saveSpecEntries (decls : Array (Decl .pure)) : CompilerM Unit := do
       trace[Compiler.specialize.info] "{entry.declName} {entry.paramsInfo}"
       modifyEnv fun env => specExtension.addEntry env entry
 
+@[noinline]
 def getSpecEntryCore? (env : Environment) (declName : Name) : Option SpecEntry :=
   findExtEntryByName? env specExtension declName findAtSorted? (·.2.specInfo.find?)
 

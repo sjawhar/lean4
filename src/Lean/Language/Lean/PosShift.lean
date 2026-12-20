@@ -618,7 +618,7 @@ candidates that are new in `env` are all added entries when their number is the 
 map sizes. Else, as for a name that no info tree declares, the map is walked once.
 
 Only the state of the main environment branch moves. The `checked` state is read only with
-`asyncMode := .sync`, as for the `.olean` export (`Environment.lean:1561-1564`), which the server
+`asyncMode := .sync`, as for the `.olean` export (`Environment.lean:1567-1570`), which the server
 does not do. Entries that an async branch writes (a `let rec` in a theorem's proof,
 `Elab/LetRec.lean:63`; a `native_decide` axiom, `Meta/Native.lean:84`) are visible only on that
 branch: `DupNamespace` reads the main branch, and the other readers in a command

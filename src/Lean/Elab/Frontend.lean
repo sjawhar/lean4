@@ -333,6 +333,7 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
   if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
   IO.FS.writeFile path out
 
+@[noinline]
 def runFrontend
     (input : String)
     (opts : Options)

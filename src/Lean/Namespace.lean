@@ -62,6 +62,7 @@ def noteNamespaceRead (env : Environment) (n : Name) : Environment :=
   if usageReadsEnabled () then noteUsageScope namespacesExt.name n env else env
 
 /-- Register a new namespace in the environment. -/
+@[noinline]
 public def registerNamespace (env : Environment) (n : Name) : Environment :=
   let env := noteNamespaceRead env n
   -- Can only skip registering imported namespaces for public imports
@@ -69,6 +70,7 @@ public def registerNamespace (env : Environment) (n : Name) : Environment :=
     namespacesExt.addEntry env n
 
 /-- Return `true` if `n` is the name of a namespace in `env`. -/
+@[noinline]
 public def isNamespace (env : Environment) (n : Name) : Bool :=
   namespacesExt.getStateRaw (noteNamespaceRead env n) |>.contains n
 
