@@ -19,12 +19,22 @@
 #                          nothing of M, so the cutoff keeps it, and a fresh build prints the same
 #   reflect        NO GAP  a plain N with no `import all` and no K, that reads M's entries through private names it
 #                          builds (`mkPrivateNameCore`) and elaborates
+#   evalconst      NO GAP  a plain N with no `import all` and no K, that elaborates the same private names into a
+#                          declaration of its own at run time and runs it with `evalConst`, so that its terms hold none
+#                          of them
+#   macro          NO GAP  a plain N whose own macro expands to the private names (`mkPrivateNameCore`)
+#   elabcode       NO GAP  a plain K whose elaborator reads M's entries through the private names while N elaborates
+#                          (interpreted code of an import); N's terms hold only the number it returns
+#   toolchainrecord  RECORDED  reflect's N at state 0: its usage record has no `used` row for Lean.ConstTrie, a
+#                          toolchain module whose `.olean` has no usage digests (so its names are left out), and still
+#                          names `SealedData.get`, the reader it reached there, in `sealedReads`
 #   openprivate    NO GAP  a plain N with no `import all` and no K, that reads M's entries through Batteries'
 #                          `open private ... from <module>` (copied in OpenPrivate.lean.in)
 #   openprivatein  NO GAP  the same through `open private ... in <declaration>`, which finds the private names in a
 #                          declaration's value and reads no module's whole name table
 #   externsym      NO GAP  K binds `@[extern "lean_imported_consts_find_entry_cached_raw"]`, the toolchain's raw C
 #                          lookup of an imported constant, to an opaque of its own; N prints whether M declares T.m2
+#                          (K is precompiled, in library TK, so that the interpreter can call it)
 #   recordingkept  KEPT    control: N reads an unrelated constant through the recording `Environment.find?`, which
 #                          the edit does not change, so the cutoff keeps it
 #   mangled        RESOLVES  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
@@ -36,7 +46,7 @@
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
 # nothing, or prints the same count for states 0 and 1 where it should differ; or a cutoff-on build fails), UNKNOWN
 # (anything else). The test fails unless every case gives the outcome it requires; it fails on an empty case set.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect openprivate openprivatein externsym recordingkept mangled}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled}"
 if [ -z "${CASES// /}" ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
@@ -46,6 +56,7 @@ required() {
   case "$1" in
     unrelated|recordingkept) echo KEPT ;;
     mangled) echo RESOLVES ;;
+    toolchainrecord) echo RECORDED ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -65,6 +76,13 @@ N_BODY='open Lean
   let some i := env.getModuleIdx? `T.M | throwError "no T.M"
   IO.println s!"entries of T.M: {COUNT}"
 '
+# The elaborator `priv% M N`: the private name `N` of module `M`, built with `mkPrivateNameCore` and elaborated (the
+# names lose the macro scopes a quotation gives them)
+PRIV='open Lean Elab Term in
+elab "priv% " m:ident n:ident : term =>
+  elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none'
+# The count of `env`'s module `i` read through the private readers, with `priv%`
+PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i]!).foldl (fun n e => n + e.2.size) 0'
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
@@ -126,10 +144,39 @@ meta import Lean'
     recording)
       imports=''; count='(env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0' ;;
     reflect)
+      imports=''; pre=$PRIV; count="(fun (i : Nat) => $PRIV_COUNT) i.toNat" ;;
+    evalconst)
       imports=''
-      pre='open Lean Elab Term in
-elab "priv% " m:ident n:ident : term => elabTerm (mkIdent (mkPrivateNameCore m.getId n.getId)) none'
-      count='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i.toNat]!).foldl (fun n e => n + e.2.size) 0' ;;
+      pre="$PRIV
+open Lean Elab Term Meta in
+/-- The count, from a declaration built at run time out of the private readers' names and run by \`evalConst\`. -/
+def T.evalCount (env : Environment) (i : Nat) : TermElabM Nat := do
+  let stx ← \`(fun (env : Lean.Environment) (i : Nat) => $PRIV_COUNT)
+  let ty ← mkArrow (mkConst \`\`Environment) (← mkArrow (mkConst \`\`Nat) (mkConst \`\`Nat))
+  let e ← instantiateMVars (← elabTermAndSynthesize stx ty)
+  let n := \`T.evalCountAux
+  addAndCompile <| .defnDecl
+    { name := n, levelParams := [], type := ty, value := e, hints := .opaque, safety := .safe }
+  let f ← unsafe evalConst (Environment → Nat → Nat) n
+  return f env i"
+      count="(← ((T.evalCount env i.toNat).run').run')" ;;
+    macro)
+      imports=''
+      pre='open Lean in
+macro "rawCount% " env:term:max i:term:max : term => do
+  let p (m n : Name) : Ident := mkIdent (mkPrivateNameCore m n)
+  `((($(p `Lean.Environment `Lean.ModuleData.entriesRaw)) (($(p `Lean.ConstTrie `Lean.SealedData.get))
+      (($(p `Lean.Environment `Lean.EnvironmentHeader.moduleDataSealed)) ($env).header))[$i]!).foldl
+      (fun n e => n + e.2.size) 0)'
+      count='rawCount% env (i.toNat)' ;;
+    elabcode)
+      { printf 'import Lean\n%s\n' "$PRIV"
+        printf 'open Lean Elab Term in\n/-- The count of `T.M`, read through the private readers while the importer elaborates. -/\n'
+        printf 'elab "rawCountM%%" : term => do\n  let env ← getEnv\n'
+        printf '  let some i := env.getModuleIdx? `T.M | throwError "no T.M"\n'
+        printf '  return mkNatLit ((fun (i : Nat) => %s) i.toNat)\n' "$PRIV_COUNT"
+      } > "$1/T/K.lean"
+      imports='import T.K'; count='(rawCountM% : Nat)' ;;
     openprivate)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
@@ -145,9 +192,13 @@ open private ModuleData.entriesRaw in Lean.ModuleData.entries
 open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.EnvironmentHeader.moduleData'
       count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
     externsym)
+      # the interpreter runs an `@[extern]` declaration only from native code: K is precompiled, in a library of its
+      # own, so that N loads K's shared library and no shared library of M
+      printf '\n[[lean_lib]]\nname = "TK"\nprecompileModules = true\n' >> "$1/lakefile.toml"
+      mkdir -p "$1/TK"
       printf 'import Lean\n/-- The toolchain'"'"'s raw, unrecorded lookup of an imported constant, bound to an opaque of this module. -/\n@[extern "lean_imported_consts_find_entry_cached_raw"]\nopaque T.rawFind : @& Lean.ImportedConsts Lean.ConstantInfo → @& Lean.Name → Option (Lean.ConstantInfo × Nat)\n' \
-        > "$1/T/K.lean"
-      imports='import T.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
+        > "$1/TK/K.lean"
+      imports='import TK.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
     recordingkept)
       imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
     unrelated)
@@ -159,6 +210,25 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
+# usepack_part PACK PART: the bytes of part PART (k, u or v) of the usage-cutoff pack PACK, as common.sh's
+usepack_part() {
+  local pack=$1 want=$2 header off w tag n
+  header=$(head -n 1 -- "$pack") || return 1
+  off=$(( ${#header} + 1 ))
+  for w in $header; do
+    case $w in
+      [kuv]=*)
+        tag=${w%%=*} n=${w#*=} n=${n%%:*}
+        if [ "$tag" = "$want" ]; then
+          [ "$n" != - ] || return 1
+          head -c $((off + n)) -- "$pack" | tail -c "$n"
+          return
+        fi
+        [ "$n" = - ] || off=$((off + n)) ;;
+    esac
+  done
+  return 1
+}
 nline() { grep -E 'T\.N\b' "$1" | grep -vE '^(trace|info): ' | head -2 | tr '\n' ' '; }
 
 # The mangled-name probe: P names `ModuleData.entriesRaw` by its real private name, from an elaborator
@@ -200,6 +270,27 @@ import all Lean.Environment'
       echo "SEAL-RESULT[$c]: REJECTED: the control elaborates it; the plain file fails: $err"
     else
       echo "SEAL-RESULT[$c]: UNKNOWN: the plain file failed without the private-declaration error (exit $rbad): $err"
+    fi
+    return
+  fi
+  if [ "$c" = toolchainrecord ]; then
+    mk "$c" reflect 0
+    local rc=0 u sealed used
+    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    fi
+    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"specKeys":.*/\1/p')
+    used=$(printf '%s' "$u" | sed -nE 's/.*"used":(.*),"version":.*/\1/p')
+    local reader='["_private","Lean","ConstTrie",0,"Lean","SealedData","get"]'
+    if [ -z "$used" ]; then
+      echo "SEAL-RESULT[$c]: INVALID: N's usage record has no \`used\` field: $u"
+    elif printf '%s' "$used" | grep -qF '[["Lean","ConstTrie"],'; then
+      echo "SEAL-RESULT[$c]: INVALID: N's record has a \`used\` row for Lean.ConstTrie, so that import has usage digests"
+    elif printf '%s' "$sealed" | grep -qF "$reader"; then
+      echo "SEAL-RESULT[$c]: RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads $sealed"
+    else
+      echo "SEAL-RESULT[$c]: NOT RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads '$sealed' lacks $reader"
     fi
     return
   fi
