@@ -275,17 +275,30 @@ readers, which `import all` this file, may call it: the module-data and extensio
 opaque SealedData.get [Inhabited α] (s : SealedData α) : α
 
 /--
-The toolchain modules whose private part reads `SealedData` without a record. A workspace module that reaches one of
-them through `import all` (directly, or through workspace modules that `import all` one another) can read imported data
-past the recording readers, and so can the code it exposes; Lake never keeps a module whose import closure holds such a
-module (`Lake.Module.sealBreach?`). The census (`tests/elab/sealedDataCensus.lean`) checks that every private
-declaration that unseals lies in one of them, and that every public declaration that calls one is a recording reader.
+The toolchain modules through whose `import all` a module can read imported data past the recording readers. First the
+modules whose private part reads `SealedData` (or reads natively under the seal) without a record: `Lean.ConstTrie`,
+`Lean.Environment`, `Lean.Util.ModuleUsage`, and `LeanIR` (its private `mkIRData` calls `ModuleData.entriesRaw`,
+src/LeanIR.lean:49, on the module data it builds from the module being compiled, but an `import all LeanIR` would reach
+that unrecorded reader). Then every toolchain module whose header `import all`s a listed module, since the loader passes
+private access along a chain of `import all` edges (`importModulesCore`, Environment.lean): `import all Lean.Attributes`
+reaches `Lean.Environment`'s private part, and through it `Lean.ConstTrie`'s. A workspace module that reaches a listed
+module through `import all` (directly, or through workspace modules that `import all` one another) is unsealed, and
+Lake never keeps a module whose import closure holds one (`Lake.Module.sealBreach?`).
+
+The census (`tests/elab/sealedDataCensus.lean`, over every module the toolchain ships) checks that every private
+declaration that unseals lies in a listed module, that every public declaration that calls one is an allowed reader,
+that every native boundary over a sealed type is inventoried, and that the list is closed under `import all`.
 -/
--- `LeanIR` is listed because its private `mkIRData` calls `ModuleData.entriesRaw` (src/LeanIR.lean:49); what it reads
--- are the entries of the module data it builds from the module being compiled (`mkModuleData env .private`), not an
--- import's, but an `import all LeanIR` would reach that unrecorded reader, so it is marked like the others.
-public def sealedDataModules : Array Name :=
-  #[`Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage, `LeanIR]
+public def sealedDataModules : Array Name := #[
+  -- the modules that read under the seal
+  `Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage, `LeanIR,
+  -- the modules that `import all` a listed module
+  `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
+  `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
+  `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
+  `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
+  `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure,
+  `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in
