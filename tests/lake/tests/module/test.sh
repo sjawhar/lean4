@@ -72,6 +72,10 @@ test_cmd_fails grep -F "Module.olean" .lake/build/ir/Test/Module/ImportImport.se
 # IR should be included for a transitive `public meta import`
 test_run build Test.Module.ImportPublicMetaImport
 test_cmd grep -F "Module.ir" .lake/build/ir/Test/Module/ImportPublicMetaImport.setup.json
+# and for the private imports of a module that a transitive `public meta import` reaches: the `meta import` passes
+# its requirement on beyond the importer's direct imports
+test_run build Test.Module.ImportPublicMetaImportImport
+test_cmd grep -F "Generated/Module.olean" .lake/build/ir/Test/Module/ImportPublicMetaImportImport.setup.json
 # IR should be included for private imports of a `meta import`ed module
 # https://github.com/leanprover/lean4/issues/13419
 test_run build Test.Module.MetaImportImport
