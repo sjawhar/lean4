@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""The Lake side of the usage cutoff's shared case table (LINUX-2693): runs the rows of `cases.json` through Lake's
+build, the caller (a) of the design (dispatch://LINUX-2693/artifact/usage-decide-api-md, section 6). The merge-queue
+gate's `parity.py` runs the same rows through `usage_verdict`.
+
+A row is an object with exactly these fields:
+  name         the row's name;
+  base         {path: text}, the files of the package's base state;
+  edits        [{path: text}], one edit (a scenario) or two (a sequence, decided after each);
+  expect       [{module, class: keep|compile, reason: prefix|null}], the decisions after the last edit;
+  mustCompile  [module], the modules Lake must compile beside the edited ones, so a row cannot pass vacuously;
+  damage       null or an id: binding, modsys_pin, extra_olean (each applied to the first expected module's records
+               after the last edit's files are written, before its build), or one of the gate's input damages, which
+               this runner marks n/a;
+  modules      [path], the files that are written as `module` files (the text says so too; the gate uses the list).
+
+The package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails the
+row. Each row prints `CASE <name>: PASS|FAIL|N/A`; the runner exits 1 if any row fails, and with no row run.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys
+
+FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules"}
+LAKE_DAMAGES = {"binding", "modsys_pin", "extra_olean"}
+GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line", "ifc_digest", "toolchain_index"}
+LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
+DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
+BUILT = re.compile(r"Built (\S+)")
+
+
+def fail_row(why):
+    raise ValueError(why)
+
+
+def check_row(row):
+    if not isinstance(row, dict):
+        fail_row("a row is not an object")
+    keys = set(row)
+    if keys != FIELDS:
+        fail_row(f"fields {sorted(keys)} are not {sorted(FIELDS)}")
+    if not isinstance(row["edits"], list) or len(row["edits"]) not in (1, 2):
+        fail_row("edits must hold one or two edits")
+    for e in row["expect"]:
+        if set(e) != {"module", "class", "reason"} or e["class"] not in ("keep", "compile"):
+            fail_row(f"ill-formed expectation {e}")
+    d = row["damage"]
+    if d is not None and d not in LAKE_DAMAGES and d not in GATE_DAMAGES:
+        fail_row(f"unknown damage id {d}")
+
+
+def write_files(files):
+    for path, text in files.items():
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+
+def build(lake, env, log):
+    with open(log, "w") as out:
+        rc = subprocess.run([lake, "build", "-v"], env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+    return rc, open(log, errors="replace").read()
+
+
+def pack_path(module):
+    return os.path.join(".lake", "build", "lib", "lean", *module.split(".")) + ".usepack"
+
+
+def read_pack(path):
+    data = open(path, "rb").read()
+    nl = data.index(b"\n")
+    header = data[:nl].decode().split()
+    if header[:2] != ["lake-usepack", "1"]:
+        raise ValueError(f"{path}: not a pack")
+    parts, off = {}, nl + 1
+    for item in header[2:]:
+        tag, spec = item.split("=", 1)
+        if spec == "-":
+            parts[tag] = None
+            continue
+        size = int(spec.split(":")[0])
+        parts[tag] = data[off:off + size]
+        off += size
+    return parts
+
+
+def write_pack(path, parts):
+    header = "lake-usepack 1"
+    body = b""
+    for tag in ("k", "u", "v"):
+        b = parts.get(tag)
+        if b is None:
+            header += f" {tag}=-"
+        else:
+            header += f" {tag}={len(b)}:{hashlib.sha256(b).hexdigest()[:32]}"
+            body += b
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(header.encode() + b"\n" + body)
+    os.replace(tmp, path)
+
+
+def flip_digest(d):
+    """Another digest of the same form (the last hex digit changed)."""
+    return d[:-1] + ("0" if d[-1] != "0" else "1")
+
+
+def damage(kind, module):
+    path = pack_path(module)
+    parts = read_pack(path)
+    if kind == "binding":
+        parts["k"] = None
+    else:
+        key = json.loads(parts["k"])
+        if kind == "modsys_pin":
+            key["modsys"] = flip_digest(key["modsys"])
+        elif kind == "extra_olean":
+            extra = key["extra"]
+            if not extra:
+                raise ValueError(f"{module}: its key records no extra module to damage")
+            # entries as Lake writes them: [name, [olean digest, module digest]] or [name, olean, module]
+            e = extra[0]
+            if isinstance(e[1], list):
+                e[1][0] = flip_digest(e[1][0])
+            else:
+                e[1] = flip_digest(e[1])
+        parts["k"] = json.dumps(key, separators=(",", ":")).encode()
+    write_pack(path, parts)
+
+
+def run_row(row, lake, root):
+    work = os.path.join(root, "work", row["name"])
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    os.chdir(work)
+    env = dict(os.environ, LAKE_USAGE_CUTOFF="1", LAKE_USAGE_CUTOFF_TRACE="1", LAKE_CACHE_DIR="",
+               LAKE_ARTIFACT_CACHE="false")
+    write_files({"lakefile.toml": LAKEFILE})
+    write_files(row["base"])
+    rc, out = build(lake, env, "base.log")
+    if rc != 0:
+        return False, f"the base state does not build (rc {rc}):\n{out[-3000:]}"
+    if row["damage"] in GATE_DAMAGES:
+        return None, f"damage {row['damage']} is the gate's own input"
+    last = ""
+    for i, edit in enumerate(row["edits"]):
+        write_files(edit)
+        if i == len(row["edits"]) - 1 and row["damage"]:
+            damage(row["damage"], row["expect"][0]["module"])
+        rc, last = build(lake, env, f"edit{i}.log")
+        if rc != 0:
+            return False, f"edit {i} does not build (rc {rc}):\n{last[-3000:]}"
+    decisions = {}
+    for line in last.splitlines():
+        m = DECISION.search(line)
+        if m and not line.rstrip().endswith("decision " + m.group(1)):
+            decisions[m.group(1)] = ("keep", None) if m.group(2) == "upToDate" else ("compile", m.group(3))
+    built = {m.group(1) for m in BUILT.finditer(last)}
+    problems = []
+    if not row["expect"]:
+        problems.append("the row expects no decision")
+    for e in row["expect"]:
+        got = decisions.get(e["module"])
+        if got is None:
+            problems.append(f"no decision for {e['module']}")
+            continue
+        if got[0] != e["class"]:
+            problems.append(f"{e['module']}: {got[0]} ({got[1]}), expected {e['class']}")
+        elif e["reason"] is not None and not (got[1] or "").startswith(e["reason"]):
+            problems.append(f"{e['module']}: reason '{got[1]}' does not start with '{e['reason']}'")
+        if e["class"] == "keep" and e["module"] in built:
+            problems.append(f"{e['module']} was kept by its decision but built")
+    for mod in row["mustCompile"]:
+        if mod not in built:
+            problems.append(f"{mod} was not compiled")
+    return (not problems), "\n".join(problems)
+
+
+def main():
+    root = os.path.dirname(os.path.abspath(__file__))
+    lake = os.environ.get("LAKE", "lake")
+    rows = json.load(open(os.path.join(root, "cases.json")))
+    only = set(os.environ.get("CASES", "").split())
+    failed, ran = [], 0
+    for row in rows:
+        try:
+            check_row(row)
+        except ValueError as e:
+            print(f"CASE {row.get('name', '?') if isinstance(row, dict) else '?'}: FAIL (ill-formed row: {e})")
+            failed.append(row)
+            continue
+        if only and row["name"] not in only:
+            continue
+        ran += 1
+        try:
+            ok, why = run_row(row, lake, root)
+        except Exception as e:  # a damage that cannot apply, an unreadable pack
+            ok, why = False, f"{type(e).__name__}: {e}"
+        finally:
+            os.chdir(root)
+        verdict = "N/A" if ok is None else ("PASS" if ok else "FAIL")
+        print(f"CASE {row['name']}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
+        if ok is False:
+            failed.append(row)
+    if ran == 0:
+        print("FAILURE: no row ran")
+        sys.exit(1)
+    if failed:
+        print(f"FAILURE: {len(failed)} rows failed")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
