@@ -27,6 +27,11 @@ unfinished system can be isolated without changing the checked programs.
 key does not decode to the fields that `BEq State` compares.
 `STORE_ONCE_MODEL_SYSTEMS=a,b` searches only the named fixed systems and their controls, and fails unless
 each name is exactly one fixed system.
+`STORE_ONCE_MODEL_RANK_CHECK=1` stops at a move that does not raise `State.rank`.
+`STORE_ONCE_MODEL_SEARCH=layered` searches in rank order and holds only the ranks still open
+(`exploreLayered`): it checks what the depth-first search checks, prints each rank's size, and traces a
+violation from per-rank fingerprint files under `$TMPDIR`. `STORE_ONCE_MODEL_REPLAY=1` runs only
+`replayCases`.
 -/
 
 open Lake.ReservationTable
@@ -1023,7 +1028,7 @@ structure Step where
   actor : Nat
   kind : Nat
   pc : PC := .read
-  deriving Repr
+  deriving BEq, Repr
 
 abbrev Move := Step × State
 
@@ -1619,6 +1624,15 @@ def unendedLife (s : State) : Option Nat :=
     let r := s.records[id]!
     (r.live || r.count != 0) && (workEnded r || !recordWaitsAllowed s id)
 
+/-- A layered search's figures for the monitor's lines, where a search that ends on memory leaves no other record. -/
+structure LayeredFigures where
+  rank : Nat
+  ranksDone : Nat
+  openStates : Nat
+  peakOpenStates : Nat
+  largestOpenRank : Nat
+  deriving Repr
+
 structure Stats where
   states : Nat := 0
   transitions : Nat := 0
@@ -1628,6 +1642,7 @@ structure Stats where
   compared : Nat := 0
   comparedNs : Nat := 0
   writes : Array Nat := Array.replicate setters.size 0
+  layered? : Option LayeredFigures := none
   deriving Repr, Inhabited
 
 abbrev Memo := Std.HashMap MemoKey Nat
@@ -1650,24 +1665,49 @@ def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array M
     if let some move ← settleStep impl s id then moves := moves.push move
   return moves
 
-mutual
+/-- A done root has ended; a done slot of a record's work waits for its next request, so it ranks lowest. -/
+def pcRank (q : RequestRow) : Nat :=
+  match q.pc with
+  | .done => if q.owner == 0 then 14 else 0
+  | .read => 1 | .miss => 2 | .edge => 3 | .counter => 4 | .mark => 5 | .check => 6 | .joinCons => 7
+  | .joinScan => 8 | .promise => 9 | .endJoin => 10 | .creating => 11 | .earlyRelease => 12 | .waiting => 13
 
-partial def explore (sys : System) (impl : Impl) (decodeCheck : Bool) (s : State) (memo : Memo) (stats : Stats)
-    (trace : List Step) (pulse? : Option (IO.Ref Stats)) : IO (Except Counterexample (Memo × Stats × Nat)) := do
-  let probe := s.memoKey
-  if let some paths := memo[probe]? then return .ok (memo, stats, paths)
-  let key := probe.compact
+/-- A ready task's request makes it `busy` and the request's end makes it `ready` again, so the two rank alike. -/
+def contRank : Cont → Nat
+  | .absent => 0 | .ready | .busy => 1 | .finishing => 2 | .ended => 3 | .done => 4
+
+/--
+Every move raises the rank. A request's step moves its `pc` up `pcRank`. A work's step moves its
+position, stage, task or flags up by 32, more than its done request's slot drops to 0. The settle step
+clears `settle`, and a step that sets `settle` also moves a request or a work.
+-/
+def State.rank (s : State) : Nat :=
+  s.requests.foldl (fun n q => n + 2 * pcRank q) 0 +
+    s.records.foldl (fun n r => n + (if r.settle then 0 else 1) + 32 * (r.pos + r.contPos + r.dcontPos +
+      r.stage.ctorIdx + contRank r.cont + contRank r.dcont + flag r.creationLeft 1 + flag r.jobEnded 1 +
+      flag r.jobDone 1)) 0
+
+/--
+What the search checks at a state it meets for the first time, and the moves it found there. A violation
+comes with the move it names: the one whose transitions diverged, or the one that did not raise the rank.
+-/
+def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s : State) (key : MemoKey)
+    (stats : Stats) (pulse? : Option (IO.Ref Stats)) :
+    IO (Except (Violation × Option Step) (Array Move × Stats)) := do
   if decodeCheck && key.decode != some s.keyFields then
-    let violation : Violation := {property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}
-    return .error {violation := violation, trace := trace.reverse, state := s}
+    return .error ({property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, none)
   let s := {s with log := #[]}
   let mut stats := {stats with states := stats.states + 1}
   if stats.states % 4096 == 0 then
     if let some pulse := pulse? then pulse.set stats
   let moves ← match movesOf sys impl s with
-    | .error violation => return .error {violation := violation, trace := trace.reverse, state := s}
+    | .error violation => return .error (violation, none)
     | .ok moves => pure moves
   stats := {stats with transitions := stats.transitions + moves.size}
+  if rankCheck then
+    let rank := s.rank
+    if let some (step, next) := moves.find? (·.2.rank ≤ rank) then
+      return .error ({property := 0, message := s!"rank check: {reprStr step} takes rank {rank} to {next.rank}"}, some step)
   let started ← IO.monoNanosNow
   let mut writes := stats.writes
   for (step, next) in moves do
@@ -1675,41 +1715,221 @@ partial def explore (sys : System) (impl : Impl) (decodeCheck : Bool) (s : State
       let (diverged, counted) ← applied.check writes
       writes := counted
       if let some message := diverged then
-        return .error {violation := {property := 5, message}, trace := (step :: trace).reverse, state := s}
+        return .error ({property := 5, message}, some step)
     stats := {stats with compared := stats.compared + next.log.size}
   stats := {stats with writes, comparedNs := stats.comparedNs + ((← IO.monoNanosNow) - started)}
   if moves.isEmpty then
     let complete := isComplete s
     if checking impl 2 && !complete && !allowedUnfinished s then
-      let violation : Violation := {property := 2, message := "unfinished work does not reach a cycle of waits through no join"}
-      return .error {violation := violation, trace := trace.reverse, state := s}
+      return .error ({property := 2, message := "unfinished work does not reach a cycle of waits through no join"}, none)
     if checking impl 6 then
       if let some id := unendedLife s then
         let r := s.records[id]!
-        let violation : Violation := {property := 6, message := s!"record {id}'s life did not end with its work: live={r.live} count={r.count}"}
-        return .error {violation := violation, trace := trace.reverse, state := s}
+        return .error ({property := 6, message := s!"record {id}'s life did not end with its work: live={r.live} count={r.count}"}, none)
     stats := if complete then {stats with completeEnds := stats.completeEnds + 1}
       else {stats with stuckEnds := stats.stuckEnds + 1}
-    return .ok (memo.insert key 1, stats, 1)
-  exploreChildren sys impl decodeCheck key moves 0 memo stats 0 trace pulse?
+  return .ok (moves, stats)
+
+mutual
+
+partial def explore (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s : State) (memo : Memo)
+    (stats : Stats) (trace : List Step) (pulse? : Option (IO.Ref Stats)) :
+    IO (Except Counterexample (Memo × Stats × Nat)) := do
+  let probe := s.memoKey
+  if let some paths := memo[probe]? then return .ok (memo, stats, paths)
+  let key := probe.compact
+  match ← checkState sys impl decodeCheck rankCheck s key stats pulse? with
+  | .error (violation, step?) => return .error {violation, trace := (step?.toList ++ trace).reverse, state := s}
+  | .ok (moves, stats) =>
+    if moves.isEmpty then return .ok (memo.insert key 1, stats, 1)
+    exploreChildren sys impl decodeCheck rankCheck key moves 0 memo stats 0 trace pulse?
 
 /--
 `memo` must stay unshared across the recursive call to `explore`: a loop that keeps the old map for
 its early return makes each insert copy the whole bucket array.
 -/
-partial def exploreChildren (sys : System) (impl : Impl) (decodeCheck : Bool) (key : MemoKey) (moves : Array Move)
-    (i : Nat) (memo : Memo) (stats : Stats) (paths : Nat) (trace : List Step) (pulse? : Option (IO.Ref Stats)) :
+partial def exploreChildren (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (key : MemoKey)
+    (moves : Array Move) (i : Nat) (memo : Memo) (stats : Stats) (paths : Nat) (trace : List Step)
+    (pulse? : Option (IO.Ref Stats)) :
     IO (Except Counterexample (Memo × Stats × Nat)) := do
   if h : i < moves.size then
     let (step, next) := moves[i]
-    match ← explore sys impl decodeCheck next memo stats (step :: trace) pulse? with
+    match ← explore sys impl decodeCheck rankCheck next memo stats (step :: trace) pulse? with
     | .error e => return .error e
     | .ok (memo, stats, n) =>
-      exploreChildren sys impl decodeCheck key moves (i + 1) memo stats (paths + n) trace pulse?
+      exploreChildren sys impl decodeCheck rankCheck key moves (i + 1) memo stats (paths + n) trace pulse?
   else
     return .ok (memo.insert key paths, stats, paths)
 
 end
+
+/-- Each state's fingerprint, then its parent's on its first path in move order: 16 bytes per state of the rank. -/
+def rankFile (dir : System.FilePath) (rank : Nat) : System.FilePath := dir / s!"rank-{rank}"
+
+def pushU64 (out : ByteArray) (n : UInt64) : ByteArray := Id.run do
+  let mut out := out
+  for i in [0:8] do out := out.push (n >>> (8 * i).toUInt64).toUInt8
+  return out
+
+/-- The parents recorded for fingerprint `fp` in `rank`'s file: more than one only on a collision. -/
+def parentsIn (dir : System.FilePath) (rank : Nat) (fp : UInt64) : IO (Array UInt64) := do
+  let path := rankFile dir rank
+  unless (← path.pathExists) do return #[]
+  let h ← IO.FS.Handle.mk path .read
+  let mut parents : Array UInt64 := #[]
+  let mut data := ByteArray.empty
+  repeat
+    let chunk ← h.read 1048576
+    if chunk.size == 0 then break
+    data := data ++ chunk
+    let whole := data.size / 16
+    for i in [0:whole] do
+      if readU64 data (16 * i) == fp then parents := parents.push (readU64 data (16 * i + 8))
+    data := data.extract (16 * whole) data.size
+  return parents
+
+/--
+Walks the parents back from fingerprint `fp` at `rank` to the initial state `start`, the nearest rank
+first, and gives each chain found to `replay` until one replays: fingerprints can collide, so only a
+replay that meets the violation again makes a trace.
+-/
+partial def walkBack (dir : System.FilePath) (start : UInt64 × Nat) (fp : UInt64) (rank : Nat)
+    (parents : Array UInt64) (chain : List (UInt64 × Nat))
+    (replay : List (UInt64 × Nat) → IO (Option Counterexample)) : IO (Option Counterexample) := do
+  let chain := (fp, rank) :: chain
+  if rank == start.2 then
+    if fp == start.1 then return (← replay chain)
+    return none
+  for parent in parents do
+    for i in [0:rank - start.2] do
+      let below := rank - 1 - i
+      let grandparents ← parentsIn dir below parent
+      unless grandparents.isEmpty do
+        if let some found ← walkBack dir start parent below grandparents chain replay then return some found
+  return none
+
+/-- Takes, from the initial state, the first move to each next fingerprint and rank of `chain`. -/
+def replayChain (sys : System) (impl : Impl) (chain : List (UInt64 × Nat)) : Option (List Step × State) := Id.run do
+  let mut s := initial sys
+  let mut steps : Array Step := #[]
+  for (fp, rank) in chain.drop 1 do
+    let .ok moves := movesOf sys impl s | return none
+    let some (step, next) := moves.find? (fun (_, t) => t.fingerprint == fp && t.rank == rank) | return none
+    steps := steps.push step
+    s := {next with log := #[]}
+  return some (steps.toList, s)
+
+/--
+The violation found at `s`, with the trace that the rank files give: without a replay that meets it
+again, a violation that says so.
+-/
+def traceViolation (sys : System) (impl : Impl) (decodeCheck : Bool) (dir : System.FilePath)
+    (start : UInt64 × Nat) (s : State) (rank : Nat) (violation : Violation) (step? : Option Step) :
+    IO Counterexample := do
+  let replay (chain : List (UInt64 × Nat)) : IO (Option Counterexample) := do
+    let some (steps, t) := replayChain sys impl chain | return none
+    match ← checkState sys impl decodeCheck true t t.memoKey.compact {} none with
+    | .error (found, found?) =>
+      if found.property == violation.property && found.message == violation.message && found? == step? then
+        return some {violation, trace := steps ++ step?.toList, state := t}
+      return none
+    | .ok _ => return none
+  match ← walkBack dir start s.fingerprint rank (← parentsIn dir rank s.fingerprint) [] replay with
+  | some e =>
+    IO.println s!"layered trace {sys.name} {impl.name}: {e.trace.length} steps from the rank files meet property {violation.property} again"
+    return e
+  | none =>
+    let message := s!"layered search: no trace from the rank files meets property {violation.property} again: {violation.message}"
+    return {violation := {property := 0, message}, trace := [], state := s}
+
+def printRanks (sys : System) (impl : Impl) (states peak : Nat) (sizes : Array (Nat × Nat)) : IO Unit := do
+  let ranks := " ".intercalate (sizes.toList.map fun (rank, size) => s!"{rank}:{size}")
+  IO.println s!"layered {sys.name} {impl.name}: states={states} ranks={sizes.size} peak-open-states={peak} rank:size {ranks}"
+  (← IO.getStdout).flush
+
+/--
+An open state, the number of paths from the initial state to it, and its first path in move order. The
+depth-first search meets a state first on that path; the representative and parent come from it too,
+since states that share a memo key can differ in the join index, which `suspendRecordJoins` reads.
+-/
+structure Opened where
+  state : State
+  paths : Nat
+  parent : UInt64
+  route : ByteArray
+
+abbrev Layer := Std.HashMap MemoKey Opened
+
+/-- Byte order on routes is their move indices' order: an index from 255 up takes 255 and 8 big-endian bytes. -/
+def pushIndex (route : ByteArray) (i : Nat) : ByteArray := Id.run do
+  if i < 255 then return route.push i.toUInt8
+  let mut route := route.push 255
+  for k in [0:8] do route := route.push (i.toUInt64 >>> (8 * (7 - k)).toUInt64).toUInt8
+  return route
+
+def routeBefore (a b : ByteArray) : Bool := Id.run do
+  for i in [0:min a.size b.size] do
+    if a[i]! != b[i]! then return a[i]! < b[i]!
+  return a.size < b.size
+
+/--
+Searches the states in rank order and drops each rank once it is searched. Every move raises the rank, so
+a rank is complete when the search reaches it, and the end states' path counts sum to all paths.
+-/
+def exploreLayered (sys : System) (impl : Impl) (decodeCheck : Bool) (pulse? : Option (IO.Ref Stats)) :
+    IO (Except Counterexample Stats) := IO.FS.withTempDir fun dir => do
+  let first := initial sys
+  let start := (first.fingerprint, first.rank)
+  let mut layers : Array Layer := (Array.replicate (start.2 + 1) ({} : Layer)).set! start.2
+    (({} : Layer).insert first.memoKey.compact {state := first, paths := 1, parent := first.fingerprint, route := .empty})
+  let mut stats : Stats := {}
+  let mut paths := 0
+  let mut held := 1
+  let mut peak := 1
+  let mut sizes : Array (Nat × Nat) := #[]
+  let mut rank := start.2
+  while rank < layers.size do
+    let layer := layers[rank]!
+    layers := layers.set! rank {}
+    unless layer.isEmpty do
+      -- A state's first path, and so its parent, can change until the search reaches its rank.
+      IO.FS.writeBinFile (rankFile dir rank) <|
+        layer.fold (fun out _ o => pushU64 (pushU64 out o.state.fingerprint) o.parent) ByteArray.empty
+      sizes := sizes.push (rank, layer.size)
+      let mut largest := layers.foldl (fun n l => max n l.size) layer.size
+      for (key, o) in layer do
+        let figures : LayeredFigures :=
+          {rank, ranksDone := sizes.size - 1, openStates := held, peakOpenStates := peak, largestOpenRank := largest}
+        stats := {stats with layered? := some figures}
+        match ← checkState sys impl decodeCheck true o.state key stats pulse? with
+        | .error (violation, step?) =>
+          printRanks sys impl stats.states peak sizes
+          return .error (← traceViolation sys impl decodeCheck dir start o.state rank violation step?)
+        | .ok (moves, checked) =>
+          stats := checked
+          if moves.isEmpty then paths := paths + o.paths
+          let mut i := 0
+          for (_, next) in moves do
+            let r := next.rank
+            if r ≥ layers.size then
+              layers := layers ++ Array.replicate (r + 1 - layers.size) ({} : Layer)
+            let probe := next.memoKey
+            let route := pushIndex o.route i
+            let made : Opened := {state := {next with log := #[]}, paths := o.paths, parent := o.state.fingerprint, route}
+            if layers[r]!.contains probe then
+              layers := layers.modify r (·.modify probe fun known =>
+                if routeBefore route known.route then {made with paths := known.paths + o.paths}
+                else {known with paths := known.paths + o.paths})
+            else
+              layers := layers.modify r (·.insert probe.compact made)
+              held := held + 1
+              peak := max peak held
+              largest := max largest layers[r]!.size
+            i := i + 1
+      held := held - layer.size
+    rank := rank + 1
+  printRanks sys impl stats.states peak sizes
+  return .ok {stats with paths := paths}
 
 structure RunResult where
   stats : Stats
@@ -1719,11 +1939,17 @@ structure RunResult where
 def runSystem (sys : System) (impl : Impl) (pulse? : Option (IO.Ref Stats) := none) : IO RunResult := do
   if let some pulse := pulse? then pulse.set {}
   let decodeCheck := (← IO.getEnv "STORE_ONCE_MODEL_DECODE_CHECK") == some "1"
-  let result ← explore sys impl decodeCheck (initial sys) {} {} [] pulse?
+  let result ← match ← IO.getEnv "STORE_ONCE_MODEL_SEARCH" with
+    | some "layered" => exploreLayered sys impl decodeCheck pulse?
+    | none => do
+      let rankCheck := (← IO.getEnv "STORE_ONCE_MODEL_RANK_CHECK") == some "1"
+      let explored ← explore sys impl decodeCheck rankCheck (initial sys) {} {} [] pulse?
+      pure (explored.map fun (_, stats, paths) => {stats with paths := paths})
+    | some _ => throw <| IO.userError "STORE_ONCE_MODEL_SEARCH must be layered or unset"
   if let some pulse := pulse? then pulse.set {}
   return match result with
   | .error e => {stats := {}, counterexample? := some e}
-  | .ok (_, stats, paths) => {stats := {stats with paths := paths}}
+  | .ok stats => {stats := stats}
 
 def fixed : Array System := #[
   {name := "oneCreation", programs := #[#[], #[]], continuations := #[#[], #[]], roots := #[0, 0, 0]},
@@ -1847,7 +2073,7 @@ def rootMultisets (keys : Nat) : Array (Array Nat) := Id.run do
   return out
 
 def printCounterexample (name : String) (sys : System) (e : Counterexample) : IO Unit := do
-  IO.println s!"{name}: property {e.violation.property}: {e.violation.message}"
+  IO.println s!"system={sys.name} {name}: property {e.violation.property}: {e.violation.message}"
   IO.println s!"system={reprStr sys}"
   for (step, i) in e.trace.zipIdx do IO.println s!"  {i+1}. {reprStr step}"
   IO.println s!"state={reprStr e.state}"
@@ -2497,9 +2723,9 @@ def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) : IO (Except String S
   | some e =>
     unless e.violation.property == item.property do
       printCounterexample s!"control {item.impl.name}: WRONG PROPERTY" item.sys e
-      return .error s!"control {item.impl.name} failed property {e.violation.property}, not {item.property}"
+      return .error s!"control {item.impl.name} failed property {e.violation.property}, not {item.property}, on {item.sys.name}"
     printCounterexample s!"control {item.impl.name}: EXPECTED FAILURE" item.sys e
-    IO.println s!"control-time {item.impl.name} property={item.property} elapsedMs={(← IO.monoMsNow) - start}"
+    IO.println s!"control-time system={item.sys.name} {item.impl.name} property={item.property} elapsedMs={(← IO.monoMsNow) - start}"
     (← IO.getStdout).flush
     return .ok {}
   | none => return .error s!"control {item.impl.name} did not fail property {item.property} on {item.sys.name}"
@@ -2597,11 +2823,19 @@ def currentTotals (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats))
     totals := {totals with states := totals.states + stats.states, transitions := totals.transitions + stats.transitions}
   return totals
 
+/-- Each running layered search's figures, from its task's pulse. -/
+def layeredFigures (pulses : Array (IO.Ref Stats)) : IO String := do
+  let mut out := ""
+  for (pulse, task) in pulses.toList.zipIdx do
+    if let some f := (← pulse.get).layered? then
+      out := out ++ s!" layered-task{task}: rank={f.rank} ranks-done={f.ranksDone} open-states={f.openStates} peak-open-states={f.peakOpenStates} largest-open-rank={f.largestOpenRank}"
+  return out
+
 def reportProgress (start tasks expected : Nat) (source : String)
     (refs : Array (IO.Ref Totals)) (pulses : Array (IO.Ref Stats)) : IO Unit := do
   let totals ← currentTotals refs pulses
   let elapsed := max 1 ((← IO.monoMsNow) - start)
-  IO.println s!"progress tasks={tasks} task-source={source} systems-done={totals.systems}/{expected} states={totals.states} states-per-second={totals.states * 1000 / elapsed} transitions={totals.transitions} interleavings={totals.paths} peakKiB={← peakKiB}"
+  IO.println s!"progress tasks={tasks} task-source={source} systems-done={totals.systems}/{expected} states={totals.states} states-per-second={totals.states * 1000 / elapsed} transitions={totals.transitions} interleavings={totals.paths} peakKiB={← peakKiB}{← layeredFigures pulses}"
   (← IO.getStdout).flush
 
 def statField (path key : String) : IO Nat := do
@@ -2661,7 +2895,7 @@ partial def monitor (start tasks expected : Nat) (source : String) (refs : Array
     if m.charge * 20 ≥ m.limit * 17 then
       let totals ← currentTotals refs pulses
       let elapsed := max 1 ((← IO.monoMsNow) - start)
-      IO.println s!"ended on memory: states={totals.states} states-per-second={totals.states * 1000 / elapsed} bytes-per-state={m.charge / max 1 totals.states} memory={m.charge} charged={m.current} file={m.file} shmem={m.shmem} dirty={m.dirty} writeback={m.writeback} limit={m.limit} rssPeakKiB={← peakKiB} systems-done={totals.systems}/{expected} elapsedMs={elapsed}"
+      IO.println s!"ended on memory: states={totals.states} states-per-second={totals.states * 1000 / elapsed} bytes-per-state={m.charge / max 1 totals.states} memory={m.charge} charged={m.current} file={m.file} shmem={m.shmem} dirty={m.dirty} writeback={m.writeback} limit={m.limit} rssPeakKiB={← peakKiB} systems-done={totals.systems}/{expected} elapsedMs={elapsed}{← layeredFigures pulses}"
       (← IO.getStdout).flush
       IO.Process.exit endedOnMemoryExit
   let now ← IO.monoMsNow
@@ -2671,9 +2905,59 @@ partial def monitor (start tasks expected : Nat) (source : String) (refs : Array
     else pure last
   monitor start tasks expected source refs pulses done last
 
+/-- A control's schedule, as a layered search's trace gave it, with the violation that it must meet. -/
+structure ReplayCase where
+  control : String
+  system : String
+  property : Nat
+  message : String
+  schedule : List (Nat × Nat × PC)
+
+def replayCases : List ReplayCase := [
+  {control := "edges-until-build-end", system := "joinerEnds", property := 3, message := "false cycle error [1, 0, 1]",
+   schedule := [(1, 0, .read), (2, 0, .read), (2, 0, .miss), (1, 0, .miss), (0, 1, .creating), (0, 1, .creating),
+     (4, 0, .read), (4, 0, .miss), (4, 0, .joinCons), (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating),
+     (4, 0, .promise), (0, 2, .read), (7, 0, .read), (7, 0, .edge), (7, 0, .counter)]}]
+
+/--
+Takes `schedule` from the initial state with the depth-first search's checks at each state, and returns
+the first violation with the number of steps taken before it.
+-/
+def replaySchedule (sys : System) (impl : Impl) (schedule : List Step) : IO (Option (Violation × Nat)) := do
+  let mut s := initial sys
+  let mut taken := 0
+  for step in schedule do
+    match ← checkState sys impl false false s s.memoKey.compact {} none with
+    | .error (violation, _) => return some (violation, taken)
+    | .ok (moves, _) =>
+      let some (_, next) := moves.find? (·.1 == step)
+        | throw <| IO.userError s!"replay: step {taken + 1} {reprStr step} is not enabled"
+      s := next
+      taken := taken + 1
+  match ← checkState sys impl false false s s.memoKey.compact {} none with
+  | .error (violation, _) => return some (violation, taken)
+  | .ok _ => return none
+
+def runReplays : IO Unit := do
+  for c in replayCases do
+    let some (impl, _) := controls.find? (fun (impl, system, properties) =>
+        impl.name == c.control && system == c.system && properties.contains c.property)
+      | throw <| IO.userError s!"replay: no control {c.control} on {c.system} for property {c.property}"
+    let some sys := fixed.find? (·.name == c.system) | throw <| IO.userError s!"replay: no system {c.system}"
+    let schedule := c.schedule.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
+    let some (violation, taken) ← replaySchedule sys {impl with propertyOnly := c.property} schedule
+      | throw <| IO.userError s!"replay control {c.control} on {c.system}: no violation"
+    IO.println s!"replay control {c.control} on {c.system}: property {violation.property}: {violation.message} after {taken} of {schedule.length} steps"
+    unless violation.property == c.property && violation.message == c.message do
+      throw <| IO.userError s!"replay control {c.control} on {c.system} did not meet property {c.property}: {c.message}"
+  IO.println s!"replays: {replayCases.length} schedules met their violations"
+
 def main : IO Unit := do
   let start ← IO.monoMsNow
   let (tasks, source) ← taskCount
+  if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+    runReplays
+    return
   checkMemoEquality
   checkPeakKiB
   checkAPI
