@@ -488,7 +488,8 @@ def report (env : Environment) (olean? : Option System.FilePath := none) : IO Un
   let composed := own || !stored.isEmpty
   IO.println s!"SEAL-B1-STORED module={env.mainModule} own={if own then 1 else 0} \
     composed={if composed then 1 else 0} entries={entries.size} stored={",".intercalate (stored.toList.map toString)} \
-    unknown={",".intercalate (unknown.toList.map toString)}"
+    unknown={",".intercalate (unknown.toList.map toString)} \
+    imports={",".intercalate (env.header.imports.toList.map (toString ·.module))}"
   if let some o := olean? then
     IO.FS.writeFile (o.withExtension "sealb1") (if composed then "1" else "0")
 
