@@ -4,9 +4,10 @@ source ../common.sh
 # A composed closure with a `module` file below a row-checked plain intermediate (design R5.7). `P` and `X` are plain
 # files of workspace `a`; `X` imports `K`, a `module` file of the shared dependency `dep`, so `X`'s closure is checked
 # row by row and `P`'s is composed from `X`'s recorded closure. `X` records no closure edge to `K`, a `module` file.
-# While `a`'s build holds after deciding `X`, workspace `b` rebuilds `K` with a new instance (a cross-module table entry,
-# no new code), so `K` has a valid new key, and `X`'s recorded closure still has `K`'s old tables. `P`, stale for an
-# edit it does not read, must not be kept on `X`'s stale closure: its own row of `K` pins `K`'s tables.
+# While `a`'s build holds after deciding `X` (in `Hold`, whose closure has no `K`, so its own key is unaffected),
+# workspace `b` rebuilds `K` with a new instance (a cross-module table entry, no new code), so `K` has a valid new key,
+# and `X`'s recorded closure still has `K`'s old tables. `P`, stale for an edit to `Slow` it does not read, must not be
+# kept on `X`'s stale closure: its own row of `K` pins `K`'s tables.
 ./clean.sh
 mkdir work
 cd work
@@ -27,7 +28,7 @@ for ws in a b; do
 done
 printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 printf 'import K\ndef x : Nat := 0\n' > a/T/X.lean
-printf 'import T.X\nimport T.Slow\ndef p : Nat := x\n' > a/T/P.lean
+printf 'import T.X\nimport T.Slow\nimport T.Hold\ndef p : Nat := x\n' > a/T/P.lean
 
 # Lines of a command that holds the build of the module it is in until the test creates `release`.
 waiter() {
@@ -38,10 +39,10 @@ waiter() {
     '    IO.sleep 100' \
     '  throw <| IO.userError "the test did not release the build"'
 }
-# `T.Slow` imports `T.X` (so `X` is decided first) and holds the build; `P` is built after it.
-write_slow() {
-  { printf 'import T.X\n'; waiter; printf 'def slow : Nat := %s\n' "$1"; } > a/T/Slow.lean
-}
+# `T.Hold` reads `T.Slow`'s value, so it compiles whenever `slow` changes, and holds the build while it compiles; `P`,
+# which imports both and `X`, is decided after it.
+write_slow() { printf 'def slow : Nat := %s\n' "$1" > a/T/Slow.lean; }
+{ printf 'import T.Slow\n'; waiter; printf '#eval slow\n'; } > a/T/Hold.lean
 
 write_slow 0
 touch release
