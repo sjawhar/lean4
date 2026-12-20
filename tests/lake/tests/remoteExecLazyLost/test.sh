@@ -323,11 +323,67 @@ current_case() (
   test_cmd_eq T.B module_runs current-run
 )
 
+# A reader's replay from the inputs of the trace whose request names an import blob that the service lost too: the
+# replay starts no build, so it cannot run T.A's action again, and a request that it cannot prepare retires nothing. The
+# next build replays T.B, as with the setting off.
+unprepared_case() (
+  export FAKE_CAS="$W/unprepared-cas"
+  fresh_chain unprepared
+  tree="$W/unprepared"
+  service_at unprepared-fetch "$tree" build +T.A:olean
+  a=$(remote_digest "$tree" T.A olean)
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${a%%/*}" "$FAKE_CAS/${b%%/*}"
+  status_is nonzero service_at unprepared-read "$tree" env lean T/C.lean
+  test_cmd_eq 'T.B!' module_runs unprepared-read
+  for text in T.B B.olean "$b" 'lake build T.B'; do
+    match_text "$text" <(cat "$W/unprepared-read.stdout" "$W/unprepared-read.stderr")
+  done
+  test_cmd_eq '' find "$tree/.lake" -name '*.remote-rejected-*'
+  test_exp -f "$tree/$OUT/B.trace"
+  remote_build unprepared-run "$tree" T.C
+  test_cmd_eq '' module_runs unprepared-run
+  match_text 'Replayed T.B' "$W/unprepared-run.out"
+)
+
+# shake_reverted LAZY: with the setting LAZY, T.B's olean blob lost and T/A.lean edited, `lake shake --force T.C`, which
+# fetches in a build context; then the edit reverted and three builds, each with its runs and T.A/T.B lines in files.
+shake_reverted() (
+  local name=shake-reverted-$1 tree=$W/shake-reverted-$1
+  export LAKE_REMOTE_EXEC_LAZY=$1 FAKE_CAS="$W/shake-reverted-$1-cas"
+  new_chain "$name"
+  remote_build "$name" "$tree" T.C
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd cp "$tree/T/A.lean" "$W/$name.orig"
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  printf '\ndef readerEdit : Nat := 0\n' >> "$tree/T/A.lean"
+  service_at "$name-read" "$tree" shake --force T.C || true
+  test_cmd cp "$W/$name.orig" "$tree/T/A.lean"
+  for i in 1 2 3; do
+    remote_build "$name-b$i" "$tree" T.C
+    module_runs "$name-b$i" > "$W/$name-b$i.runs"
+    grep -oE '(Built|Replayed|Fetched) T\.[AB]' "$W/$name-b$i.out" > "$W/$name-b$i.lines" || true
+  done
+)
+
+# `lake shake --force` replays T.B's record from its saved trace in a build context, and that replay too starts no
+# build: it does not build the edited T.A, so the builds after the revert send the same runs and print the same T.A and
+# T.B lines as with the setting off.
+shake_case() (
+  shake_reverted 0
+  shake_reverted 1
+  for i in 1 2 3; do
+    test_cmd diff "$W/shake-reverted-0-b$i.runs" "$W/shake-reverted-1-b$i.runs"
+    test_cmd diff "$W/shake-reverted-0-b$i.lines" "$W/shake-reverted-1-b$i.lines"
+  done
+  test_cmd_eq '' module_runs shake-reverted-1-read T.A
+)
+
 # A background subshell keeps `set -e`, which a subshell tested by `||` loses, and lets every case run.
 failures=0
 for row in 'reverted_case reverted-import T/A.lean env' 'reverted_case reverted-source T/B.lean env' \
-    'reverted_case reverted-pack T/B.lean pack' reproduced_case current_case 'kept_case kept-transient transient' \
-    'kept_case kept-lost lost'; do
+    'reverted_case reverted-pack T/B.lean pack' reproduced_case current_case unprepared_case shake_case \
+    'kept_case kept-transient transient' 'kept_case kept-lost lost'; do
   $row &
   wait "$!" || { echo "FAILED: $row"; failures=$((failures + 1)); }
 done

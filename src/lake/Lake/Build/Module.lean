@@ -3890,14 +3890,18 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 /-- Remakes only the selected service result. A usage keep can retain a record of inputs that no
-longer exist, so a successful `run` with today's inputs is not sufficient evidence. A replay that fails retires the
-record (`retireRecord`) only when it ran from the inputs of the module's trace. A record that a command read from the
-saved trace without the module's job (`fromTrace`: `lake env`, `lake serve`, `lake pack`, `lake shake --force`) may be
-of inputs that an edit has changed since, so that replay retires it only when the trace's input hash is the module's
-now; a request that cannot be prepared retires nothing. -/
+longer exist, so a successful `run` with today's inputs is not sufficient evidence: an answer that differs from the
+record retires the record (`retireRecord`), but only when the request ran from the inputs of the module's trace. The
+rest depends on where the record came from. A record that this build selected for the module (with its artifacts, or
+as a producer that `registerServiceReplay` registered) is of those inputs, and its replay may build the request's
+inputs. A record that a command read from the saved trace without the module's job (`fromTrace`: `lake env`,
+`lake serve`, `lake pack`, `lake upload`, `lake shake --force`) may be of inputs that an edit has changed since. In any
+command, its replay prepares the request under `noBuild`, so that it builds, promotes and remakes nothing, and a
+request that cannot be prepared retires nothing: a dependency's outage is `unavailable`, any other failure fails the
+replay. Its answer retires the record only when the trace's input hash is the module's now. -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (setup : JobM ModulePreSetup) (byPath : Bool)
-    (digest : RemoteExec.Digest) (context : OutputFetchContext := .build) (fromTrace := false) :
+    (digest : RemoteExec.Digest) (fromTrace := false) :
     JobM (Except PromotionError Unit) := do
   let usage := record.outputs.contains "usage"
   let outputFiles := mod.remoteOutputFiles usage
@@ -3918,7 +3922,7 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
       return (← mod.serviceRequest presetup s usage source?).map fun (params, inputs) =>
         (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
     return (traced, ← runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath))
-  let (traced, attempt) ← if context == .env then
+  let (traced, attempt) ← if fromTrace then
       -- The selected retry is already allowed. Its inputs must not start any builds.
       try
         withTheReader BuildContext ({· with noBuild := true}) retry
@@ -3931,12 +3935,12 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
     | .ok r => pure r
     | .error e@(.unavailable ..) => return .error e
     | .error e =>
-      if context == .env then
+      if fromTrace then
         -- A dependency job can report an outage while preparing the request.
         match ← remoteDecision? with
         | some (.unreachable msg) | some (.toolchainMismatch msg) | some (.refused msg) =>
           return .error (.unavailable (← remoteEpoch) msg)
-        | _ => return ← failReplay traced
+        | _ => return ← failReplay false
       return .error e
   let result ← match answer with
     | .ok r => pure r
@@ -3972,8 +3976,8 @@ partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (rec
 end
 
 def Module.serviceReplay (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
-    (setup : JobM ModulePreSetup) (context : OutputFetchContext := .build) (fromTrace := false) : BlobReplay :=
-  {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest context fromTrace}
+    (setup : JobM ModulePreSetup) (fromTrace := false) : BlobReplay :=
+  {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest fromTrace}
 
 /-- The module's service record (the one selected with `arts?`, else its saved trace's), its output descriptors and
 those of `exts` that they name, if any. -/
@@ -3997,7 +4001,7 @@ def Module.fetchOutputsAfter (mod : Module) (exts : Array String) (context : Out
   let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | return
   -- An untraced result already registered the source mode of its action when it ran.
   let replay? := if context == .build && arts?.any (·.untraced) then none else some fun s =>
-    mod.serviceReplay s record (do (← mod.presetup.fetch).await) (context := context) (fromTrace := arts?.isNone)
+    mod.serviceReplay s record (do (← mod.presetup.fetch).await) (fromTrace := arts?.isNone)
   unless (← mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?) do
     if context == .env then
       error s!"{mod.name}: the build service did not answer; run `lake build {mod.name}` to rebuild its outputs"
