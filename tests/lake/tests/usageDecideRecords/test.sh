@@ -10,7 +10,8 @@ mkdir -p work && cd work
 export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$PWD/cache"
 unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 LAKE=${LAKE:-lake}
-MODS=T.A,T.B,T.C
+# module names for check.py: components separated by `/`, compared as component tuples
+MODS=T/A,T/B,T/C
 OUT=.lake/build/lib/lean/T
 mkdir -p T
 printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
@@ -30,7 +31,7 @@ step() {
 }
 
 # 1. A cold build compiles every module, and each module's decision has no trace to decide from
-step cold T.A:terminal=compiled T.B:terminal=compiled T.C:terminal=compiled T.B:noVerdict T.B:noattempt
+step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:noVerdict T/B:noattempt
 
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
@@ -48,24 +49,26 @@ for c in twice none v2 noversion; do
 done
 
 # 2. Nothing changed: every module reuses its trace
-step noop T.A:terminal=traceReuse T.B:terminal=traceReuse T.C:terminal=traceReuse
+step noop T/A:terminal=traceReuse T/B:terminal=traceReuse T/C:terminal=traceReuse
 
 # 3. An unused edit of A: A compiles, and B is kept on its own outputs after a decision that read its facts
 seta 1 1
-step unused T.A:terminal=compiled T.B:terminal=kept@trace T.B:attempt=keep@trace T.B:envelope=trace T.B:facts.binding=ok \
-  T.B:facts.usage=ok T.B:facts.modsys=ok T.C:terminal!=compiled
+step unused T/A:terminal=compiled T/B:terminal=kept@trace T/B:attempt=keep@trace T/B:envelope=trace T/B:facts.binding=ok \
+  T/B:facts.usage=ok T/B:facts.modsys=ok T/C:terminal!=compiled
 
 # 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
 seta 2 1
-step used T.A:terminal=compiled T.B:attempt=compile@trace T.B:site.rule=used-constant T.B:site.module=T.A \
-  T.B:terminal=compiled
+step used T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.module=T/A \
+  T/B:terminal=compiled
 
-# The envelope check's controls: it fails on B's refused attempt of step 4, and on step 3's keep with its module
-# written as a dotted string
+# The envelope check's controls: it fails on B's refused attempt of step 4, on step 3's keep with its module written
+# as a dotted string, and on step 3's records with B's name as the one component "T.B", another module than ("T","B")
+# for the gate's reader, which compares component tuples (a collision of names joined with ".")
 sed 's/"module":\["T","B"\]/"module":"T.B"/' unused.jsonl > dotted.jsonl
-for c in used:used dotted:dotted; do
+sed 's/"module":\["T","B"\]/"module":["T.B"]/' unused.jsonl > onecomp.jsonl
+for c in used:used dotted:dotted onecomp:onecomp; do
   f=${c%%:*}
-  if python3 ../check.py "$f.jsonl" "$MODS" T.B:envelope=trace > "env-$f.check" 2>&1; then
+  if python3 ../check.py "$f.jsonl" "$MODS" T/B:envelope=trace > "env-$f.check" 2>&1; then
     echo "CASE control_envelope_$f: FAIL (the checker accepted it)"; failed+=("control_envelope_$f")
   else
     echo "CASE control_envelope_$f: PASS"
@@ -81,19 +84,19 @@ src, dst, kind, mod, expr = sys.argv[1:6]
 with open(src) as f, open(dst, "w") as o:
     for line in f:
         r = json.loads(line)
-        if r["kind"] == kind and ".".join(r["module"]) == mod:
+        if r["kind"] == kind and "/".join(str(c) for c in r["module"]) == mod:
             exec(expr)
         o.write(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n")
 PY
 }
-doctor cold.jsonl term-extra.jsonl terminal T.B 'r["extra"] = 1'
-doctor cold.jsonl term-missing.jsonl terminal T.B 'del r["candidate"]'
-doctor unused.jsonl att-extra.jsonl attempt T.B 'r["extra"] = None'
-doctor unused.jsonl att-missing.jsonl attempt T.B 'del r["reason"]'
-doctor unused.jsonl facts-extra.jsonl attempt T.B 'r["facts"]["extra"] = "ok"'
-doctor unused.jsonl facts-missing.jsonl attempt T.B 'del r["facts"]["resolved"]'
-doctor unused.jsonl views-missing.jsonl attempt T.B 'del r["facts"]["views"]["absent"]'
-doctor unused.jsonl same.jsonl attempt T.B 'pass'
+doctor cold.jsonl term-extra.jsonl terminal T/B 'r["extra"] = 1'
+doctor cold.jsonl term-missing.jsonl terminal T/B 'del r["candidate"]'
+doctor unused.jsonl att-extra.jsonl attempt T/B 'r["extra"] = None'
+doctor unused.jsonl att-missing.jsonl attempt T/B 'del r["reason"]'
+doctor unused.jsonl facts-extra.jsonl attempt T/B 'r["facts"]["extra"] = "ok"'
+doctor unused.jsonl facts-missing.jsonl attempt T/B 'del r["facts"]["resolved"]'
+doctor unused.jsonl views-missing.jsonl attempt T/B 'del r["facts"]["views"]["absent"]'
+doctor unused.jsonl same.jsonl attempt T/B 'pass'
 for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
     echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
@@ -107,15 +110,15 @@ else echo "CASE control_schema_same: FAIL"; cat schema-same.check; failed+=(cont
 
 # 5. A fails to compile: A's compile failed, and B and C, whose import failed, are blocked
 printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
-step broken T.A:terminal=compileFailed T.B:terminal=blocked T.C:terminal=blocked
+step broken T/A:terminal=compileFailed T/B:terminal=blocked T/C:terminal=blocked
 
 # 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash. B and
 # C still have the traces step 4 left, for the same inputs: with a writable cache that restores artifacts, Lake takes the
 # cache's entry for that input (`fetchFromCache?`, which replays the current trace) unless the outputs' stamp shows them
 # unchanged (`unchangedOutputs?`), so their outputs come from the trace or the cache's entry, never a compile or a keep
 seta 2 1
-step restored T.A:terminal=inputHashRestore T.B:terminal='traceReuse|inputHashRestore' \
-  T.C:terminal='traceReuse|inputHashRestore' 
+step restored T/A:terminal=inputHashRestore T/B:terminal='traceReuse|inputHashRestore' \
+  T/C:terminal='traceReuse|inputHashRestore' 
 
 # 7. An unrelated edit of A no tree has seen, and B.ilean replaced behind Lake's back: B's decision keeps it, the keep
 # is rejected (its outputs are not what its trace describes), and the usage index's candidate (step 4's compile of B)
@@ -124,8 +127,8 @@ seta 2 7
 cat $OUT/B.ilean > good.tmp
 { cat good.tmp; printf '\n'; } > B.tmp
 mv -f B.tmp $OUT/B.ilean
-step rejected T.A:terminal=compiled T.B:attempt=keep@trace T.B:keepRejected=keepOutputs T.B:attempt=keep@index \
-  T.B:terminal=indexRestore@index T.B:order=attempt,keepRejected,attempt,terminal
+step rejected T/A:terminal=compiled T/B:attempt=keep@trace T/B:keepRejected=keepOutputs T/B:attempt=keep@index \
+  T/B:terminal=indexRestore@index T/B:order=attempt,keepRejected,attempt,terminal
 if grep -q "Built T.B" rejected.out; then echo "CASE rejected_no_compile: FAIL"; failed+=(rejected_no_compile)
 else echo "CASE rejected_no_compile: PASS"; fi
 

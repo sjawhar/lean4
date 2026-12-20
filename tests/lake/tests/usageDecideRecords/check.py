@@ -79,13 +79,23 @@ RESULTS = {"traceReuse", "inputHashRestore", "archiveUnpack", "serviceHit", "ind
 
 
 def name_of(j):
-    if not isinstance(j, list) or not j or not all(isinstance(c, (str, int)) for c in j):
+    """A module name as the tuple of its components (`Lean.ModuleUsage.nameToJson`'s array: non-empty strings, and
+    non-negative integers for numeric components), or None. Names are compared as tuples, as the merge-queue gate's
+    reader compares them (usage_records.py `_components`), so `["T.B"]` is not `["T","B"]`."""
+    if not isinstance(j, list) or not j or not all(
+            (isinstance(c, str) and c) or (isinstance(c, int) and not isinstance(c, bool) and c >= 0) for c in j):
         return None
-    return ".".join(str(c) for c in j)
+    return tuple(j)
+
+
+def name_arg(s):
+    """A module name given on the command line: components separated by `/` (so `T/B` is `("T","B")`), each numeric
+    component written `#N`."""
+    return tuple(int(c[1:]) if c.startswith("#") else c for c in s.split("/"))
 
 
 def main():
-    path, modules, expects = sys.argv[1], sys.argv[2].split(","), sys.argv[3:]
+    path, modules, expects = sys.argv[1], [name_arg(m) for m in sys.argv[2].split(",")], sys.argv[3:]
     fails = []
     recs = {}
     raw = {}
@@ -126,7 +136,8 @@ def main():
         elif terms[0].get("result") not in RESULTS:
             fails.append(f"{m}: terminal result {terms[0].get('result')} is not a known one")
     for e in expects:
-        m, _, rest = e.partition(":")
+        mstr, _, rest = e.partition(":")
+        m = name_arg(mstr)
         rs = recs.get(m, [])
         attempts = [r for r in rs if r["kind"] == "attempt"]
         terms = [r for r in rs if r["kind"] == "terminal"]
@@ -150,7 +161,7 @@ def main():
             key, _, want = rest[5:].partition("=")
             site = (attempts[-1].get("site") or {}) if attempts else {}
             got = site.get(key)
-            got = name_of(got) if key == "module" else got
+            got = "/".join(str(c) for c in name_of(got) or ()) if key == "module" else got
             ok = got == want
         elif rest.startswith("facts."):
             key, _, want = rest[6:].partition("=")
@@ -168,7 +179,7 @@ def main():
                    and l.endswith('"version":1}')]
             ok = len(env) == 1
             if ok:
-                print(f"envelope of {m}: {env[0][:600]}")
+                print(f"envelope of {mstr}: {env[0][:600]}")
         elif rest == "noVerdict":
             ok = any(r["kind"] == "noVerdict" for r in rs)
         elif rest.startswith("order="):
