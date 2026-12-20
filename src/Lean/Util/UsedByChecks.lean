@@ -73,6 +73,21 @@ def recordUsedName (n : Name) : BaseIO Unit := do
 def usedNames : BaseIO NameSet :=
   usedByChecksRef.get
 
+/-- The declarations the IR interpreter resolved while recording was on, alone (`recordUsedName` also holds the
+constants of every declaration added). For the seal-hardening measurement (LINUX-2693): the declarations a compile
+runs. -/
+private builtin_initialize interpResolvedRef : IO.Ref NameSet ← IO.mkRef {}
+
+/-- Records `n` as resolved by the IR interpreter, when recording is on (called from `src/library/ir_interpreter.cpp`,
+possibly on several threads). -/
+@[export lean_usage_record_interp_resolved]
+def recordInterpResolved (n : Name) : BaseIO Unit := do
+  if (← usageRecordingRef.get) then recordUncounted (fun n => interpResolvedRef.modify (·.insert n)) n
+
+/-- The declarations the IR interpreter resolved so far. -/
+def interpResolvedNames : BaseIO NameSet :=
+  interpResolvedRef.get
+
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
 the key, and which one, decides whether the module's compile reuses another module's specialization or makes its

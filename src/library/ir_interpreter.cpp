@@ -202,9 +202,12 @@ option_ref<decl> find_ir_decl_boxed(elab_environment const & env, name const & n
 
 // `BaseIO Unit`: the compiled function takes no world token and returns a boxed unit.
 extern "C" object * lean_usage_record_used(obj_arg n);
-/** \brief Record `n` as used by the module being elaborated, for its usage data (`Lean.recordUsedName`). */
+extern "C" object * lean_usage_record_interp_resolved(obj_arg n);
+/** \brief Record `n` as used by the module being elaborated, for its usage data (`Lean.recordUsedName`), and, for the
+seal-hardening measurement (LINUX-2693), as a declaration the interpreter resolved (`Lean.recordInterpResolved`). */
 static void record_used(name const & n) {
     lean_dec(lean_usage_record_used(n.to_obj_arg()));
+    lean_dec(lean_usage_record_interp_resolved(n.to_obj_arg()));
 }
 
 /** \brief Whether usage recording is on, so that `record_used` records. Once it is, it stays on, and a name recorded

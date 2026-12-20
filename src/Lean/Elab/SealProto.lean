@@ -394,11 +394,14 @@ def report (env : Environment) (olean? : Option System.FilePath := none) : IO Un
   let rStates ← usageReadStates
   let rScopes ← usageReadScopes
   let rInsts ← usageReadInstances
-  let used ← usedNames
+  -- `usedNames` also holds the constants of every declaration the module added; the declarations it runs are the
+  -- interpreter's resolutions
+  let used ← interpResolvedNames
   let decls ← recordedDeclConsts
   -- the declarations the compile runs (the architect's rule 4 (b)): each declaration of a discarded environment
-  -- (`#eval`'s `_eval`), each imported workspace initializer, and each code-bearing name it used (the interpreter's
-  -- resolutions: evalConst targets, attribute-registered handlers). A declaration the module only defines is not run.
+  -- (`#eval`'s `_eval`), each imported workspace initializer, and each declaration the interpreter resolved
+  -- (evalConst targets, attribute-registered handlers, IR entry points). A declaration the module only defines or
+  -- names in a proof is not run.
   let mut roots : Array Name := #[]
   let mut extra : Array (Name × Expr × Expr) := #[]
   for (n, d) in decls do
