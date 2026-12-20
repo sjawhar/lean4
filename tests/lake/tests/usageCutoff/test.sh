@@ -299,8 +299,9 @@ test_cmd usepack_has .lake/build/lib/lean/Test/N.usepack k
 printf 'module\npublic def d : Nat := 2\n' > Test/U.lean
 test_err "Building Test.N" build -v Test.N
 # `import all` reads past the recording readers (here a module's entries, `ModuleData.entriesRaw`), and only a
-# module-system file may write it, which the cutoff never keeps (`Module.usageIndexApplies`): IA compiles again when
-# its import IX gains an unused constant. Control: NB, a non-module file whose import NX gains one, is kept
+# module-system file may write it. The cutoff keeps `module` files, but never one whose own header reaches a sealed module
+# through `import all` (`Module.sealBreach?`): IA compiles again when its import IX gains an unused constant. Control:
+# NB, a non-module file whose import NX gains one, is kept
 printf 'module\npublic def ix : Nat := 1\n' > Test/IX.lean
 printf 'module\npublic import Lean\nimport all Lean.Environment\npublic import Test.IX\nopen Lean\ndef ia (md : ModuleData) : Nat := md.entriesRaw.size + ix\n' > Test/IA.lean
 printf 'def nx := 0\n' > Test/NX.lean

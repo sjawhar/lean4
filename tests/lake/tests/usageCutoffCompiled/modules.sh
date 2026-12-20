@@ -741,6 +741,34 @@ md_t45b_kind_to_module_s0() {
 md_t45b_kind_to_module_s1() { printf 'module\nprelude\n' > T/M.lean; }
 md_t45b_kind_to_module_c_check() { md_decision N; md_built N; }
 
+## T46, T47: `import all` and the seal (`Module.sealBreach?`)
+
+# T46: N `import all`s `Init.Data.String.Defs` (a toolchain module, as Batteries does for proofs), which holds no sealed
+# data, and T.M, whose unread theorem changes: N is kept, as in T7's control.
+md_t46_m() { printf 'module\npublic def x : Nat := 0\ntheorem pt : 1 = 1 := %s\n' "$1" > T/M.lean; }
+md_t46_string_defs_s0() {
+  md_package T.N; md_t46_m rfl
+  printf 'module\nimport all Init.Data.String.Defs\nimport all T.M\npublic def nx : Nat := x\n' > T/N.lean
+}
+md_t46_string_defs_s1() { md_t46_m 'Eq.refl 1'; }
+md_t46_string_defs_c_check() { md_decision N; md_kept N; }
+# T47: N `import all`s T.W, which `import all`s Lean.Environment; N's own header does not name a sealed module, but the
+# `import all` chain gives N W's and Lean.Environment's private names. The same unread edit to T.M compiles N, with the
+# seal's reason. T47b: N imports such a W only publicly (part 2 of the seal, in module form): N compiles too.
+md_t47_w() { printf 'module\npublic import Lean\nimport all Lean.Environment\npublic def w : Nat := 0\n' > T/W.lean; }
+md_t47_chain_s0() {
+  md_package T.N; md_t46_m rfl; md_t47_w
+  printf 'module\nimport all T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
+}
+md_t47_chain_s1() { md_t46_m 'Eq.refl 1'; }
+md_t47_chain_c_check() { md_decision N; md_built N && grep -qF 'can read imported data past the seal' "$(md_log 1)"; }
+md_t47b_public_s0() {
+  md_package T.N; md_t46_m rfl; md_t47_w
+  printf 'module\npublic import T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
+}
+md_t47b_public_s1() { md_t46_m 'Eq.refl 1'; }
+md_t47b_public_c_check() { md_decision N; md_built N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -749,4 +777,5 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
   md_t34_exported_contains md_t36_private_unread md_t37_turns_public md_t38_import_all
   md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
-  md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module md_t1_public:cache"
+  md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module
+  md_t46_string_defs md_t47_chain md_t47b_public md_t1_public:cache"
