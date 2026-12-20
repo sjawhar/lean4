@@ -1788,7 +1788,7 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
   let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
   cJob.mapM fun cFile => do
-    Internal.addLeanOTrace traceArgs leanIncludeDir?
+    Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
     let compile := Internal.compileLeanO oFile cFile args srcName?
     let art ← match ← remoteSession? with
       | none => buildArtifactUnlessUpToDate oFile compile (ext := "o")
@@ -1814,6 +1814,7 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addPureTrace traceArgs "traceArgs"
+    addPureTrace weakArgs "weakArgs"
     let args := weakArgs ++ traceArgs
     -- The default `linkDeps` of `buildLeanSharedLibSync`: whether the link takes `libs` as arguments
     let linkDeps := System.Platform.isWindows

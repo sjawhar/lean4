@@ -4267,6 +4267,7 @@ def recComputeModuleLinkInfo
   objsJob.bindM (sync := true) fun objs =>
   libsJob.mapM (sync := true) fun libs => do
     addPureTrace root.lib.linkArgs "Module.moreLinkArgs"
+    addPureTrace root.lib.weakLinkArgs "Module.weakLinkArgs"
     setTraceCaption s!"{root.name.toString}:linkInfo"
     let args := root.lib.weakLinkArgs ++ root.lib.linkArgs
     return {args, objs, libs}

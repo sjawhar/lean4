@@ -15,6 +15,9 @@ public import Lake.Util.Url
 import Lake.Util.CacheToken
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
+import Init.Data.Array.QSort
+import Init.Data.List.Basic
 import Init.System.Platform
 import Lean.CoreM
 import Lean.Compiler.Options
@@ -148,16 +151,43 @@ public def compileLeanModule
   let out ← if takeSlot then withBuildSlot run else run
   logLeanOutput out relLeanFile
 
+/-- The `PATH` of a native compile or link (`nativeSpawnArgs`) unless `LAKE_CC_ENV` names `PATH`. -/
+public def defaultNativePath : String := "/usr/local/bin:/usr/bin:/bin"
+
+/--
+The variables of Lake's environment that `LAKE_CC_ENV` names (separated by commas) and that are set, each with its
+value, in the order of their names: what a native compile or link (a C compiler, `ar`, a linker) is given besides the
+default `PATH`. Every native artifact's trace holds them (`Lake.addCcEnvTrace`).
+-/
+public def ccEnv : BaseIO (Array (String × String)) := do
+  let some names ← IO.getEnv "LAKE_CC_ENV" | return #[]
+  let names := (names.splitOn ",").toArray.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+  let names := names.qsort (fun a b => compare a b == .lt) |>.toList.eraseDups.toArray
+  names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+
+/--
+`args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),
+plus `more`: `PATH` (`defaultNativePath`, unless `LAKE_CC_ENV` names it) and the variables of `ccEnv`, and nothing else
+of Lake's environment, which changes from one shell to the next and which the action's trace does not hold. On
+Windows, where a compiler needs variables of the system's own, a native action inherits Lake's environment.
+-/
+public def nativeSpawnArgs (args : IO.Process.SpawnArgs) (more : Array (String × Option String) := #[]) :
+    BaseIO IO.Process.SpawnArgs := do
+  if Platform.isWindows then return {args with env := args.env ++ more}
+  let env ← ccEnv
+  let path := if env.any (·.1 == "PATH") then #[] else #[("PATH", some defaultNativePath)]
+  return {args with env := path ++ env.map (fun (n, v) => (n, some v)) ++ more, inheritEnv := false}
+
 public def compileO
   (oFile srcFile : FilePath)
   (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
 : LogIO Unit := do
   createParentDirs oFile
-  withBuildSlot do
-  proc (lend := true) {
+  let spawn ← nativeSpawnArgs {
     cmd := compiler.toString
     args := #["-c", "-o", oFile.toString, srcFile.toString] ++ moreArgs
   }
+  withBuildSlot <| proc (lend := true) spawn
 
 /-- The contents of a response file (`@file`) that holds `args`: each argument quoted on a line of its own. -/
 public def rspContents (args : Array String) : String :=
@@ -189,33 +219,31 @@ public def compileStaticLib
   let args := #["rcs"]
   let args := if thin then args.push "--thin" else args
   let args := args.push libFile.toString ++ (← mkArgs libFile <| oFiles.map toString)
-  withBuildSlot <| proc (lend := true) {cmd := ar.toString, args}
+  withBuildSlot <| proc (lend := true) (← nativeSpawnArgs {cmd := ar.toString, args})
 
 public def compileSharedLib
   (libFile : FilePath) (linkArgs : Array String)
   (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
 : LogIO Unit := do
   createParentDirs libFile
-  withBuildSlot do
-  proc (lend := true) {
+  let spawn ← nativeSpawnArgs {
     cmd := linker.toString
     args := #["-shared", "-o", libFile.toString] ++ (← mkArgs libFile linkArgs)
-    -- See `BuildConfig.macosxDeploymentTarget?` for details
-    env := macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
-  }
+  } -- See `BuildConfig.macosxDeploymentTarget?` for details
+    (macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)])
+  withBuildSlot <| proc (lend := true) spawn
 
 public def compileExe
   (binFile : FilePath) (linkArgs : Array String)
   (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
 : LogIO Unit := do
   createParentDirs binFile
-  withBuildSlot do
-  proc (lend := true) {
+  let spawn ← nativeSpawnArgs {
     cmd := linker.toString
     args := #["-o", binFile.toString] ++ (← mkArgs binFile linkArgs)
-    -- See `BuildConfig.macosxDeploymentTarget?` for details
-    env :=  macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
-  }
+  } -- See `BuildConfig.macosxDeploymentTarget?` for details
+    (macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)])
+  withBuildSlot <| proc (lend := true) spawn
 
 /--
 Download a file using `curl`, replacing any existing file.

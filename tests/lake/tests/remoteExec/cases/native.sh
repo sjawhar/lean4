@@ -22,7 +22,9 @@ export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bi
 # `-lc++abi`, `-lgmp`, ...) with only `-L <sysroot>/lib/lean` (Lake and leanc give `<sysroot>/lib` only to Lean's own
 # compiler), and a standalone toolchain, as CI's, keeps those libraries as static archives in `<sysroot>/lib`, which the
 # service's links search. Each script expands the exported LAKE_REMOTE_EXEC_CC and LAKE_REMOTE_EXEC_SYSROOT when it
-# runs, so that no path of this machine is written into its source.
+# runs, so that no path of this machine is written into its source; a local compile gets only the variables that
+# LAKE_CC_ENV names (and a default PATH), so the scripts' variables are declared there.
+export LAKE_CC_ENV=LAKE_REMOTE_EXEC_CC,LAKE_REMOTE_EXEC_SYSROOT,LAKE_REMOTE_EXEC_PATH
 MODS=Nat0,Nat0.Tac,Nat0.Use,Use2
 # The native targets of `lake build Use2 Nat0:shared`: the object of each module, the module libraries that the
 # compiles of Nat0.Use and Nat0 load, and the library that Use2's compile loads

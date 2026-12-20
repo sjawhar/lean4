@@ -1412,6 +1412,10 @@ public def inputDir
   job.bindM fun ps =>
     Job.collectArray (traceCaption := path.toString) <$> ps.mapM (inputFile · text)
 
+/-- Mixes the variables that `LAKE_CC_ENV` gives every native compile and link (`ccEnv`) into the current job's trace. -/
+public def addCcEnvTrace : JobM PUnit := do
+  addPureTrace ((← ccEnv).map fun (n, v) => s!"{n}={v}") "LAKE_CC_ENV"
+
 /--
 Build an object file from a source file job using `compiler`. The invocation is:
 
@@ -1419,12 +1423,10 @@ Build an object file from a source file job using `compiler`. The invocation is:
 compiler -c -o oFile srcFile weakArgs... traceArgs...
 ```
 
-The `traceArgs` are included as part of the dependency trace hash, whereas
-the `weakArgs` are not. Thus, system-dependent options like `-I` or `-L` should
-be `weakArgs` to avoid build artifact incompatibility between systems
-(i.e., a change in the file path should not cause a rebuild).
-The trace also includes the identity of `compiler` (see `addCcTrace`), which reflects the
-target that all the arguments select, so a weak `-march` still changes it.
+Both `weakArgs` and `traceArgs` are part of the dependency trace hash: an artifact's key covers every argument its
+action is given. They differ only in their order. So is the environment the compile gets (`nativeSpawnArgs`, the
+variables of `LAKE_CC_ENV`). The trace also includes the identity of `compiler` (see `addCcTrace`), which reflects
+the target that all the arguments select.
 
 You can add more components to the trace via `extraDepTrace`,
 which will be computed in the resulting `Job` before building.
@@ -1438,6 +1440,8 @@ which will be computed in the resulting `Job` before building.
   (← withCcIdentity compiler args srcJob).mapM fun srcFile => do
     addPlatformTrace -- object files are platform-dependent artifacts
     addPureTrace traceArgs "traceArgs"
+    addPureTrace weakArgs "weakArgs"
+    addCcEnvTrace
     addCcTrace compiler args (ccLanguage compiler srcFile)
     addTrace (← extraDepTrace)
     let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
@@ -1472,7 +1476,7 @@ Mixes the trace of an object file that `Internal.buildLeanO` builds into the cur
 identity of the C compiler (`addCcTrace`), which `Internal.buildLeanO` adds last.
 -/
 public def Internal.addLeanOTrace
-  (traceArgs : Array String) (leanIncludeDir? : Option (FilePath × BuildTrace))
+  (weakArgs traceArgs : Array String) (leanIncludeDir? : Option (FilePath × BuildTrace))
 : JobM PUnit := do
   addLeanTrace
   if let some (_, trace) := leanIncludeDir? then
@@ -1480,6 +1484,8 @@ public def Internal.addLeanOTrace
     -- Usually this dependency is captured by the Lean trace, but not with an override.
     addTrace trace
   addPureTrace traceArgs "traceArgs"
+  addPureTrace weakArgs "weakArgs"
+  addCcEnvTrace
   addPlatformTrace -- object files are platform-dependent artifacts
   let lean ← getLeanInstall
   -- With the toolchain's own compiler, the flags name the Lean installation's directory
@@ -1529,7 +1535,7 @@ public def Internal.buildLeanO
   let lean ← getLeanInstall
   let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
   (← withCcIdentity lean.cc args srcJob).mapM fun srcFile => do
-    Internal.addLeanOTrace traceArgs leanIncludeDir?
+    Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
     addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
     let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
       Internal.compileLeanO oFile srcFile args srcName?
@@ -1549,6 +1555,7 @@ public def buildStaticLib
   (libFile : FilePath) (oFileJobs : Array (Job FilePath)) (thin :=  false)
 : SpawnM (Job FilePath) :=
   (Job.collectArray oFileJobs "objs").mapM fun oFiles => do
+    addCcEnvTrace
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
       compileStaticLib libFile oFiles (← getLeanAr) thin
     return art.path
@@ -1634,6 +1641,7 @@ public def buildSharedLibSync
 : JobM Dynlib := do
   -- shared libraries are platform-dependent artifacts
   addPlatformTrace
+  addCcEnvTrace
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
@@ -1653,8 +1661,8 @@ files or static libraries) and, if `linkDeps := true`, dynamically link to the
 results of `linkLibs`.
 
 Additional arguments to the linker can be provided via `weakArgs` and `traceArgs`.
-These will come *after* any other arguments. `traceArgs` will be included in
-the build's input trace, `weakArgs` will not.
+These will come *after* any other arguments. Both are part of the build's input trace; they differ only in their
+order.
 
 If `plugin := true`, the resulting `Dynlib` will be marked as a Lean plugin.
 This means it is expected to have a `initialize_<libName>` symbol.
@@ -1671,6 +1679,7 @@ public def buildSharedLib
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addTrace (← extraDepTrace)
     addPureTrace traceArgs "traceArgs"
+    addPureTrace weakArgs "weakArgs"
     buildSharedLibSync libName libFile objs libs (weakArgs ++ traceArgs)
       linker plugin linkDeps macosxDeploymentTarget?
 
@@ -1681,6 +1690,7 @@ Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the
 public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addLeanTrace
   addPlatformTrace -- shared libraries are platform-dependent artifacts
+  addCcEnvTrace
 
 /--
 **For internal use only.**
@@ -1728,7 +1738,7 @@ files or static libraries) and, if `linkDeps := true`, dynamically link to the
 results of `linkLibs` (and their transitive `deps`).
 
 Additional arguments to the linker can be provided via `weakArgs` and `traceArgs`.
-`traceArgs` will be included in the build's input trace, `weakArgs` will not.
+Both are part of the build's input trace; they differ only in their order.
 
 If `plugin := true`, the resulting `Dynlib` will be marked as a Lean plugin.
 This means it is expected to have a `initialize_<libName>` symbol.
@@ -1743,6 +1753,7 @@ public def buildLeanSharedLib
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addPureTrace traceArgs "traceArgs"
+    addPureTrace weakArgs "weakArgs"
     buildLeanSharedLibSync libName libFile objs libs (weakArgs ++ traceArgs)
       plugin linkDeps macosxDeploymentTarget?
 
@@ -1768,6 +1779,7 @@ public def buildLeanExeSync
   addLeanTrace
   -- executables are platform-dependent artifacts
   addPlatformTrace
+  addCcEnvTrace
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
@@ -1790,7 +1802,7 @@ This means users of the resulting executable will need to have Lean's
 shared libraries on their system.
 
 Additional arguments to the linker can be provided via `weakArgs` and `traceArgs`.
-`traceArgs` will be included in the build's input trace, `weakArgs` will not.
+Both are part of the build's input trace; they differ only in their order.
 -/
 public def buildLeanExe
   (exeFile : FilePath)
@@ -1801,4 +1813,5 @@ public def buildLeanExe
   (Job.collectArray linkObjs "linkObjs").bindM (sync := true) fun objs => do
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addPureTrace traceArgs "traceArgs"
+    addPureTrace weakArgs "weakArgs"
     buildLeanExeSync exeFile objs libs (weakArgs ++ traceArgs) sharedLean macosxDeploymentTarget?
