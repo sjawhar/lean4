@@ -469,8 +469,10 @@ row_D13() (
 # D14: a tree built through the service (artifact cache on), then Rx.B changed: Rx.B's request takes each file of
 # Rx.A, and Rx's each file of Rx.A, Rx.B, Rx.C and Rx.M (a module-system module, which has more import files than the
 # `.olean`) that its setup names, one at least of each, by the digest and executable bit of the service's output, with
-# no path. A fresh tree on the first's Lake cache and service restores Rx.A from the cache with the entry's record,
-# sends no request for it, and Rx.B's request (another change) takes Rx.A's files by the same digests
+# no path. A fresh tree on the first's Lake cache and service does not restore Rx.A from the cache: the entry's read
+# record is the marker of a compile whose reads were not recorded (the service records none), and nothing restores
+# such an entry into another tree (`ModulePreSetup.readsKnown`), so Rx.A's request goes to the service, which answers
+# from its action cache, and Rx.B's request (another change) takes Rx.A's files by the same digests
 row_D14() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D14-first; logs D14-first
@@ -485,10 +487,10 @@ row_D14() (
   enter D14-fresh; export FAKE_CAS="$DW/D14-first.cas" LAKE_CACHE_DIR="$DW/D14-first.cache"; logs D14-fresh
   printf '\ndef b3 := b + 2\n' >> Rx/B.lean
   test_run build Rx.B
-  test_cmd_eq "LeanModule:Rx.B" run_seq
+  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
   test_cmd by_digest Rx.B Rx.A "$DW/D14-first.fake.log"
   check_lines "$DW/D14-fresh.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=digest,outputs=digests' --expect 'Rx.B:result=executed'
+    --expect 'Rx.A:result=cached,action=digest,outputs=digests' --expect 'Rx.B:result=executed'
 )
 
 # D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
@@ -575,4 +577,24 @@ json.dump(t, open(lib + ".trace", "w"))' "$lib"
   check_lines "$DW/D18.jsonl" --modules Ext0,UseExt --expect 'UseExt:result=error,code=request'
 )
 
-run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16 D17 D18
+# D19: a tree built through the service with the usage cutoff on. The service records no reads of its compiles, so
+# each module's read record is the marker of a compile whose reads were not recorded (`"recorded":false`), never a known
+# empty record. An exact replay builds nothing and sends no request (its key, with the marker, is stable); a change of
+# Rx.A that Rx.B does not use sends Rx.B's request again, since nothing keeps a module whose read record is not known
+# (`ModulePreSetup.readsKnown`). On this branch the usage cutoff keeps no module the service compiled, so the last check
+# is a guard here; it is the red test where the cutoff keeps the service's compiles
+row_D19() (
+  enter D19; export LAKE_USAGE_CUTOFF=1; logs D19
+  test_run build Rx
+  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/A.reads.json
+  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/B.reads.json
+  logs D19-replay
+  test_run build Rx
+  test_cmd_eq 0 count_method run
+  logs D19-change
+  printf '\ndef unusedA := 0\n' >> Rx/A.lean
+  test_run build Rx
+  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
+)
+
+run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16 D17 D18 D19
