@@ -1240,6 +1240,48 @@ settings, shared libraries, plugins, effective Lean options, server options
 and compile arguments, as Lake computes them, with the SHA-256 digest of
 each file the load read."
 
+def helpUsageToolchain :=
+"Print the toolchain inventory, for the usage cutoff's planner
+
+USAGE:
+  lake usage-toolchain
+
+Prints, as one line of JSON, the toolchain's Git hash and the module of each
+`.olean` in its library directory: the modules an import may name outside the
+workspace."
+
+def helpUsageSetup :=
+"Plan the setups of one planning unit's modules, for the usage cutoff
+
+USAGE:
+  lake usage-setup <config> <inventory> <manifest> <headers> <summaries>
+                   <libraries> <out-dir> [<modules>]
+
+Reads the config record (`lake usage-config`), the toolchain inventory
+(`lake usage-toolchain`), the unit's source manifest (each source's path and
+module), the unit's header records (`lake usage-header`), and the summaries
+of the modules and the records of the libraries it reaches in other units.
+Writes `plans/<module>.json`, each module's resolved imports, import slots,
+shared libraries and plugins, setup fields and compile arguments, as Lake's
+build computes them; `summaries/`, the summary of each of its modules; and
+`libraries/`, the records of the libraries it holds wholly that its plans
+reach or that precompile. With <modules>, a file of module names one per
+line, only those modules are planned. A unit that cannot be planned is an
+error, and nothing is written."
+
+def helpUsageSetupFile :=
+"Write one module's compile setup from its plan, for the usage cutoff
+
+USAGE:
+  lake usage-setup-file <plan> <bindings> <out>
+
+Reads a module's plan from <plan> (`lake usage-setup`) and the files bound
+to its import slots, shared libraries and plugins from <bindings>, and
+writes the `setup.json` that `lean --setup` reads, as Lake's build writes
+it. Refuses a plan of another toolchain, a plan whose shared libraries were
+refused, bindings that do not match the plan, and a module whose options
+postpone compilation, which takes a second setup."
+
 public def helpScript : (cmd : String) → String
 | "list"                => helpScriptList
 | "run"                 => helpScriptRun
@@ -1288,4 +1330,7 @@ public def help : (cmd : String) → String
 | "translate-config"    => helpTranslateConfig
 | "usage-header"        => helpUsageHeader
 | "usage-config"        => helpUsageConfig
+| "usage-toolchain"     => helpUsageToolchain
+| "usage-setup"         => helpUsageSetup
+| "usage-setup-file"    => helpUsageSetupFile
 | _                     => usage

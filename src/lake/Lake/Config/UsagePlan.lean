@@ -12,6 +12,7 @@ public import Lake.Config.Glob
 public import Lake.Util.OrdHashSet
 public import Std.Data.TreeSet.Basic
 public import Init.Data.Array.QSort
+public import Std.Data.HashSet.Basic
 import Init.Data.Array.Basic
 import Init.Data.Option.Basic
 import Lean.Data.Json.Printer
@@ -59,6 +60,36 @@ order in which a directory lists its entries, so that it is the same on every ma
     | .one n => return out.push n
     | .submodules n => return out ++ sorted (← submodulesOf n)
     | .andSubmodules n => return out.push n ++ sorted (← submodulesOf n)
+
+/--
+The modules of a library (`LeanLib.recCollectLocalModules`): from each root in order (`libraryModules`), depth-first,
+each module after the modules of the library (`inLib`) that it imports, each once. A root whose imports cannot be read
+(`imports` gives `none`) still counts; a module reached only through an import does not. `prefetch` is called on a
+module's unvisited imports in the library before any of them is walked, so that the build reads their sources side by
+side. The second component tells whether some imports could not be read.
+-/
+public partial def localModules [Monad m] [BEq α] [Hashable α] (roots : Array α) (imports : α → m (Option (Array α)))
+    (prefetch : α → m Unit) (inLib : α → Bool) : m (Array α × Bool) := do
+  let mut st : Std.HashSet α × Array α × Bool := ({}, #[], false)
+  for root in roots do
+    st ← go root st false
+  return (st.2.1, st.2.2)
+where
+  go (root : α) (st : Std.HashSet α × Array α × Bool) (viaImport : Bool) : m (Std.HashSet α × Array α × Bool) := do
+    let (set, mods, hasErrors) := st
+    if set.contains root then
+      return st
+    let set := set.insert root
+    let some imps ← imports root
+      | return (set, if viaImport then mods else mods.push root, true)
+    for mod in imps do
+      if inLib mod && !set.contains mod then
+        prefetch mod
+    let mut st := (set, mods, hasErrors)
+    for mod in imps do
+      if inLib mod then
+        st ← go mod st true
+    return (st.1, st.2.1.push root, st.2.2)
 
 /--
 The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last
