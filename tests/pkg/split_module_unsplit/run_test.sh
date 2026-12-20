@@ -8,8 +8,8 @@
 #   `.olean.private` and the private-level data that `leanir` wrote into the `.ir`), and a plain
 #   importer's `leanir`;
 # - the C file;
-# - the private kernel constants of the `.ir.sig`, each of which the unsplit `.olean` must export with the
-#   same kind and type (the `.ir.sig` may hold fewer);
+# - the private kernel constants of the `.ir.sig`, each structurally equal to the unsplit `.olean`'s
+#   exported constant (the `.ir.sig` may hold fewer);
 # and checks, as an oracle independent of how `leanir` chooses the private declarations it writes into
 # the `.ir.sig`, the exported LCNF code of every module with the compiler's LCNF checker and its type
 # checking in the environment a plain importer's `leanir` imports (`IrDump.lean`, `oracle`), and by
@@ -84,8 +84,7 @@ for c in $mods; do
   done
   echo "oracle work/split/$lib $out.split.oracle" >> work/jobs
   echo "oracle work/unsplit/$lib $out.unsplit.oracle" >> work/jobs
-  echo "sig-consts work/split/$lib $out.split.sig-consts" >> work/jobs
-  echo "olean-consts work/unsplit/$lib $out.unsplit.olean-consts" >> work/jobs
+  echo "upper-bound work/split/$lib work/unsplit/$lib $out.upper-bound" >> work/jobs
   for k in $axiomKinds; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
@@ -124,13 +123,12 @@ for c in $mods; do
     fi
   done
   oracleNamed=$((oracleNamed + $(sed -n 's/^named //p' "$out.split.oracle")))
-  # Upper bound: every private constant of the `.ir.sig` is one that the unsplit `.olean` exports, of the
-  # same kind and type (the `.ir.sig` may hold fewer)
-  if comm -23 <(sort "$out.split.sig-consts") <(sort "$out.unsplit.olean-consts") | grep . > "$out.sig-consts.diff"; then
+  # Upper bound: compare the whole ConstantInfo, not just its name, kind or type hash.
+  if grep '^mismatch ' "$out.upper-bound" > "$out.sig-consts.diff"; then
     echo "== $c: the .ir.sig holds private constants that the unsplit .olean does not export so"
     cat "$out.sig-consts.diff"; failed=1
   fi
-  sigConsts=$((sigConsts + $(grep -c . "$out.split.sig-consts" || true)))
+  sigConsts=$((sigConsts + $(sed -n 's/^checked //p' "$out.upper-bound")))
   for k in $axiomKinds; do
     python3 compare.py subset "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
@@ -157,6 +155,7 @@ printf 'void f(void) {\nlean_object* v_y_3_ = 0;\n}\n' > work/c-var-a.c
 printf 'void f(void) {\nlean_object* v_y_7_ = 0;\n}\n' > work/c-var-b.c
 python3 compare.py c work/c-var-a.c work/c-var-b.c > /dev/null ||
   fail "control: C files that differ only in the numbering of a local differ"
+echo "== C comparison controls: rejected a changed string literal; accepted renumbered locals"
 # - data: the same key with another value. `wrapI` of `Dep.Helper` is `@[inline]`; the dump renders
 #   that value, and a dump that says `noinline` for it must differ from the unsplit build's
 helperDump=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper
@@ -166,6 +165,7 @@ sed 's/^  wrapI ↦ inline$/  wrapI ↦ noinline/' "$helperDump.split.view-expor
 if python3 compare.py data work/value-control "$helperDump.unsplit.view-exported" > /dev/null; then
   fail "control: a dump with another value for the same key compares equal"
 fi
+echo "== compiler-data control: rejected wrapI's changed inline attribute"
 # - the oracle: a copy of `Dep.Helper`'s IR files whose `.ir.sig` lacks the private constructor `Two.a`,
 #   which the exported code of `pickD` matches on, must fail the check of `pickD`, which the unplanted
 #   files pass (above)
@@ -181,6 +181,7 @@ grep -q '^fail [a-z]* pickD: ' work/planted.oracle ||
 helperOracle=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper.split.oracle
 grep -q '^checked [1-9]' "$helperOracle" && ! grep -q '^fail [a-z]* pickD: ' "$helperOracle" ||
   fail "control: the oracle did not check Dep.Helper's unplanted exported code, or failed pickD there"
+echo "== constructor control: unmodified pickD checks; missing Two.a is rejected"
 # - completeness past the first checker failure: inject the same exported declaration into both
 #   views. Its first let has a deliberate type error; only the later expression names OracleLateT.
 #   Dropping that private constant must leave the first failure identical but fail completeness.
@@ -209,6 +210,7 @@ grep -qx 'unresolved base oracleLateFailure _private.Dep.Helper.0.OracleLateT' w
   fail "control: completeness missed the dependency after the shared first checker failure"
 echo "== shared-failure control, unchanged first error: $line"
 grep '^unresolved ' work/late.dropped.oracle | sed 's|^|== shared-failure control, rejected: |'
+echo "== shared-failure control: both unmodified views resolve every dependency"
 # The jump control removes Two from a separate copy.
 plant2Lib=work/planted2/split_module_pkgs/dep/.lake/build/lib
 mkdir -p "$plant2Lib"

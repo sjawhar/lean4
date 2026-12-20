@@ -16,8 +16,8 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
   importer's `leanir` imports (`oracle`);
 * `synth-jump`: the same two checks of a synthetic declaration that names the private type `Two` of
   `Dep.Helper` only in a jump's type argument (`synthJumpCheck`);
-* `sig-consts`, `olean-consts`: the private kernel constants of the `.ir.sig` or of the exported
-  `.olean` part, one `NAME KIND TYPEHASH` per line (`privateConsts`);
+* `upper-bound PREFIX UNSPLIT OUT`: every private kernel constant of `PREFIX.ir.sig` must equal the
+  constant of the same name in `UNSPLIT.olean`, including its kind, universes, type and other fields;
 * `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
   `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
 
@@ -439,17 +439,22 @@ def kindOf : ConstantInfo → String
   | .opaqueInfo .. => "opaque" | .quotInfo .. => "quot" | .inductInfo .. => "inductive"
   | .ctorInfo .. => "ctor" | .recInfo .. => "rec"
 
-/-- The private kernel constants of the part `pick` of the files `parts`, one `NAME KIND TYPEHASH`
-per line, sorted. -/
-unsafe def privateConsts (parts : Array System.FilePath) (pick : Nat) (out : String) : IO Bool := do
+/-- Structural equality of kernel payloads, not just names or type hashes. Fewer are allowed. -/
+unsafe def upperBound (pfx unsplit out : String) : IO Bool := do
   let h ← IO.FS.Handle.mk out .write
-  unless ← parts.allM (·.pathExists) do return true
-  let data ← readModuleDataParts parts
-  let some (part, _) := data[pick]? | return false
-  let lines := part.constants.filter (isPrivateName ·.name) |>.map fun c =>
-    s!"{c.name} {kindOf c} {c.type.hash}"
-  for l in lines.qsort (· < ·) do
-    h.putStrLn l
+  unless ← (pfx ++ ".ir.sig" : System.FilePath).pathExists do
+    h.putStrLn "checked 0"
+    return true
+  let sig ← readModuleDataParts #[pfx ++ ".ir.sig"]
+  let other ← readModuleDataParts #[unsplit ++ ".olean"]
+  let some (sig, _) := sig[0]? | return false
+  let some (other, _) := other[0]? | return false
+  let byName : Std.HashMap Name ConstantInfo := other.constants.foldl (fun m c => m.insert c.name c) {}
+  let privateConsts := sig.constants.filter (isPrivateName ·.name)
+  for c in privateConsts do
+    unless byName[c.name]? == some c do
+      h.putStrLn s!"mismatch {c.name} {kindOf c}: {if byName.contains c.name then "different payload" else "not exported unsplit"}"
+  h.putStrLn s!"checked {privateConsts.size}"
   return true
 
 /-- Writes to `dst` (`.ir.sig` and `.ir`) the IR files of the module whose build outputs are `pfx`,
@@ -479,8 +484,7 @@ unsafe def mainUnsafe (args : List String) : IO UInt32 := do
       | ["plant-late", pfx, dst] => plantLateFailure pfx dst
       | ["oracle", pfx, out] => oracle pfx out
       | ["synth-jump", pfx, out] => synthJumpCheck pfx out
-      | ["sig-consts", pfx, out] => privateConsts #[pfx ++ ".ir.sig"] 0 out
-      | ["olean-consts", pfx, out] => privateConsts #[pfx ++ ".olean"] 0 out
+      | ["upper-bound", pfx, unsplit, out] => upperBound pfx unsplit out
       | [kind, pfx, out] => dumpOne env kind pfx out
       | _ => pure true
     unless done do

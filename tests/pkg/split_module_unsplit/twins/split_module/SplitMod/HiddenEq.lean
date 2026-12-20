@@ -10,4 +10,6 @@ public section
 
 @[inline] def useHidden (n : Nat) : Nat := helperH n
 
+theorem hiddenPublic : Nat = Nat := hiddenEq
+
 end
