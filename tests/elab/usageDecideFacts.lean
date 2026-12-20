@@ -1,0 +1,68 @@
+import Lake
+/-!
+`Lake.UsageDecide.decidePure` over facts at hand (LINUX-2693): a name that a record row mentions is refused by what the
+build says it is (`Facts.kind`) before its record is asked for (`Facts.view`). A provider that left the decided module's
+import closure is named as such, not as a module without a current record. Lake's own build cannot show this path: the
+module's closure check refuses first (`its import closure changed`), so it is reached only when the closure check passes.
+The facts below pass every check before the `used` rows, which the `keep` control shows.
+-/
+open Lean Lake Lake.UsageDecide
+
+def d (n : Nat) : ModuleUsage.Digest := ⟨n.toUInt64 + 1, 7⟩
+
+/-- The current record of `Fix.A`, the one direct import: it provides `Fix.a`, and its compile imported nothing. -/
+def impA : UsageImport := {
+  moduleDigest := d 1, closure := d 2, importedClosures := #[], own := ({} : NameMap _).insert `Fix.a (d 5),
+  providesDigest := d 3, provides := (#[`Fix.a], #[]), indirect := #[],
+  providedIds := .mk fun _ => #[], indirectIds := .mk fun _ => #[], kernelLows := .mk fun _ => #[],
+  specKeys := #[], sealedReads := #[], sealedReadsComplete := true }
+
+/-- `Fix.R`'s last compile: it used `used`, and `Fix.A` provided what it provides now. -/
+def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageSidecar := {
+  noskip := false, moduleDigest := d 10, closure := d 11, digested := #[(`Fix.A, d 3)], importedClosures := {},
+  importedDigests := {}, own := {}, used, extra := #[], resolvedDigest := d 12, resolvedAll := false,
+  sealedReads := #[], sealedReadsComplete := true, providesDigest := d 13, provides := (#[], #[]), indirect := #[],
+  specKeys := #[], specLookups := #[], found := #[], foundAll := none, readDecls := #[], readModules := #[],
+  readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[] }
+
+/-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
+def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=
+  let f : Facts Id := {
+    module := `Fix.R, eligible := .ok (), sealBreach? := none
+    closure := #[{name := `Fix.A, isModuleFile := false, workspace := true}]
+    directModules := #[`Fix.A]
+    binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+    usage := .ok (usageOf used)
+    view := fun m => if m == `Fix.A then some impA else none
+    kind := fun m => if m == `Fix.A then .closure else if m == `Fix.P then kindP else .toolchain
+    extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
+    importOrder := #[`Fix.A], resolved := none, kernelDisjoint := fun _ => true }
+  -- the recorded closure is the current one, so the closure check passes
+  { f with recordedClosure := (currentClosure f).getD default }
+
+def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(`Fix.p, d 7)])]
+
+-- control: the same facts with a row that names `Fix.A` and its unchanged constant keep the module
+#guard decidePure (factsOf #[(`Fix.A, #[(`Fix.a, d 5)])] .otherWorkspace) == .keep
+
+-- the provider left the closure: named as such, with its site
+#guard decidePure (factsOf usedP .otherWorkspace) ==
+  .compile {rule := "left-closure", module? := `Fix.P} "Fix.P, whose constants it used, is no longer in its import closure"
+
+-- control: a module of the closure without a current record keeps today's reason
+#guard decidePure (factsOf usedP .closure) ==
+  .compile {rule := "no-current-record", module? := `Fix.P, artifact? := ".usage"}
+    "Fix.P, whose constants it used, has no current usage record"
+
+-- a name the caller cannot place compiles too
+#guard decidePure (factsOf usedP .unknown) ==
+  .compile {rule := "unknown-module", module? := `Fix.P}
+    "Fix.P, whose constants it used, is neither in its import closure nor in the toolchain"
+
+-- a toolchain module's row is skipped, as Lake skips a module it does not compile
+#guard decidePure (factsOf usedP .toolchain) == .keep
+
+-- the closure check refuses before any row: Lake's own build answers this way for a provider that left
+#guard decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99 } ==
+  .compile {rule := "closure-changed"}
+    "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
