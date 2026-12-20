@@ -1582,7 +1582,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedAll := record.digests.foldl (fun u (n, _) => u.insert n) used
-  let sealedReads := sealedReadsOf env nodes usedAll snapshot.found
+  -- MUTATION (removal control): the field is written empty
+  let sealedReads : Array Name := #[]
   let usedMods := moduleUsed env usedAll nodes
   -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
   let bodyReadMods := bodyReadDigests env bodyReads
