@@ -734,6 +734,26 @@ md_t44_module_importer_s0() { md_t44_files $'public import T.A\n'; }
 md_t44_module_importer_s1() { md_t44_files $'public import T.A\npublic import T.M\n'; }
 md_t44_module_importer_c_check() { md_decision P; md_built P; }
 
+## T45, T45b: a direct import that N does not use changes between a `module` file and a plain one
+
+# M declares nothing and imports nothing (`prelude`), so its declarations, imports and tables are the same in both
+# kinds; only its kind changes. T45: N is a `module` file and M stops being one, so a fresh N fails (a `module` file
+# cannot import a plain one), and N must not be kept. T45b: N is a plain file and M becomes a `module` file, so N's
+# closure is checked another way now (`flatClosure`), and N compiles.
+md_t45_kind_to_plain_s0() {
+  md_package T.N; printf 'module\nprelude\n' > T/M.lean
+  printf 'module\npublic import T.M\npublic def n : Nat := 0\n' > T/N.lean
+}
+md_t45_kind_to_plain_s1() { printf 'prelude\n' > T/M.lean; }
+md_t45_kind_to_plain_c_check() { md_decision N; md_failed N; }
+md_t45b_kind_to_module_s0() {
+  md_package T.N; printf 'prelude\n' > T/M.lean
+  printf 'import T.M\ndef n : Nat := 0\n' > T/N.lean
+  printf 'import T.N\n' > T.lean
+}
+md_t45b_kind_to_module_s1() { printf 'module\nprelude\n' > T/M.lean; }
+md_t45b_kind_to_module_c_check() { md_decision N; md_built N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -742,4 +762,4 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t30_iteration md_t31_rebuild md_t32_callback_plain md_t32_callback_module md_t33_absent_found
   md_t34_exported_contains md_t35_sorry_dep md_t36_private_unread md_t37_turns_public md_t38_import_all
   md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
-  md_t42_reorder md_t43_new_load md_t44_module_importer md_t1_public:cache"
+  md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module md_t1_public:cache"
