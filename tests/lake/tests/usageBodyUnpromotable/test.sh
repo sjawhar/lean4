@@ -38,3 +38,64 @@ body_lines() {
   grep -oE 'usage cutoff: body [0-9a-f]+ [a-z]+$' "$W/$1.out" | cut -d' ' -f4- | sort -u
 }
 test_cmd_eq "$(printf '%s record\n' "$(key_digest W)" "$(key_digest X)" | sort)" body_lines edit
+
+# Not before `Module.serviceFor`'s promotion has returned: a binding made while the promotion runs keeps the key's
+# bytes, since the promotion rewrites the importee's records after it. `T.A` and `T.V`, which uses `a`, are built on
+# the service. Then `T.A` gains a constant and compiles locally while the service is down (`FAKE_DOWN_FILE`, fallback
+# `local`), so it has no service record. Once the service is back, the target `duringPromotion` (`lakefile.lean`)
+# fetches `T.M`, whose request promotes `T.A`; the fake holds that promotion's answer (`FAKE_ANSWER_BARRIER`) while the
+# target fetches `T.V`, whose check binds `T.A`'s key and reads its body. Each body line of that build says `kept`.
+(
+  tree="$W/promo"
+  export LAKE_CACHE_DIR="$tree/cache" FAKE_CAS="$tree/cas" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  mkdir -p "$tree/T"
+  cat > "$tree/lakefile.lean" <<'LEAN'
+import Lake
+import Lake.Build.RemoteExec
+open Lake DSL
+
+/-! `T.V`'s check runs while the promotion of `T.A` for `T.M`'s request waits for its answer. -/
+package promo
+lean_lib T
+
+target duringPromotion : Unit := do
+  let some a ← findModule? `T.A | error "no T.A"
+  let some v ← findModule? `T.V | error "no T.V"
+  let some m ← findModule? `T.M | error "no T.M"
+  let some down ← IO.getEnv "FAKE_DOWN_FILE" | error "no FAKE_DOWN_FILE"
+  let some barrier ← IO.getEnv "FAKE_ANSWER_BARRIER" | error "no FAKE_ANSWER_BARRIER"
+  discard (← a.elabArts.fetch).await
+  IO.FS.removeFile down
+  let mut back := false
+  for _ in [0:1200] do
+    if (← remoteDecision?) matches some .active then
+      back := true
+      break
+    IO.sleep 100
+  unless back do error "the service did not come back"
+  let job ← m.elabArts.fetch
+  let mut held := false
+  for _ in [0:200] do
+    if ← System.FilePath.pathExists (System.FilePath.mk (barrier ++ ".ran")) then
+      held := true
+      break
+    IO.sleep 100
+  unless held do error "the promotion of T.A did not reach the service"
+  discard (← v.elabArts.fetch).await
+  IO.FS.writeFile (System.FilePath.mk (barrier ++ ".answer")) ""
+  return job.map fun _ => ()
+LEAN
+  write_a "$tree"
+  printf 'import T.A\n/-! A user of `a`, checked while `T.A` is promoted. -/\ndef v : Nat := a\n' > "$tree/T/V.lean"
+  printf 'import T.A\n/-! The importer whose request promotes `T.A`. -/\ndef m : Nat := a + 1\n' > "$tree/T/M.lean"
+  remote_build promo-seed "$tree" T.V
+  test_cmd_eq $'executed T.A\nexecuted T.V' remote_results promo-seed
+
+  unused_edit "$tree"
+  touch "$tree/down"
+  FAKE_DOWN_FILE="$tree/down" LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ANSWER_BARRIER="$W/promo.barrier" \
+    FAKE_ANSWER_BARRIER_TARGET=T.A LAKE_USAGE_CUTOFF_TRACE=1 remote_build promo "$tree" -v duringPromotion
+  test_cmd_eq $'T.A\nT.M' run_targets promo
+  test_cmd_eq $'executed T.M\nkept T.V\nlocal T.A' remote_results promo
+  test_cmd_eq kept eval "body_lines promo | cut -d' ' -f2 | sort -u"
+)
