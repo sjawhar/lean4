@@ -11,6 +11,10 @@ source ../common.sh
 LAKEFILE="$PWD/lakefile.toml"
 STUB="$PWD/stub.sh"
 mkdir -p work && cd work
+# The files that hold and release builds (case 6a's `waiter`): under /tmp, which no compile's read record holds, so that
+# they are not inputs of the modules that wait on them
+GATES=$(mktemp -d /tmp/lake-usageCutoffCrossTree-XXXXXX)
+trap 'rm -rf "$GATES"' EXIT
 unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_USAGE_CUTOFF
 # The cutoff is off by default; every case except the explicit cutoff-off control runs it on.
 export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -221,9 +225,9 @@ case5() {
 case6a() {
   waiter() {
     printf '%s\n' '#eval do' \
-      "  IO.FS.writeFile \"$PWD/ready\" \"\"" \
+      "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
       '  for _ in [:600] do' \
-      "    if ← System.FilePath.pathExists \"$PWD/release\" then return" \
+      "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
       '    IO.sleep 100' \
       '  throw <| IO.userError "the test did not release the build"'
   }
@@ -243,24 +247,24 @@ case6a() {
   printf 'name = "b"\n[[require]]\nname = "shared"\npath = "../dep"\n' > b/lakefile.toml
   # a copy of `a` fills the cache
   mka fill
-  touch release
+  touch "$GATES/release"
   test_run -d fill build T.M T.M2
   test_run -d b build D
   # the tree under test: `U` and `Slow` gain a definition
   mka a
   printf 'def u2 := 0\n' >> a/T/U.lean
   printf 'def slow2 := 0\n' >> a/T/Slow.lean
-  rm -f ready release
+  rm -f "$GATES/ready" "$GATES/release"
   "$LAKE" -d a build -v T.M T.M2 > race.log 2>&1 &
   local pid=$!
   for _ in $(seq 600); do
-    test -f ready && break
+    test -f "$GATES/ready" && break
     sleep 0.1
   done
-  test_exp -f ready
+  test_exp -f "$GATES/ready"
   printf "$d_src" rfl > dep/D.lean
   test_run -d b build D
-  touch release
+  touch "$GATES/release"
   local rc=0
   wait $pid || rc=$?
   cat race.log

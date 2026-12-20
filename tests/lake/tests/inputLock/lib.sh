@@ -122,9 +122,12 @@ case_dir() {
   cd "$CASE_DIR"
   export LAKE_CACHE_DIR="$CASE_DIR/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   unset LAKE_NO_BUILD_LOCK CROSS_GATE
-  GO="$CASE_DIR/go"
-  HOLD="$CASE_DIR/hold"
-  X_FAILS="$CASE_DIR/x-fails"
+  # The gates: under /tmp, which no compile's read record holds, so that they are not inputs of the modules that wait
+  # on them (their roots share each module's input hash); `teardown` removes them
+  GATE_DIR=$(mktemp -d /tmp/lake-inputLock-XXXXXX)
+  GO="$GATE_DIR/go"
+  HOLD="$GATE_DIR/hold"
+  X_FAILS="$GATE_DIR/x-fails"
   COUNTER="$CASE_DIR/counter"
   HOLD_COUNTER="$CASE_DIR/counter-hold"
   COUNTER_A="$CASE_DIR/counter-a"
@@ -352,6 +355,7 @@ teardown() {
   fi
   for p in "${BG_PIDS[@]}"; do wait "$p" 2> /dev/null || true; done
   BG_PIDS=()
+  if [ -n "${GATE_DIR:-}" ]; then rm -rf "$GATE_DIR"; fi
 }
 
 ## Checks

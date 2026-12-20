@@ -56,8 +56,9 @@ test_eq "traced" exe test baz
 echo traced > inputs/barz/bam/boo.txt
 test_eq "traced" exe test boo
 
-# Test untraced dependencies
-echo "# TEST: Untraced dependencies"
+# Test undeclared dependencies: a file that `include_str` reads without a declaration is in the module's key through
+# the compile's read record (`lean --reads`), so changing it rebuilds the module (Lake used to leave it untraced)
+echo "# TEST: Undeclared dependencies"
 echo traced > inputs/untraced.txt
 echo traced > inputs/barz/untraced.txt
 test_out_diff <(cat << 'EOF'
@@ -65,8 +66,8 @@ traced
 traced
 traced
 traced
-untraced
-untraced
+traced
+traced
 EOF
 ) -q exe test
 

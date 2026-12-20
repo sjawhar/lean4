@@ -620,7 +620,8 @@ mkrace() { # mkrace DIR -- `shared` (lib Sh: `A.w := 0`, `K.u := A.w`) required 
 }
 XPACK=t62/w/.lake/build/lib/lean/W/X.usepack
 KPACK=t62/shared/.lake/build/lib/lean/Sh/K.usepack
-gate="$PWD/t62/w"
+# The gate's files are under /tmp, which no compile's read record holds, so that `go` is not an input of `W.X`
+gate=$(mktemp -d /tmp/lake-keptCheck-XXXXXX)
 mkrace t62
 # round 0: every module compiles under the cutoff, so each gets a key
 test_run -d t62/w build W
@@ -654,6 +655,7 @@ touch "$gate/go"
 wait $r1pid
 test_cmd cat t62.r1
 test_exp "$(cat t62.r1.rc)" = 0
+rm -rf "$gate"
 # `W.X` compiled against the kept `Sh.K`, so it has no usage key although `Sh.K` now has an ordinary one
 test_exp -f "$XPACK"
 test_cmd_fails usepack_has "$XPACK" k

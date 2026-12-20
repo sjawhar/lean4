@@ -9,7 +9,10 @@ source ../common.sh
 
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-GO="$PWD/go"
+# The gates are under /tmp, which no compile's read record holds, so that they are not inputs of `P.Slow`
+GATES=$(mktemp -d /tmp/lake-buildSourceEdit-XXXXXX)
+trap 'rm -rf "$GATES"' EXIT
+GO="$GATES/go"
 
 # mkp DIR -- package `p`: `P.X` (importing `P.Slow`, whose elaboration blocks until the test
 # creates `$GO`, for at most 60 s) defines `X.v` (see `setx`), `P.D` proves `X.v = 1`, `P.E` `X.v = 2`
@@ -48,7 +51,7 @@ test_truth v
 # A source file Lake reads part-way through an in-place write (git writes a blob with one
 # `write(2)`, which sets the modification time when it starts): Lake hashes the prefix, `lean`
 # compiles the whole file, and the modification time does not change in between.
-GO="$PWD/go2"
+GO="$GATES/go2"
 mkp t2
 test_cmd rm -f t2/P/X.lean
 printf 'import P.Slow\n-- written so far\n' > t2/P/X.lean

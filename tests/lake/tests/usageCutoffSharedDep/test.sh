@@ -4,6 +4,10 @@ source ../common.sh
 ./clean.sh
 mkdir work
 cd work
+# The files that hold and release builds (`waiter`): under /tmp, which no compile's read record holds, so that they are
+# not inputs of the modules that wait on them
+GATES=$(mktemp -d /tmp/lake-usageCutoffSharedDep-XXXXXX)
+trap 'rm -rf "$GATES"' EXIT
 
 # Store the Lake cache in the test directory, never the system cache
 export LAKE_CACHE_DIR=
@@ -24,9 +28,9 @@ printf 'import T.E\nimport D\ndef xs : Nat := 5\n' > a/T/X.lean
 # Lines of a command that holds the build of the module it is in until the test creates `release`.
 waiter() {
   printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$PWD/ready\" \"\"" \
+    "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
     '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$PWD/release\" then return" \
+    "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
     '    IO.sleep 100' \
     '  throw <| IO.userError "the test did not release the build"'
 }
@@ -39,7 +43,7 @@ write_a() {
 }
 
 write_a 0
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build D)
 
@@ -47,21 +51,21 @@ touch release
 # `$1` to `dep/D.lean` and rebuilds `D` from `b`. Sets `rc` to the status of the build of `a`,
 # whose output is `race.log`.
 race() {
-  rm -f ready release
+  rm -f "$GATES/ready" "$GATES/release"
   round=$((round + 1))
   write_a $round
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   for _ in $(seq 600); do
-    test -f ready && break
+    test -f "$GATES/ready" && break
     sleep 0.1
   done
-  test_exp -f ready
+  test_exp -f "$GATES/ready"
   test_cmd usepack_has a/.lake/build/lib/lean/T/E.usepack k
   usepack_alone a/.lake/build/lib/lean/T/E
   printf "$1" > dep/D.lean
   (cd b && test_run build D)
-  touch release
+  touch "$GATES/release"
   wait $pid && rc=0 || rc=$?
   cat race.log
 }
@@ -87,7 +91,7 @@ spec_d='@[noinline] def k (n : Nat) : Nat := n + 1\n@[noinline] def k2 (n : Nat)
 printf "$spec_d" > dep/D.lean
 printf 'import T.E\nimport D\ndef xs : List Nat := myMap k2 [5]\n' > a/T/X.lean
 printf 'import T.Slow\nimport D\ndef h : List Nat := myMap k [1, 2, 3]\n' > a/T/M.lean
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build D)
 race "${spec_d}def y : List Nat := myMap k [0]\n"
@@ -98,23 +102,23 @@ match_text "Built T.M" race.log
 # Waits until the build running in the background holds (it creates `ready`), or fails.
 await_ready() {
   for _ in $(seq 600); do
-    test -f ready && break
+    test -f "$GATES/ready" && break
     sleep 0.1
   done
-  test_exp -f ready
+  test_exp -f "$GATES/ready"
 }
 
 # Builds `T.M` in `a` while `M` itself holds its compile; meanwhile writes `$2` to `dep/$1.lean` and rebuilds
 # `$1` from `b`. `M` is compiled against the old `$1`. Then builds `T.M` in `a` again, setting `rc` to its status,
 # with output `after.log`.
 race_in_compile() {
-  rm -f ready release
+  rm -f "$GATES/ready" "$GATES/release"
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   await_ready
   printf "$2" > dep/$1.lean
   (cd b && test_run build $1)
-  touch release
+  touch "$GATES/release"
   wait $pid
   cat race.log
   (cd a && "$LAKE" build -v T.M) > after.log 2>&1 && rc=0 || rc=$?
@@ -126,7 +130,7 @@ race_in_compile() {
 csimp_d='def sharedValue : Nat := 1\n@[noinline] def slowFn (n : Nat) : Nat := n + 0\n@[noinline] def fastFn (n : Nat) : Nat := n\ntheorem slow_eq'"'"' : slowFn = fastFn := by funext n; simp [slowFn, fastFn]\n'
 printf "$csimp_d" > dep/D.lean
 { printf 'import D\n@[noinline] def m (n : Nat) : Nat := slowFn n + 1\n'; waiter; } > a/T/M.lean
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build D)
 printf 'def mEdit : Nat := 1\n' >> a/T/M.lean
@@ -143,7 +147,7 @@ printf '[[lean_lib]]\nname = "E"\n' >> dep/lakefile.toml
 e_rules='syntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\n'
 printf "$e_rules" > dep/E.lean
 { printf 'import E\ntheorem t : (mkv : Nat) = 1 := rfl\n'; waiter; } > a/T/M.lean
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build E)
 printf 'def mEdit : Nat := 1\n' >> a/T/M.lean
@@ -182,14 +186,14 @@ write_s() { { printf 'import T.M\n'; waiter; printf 'def slowv : Nat := %s\n' $1
 # Builds `T.N` in `a` after an edit to `T.S`. While `T.S` holds that build, writes `$1` to `dep/D.lean` and rebuilds
 # `D` from `b`. The build of `a` must succeed; its output is `race.log`.
 race_n() {
-  rm -f ready release
+  rm -f "$GATES/ready" "$GATES/release"
   write_s $2
   (cd a && "$LAKE" build -v T.N) > race.log 2>&1 &
   pid=$!
   await_ready
   printf "$1" > dep/D.lean
   (cd b && test_run build D)
-  touch release
+  touch "$GATES/release"
   wait $pid
   cat race.log
 }
@@ -198,7 +202,7 @@ printf "$imp_d" > dep/D.lean
 printf 'import F\nimport D\n@[noinline] def m (n : Nat) : Nat := slowFn n + 1\n' > a/T/M.lean
 printf 'import T.S\n@[noinline] def nn (k : Nat) : Nat := slowFn k + 2\n' > a/T/N.lean
 write_s 0
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.N)
 printf "${imp_d}def d1 : Nat := 1\n" > dep/D.lean
 (cd b && test_run build D)
@@ -222,7 +226,7 @@ printf 'import D\ndef m : Nat := 0\n' > a/T/M.lean
 printf 'import T.S\ntheorem saved : True := C.ok\n' > a/T/N.lean
 printf 'import T.N\n#check saved\n#print axioms saved\n' > a/Check.lean
 write_s 0
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.N)
 (cd b && test_run build D)
 (cd a && test_cmd_out "depends on axioms: [axC]" "$LAKE" env lean Check.lean)
@@ -250,19 +254,19 @@ printf 'import U\ndef sharedValue : Nat := 1\n' > dep/D.lean
 printf 'import T.Slow\nimport U\ntheorem keptU : uValue = 1 := rfl\n' > a/T/M.lean
 printf 'import T.E\nimport D\ndef xs : Nat := 5\n' > a/T/X.lean
 write_a 0
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build U)
 # A hash is kept only for a file whose status-change time lies more than two seconds in the past.
 sleep 3
-rm -f ready release
+rm -f "$GATES/ready" "$GATES/release"
 write_a 1
 (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
 pid=$!
 await_ready
 printf 'module\npublic def uValue : Nat := 2\n' > dep/U.lean
 (cd b && test_run build U)
-touch release
+touch "$GATES/release"
 wait $pid && rc=0 || rc=$?
 cat race.log
 test_exp $rc != 0

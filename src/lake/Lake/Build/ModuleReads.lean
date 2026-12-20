@@ -1,0 +1,192 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lake.Build.Trace
+public import Std.Data.HashSet
+import Lean.Data.Json
+import Init.Data.Array.QSort
+import Init.Data.String.Search
+import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
+import Init.Data.String.Length
+
+/-! # Read records
+
+A module's compile reads files besides the inputs Lake hands it: compile-time code reads them (`include_str`,
+`IO.FS.readFile`, a directory listing, a program it runs). `lean --reads=file` writes the paths it read
+(`Lean.ReadRecord`), as a C compiler writes its dependency file (`-MD`). Lake keeps, in the module's build directory,
+the files of that record outside the handed inputs, each with its fingerprint when the compile ended (`ModuleReads`,
+`Module.readsFile`), and on the next build mixes each file's current fingerprint into the module's local trace
+(`ModuleReads.trace`, in `Module.recFetchPreSetup`), so that a change of such a file compiles the module again, and a
+file that is missing now is fingerprinted as missing. A compile that read other files than its key named, none of them
+modified after it started, extends the key with its own record (`Module.buildLean`); a cache entry is written only for
+outputs whose record is the one the key they are cached under covers, and a compile that read a file modified while it
+ran publishes outputs that the next build compiles again.
+
+Not in a record: the handed inputs (the imports' artifacts, which are in the key already), files under the toolchain,
+under the temporary directory, and under the compile's own directory, and the files a `needs` declaration (an
+`input_file` or `input_dir`) already puts in the key, which are keyed once, through it. Not seen by the record: a raw
+system call (e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
+-/
+
+namespace Lake
+open Lean System
+
+/-- The format version of a module's read record (`ModuleReads`); Lake reads a record of another version as unknown. -/
+public def moduleReadsVersion : Nat := 1
+
+/--
+The files that a module's compile read outside the inputs Lake handed it, each with its fingerprint (`readFingerprint`),
+sorted by path. A path under the module's package directory is relative to it, so that the record holds in another
+checkout of the workspace. An unknown record (`known` false: one Lake could not read) keys the module with a value no
+other build has, so that it compiles until a compile writes a record Lake can read.
+-/
+public structure ModuleReads where
+  known : Bool := true
+  files : Array (String × String) := #[]
+  deriving Inhabited, BEq, Repr
+
+public def ModuleReads.unknown : ModuleReads := {known := false}
+
+/-- The record as JSON: `{"version": moduleReadsVersion, "known": …, "files": [[path, fingerprint], …]}`. -/
+public def ModuleReads.toJson (self : ModuleReads) : Json :=
+  Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
+    ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
+
+public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
+  let v ← j.getObjValAs? Nat "version"
+  unless v == moduleReadsVersion do throw s!"read record of version {v}"
+  let files ← j.getObjValAs? (Array (Array String)) "files"
+  let files ← files.mapM fun e =>
+    if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"
+  return {known := ← j.getObjValAs? Bool "known", files}
+
+/-- Reads the module's record at `file`: none (no file) is the record of a compile that read nothing. -/
+public def ModuleReads.load (file : FilePath) : BaseIO ModuleReads := do
+  match ← (IO.FS.readFile file).toBaseIO with
+  | .error (.noFileOrDirectory ..) => return {}
+  | .error _ => return .unknown
+  | .ok text =>
+    match Json.parse text >>= ModuleReads.fromJson? with
+    | .ok r => return r
+    | .error _ => return .unknown
+
+/-- Writes the record to `file`, or removes `file` for a known record with no files. -/
+public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := do
+  if self.known && self.files.isEmpty then
+    match ← (IO.FS.removeFile file).toBaseIO with
+    | .ok _ | .error (.noFileOrDirectory ..) => pure ()
+    | .error e => throw e
+  else
+    IO.FS.writeFile file self.toJson.compress
+
+/--
+The fingerprint of a read file: `absent`; `file:` and the hash of its bytes; `dir:` and the hash of its entries' names,
+sorted (a directory listing); or `other`.
+-/
+public def readFingerprint (path : FilePath) : IO String := do
+  match ← path.metadata.toBaseIO with
+  | .error _ => return "absent"
+  | .ok m =>
+    match m.type with
+    | .file => return s!"file:{(← computeBinFileHash path).hex}"
+    | .dir =>
+      let names := (← path.readDir).map (·.fileName) |>.qsort (fun a b => compare a b == .lt)
+      return s!"dir:{(Hash.ofString ("\n".intercalate names.toList)).hex}"
+    | _ => return "other"
+
+/-- The path of a record's file: relative ones are under the package's directory `pkgDir`. -/
+public def ModuleReads.resolve (pkgDir : FilePath) (p : String) : FilePath :=
+  if p.startsWith "/" then p else pkgDir / p
+
+/-- The same files with their fingerprints now. An unknown record stays unknown. -/
+public def ModuleReads.refresh (self : ModuleReads) (pkgDir : FilePath) : IO ModuleReads := do
+  unless self.known do return self
+  return {files := ← self.files.mapM fun (p, _) => return (p, ← readFingerprint (ModuleReads.resolve pkgDir p))}
+
+/--
+The trace a record adds to the module's local trace: none for a known record with no files; each file's path and
+fingerprint otherwise; for an unknown record, a value no other build has.
+-/
+public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) := do
+  unless self.known do
+    let nonce ← IO.monoNanosNow
+    let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
+    let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0
+    return some <| .ofHash (Hash.ofString s!"unknown read record {nonce} {salt}") "reads: unknown"
+  if self.files.isEmpty then return none
+  return some <| self.files.foldl (init := .nil "reads") fun t (p, f) =>
+    t.mix (.ofHash (Hash.ofString s!"{p}\n{f}") s!"read: {p} {f}")
+
+/-- `path` with `.` components and empty ones dropped and `..` resolved against the components before it. -/
+public def normalizePath (path : FilePath) : String := Id.run do
+  let s := path.toString
+  let mut out : Array String := #[]
+  for c in s.splitOn "/" do
+    if c == "" || c == "." then continue
+    if c == ".." && !out.isEmpty then out := out.pop else out := out.push c
+  let body := "/".intercalate out.toList
+  return if s.startsWith "/" then "/" ++ body else body
+
+/-- Whether `path` is `dir` or under it (both normalized). -/
+def isUnder (dir path : String) : Bool :=
+  path == dir || path.startsWith (if dir.endsWith "/" then dir else dir ++ "/")
+
+/--
+The state of a file, as the runtime's read record writes it (`read_state` in `src/runtime/io.cpp`): `absent`, or
+`<kind>:<size>:<sec>.<nsec>` of its modification time, with the kind `file`, `dir` or `other`.
+-/
+public def readState (path : FilePath) : IO String := do
+  match ← path.metadata.toBaseIO with
+  | .error _ => return "absent"
+  | .ok m =>
+    let kind := match m.type with | .file => "file" | .dir => "dir" | _ => "other"
+    let nsec := toString m.modified.nsec
+    let nsec := "".pushn '0' (9 - nsec.length) ++ nsec
+    return s!"{kind}:{m.byteSize}:{m.modified.sec}.{nsec}"
+
+/--
+The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
+inputs `handed` (absolute and normalized), the paths under each directory of `dropDirs`, and the package's directory
+`pkgDir` made the base of the paths under it; each with its fingerprint now. A missing or unreadable file, or one of
+another version, is an unknown record. With it, whether every file of the record is in the state it was in just before
+the compile first read it (`readState`, after the fingerprint): whether no file of it changed while the compile ran.
+-/
+public def ModuleReads.ofLeanRecord (file : FilePath) (handed : Std.HashSet String) (dropDirs : Array String)
+    (pkgDir : String) : IO (ModuleReads × Bool) := do
+  let .ok text ← (IO.FS.readFile file).toBaseIO | return (.unknown, false)
+  let .ok j := Json.parse text | return (.unknown, false)
+  unless j.getObjValAs? Nat "version" matches .ok 2 do return (.unknown, false)
+  let .ok reads := j.getObjValAs? (Array (Array String)) "reads" | return (.unknown, false)
+  let mut files : Array (String × String) := #[]
+  let mut seen : Std.HashSet String := {}
+  let mut unchanged := true
+  for r in reads do
+    let some (r0 : String) := r[0]? | return (.unknown, false)
+    let some (state : String) := r[1]? | return (.unknown, false)
+    let p := normalizePath r0
+    if handed.contains p || dropDirs.any (isUnder · p) then continue
+    -- Two spellings of one path (e.g., with `..`) are one file, fingerprinted once; each spelling's state is checked
+    if seen.contains p then
+      unchanged := unchanged && (← readState p) == state
+      continue
+    seen := seen.insert p
+    let rel := match p.dropPrefix? (pkgDir ++ "/") with
+      | some rest => rest.toString
+      | none => p
+    -- The fingerprint first, then the state: a file whose state after the fingerprint is the one before its first
+    -- read had, when fingerprinted, the content the compile read
+    let fp ← readFingerprint p
+    unchanged := unchanged && (← readState p) == state
+    files := files.push (rel, fp)
+  return ({files := files.qsort (fun a b => compare a.1 b.1 == .lt)}, unchanged)
+
+/-- The captions of `t` and of every trace under it: an input file's trace has its path as caption. -/
+public partial def traceCaptions (t : BuildTrace) : Array String :=
+  t.inputs.foldl (init := #[t.caption]) fun acc i => acc ++ traceCaptions i
+
+end Lake

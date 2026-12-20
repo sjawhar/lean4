@@ -979,21 +979,28 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- swaps it). These are all the compile is given (`Module.buildLean`): its arguments, weak ones included (a weak
     -- option is read through `getOptions` like any other), the path of its source as it is handed to `lean`
     -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
-    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`.
-    let localInputs := libTraces ++ #[
+    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; and the files its last compile read besides them
+    -- (`Lake.ModuleReads`), each with its fingerprint now.
+    let reads ← (← ModuleReads.load mod.readsFile).refresh mod.pkg.dir
+    let readsTrace? ← reads.trace?
+    let baseInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
       pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
-      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv",
-      usageCutoffTrace (← usageCutoffEnabled)]
+      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"]
+    let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
     addTrace depTrace
-    localInputs.forM addTrace
-    let localTrace := localInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
-    return {
-      trace := ← getTrace
-      localTrace
+    baseInputs.forM addTrace
+    let traceNoReads ← getTrace
+    let localNoReads := baseInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
+    let cwd ← IO.currentDir
+    let declaredFiles := traceCaptions extraDepJob.getTrace |>.filterMap fun c =>
+      if c.isEmpty then none else some (normalizePath (cwd / c))
+    let presetup : ModulePreSetup := {
+      trace := traceNoReads
+      localTrace := localNoReads
       srcFile := input.path
       srcMTime := input.trace.mtime
       srcHash := input.trace.hash
@@ -1001,8 +1008,11 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions
+      dynlibs, plugins, leanOptions, reads, declaredFiles, traceNoReads, localNoReads, cutoffTrace
     }
+    let (trace, localTrace) := presetup.tracesWith readsTrace?
+    setTrace trace
+    return {presetup with trace, localTrace}
 where
   traceOptions (opts : LeanOptions) (caption := "opts") : BuildTrace :=
     opts.values.foldl (init := .nil caption) fun t n v =>
@@ -2731,8 +2741,11 @@ def Module.buildLean
   let depTrace ← getTrace
   -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
   let lock ← IO.mkRef (none : Option IO.FS.Handle)
+  -- The trace and local hash that a compile whose read record extends its key saves (`buildAction`'s `finalize`)
+  let final ← IO.mkRef (depTrace, some presetup.localTrace.hash)
   try
-    buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
+    buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash)
+      (finalize := some (final.get : JobM _)) do
     -- The log that `buildAction` saves in the trace: every entry from here on
     let logPos ← getLogPos
     let usage ← usageCutoffEnabled
@@ -2746,6 +2759,9 @@ def Module.buildLean
       let staged (file : FilePath) : FilePath := stage / (file.fileName.getD file.toString)
       let args := mod.weakLeanArgs ++ mod.leanArgs
       let args := if usage then args.push s!"--usage={staged mod.usageFile}" else args
+      -- The compile's dependency file (`Lean.ReadRecord`)
+      let leanReads := stage / "reads.lean.json"
+      let args := args.push s!"--reads={leanReads}"
       -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given
       -- is `Core.Context.fileName`, which compile-time code reads, so it is part of the key
       -- (`Module.recFetchPreSetup`'s `Module.srcPath`), and it does not change when the workspace moves
@@ -2764,6 +2780,47 @@ def Module.buildLean
         (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
         (leanEnv := (← getLakeEnv).leanEnv)
       mod.checkSourceUnchanged presetup
+      -- The files the compile read besides the inputs it was handed (`Lake.ModuleReads`), and whether each is in the
+      -- state it was in when the compile first read it. Its key covered the record of the module's last compile, with
+      -- the files' fingerprints when the build began (`presetup.reads`). A compile that read those same files,
+      -- unchanged, has outputs that its key describes. A compile that read other files, none changed since it read
+      -- them, has outputs that its own record describes: its record extends the key (the trace, the job's trace and
+      -- the usage key cover it), and the next build replays it if the files stay. Neither gets a cache entry under the
+      -- key the build began with (`cacheOutputs` checks the record), and any other compile's outputs are published for
+      -- this build only: the next build compiles the module again.
+      let cwd ← IO.currentDir
+      let abs (p : FilePath) : String := normalizePath (cwd / p)
+      let mut handed : Std.HashSet String := {}
+      for (_, a) in setup.importArts do
+        for part in a.toArrays do
+          for p in part do handed := handed.insert (abs p)
+      for p in presetup.declaredFiles ++ #[abs presetup.srcFile, abs mod.setupFile] ++
+          setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
+        handed := handed.insert p
+      let tmpDir := ((← getLakeEnv).leanEnv.find? (·.1 == "TMPDIR")).map (·.2) |>.getD "/tmp"
+      let (reads, unchanged) ← ModuleReads.ofLeanRecord leanReads handed
+        #[abs (← getLeanSysroot), abs stage, abs tmpDir] (abs mod.pkg.dir)
+      let same := reads == presetup.reads
+      let extended := !same && reads.known && unchanged
+      let keyed := (same && unchanged) || extended
+      -- A compile that read a file that changed while it ran saves a trace no build matches, so the next one compiles
+      unless keyed do
+        if let some nonce ← ModuleReads.unknown.trace? then
+          final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
+      -- The key the outputs carry: the build's own, or the one the compile's record extends
+      let presetup ← if extended then do
+          let (trace, localTrace) := presetup.tracesWith (← reads.trace?)
+          final.set (trace, some localTrace.hash)
+          setTrace trace
+          logVerbose s!"{mod.name}: its compile read files outside its key; its record of them now keys it"
+          pure {presetup with trace, localTrace, reads}
+        else pure presetup
+      unless keyed do
+        let new := reads.files.filter (fun (p, f) => !presetup.reads.files.contains (p, f)) |>.map (·.1)
+        logVerbose s!"{mod.name}: its compile read files that changed while it ran \
+          ({", ".intercalate (new.extract 0 5).toList}{if new.size > 5 then ", …" else ""}); its outputs get no \
+          cache entry and the next build compiles it again"
+      reads.save (staged mod.readsFile)
       -- One read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the outputs record are
       -- the bytes the key binds
       let olean ← IO.FS.readBinFile (staged mod.oleanFile)
@@ -2778,11 +2835,11 @@ def Module.buildLean
         if c then
           -- Note: Lean produces LF-only line endings for `.c` and `.ilean`, so no normalization.
           outputs := outputs.push (file, ext, ← computeFileHash (staged file))
-      if let some (modsysBefore, untrustedBefore?) := before? then
+      if let some (modsysBefore, untrustedBefore?) := before?.filter (fun _ => keyed) then
         let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore? (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
           (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
-          (inputHash? := some depTrace.hash)
+          (inputHash? := some (← final.get).1.hash)
         packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
@@ -2799,9 +2856,16 @@ def Module.buildLean
         arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
       if (← (staged mod.usepackFile).pathExists) then
         publishFile (staged mod.usepackFile) mod.usepackFile
+      -- The record of this compile, which the next build's key covers; none for a compile that read nothing more
+      if (← (staged mod.readsFile).pathExists) then
+        publishFile (staged mod.readsFile) mod.readsFile
+      else
+        removeFileIfExists mod.readsFile
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
+      -- Outputs whose key does not cover the compile's reads get no cache entry (`ModuleOutputArtifacts.cacheSkipped`)
+      let oleanArt := if keyed then oleanArt else {oleanArt with cacheSkipped := true}
       return {
         isModule, olean := oleanArt, ilean := ileanArt
         oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
@@ -3689,7 +3753,10 @@ where
           -- restores the outputs through the trace without queueing them, so they stay queued once.
           -- A queue line or a mapping would name artifacts that the cache does not hold. The supersede
           -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
-          unless arts.cacheSkipped do
+          -- Outputs of a compile whose read record is not the one the key covers (`Module.buildLean`) get no mapping,
+          -- no queue line and no index entry: the key does not describe them
+          let keyed := (← ModuleReads.load mod.readsFile) == presetup.reads
+          unless arts.cacheSkipped || !keyed do
             if (← compiledHere) then
               -- `lake cache push` packs the per-file outputs into the archive it uploads
               queueCompiledOutputs claim? mod.pkg depTrace.hash mod.name.toString
@@ -3698,7 +3765,7 @@ where
               queueKeptAlias presetup arts depTrace.hash
             (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
               (fromArchive := current.fromArchive)
-          mod.indexUsage presetup arts restore log
+          if keyed then mod.indexUsage presetup arts restore log
           return .done arts
         let uncacheable (ltar? : Option Artifact) : JobM (ClaimLoop ModuleOutputArtifacts) := do
           let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
