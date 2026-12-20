@@ -247,8 +247,8 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleUsage.compiledNames, "the names in the module's own compiler states (addImportedFn, \
     LCNF/PhaseExt.lean:94, 140; SpecInfo.lean:118; ElimDeadBranches.lean:294), ModuleUsage/Compiled.lean:432-439"),
   -- drivers and file readers (public callers of the raw accessors)
-  (`Lean.Elab.runFrontend, "the frontend driver: it runs the imports' initializers (Frontend.lean:434) and digests \
-    the module's own declarations for the usage writer (Frontend.lean:473-474), and hands neither to elaborated code"),
+  (`Lean.Elab.runFrontend, "the frontend driver: it runs the imports' initializers (Frontend.lean:436) and digests \
+    the module's own declarations for the usage writer (Frontend.lean:475-476), and hands neither to elaborated code"),
   (`Lean.runInitAttrsForModules, "returns IO Unit: it runs the imported modules' initializers for an --incr-load \
     snapshot, InitAttr.lean:214-220"),
   (`Lean.readModuleData, "reads an .olean file, not the environment's imports, Environment.lean:2731-2732 (a direct \
