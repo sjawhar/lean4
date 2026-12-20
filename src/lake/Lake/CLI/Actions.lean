@@ -29,6 +29,10 @@ public def exe
   let exeFile ← ws.runBuild exe.fetch buildConfig
   env exeFile.toString args
 
+/--
+Packs the package's build directory, as it is, into `file`. It fetches no output that the build service holds (README,
+"Outputs the service holds"); `lake pack` fetches them first.
+-/
 public def Package.pack
   (pkg : Package) (file : FilePath := pkg.buildArchiveFile)
 : LogIO Unit := do
@@ -52,6 +56,7 @@ public def Package.uploadReleaseArchive
     args := args.append #["-R", repo]
   proc {cmd := "gh", args}
 
+/-- Packs the build directory as `Package.pack` does, so it fetches no held output, and uploads the archive. -/
 public def Package.uploadRelease
   (pkg : Package) (tag : String)
 : LogIO Unit := do

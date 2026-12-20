@@ -86,9 +86,12 @@ where
     IO.eprint msg |>.catchExceptions fun e =>
       panic! s!"Failed to print `setup-file` error: {e}\nOriginal error:\n{msg}"
 
-/-- Visit modules with saved traces, including non-default targets, until `visit` returns true. -/
+/--
+Visit modules with saved traces, including non-default targets, until `visit` returns true. With `skipUnreadable`, a
+directory or entry that cannot be read is skipped instead of failing the walk.
+-/
 partial def Package.anyTracedModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
-    (pkg : Package) (visit : Module → m Bool) : m Bool := do
+    (pkg : Package) (visit : Module → m Bool) (skipUnreadable := false) : m Bool := do
   let root := pkg.leanLibDir
   let .ok {type := .dir, ..} ← root.symlinkMetadata.toBaseIO | return false
   let resolved? ← if System.Platform.isWindows then
@@ -98,7 +101,10 @@ partial def Package.anyTracedModuleM [Monad m] [MonadLiftT IO m] [MonadLiftT Bas
   go root resolved?
 where
   go (dir : FilePath) (resolvedParent? : Option FilePath) : m Bool := do
-    for entry in ← liftM (m := IO) dir.readDir do
+    let entries ← match ← dir.readDir.toBaseIO with
+      | .ok entries => pure entries
+      | .error e => if skipUnreadable then pure #[] else liftM (m := IO) (throw e : IO (Array IO.FS.DirEntry))
+    for entry in entries do
       let path := entry.path
       -- On Windows `symlinkMetadata` follows links. Check the resolved child against its parent.
       match ← path.symlinkMetadata.toBaseIO with
@@ -116,7 +122,7 @@ where
         if let some mod := pkg.findTargetModule? name then
           if mod.traceFile == path && (← visit mod) then return true
       | .ok _ | .error (.noFileOrDirectory ..) => pure ()
-      | .error e => liftM (m := IO) (throw e : IO Unit)
+      | .error e => unless skipUnreadable do liftM (m := IO) (throw e : IO Unit)
     return false
 
 /-- Check saved module traces without starting a build. -/
@@ -140,21 +146,23 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     let (ws?, log) ← (loadWorkspace config).captureLog
     log.replay (logger := MonadLog.stderr)
     if let some ws := ws? then
-      let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
-      let preflight : LogIO Bool := ws.packages.anyM fun pkg =>
-        pkg.anyTracedModuleM fun mod => do
-          if (← mod.ileanFile.pathExists) then return false
-          mod.hasMissingRecordedOutputs (· == "ilean")
-      let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
-        | throw <| IO.userError "build failed"
-      if needsFetch then
-        ws.runHeldReader .serve (lockHeld := false) (cfg := cfg) (caption := "fetch server indexes") do
-          let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
-          for pkg in ws.packages do
-            for mod in ← pkg.tracedModules do
-              unless (← mod.ileanFile.pathExists) do
-                mods := mods.push (mod, #["ilean"], none)
-          fetchModuleOutputs mods
+      if ws.lakeEnv.remoteExec?.isSome then
+        let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
+        -- As in `lake env`, a trace or directory that this check cannot read starts no fetch.
+        let preflight : LogIO Bool := ws.packages.anyM fun pkg =>
+          pkg.anyTracedModuleM (skipUnreadable := true) fun mod => do
+            if (← mod.ileanFile.pathExists) then return false
+            return (← (mod.hasMissingRecordedOutputs (· == "ilean")).run?' {}).getD false
+        let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
+          | throw <| IO.userError "build failed"
+        if needsFetch then
+          ws.runFetchM (cfg := cfg.asReader) (caption := "fetch server indexes") do
+            let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
+            for pkg in ws.packages do
+              for mod in ← pkg.tracedModules do
+                unless (← mod.ileanFile.pathExists) do
+                  mods := mods.push (mod, #["ilean"], none)
+            fetchModuleOutputs mods
       pure (ws.augmentedEnvVars, ws.root.moreGlobalServerArgs)
     else
       IO.eprintln "warning: package configuration has errors, falling back to plain `lean --server`"

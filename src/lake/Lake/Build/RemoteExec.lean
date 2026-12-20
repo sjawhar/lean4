@@ -143,11 +143,14 @@ builtin_initialize remoteDecisionRef : Std.Mutex (Option SessionDecision) ← St
 
 builtin_initialize remoteMismatchWarned : Std.Mutex Bool ← Std.Mutex.new false
 
-def warnToolchainMismatch (message : String) : BaseIO Unit :=
+/-- Warns once per process that the service runs another Lean. `reader` (`BuildConfig.heldReader`) names what a
+reader does instead of the local compile, which a reader never makes. -/
+def warnToolchainMismatch (message : String) (reader := false) : BaseIO Unit :=
   remoteMismatchWarned.atomically do
     unless (← getThe Bool) do
       set true
-      (IO.eprintln s!"warning: {message}; falling back to local compilation").catchExceptions
+      let next := if reader then "a reader fetches nothing from it" else "falling back to local compilation"
+      (IO.eprintln s!"warning: {message}; {next}").catchExceptions
         fun _ => pure ()
 
 /--
@@ -225,7 +228,7 @@ service is in use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` 
 That client would ignore the `path` of the inline sources this process sends, and with it the module's
 `lean-remote.json` declarations. With the cutoff off, sources go by path and do not need this capability.
 -/
-def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usageCutoff : Bool)
+def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usageCutoff reader : Bool)
     (j : Json) : BaseIO (Option String) := do
   match helloVerdict endpoint leanGithash j with
   | .active =>
@@ -240,7 +243,7 @@ def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usag
     return some msg
   | .toolchainMismatch msg =>
     noteUnusable (.toolchainMismatch msg)
-    if fallback == .compileLocally then warnToolchainMismatch msg
+    if fallback == .compileLocally then warnToolchainMismatch msg reader
     return some msg
   | .refused msg =>
     noteUnusable (.refused msg)
@@ -260,9 +263,10 @@ public def remoteSession? : JobM (Option RemoteSession) := do
   let leanGithash := (← getLeanInstall).githash
   let helloParams ← mkHelloParams cfg sysroot leanGithash (command? := none)
   let usageCutoff := (← getLakeEnv).usageCutoff
+  let reader ← getHeldReader
   let client : RemoteExec.ClientConfig := {
     exe := cfg.client, socket? := cfg.socket?, helloParams
-    admit := admitHello cfg.endpoint leanGithash cfg.fallback usageCutoff }
+    admit := admitHello cfg.endpoint leanGithash cfg.fallback usageCutoff reader }
   return some {cfg, client, sysroot, toolchain, leanGithash}
 
 /-- The verdict of a `hello` call's outcome: a call that failed with `invalid` (the client cannot
@@ -802,6 +806,11 @@ public def buildUsesService (s : RemoteSession) : JobM Bool := do
   if (← getNoBuild) then return false
   return (← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback) matches .active
 
+/-- This process's decision on the build service (`ensureDecision`, as `useService` makes it), for a job that applies
+it by itself, as a reader's fetch does (`Module.fetchHeldForReader`). -/
+public def sessionDecision (s : RemoteSession) : BaseIO SessionDecision :=
+  ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback
+
 /--
 Exit code of a build whose every failure is an unavailable service under `fail`, or a confirmed
 toolchain mismatch under `wait` or `fail`: 75 (`EX_TEMPFAIL`), distinct from a broken build.
@@ -1248,6 +1257,14 @@ public structure NativeArtifact where
 def NativeArtifact.output? (a : NativeArtifact) : Option RemoteExec.RecordOutput :=
   a.record?.bind (·.outputs.get? a.action.kind.outputName)
 
+/-- A run again of the producer of blobs the service lost (`NativeBuildState.lostBlobRuns`). -/
+inductive LostBlobRun where
+  /-- A module's action, whose one run makes all of its outputs again (`BlobReplay.replay`). -/
+  | module (action : String)
+  /-- The native action that made this blob (`rerunLostBlob`). -/
+  | native (digest : RemoteExec.Digest)
+  deriving BEq, Hashable
+
 /--
 The native artifacts and their promotions of one build (`nativeBuildState`), by local path, the module actions that
 can make a module output of the build again, and its runs again of the actions whose output the service lost. A later
@@ -1260,10 +1277,9 @@ structure NativeBuildState where
   artifacts : Std.Mutex (Std.HashMap FilePath NativeArtifact)
   /-- The promotions of the build's native artifacts (`NativeArtifact.serviceOutput`). -/
   promotions : Std.Mutex (Std.HashMap FilePath (IO.Promise (Except PromotionError RemoteExec.RecordOutput)))
-  /-- The runs again of the actions whose output the service lost, by the action of the module output's producer
-  (`BlobReplay.replay`), or `none` for a native action (`rerunLostBlob`), and the output's digest. -/
-  lostBlobRuns :
-    Std.Mutex (Std.HashMap (Option String × RemoteExec.Digest) (IO.Promise (Except PromotionError Unit)))
+  /-- The runs again of the producers of blobs that the service lost: one per module action, whichever of its outputs
+  was lost, and one per blob of a native action. -/
+  lostBlobRuns : Std.Mutex (Std.HashMap LostBlobRun (IO.Promise (Except PromotionError Unit)))
   /-- The action that can make each module output again, by its local path and digest (`registerModuleBlobProducers`,
   `rerunLostBlob`). -/
   moduleBlobProducers : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) BlobReplay)
@@ -1328,7 +1344,7 @@ public def registerModuleBlobProducers (files : Array (FilePath × RemoteExec.Di
 
 def BlobReplay.replay (replay : BlobReplay) (digest : RemoteExec.Digest) :
     JobM (Except PromotionError Unit) := do
-  promoteOnce (← nativeBuildState).lostBlobRuns (some replay.action, digest) (replay.run digest)
+  promoteOnce (← nativeBuildState).lostBlobRuns (.module replay.action) (replay.run digest)
 
 /-- The trace file of the native artifact at `file`, as `buildArtifactUnlessUpToDate` names it. -/
 def nativeTraceFile (file : FilePath) : FilePath :=
@@ -1656,7 +1672,8 @@ partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × F
     if let .error pe ← rerunLostBlob s digest file then return .error pe
   build
 
-/-- Runs the producer of a lost blob past the action cache, once per blob in this build. -/
+/-- Runs the producer of a lost blob past the action cache: a module's action once in this build, whichever of its
+outputs was lost, and a native action once per blob. -/
 public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest) (file : FilePath) :
     JobM (Except PromotionError Unit) := do
   if (← getNoBuild) then
@@ -1666,7 +1683,7 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
     return ← replay.replay digest
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no job of this build made its service blob")
-  promoteOnce (← nativeBuildState).lostBlobRuns (none, digest) do
+  promoteOnce (← nativeBuildState).lostBlobRuns (.native digest) do
     return (← a.action.promote s (skipCacheLookup := true)).map fun _ => ()
 
 /--
@@ -1758,7 +1775,8 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let savedTrace ← readTraceFile (nativeTraceFile act.file)
   -- This holds the input lock, under which no promotion may wait for another lock: no rerun of a lost blob here
   let refetch : JobM Bool := do
-    return (← materializeFiles s (← remoteEpoch) #[(out.digest, act.file, out.executable)]) matches .ok _
+    let files := #[(out.digest, act.file, out.executable)]
+    return (← materializeFiles s (← remoteEpoch) files #[out.digest]) matches .ok _
   let art ← saveNativeServiceOutput a.pkg depTrace.hash act.target act.file act.kind.cacheExt output record
     savedTrace.log .link refetch
   a.notePromoted depTrace savedTrace art record
@@ -1845,7 +1863,7 @@ public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : Str
   let fetched ← if rerunLost then
       try materializeHeldFiles? s target digests catch _ => pure false
     else
-      try pure ((← materializeFiles s (← remoteEpoch) digests) matches .ok _) catch _ => pure false
+      try pure ((← materializeFiles s (← remoteEpoch) digests (digests.map (·.1))) matches .ok _) catch _ => pure false
   unless fetched do
     discardUncheckedOutputs pkg target (bad.map (·.1))
     failOutputIntegrity target (bad.map fun (file, out, _) => (file, should out))

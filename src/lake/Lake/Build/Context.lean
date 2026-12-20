@@ -20,14 +20,6 @@ public import Lake.Build.StampStore
 open System
 namespace Lake
 
-/--
-A command that reads outputs the build service holds (README, "Outputs the service holds") and starts no build:
-`lake env`, `lake serve`, `lake pack`, `lake upload` and `lake shake`. `Workspace.runHeldReader` runs its fetch.
--/
-public inductive HeldReader
-  | env | serve | pack | upload | shake
-  deriving DecidableEq
-
 /-- Configuration options for a Lake build. -/
 public structure BuildConfig extends LogConfig where
   /-- Whether to use modification times for trace checking. -/
@@ -86,10 +78,11 @@ public structure BuildConfig extends LogConfig where
   -/
   forgetContext : Bool := false
   /--
-  The reader whose fetch this build runs, or `none`. Only `Workspace.runHeldReader` sets it. Such a run starts no
-  build action and runs no producer of a lost held output (`getNoBuild`).
+  Whether this build is the fetch of a reader: a command that reads outputs the build service holds (README, "Outputs
+  the service holds") and starts no build, `lake env`, `lake serve`, `lake pack`, `lake upload` or `lake shake`. Such a
+  run starts no build action and runs no producer of a lost held output (`getNoBuild`). `BuildConfig.asReader` sets it.
   -/
-  heldReader? : Option HeldReader := none
+  heldReader : Bool := false
 
 /--
 Whether the build should show progress information.
@@ -99,6 +92,13 @@ Whether the build should show progress information.
 -/
 public def BuildConfig.showProgress (cfg : BuildConfig) : Bool :=
   (cfg.noBuild ∧ cfg.verbosity == .verbose) ∨ cfg.verbosity != .quiet
+
+/--
+`cfg` for the fetch of a reader (`BuildConfig.heldReader`). Under the user's `--no-build`, the run stays a plain
+`--no-build` run, which refuses the same actions and differs only in its messages and its exit code 3.
+-/
+public def BuildConfig.asReader (cfg : BuildConfig) : BuildConfig :=
+  {cfg with heldReader := !cfg.noBuild}
 
 /--
 Mutable reference of registered build jobs, the most recently registered first.
@@ -428,13 +428,13 @@ public def getTrustHash [Functor m] [MonadBuild m] : m Bool :=
   (·.trustHash) <$> getBuildConfig
 
 /-- Whether the build may start no build action: under the user's `--no-build` (`BuildConfig.noBuild`), or in a
-reader's run (`BuildConfig.heldReader?`). -/
+reader's run (`BuildConfig.heldReader`). -/
 @[inline] public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
-  (fun cfg => cfg.noBuild || cfg.heldReader?.isSome) <$> getBuildConfig
+  (fun cfg => cfg.noBuild || cfg.heldReader) <$> getBuildConfig
 
-@[inline, inherit_doc BuildConfig.heldReader?]
-public def getHeldReader? [Functor m] [MonadBuild m] : m (Option HeldReader) :=
-  (·.heldReader?) <$> getBuildConfig
+@[inline, inherit_doc BuildConfig.heldReader]
+public def getHeldReader [Functor m] [MonadBuild m] : m Bool :=
+  (·.heldReader) <$> getBuildConfig
 
 @[inline, inherit_doc BuildConfig.verbosity]
 public def getVerbosity [Functor m] [MonadBuild m] : m Verbosity :=
