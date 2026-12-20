@@ -1421,6 +1421,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq.go, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree.go,
     `Lean.Environment.importPath, `Lean.Elab.Command.elabShowDeprecatedModules,
     `Lean.formatDeprecatedModuleWarning]),
+  (.recordsK3, "test probes of the imported usage digest tables record all imported data through \
+      EnvironmentHeader.moduleData (noteFoundAll, noteUsageHeaders), of which those tables are a function", [
+    `Lean.ModuleUsage.importedExported?, `Lean.ModuleUsage.importedPrivate?]),
   (.recordsK4, "declaration-keyed OrderedTagAttribute records hits and misses", [
     `Lake.OrderedTagAttribute.hasTag]),
   (.recordsK5, "public per-module reader, even when declaration entries are otherwise digested", [

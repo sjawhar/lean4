@@ -46,7 +46,11 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:752-753"),
   (`Lean.ImportedConsts.containsResolvedNative, "native code of containsResolvedImpl, which records noteResolved, ConstTrie.lean:564-571"),
   (`Lean.ImportedConsts.containsResolved, "is containsResolvedNative or containsResolvedImpl, both recording noteResolved, ConstTrie.lean:577-579"),
-  (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, Environment.lean:1502-1505"),
+  (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, whether the tree has \
+    it or not (Environment.lean:1502-1505): the usage writer looks every found name up in the resolver \
+    (`State.usedNodes`, ModuleUsage.lean:291-292), so a missed name reaches `.resolved` too, and a module that starts or \
+    stops declaring it fails `resolvedUnchanged` (UsageCutoff.lean:2321, 2599-2600). Tests: usageCutoffModules T48 \
+    (missed, then declared) and T48b (declared, then missed); removal control module-declares-unrecorded"),
   (`Lean.ModuleUsage.importedExported?, "records noteUsageHeaders and noteFoundAll through EnvironmentHeader.moduleData, \
     ModuleUsage.lean:954-959"),
   -- builders and transformers: they read nothing out of the seal
@@ -72,10 +76,13 @@ def allowed : List (Name × String) := [
     outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1587, 1637-1638), after \
     it snapshots the recorded reads (ReadSnapshot.take, :1536). Reading such a file back at elaboration is outside the \
     cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
-  (`Lean.ModuleUsage.setLocalDigests, "the usage writer's store of the digests that `writeModule` exports: the frontend \
-    calls it after elaboration, just before `writeModule` (Frontend.lean:480-484), and it only sets the state of the \
-    usage extensions (ModuleUsage.lean:1151-1159), each value a function of the module's own outputs and of digests \
-    its compile read (its docstring, ModuleUsage.lean:1136-1141)")]
+  (`Lean.ModuleUsage.setLocalDigests, "its one read past the seal is each loaded module's kind (`exportedTables`, \
+    ModuleUsage.lean:945-947), and only for a `module` file's compile (:1149). Lake binds those kinds for such a module: \
+    its key records whether its closure holds a `module` file, and the verdict compiles when that changes \
+    (UsageCutoff.lean:2382-2384, 2567); when the closure holds one, each loaded workspace module has a closure row whose \
+    header digest starts with its kind (ModuleUsage.lean:2001-2011, 1858-1860), checked against that module's current \
+    key (UsageCutoff.lean:2046), and a row without data is pinned whole (:2015-2016). A toolchain module is pinned by \
+    the Lean githash. The extensions it sets are private (ModuleUsage.lean:300-301)")]
 
 def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 
