@@ -2983,7 +2983,9 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
 structure RemoteUsageInputs where
   importArts : NameMap ImportArtifacts
   modsys : ModuleUsage.Digest
-  untrusted? : Option Name
+  /-- The closure's untrusted workspace modules (`usekeyBefore`), of which `Module.writeUsekey` keeps those the
+  compile read (`UsageSidecar.untrustedRead?`). -/
+  untrusted : Array Name
 
 inductive RemoteSourceState where
   /-- The prepared request's usage evidence and by-path retry parameters. -/
@@ -3057,7 +3059,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
-    mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
+    mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted (some oleanDigest)
       (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash)) (usageBytes? := some usageBytes)
   mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
@@ -3320,9 +3322,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     Json.mkObj (("inputs", Json.arr inputs) :: ("files", Json.arr files) :: fields)
   let params := mkParams inputsJson files
   if let some source := inline? then
-    let (modsys, untrusted?) ← usekeyBefore serviceArts
+    let (modsys, untrusted) ← usekeyBefore serviceArts
     let srcByPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?}, srcByPath)))
+    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end
