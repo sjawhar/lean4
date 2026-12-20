@@ -231,7 +231,7 @@ def allowed : List (Name × String) := [
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
   (`Lean.addIndirectExtraModUses, "adds the extra module use of each imported module that gave the declaration a \
     non-local attribute and records it for the usage data; those uses, and their module names for the caller's trace, \
-    are the read's only effect (indirectModUseIdxs, ExtraModUses.lean:41-44, 118-139)"),
+    are the read's only effect (indirectModUseIdxs, ExtraModUses.lean:41-44, 118-140)"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1561-1574"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \

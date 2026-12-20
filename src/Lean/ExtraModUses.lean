@@ -118,17 +118,18 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
 /--
 Adds to `env` the extra module use of each imported module that gave `declName` a non-local attribute
 (`indirectModUseIdxs`, which reads unrecorded), and records it for the usage data, as `recordExtraModUseCore` does; it
-returns the new environment and the modules it added, for `recordExtraModUseFromDecl`'s trace. Those uses are the read's
-only effect on the compile. Monomorphic, not inlined and not specialized, so that no other code, the toolchain's or a
-workspace's, gets a copy of this body: `recordExtraModUseFromDecl` is generic, and its callers specialize it, so a copy
-of the unrecorded read in it would sit in the caller's own code, where the interpreter names the reader for the module
-it runs for (LINUX-2693).
+returns the new environment and the modules it added, for `recordExtraModUseFromDecl`'s trace. It records `declName`
+as resolved, a lookup that found no module too: Lake compiles the caller again when an imported module of its closure
+starts to give that name an indirect use. Those uses are the read's only effect on the compile. Monomorphic, not
+inlined and not specialized, so that no other code, the toolchain's or a workspace's, gets a copy of this body:
+`recordExtraModUseFromDecl` is generic, and its callers specialize it, so a copy of the unrecorded read in it would sit
+in the caller's own code, where the interpreter names the reader for the module it runs for (LINUX-2693).
 -/
 @[noinline, nospecialize] public def addIndirectExtraModUses (env : Environment) (declName : Name) :
     IO (Environment × Array Name) := do
   let mut env := env
   let mut added := #[]
-  for modIdx in indirectModUseIdxs env declName do
+  for modIdx in noteResolved declName (indirectModUseIdxs env declName) do
     let entry : ExtraModUse :=
       { module := env.header.modules[modIdx]!.module, isExported := env.isExporting, isMeta := false }
     if !(extraModUses.getState (asyncMode := .local) env).contains entry then
