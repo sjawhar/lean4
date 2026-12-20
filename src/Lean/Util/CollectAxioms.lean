@@ -34,6 +34,11 @@ structure Context where
   env : Environment
   /-- Do not inspect imported declarations other than axioms. -/
   localOnly : Bool := false
+  /--
+  Final results of imported constants from earlier walks over the same imports (`runShared`). They
+  are used only for names that are not local constants.
+  -/
+  shared : NameMap CollectedAxioms := {}
 
 structure State where
   /-- Cache mapping constants to their final dependencies. -/
@@ -57,6 +62,20 @@ abbrev M := ReaderT Context $ StateM State
 def runM (env : Environment) (x : M α) (localOnly := false) : α :=
   x.run { env, localOnly } |>.run' {}
 
+/--
+Final results of imported constants, for one import set (identified by its imported-constants view)
+and one `localOnly` value. `recorded` says whether usage reads were recorded while these results
+were walked; usage recording is never switched off.
+-/
+structure SharedResults where
+  consts : ImportedConsts ConstantInfo
+  localOnly : Bool
+  recorded : Bool
+  results : NameMap CollectedAxioms
+
+/-- Results shared by the walks of this process, newest import set first. -/
+builtin_initialize sharedResultsRef : IO.Ref (List SharedResults) ← IO.mkRef []
+
 def insertArray (s : NameSet) (axs : Array Name) : NameSet :=
   axs.foldl (init := s) fun acc ax => acc.insert ax
 
@@ -70,7 +89,7 @@ components algorithm: all constants of a cycle depend on the same axioms, which 
 cached once the walk returns to the first constant of the cycle.
 -/
 partial def collect (c : Name) : M Unit := do
-  let { env, localOnly } ← read
+  let { env, localOnly, shared } ← read
   let s ← get
   if let some r := s.seen.find? c then
     modify fun s => { s with
@@ -83,6 +102,14 @@ partial def collect (c : Name) : M Unit := do
     -- cycle's first constant through the walk in progress.
     modify fun s => { s with lowlink := min s.lowlink i }
     return
+  if !env.checked.get.constants.map₂.contains c then
+    if let some r := shared.find? c then
+      modify fun s => { s with
+        seen       := s.seen.insert c r
+        axioms     := insertArray s.axioms r.axioms
+        unresolved := insertArray s.unresolved r.unresolved
+      }
+      return
   -- Recurse: temporarily clear the accumulators to isolate this constant's contribution.
   let savedAxioms := s.axioms
   let savedUnresolved := s.unresolved
@@ -142,6 +169,40 @@ def collectAndGet (c : Name) : M CollectedAxioms := do
   let some r := (← get).seen.find? c | panic! s!"collectAndGet: '{c}' not in seen after collect"
   return r
 
+@[noinline] unsafe def runSharedUnsafe (env : Environment) (x : M α) (localOnly := false) : α :=
+  unsafeBaseIO do
+    -- Which earlier call walked an imported constant must not change this thread's heartbeats.
+    let heartbeats ← IO.getNumHeartbeats
+    let kenv := env.checked.get
+    let consts := kenv.constants.map₁
+    let recorded := usageReadsEnabled () || (← usageRecordingEnabled)
+    let usable := !env.header.moduleNames.isEmpty
+    let sameKey (e : SharedResults) :=
+      ptrEq e.consts consts && e.localOnly == localOnly && e.recorded == recorded
+    let shared := if usable then
+        ((← sharedResultsRef.get).find? sameKey).map (·.results) |>.getD {}
+      else {}
+    let (a, s) := (x.run { env, localOnly, shared }).run {}
+    if usable then
+      -- A name that is a local constant now can be rolled back and declared again differently.
+      let fresh := s.seen.foldl (init := shared) fun m n r =>
+        if kenv.constants.map₂.contains n then m else m.insert n r
+      sharedResultsRef.modify fun es =>
+        let old := (es.find? sameKey).map (·.results) |>.getD {}
+        let results := fresh.foldl (init := old) fun m n r => m.insert n r
+        { consts, localOnly, recorded, results } :: (es.filter (!sameKey ·)).take 3
+    IO.setNumHeartbeats heartbeats
+    return a
+
+/--
+`runM`, reusing and extending the final results of imported constants that earlier walks over the
+same imported-constants view, `localOnly` value and usage-recording state computed. Local constants
+are always walked again, as commands can roll them back and declare them anew.
+-/
+@[implemented_by runSharedUnsafe]
+def runShared (env : Environment) (x : M α) (localOnly := false) : α :=
+  runM env x localOnly
+
 end CollectAxioms
 
 /--
@@ -154,20 +215,21 @@ walking the potentially large dependency closure in imported modules.
 public def collectAxiomsCore [Monad m] [MonadEnv m] (constName : Name) (localOnly := false) :
     m CollectedAxioms := do
   let env := (← getEnv).setExporting false
-  return CollectAxioms.runM env (localOnly := localOnly) do
+  return CollectAxioms.runShared env (localOnly := localOnly) do
     CollectAxioms.collectAndGet constName
 
 /--
 Collects the axioms and unresolved dependencies of each constant in `constNames`, in input order.
 
 Shares one dependency-walk state, including its cache of completed dependencies, across all input
-constants. Each result equals `collectAxiomsCore` on that constant with the same `localOnly` value;
+constants, and reuses imported results as `collectAxiomsCore` does. Each result equals
+`collectAxiomsCore` on that constant with the same `localOnly` value;
 in particular, unresolved dependencies are retained separately for each constant.
 -/
 public def collectAxiomsManyCore [Monad m] [MonadEnv m] (constNames : Array Name)
     (localOnly := false) : m (Array (Name × CollectedAxioms)) := do
   let env := (← getEnv).setExporting false
-  return CollectAxioms.runM env (localOnly := localOnly) do
+  return CollectAxioms.runShared env (localOnly := localOnly) do
     constNames.mapM fun c => return (c, ← CollectAxioms.collectAndGet c)
 
 namespace CollectAxioms
@@ -304,7 +366,8 @@ public def collectAxioms [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m] [M
 Collects all axioms transitively used by each constant in `constNames`, in input order.
 
 Shares one dependency-walk state, including its cache of completed dependencies, across all input
-constants. Each result equals `collectAxioms` on that constant with the same `onUnresolved` value.
+constants, and reuses imported results as `collectAxiomsCore` does. Each result equals
+`collectAxioms` on that constant with the same `onUnresolved` value.
 An unresolved dependency raises the same error by default, for the first affected input constant.
 The `.ignore` and `.interactive` policies behave as in `collectAxioms`.
 -/
@@ -312,7 +375,7 @@ public def collectAxiomsMany [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m
     (constNames : Array Name) (onUnresolved : CollectAxioms.OnUnresolved := .error) :
     m (Array (Name × Array Name)) := do
   let env := (← getEnv).setExporting false
-  let results := CollectAxioms.runM env do
+  let results := CollectAxioms.runShared env do
     constNames.mapM CollectAxioms.collectAndGet
   let mut out := Array.mkEmpty constNames.size
   for c in constNames, result in results do
