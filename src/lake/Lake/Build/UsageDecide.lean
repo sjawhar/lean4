@@ -639,22 +639,100 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     resolved := scalar "resolved" f.resolved
     kernelDisjoint := fun changed => scalar "kernelDisjoint" (f.kernelDisjoint changed) }
 
+/-- The answers a decision's facts gave, each fact by its arguments (`Facts.memoize`), for the replay of the decision
+through `decidePure` (`Module.usageDecision`). -/
+structure FactMemo where
+  binding? : Option (Except UsageDecide.Refusal Unit) := none
+  modsys? : Option (Except UsageDecide.Refusal Unit) := none
+  closureChangedFast? : Option Bool := none
+  recordedClosure? : Option ModuleUsage.Digest := none
+  usage? : Option (Except UsageDecide.Refusal UsageSidecar) := none
+  views : NameMap (Option UsageImport) := {}
+  kinds : NameMap UsageDecide.ModuleKind := {}
+  extraRecorded : NameMap (Option ModuleUsage.Digest) := {}
+  extraOleans : NameMap Bool := {}
+  importOrder? : Option (Array Name) := none
+  resolved? : Option (Option ModuleUsage.ResolvedTable) := none
+  /-- Each `kernelDisjoint` question, by the names of the modules it was asked for, with its answer. -/
+  kernelDisjoint : Array (Array Name × Bool) := #[]
+
+/-- `f` with each answer noted in `memo` (`FactMemo`), unchanged. -/
+def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMemo) : UsageDecide.Facts JobM :=
+  let noting {α : Type} (x : JobM α) (set : FactMemo → α → FactMemo) : JobM α := do
+    let r ← x
+    memo.modify (set · r)
+    return r
+  { f with
+    binding := noting f.binding fun m r => {m with binding? := some r}
+    modsys := noting f.modsys fun m r => {m with modsys? := some r}
+    closureChangedFast := noting f.closureChangedFast fun m r => {m with closureChangedFast? := some r}
+    recordedClosure := noting f.recordedClosure fun m r => {m with recordedClosure? := some r}
+    usage := noting f.usage fun m r => {m with usage? := some r}
+    view := fun mm => noting (f.view mm) fun m r => {m with views := m.views.insert mm r}
+    kind := fun mm => noting (f.kind mm) fun m r => {m with kinds := m.kinds.insert mm r}
+    extraRecorded := fun mm => noting (f.extraRecorded mm) fun m r =>
+      {m with extraRecorded := m.extraRecorded.insert mm r}
+    extraOlean := fun mm => noting (f.extraOlean mm) fun m r => {m with extraOleans := m.extraOleans.insert mm r}
+    importOrder := noting f.importOrder fun m r => {m with importOrder? := some r}
+    resolved := noting f.resolved fun m r => {m with resolved? := some r}
+    kernelDisjoint := fun changed => noting (f.kernelDisjoint changed) fun m r =>
+      {m with kernelDisjoint := m.kernelDisjoint.push (changed.map (·.1), r)} }
+
+/-- `Facts Id` that answer every question as `memo` noted it, with the fields of `f` that are not questions: the
+decision of `f`'s module through `decidePure`, from the same answers, held at once. A question the noted decision did
+not ask gets an answer that refuses (rule `replay-unread`) or differs, so that a replay that asks it decides otherwise.
+With `dropViews`, every view answers no record: the control that shows a disagreement is seen. -/
+def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (dropViews : Bool) : UsageDecide.Facts Id :=
+  let unread (fact : String) : UsageDecide.Refusal :=
+    ({rule := "replay-unread", check? := fact}, s!"the decision did not read its fact {fact}")
+  { module := f.module, eligible := f.eligible, sealBreach? := f.sealBreach?, closure := f.closure
+    directModules := f.directModules
+    binding := pure (memo.binding?.getD (.error (unread "binding")))
+    modsys := pure (memo.modsys?.getD (.error (unread "modsys")))
+    closureChangedFast := pure (memo.closureChangedFast?.getD true)
+    recordedClosure := pure (memo.recordedClosure?.getD default)
+    usage := pure (memo.usage?.getD (.error (unread "usage")))
+    view := fun mm => pure (if dropViews then none else (memo.views.find? mm).getD none)
+    kind := fun mm => pure ((memo.kinds.find? mm).getD .unknown)
+    extraRecorded := fun mm => pure ((memo.extraRecorded.find? mm).getD none)
+    extraOlean := fun mm => pure ((memo.extraOleans.find? mm).getD false)
+    prefetch := fun _ => pure ()
+    importOrder := pure (memo.importOrder?.getD #[])
+    resolved := pure (memo.resolved?.getD none)
+    kernelDisjoint := fun changed =>
+      pure (((memo.kernelDisjoint.find? (·.1 == changed.map (·.1))).map (·.2)).getD false) }
+
+/-- Whether a build replays each usage decision through `decidePure` (`LAKE_USAGE_DECIDE_REPLAY`, for tests): `none`
+if not; `some dropViews` if so, where the value `drop-views` sets `dropViews` (`FactMemo.facts`). -/
+def decideReplay? : BaseIO (Option Bool) := do
+  match ← IO.getEnv "LAKE_USAGE_DECIDE_REPLAY" with
+  | none | some "" => return none
+  | some v => return some (v == "drop-views")
+
 /--
 Decides a stale module from its usage records (`UsageDecide.decide` over `Module.usageFacts`). The records are
 `files`: by default the module's own, in its build directory; the usage index's lookup
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in `hashes`,
 the module's decision (`ContentHashes`). With `reads?`, notes what the decision read (`UsageDecide.FactReads`) and the
-fact whose read threw, if one did (`Facts.noteThrows`). Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
+fact whose read threw, if one did (`Facts.noteThrows`). With `replay? := some dropViews`, also returns the decision of
+`decidePure` from the answers the decision's facts gave (`FactMemo.facts`). Counted in
+`BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
-    (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none) :
-    JobM UsageDecide.Decision := countedInFlight do
+    (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none)
+    (replay? : Option Bool := none) :
+    JobM (UsageDecide.Decision × Option UsageDecide.Decision) := countedInFlight do
   let facts ← mod.usageFacts presetup importArts hashes files
-  let some (reads, failed) := reads? | UsageDecide.decide facts
-  let note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit := fun g => reads.modify g
-  UsageDecide.decide ((facts.noteThrows note failed).recording note)
+  let memo ← IO.mkRef ({} : FactMemo)
+  let asked := if replay?.isSome then facts.memoize memo else facts
+  let decision ← match reads? with
+    | none => UsageDecide.decide asked
+    | some (reads, failed) =>
+      let note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit := fun g => reads.modify g
+      UsageDecide.decide ((asked.noteThrows note failed).recording note)
+  let replayed? ← replay?.mapM fun dropViews => return UsageDecide.decidePure ((← memo.get).facts facts dropViews)
+  return (decision, replayed?)
 
 /--
 A usage-cutoff decision record (`LAKE_USAGE_DECISIONS`), one JSON object per line: its format version
@@ -729,7 +807,9 @@ attempt: its candidate (`entry?`: the module's own outputs, or the usage index e
 of a refusal, and the facts it read (`UsageDecide.FactReads`). A decision whose read throws is written too, as a
 compile at a `read-error` site that names the fact whose read threw (`Facts.noteThrows`; none if the read was not one of
 the facts) and the module it was read for, with that fact `error`; the exception then goes on as before (the usage
-index's lookup compiles, and the module's own decision fails the job). -/
+index's lookup compiles, and the module's own decision fails the job). With `LAKE_USAGE_DECIDE_REPLAY`
+(`decideReplay?`), logs whether `decidePure`, from the same answers, decides the same (`usage decide replay: M: same`),
+or logs an error with both decisions. -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (entry? : Option String := none) : JobM UsageVerdict := do
@@ -739,9 +819,11 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   let attempt (cls : String) (site reason : Json) : JobM Unit := do
     mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
       ("site", site), ("reason", reason), ("facts", (← reads.get).toJson)]
-  let decision ← id do
+  let replay? ← decideReplay?
+  let (decision, replayed?) ← id do
     try
       mod.usageDecision presetup importArts hashes files (reads? := if recording then some (reads, failed) else none)
+        (replay? := replay?)
     catch e =>
       if recording then
         let failed? ← failed.get
@@ -756,6 +838,12 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     match decision with
     | .keep => attempt "keep" .null .null
     | .compile site reason => attempt "compile" (toJson site) (toJson reason)
+  if let some again := replayed? then
+    let text : UsageDecide.Decision → String
+      | .keep => "keep"
+      | .compile site reason => s!"compile at {site.rule}: {reason}"
+    if again == decision then logInfo s!"usage decide replay: {mod.name}: same"
+    else logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}"
   let verdict := match decision with
     | .keep => UsageVerdict.upToDate
     | .compile _ reason => .compile reason
