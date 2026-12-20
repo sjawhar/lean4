@@ -491,7 +491,6 @@ def mkBuildContext
   usageViews := ← Shards.new 1024 {}
   usageFacts := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
-  sealMemo := ← IO.mkRef ({}, {})
   decisionSink? := ← mkDecisionSink?
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)

@@ -4,7 +4,7 @@ import Std
 
 /-!
 Census of the seal (LINUX-2693). Lake never keeps a module whose import closure reaches a module of
-`Lean.sealedDataModules` through `import all` (`Lake.Module.sealBreach?`). Five checks over **every module the toolchain
+`Lean.sealedDataModules` through `import all` (`Lake.UsageDecide.sealBreach?`). Five checks over **every module the toolchain
 ships** keep that sound. The modules are the `.olean` files of the toolchain's `lib/lean`, not a list of prefixes: each
 top-level module (a root: `Init`, `Std`, `Lean`, `Lake`, `LakeMain`, `LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`, and
 any other) is imported in a `lean` process of its own, then any module no root reaches. The census fails loudly when it

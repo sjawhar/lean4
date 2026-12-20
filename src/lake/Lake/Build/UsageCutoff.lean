@@ -782,13 +782,29 @@ public structure ArtsFact where
   observed : ModuleUsage.ObservedAt
   deriving TypeName
 
+/-- One import of a module's header, in header order, as the usage cutoff's seal walk reads it
+(`UsageDecide.sealBreach?`). -/
+public structure UsageDecide.Edge where
+  module : Name
+  /-- `import all`: the seal walk follows these edges. A caller that does not know an edge's flag gives `true`. -/
+  importAll : Bool
+  /-- A module the build compiles (Lake: `findModule?`). -/
+  workspace : Bool
+  deriving Inhabited, BEq, Repr
+
+/-- The edge of a header import as Lake reads it. -/
+public def UsageDecide.Edge.ofModuleImport (i : ModuleImport) : UsageDecide.Edge :=
+  {module := i.module, importAll := i.importAll, workspace := i.module?.isSome}
+
 /-- What a module's import data gives its importers, constant for the build (`BuildContext.usageFacts`): its
 artifacts at the private level (`ModuleMetaExportInfo.allArts`), its imports that are workspace modules, the names of
-the others, and whether its name is a workspace module (`findModule?`). -/
+the others, its header's imports as edges (`UsageDecide.Edge`), and whether its name is a workspace module
+(`findModule?`). -/
 public structure ModuleCell where
   allArts : ImportArtifacts
   children : Array Module
   outside : Array Name
+  edges : Array UsageDecide.Edge
   findable : Bool
   deriving TypeName
 

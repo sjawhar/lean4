@@ -28,9 +28,9 @@ def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageS
 /-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
 def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=
   let f : Facts Id := {
-    module := `Fix.R, eligible := .ok (), sealBreach? := none
+    module := `Fix.R, eligible := .ok ()
     closure := #[{name := `Fix.A, isModuleFile := false, workspace := true}]
-    directModules := #[`Fix.A]
+    directImports := #[{module := `Fix.A, importAll := false, workspace := true}]
     binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
     usage := .ok (usageOf used)
     view := fun m => if m == `Fix.A then some impA else none

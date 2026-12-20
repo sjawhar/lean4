@@ -283,7 +283,7 @@ that unrecorded reader). Then every toolchain module whose header `import all`s 
 private access along a chain of `import all` edges (`importModulesCore`, Environment.lean): `import all Lean.Attributes`
 reaches `Lean.Environment`'s private part, and through it `Lean.ConstTrie`'s. A workspace module that reaches a listed
 module through `import all` (directly, or through workspace modules that `import all` one another) is unsealed, and
-Lake never keeps a module whose import closure holds one (`Lake.Module.sealBreach?`).
+Lake never keeps a module whose import closure holds one (`Lake.UsageDecide.sealBreach?`).
 
 The census (`tests/elab/sealedDataCensus.lean`, over every module the toolchain ships) checks that every private
 declaration that unseals lies in a listed module, that every public declaration that calls one is an allowed reader,

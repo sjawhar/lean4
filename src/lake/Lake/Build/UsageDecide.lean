@@ -96,6 +96,8 @@ public structure ClosureModule where
   isModuleFile : Bool
   /-- A module the build compiles (Lake: `findModule?`). -/
   workspace : Bool
+  /-- For a workspace module, its header's imports, in header order (`sealBreach?` walks them); none for another. -/
+  imports : Array Edge := #[]
   deriving Inhabited, Repr
 
 /-- A refusal of one of the caller's own checks, with its site and reason. -/
@@ -107,13 +109,11 @@ public structure Facts (m : Type → Type) where
   module : Name
   /-- Whether the module may be kept at all (`usageEligible`). -/
   eligible : Except Refusal Unit
-  /-- A module of the closure that reaches a sealed toolchain module through `import all`, and that module
-  (`Module.sealBreach?`). -/
-  sealBreach? : Option (Name × Name)
-  /-- The modules of the import closure, sorted by `Name.quickLt`, each once. -/
+  /-- The decided module's header imports, in header order. -/
+  directImports : Array Edge
+  /-- The modules of the import closure, sorted by `Name.quickLt`, each once, each workspace module with its header's
+  imports (`ClosureModule.imports`). -/
   closure : Array ClosureModule
-  /-- The direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
-  directModules : Array Name
   /-- The caller's check that the last compile's records are this module's, under this build's inputs, and bind the
   outputs a keep would take. -/
   binding : m (Except Refusal Unit)
@@ -153,6 +153,46 @@ public structure Facts (m : Type → Type) where
   transitively, as a non-module file imports every module its imports reach; `none` if one cannot be found or read
   (Lake: also if Lake's Lean is not the toolchain's; `Lake.toolchainKernel`). -/
   toolchainKernel : m (Option (Array (Name × Array UInt64)))
+
+/-- The decided module's direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
+public def Facts.directModules (f : Facts m) : Array Name :=
+  f.directImports.filter (·.workspace) |>.map (·.module) |>.qsort Name.quickLt |>.eraseReps
+
+/--
+The first module, of the decided module (its header, `Facts.directImports`) and then the workspace modules of its
+closure in order (`ClosureModule.imports`), that reaches a sealed toolchain module (`Lean.sealedDataModules`) through
+`import all` alone, with that sealed module: its header `import all`s one, or `import all`s a workspace module that
+reaches one. Such a module's private part can read imported data past the seal without a record, and so can the code
+it exposes to its importers; so can code of any module of the closure, which runs inlined in the decided module's
+compile however that module reaches it. The walk reads only the edges the caller gives: a caller that does not know
+an edge's `import all` flag gives `true`. A walk deeper than the closure (an import cycle, which Lean refuses) counts as
+reaching the module it stopped at, so it fails closed.
+-/
+public def sealBreach? (f : Facts m) : Option (Name × Name) := Id.run do
+  let headers : NameMap (Array Edge) :=
+    f.closure.foldl (init := ({} : NameMap (Array Edge)).insert f.module f.directImports) fun hs cm =>
+      if cm.workspace then hs.insert cm.name cm.imports else hs
+  -- the sealed module that `x` reaches through `import all` alone, memoized in `memo`; `fuel` bounds the depth
+  let rec unsealedBy (fuel : Nat) (memo : NameMap (Option Name)) (x : Name) : Option Name × NameMap (Option Name) :=
+    match fuel with
+    | 0 => (some x, memo)
+    | fuel + 1 =>
+      match memo.find? x with
+      | some r => (r, memo)
+      | none =>
+        let (r, memo) := ((headers.find? x).getD #[]).foldl (init := (none, memo)) fun (r, memo) e =>
+          if r.isSome || !e.importAll then (r, memo)
+          else if Lean.sealedDataModules.contains e.module then (some e.module, memo)
+          else if e.workspace then unsealedBy fuel memo e.module
+          else (none, memo)
+        (r, memo.insert x r)
+  let fuel := f.closure.size + 2
+  let mut memo : NameMap (Option Name) := {}
+  for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
+    let (r, memo') := unsealedBy fuel memo x
+    memo := memo'
+    if let some s := r then return some (x, s)
+  return none
 
 /-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
 public def usageEligible (module : Name) (isModule shouldPrecompile : Bool) : Except Refusal Unit :=
@@ -358,7 +398,8 @@ def rowView (f : Facts m) (mm : Name) (what : String) : m (Except Decision (Opti
 Decides a stale module from its facts: `keep` if nothing the module used changed meaning since Lean wrote its `.usage`,
 and `compile` with the site and reason of the first refusal otherwise. The checks, in order:
 
-- the module is eligible (`Facts.eligible`), and no module of its closure reaches a sealed module through `import all`;
+- the module is eligible (`Facts.eligible`), and no module of its closure reaches a sealed module through `import all`
+  (`sealBreach?`, over the edges the caller gives);
 - the caller's `binding` and `modsys` checks;
 - its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`);
 - its `.usage` (the caller's `usage`) is complete (`noskip`), its compile named no reader past the seal, and it covers
@@ -378,7 +419,7 @@ record (`rowView`).
 -/
 public def decide (f : Facts m) : m Decision := do
   if let .error (site, why) := f.eligible then return .compile site why
-  if let some (mm, s) := f.sealBreach? then
+  if let some (mm, s) := sealBreach? f then
     return .compile {rule := "seal-breach", module? := mm} <|
       s!"{mm}, of its closure, can read imported data past the seal ({mm} reaches {s} through `import all`)"
   if let .error (site, why) ← f.binding then return .compile site why
@@ -627,11 +668,18 @@ def usageRefusal (mod : Name) : UsageDecide.Refusal :=
   ({rule := "usage-record", check? := "usage", module? := mod, artifact? := ".usage"},
     "its usage record is missing or is not the one its key was written from")
 
+/-- The header edges of `m`, a workspace module of a closure (`UsageDecide.ClosureModule.imports`): those of its cell
+(`ModuleCell.edges`) if the build has one in `facts`, else those of its header (`Module.input`, from `store`). -/
+def closureEdges (facts : UsageFacts) (store : BuildStore) (m : Name) : JobM (Array UsageDecide.Edge) := do
+  if let some c := facts.cell? m then return c.edges
+  let some mod ← findModule? m | return #[]
+  return (← (← fetchFrom store mod.input).await).imports.map .ofModuleImport
+
 /--
 Lake's facts for a decision of `mod` (`UsageDecide.Facts`), read from `files` in `hashes`, the module's decision
 (`ContentHashes`): its `.usekey` (read by `binding`, which later facts take), its `.usage` (as the key names it), the
 closure's records bound to their current outputs (`importUsage?`), and the build's view of which names are workspace
-modules (the closure's cells, else `findModule?`).
+modules and of their headers (the closure's cells, else `findModule?` and `Module.input`).
 -/
 def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (hashes : ContentHashes) (files : UsageFiles) : JobM (UsageDecide.Facts JobM) := do
@@ -645,15 +693,17 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     return usage
   let ws ← getWorkspace
   let snap ← usageFactsSnapshot
+  let store ← getBuildStoreSnapshot
   let mut closure := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
-    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace := ← closureFindable snap m }
+    let workspace ← closureFindable snap m
+    let imports ← if workspace then closureEdges snap store m else pure #[]
+    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace, imports }
   return {
     module := mod.name
     eligible := mod.usageEligible presetup
-    sealBreach? := presetup.sealBreach?
+    directImports := presetup.directImports.map .ofModuleImport
     closure
-    directModules := directModules presetup
     binding := do
       let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
         | return .error (bindingRefusal mod.name ".usekey" "it has no usage key")
@@ -698,6 +748,17 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     toolchainKernel := toolchainKernel presetup hashes importArts
   }
 
+/-- How the eager run reads (`Module.eagerFacts`, `LAKE_USAGE_DECIDE_EAGER`). -/
+inductive EagerMode where
+  /-- As the files and headers say (any value of the variable but the controls'). -/
+  | plain
+  /-- The control `perturb`: the binding hashes the `.olean`'s bytes with the last byte changed. -/
+  | perturb
+  /-- The control `drop-import-all`: every edge's `import all` flag is dropped, the shape of
+  `parity.py --drop-import-all`; a module that reaches a sealed module through `import all` then refuses elsewhere. -/
+  | dropImportAll
+  deriving BEq
+
 /--
 `Facts Id` for a decision of `mod` read eagerly from `files` and the closure's files (`importArts`), as the merge-queue
 gate reads its facts: every fact `decide` can ask, read before it decides, from the files' bytes, with no record or
@@ -706,17 +767,17 @@ bytes (`ModuleUsage.fileDigest`); each closure module's record is read from its 
 bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and `.olean`s read, for every module the
 `.usage` names; a module-system file's kernel constants are read from its `.olean` parts. The toolchain modules'
 kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
-order from the build's module graph. The shortcut `closureChangedFast` is not taken. A fact that cannot be read answers
-a refusal (`eager-unread`). With `perturb`, the binding hashes the `.olean`'s bytes with the last byte changed: the
-control of the eager run (`LAKE_USAGE_DECIDE_EAGER=perturb`), whose decision must differ from the lazy one's.
+order from the build's module graph; the edges come from each module's header (`Module.input`). The shortcut
+`closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The two controls of
+the eager run (`EagerMode`) damage one input, and the decision must then differ from the lazy one's.
 -/
 def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
-    (files : UsageFiles) (perturb : Bool) : JobM (UsageDecide.Facts Id) := do
+    (files : UsageFiles) (mode : EagerMode) : JobM (UsageDecide.Facts Id) := do
   let ws ← getWorkspace
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "eager-unread", check? := fact, module? := mod.name}, s!"the eager read of its fact {fact} failed")
   let key? ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
-  let oleanDigest ← if perturb then do
+  let oleanDigest ← if mode == .perturb then do
       let bytes ← IO.FS.readBinFile files.olean
       let last := bytes.size - 1
       let bytes := if bytes.size > 0 then bytes.set! last (bytes.get! last ^^^ 1) else bytes.push 1
@@ -746,10 +807,18 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       let r ← readOwnUsage files.usage (expected? := key.usage)
       pure (r.map (·.1))
     | none => pure none
+  -- the edges of each header, with every `import all` flag dropped for the control `dropImportAll`
+  let edge (i : ModuleImport) : UsageDecide.Edge :=
+    let e := UsageDecide.Edge.ofModuleImport i
+    if mode == .dropImportAll then {e with importAll := false} else e
+  let store ← getBuildStoreSnapshot
   let mut closure := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
-    let workspace := (← findModule? m).isSome
-    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace }
+    let mod? ← findModule? m
+    let imports ← match mod? with
+      | some mod => do pure ((← (← fetchFrom store mod.input).await).imports.map edge)
+      | none => pure #[]
+    closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace := mod?.isSome, imports }
   -- each closure module's record, bound to its `.olean`'s bytes
   let mut views : NameMap UsageImport := {}
   for (m, arts) in importArts do
@@ -796,8 +865,8 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     return (← readKernelProvides (readModuleDataParts (arts.oleanParts false))).map (·.1)
   let reached ← toolchainKernel presetup (← ContentHashes.new) importArts
   return {
-    module := mod.name, eligible := mod.usageEligible presetup, sealBreach? := presetup.sealBreach?, closure
-    directModules := directModules presetup
+    module := mod.name, eligible := mod.usageEligible presetup, closure
+    directImports := presetup.directImports.map edge
     binding := pure binding
     modsys := pure modsys
     closureChangedFast := pure false
@@ -818,12 +887,13 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   }
 
 /-- Whether a build compares each usage decision with `decidePure` on facts read eagerly from the same files
-(`LAKE_USAGE_DECIDE_EAGER`, for tests): `none` if not; `some perturb` if so, where the value `perturb` sets `perturb`
-(`Module.eagerFacts`). -/
-def decideEager? : BaseIO (Option Bool) := do
+(`LAKE_USAGE_DECIDE_EAGER`, for tests), and how (`EagerMode`): `none` if the variable is unset or empty. -/
+def decideEager? : BaseIO (Option EagerMode) := do
   match ← IO.getEnv "LAKE_USAGE_DECIDE_EAGER" with
   | none | some "" => return none
-  | some v => return some (v == "perturb")
+  | some "perturb" => return some .perturb
+  | some "drop-import-all" => return some .dropImportAll
+  | some _ => return some .plain
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
 `extraRecorded` and `prefetch`), and the module it was read for, if any. -/
@@ -906,8 +976,8 @@ With `dropViews`, every view answers no record: the control that shows a disagre
 def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (dropViews : Bool) : UsageDecide.Facts Id :=
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "replay-unread", check? := fact}, s!"the decision did not read its fact {fact}")
-  { module := f.module, eligible := f.eligible, sealBreach? := f.sealBreach?, closure := f.closure
-    directModules := f.directModules
+  { module := f.module, eligible := f.eligible, closure := f.closure
+    directImports := f.directImports
     binding := pure (memo.binding?.getD (.error (unread "binding")))
     modsys := pure (memo.modsys?.getD (.error (unread "modsys")))
     closureChangedFast := pure (memo.closureChangedFast?.getD true)
@@ -1066,9 +1136,9 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   if let some again := replayed? then
     if again == decision then logInfo s!"usage decide replay: {mod.name}: same"
     else logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}"
-  if let some perturb ← decideEager? then
+  if let some mode ← decideEager? then
     let eager? ← id do
-      try some <$> mod.eagerFacts presetup importArts files perturb
+      try some <$> mod.eagerFacts presetup importArts files mode
       catch _ => pure none
     match eager? with
     | some eager =>
