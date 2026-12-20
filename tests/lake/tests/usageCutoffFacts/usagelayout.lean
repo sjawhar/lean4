@@ -18,7 +18,8 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
-    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders
+    a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
+    a.sealedReads == b.sealedReads
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -140,6 +141,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"readStates\":") own pair
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
+  out := arrayJsonInto (out ++ ",\"sealedReads\":") indirect nameJsonInto
   out := arrayJsonInto (out ++ ",\"specKeys\":") sk fun acc (n, d) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
