@@ -21,20 +21,33 @@
 #   initprint       NO GAP  control: M's `initialize` blocks print at N's import; the edit adds one
 #   initchange      NO GAP  control: M's `initialize` prints the value of `T.msg`; the edit changes the value
 #   stateread       NO GAP  control: E's simple extension prints nothing; N logs its state
-: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread}"
+#   precompiled     NO GAP  dbgtrace's extension in a precompiled workspace library (TK, `precompileModules`), whose
+#                           initializers run when Lake hands the library to `lean` (`--load-dynlib` runs them at the
+#                           import, `--plugin` while options load): its registration is the workspace's all the same
+#   precompiledctl  NO GAP  control: the generic extension of genericprint in the precompiled library
+: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread precompiled precompiledctl}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() { echo "NO GAP"; }
 
 extract() {
   case "$1" in
-    dbgtrace) grep -oE 'EXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
+    dbgtrace|precompiled) grep -oE 'EXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
     panic) if grep -q 'PANIC-SEEN'; then echo panicked; else echo quiet; fi ;;
     finalizeimport) grep -oE 'FIN-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
     startsprint|stopsprint) if grep -q 'CB-SAYS loud'; then echo loud; else echo quiet; fi ;;
-    genericprint) grep -oE 'GEXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
+    genericprint|precompiledctl) grep -oE 'GEXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
     initprint|initchange) grep -oE 'INIT-SAYS [a-z0-9]+' | sort -u ;;
     stateread) grep -oE 'STATE .*' | tail -n 1 ;;
+  esac
+}
+
+# A precompiled case runs as it should only when Lake built TK's native library for its importers' `lean` (a shared
+# library in the package's build directory; Lake builds one for a module only to hand it to an importer's compile)
+precondition() {
+  case "$1" in
+    precompiled*) find "${2%.out}/.lake/build" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | grep -q . ;;
+    *) true ;;
   esac
 }
 
@@ -42,6 +55,14 @@ mk() {
   pkg "$1"
   printf 'import T.M\ntheorem T.n1 : True := trivial\n' > "$1/T/N.lean"
   case "$2" in
+    precompiled|precompiledctl)
+      # the extension's module E moves to the precompiled library TK
+      mk "$1" "$([ "$2" = precompiled ] && echo dbgtrace || echo genericprint)" 0
+      mkdir -p "$1/TK"
+      sed 's/^initialize T\./initialize TK./' "$1/T/E.lean" > "$1/TK/E.lean"; rm "$1/T/E.lean"
+      sed -e 's/^import T\.E$/import TK.E/' -e 's/(T\.\(g\?\)ext\.addEntry/(TK.\1ext.addEntry/' "$1/T/M.lean" > "$1/T/M.lean.tmp"
+      mv "$1/T/M.lean.tmp" "$1/T/M.lean"
+      printf '\n[[lean_lib]]\nname = "TK"\nroots = ["TK.E"]\nprecompileModules = true\n' >> "$1/lakefile.toml" ;;
     dbgtrace)
       cat > "$1/T/E.lean" <<'EOF'
 import Lean
@@ -163,6 +184,8 @@ edit() {
     panic) printf 'run_cmd Lean.modifyEnv (T.sext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
     finalizeimport) printf 'run_cmd Lean.modifyEnv (T.fext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
     genericprint) printf 'run_cmd Lean.modifyEnv (T.gext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    precompiled) printf 'run_cmd Lean.modifyEnv (TK.ext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    precompiledctl) printf 'run_cmd Lean.modifyEnv (TK.gext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
     initprint) printf 'initialize IO.eprintln "INIT-SAYS m2"\n' >> "$1/T/M.lean" ;;
     initchange) sed -i 's/String := "a"/String := "b"/' "$1/T/M.lean" ;;
     stateread) printf 'run_cmd Lean.modifyEnv (T.rext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
