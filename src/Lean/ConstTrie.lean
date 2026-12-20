@@ -13,6 +13,7 @@ import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 import Init.Data.Array.QSort
 import Init.While
+import Init.Data.String.Iterate  -- for `String.foldl` (`nameOfDotted`)
 
 namespace Lean
 
@@ -253,7 +254,9 @@ public def SealedData (α : Type) : Type := (SealedDataImpl α).type
 
 public instance : Nonempty (SealedData α) := (SealedDataImpl α).property
 
-@[inline] unsafe def SealedData.mkUnsafe (a : α) : SealedData α := unsafeCast a
+/-- The cast that seals. Not inlined, so that the emitted IR of every other declaration names it (the census's
+condition that no IR outside the primitives casts to or from the representation, `tests/elab/sealedDataCensus.lean`). -/
+@[noinline] unsafe def SealedData.mkUnsafe (a : α) : SealedData α := unsafeCast a
 
 /-- Seals `a`. -/
 @[implemented_by SealedData.mkUnsafe]
@@ -261,7 +264,9 @@ public opaque SealedData.mk (a : α) : SealedData α
 
 public instance [Inhabited α] : Inhabited (SealedData α) := ⟨.mk default⟩
 
-@[inline] unsafe def SealedData.getUnsafe [Inhabited α] (s : SealedData α) : α := unsafeCast s
+/-- The cast that unseals: the raw unsealing primitive. Not inlined, so that every reader's emitted IR names it, which is
+how the census finds the readers (`tests/elab/sealedDataCensus.lean`). -/
+@[noinline] unsafe def SealedData.getUnsafe [Inhabited α] (s : SealedData α) : α := unsafeCast s
 
 /--
 The value that `s` seals.
@@ -903,113 +908,118 @@ public def toList (m : ConstMap) : List (Name × ConstantInfo) :=
 end ConstMap
 
 /--
-The private declarations through which code gets import data without a record (V2 requires a record for every read code
-makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
-list. A compile whose terms, interpreted code or by-name reads name one of them writes it in its usage record
-(`sealedReads`), and Lake keeps neither that module nor any importer of it.
+The declarations through which code gets import data without a record (V2 requires a record for every read code makes
+of an import), each as its name's components joined by dots (`nameOfDotted` reads it back; a component of digits is a
+number): the census's set S of private declarations (`tests/elab/sealedDataCensus.lean`) and the compiler-generated
+declarations of the emitted IR derived from them, which together equal this list. A compile whose terms, interpreted
+code or by-name reads name one of them writes it in its usage record (`sealedReads`), and Lake keeps neither that
+module nor any importer of it.
 -/
-public def sealedDataReaders : Array (Name × Name) := #[
-  (`Lean.Compiler.IR.CompilerM, `Lean.IR.exportIREntries),
-  (`Lean.Compiler.IR.CompilerM, `Lean.IR.findInterpDecl),
-  (`Lean.Compiler.IR.CompilerM, `Lean.IR.findInterpDeclBoxed),
-  (`Lean.Compiler.InitAttr, `Lean.getRegularInitAttrModIdxsRaw),
-  (`Lean.Compiler.InitAttr, `Lean.runInitAttrForMod),
-  (`Lean.Compiler.InitAttr, `Lean.runInitAttrs),
-  (`Lean.Compiler.LCNF.Basic, `Lean.Compiler.LCNF.findExtEntryByName?),
-  (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.specCacheEntries),
-  (`Lean.Compiler.MetaAttr, `Lean.declMetaEntriesRaw),
-  (`Lean.Compiler.ModPkgExt, `Lean.Environment.getModulePackageByIdxRaw?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.containsResolvedImpl),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.findEntry?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCached?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCachedRaw?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.findRaw?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.foldlEntriesM),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.foldlEntriesMRaw),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk._flat_ctor),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.inj),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.injEq),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.noConfusion),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.mk.sizeOf_spec),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.modIdxCached?),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.modIdxCore),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.node),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.ofNode),
-  (`Lean.ConstTrie, `Lean.ImportedConsts.root),
-  (`Lean.ConstTrie, `Lean.SealedData.get),
-  (`Lean.ConstTrie, `Lean.SealedData.getUnsafe),
-  (`Lean.ConstTrie, `Lean.SealedData.mkUnsafe),
-  (`Lean.Environment, `Lean.EnvExtension.getStateRaw),
-  (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe),
-  (`Lean.Environment, `Lean.EnvExtension.getStateUnsafe),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxMemoUnsafe),
-  (`Lean.Environment, `Lean.Environment.findImportedUnrecorded?),
-  (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
-  (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
-  (`Lean.Environment, `Lean.Environment.mkConst2ModIdx),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk._flat_ctor),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.inj),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.injEq),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.noConfusion),
-  (`Lean.Environment, `Lean.EnvironmentHeader.mk.sizeOf_spec),
-  (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed),
-  (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed._default),
-  (`Lean.Environment, `Lean.ModuleData.entriesRaw),
-  (`Lean.Environment, `Lean.PersistentEnvExtension.exportedEntriesRaw),
-  (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleEntriesRaw),
-  (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleIREntriesRaw),
-  (`Lean.Environment, `Lean.PersistentEnvExtension.getStateRaw),
-  (`Lean.Environment, `Lean.finalizePersistentExtensions.loop._unsafe_rec),
-  (`Lean.Environment, `Lean.importModulesCore.go._unsafe_rec),
-  (`Lean.Environment, `Lean.importModulesCore.loadIR),
-  (`Lean.Environment, `Lean.readIRPartsOfMod),
-  (`Lean.Environment, `Lean.readIRPartsOfMod.unsafe_impl_2),
-  (`Lean.Environment, `Lean.readIRPartsOfMod.unsafe_impl_5),
-  (`Lean.Environment, `Lean.readModuleData.unsafe_impl_2),
-  (`Lean.Environment, `Lean.readModuleDataParts.unsafe_impl_2),
-  (`Lean.Environment, `Lean.readModuleDataPartsOfFile.unsafe_impl_2),
-  (`Lean.Environment, `Lean.readModuleDataPartsOfFile.unsafe_impl_5),
-  (`Lean.Environment, `Lean.readModuleDataPartsOfFile.unsafe_impl_8),
-  (`Lean.Environment, `Lean.saveModuleData.unsafe_impl_2),
-  (`Lean.Environment, `Lean.saveModuleDataParts.unsafe_impl_4),
-  (`Lean.Environment, `Lean.setImportedEntries),
-  (`Lean.Environment, `Lean.setImportedEntries.unsafe_impl_2),
-  (`Lean.Environment, `Lean.setImportedIREntries),
-  (`Lean.Environment, `Lean.setImportedIREntries.unsafe_impl_2),
-  (`Lean.ExtraModUses, `Lean.indirectModUseIdxs),
-  (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw),
-  (`Lean.Structure, `Lean.structureState),
-  (`Lean.Util.CollectAxioms, `Lean.exportedAxiomsState),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofExports),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofModule),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableRecord.ofExports),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.bodyReadDigests),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.computedTableDigest),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.digestedModules),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importClosures),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedKernel),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedOwnProvides),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedTableDigest),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.localDigestsOf),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.moduleUsed),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownNodes),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownReadDigests),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.reachedByRefs),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.readDigests),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.resolvedGroups),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.specLookups),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.state),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableDigest),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableRecord?),
-  (`LeanIR, `mkIRData)]
+public def sealedDataReaders : Array String := #[
+  "_private.Lean.Compiler.IR.CompilerM.0.Lean.IR.exportIREntries",
+  "_private.Lean.Compiler.IR.CompilerM.0.Lean.IR.findInterpDecl",
+  "_private.Lean.Compiler.IR.CompilerM.0.Lean.IR.findInterpDeclBoxed",
+  "_private.Lean.Compiler.InitAttr.0.Lean.getRegularInitAttrModIdxsRaw",
+  "_private.Lean.Compiler.InitAttr.0.Lean.runInitAttrForMod", "_private.Lean.Compiler.InitAttr.0.Lean.runInitAttrs",
+  "_private.Lean.Compiler.LCNF.Basic.0.Lean.Compiler.LCNF.findExtEntryByName?",
+  "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheEntries",
+  "_private.Lean.Compiler.MetaAttr.0.Lean.declMetaEntriesRaw",
+  "_private.Lean.Compiler.ModPkgExt.0.Lean.Environment.getModulePackageByIdxRaw?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.containsResolvedImpl",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.findEntry?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.findEntryCached?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.findEntryCachedRaw?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.findRaw?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.foldlEntriesM",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.foldlEntriesMRaw",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk", "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk._flat_ctor",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk.inj", "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk.injEq",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk.noConfusion",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.mk.sizeOf_spec",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.modIdxCached?",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.modIdxCore", "_private.Lean.ConstTrie.0.Lean.ImportedConsts.node",
+  "_private.Lean.ConstTrie.0.Lean.ImportedConsts.ofNode", "_private.Lean.ConstTrie.0.Lean.ImportedConsts.root",
+  "_private.Lean.ConstTrie.0.Lean.SealedData.get", "_private.Lean.ConstTrie.0.Lean.SealedData.getUnsafe",
+  "_private.Lean.ConstTrie.0.Lean.SealedData.mkUnsafe", "_private.Lean.Environment.0.Lean.EnvExtension.getStateRaw",
+  "_private.Lean.Environment.0.Lean.EnvExtension.getStateRawUnsafe",
+  "_private.Lean.Environment.0.Lean.EnvExtension.getStateUnsafe",
+  "_private.Lean.Environment.0.Lean.Environment.const2ModIdxCacheRef",
+  "_private.Lean.Environment.0.Lean.Environment.const2ModIdxMemo",
+  "_private.Lean.Environment.0.Lean.Environment.const2ModIdxMemoUnsafe",
+  "_private.Lean.Environment.0.Lean.Environment.findImportedUnrecorded?",
+  "_private.Lean.Environment.0.Lean.Environment.forceLazyImportedViews.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.Environment.getImportedKernelDuplicatesRaw",
+  "_private.Lean.Environment.0.Lean.Environment.mkConst2ModIdx",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk._flat_ctor",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk.inj",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk.injEq",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk.noConfusion",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.mk.sizeOf_spec",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.moduleDataSealed",
+  "_private.Lean.Environment.0.Lean.EnvironmentHeader.moduleDataSealed._default",
+  "_private.Lean.Environment.0.Lean.ModuleData.entriesRaw",
+  "_private.Lean.Environment.0.Lean.PersistentEnvExtension.exportedEntriesRaw",
+  "_private.Lean.Environment.0.Lean.PersistentEnvExtension.getModuleEntriesRaw",
+  "_private.Lean.Environment.0.Lean.PersistentEnvExtension.getModuleIREntriesRaw",
+  "_private.Lean.Environment.0.Lean.PersistentEnvExtension.getStateRaw",
+  "_private.Lean.Environment.0.Lean.finalizePersistentExtensions.loop._unsafe_rec",
+  "_private.Lean.Environment.0.Lean.importModulesCore.go._unsafe_rec",
+  "_private.Lean.Environment.0.Lean.importModulesCore.loadIR", "_private.Lean.Environment.0.Lean.readIRPartsOfMod",
+  "_private.Lean.Environment.0.Lean.readIRPartsOfMod.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.readIRPartsOfMod.unsafe_impl_5",
+  "_private.Lean.Environment.0.Lean.readModuleData.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.readModuleDataParts.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.readModuleDataPartsOfFile.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.readModuleDataPartsOfFile.unsafe_impl_5",
+  "_private.Lean.Environment.0.Lean.readModuleDataPartsOfFile.unsafe_impl_8",
+  "_private.Lean.Environment.0.Lean.saveModuleData.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.saveModuleDataParts.unsafe_impl_4",
+  "_private.Lean.Environment.0.Lean.setImportedEntries",
+  "_private.Lean.Environment.0.Lean.setImportedEntries.unsafe_impl_2",
+  "_private.Lean.Environment.0.Lean.setImportedIREntries",
+  "_private.Lean.Environment.0.Lean.setImportedIREntries.unsafe_impl_2",
+  "_private.Lean.ExtraModUses.0.Lean.indirectModUseIdxs",
+  "_private.Lean.ScopedEnvExtension.0.Lean.ScopedEnvExtension.getStateRaw",
+  "_private.Lean.Structure.0.Lean.structureState", "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsState",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.TableEntries.ofExports",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.TableEntries.ofModule",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.TableRecord.ofExports",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.bodyReadDigests",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.computedTableDigest",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.digestedModules",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.importClosures",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.importedKernel",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.importedOwnProvides",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.importedTableDigest",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.localDigestsOf",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.moduleUsed",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.ownNodes",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.ownReadDigests",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.reachedByRefs",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.readDigests",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.resolvedGroups",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.specLookups",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.state",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.tableDigest",
+  "_private.Lean.Util.ModuleUsage.0.Lean.ModuleUsage.tableRecord?", "_private.LeanIR.0.mkIRData"]
+
+/-- The name `s` spells as `sealedDataReaders` does: its components between dots, each a number if it is all digits. -/
+public def nameOfDotted (s : String) : Name :=
+  let comp (n : Name) (c : String) : Name :=
+    if c.foldl (fun ok ch => ok && ch.isDigit) (!c.isEmpty) then
+      .num n (c.foldl (fun k ch => 10 * k + (ch.toNat - '0'.toNat)) 0)
+    else .str n c
+  let (n, cur) := s.foldl (init := ((.anonymous : Name), "")) fun (n, cur) ch =>
+    if ch == '.' then (comp n cur, "") else (n, cur.push ch)
+  comp n cur
+
+/-- `sealedDataReaders` as names. -/
+public def sealedDataReaderNames : Array Name := sealedDataReaders.map nameOfDotted
 
 /-- The C symbols of the members of `sealedDataReaders` (symbol stems, boxed stems, export and extern names): a module
 whose own `@[extern]` declaration binds one of them names it in its usage record (`sealedReads`). The census checks that
-this list equals the symbols of S. -/
+this list equals the symbols of those declarations. -/
 public def sealedDataSymbols : Array String := #[
   "l___private_LeanIR_0__mkIRData", "l___private_LeanIR_0__mkIRData___boxed",
   "l___private_Lean_Compiler_IR_CompilerM_0__Lean_IR_exportIREntries",

@@ -357,10 +357,6 @@ public structure BuildContext extends BuildConfig, Context where
   with that sealed module (second map). Headers are fixed for the build, so an entry is final.
   -/
   sealMemo : IO.Ref (Lean.PHashMap Lean.Name (Option Lean.Name) × Lean.PHashMap Lean.Name (Option (Lean.Name × Lean.Name)))
-  /-- Of each workspace module whose usage record an importer's decision checked, why its last compile may have read
-  imported data past the seal, if it may (`Lake.sealedByRecord?`). A module of a closure is final before any importer
-  decides. -/
-  sealRecordMemo : IO.Ref (Lean.PHashMap Lean.Name (Option String))
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

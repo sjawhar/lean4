@@ -52,8 +52,14 @@ must reach through its value.
 
 open Lean Elab Command
 
+open Lean Elab Term in
+/-- The private declaration `n` of module `m`, elaborated by name: the planted readers reach the private
+`SealedData.get` so. -/
+elab "census_priv% " m:ident n:ident : term =>
+  elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none
+
 /-- A private declaration that unseals, outside every module of `sealedDataModules` (check 1's planted failure). -/
-private def plantedRaw (_s : Lean.SealedData Nat) : Nat := 0
+private def plantedRaw (s : Lean.SealedData Nat) : Nat := (census_priv% Lean.ConstTrie Lean.SealedData.get) s
 
 /-- A public declaration whose code calls an unsealing declaration (check 2's planted failure). -/
 def plantedPublic (s : Lean.SealedData Nat) : Nat := plantedRaw s + 1
@@ -75,6 +81,57 @@ private noncomputable opaque plantedRef : IO.Ref Nat
 /-- A public native over a sealed type (check 4's planted failure). -/
 @[extern "lean_census_planted_native"]
 opaque plantedNative : Lean.SealedData Nat → Nat
+
+/-! The IR rule's planted cases, each with a control (LINUX-2693's architect, condition 4). -/
+
+/-- A constructor-shaped declaration that unseals: in S. -/
+private def PlantedHeader.mk (s : Lean.SealedData (Array Nat)) : Nat :=
+  ((census_priv% Lean.ConstTrie Lean.SealedData.get) s).size
+/-- Its control, which unseals nothing: not in S. -/
+private def PlantedHeader.mkCtl (_ : Lean.SealedData (Array Nat)) : Nat := 0
+
+/-- A declaration that hands the unsealing cast on as a closure: in S. -/
+private def plantedClosure : Lean.SealedData Nat → Nat := census_priv% Lean.ConstTrie Lean.SealedData.get
+/-- Its control, a closure that unseals nothing: not in S. -/
+private def plantedClosureCtl : Lean.SealedData Nat → Nat := fun _ => 0
+
+/-- The unsealing body of `plantedImplOnly`. -/
+private def plantedImplBody (s : Lean.SealedData Nat) : Nat := (census_priv% Lean.ConstTrie Lean.SealedData.get) s
+/-- A declaration that reaches the cast only through its `implemented_by` target: in S. -/
+@[implemented_by plantedImplBody] private opaque plantedImplOnly (s : Lean.SealedData Nat) : Nat
+/-- The body of its control, which unseals nothing. -/
+private def plantedImplCtlBody (_ : Lean.SealedData Nat) : Nat := 0
+/-- Its control: not in S. -/
+@[implemented_by plantedImplCtlBody] private opaque plantedImplCtl (s : Lean.SealedData Nat) : Nat
+
+/-- A declaration that reaches the cast only through the compiler's specialization of `List.foldl` for its lambda: in
+S. -/
+private def plantedSpec (xs : List (Lean.SealedData Nat)) : Nat :=
+  xs.foldl (fun acc s => acc + (census_priv% Lean.ConstTrie Lean.SealedData.get) s) 0
+/-- Its control, the same fold over a lambda that unseals nothing: not in S. -/
+private def plantedSpecCtl (xs : List (Lean.SealedData Nat)) : Nat := xs.foldl (fun acc _ => acc + 1) 0
+
+/-- A structure with a `SealedData` field: its constructor and its projection unseal nothing, so neither is in S. -/
+structure PlantedBox where
+  val : Lean.SealedData Nat
+
+/-! Planted recording readers for check 6, allowed in the census's run of this file: each names a member of S. -/
+
+/-- Inlinable: check 6 reports it. -/
+@[inline] def plantedInlineReader (s : Lean.SealedData Nat) : Nat := (census_priv% Lean.ConstTrie Lean.SealedData.get) s
+/-- Specializable (an instance parameter, so the compiler stores a specialization entry), not inlinable: check 6
+reports it. -/
+@[noinline] def plantedSpecReader {m : Type → Type} [Monad m] (s : Lean.SealedData Nat) : m Nat :=
+  pure ((census_priv% Lean.ConstTrie Lean.SealedData.get) s)
+/-- The control: neither inlinable nor specializable, so check 6 passes it. -/
+@[noinline, nospecialize] def plantedGoodReader {m : Type → Type} [Monad m] (s : Lean.SealedData Nat) : m Nat :=
+  pure ((census_priv% Lean.ConstTrie Lean.SealedData.get) s)
+
+/-- An unsafe declaration that casts out of `SealedData` outside the two casts (check 7's planted failure). -/
+private unsafe def plantedCast (s : Lean.SealedData Nat) : Nat := unsafeCast s
+
+/-- An inlinable declaration, planted as a seed (check 7's planted failure on a seed's attributes). -/
+@[inline] private def plantedInlineSeed (s : Lean.SealedData Nat) : Nat := plantedRaw s
 
 -- census:shared:begin (the scan copies this part into each subprocess)
 /--
@@ -202,8 +259,9 @@ def allowed : List (Name × String) := [
     CollectAxioms.lean:188-192"),
   (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:197-198"),
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:90-91"),
-  (`Lean.recordExtraModUseFromDecl, "returns Unit: the extra module uses it records are the only effect of its read \
-    (indirectModUseIdxs, ExtraModUses.lean:41-46), ExtraModUses.lean:135-142"),
+  (`Lean.addIndirectExtraModUses, "adds the extra module use of each imported module that gave the declaration a \
+    non-local attribute and records it for the usage data; those uses are the read's only effect, and it returns the \
+    environment alone (indirectModUseIdxs, ExtraModUses.lean:41-44, 126-141)"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1555-1568"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
@@ -231,6 +289,50 @@ def allowed : List (Name × String) := [
     (a direct read of an .olean is outside the cutoff's guarantee)"),
   (`Lean.saveModuleData, "writes an .olean file and returns IO Unit, Environment.lean:2658-2659"),
   (`Lean.saveModuleDataParts, "writes .olean files and returns IO Unit, Environment.lean:2633-2642"),
+  -- recording readers (round 2: public callers of the new seeds)
+  (`Lean.EnvExtension.modifyState, "records noteUsageState (usageStateWrapper) before it hands the state to f, \
+    Environment.lean:1982-1986"),
+  (`Lean.PersistentEnvExtension.modifyState, "records recordStateRead before it hands the state to f, \
+    Environment.lean:2493-2497"),
+  -- readers of the module's own data, or of nothing: they hand no imported data to the caller (round 2: public callers of the new seeds)
+  (`Lean.EnvExtension.setState, "replaces the state with the caller's value through a fixed callback that ignores \
+    the old state, Environment.lean:1992-1994"),
+  (`Lean.PersistentEnvExtension.setState, "replaces the state field with the caller's value through a fixed \
+    callback, Environment.lean:2468-2470"),
+  (`Lean.SimplePersistentEnvExtension.setState, "a fixed callback keeps the local-entry list and replaces the rest \
+    with the caller's value; no imported state reaches the caller, EnvExtension.lean:109-110"),
+  (`Lean.PersistentEnvExtension.addEntry, "hands the state to the extension's own registered addEntryFn, \
+    Environment.lean:2428-2434; what it makes reaches code only through getters that record, or through the export, \
+    which records a read of the imported state (usageStateExporter, Environment.lean:2594)"),
+  (`Lean.registerEnvExtension, "registers a new extension, refused after initialization \
+    (Environment.lean:2121-2122); it touches only that extension's index"),
+  (`Lean.registerPersistentEnvExtensionWithPolicyUnsafe, "registers a new persistent extension at initialization and \
+    sets the read policy of that new extension's index alone (registerUsageExtensionNative ext.idx, \
+    Environment.lean:2591-2593)"),
+  (`Lean.registerPersistentEnvExtensionUnsafe, "registerPersistentEnvExtensionWithPolicyUnsafe with the default \
+    policy, Environment.lean:2608-2612"),
+  (`Lean.ModuleUsage.prepareReadRecording, "registers the fixed list of digested tables (digestedOwnTables and \
+    exportedAxiomsExt, ModuleUsage.lean:72-74); a caller cannot choose the list"),
+  -- recording switches that can only add records (round 2: public callers of the new seeds)
+  (`Lean.enableUsageRecording, "switches recording on, UsedByChecks.lean:41-43"),
+  (`Lean.usageRecordingEnabled, "reads the recording flag, UsedByChecks.lean:46-47"),
+  (`Lean.recordUsedName, "adds a name to the recorded set while recording is on, UsedByChecks.lean:69-70"),
+  (`Lean.usedNames, "returns the names recorded, which the usage writer writes, UsedByChecks.lean:73-74"),
+  (`Lean.recordSpecLookup, "adds a key while recording is on, UsedByChecks.lean:81-82"),
+  (`Lean.lookedUpSpecKeys, "returns the keys recorded, UsedByChecks.lean:85-86"),
+  (`Lean.recordCompilerCode, "sets the flag that makes every digested import an extra use of the module (fails \
+    closed), UsedByChecks.lean:257-258"),
+  (`Lean.compilerCodeSeen, "reads that flag, UsedByChecks.lean:261-262"),
+  (`Lean.withPluginLoading, "sets the plugin flag for the duration of act and clears it after; while it is set a \
+    resolved name records compiler code (ResolveName.lean:47), so it only adds records, UsedByChecks.lean:268-270"),
+  (`Lean.pluginLoading, "reads the plugin flag, UsedByChecks.lean:274-275"),
+  (`Lean.recordHintsIfCompiling, "adds hints inside a compile, UsedByChecks.lean:294-295"),
+  (`Lean.compileHints, "returns the hints recorded, UsedByChecks.lean:298-299"),
+  (`Lean.recordDeclConsts, "adds a declaration's constants while recording is on, UsedByChecks.lean:340-341"),
+  (`Lean.recordedDeclConsts, "returns the declaration constants recorded, UsedByChecks.lean:344-345"),
+  (`Lean.extraModUsesByChecks, "returns the extra module uses recorded, ExtraModUses.lean:105-106"),
+  (`Lean.recordExtraModUseCore, "adds an extra module use, ExtraModUses.lean:108-117"),
+  (`Lean.recordExtraModUse, "adds an extra module use, ExtraModUses.lean:126-131"),
   -- the usage writer itself
   (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1552-1554), and its only \
     outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1609, 1660-1661), after \
@@ -289,13 +391,57 @@ def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw,
     "a scoped extension's state with no record, ScopedEnvExtension.lean:310"),
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef,
-    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1105-1106")]
+    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1105-1106"),
+  -- the raw state primitives: each hands an extension's state, imported data included, to its caller or to a callback
+  (`Lean.Environment, `Lean.EnvExtension.getStateImpl, "an extension's state, read with no record, Environment.lean:1860"),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateImpl,
+    "hands an extension's state to a callback, with no record, Environment.lean:1849-1854"),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore,
+    "hands an extension's state to a callback, with no record, Environment.lean:1905"),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateRaw,
+    "hands an extension's state to a callback, with no record, Environment.lean:1953-1965"),
+  (`Lean.Environment, `Lean.PersistentEnvExtension.modifyStateRaw,
+    "hands a persistent extension's state to a callback, with no record, Environment.lean:2481-2485"),
+  -- the switches of recording itself: each changes what later reads record, or drops what was recorded
+  (`Lean.Environment, `Lean.registerUsageExtensionNative,
+    "overwrites an extension's recording policy, after which its state reads record nothing, Environment.lean:2555, \
+    usage_digest.cpp:1396-1404"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.registerDigestedTables,
+    "marks extensions digested, after which their declaration reads record the declaration alone, \
+    ModuleUsage.lean:69, usage_digest.cpp:1387-1393, 1433-1434"),
+  (`Lean.Util.UsedByChecks, `Lean.usageRecordingRef,
+    "switches recording of used names, specialization keys and declaration constants, UsedByChecks.lean:27"),
+  (`Lean.Util.UsedByChecks, `Lean.usedByChecksRef,
+    "the names the interpreter resolved and the declarations added, UsedByChecks.lean:30"),
+  (`Lean.Util.UsedByChecks, `Lean.specLookupsRef, "the specialization-cache keys looked up, UsedByChecks.lean:34"),
+  (`Lean.Util.UsedByChecks, `Lean.compilerCodeRef,
+    "whether the compile ran code its used names do not cover, UsedByChecks.lean:246"),
+  (`Lean.Util.UsedByChecks, `Lean.pluginLoadingRef, "whether a plugin's initializers are running, UsedByChecks.lean:265"),
+  (`Lean.Util.UsedByChecks, `Lean.compileHintsRef,
+    "the unification hints that matched inside a compile, UsedByChecks.lean:288"),
+  (`Lean.Util.UsedByChecks, `Lean.declConstsRef, "the constants of each declaration added, UsedByChecks.lean:309"),
+  (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef,
+    "the extra module uses this process recorded, which the usage writer writes, ExtraModUses.lean:99-102")]
 
 /-- The type heads of extension and reference declarations: their state can hold import data (check 5). -/
 def stateTypes : List Name := [`Lean.EnvExtension, `Lean.PersistentEnvExtension, `Lean.SimplePersistentEnvExtension,
   `Lean.ScopedEnvExtension, `Lean.SimpleScopedEnvExtension, `Lean.TagDeclarationExtension,
   `Lean.MapDeclarationExtension, `Lean.TagAttribute, `Lean.ParametricAttribute, `Lean.EnumAttributes,
   `Lean.KeyedDeclsAttribute, `IO.Ref, `ST.Ref, `IO.Mutex, `Std.Mutex, `Lean.EnvExtensionInterfaceUnsafe.Ext]
+
+/-- The raw primitives the walk of the IR call graph starts from, besides the unsealing cast and the private natives over
+sealed types: the casts of an extension's stored state (every unrecorded state read or state-handing write reaches one),
+the cached module map, and the switches of recording itself. Each is
+`@[extern]`, `@[noinline]`, or an initialized constant (an `IO.Ref`), so that every caller's IR names it (check 7). The
+raw readers of `unrecordedSeeds` are each required to reach one. -/
+def primitives : List (Name × Name) := [
+  (`Lean.Environment, `Lean.EnvExtension.getStateImpl), (`Lean.Environment, `Lean.EnvExtension.modifyStateImpl),
+  (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
+  (`Lean.Environment, `Lean.registerUsageExtensionNative), (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.registerDigestedTables),
+  (`Lean.Util.UsedByChecks, `Lean.usageRecordingRef), (`Lean.Util.UsedByChecks, `Lean.usedByChecksRef),
+  (`Lean.Util.UsedByChecks, `Lean.specLookupsRef), (`Lean.Util.UsedByChecks, `Lean.compilerCodeRef),
+  (`Lean.Util.UsedByChecks, `Lean.pluginLoadingRef), (`Lean.Util.UsedByChecks, `Lean.compileHintsRef),
+  (`Lean.Util.UsedByChecks, `Lean.declConstsRef), (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef)]
 
 /-- The private extension and reference declarations of the sealed modules whose state is not a reader's, each with
 why reading it gives no import data without a record (check 5). -/
@@ -365,40 +511,173 @@ def stateExplained : List (Name × Name × String) := [
     at initialization, Environment.lean:1813"),
   (`Lean.Environment, `Lean.importReadMetadataRef, "each registered extension's read policy, set at registration: no \
     module's data, Environment.lean:1758-1763"),
-  (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
-    (ExtraModUses.lean:99-102): the compile's own records, which the usage writer writes"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
     made (Environment.lean:1174, 3439), filled only by realizeValue's callback (:3660-3700), whose reads of imports \
     are recorded as it runs")]
 
-/-- S: the private declarations that unseal (see the module docstring). -/
-def unsealing (env : Environment) : NameSet := Id.run do
-  let consts := env.constants.fold (init := #[]) fun acc n ci =>
-    if isPrivateName n then acc.push (n, ci) else acc
-  let seed (c : Name) := let u := (privateToUserName? c).getD c
-    u == `Lean.SealedData || u == `Lean.SealedDataImpl
-  let mut s : NameSet := unrecordedSeeds.foldl (init := {}) fun s (m, u, _) =>
+/-- The cast out of `SealedData`, the raw unsealing primitive, and the cast in, which seals and reads nothing: the only
+declarations whose code may cast to or from the representation (check 7). Both are `@[noinline]`, so that the emitted IR
+of every other declaration names them. -/
+def unsealCast : Name := mkPrivateNameCore `Lean.ConstTrie `Lean.SealedData.getUnsafe
+def sealCast : Name := mkPrivateNameCore `Lean.ConstTrie `Lean.SealedData.mkUnsafe
+
+/-- The name the emitted IR uses for a call of `n`: its `@[implemented_by]` target, if it has one. -/
+def irName (env : Environment) (n : Name) : Name := (Compiler.getImplementedBy? env n).getD n
+
+/-- The seeds of S: the unsealing cast, the raw primitives (`primitives`), and every private `@[extern]` declaration whose
+type mentions a sealed type (C code, which the IR does not show, reads under the seal). -/
+def seedsOf (env : Environment) : NameSet :=
+  let s : NameSet := if env.contains unsealCast then ({} : NameSet).insert unsealCast else {}
+  let s := primitives.foldl (init := s) fun s (m, u) =>
     let n := mkPrivateNameCore m u
     if env.contains n then s.insert n else s
-  for (n, ci) in consts do
-    if ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
-        (isNative env n && mentionsSealedType ci.type) then
-      s := s.insert n
-  let mut changed := true
-  while changed do
-    changed := false
-    for (n, ci) in consts do
-      if s.contains n then continue
-      if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
-          (Compiler.getImplementedBy? env n).any s.contains then
-        s := s.insert n
-        changed := true
-  return s
+  env.constants.fold (init := s) fun s n ci =>
+    if isPrivateName n && (getExternAttrData? env n).isSome && mentionsSealedType ci.type then s.insert n else s
+
+/-- Every IR declaration of the loaded modules (the `.ir` and the `.olean` parts) and of the main module, by name. -/
+def irDeclMap (env : Environment) : Std.HashMap Name IR.Decl := Id.run do
+  let mut m : Std.HashMap Name IR.Decl := {}
+  for i in [0:env.header.moduleNames.size] do
+    for d in IR.declMapExt.getModuleIREntries env i ++ IR.declMapExt.getModuleEntries env i do
+      m := m.insert d.name d
+  for (n, d) in (IR.declMapExt.getState env).toList do
+    m := m.insert n d
+  return m
+
+/-- The names an IR declaration `d` derives from, if `d` is no constant: each strict prefix of its name (an auxiliary
+of that declaration, such as `_redArg`, `_lambda_1`, `_closed_1` or `_boxed`), and each name that continues after an
+`_at_` component (a specialization made in that declaration). Such a declaration is code of the one it derives from,
+callable by its IR name or its C symbol. -/
+def derivedBases (d : Name) : Array Name := Id.run do
+  let mut acc := #[]
+  let mut p := d.getPrefix
+  while !p.isAnonymous do
+    acc := acc.push p
+    p := p.getPrefix
+  unless d.components.any (· == `_at_) do return acc
+  let comps := d.components.toArray
+  let ofComps (lo hi : Nat) : Name := (comps.extract lo hi).foldl (· ++ ·) .anonymous
+  for j in [0:comps.size] do
+    if comps[j]! == `_at_ then
+      for k in [j+2:comps.size+1] do
+        acc := acc.push (ofComps (j+1) k)
+  return acc
+
+/-- What the walk of the IR call graph found: S, the public constants it reached that are not allowed (check 2), and the
+allowed declarations whose IR names a member of S (check 6). -/
+structure Reach where
+  s : NameSet := {}
+  leaks : NameSet := {}
+  boundary : NameSet := {}
+  irDecls : Nat := 0
+
+/--
+S, from what code does: the seeds, and every declaration whose emitted IR reaches one, computed backwards over the
+whole IR call graph of the loaded modules. A declaration reaches `x` when its IR names `x` (a call, or a partial
+application that builds a closure), when `x` is its `@[implemented_by]` target, or when it is an IR declaration derived
+from `x` (`derivedBases`). The walk stops at the allowed declarations (`allowedNames`, `allowedIn` and `extra`, each with
+its IR name), the recording readers: they join no set, and their own IR is checked instead (check 6). A public constant
+it reaches that is not allowed is a finding of check 2 and joins no set either. Constructors, projections that return a
+sealed value, `noConfusion`, `inj`, `sizeOf_spec` and `_default` stay out because their code reaches no seed.
+-/
+def reach (env : Environment) (seeds : NameSet) (extra : NameSet := {}) : Reach := Id.run do
+  let decls := irDeclMap env
+  -- the edges `(x, y)`: `y` reaches `x` directly. Collected in one array and grouped once, so that no array held by a
+  -- map is extended (an extension would copy it: the map shares it)
+  let mut edges : Array (Name × Name) := #[]
+  for (n, d) in decls do
+    for c in IR.collectUsedDecls env [d] do
+      unless c == n do edges := edges.push (c, n)
+    unless env.contains n do
+      for b in derivedBases n do edges := edges.push (b, n)
+  edges := env.constants.fold (init := edges) fun es n _ =>
+    match Compiler.getImplementedBy? env n with
+    | some t => es.push (t, n)
+    | none => es
+  edges := edges.qsort fun a b => Name.quickLt a.1 b.1
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  let mut i := 0
+  while i < edges.size do
+    let x := edges[i]!.1
+    let mut group : Array Name := #[]
+    while i < edges.size && edges[i]!.1 == x do
+      group := group.push edges[i]!.2
+      i := i + 1
+    callers := callers.insert x group
+  let mut allowedIR : NameSet := {}
+  for n in extra do allowedIR := (allowedIR.insert n).insert (irName env n)
+  for n in allowedNames do allowedIR := (allowedIR.insert n).insert (irName env n)
+  for (n, m, _) in allowedIn do
+    if env.contains n && modOf env n == m then allowedIR := (allowedIR.insert n).insert (irName env n)
+  let mut r : Reach := { s := seeds, irDecls := decls.size }
+  let mut work : Array Name := #[]
+  for x in seeds do work := work.push x
+  while !work.isEmpty do
+    let x := work.back!
+    work := work.pop
+    for y in callers.getD x #[] do
+      if r.s.contains y then continue
+      if allowedIR.contains y then
+        r := { r with boundary := r.boundary.insert y }
+        continue
+      if env.contains y && !isPrivateName y then
+        r := { r with leaks := r.leaks.insert y }
+        continue
+      r := { r with s := r.s.insert y }
+      work := work.push y
+  return r
+
+/-- The type-based set, kept as a cross-check of S: the private declarations whose type or value mentions `SealedData`
+(or its implementation), and the private natives whose type mentions a sealed type. -/
+def byType (env : Environment) : NameSet :=
+  let seed (c : Name) := let u := (privateToUserName? c).getD c
+    u == `Lean.SealedData || u == `Lean.SealedDataImpl
+  env.constants.fold (init := {}) fun s n ci =>
+    if isPrivateName n && (ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
+        (isNative env n && mentionsSealedType ci.type)) then s.insert n else s
+
+/-- Check 6: the allowed declarations whose IR names a member of S (`Reach.boundary`) that a compile, the toolchain's
+or a workspace's, could copy into other code: one the inliner may inline (an inline attribute other than `noinline`,
+or none, which lets it inline a small body) or one the specializer would specialize (a stored `SpecEntry`, which the
+specializer of any compile reads). Each with what fails. -/
+def check6 (env : Environment) (boundary : NameSet) : Array String := Id.run do
+  let mut acc := #[]
+  for b in boundary do
+    let extern := (getExternAttrData? env b).isSome
+    let inl := !extern && Compiler.getInlineAttribute? env b != some .noinline
+    let spec := (Compiler.LCNF.getSpecEntryCore? env b).isSome
+    if inl || spec then
+      acc := acc.push s!"{b} ({modOf env b}):{if inl then " inlinable" else ""}{if spec then " specializable" else ""}"
+  return acc
+
+/-- Check 7 (the primitives' bodies appear in no other IR): the seeds whose IR name is neither `@[extern]` nor
+`@[noinline]`, and the unsafe declarations other than the two casts whose value casts (`unsafeCast`) to or from
+`SealedData` or its representation. -/
+def check7 (env : Environment) (seeds : NameSet) : Array String := Id.run do
+  let sealTy (e : Expr) : Bool := e.getUsedConstants.any fun c =>
+    let u := (privateToUserName? c).getD c
+    u == `Lean.SealedData || u == `Lean.SealedDataImpl
+  let mut acc := #[]
+  for s in seeds do
+    let t := irName env s
+    unless (getExternAttrData? env t).isSome || Compiler.getInlineAttribute? env t == some .noinline ||
+        (getInitFnNameFor? env t).isSome || (getBuiltinInitFnNameFor? env t).isSome do
+      acc := acc.push s!"seed {s} ({modOf env s}): its IR name {t} is neither extern nor noinline"
+  acc := env.constants.fold (init := acc) fun acc n ci =>
+    if !ci.isUnsafe || n == unsealCast || n == sealCast then acc
+    else match valueOf? ci with
+      | some v =>
+        if (v.find? fun e => e.isAppOfArity ``unsafeCast 3 && (sealTy e.getAppArgs[0]! || sealTy e.getAppArgs[1]!)).isSome
+        then acc.push s!"cast {n} ({modOf env n}): casts to or from the representation of SealedData"
+        else acc
+      | none => acc
+  return acc
 
 /-- Check 1: the members of `s` that lie outside the modules of `list`, with their modules. -/
 def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name × Name) := Id.run do
   let mut acc := #[]
   for n in s do
+    unless env.contains n do continue
     let m := modOf env n
     unless list.contains m do acc := acc.push (n, m)
   return acc
@@ -406,14 +685,11 @@ def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name �
 def isAllowed (env : Environment) (n : Name) : Bool :=
   allowedNames.contains n || allowedIn.any (fun (a, am, _) => a == n && am == modOf env n)
 
-/-- Check 2: the public declarations whose code calls a member of `s`, or whose `implemented_by` target is one, and
-that are not allowed. -/
-def check2 (env : Environment) (s : NameSet) : Array (Name × Name) :=
-  env.constants.fold (init := #[]) fun acc n ci =>
-    if isPrivateName n || isAllowed env n then acc
-    else if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
-        (Compiler.getImplementedBy? env n).any s.contains then acc.push (n, modOf env n)
-    else acc
+/-- Check 2: the public constants the walk of the IR call graph reached that are not allowed (`Reach.leaks`). -/
+def check2 (env : Environment) (r : Reach) : Array (Name × Name) := Id.run do
+  let mut acc := #[]
+  for n in r.leaks do acc := acc.push (n, modOf env n)
+  return acc
 
 /-- Check 3: the `import all` edges `(m, t)` into the list from a module outside it. -/
 def check3 (edges : Array (String × String)) (list : Array Name) : Array String :=
@@ -443,29 +719,53 @@ def symbolsOf (env : Environment) (n : Name) : Array String := Id.run do
       | _ => pure ()
   return syms
 
+/-- `n`'s components joined by dots, unescaped: how `Lean.sealedDataReaders` spells a name (`Lean.nameOfDotted`). -/
+def dotted (n : Name) : String :=
+  ".".intercalate (n.components.map fun
+    | .str _ s => s
+    | .num _ k => toString k
+    | .anonymous => "")
+
 /-- Check 5's inventory: the private extension and reference declarations of the modules `mods`, each as
-`module name type-head`. -/
+`module name type-head full-name` (the full name dotted). -/
 def stateInventory (env : Environment) (mods : Array Name) : Array String :=
   env.constants.fold (init := #[]) fun acc n ci =>
     if isPrivateName n && mods.contains (modOf env n) then
       match ci.type.getForallBody.getAppFn.constName? with
-      | some h => if stateTypes.contains h then acc.push s!"{modOf env n} {(privateToUserName? n).getD n} {h}" else acc
+      | some h =>
+        if stateTypes.contains h then acc.push s!"{modOf env n} {(privateToUserName? n).getD n} {h} {dotted n}" else acc
       | none => acc
     else acc
 
 /-- The census lines of the environment `env`: one per finding of checks 1, 2 and 4 (and of check 1 without
 `Lean.Util.ModuleUsage` in the list), one per loaded module and one per `import all` edge of a loaded module's header. -/
 def report (env : Environment) : IO Unit := do
-  let s := unsealing env
+  let seeds := seedsOf env
+  let r := reach env seeds
+  let s := r.s
   for x in fmt (check1 env s sealedDataModules) do IO.println s!"C1 {x}"
   for x in fmt (check1 env s (sealedDataModules.filter (· != `Lean.Util.ModuleUsage))) do IO.println s!"C1W {x}"
-  for x in fmt (check2 env s) do IO.println s!"C2 {x}"
+  for x in fmt (check2 env r) do IO.println s!"C2 {x}"
   for x in fmt (check4 env) do IO.println s!"C4 {x}"
+  for x in check6 env r.boundary do IO.println s!"C6 {x}"
+  for x in check7 env seeds do IO.println s!"C7 {x}"
   for n in s do
-    let m := modOf env n
-    unless m == env.mainModule do
-      IO.println s!"S {m} {(privateToUserName? n).getD n}"
+    unless env.contains n && modOf env n == env.mainModule do
+      IO.println s!"S {dotted n}"
+      unless nameOfDotted (dotted n) == n do IO.println s!"RT {dotted n}"
       for sym in symbolsOf env n do IO.println s!"SYM {sym}"
+  IO.println s!"IRDECLS {r.irDecls}"
+  for (m, u, _) in unrecordedSeeds do
+    let n := mkPrivateNameCore m u
+    if env.contains n && !s.contains n then IO.println s!"UNREACHED {m} {u}"
+  for (m, u) in primitives do
+    if env.contains (mkPrivateNameCore m u) then IO.println s!"PRIM {m} {u}"
+  -- the cross-check: each declaration the type-based scan names that S leaves out, with why its code reaches no seed
+  let decls := irDeclMap env
+  for n in byType env do
+    unless s.contains n || modOf env n == env.mainModule do
+      let why := if decls.contains (irName env n) then "its IR names no member of S" else "it has no IR (no code)"
+      IO.println s!"XS {dotted n}: {why}"
   for (m, u, _) in unrecordedSeeds do
     if env.contains (mkPrivateNameCore m u) then IO.println s!"SEED {m} {u}"
   for x in stateInventory env sealedDataModules do IO.println s!"STATE {x}"
@@ -565,7 +865,11 @@ run_cmd do
   IO.println s!"import all edges scanned: {decide (edges.size > 0)}"
   -- the planted failures are in this file, so checks 1, 2 and 4 also run on this file's environment
   let env ← getEnv
-  let s := unsealing env
+  let seeds := seedsOf env
+  let plantedReaders : NameSet := (({} : NameSet).insert `plantedInlineReader).insert `plantedSpecReader
+    |>.insert `plantedGoodReader
+  let r := reach env seeds plantedReaders
+  let s := r.s
   let here := check1 env s sealedDataModules
   let isPlanted (u : Name) (n : Name) := n == u || privateToUserName? n == some u
   let planted1 := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRaw n
@@ -574,7 +878,7 @@ run_cmd do
     plantedPrivateNative reported: {planted1n}; other modules: {(o.get "C1").toList}"
   IO.println s!"check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: \
     {(o.get "C1W").any (·.endsWith "(Lean.Util.ModuleUsage)")}"
-  let v2 := check2 env s
+  let v2 := check2 env r
   IO.println s!"check 2 (public callers are allowed readers): planted plantedPublic reported: \
     {v2.any (·.1 == `plantedPublic)}; planted implemented_by plantedOpaque reported: {v2.any (·.1 == `plantedOpaque)}; \
     others: {(o.get "C2").toList}"
@@ -586,9 +890,46 @@ run_cmd do
     {(check3 edges without3).any (·.startsWith "Lean.Attributes ")}"
   IO.println s!"check 4 (public natives over sealed types are allowed): planted plantedNative reported: \
     {(check4 env).any (·.1 == `plantedNative)}; others: {(o.get "C4").toList}"
+  -- the IR rule's planted cases (LINUX-2693's architect, condition 4), each with its control
+  let inS (n : Name) := s.contains n
+  let priv (u : Name) := mkPrivateNameCore env.mainModule u
+  let specVia := s.toList.any fun n =>
+    !env.contains n && n.components.any (· == `_at_) && (derivedBases n).contains (priv `plantedSpec)
+  IO.println s!"IR rule: constructor-shaped PlantedHeader.mk in S: {inS (priv `PlantedHeader.mk)}, control \
+    {inS (priv `PlantedHeader.mkCtl)}; closure plantedClosure in S: {inS (priv `plantedClosure)}, control \
+    {inS (priv `plantedClosureCtl)}; implemented_by plantedImplOnly in S: {inS (priv `plantedImplOnly)}, control \
+    {inS (priv `plantedImplCtl)}; specialization plantedSpec in S: {inS (priv `plantedSpec)} (a specialization of it \
+    in S: {specVia}), control {inS (priv `plantedSpecCtl)}; constructor PlantedBox.mk in S: {inS `PlantedBox.mk}, \
+    projection PlantedBox.val in S: {inS `PlantedBox.val}"
+  -- check 6: allowed readers that name S, as any compile would treat them
+  let c6 := check6 env r.boundary
+  let c6has (n w : String) := c6.any fun x => x.startsWith (n ++ " ") && (x.splitOn w).length > 1
+  IO.println s!"check 6 (allowed readers naming S are neither inlinable nor specializable): planted plantedInlineReader \
+    reported inlinable: {c6has "plantedInlineReader" " inlinable"}, specializable: \
+    {c6has "plantedInlineReader" " specializable"}; planted plantedSpecReader reported specializable: \
+    {c6has "plantedSpecReader" " specializable"}, inlinable: {c6has "plantedSpecReader" " inlinable"}; control \
+    plantedGoodReader reported: {c6.any (·.startsWith "plantedGoodReader ")}; others: {(o.get "C6").toList}"
+  -- check 7: the primitives' bodies appear in no other IR
+  let c7 := check7 env (seeds.insert (priv `plantedInlineSeed))
+  let reprOpaque := (env.find? (mkPrivateNameCore `Lean.ConstTrie `Lean.SealedDataImpl)).any fun
+    | .opaqueInfo _ => true
+    | _ => false
+  IO.println s!"check 7 (no IR outside the primitives unseals): planted plantedCast reported: \
+    {c7.any (·.startsWith s!"cast {priv `plantedCast} ")}; planted inlinable seed plantedInlineSeed reported: \
+    {c7.any (·.startsWith s!"seed {priv `plantedInlineSeed} ")}; the representation is opaque (no field to project): \
+    {reprOpaque}; others: {(o.get "C7").toList}"
   -- S equals the shipped readers, and its symbols the shipped symbols
   let computed := dedup (o.get "S")
-  let shipped := dedup (sealedDataReaders.map fun (m, u) => s!"{m} {u}")
+  let shipped := dedup sealedDataReaders
+  let plantedDotted := dotted (priv `PlantedHeader.mk)
+  IO.println s!"a shipped set that misses a member fails the comparison (planted PlantedHeader.mk): \
+    {((computed.push plantedDotted).filter (!shipped.contains ·)).contains plantedDotted}"
+  IO.println s!"cross-check (declarations the type-based scan names that S leaves out, with why): {(o.get "XS").toList}"
+  IO.println s!"IR declarations scanned in every scan: {(o.get "IRDECLS").all (·.toNat! > 0) && !(o.get "IRDECLS").isEmpty}; \
+    findRaw?._redArg in S: {computed.contains "_private.Lean.ConstTrie.0.Lean.ImportedConsts.findRaw?._redArg"}; \
+    names that do not read back: {(o.get "RT").toList}"
+  IO.println s!"precise compiler tables are digested own tables: \
+    {Compiler.LCNF.declDigestedCompilerTables.all (ModuleUsage.digestedOwnTables.contains ·)}"
   IO.println s!"readers (Lean.sealedDataReaders equals S): missing from the list: \
     {(computed.filter (!shipped.contains ·)).toList}; listed but not in S: {(shipped.filter (!computed.contains ·)).toList}"
   let syms := dedup (o.get "SYM")
@@ -598,13 +939,16 @@ run_cmd do
   let seeds := dedup (o.get "SEED")
   IO.println s!"unrecorded seeds found: \
     {(unrecordedSeeds.filter fun (m, u, _) => !seeds.contains s!"{m} {u}").map (fun (m, u, _) => s!"{m} {u}") |>.isEmpty}"
+  let prims := dedup (o.get "PRIM")
+  IO.println s!"primitives found: {(primitives.filter fun (m, u) => !prims.contains s!"{m} {u}").isEmpty}; raw readers \
+    that reach no primitive: {(o.get "UNREACHED").toList}"
   IO.println s!"planted transitive helper plantedRawNat in S: \
     {s.toList.any (fun n => privateToUserName? n == some `plantedRawNat)}"
   -- check 5: private state of the sealed modules is a reader or explained
   let explained := stateExplained.map fun (m, u, _) => s!"{m} {u}"
   let unexplained := (o.get "STATE").filter fun x =>
     let key := " ".intercalate ((x.splitOn " ").take 2)
-    !computed.contains key && !explained.contains key
+    !computed.contains ((x.splitOn " ").getLastD "") && !explained.contains key
   IO.println s!"check 5 (private state of the sealed modules is a reader or explained): planted plantedRef reported: \
     {(stateInventory env #[env.mainModule]).any (·.splitOn " " |>.any (·.endsWith "plantedRef"))}; \
     unexplained: {unexplained.toList}"

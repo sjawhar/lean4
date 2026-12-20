@@ -35,12 +35,15 @@ def refImport (j : Json) : Except String UsageImport := do
     indirectIds := .mk fun _ => indirect.map resolvedId
     kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
     specKeys := specKeys.map fun (d, n) => (d, n.name)
+    sealedReads := ← namesOfJson (← j.getObjVal? "sealedReads")
+    sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
   }
 
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
     a.own.toList == b.own.toList && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests
+    a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests &&
+    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete
 
 def sameResult : Except String UsageImport → Except String UsageImport → Bool
   | .ok a, .ok b => sameImport a b
@@ -146,6 +149,8 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
     ("ownTheorems", .arr (other.map fun n => .arr #[nameToJson n, toJson d2])),
     ("provides", .arr #[names (own.extract 0 30 ++ other.extract 10 12), names (own.extract 30 40)]),
     ("providesDigest", toJson d4),
+    ("sealedReads", names (other.extract 0 2)),
+    ("sealedReadsComplete", toJson (seed % 2 == 0)),
     ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n]))]
 
 /-- `fields` as an object, and as objects that each lack one or two of them. -/

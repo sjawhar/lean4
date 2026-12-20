@@ -1477,7 +1477,7 @@ private def bodyReadDigests (env : Environment) (names : Array Name) : Array (Na
       if v.isEmpty then none else some (env.header.modules[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
     |>.qsort fun a b => Name.quickLt a.1 b.1
 
-/-- The members of `Lean.sealedDataReaders` that the compile named, taken from the raw sets before any name is left out
+/-- The members of `Lean.sealedDataReaderNames` that the compile named, taken from the raw sets before any name is left out
 for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`),
 its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); and, as
 `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or
@@ -1485,7 +1485,7 @@ that an inline extern pattern of one contains. Sorted. A compile that names none
 the seal except through code outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`,
 false when the raw sets may miss reads (an `--incr-load` run, or recording off). -/
 def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name) : Array Name :=
-  let readers : Std.HashSet Name := sealedDataReaders.foldl (fun s (m, u) => s.insert (mkPrivateNameCore m u)) {}
+  let readers : Std.HashSet Name := sealedDataReaderNames.foldl (·.insert ·) {}
   let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name := if readers.contains n then acc.insert n else acc
   let acc := found.foldl hit (nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {}))
   let acc := nodes.foldl (init := acc) fun acc nd =>
