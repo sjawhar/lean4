@@ -456,7 +456,9 @@ partial def fetchTransImportArts
     let importAll := strictOr nonModule imp.importAll
     return enqueue importAll (imp.isMeta && hand != .leanir) input q
   let (s, metaVisited) ← walk snap directArts {} {} q
-  return handed s metaVisited
+  -- the walk marks the modules a `meta import` reaches below the direct imports; a direct `meta import` is one too
+  let metaReached := directImports.foldl (init := metaVisited) fun ms i => if i.isMeta then ms.insert i.module else ms
+  return handed s metaReached
 where
   walk (snap : BuildStore) (s : NameMap ImportArtifacts) (allVisited metaVisited : NameSet)
       (q : Array TransImportEntry) : FetchM (NameMap ImportArtifacts × NameSet) := do
@@ -502,8 +504,11 @@ where
           q.push {mod, importAll, needsMeta}
         else q
       else q
-  /-- The parts of each module of `s`, which holds every part a module has (`arts`, `allArts`), that `hand` hands. -/
-  handed (s : NameMap ImportArtifacts) (metaVisited : NameSet) : NameMap ImportArtifacts := Id.run do
+  /--
+  The parts of each module of `s`, which holds every part a module has (`arts`, `allArts`), that `hand` hands;
+  `metaReached` are the modules that a `meta import` reaches.
+  -/
+  handed (s : NameMap ImportArtifacts) (metaReached : NameSet) : NameMap ImportArtifacts := Id.run do
     if nonModule || hand == .server then return s
     let mut r : NameMap ImportArtifacts := {}
     for (m, arts) in s do
@@ -515,7 +520,7 @@ where
           match hand with
           | .leanir => .ofArrays #[olean, arts.irSig?.toArray]
           | _ =>
-            if metaVisited.contains m || directImports.any (fun i => i.isMeta && i.module == m) then
+            if metaReached.contains m then
               .ofArrays #[olean, arts.irParts]
             else
               .ofArrays #[olean, #[]]
