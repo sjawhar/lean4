@@ -480,7 +480,6 @@ def mkBuildContext
   usageFacts := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
   sealMemo := ← IO.mkRef ({}, {})
-  sealRecordMemo := ← IO.mkRef {}
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
     s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"

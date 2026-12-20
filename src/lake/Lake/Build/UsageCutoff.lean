@@ -467,6 +467,11 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   `providedIds` is: scalars, so that `UsageSidecar.kernelDisjoint` scans them without following a pointer each. -/
   kernelLows : Thunk (Array UInt32)
   specKeys : Array (ModuleUsage.Digest × Name)
+  /-- The readers past the seal that the module's compile named (`UsageSidecar.sealedReads`): an importer of a module
+  with any compiles (`Module.usageVerdictCore`). -/
+  sealedReads : Array Name
+  /-- Whether `sealedReads` lists every read (`UsageSidecar.sealedReadsComplete`). -/
+  sealedReadsComplete : Bool
   deriving TypeName
 
 /-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
@@ -483,6 +488,8 @@ instance : FromJson UsageImport where
     let closure ← j.getObjValAs? ModuleUsage.Digest "closure"
     let importedClosures ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures"
     let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
+    let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
+    let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
     let interned : NameIntern _ := do
       let extensions ← internReadDigests extensions
       let kernel ← kernel.mapM intern
@@ -496,7 +503,8 @@ instance : FromJson UsageImport where
     let (provides, own, indirect, specKeys, importedClosures, extensions) := interned.run' {}
     return {
       toOwnReadDigests := extensions
-      moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys
+      moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
+      sealedReadsComplete
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
@@ -522,11 +530,14 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("ownTheorems", nameDigestJson u.ownTheorems),
     ("provides", Json.arr #[names u.provides.1, names u.provides.2]),
     ("providesDigest", toJson u.providesDigest),
+    ("sealedReads", names u.sealedReads),
+    ("sealedReadsComplete", toJson u.sealedReadsComplete),
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
-/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 22 has the fields
-of 17, over `.usage` version 21, which adds `sealedReads` and `sealedReadsComplete`. -/
-def usekeyVersion : Nat := 22
+/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 24 has the fields
+of 17, over `.usage` version 21, which adds `sealedReads` and `sealedReadsComplete`, and its importer view
+(`UsageSidecar.importerJson`) carries those two fields. No other toolchain writes 24. -/
+def usekeyVersion : Nat := 24
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
@@ -2142,30 +2153,23 @@ def sealedReadsText (names : Array Name) : String :=
   ", ".intercalate (names.extract 0 3 |>.map toString).toList ++ (if names.size > 3 then ", ..." else "")
 
 /--
-Why the last compile of the workspace module `m` may have read imported data past the seal, if it may: its usage record
-names a reader past the seal (`UsageSidecar.sealedReads`), or Lake can read no usage record of it that lists every
-read (none, an unreadable one, one of another format version, or one whose `sealedReadsComplete` is false), so nothing
-shows that it read none, and it fails closed. A record marked `noskip` for a heartbeat exhaustion, or for digests it
-could not compute, still lists every name the compile read. `none` for a module outside the workspace: a toolchain module, pinned by the Lean githash and covered by
-the seal's census (`tests/elab/sealedDataCensus.lean`). Memoized for the build (`BuildContext.sealRecordMemo`): a module
-of a closure is built or kept before any importer decides.
+Why an importer of a workspace module may run code that read imported data past the seal, from `imp?`, the record of
+that module which the importer's decision binds (`importUsage?`, which binds it to the module's selected `.olean`): the
+record names a reader past the seal (`UsageImport.sealedReads`), does not list every read (`sealedReadsComplete`
+false), or there is none (`importUsage?` accepts no record of the module: none, an unreadable one, one of another format
+version, or one bound to another `.olean`), so nothing shows that it read none, and the importer fails closed. The answer
+therefore has the binding's precision. A record marked `noskip` for a heartbeat exhaustion, or for digests it could not
+compute, still lists every name the compile read. A pure function of its input, so that the decision's inputs stay
+explicit.
 -/
-def sealedByRecord? (m : Name) : JobM (Option String) := do
-  let memo := (← getBuildContext).sealRecordMemo
-  if let some r := (← memo.get).find? m then return r
+def sealedReadsReason? (imp? : Option UsageImport) : Option String :=
   let unshown := "so nothing shows that it read no imported data past the seal"
-  let r : Option String ← match ← findModule? m with
-    | none => pure none
-    | some mod => do
-      match ← readOwnUsage mod.usageFiles.usage with
-      | none => pure <| some s!"has no usage record Lake can read, {unshown}"
-      | some (u, _) =>
-        if !u.sealedReads.isEmpty then
-          pure <| some s!"read imported data past the seal ({sealedReadsText u.sealedReads})"
-        else if !u.sealedReadsComplete then pure <| some s!"has a usage record that may miss a read, {unshown}"
-        else pure none
-  memo.modify (·.insert m r)
-  return r
+  match imp? with
+  | none => some s!"has no current usage record, {unshown}"
+  | some imp =>
+    if !imp.sealedReads.isEmpty then some s!"read imported data past the seal ({sealedReadsText imp.sealedReads})"
+    else if !imp.sealedReadsComplete then some s!"has a usage record that may miss a read, {unshown}"
+    else none
 
 /--
 Decides a stale module from its usage records. `upToDate` if nothing the module used changed meaning since Lean
@@ -2231,11 +2235,9 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   let some (usage, _) ← readOwnUsage files.usage (expected? := key.usage)
     | return .compile "its usage record is missing or is not the one its key was written from"
   if usage.noskip then return .compile "its usage record may be incomplete"
-  -- A compile that named a reader past the seal cannot be kept, nor any importer of it (`sealedByRecord?`)
+  -- A compile that named a reader past the seal cannot be kept, nor any importer of it (`sealedReadsReason?`)
   unless usage.sealedReads.isEmpty do
     return .compile s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"
-  for (m, _) in importArts do
-    if let some why ← sealedByRecord? m then return .compile s!"{m}, of its closure, {why}"
   unless usage.coversClosure importArts do
     return .compile "a module of its closure had no usage digests when it was compiled"
   for m in usage.extra do
@@ -2257,6 +2259,11 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   let inWorkspace (m : Name) : JobM Bool :=
     if importArts.contains m then closureFindable snap m else return (ws.findModule? m).isSome
   let readUsage? (m : Name) := importUsage? hashes importArts m
+  -- the closure's workspace modules, each through the record this decision binds for it
+  for (m, _) in importArts do
+    unless ← inWorkspace m do continue
+    if let some why := sealedReadsReason? ((← readUsage? m).map (·.2)) then
+      return .compile s!"{m}, of its closure, {why}"
   for (m, n, recorded) in usage.found do
     unless ← inWorkspace m do continue
     let some (_, imp) ← readUsage? m

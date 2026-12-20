@@ -21,6 +21,8 @@ def check (ok : Bool) (what : String) : IO Unit :=
     indirectIds := .mk fun _ => #[]
     kernelLows := .mk fun _ => #[]
     specKeys := #[]
+    sealedReads := #[]
+    sealedReadsComplete := true
   }
   let oleanStamp : FileStamp := { (default : FileStamp) with ino := 2 }
   let f ← ImportFact.make "hashed.olean" false "hashed.usekey" default (some (some default, imp))
