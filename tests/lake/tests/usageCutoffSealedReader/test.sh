@@ -28,6 +28,16 @@
 #   toolchainrecord  RECORDED  reflect's N at state 0: its usage record has no `used` row for Lean.ConstTrie, a
 #                          toolchain module whose `.olean` has no usage digests (so its names are left out), and still
 #                          names `SealedData.get`, the reader it reached there, in `sealedReads`
+#   genericreader  UNMARKED  a plain K's command elaborator calls the allowed recording reader
+#                          `recordExtraModUseFromDecl`, which is generic, in a monad of K's own (`StateT Nat
+#                          CommandElabM`), so the compiler specializes its body into K's IR; N runs the command
+#                          (interpreted): N's usage record must name no reader past the seal
+#   genericraw     MARKED  the control: K's command calls the unrecorded reader under it, `indirectModUseIdxs`, by its
+#                          private name; N's record must name it in `sealedReads`
+#   headerproj     UNMARKED  a plain N's `#eval` reads the module names of the environment's header
+#                          (`env.header.moduleNames`), a public field: elaborating the projection finds the header's
+#                          private constructor by name, which builds sealed data and reads none; N's record must name no
+#                          reader past the seal
 #   openprivate    NO GAP  a plain N with no `import all` and no K, that reads M's entries through Batteries'
 #                          `open private ... from <module>` (copied in OpenPrivate.lean.in)
 #   openprivatein  NO GAP  the same through `open private ... in <declaration>`, which finds the private names in a
@@ -41,13 +51,17 @@
 #                          `module` file that `import all`s Lean.Environment (the control), and in a plain file too
 #                          (shown with the inaccessible mark): name privacy is no seal, which is why the usage record
 #                          names the private readers a compile reaches
+#   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
+#                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
+#                          declares T.m2
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
 # nothing, or prints the same count for states 0 and 1 where it should differ; or a cutoff-on build fails), UNKNOWN
-# (anything else). The test fails unless every case gives the outcome it requires; it fails on an empty case set.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled}"
-if [ -z "${CASES// /}" ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
+# (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
+# seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
+# requires, and when it ran no case.
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled findname genericreader genericraw headerproj}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -57,6 +71,8 @@ required() {
     unrelated|recordingkept) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
+    genericreader|headerproj) echo UNMARKED ;;
+    genericraw) echo MARKED ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -86,26 +102,24 @@ PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.Co
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
-# edit DIR CASE -- gives M the extra `@[simp]` theorem (state 1)
+# edit DIR CASE -- state 1 of M: the extra `@[simp]` theorem T.m2, or the case's own change
 edit() {
-  if [ "$2" = inlinedmodule ]; then
-    printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  else
-    printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  fi
+  case "$2" in
+    inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+  esac
 }
 
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra `@[simp]` theorem)
 mk() {
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
-  if [ "$2" = inlinedmodule ]; then
-    printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
-  else
-    printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
-  fi
+  case "$2" in
+    inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+  esac
   [ "$3" = 1 ] && edit "$1" "$2"
-  local imports count header='import Lean' pre=''
+  local imports count header='import Lean' pre='' post=''
   case "$2" in
     direct)
       k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
@@ -201,12 +215,41 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
       imports='import TK.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
     recordingkept)
       imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
+    headerproj)
+      imports=''; count='env.header.moduleNames.size' ;;
+    genericreader|genericraw)
+      { printf 'import Lean\n%s\n' "$PRIV"
+        printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'
+        if [ "$2" = genericreader ]; then
+          # in a monad of its own, so that no specialization the toolchain already compiled serves the call: the
+          # compiler specializes the generic reader into K's own code, which the interpreter runs for N
+          printf 'def touchIn (n : Name) : StateT Nat CommandElabM Unit := recordExtraModUseFromDecl n false\n'
+          printf 'open Lean Elab Command in\nelab "touch%% " i:ident : command => do\n  let _ ← (touchIn i.getId).run 0\n'
+        else
+          printf 'elab "touch%% " i:ident : command => do\n'
+          printf '  let n := ((priv%% Lean.ExtraModUses Lean.indirectModUseIdxs) (← getEnv) i.getId).size\n'
+          printf '  if n > 1000000 then throwError "too many"\n'
+        fi
+      } > "$1/T/K.lean"
+      imports='import T.K'; post='touch% Nat.add'; count='1' ;;
+    findname)
+      imports=''
+      pre="open Lean in
+/-- Whether M declares T.m2, read by a private reader that N finds by a name built at run time, then runs. -/
+def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
+  let n := mkPrivateNameCore (\"Lean.\" ++ \"Environment\").toName
+    (\"Lean.Environment.\" ++ \"findImportedUnrecorded?\").toName
+  let some _ := env.find? n | throw s!\"no {n}\"
+  let f ← unsafe env.evalConst (Environment → Name → Option (ConstantInfo × ModuleIdx)) opts n (checkMeta := false)
+  return if (f env \`T.m2).isSome then 1 else 0"
+      count='(← IO.ofExcept (T.cnt env (← getOptions)))' ;;
     unrelated)
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
   esac
-  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
+  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
+    > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
@@ -273,6 +316,26 @@ import all Lean.Environment'
     fi
     return
   fi
+  if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ]; then
+    mk "$c" "$c" 0
+    local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
+    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    fi
+    if ! printf '%s' "$u" | grep -qF '"sealedReads":'; then
+      echo "SEAL-RESULT[$c]: UNKNOWN: N's usage record has no sealedReads field"; return
+    fi
+    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"sealedReadsComplete":.*/\1/p')
+    if [ "$sealed" = '[]' ]; then
+      echo "SEAL-RESULT[$c]: UNMARKED: N's record names no reader past the seal"
+    elif printf '%s' "$sealed" | grep -qF "$reader"; then
+      echo "SEAL-RESULT[$c]: MARKED: N's record names $reader (sealedReads $sealed)"
+    else
+      echo "SEAL-RESULT[$c]: OTHER: N's record names other readers: $sealed"
+    fi
+    return
+  fi
   if [ "$c" = toolchainrecord ]; then
     mk "$c" reflect 0
     local rc=0 u sealed used
@@ -319,10 +382,11 @@ import all Lean.Environment'
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
   edit "$c" "$c"
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
+  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
   local s1 n rebuilt=no
-  s1=$(value "$c-s1.out"); n=$(nline "$c-s1.out")
+  s1=$(value "$c-s1.out")
+  n="$(nline "$c-s1.out"); $(grep -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | head -n 1 | cut -c1-300)"
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
@@ -337,7 +401,9 @@ import all Lean.Environment'
   fi
 }
 
+ran=0
 for c in $CASES; do
+  ran=$((ran + 1))
   # each case's output to a file of its own, then to the test's log (a `tee /dev/stderr` would reopen and truncate it)
   run_case "$c" > "case-$c.log" 2>&1
   cat "case-$c.log"
@@ -347,6 +413,7 @@ for c in $CASES; do
   want=$(required "$c")
   [ "$got" = "$want" ] || failed+=("$c=${got:-none} (requires $want)")
 done
+if [ "$ran" -eq 0 ]; then echo "SEAL-SUMMARY: FAIL: no case to run"; exit 2; fi
 if [ "${#failed[@]}" -ne 0 ]; then
   echo "SEAL-SUMMARY: FAIL: ${failed[*]}"
   exit 1
