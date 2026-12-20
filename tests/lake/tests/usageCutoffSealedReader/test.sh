@@ -194,7 +194,7 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
     externsym)
       # the interpreter runs an `@[extern]` declaration only from native code: K is precompiled, in a library of its
       # own, so that N loads K's shared library and no shared library of M
-      printf '\n[[lean_lib]]\nname = "TK"\nprecompileModules = true\n' >> "$1/lakefile.toml"
+      printf '\n[[lean_lib]]\nname = "TK"\nroots = ["TK.K"]\nprecompileModules = true\n' >> "$1/lakefile.toml"
       mkdir -p "$1/TK"
       printf 'import Lean\n/-- The toolchain'"'"'s raw, unrecorded lookup of an imported constant, bound to an opaque of this module. -/\n@[extern "lean_imported_consts_find_entry_cached_raw"]\nopaque T.rawFind : @& Lean.ImportedConsts Lean.ConstantInfo → @& Lean.Name → Option (Lean.ConstantInfo × Nat)\n' \
         > "$1/TK/K.lean"
