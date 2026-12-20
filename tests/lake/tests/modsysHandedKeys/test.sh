@@ -8,7 +8,8 @@
 #   keyed   the value of T.k, which is exposed (the public `.olean`): the control, which every importer keys
 # The importer N.N reads Dep at elaboration and logs `KEYS-VALUE: <value>`, by one of two routes:
 #   path    (default options) the bytes of each file the setup (`lean --setup`) hands for T.Dep, by the paths in the
-#           setup file that `/proc/self/cmdline` names: a compile that reads a handed path directly
+#           setup file that `/proc/self/cmdline` names: a compile that reads a handed path directly. The reader fails
+#           the compile when it finds no `--setup`, no entry for T.Dep, or no `.olean` in it
 #   api     (`Elab.inServer = true` in N's lean options, which a package may set) the docstring of T.g
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
 #           that option selects
@@ -16,6 +17,8 @@
 #   plain      `module`, `import T.Dep`          public     `module`, `public import T.Dep`
 #   meta       `module`, `meta import T.Dep`     all        `module`, `import all T.Dep`
 #   nonmodule  a plain file, `import T.Dep`
+#   misnamed   (path only) the negative control: `plain`, but the reader looks for an entry T.Missing; its compile
+#              must fail with the reader's message, so the run is INVALID
 #   trans      (api only) `module`, `import T.Mid`; T.Mid imports T.Dep privately, N evaluates T.mid = T.f + 100
 #   leanir     `compiler.postponeCompile`: L.B `import all`s L.M, which imports L.N privately; L.B calls L.N's
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
@@ -27,10 +30,14 @@
 #   NO GAP     the two values are equal
 #   RECOMPILED (edit keyed) the incremental build compiled N again and the two values are equal
 #   INVALID    a build failed, the edit changed T.Dep's public `.olean` (server, ir) or left the part it targets
-#              unchanged, or (keyed) the edit did not change the public `.olean`
-# The test fails unless every server/ir/sig run gives NO GAP and every keyed run gives RECOMPILED; it fails on an
-# empty case set.
-: "${CASES=path-plain path-public path-meta path-all path-nonmodule api-plain api-public api-meta api-all api-trans leanir}"
+#              unchanged, or (keyed) the edit did not change the public `.olean` or, on the path route, the reader's
+#              value
+# A line `KEYS-PARTS[CASE/EDIT]: OK|BAD` per run of a path case and of leanir: the parts the build handed (for path, of
+# T.Dep; for leanir, of L.M and L.N in L.B's `leanir` setup) must be exactly those its importer's trace keys
+# (`allowed`).
+# The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
+# the reader's message, and every KEYS-PARTS line OK; it fails on an empty case set.
+: "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
 unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
@@ -47,30 +54,31 @@ MID='module
 import T.Dep
 public def T.mid : Nat := T.f + 100
 '
-# The importer's reader. PATH_READ: the file bytes of each part the setup hands for T.Dep (`olean` included, so that
-# the keyed edit shows in the value too); API_READ: what the environment shows of T.g's docstring and T.f's value.
+# The importer's reader. PATH_READ: the file bytes of each part the setup hands for ENTRY (T.Dep; `olean` included, so
+# that the keyed edit shows in the value too). It fails the compile when it cannot read: no `--setup` argument, no entry
+# for ENTRY, or no `.olean` among the parts. API_READ: what the environment shows of T.g's docstring and T.f's value.
 PATH_READ='open Lean Elab Command in
 run_cmd do
   let args := String.fromUTF8! (← IO.FS.readBinFile "/proc/self/cmdline") |>.splitOn "\x00"
-  let setup? := (args.zip (args.drop 1)).find? (·.1 == "--setup") |>.map (·.2)
+  let some setup := (args.zip (args.drop 1)).find? (·.1 == "--setup") |>.map (·.2)
+    | throwError "KEYS-READER: the compile has no --setup argument"
+  let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile setup)
+  let .ok (.arr rows) := j.getObjVal? "importArts" >>= (·.getObjVal? "ENTRY")
+    | throwError "KEYS-READER: the setup hands no entry ENTRY"
   let mut parts : Array String := #[]
-  if let some setup := setup? then
-    let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile setup)
-    match j.getObjVal? "importArts" >>= (·.getObjVal? "T.Dep") with
-    | .ok (.arr rows) =>
-      for row in rows do
-        if let .arr ps := row then
-          for p in ps do
-            if let .str p := p then
-              let ext := if p.endsWith ".olean.server" then "server"
-                else if p.endsWith ".olean.private" then "private"
-                else if p.endsWith ".ir.sig" then "irsig"
-                else if p.endsWith ".ir" then "ir"
-                else if p.endsWith ".olean" then "olean" else "other"
-              parts := parts.push s!"{ext}={hash (← IO.FS.readBinFile p)}"
-    | _ => parts := parts.push "no-entry"
-  let v := if setup?.isNone then "no-setup" else ",".intercalate (parts.qsort (· < ·)).toList
-  logInfo m!"KEYS-VALUE: {v}"'
+  for row in rows do
+    let .arr ps := row | throwError "KEYS-READER: a row of ENTRY is no array"
+    for p in ps do
+      let .str p := p | throwError "KEYS-READER: a path of ENTRY is no string"
+      let ext := if p.endsWith ".olean.server" then "server"
+        else if p.endsWith ".olean.private" then "private"
+        else if p.endsWith ".ir.sig" then "irsig"
+        else if p.endsWith ".ir" then "ir"
+        else if p.endsWith ".olean" then "olean" else "other"
+      parts := parts.push s!"{ext}={hash (← IO.FS.readBinFile p)}"
+  unless parts.any (·.startsWith "olean=") do
+    throwError "KEYS-READER: no .olean of ENTRY was read"
+  logInfo m!"KEYS-VALUE: {",".intercalate (parts.qsort (· < ·)).toList}"'
 API_READ='open Lean Elab Command in
 run_cmd do
   let env ← getEnv
@@ -114,14 +122,17 @@ mk() {
   # `import Lean` beside `meta import Lean`: the reader's `unsafe` term compiles a declaration of N that is not meta
   local header
   case "$kind" in
-    plain) header='module\nimport Lean\nmeta import Lean\nimport T.Dep\n' ;;
+    plain|misnamed) header='module\nimport Lean\nmeta import Lean\nimport T.Dep\n' ;;
     public) header='module\nimport Lean\nmeta import Lean\npublic import T.Dep\n' ;;
     meta) header='module\nimport Lean\nmeta import Lean\nmeta import T.Dep\n' ;;
     all) header='module\nimport Lean\nmeta import Lean\nimport all T.Dep\n' ;;
     nonmodule) header='import Lean\nimport T.Dep\n' ;;
     trans) header='module\nimport Lean\nmeta import Lean\nimport T.Mid\n' ;;
   esac
-  local body=$PATH_READ
+  # the negative control `misnamed` looks for an entry the setup does not hand: its reader must fail the compile
+  local entry=T.Dep
+  [ "$kind" = misnamed ] && entry=T.Missing
+  local body=${PATH_READ//ENTRY/$entry}
   if [ "$route" = api ]; then
     # name literals without an existence check: under `trans`, T.g is out of N's scope
     local q='`' f=T.f
@@ -137,8 +148,34 @@ edits_of() {
   case "$1" in
     leanir) echo sig ;;
     api-trans) echo ir ;;
+    path-misnamed) echo server ;;
     *) echo server ir keyed ;;
   esac
+}
+
+# allowed CASE: the parts a build hands, by kind (`ImportArtsFor`): for a path case, of T.Dep, as its reader names them;
+# for leanir, `M:` and `N:` the parts of L.M and L.N that L.B's `leanir` setup hands
+allowed() {
+  case "$1" in
+    path-plain|path-public) echo olean ;;
+    path-meta) echo ir irsig olean ;;
+    path-all|path-nonmodule) echo ir irsig olean private server ;;
+    leanir) echo M:ir M:irsig M:olean M:private M:server N:irsig N:olean ;;
+  esac
+}
+# handed DIR OUT: the parts the case's build handed, sorted, in `allowed`'s form
+handed() {
+  if [ -d "$1/L" ]; then
+    python3 - "$1/.lake/build/ir/L/B.irsetup.json" <<'PY'
+import json, sys
+arts = json.load(open(sys.argv[1]))['importArts']
+exts = (('olean', 'server', 'private'), ('irsig', 'ir'))
+print(' '.join(sorted(f'{m[2:]}:{exts[i][j]}' for m in ('L.M', 'L.N') for i, row in enumerate(arts.get(m, []))
+                      for j, _ in enumerate(row))))
+PY
+  else
+    value "$1" "$2" | tr ',' '\n' | sed 's/=.*//' | sort | tr '\n' ' ' | sed 's/ $//'
+  fi
 }
 
 # build DIR OUT: build the case's targets in DIR, output to OUT
@@ -178,6 +215,18 @@ run() {
   build "$d" "$d-0.out" || rc0=$?
   local v0 o0 t0
   v0=$(value "$d" "$d-0.out"); o0=$(part "$d" olean); t0=$(part "$d" "$(target_part "$e")")
+  # the parts the build handed, against those its importer's trace keys
+  local want_parts h0
+  want_parts=$(allowed "$c")
+  if [ -n "$want_parts" ]; then
+    h0=$(handed "$d" "$d-0.out")
+    if [ "$rc0" -eq 0 ] && [ "$h0" = "$want_parts" ]; then
+      echo "KEYS-PARTS[$c/$e]: OK: handed '$h0'"
+    else
+      echo "KEYS-PARTS[$c/$e]: BAD: handed '$h0', allowed '$want_parts' (build exit $rc0)"
+      failed+=("$c/$e:parts")
+    fi
+  fi
   edit "$d" "$e"
   build "$d" "$d-1.out" || rc1=$?
   local v1 o1 t1 rebuilt=kept
@@ -194,6 +243,7 @@ run() {
     out="INVALID: a build failed or gave no value (exits $rc0 $rc1 $rc2); $facts"
   elif [ "$e" = keyed ]; then
     if [ "$o0" = "$o1" ]; then out="INVALID: the keyed edit left the public .olean unchanged; $facts"
+    elif [ "$v0" = "$v2" ] && [ "${c%%-*}" = path ]; then out="INVALID: the reader saw no change of the public .olean; $facts"
     elif [ "$rebuilt" = recompiled ] && [ "$v1" = "$v2" ]; then out="RECOMPILED: $facts"
     elif [ "$v1" != "$v2" ]; then out="GAP: $facts"
     else out="KEPT: $facts"
@@ -205,6 +255,14 @@ run() {
   fi
   echo "KEYS-RESULT[$c/$e]: $out"
   local want="NO GAP"; [ "$e" = keyed ] && want=RECOMPILED
+  # the negative control: the reader of an entry the setup does not hand must fail the compile, with its own message
+  if [ "$c" = path-misnamed ]; then
+    want=INVALID
+    if ! grep -q 'KEYS-READER: the setup hands no entry T.Missing' "$d-0.out"; then
+      echo "KEYS-CONTROL[$c/$e]: BAD: the build did not fail with the reader's message"
+      failed+=("$c/$e:control")
+    fi
+  fi
   case "$out" in "$want:"*) ;; *) failed+=("$c/$e") ;; esac
 }
 
