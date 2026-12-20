@@ -19,7 +19,8 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
 * `upper-bound PREFIX UNSPLIT OUT`: every private kernel constant of `PREFIX.ir.sig` must equal the
   constant of the same name in `UNSPLIT.olean`, including its kind, universes, type and other fields;
 * `public-types PREFIX UNSPLIT OUT`: compare exported public types and ordered universe names without
-  renaming or hashing. Print and exclude only unsafe-rec auxiliaries of locally deferred owners;
+  renaming or hashing. Print and exclude only an unsafe-rec auxiliary that is missing from the split
+  file, present unsplit, and owned by a deferred partial definition (original kind `.opaque`);
 * `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
   `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
 
@@ -31,6 +32,8 @@ A line `plant-level-order PREFIX NAME DST` reverses a public placeholder's unive
 in a copy of its exported `.olean`, leaving its type unchanged.
 A line `plant-aux-type PREFIX NAME DST` changes a non-deferred owner's unsafe-rec auxiliary type
 in a copy of its exported `.olean`, so that an overly broad exclusion fails its control.
+A line `plant-present-aux PREFIX UNSPLIT NAME DST` copies an unsplit unsafe-rec auxiliary into a
+split exported file with the wrong type, so a present excluded-owner auxiliary is still compared.
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -472,12 +475,17 @@ unsafe def publicTypes (pfx unsplit out : String) : IO Bool := do
   let other ← readModuleDataParts #[unsplit ++ ".olean"]
   let some (data, _) := data[0]? | return false
   let some (other, _) := other[0]? | return false
-  -- A public file cannot create a body's unsafe-rec implementation. Exclude only the compiler's
-  -- exact auxiliary suffix with a locally recorded deferred owner, not other internal names.
+  -- A public file cannot create a deferred partial definition's unsafe-rec implementation. Permit
+  -- only that missing split name; if the auxiliary is present, compare it normally.
   let deferred := data.entries.foldl (init := ({} : Std.HashSet Name)) fun s (ext, es) =>
     if privateToUserName ext == `Lean.splitPlaceholderExt then
       es.foldl (fun s e => s.insert (unsafeCast e : Name)) s
     else s
+  let originalKinds := data.entries.foldl (init := ({} : Std.HashMap Name ConstantKind))
+    fun m (ext, es) =>
+      if privateToUserName ext == `Lean.privateConstKindsExt then
+        es.foldl (fun m e => let (n, k) : Name × ConstantKind := unsafeCast e; m.insert n k) m
+      else m
   let publicConsts (d : ModuleData) : Std.HashMap Name ConstantInfo :=
     d.constants.foldl (init := {}) fun m c =>
       if isPrivateName c.name then m else m.insert c.name c
@@ -487,8 +495,9 @@ unsafe def publicTypes (pfx unsplit out : String) : IO Bool := do
   let mut compared := 0
   for n in names.toArray.qsort Name.lt do
     if let some owner := isUnsafeRecName? n then
-      if deferred.contains owner && a.contains owner then
-        h.putStrLn s!"excluded {n}: unsafe-rec auxiliary of deferred {owner}; body unavailable in public file"
+      if deferred.contains owner && originalKinds[owner]? == some .opaque &&
+          a.contains owner && !a.contains n && b.contains n then
+        h.putStrLn s!"excluded {n}: missing unsafe-rec auxiliary of deferred partial {owner}; body unavailable in public file"
         continue
     match a[n]?, b[n]? with
     | some c, some d =>
@@ -535,6 +544,29 @@ unsafe def plantAuxType (pfx name dst : String) : IO Bool := do
   saveModuleDataParts modName #[(dst ++ ".olean", { data with constants := constants })]
   return true
 
+/-- Copy an unsplit auxiliary into the split exported view with an intentionally wrong type. -/
+unsafe def plantPresentAux (pfx unsplit name dst : String) : IO Bool := do
+  let (modName, _) ← moduleOf pfx
+  let data ← readModuleDataParts #[pfx ++ ".olean"]
+  let other ← readModuleDataParts #[unsplit ++ ".olean"]
+  let some (data, _) := data[0]? | return false
+  let some (other, _) := other[0]? | return false
+  let some aux := other.constants.find? (·.name.toString == name)
+    | IO.eprintln s!"missing unsplit auxiliary {name}"; return false
+  -- Preserve the real exported representation; the deliberate corruption is only its type.
+  let bad : ConstantInfo ← match aux with
+    | .axiomInfo c => pure (.axiomInfo { c with type := mkConst ``String })
+    | .defnInfo c => pure (.defnInfo { c with type := mkConst ``String })
+    | .opaqueInfo c => pure (.opaqueInfo { c with type := mkConst ``String })
+    | _ => do IO.eprintln s!"unexpected kind of unsplit auxiliary {name}: {kindOf aux}"; return false
+  let data := match data.constants.findIdx? (·.name == bad.name) with
+    | some i => { data with constants := data.constants.set! i bad }
+    | none => { data with
+        constNames := data.constNames.push bad.name
+        constants := data.constants.push bad }
+  saveModuleDataParts modName #[(dst ++ ".olean", data)]
+  return true
+
 /-- Writes to `dst` (`.ir.sig` and `.ir`) the IR files of the module whose build outputs are `pfx`,
 without the constant `name` in the `.ir.sig`. -/
 unsafe def plantDrop (pfx name dst : String) : IO Bool := do
@@ -562,6 +594,7 @@ unsafe def mainUnsafe (args : List String) : IO UInt32 := do
       | ["plant-late", pfx, dst] => plantLateFailure pfx dst
       | ["plant-level-order", pfx, name, dst] => plantLevelOrder pfx name dst
       | ["plant-aux-type", pfx, name, dst] => plantAuxType pfx name dst
+      | ["plant-present-aux", pfx, unsplit, name, dst] => plantPresentAux pfx unsplit name dst
       | ["oracle", pfx, out] => oracle pfx out
       | ["synth-jump", pfx, out] => synthJumpCheck pfx out
       | ["upper-bound", pfx, unsplit, out] => upperBound pfx unsplit out

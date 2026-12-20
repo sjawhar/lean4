@@ -39,15 +39,17 @@ linking and execution remain supported.
 
 The split/unsplit public-type comparison states this limit explicitly. It
 excludes a name only when `Compiler.isUnsafeRecName?` recognises the exact
-`_unsafe_rec` suffix and its owner is recorded as a deferred declaration of
-that module. It prints each excluded name and the reason. An unsafe-rec
-auxiliary of a non-deferred owner is still compared. The C, LCNF and IR
-comparisons are not relaxed by this exclusion.
+`_unsafe_rec` suffix, the owner is a deferred declaration whose original kind is
+`.opaque` (a deferred `partial def`), the auxiliary is absent from the split
+exported file, and the unsplit file exports it. It prints each excluded name
+and the reason. If the split file exports the auxiliary, the comparison checks
+it normally. An unsafe-rec auxiliary of a non-deferred owner is also compared.
+The C, LCNF and IR comparisons are not relaxed by this exclusion.
 
 The native `partialClient` fixture imports `SplitMod.Partial` with an ordinary
-module import, calls `steps 6`, links, and must print exactly `8`. A planted
-type change to a non-deferred owner's unsafe-rec auxiliary must also be
-rejected by the public-type comparison.
+module import, calls `steps 6`, links, and must print exactly `8`. Planted type
+changes must be rejected for a non-deferred owner's auxiliary and for a present
+`steps._unsafe_rec` auxiliary.
 
 A proof-only splitter that moves theorem proofs, not partial definitions, does
 not encounter this auxiliary-name limit in the declarations it moves.

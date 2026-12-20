@@ -185,6 +185,18 @@ lean --run IrDump.lean work/aux-type-jobs || fail "IrDump failed on the auxiliar
 grep '^mismatch recF._unsafe_rec type$' work/aux-type-control ||
   fail "control: a non-deferred owner's unsafe-rec auxiliary was excluded"
 echo "== public-type exclusion control: non-deferred unsafe-rec auxiliary remains checked"
+# An excluded owner's auxiliary must be compared normally if it is present in the split file.
+partialLib=split_module/.lake/build/lib/lean/SplitMod/Partial
+plantedPresent=work/planted-present/$partialLib
+mkdir -p "$(dirname "$plantedPresent")"
+{
+  echo "plant-present-aux work/split/$partialLib work/unsplit/$partialLib steps._unsafe_rec $plantedPresent"
+  echo "public-types $plantedPresent work/unsplit/$partialLib work/present-aux-control"
+} > work/present-aux-jobs
+lean --run IrDump.lean work/present-aux-jobs || fail "IrDump failed on the present-auxiliary control"
+grep '^mismatch steps._unsafe_rec type$' work/present-aux-control ||
+  fail "control: a present unsafe-rec auxiliary with a wrong type was excluded"
+echo "== public-type presence control: present deferred auxiliary with wrong type is rejected"
 # Controls of the comparison itself, each of which must report a difference:
 # - C: two functions that differ only in a string literal that reads like a local variable name
 #   (the renumbering of locals must leave literals alone), and, as the control's own control, two that
