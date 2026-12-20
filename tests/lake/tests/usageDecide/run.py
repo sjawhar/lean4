@@ -5,11 +5,13 @@ build, the caller (a) of the design (dispatch://LINUX-2693/artifact/usage-decide
 `Facts Id` that hold, at once, the answers its facts gave, and logs `usage decide replay: M: same` or an error with both
 decisions; with LAKE_USAGE_DECIDE_EAGER, Lake also decides through `decidePure` on facts read eagerly from the same
 files, as the gate reads them (`usage decide eager: M: same`), which catches a lazy reader that drifts from the files.
-Each expected module's decisions must replay the same, and decide the same eagerly. Two controls run the row
-`keep_unused_change` with one side damaged, and its expected module must log a disagreement, which shows that one is
-seen: `control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), and
-`control_eager_perturb` feeds the eager reader the `.olean`'s bytes with one byte changed
-(LAKE_USAGE_DECIDE_EAGER=perturb). The merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
+Each expected module's decisions must replay the same, and decide the same eagerly. Three controls run a row with one
+side damaged, and its expected module must log a disagreement, which shows that one is seen: on `keep_unused_change`,
+`control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), and `control_eager_perturb`
+feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb); on
+`compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's edges
+(LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must then
+not refuse at the seal (`seal-breach`). The merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
@@ -35,12 +37,15 @@ LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"
 DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
 BUILT = re.compile(r"Built (\S+)")
 CHECKS = re.compile(r"usage decide (replay|eager): (\S+): (same|differs)")
-# The row the controls run, and each control's setting and the check that must disagree
-CONTROL_ROW = "keep_unused_change"
+# Each control: its setting, the check that must disagree, its row, and a site the damaged side must not refuse at
 CONTROLS = {
-    "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay"),
-    "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager"),
+    "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay", "keep_unused_change", None),
+    "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager", "keep_unused_change", None),
+    "control_drop_import_all": ("LAKE_USAGE_DECIDE_EAGER", "drop-import-all", "eager", "compile_seal_breach",
+                                "seal-breach"),
 }
+# The disagreement line of a check: `usage decide CHECK: M: differs: Lake ...; DAMAGED-SIDE ...`
+DIFFERS = re.compile(r"usage decide (replay|eager): (\S+): differs: .*; (?:decidePure|eager) (.*)$")
 
 
 def fail_row(why):
@@ -152,7 +157,7 @@ def run_row(row, lake, root, control=None):
     env = dict(os.environ, LAKE_USAGE_CUTOFF="1", LAKE_USAGE_CUTOFF_TRACE="1", LAKE_CACHE_DIR="",
                LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY="1", LAKE_USAGE_DECIDE_EAGER="1")
     if control:
-        var, value, _ = CONTROLS[control]
+        var, value = CONTROLS[control][:2]
         env[var] = value
     write_files({"lakefile.toml": LAKEFILE})
     write_files(row["base"])
@@ -168,10 +173,14 @@ def run_row(row, lake, root, control=None):
             damage(row["damage"], row["expect"][0]["module"])
         rc, last = build(lake, env, f"edit{i}.log")
         if control and i == len(row["edits"]) - 1:
-            mod, check = row["expect"][0]["module"], CONTROLS[control][2]
-            if any(m.groups() == (check, mod, "differs") for m in CHECKS.finditer(last)):
-                return True, ""
-            return False, f"no disagreement of the {check} check logged for {mod} (rc {rc}):\n{last[-3000:]}"
+            mod, (_, _, check, _, forbidden) = row["expect"][0]["module"], CONTROLS[control]
+            damaged = [m.group(3) for line in last.splitlines() if (m := DIFFERS.search(line))
+                       and m.group(1) == check and m.group(2) == mod]
+            if not damaged:
+                return False, f"no disagreement of the {check} check logged for {mod} (rc {rc}):\n{last[-3000:]}"
+            if forbidden and any(d.startswith(f"compile at {forbidden}:") for d in damaged):
+                return False, f"the damaged {check} side of {mod} still refused at {forbidden}: {damaged}"
+            return True, ""
         if rc != 0:
             return False, f"edit {i} does not build (rc {rc}):\n{last[-3000:]}"
     decisions = {}
@@ -234,13 +243,13 @@ def main():
         print(f"CASE {row['name']}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
         if ok is False:
             failed.append(row)
-    row = next((r for r in rows if isinstance(r, dict) and r.get("name") == CONTROL_ROW), None)
-    for control in CONTROLS:
+    for control, (_, _, _, row_name, _) in CONTROLS.items():
         if only and control not in only:
             continue
         ran += 1
+        row = next((r for r in rows if isinstance(r, dict) and r.get("name") == row_name), None)
         try:
-            ok, why = run_row(row, lake, root, control) if row else (False, f"no row {CONTROL_ROW}")
+            ok, why = run_row(row, lake, root, control) if row else (False, f"no row {row_name}")
         except Exception as e:
             ok, why = False, f"{type(e).__name__}: {e}"
         finally:

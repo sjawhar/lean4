@@ -339,5 +339,60 @@
     "modules": [
       "Fix/MM.lean"
     ]
+  },
+  {
+    "name": "compile_seal_breach",
+    "base": {
+      "Fix/K.lean": "module\nimport all Lean.Environment\npublic def Fix.k : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.K\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.K, of its closure, can read imported data past the seal (Fix.K reaches Lean.Environment through `import all`)"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/K.lean"
+    ]
+  },
+  {
+    "name": "keep_import_all_unsealed",
+    "base": {
+      "Fix/K.lean": "module\nimport all Lean.Data.Json\npublic def Fix.k : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.K\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/K.lean"
+    ]
   }
 ]
