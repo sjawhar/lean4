@@ -206,6 +206,58 @@ def badAxioms (c : Name) : StateT St MetaM Bool := do
   modify fun s => { s with axioms := s.axioms.insert c bad }
   return bad
 
+/-- Whether `k` is `sorryAx` or a non-standard axiom whose type is a proposition. -/
+def isBadAxiomConst (k : Name) : StateT St MetaM Bool := do
+  if k == ``sorryAx then return true
+  if standardAxioms.contains k then return false
+  let some (.axiomInfo ax) := (← getEnv).find? k | return false
+  match (← get).propAxiom.find? k with
+  | some p => return p
+  | none =>
+    let p ← try isProp ax.type catch _ => pure true
+    modify fun s => { s with propAxiom := s.propAxiom.insert k p }
+    return p
+
+/-- A reference path from `c` to a constant whose own type or value names a bad axiom (`isBadAxiomConst`), and that
+axiom, following only constants whose closure has one (`badAxioms`), breadth first. -/
+def axiomPath (c : Name) : StateT St MetaM (Option (Name × Array Name)) := do
+  let env ← getEnv
+  let mut parent : NameMap Name := {}
+  let mut seen : NameSet := ({} : NameSet).insert c
+  let mut queue : Array Name := #[c]
+  let mut i := 0
+  while h : i < queue.size do
+    let x := queue[i]
+    i := i + 1
+    let some ci := env.find? x | continue
+    let value? := match ci with
+      | .opaqueInfo v => some v.value
+      | _ => ci.value?
+    let cs := ci.type.getUsedConstants ++ (value?.elim #[] (·.getUsedConstants))
+    for k in cs do
+      if ← isBadAxiomConst k then
+        let mut path := #[x]
+        let mut cur := x
+        let mut n := 0
+        while n < 64 do
+          match parent.find? cur with
+          | some p => path := path.push p; cur := p; n := n + 1
+          | none => break
+        return some (k, path.reverse)
+    for k in cs do
+      unless seen.contains k do
+        if ← badAxioms k then
+          seen := seen.insert k
+          parent := parent.insert k x
+          queue := queue.push k
+  return none
+
+/-- The whole-value rule's reason for `c`, with the bad axiom and the path to the constant that names it. -/
+def axiomWhyOf (c : Name) : StateT St MetaM String := do
+  match ← axiomPath c with
+  | some (ax, path) => return s!"whole value depends on {ax} via {" > ".intercalate (path.toList.map toString)}"
+  | none => return "whole value depends on sorry or a non-standard Prop axiom (path not found)"
+
 /-- One pass over `v`: each application spine whose head is a constant (the head and the arguments), and the constants
 that occur other than as a spine head. Shared subterms are visited once. -/
 def spines (v : Expr) : Array (Name × Array Expr) × NameSet := Id.run do
@@ -320,10 +372,11 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     for p in es do evalSites := evalSites.push (n, p)
     for u in us do unsafeSites := unsafeSites.push (n, u)
     -- the whole-value axiom rule: a false proof anywhere in runnable code can reach a cast through a variable
-    let mut bad := false
+    let mut bad? : Option Name := none
     for c in v.getUsedConstants do
-      if ← badAxioms c then bad := true; break
-    if bad then hits := hits.push { src := n, why := axiomWhy, exempt := false }
+      if ← badAxioms c then bad? := some c; break
+    if let some c := bad? then
+      hits := hits.push { src := n, why := s!"{← axiomWhyOf c} (from {n})", exempt := false }
     visited := visited.insert n
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some n) r
@@ -336,7 +389,7 @@ def analyze (env : Environment) (roots : Array Name) (extra : Array (Name × Exp
     for why in rs do hits := hits.push { src := w, why, exempt := isExempt env w }
     for p in es do evalSites := evalSites.push (w, p)
     for u in us do unsafeSites := unsafeSites.push (w, u)
-    if ← badAxioms w then hits := hits.push { src := w, why := axiomWhy, exempt := isExempt env w }
+    if ← badAxioms w then hits := hits.push { src := w, why := ← axiomWhyOf w, exempt := isExempt env w }
     for r in refs do
       (parent, visited, queue) := enqueue parent visited queue (some w) r
   let chain (w : Name) : String := Id.run do
