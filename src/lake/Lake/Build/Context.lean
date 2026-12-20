@@ -281,9 +281,8 @@ public structure DecisionTerminal where
 
 /-- What the usage-cutoff decision records note of a module's job while it runs (`DecisionSink.progress`). -/
 public structure DecisionProgress where
-  /-- The job's work ran: its presetup succeeded. -/
-  started : Bool := false
-  /-- A compile of the module began (`Lake.Module.buildLean`). -/
+  /-- A compile of the module began, locally (`Lake.Module.buildLean`) or on the build service, where it failed if the
+  job failed (`Lake.Module.buildRemote`). -/
   compiling : Bool := false
   /-- The last result the job noted, which its end writes as its terminal record. -/
   terminal? : Option DecisionTerminal := none

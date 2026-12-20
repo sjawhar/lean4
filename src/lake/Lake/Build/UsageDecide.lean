@@ -606,21 +606,55 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     kernelDisjoint := fun changed => do (← getUsage).kernelDisjoint presetup hashes importArts changed
   }
 
+/-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
+`extraRecorded` and `prefetch`), and the module it was read for, if any. -/
+abbrev FailedRead := String × Option Name
+
+/-- `f` with each accessor that throws noting `error` for its fact through `note` (a view or an `extra` `.olean` as
+not read: absent) and the fact in `failed`, then throwing again, so that the decision record keeps an attempt whose read
+failed (`Module.usageVerdict`). It changes neither an answer nor an exception. -/
+def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
+    (note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit) (failed : IO.Ref (Option FailedRead)) :
+    UsageDecide.Facts JobM :=
+  let guard {α : Type} (fact : String) (module? : Option Name) (onThrow : UsageDecide.FactReads → UsageDecide.FactReads)
+      (x : JobM α) : JobM α := do
+    try x catch e =>
+      note onThrow
+      failed.set (some (fact, module?))
+      throw e
+  let scalar {α : Type} (fact : String) (x : JobM α) : JobM α := guard fact none (·.set fact "error") x
+  { f with
+    binding := scalar "binding" f.binding
+    modsys := scalar "modsys" f.modsys
+    closureChangedFast := scalar "closureChangedFast" f.closureChangedFast
+    recordedClosure := scalar "recordedClosure" f.recordedClosure
+    usage := scalar "usage" f.usage
+    view := fun mm => guard "views" (some mm) (fun r => {r with views := r.views.insert mm false}) (f.view mm)
+    kind := fun mm => guard "kind" (some mm) id (f.kind mm)
+    extraRecorded := fun mm => guard "extraRecorded" (some mm) id (f.extraRecorded mm)
+    extraOlean := fun mm =>
+      guard "extraOlean" (some mm) (fun r => {r with extraOleans := r.extraOleans.insert mm false}) (f.extraOlean mm)
+    prefetch := fun ms => guard "prefetch" none id (f.prefetch ms)
+    importOrder := scalar "importOrder" f.importOrder
+    resolved := scalar "resolved" f.resolved
+    kernelDisjoint := fun changed => scalar "kernelDisjoint" (f.kernelDisjoint changed) }
+
 /--
 Decides a stale module from its usage records (`UsageDecide.decide` over `Module.usageFacts`). The records are
 `files`: by default the module's own, in its build directory; the usage index's lookup
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in `hashes`,
-the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
+the module's decision (`ContentHashes`). With `reads?`, notes what the decision read (`UsageDecide.FactReads`) and the
+fact whose read threw, if one did (`Facts.noteThrows`). Counted in `BuildContext.usageCutoffInFlight` while it runs
 (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
-    (recordReads := false) : JobM (UsageDecide.Decision × Option UsageDecide.FactReads) := countedInFlight do
+    (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none) :
+    JobM UsageDecide.Decision := countedInFlight do
   let facts ← mod.usageFacts presetup importArts hashes files
-  unless recordReads do return (← UsageDecide.decide facts, none)
-  let reads ← IO.mkRef ({} : UsageDecide.FactReads)
-  let decision ← UsageDecide.decide (facts.recording fun g => reads.modify g)
-  return (decision, some (← reads.get))
+  let some (reads, failed) := reads? | UsageDecide.decide facts
+  let note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit := fun g => reads.modify g
+  UsageDecide.decide ((facts.noteThrows note failed).recording note)
 
 /--
 A usage-cutoff decision record (`LAKE_USAGE_DECISIONS`), one JSON object per line: its format version
@@ -692,18 +726,36 @@ public def decisionCandidateJson (entry? : Option String) : Json :=
 /-- Checks all recorded imported reads and logs the verdict, including every compile reason,
 under LAKE_USAGE_CUTOFF_TRACE with verbose output. With decision records on (`LAKE_USAGE_DECISIONS`), writes the
 attempt: its candidate (`entry?`: the module's own outputs, or the usage index entry), its decision, the site and reason
-of a refusal, and the facts it read (`UsageDecide.FactReads`). -/
+of a refusal, and the facts it read (`UsageDecide.FactReads`). A decision whose read throws is written too, as a
+compile at a `read-error` site that names the fact whose read threw (`Facts.noteThrows`; none if the read was not one of
+the facts) and the module it was read for, with that fact `error`; the exception then goes on as before (the usage
+index's lookup compiles, and the module's own decision fails the job). -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (entry? : Option String := none) : JobM UsageVerdict := do
   let recording := (← getBuildContext).decisionSink?.isSome
-  let (decision, reads?) ← mod.usageDecision presetup importArts hashes files (recordReads := recording)
-  if recording then
-    let (cls, site, reason) := match decision with
-      | .keep => ("keep", Json.null, Json.null)
-      | .compile site reason => ("compile", toJson site, toJson reason)
+  let reads ← IO.mkRef ({} : UsageDecide.FactReads)
+  let failed ← IO.mkRef (none : Option FailedRead)
+  let attempt (cls : String) (site reason : Json) : JobM Unit := do
     mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
-      ("site", site), ("reason", reason), ("facts", (reads?.getD {}).toJson)]
+      ("site", site), ("reason", reason), ("facts", (← reads.get).toJson)]
+  let decision ← id do
+    try
+      mod.usageDecision presetup importArts hashes files (reads? := if recording then some (reads, failed) else none)
+    catch e =>
+      if recording then
+        let failed? ← failed.get
+        let site : UsageDecide.RefusalSite :=
+          {rule := "read-error", check? := failed?.map (·.1), module? := some ((failed?.bind (·.2)).getD mod.name)}
+        let what := match failed? with
+          | some (fact, _) => s!"its fact {fact}"
+          | none => "its facts"
+        attempt "compile" (toJson site) (toJson s!"reading {what} failed")
+      throw e
+  if recording then
+    match decision with
+    | .keep => attempt "keep" .null .null
+    | .compile site reason => attempt "compile" (toJson site) (toJson reason)
   let verdict := match decision with
     | .keep => UsageVerdict.upToDate
     | .compile _ reason => .compile reason

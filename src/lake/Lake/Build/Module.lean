@@ -1924,25 +1924,83 @@ def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO
     | none => RemoteLogStart.now
   appendRemoteLog log "lean" mod.name.toString start o
 
+/-- Why a module's job that failed failed, from what has finished (`Module.jobFailure`). -/
+inductive JobFailure where
+  /-- A job of one of the module's direct imports that its presetup waits on failed. -/
+  | importFailed
+  /-- The build's cancellation token cut the job short (`--fail-fast`, after another job failed). -/
+  | canceled
+  /-- The job failed on its own: its presetup (a header it cannot read, an import it cannot find) or its work. -/
+  | own
+  deriving BEq
+
+/--
+Why `mod`'s job failed, with its final state `s`: `importFailed` when a job of one of the module's direct imports that
+the presetup waits on failed (an import that was only canceled did not, as the presetup's import fold takes it): its
+`elabArts`, its presetup, or, while the build's cancellation token is unset, its `metaExportInfo` (`fetchImportInfo`),
+which also waits on its `irArts`. Else `canceled` for a canceled job, else `own`. It reads only jobs that have
+finished, and waits for none: an import's job whose failure failed the presetup has finished, or the import's presetup
+has (then that job fails too).
+-/
+def Module.jobFailure (mod : Module) (store : IO.Ref BuildStore) (ctx : BuildContext) (s : JobState) :
+    BaseIO JobFailure := do
+  let snap ← store.get
+  let canceling ← match ctx.cancelTk? with
+    | some tk => tk.isSet
+    | none => pure false
+  -- The result of a job that the build started, if it has finished (read with no wait)
+  let finished? {α : Type} (job? : Option (Job α)) : BaseIO (Option (JobResult α)) := do
+    let some job := job? | return none
+    if ← IO.hasFinished job.task then return some job.task.get else return none
+  -- A failed job, but one that was only canceled (as the presetup's import fold takes it)
+  let failed {α : Type} (job? : Option (Job α)) : BaseIO Bool := do
+    return match ← finished? job? with
+      | some (.error _ si) => !si.canceled || si.log.maxLv ≥ .error
+      | _ => false
+  -- The direct imports, from the module's header if it was read: for each import, every package's
+  -- module of its name, as `fetchImportInfo` waits on each
+  let imports : Array Module := match (← finished? (snap.getInfo? mod.input)) with
+    | some (.ok input _) =>
+      -- Not a self-import: the module's own presetup, which it fails, would make it `importFailed`, not `own`
+      input.imports.filter (·.module != mod.name) |>.flatMap (ctx.workspace.findModules ·.module)
+    | _ => #[]
+  -- Once the cancellation token is set, an import's `metaExportInfo` also fails when the token canceled a
+  -- continuation it waits on (its `irArts`, after its `elabArts` succeeded), which the renewed state of a
+  -- registered job no longer says: so it counts only while the token is unset
+  let importFailed ← imports.anyM fun imp =>
+    failed (snap.getInfo? imp.elabArts) <||> failed (snap.getInfo? imp.presetup) <||>
+      (if canceling then pure false else failed (snap.getInfo? imp.metaExportInfo))
+  if importFailed then return .importFailed
+  -- A job that failed with no error of its own logged once the build was canceled was canceled
+  -- too, as a fetch is (`isCanceledFetch`)
+  if s.canceled || (canceling && !(s.log.hasEntries && s.log.maxLv ≥ .error)) then return .canceled
+  return .own
+
 /--
 Writes the terminal decision record of a module's job when the job ends, if the build writes decision records
 (`LAKE_USAGE_DECISIONS`). For a job that succeeded, it is the last result the job noted (`Module.noteTerminal`): a job
-that noted none writes `unrecorded`, which no test accepts. For a job that failed: `compileFailed` if a compile began
-and did not finish (`DecisionProgress.compiling`), `otherFailure` if the job's work ran, and `blocked` if it never ran
-(its presetup failed, which a failed dependency does; so does a header the presetup cannot read). A module's job runs
-once per build, so it writes one terminal record.
+that noted none writes `unrecorded`, which no test accepts. For a job that failed (`Module.jobFailure`):
+- `blocked` if a direct import's job failed, or if the build's cancellation token cut it short: it stopped because
+  another job failed;
+- else `compileFailed` if a compile of the module began, locally (`Module.buildLean`) or on the service, and did not
+  finish (`DecisionProgress.compiling`);
+- else `otherFailure`: its own presetup failed (a header it cannot read, an import it cannot find), or its work failed
+  outside a compile.
+A module's job runs once per build, so it writes one terminal record.
 -/
 def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts) :
-    SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ _ ctx _ => do
+    SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ store ctx _ => do
   let some sink := ctx.decisionSink? | return job
   job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
     let p ← sink.progress.atomically (return ((← get).find? mod.name).getD {})
-    let t : DecisionTerminal := match r with
-      | .ok .. => p.terminal?.getD {kind := "unrecorded"}
-      | .error .. =>
-        if p.compiling && !(p.terminal?.any (·.kind == "compiled")) then {kind := "compileFailed"}
-        else if p.started then {kind := "otherFailure"}
-        else {kind := "blocked"}
+    let t : DecisionTerminal ← match r with
+      | .ok .. => pure (p.terminal?.getD {kind := "unrecorded"})
+      | .error _ s => do
+        let failure ← mod.jobFailure store ctx s
+        if failure != .own then pure {kind := "blocked"}
+        else if p.compiling && !(p.terminal?.any (["compiled", "serviceHit"].contains ·.kind)) then
+          pure {kind := "compileFailed"}
+        else pure {kind := "otherFailure"}
     sink.write <| DecisionRecord.render mod.name "terminal"
       [("result", toJson t.kind), ("candidate", toJson t.candidate?)]
     return r
@@ -1950,55 +2008,20 @@ def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts
 /--
 Writes the line of a module job that ended before `fetchCore` wrote one: its presetup failed, so
 `Job.bindM` never ran the job's work, or `--fail-fast` canceled the job before or between its runs. The
-line is `import-failed` when a job of one of the module's direct imports that the presetup waits on
-failed (an import that was only canceled did not, as the presetup's import fold takes it): its
-`elabArts`, its presetup, or, while the build's cancellation token is unset, its `metaExportInfo`
-(`fetchImportInfo`), which also waits on its `irArts`. Else the line is `error` with code `canceled` for
-a canceled job, else `error` with code `setup`. It reads only jobs that have finished, and waits for
-none: an import's job whose failure failed the presetup has finished, or the import's presetup has (then
-that job fails too). The line is written before any reader sees the job's result. A module whose import
-failed is no failure of its own (`failedOnlyForService`), so the job logs no error; a line it cannot
-append is a warning in its log.
+line is `import-failed` when a job of one of the module's direct imports failed, `error` with code `canceled` for a
+canceled job, and else `error` with code `setup` (`Module.jobFailure`). The line is written before any reader sees the
+job's result. A module whose import failed is no failure of its own (`failedOnlyForService`), so the job logs no
+error; a line it cannot append is a warning in its log.
 -/
 def Module.writeUnwrittenLine (mod : Module) (line : ModuleLine) (job : Job ModuleOutputArtifacts) :
     SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ store ctx _ =>
   job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
     let .error e s := r | return r
     if ← line.written.get then return r
-    let snap ← store.get
-    let canceling ← match ctx.cancelTk? with
-      | some tk => tk.isSet
-      | none => pure false
-    -- The result of a job that the build started, if it has finished (read with no wait)
-    let finished? {α : Type} (job? : Option (Job α)) : BaseIO (Option (JobResult α)) := do
-      let some job := job? | return none
-      if ← IO.hasFinished job.task then return some job.task.get else return none
-    -- A failed job, but one that was only canceled (as the presetup's import fold takes it)
-    let failed {α : Type} (job? : Option (Job α)) : BaseIO Bool := do
-      return match ← finished? job? with
-        | some (.error _ si) => !si.canceled || si.log.maxLv ≥ .error
-        | _ => false
-    -- The direct imports, from the module's header if it was read: for each import, every package's
-    -- module of its name, as `fetchImportInfo` waits on each
-    let imports : Array Module := match (← finished? (snap.getInfo? mod.input)) with
-      | some (.ok input _) =>
-        -- Not a self-import: the module's own presetup, which it fails, would make the line
-        -- `import-failed`, not `error` with code `setup`
-        input.imports.filter (·.module != mod.name) |>.flatMap (ctx.workspace.findModules ·.module)
-      | _ => #[]
-    -- Once the cancellation token is set, an import's `metaExportInfo` also fails when the token canceled a
-    -- continuation it waits on (its `irArts`, after its `elabArts` succeeded), which the renewed state of a
-    -- registered job no longer says: so it counts only while the token is unset
-    let importFailed ← imports.anyM fun imp =>
-      failed (snap.getInfo? imp.elabArts) <||> failed (snap.getInfo? imp.presetup) <||>
-        (if canceling then pure false else failed (snap.getInfo? imp.metaExportInfo))
-    -- A job that failed with no error of its own logged once the build was canceled was canceled
-    -- too, as a fetch is (`isCanceledFetch`)
-    let canceled := s.canceled || (canceling && !(s.log.hasEntries && s.log.maxLv ≥ .error))
-    let o : RemoteOutcome :=
-      if importFailed then {result := "import-failed"}
-      else if canceled then .error "canceled"
-      else .error "setup"
+    let o : RemoteOutcome := match ← mod.jobFailure store ctx s with
+      | .importFailed => {result := "import-failed"}
+      | .canceled => .error "canceled"
+      | .own => .error "setup"
     let .error err ← (line.write mod o).toBaseIO | return r
     return .error e <| s.logEntry <| .warning (remoteLineAppendFailure mod.name.toString err)
 
@@ -3410,8 +3433,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let result ← match r with
     | .ok r => pure r
     | .error e =>
-      if usage && (e.code == .oom || e.code == .timeout || e.code == .diskLimit) then
-        mod.discardFailedUsage
+      -- The service ran the compile and it failed there (contract C5.1): its terminal record is `compileFailed`
+      if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
+        mod.noteDecisionProgress ({· with compiling := true})
+        if usage then mod.discardFailedUsage
       leaveRunError s outcome attempt pos runEpoch mod.name.toString recordRemoteModule e
   let locMap := mod.remoteOutputFiles usage
   let found ← result.outputs.mapM fun o =>
@@ -3435,6 +3460,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   catch e =>
     recordRemoteModule result.cached
     outcome.set run
+    -- The service's compile failed (or the service answered with the result of one that did, `result.cached`): its
+    -- terminal record is `compileFailed`, as a local compile's is
+    if result.exitCode != 0 then mod.noteDecisionProgress ({· with compiling := true})
     throw e
   -- From here on, a failure is the module's with the run's fields
   outcome.set (run.asError "materialize")
@@ -3801,7 +3829,6 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -- While another build holds the claim of the module's input, the job waits without a thread,
   -- and then fetches again (see `runWithClaimWaits`)
   let job ← presetupJob.bindM (prio := prio) fun presetup => do
-    mod.noteDecisionProgress ({· with started := true})
     setTrace presetup.trace
     -- Its presetup read the source, so the record keeps this module's line without checking it.
     if let some mt := moduleTimes? then mt.markSeen mod.name
@@ -4298,6 +4325,7 @@ where
       mod.clearOutputHashes
       removeFileIfExists mod.traceFile
       throw e
+    mod.noteTerminal "archiveUnpack"
     return true
 
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/
