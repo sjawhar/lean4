@@ -46,6 +46,9 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:752-753"),
   (`Lean.ImportedConsts.containsResolvedNative, "native code of containsResolvedImpl, which records noteResolved, ConstTrie.lean:564-571"),
   (`Lean.ImportedConsts.containsResolved, "is containsResolvedNative or containsResolvedImpl, both recording noteResolved, ConstTrie.lean:577-579"),
+  (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, Environment.lean:1502-1505"),
+  (`Lean.ModuleUsage.importedExported?, "records noteUsageHeaders and noteFoundAll through EnvironmentHeader.moduleData, \
+    ModuleUsage.lean:954-959"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.ModuleData.withEntries, "seals new entries (`.mk`), Environment.lean:172-173"),
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
@@ -68,7 +71,11 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1532-1534), and its only \
     outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1587, 1637-1638), after \
     it snapshots the recorded reads (ReadSnapshot.take, :1536). Reading such a file back at elaboration is outside the \
-    cutoff's guarantee, as `include_str` or reading an `.olean` directly is")]
+    cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
+  (`Lean.ModuleUsage.setLocalDigests, "the usage writer's store of the digests that `writeModule` exports: the frontend \
+    calls it after elaboration, just before `writeModule` (Frontend.lean:480-484), and it only sets the state of the \
+    usage extensions (ModuleUsage.lean:1151-1159), each value a function of the module's own outputs and of digests \
+    its compile read (its docstring, ModuleUsage.lean:1136-1141)")]
 
 def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 

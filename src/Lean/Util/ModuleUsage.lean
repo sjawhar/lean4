@@ -949,18 +949,21 @@ private def exportedTables (env : Environment) : Array (Array (Name × Digest)) 
     else s.importedModuleEntries[i]?.getD #[]
 
 /-- The exported digests (E) of the imported `module` file `mod`, without its markers, as the current module loaded
-them (`exportedTables`); `none` if it is not imported or carries none. Unrecorded; for tests and diagnostics. -/
+them (`exportedTables`); `none` if it is not imported or carries none. For tests and diagnostics. Records a read of all
+imported data (`EnvironmentHeader.moduleData`), of which the digest tables are a function. -/
 def importedExported? (env : Environment) (mod : Name) : Option (Array (Name × Digest)) := do
   let i ← env.getModuleIdx? mod
+  guard (env.header.moduleData[i.toNat]?.any (·.isModule))
   let t := (exportedTables env)[i.toNat]?.getD #[]
   guard (t.size > Markers.count)
   return t.extract Markers.count t.size
 
 /-- The private digests (P) of the imported module `mod`, without its markers, if the current module loaded its private
-level; `none` otherwise. Unrecorded; for tests and diagnostics. -/
+level; `none` otherwise. For tests and diagnostics. Records a read of all imported data (`EnvironmentHeader.moduleData`),
+of which the digest tables are a function. -/
 def importedPrivate? (env : Environment) (mod : Name) : Option (Array (Name × Digest)) := do
   let i ← env.getModuleIdx? mod
-  guard (env.header.modules[i.toNat]?.any (·.importAll))
+  guard (env.header.modules[i.toNat]?.any (·.importAll) && env.header.moduleData[i.toNat]?.isSome)
   let t := (state env).importedModuleEntries[i.toNat]?.getD #[]
   guard (t.size > Markers.count)
   return t.extract Markers.count t.size
