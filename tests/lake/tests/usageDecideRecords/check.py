@@ -4,6 +4,8 @@
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
 carry the format version 1 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
+have exactly its kind's version-1 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
+`views` and `extraOlean` sub-keys),
 name its module as a component array and have a known kind. Each EXPECT is one of:
 
   M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry);
@@ -29,6 +31,49 @@ import json, sys
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
 # Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
 VERSION = 1
+# The exact keys of each kind of record at version 1 (the merge-queue gate's reader refuses any other key): a change to
+# a record's fields must bump the version
+KEYS = {
+    "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts"},
+    "noVerdict": {"version", "module", "kind", "reason"},
+    "keepRejected": {"version", "module", "kind", "candidate", "by"},
+    "mode": {"version", "module", "kind", "mode"},
+    "terminal": {"version", "module", "kind", "result", "candidate"},
+}
+FACT_KEYS = {"binding", "modsys", "closureChangedFast", "recordedClosure", "usage", "resolved", "importOrder",
+             "kernelDisjoint", "views", "extraOlean"}
+VIEW_KEYS = {"ok", "absent"}
+EXTRA_KEYS = {"ok", "error"}
+SITE_KEYS = {"rule", "check", "module", "artifact"}
+CANDIDATE_KEYS = {"trace": {"kind"}, "index": {"kind", "entry"}}
+
+
+def schema_errors(r):
+    """The ways record `r` departs from its kind's exact version-1 key set (KEYS and the nested sets)."""
+    errs = []
+    want = KEYS[r["kind"]]
+    if set(r) != want:
+        errs.append(f"keys {sorted(set(r) ^ want)} differ from the {r['kind']} schema")
+    c = r.get("candidate", None)
+    if "candidate" in want and r["kind"] != "terminal" or isinstance(c, dict):
+        if not isinstance(c, dict) or c.get("kind") not in CANDIDATE_KEYS or set(c) != CANDIDATE_KEYS[c["kind"]]:
+            errs.append(f"candidate {c} is not a trace or index candidate")
+    if r["kind"] == "attempt":
+        site = r.get("site")
+        if site is not None and (not isinstance(site, dict) or set(site) != SITE_KEYS):
+            errs.append(f"site {site} has not the keys {sorted(SITE_KEYS)}")
+        f = r.get("facts")
+        if not isinstance(f, dict) or set(f) != FACT_KEYS:
+            errs.append(f"facts keys {sorted(set(f or {}) ^ FACT_KEYS)} differ from the schema")
+        else:
+            if not isinstance(f["views"], dict) or set(f["views"]) != VIEW_KEYS:
+                errs.append(f"facts.views {f['views']} has not the keys {sorted(VIEW_KEYS)}")
+            if not isinstance(f["extraOlean"], dict) or set(f["extraOlean"]) != EXTRA_KEYS:
+                errs.append(f"facts.extraOlean {f['extraOlean']} has not the keys {sorted(EXTRA_KEYS)}")
+            for k in FACT_KEYS - {"views", "extraOlean"}:
+                if f[k] not in ("ok", "error", "absent", "notRead"):
+                    errs.append(f"facts.{k} is {f[k]}")
+    return errs
 RESULTS = {"traceReuse", "inputHashRestore", "archiveUnpack", "serviceHit", "indexRestore", "kept", "compiled",
            "compileFailed", "otherFailure", "blocked"}
 
@@ -70,6 +115,8 @@ def main():
         if r.get("kind") not in KINDS:
             fails.append(f"line {i + 1}: unknown kind {r.get('kind')}")
             continue
+        for err in schema_errors(r):
+            fails.append(f"line {i + 1}: {err}")
         recs.setdefault(m, []).append(r)
         raw.setdefault(m, []).append(line)
     for m in modules:

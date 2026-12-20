@@ -72,6 +72,39 @@ for c in used:used dotted:dotted; do
   fi
 done
 
+# The schema controls: the checker fails on a planted extra key and on a missing key, at the top of a terminal record
+# and of an attempt, and inside an attempt's facts and their views
+doctor() { # IN OUT KIND MODULE PYEXPR: applies PYEXPR to `r` in each record of KIND and MODULE
+  python3 - "$@" <<'PY'
+import json, sys
+src, dst, kind, mod, expr = sys.argv[1:6]
+with open(src) as f, open(dst, "w") as o:
+    for line in f:
+        r = json.loads(line)
+        if r["kind"] == kind and ".".join(r["module"]) == mod:
+            exec(expr)
+        o.write(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n")
+PY
+}
+doctor cold.jsonl term-extra.jsonl terminal T.B 'r["extra"] = 1'
+doctor cold.jsonl term-missing.jsonl terminal T.B 'del r["candidate"]'
+doctor unused.jsonl att-extra.jsonl attempt T.B 'r["extra"] = None'
+doctor unused.jsonl att-missing.jsonl attempt T.B 'del r["reason"]'
+doctor unused.jsonl facts-extra.jsonl attempt T.B 'r["facts"]["extra"] = "ok"'
+doctor unused.jsonl facts-missing.jsonl attempt T.B 'del r["facts"]["resolved"]'
+doctor unused.jsonl views-missing.jsonl attempt T.B 'del r["facts"]["views"]["absent"]'
+doctor unused.jsonl same.jsonl attempt T.B 'pass'
+for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing; do
+  if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
+    echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
+  else
+    echo "CASE control_schema_$c: PASS"
+  fi
+done
+# and the same rewrite with no change passes (the controls fail for the planted change alone)
+if python3 ../check.py same.jsonl "$MODS" > schema-same.check 2>&1; then echo "CASE control_schema_same: PASS"
+else echo "CASE control_schema_same: FAIL"; cat schema-same.check; failed+=(control_schema_same); fi
+
 # 5. A fails to compile: A's compile failed, and B and C, whose import failed, are blocked
 printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
 step broken T.A:terminal=compileFailed T.B:terminal=blocked T.C:terminal=blocked
