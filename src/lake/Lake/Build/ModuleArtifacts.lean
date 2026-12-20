@@ -33,6 +33,9 @@ public structure ModuleOutputDescrs where
   usage? : Option ArtifactDescr := none
   resolved? : Option ArtifactDescr := none
   usekey? : Option ArtifactDescr := none
+  /-- The module's read record (`<module>.reads.json`, `Lake.ModuleReads`): every compile writes one, a known empty
+  one included, and it is cached and restored with the other outputs. None in an entry written before it was. -/
+  reads? : Option ArtifactDescr := none
   /--
   Set when the outputs were not compiled for this input but kept: a kept-module checker accepted
   them for imports other than those they were compiled against. The input hash of the build that
@@ -71,6 +74,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "v" resolved
   if let some usekey := self.usekey? then
     obj := obj.insert "k" usekey
+  if let some reads := self.reads? then
+    obj := obj.insert "rd" reads
   if let some hash := self.keptFrom? then
     obj := obj.insert "kf" hash
   return obj
@@ -97,6 +102,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     usage? := ← obj.get? "u"
     resolved? := ← obj.get? "v"
     usekey? := ← obj.get? "k"
+    reads? := ← obj.get? "rd"
     keptFrom? := ← obj.get? "kf"
   }
 
@@ -125,6 +131,8 @@ public structure ModuleOutputArtifacts where
   usage? : Option Artifact := none
   resolved? : Option Artifact := none
   usekey? : Option Artifact := none
+  /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
+  reads? : Option Artifact := none
   /-- See `ModuleOutputDescrs.keptFrom?`. -/
   keptFrom? : Option Hash := none
 
@@ -144,6 +152,7 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   usage? := arts.usage?.map (·.descr)
   resolved? := arts.resolved?.map (·.descr)
   usekey? := arts.usekey?.map (·.descr)
+  reads? := arts.reads?.map (·.descr)
   keptFrom? := arts.keptFrom?
 
 /--
@@ -157,7 +166,7 @@ public def ModuleOutputArtifacts.cacheSkipped (arts : ModuleOutputArtifacts) : B
   arts.c?.any (·.cacheSkipped) || arts.bc?.any (·.cacheSkipped) ||
   arts.ltar?.any (·.cacheSkipped) || arts.usepack?.any (·.cacheSkipped) ||
   arts.usage?.any (·.cacheSkipped) || arts.resolved?.any (·.cacheSkipped) ||
-  arts.usekey?.any (·.cacheSkipped)
+  arts.usekey?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped)
 
 /--
 The path that names the module's `.usekey` record (`Lake.UsagePack`) for a reader, if the outputs have records: in

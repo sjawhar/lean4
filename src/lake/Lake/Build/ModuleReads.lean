@@ -17,20 +17,25 @@ import Init.Data.String.Length
 /-! # Read records
 
 A module's compile reads files besides the inputs Lake hands it: compile-time code reads them (`include_str`,
-`IO.FS.readFile`, a directory listing, a program it runs). `lean --reads=file` writes the paths it read
-(`Lean.ReadRecord`), as a C compiler writes its dependency file (`-MD`). Lake keeps, in the module's build directory,
-the files of that record outside the handed inputs, each with its fingerprint when the compile ended (`ModuleReads`,
-`Module.readsFile`), and on the next build mixes each file's current fingerprint into the module's local trace
-(`ModuleReads.trace`, in `Module.recFetchPreSetup`), so that a change of such a file compiles the module again, and a
-file that is missing now is fingerprinted as missing. A compile that read other files than its key named, none of them
-modified after it started, extends the key with its own record (`Module.buildLean`); a cache entry is written only for
-outputs whose record is the one the key they are cached under covers, and a compile that read a file modified while it
-ran publishes outputs that the next build compiles again.
+`IO.FS.readFile`, a directory listing, a program it runs), and the header resolves imports through `LEAN_PATH`.
+`lean --reads=file` writes the paths it read (`Lean.ReadRecord`), as a C compiler writes its dependency file (`-MD`).
+Lake keeps, in the module's build directory, the files of that record it keys, each with its fingerprint when the
+compile ended (`ModuleReads`, `Module.readsFile`), and on the next build mixes each file's current fingerprint into the
+module's local trace (`ModuleReads.trace`, in `Module.recFetchPreSetup`), so that a change of such a file compiles the
+module again, and a file that is missing now is fingerprinted as missing. A compile that read other files than its key
+named, none of them changed while it ran, extends the key with its own record (`Module.buildLean`); a cache entry is
+written only for outputs whose record is the one the key they are cached under covers, and a compile that read a file
+that changed while it ran publishes outputs that the next build compiles again.
 
-Not in a record: the handed inputs (the imports' artifacts, which are in the key already), files under the toolchain,
-under the temporary directory, and under the compile's own directory, and the files a `needs` declaration (an
-`input_file` or `input_dir`) already puts in the key, which are keyed once, through it. Not seen by the record: a raw
-system call (e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
+Every compile writes the record, a known empty one included, and the record is one of the module's outputs
+(`ModuleOutputDescrs.reads?`): cached, restored and archived with the others. A module that has outputs and no record
+compiles (`ModuleReads.load`): a missing record never stands for a clean one.
+
+Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs, the header's load of the imports Lake builds (and,
+with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under the temporary
+directory, and under the compile's own directory, and the files a `needs` declaration (an `input_file` or
+`input_dir`) already puts in the key, which are keyed once, through it. Not seen by the record: a raw system call
+(e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
 -/
 
 namespace Lake
@@ -65,24 +70,26 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
     if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"
   return {known := ← j.getObjValAs? Bool "known", files}
 
-/-- Reads the module's record at `file`: none (no file) is the record of a compile that read nothing. -/
-public def ModuleReads.load (file : FilePath) : BaseIO ModuleReads := do
+/--
+Reads the module's record at `file`. A record that cannot be read or is of another version is unknown, and so is a
+missing one, unless `fresh`: the module has never been built in this tree (it has no trace), and a missing record
+then is the record of a compile that read nothing besides its handed inputs, the key under which a cache entry of
+such a compile is found (its restore brings the record back). A module that has outputs and no record compiles: the
+record is written with every compile's outputs, a known empty one included, so a missing one never stands for a
+clean one.
+-/
+public def ModuleReads.load (file : FilePath) (fresh : Bool) : BaseIO ModuleReads := do
   match ← (IO.FS.readFile file).toBaseIO with
-  | .error (.noFileOrDirectory ..) => return {}
+  | .error (.noFileOrDirectory ..) => return if fresh then {} else .unknown
   | .error _ => return .unknown
   | .ok text =>
     match Json.parse text >>= ModuleReads.fromJson? with
     | .ok r => return r
     | .error _ => return .unknown
 
-/-- Writes the record to `file`, or removes `file` for a known record with no files. -/
-public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := do
-  if self.known && self.files.isEmpty then
-    match ← (IO.FS.removeFile file).toBaseIO with
-    | .ok _ | .error (.noFileOrDirectory ..) => pure ()
-    | .error e => throw e
-  else
-    IO.FS.writeFile file self.toJson.compress
+/-- Writes the record to `file`, a known record with no files included. -/
+public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit :=
+  IO.FS.writeFile file self.toJson.compress
 
 /--
 The fingerprint of a read file: `absent`; `file:` and the hash of its bytes; `dir:` and the hash of its entries' names,

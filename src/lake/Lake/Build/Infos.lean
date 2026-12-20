@@ -127,6 +127,13 @@ public def ModulePreSetup.tracesWith (self : ModulePreSetup) (readsTrace? : Opti
   let f (t : BuildTrace) := (readsTrace?.elim t t.mix).mix self.cutoffTrace
   (f self.traceNoReads, f self.localNoReads)
 
+/-- The pre-setup with the read record `reads`, whose trace is `readsTrace?` (`ModuleReads.trace?`), in place of its
+own: its trace and local trace as `tracesWith` makes them. -/
+public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads) (readsTrace? : Option BuildTrace) :
+    ModulePreSetup :=
+  let (trace, localTrace) := self.tracesWith readsTrace?
+  {self with trace, localTrace, reads}
+
 /--
 The computed dynamic configuration of a module.
 

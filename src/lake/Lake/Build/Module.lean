@@ -981,7 +981,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
     -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; and the files its last compile read besides them
     -- (`Lake.ModuleReads`), each with its fingerprint now.
-    let reads ← (← ModuleReads.load mod.readsFile).refresh mod.pkg.dir
+    -- A module never built in this tree (no trace) and with no record has the record of a compile that read nothing
+    -- more, the key under which a cache entry of such a compile is found; a built one with no record is unknown
+    let fresh := !(← mod.traceFile.pathExists) && !(← mod.readsFile.pathExists)
+    let reads ← (← ModuleReads.load mod.readsFile fresh).refresh mod.pkg.dir
     let readsTrace? ← reads.trace?
     let baseInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
@@ -1094,6 +1097,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.usageFile
     removeOutputFile mod.resolvedFile
     removeOutputFile mod.usekeyFile
+    removeOutputFile mod.readsFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
 
@@ -1197,6 +1201,7 @@ def ModuleOutputDescrs.resolve
     c? := ← descrs.c?.mapM resolve
     ltar? := ← descrs.ltar?.mapM resolve
     usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
+    reads? := ← descrs.reads?.mapM resolve
     keptFrom? := descrs.keptFrom?
   }
   if Lean.Internal.hasLLVMBackend () then
@@ -1297,6 +1302,7 @@ def Module.cacheOutputArtifacts
     bc? := ← cacheIf? (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← cacheIf? (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
     usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
+    reads? := ← cacheIf? (← mod.readsFile.pathExists) mod.readsFile "reads.json"
   }
 where
   @[inline] cache file ext := do
@@ -1332,6 +1338,7 @@ def Module.recacheOutputArtifacts?
     | none =>
       removeFileIfExists mod.ltarFile
       return some none
+  let reads? ← recacheIf descrs.reads?.isSome mod.readsFile "reads.json" descrs.reads?
   let r ← mod.cacheUsageRecords useLocalFile
   let arts? : Option ModuleOutputArtifacts := do
     return {
@@ -1346,6 +1353,7 @@ def Module.recacheOutputArtifacts?
       bc? := ← bc?
       ltar? := ← ltar?
       usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
+      reads? := ← reads?
       keptFrom? := descrs.keptFrom?
     }
   return arts?
@@ -1361,13 +1369,14 @@ where
       return some none
 
 /--
-Some module build artifacts must be located in the build directory (e.g., ILeans).
-This copies the required artifacts from the local Lake cache to the build directory and
-updates the data structure with the new paths.
+Some module build artifacts must be located in the build directory (e.g., ILeans, and the read record, which the next
+build's key covers, `Lake.ModuleReads`). This copies the required artifacts from the local Lake cache to the build
+directory and updates the data structure with the new paths.
 -/
 def Module.restoreNeededArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
   return {cached with
     ilean := ← restoreArtifact mod.ileanFile cached.ilean
+    reads? := ← cached.reads?.mapM (restoreArtifact mod.readsFile ·)
   }
 
 def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
@@ -1385,6 +1394,7 @@ def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) :
     usage? := ← restoreSome mod.usageFile cached.usage?
     resolved? := ← restoreSome mod.resolvedFile cached.resolved?
     usekey? := ← restoreSome mod.usekeyFile cached.usekey?
+    reads? := ← restoreSome mod.readsFile cached.reads?
   }
 where
   @[inline] restoreSome file art? := art?.mapM (restoreArtifact file ·)
@@ -1573,6 +1583,7 @@ def Module.computeArtifacts
     c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
     bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← mod.verifiedLocalLtar?
+    reads? := ← computeIf (← mod.readsFile.pathExists) mod.readsFile "reads.json"
   }
 where
   @[inline] compute file ext := do
@@ -1620,7 +1631,7 @@ def Module.checkSourceUnchanged (mod : Module) (presetup : ModulePreSetup) : Job
 /--
 The outputs that a module's archive (`.ltar`) holds after its trace, in archive order, each with
 the base directory it is relative to: `false` for the library directory (the `.olean` parts,
-`.ilean` and IR), `true` for the IR directory (the `.c` and `.bc`).
+`.ilean`, IR, and the read record, `Lake.ModuleReads`), `true` for the IR directory (the `.c` and `.bc`).
 -/
 public def ModuleOutputDescrs.ltarFiles
   (descrs : ModuleOutputDescrs)
@@ -1638,6 +1649,8 @@ public def ModuleOutputDescrs.ltarFiles
     let some descr := descrs.bc?
       | throw "LLVM backend enabled but module outputs lack bitcode"
     files := files.push (descr, true)
+  if let some descr := descrs.reads? then
+    files := files.push (descr, false)
   return files
 
 /--
@@ -2163,6 +2176,11 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
   removeFileIfExists mod.usageFile
   removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
+  -- The service's input root holds only the inputs Lake hands the compile, so a file outside them cannot reach it; its
+  -- compile has a known empty read record here, which every compile's outputs carry (`Lake.ModuleReads`), and its
+  -- trace is the key with that record
+  ({} : ModuleReads).save mod.readsFile
+  let presetup := presetup.withReads {} none
   let arts ← withBuildSlot do
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
@@ -2341,6 +2359,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   outcome.set (run.asError "materialize")
   -- Hashing the outputs takes a build slot, as the read broker's check of a download does
   -- (`ReadBroker.lean`): after a lent wait, more jobs run than the pool has workers.
+  -- The service's input root holds only the inputs Lake hands the compile: its compile has a known empty read record
+  -- (`Lake.ModuleReads`), and its trace is the key with that record
+  ({} : ModuleReads).save mod.readsFile
+  let presetup := presetup.withReads {} none
   let arts ← withBuildSlot do
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
@@ -2841,6 +2863,9 @@ def Module.buildLean
         if c then
           -- Note: Lean produces LF-only line endings for `.c` and `.ilean`, so no normalization.
           outputs := outputs.push (file, ext, ← computeFileHash (staged file))
+      -- The compile's read record (`Lake.ModuleReads`), a known empty one included: an output like the others, cached
+      -- and restored with them, which the next build's key covers
+      outputs := outputs.push (mod.readsFile, "reads.json", ← computeFileHash (staged mod.readsFile))
       if let some (modsysBefore, untrustedBefore?) := before?.filter (fun _ => keyed) then
         let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore? (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
@@ -2862,11 +2887,6 @@ def Module.buildLean
         arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
       if (← (staged mod.usepackFile).pathExists) then
         publishFile (staged mod.usepackFile) mod.usepackFile
-      -- The record of this compile, which the next build's key covers; none for a compile that read nothing more
-      if (← (staged mod.readsFile).pathExists) then
-        publishFile (staged mod.readsFile) mod.readsFile
-      else
-        removeFileIfExists mod.readsFile
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
@@ -2876,6 +2896,7 @@ def Module.buildLean
         isModule, olean := oleanArt, ilean := ileanArt
         oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
         irSig? := art? mod.irSigFile, ir? := art? mod.irFile, c? := art? mod.cFile, bc? := art? mod.bcFile
+        reads? := art? mod.readsFile
       }
     finally
       discard <| (removeDirAllIfExists stage).toBaseIO
@@ -3297,6 +3318,7 @@ def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime :
     usage? := ← descrs.usage?.mapM (art · mod.usageFile)
     resolved? := ← descrs.resolved?.mapM (art · mod.resolvedFile)
     usekey? := ← descrs.usekey?.mapM (art · mod.usekeyFile)
+    reads? := ← descrs.reads?.mapM (art · mod.readsFile)
   }
 
 /--
@@ -3761,7 +3783,7 @@ where
           -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
           -- Outputs of a compile whose read record is not the one the key covers (`Module.buildLean`) get no mapping,
           -- no queue line and no index entry: the key does not describe them
-          let keyed := (← ModuleReads.load mod.readsFile) == presetup.reads
+          let keyed := (← ModuleReads.load mod.readsFile (fresh := false)) == presetup.reads
           unless arts.cacheSkipped || !keyed do
             if (← compiledHere) then
               -- `lake cache push` packs the per-file outputs into the archive it uploads
