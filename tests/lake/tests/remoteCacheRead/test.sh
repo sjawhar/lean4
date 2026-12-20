@@ -27,14 +27,16 @@ name = "Many"
 roots = [$(IFS=,; echo "${many_roots[*]}")]
 EOF
 # A library of 8 modules, none of which imports another, whose compile records when it starts and
-# ends in `$LAKE_TEST_BUSY_LOG`: a `+ <ns>` line, a second of work, and a `- <ns>` line, with times
-# from `IO.monoNanosNow`, a clock that all processes share
+# ends in `busy-log` of the package's directory (where the compile runs; a compile gets none of
+# Lake's environment), if that file exists: a `+ <ns>` line, a second of work, and a `- <ns>` line,
+# with times from `IO.monoNanosNow`, a clock that all processes share
 mkdir -p Busy
 busy_roots=()
 for i in $(seq 1 8); do
   cat > "Busy/B$i.lean" << 'EOF'
 #eval show IO Unit from do
-  if let some log ← IO.getEnv "LAKE_TEST_BUSY_LOG" then
+  let log : System.FilePath := "busy-log"
+  if ← log.pathExists then
     let t0 ← IO.monoNanosNow
     IO.FS.withFile log .append fun h => h.putStrLn s!"+ {t0}"
     IO.sleep 1000
@@ -345,7 +347,7 @@ case_read_compile_slots() {
   busy="$WORK_DIR/busy-log"
   fresh
   : > "$busy"
-  LEAN_NUM_THREADS=2 LAKE_TEST_BUSY_LOG="$busy" LAKE_REMOTE_CACHE=slow \
+  LEAN_NUM_THREADS=2 LAKE_REMOTE_CACHE=slow \
     test_out 'Built Busy' build Busy
   test_cmd_eq 8 count '^+ ' "$busy"
   "$PYTHON" -c '
@@ -373,7 +375,7 @@ case_read_slot_wait_time() {
   busy="$WORK_DIR/busy-log"
   fresh
   : > "$busy"
-  LEAN_NUM_THREADS=1 LAKE_TEST_BUSY_LOG="$busy" LAKE_REMOTE_CACHE=slow \
+  LEAN_NUM_THREADS=1 LAKE_REMOTE_CACHE=slow \
     test_out 'Built Busy' build Busy
   test_cmd cp produced.out slotwait.out
   test_cmd_eq 8 count '^+ ' "$busy"

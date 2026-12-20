@@ -173,9 +173,10 @@ public configuration LeanConfig where
   Additional arguments to pass to `lean`
   when compiling a module's Lean source files.
 
-  Unlike `moreLeanArgs`, these arguments do not affect the trace
-  of the build result, so they can be changed without triggering a rebuild.
-  They come *before* `moreLeanArgs`.
+  They come *before* `moreLeanArgs`. Like `moreLeanArgs`, they are part of the trace of the build
+  result (`Module.recFetchPreSetup`), so changing them rebuilds the modules they are passed to:
+  compile-time code reads an option they set through `getOptions`, as it reads any other, and a
+  compile's key covers every input it is given.
   -/
   weakLeanArgs : Array String := #[]
   /--

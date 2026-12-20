@@ -36,16 +36,16 @@ name = "Chain"
 roots = [$(IFS=,; echo "${chain_roots[*]}")]
 EOF
 # A library of 16 modules, none of which imports another, so that a build reads their mappings at
-# once; each compile appends a line to `$LAKE_TEST_MARKS`. `Late` imports all of them, so the build
-# reads its mapping after they have all compiled.
+# once; each compile appends a line to `marks` in the package's directory, where it runs (a compile
+# gets none of Lake's environment). `Late` imports all of them, so the build reads its mapping after
+# they have all compiled.
 mkdir -p Many
 many_roots=()
 late_imports=()
 for i in $(seq 1 16); do
   cat > "Many/M$i.lean" << 'EOF'
 #eval show IO Unit from do
-  if let some marks ← IO.getEnv "LAKE_TEST_MARKS" then
-    IO.FS.withFile marks .append fun h => h.putStrLn "+"
+  IO.FS.withFile "marks" .append fun h => h.putStrLn "+"
 EOF
   echo "def m$i := $i" >> "Many/M$i.lean"
   many_roots+=("\"Many.M$i\"")
@@ -63,16 +63,16 @@ roots = [$(IFS=,; echo "${many_roots[*]}")]
 name = "Late"
 EOF
 # A chain of 40 modules, each of which imports the one before it, sleeps half a second while it
-# compiles (a compile took about 0.75 s in the build pool), and appends its name to
-# `$LAKE_TEST_COMPILES` when it compiles
+# compiles (a compile took about 0.75 s in the build pool), and appends its name to `compiles` in the
+# package's directory when it compiles, if that file exists
 mkdir -p Long
 long_roots=()
 for i in $(seq 1 40); do
   {
     if [ "$i" -gt 1 ]; then echo "import Long.L$((i - 1))"; fi
     echo '#eval show IO Unit from do'
-    echo '  if let some f ← IO.getEnv "LAKE_TEST_COMPILES" then'
-    echo "    IO.FS.withFile f .append (·.putStrLn \"Long.L$i\")"
+    echo '  if ← System.FilePath.pathExists "compiles" then'
+    echo "    IO.FS.withFile \"compiles\" .append (·.putStrLn \"Long.L$i\")"
     echo '  IO.sleep 500'
     echo "def l$i := $i"
   } > "Long/L$i.lean"
@@ -154,8 +154,7 @@ seeded_build() {
   : > "$SERVER_LOG"
   rm -f "$REFUSE_LOG" "$WORK_DIR/compiles"
   touch "$WORK_DIR/compiles"
-  CURL="$REFUSE_CURL" LAKE_REMOTE_CACHE=ok LAKE_TEST_COMPILES="$WORK_DIR/compiles" \
-    lake_out -v build "$1"
+  CURL="$REFUSE_CURL" LAKE_REMOTE_CACHE=ok lake_out -v build "$1"
   test_cmd cp produced.out "$WORK_DIR/build.out"
   echo "curl runs:"
   cat "$REFUSE_LOG"
@@ -213,7 +212,7 @@ case_refused_briefly() {
   # reads the mapping of `Late`, which it reads after them.
   local marks="$WORK_DIR/marks"
   rm -f "$marks"
-  LEAN_NUM_THREADS=16 LAKE_TEST_MARKS="$marks" REFUSE="until:$marks:16" build_refusing Late
+  LEAN_NUM_THREADS=16 REFUSE="until:$marks:16" build_refusing Late
   test_cmd_eq 0 count 'stopped reading the remote cache' "$WORK_DIR/build.out"
   test_cmd_eq 16 count '^+$' "$marks"
   test_cmd_eq 1 count_path /in/ "$SERVER_LOG"

@@ -976,11 +976,17 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let leanOptions := mod.leanOptions ++ extra
     -- Every input of the module's trace except `depTrace` (the imports' `info.trace` and `extraDepJob`'s trace,
     -- which `localTrace` mixes in separately), the usage-cutoff setting last (`ModulePreSetup.localHashWithCutoff`
-    -- swaps it).
+    -- swaps it). These are all the compile is given (`Module.buildLean`): its arguments, weak ones included (a weak
+    -- option is read through `getOptions` like any other), the path of its source as it is handed to `lean`
+    -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
+    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`.
     let localInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
+      pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
+      pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
+      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv",
       usageCutoffTrace (← usageCutoffEnabled)]
     addTrace depTrace
     localInputs.forM addTrace
@@ -2210,7 +2216,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     dynlibs := head.dynlibs.map FilePath.mk
     plugins := head.plugins.map fun p => Lean.Plugin.ofFilePath (FilePath.mk p)}
   let setupJson := (toJson newSetup).compress
-  let srcRel := remoteSrcPath mod
+  let srcRel := remoteSrcPath mod presetup.srcFile
   let oleanRel := remoteLibPath mod "olean"
   let ileanRel := remoteLibPath mod "ilean"
   let cRel := remoteIrPath mod "c"
@@ -2247,7 +2253,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   let params := Json.mkObj [
     ("argv", (toJson argv : Json)),
-    ("env", Json.mkObj [("LEAN_PATH", head.leanPath)]),
+    -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
+    ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
+      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v))),
     ("workingDirectory", ""),
     ("inputs", Json.arr inputsJson),
     ("inputDirs", Json.arr #[]),
@@ -2652,13 +2660,16 @@ def Module.buildLean
   let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
   let args := if usage then args.push s!"--usage={mod.usageFile}" else args
+  -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given is
+  -- `Core.Context.fileName`, which compile-time code reads, so it is part of the key (`Module.recFetchPreSetup`'s
+  -- `Module.srcPath`), and it does not change when the workspace moves
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
   let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
-  withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
-    (← getLeanPath) (← getLean) (takeSlot := false)
+  withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
+    (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir) (leanEnv := (← getLakeEnv).leanEnv)
   mod.checkSourceUnchanged presetup
   -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
   -- outputs record are the bytes the key binds.

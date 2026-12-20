@@ -438,9 +438,10 @@ private opaque evalFilePath (stx : Syntax) : TermElabM System.FilePath
   | `(include_str $path:term), _ => do
     let path ← evalFilePath path
     let ctx ← readThe Lean.Core.Context
-    let srcPath := System.FilePath.mk ctx.fileName
-    let some srcDir := srcPath.parent
-      | throwError "cannot compute parent directory of `{srcPath}`"
+    -- The path is relative to the directory of the source file. A relative file name with no directory (e.g., Lake
+    -- hands `lean` the path of a package's root-level module, `Foo.lean`, relative to the package's directory, where
+    -- it runs) is in the working directory.
+    let srcDir := (System.FilePath.mk ctx.fileName).parent.getD "."
     let path := srcDir / path
     mkStrLit <$> IO.FS.readFile path
   | _, _ => throwUnsupportedSyntax

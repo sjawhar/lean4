@@ -15,6 +15,7 @@ public import Lake.Config.Module
 public import Lean.Setup
 import Lake.Build.InputLock
 import Lake.Util.Proc
+import Lake.Util.FilePath
 import Lean.Compiler.FFI
 import Std.Data.HashMap
 import Std.Time
@@ -862,9 +863,12 @@ public def remoteLibPath (mod : Module) (ext : String) : String :=
 public def remoteIrPath (mod : Module) (ext : String) : String :=
   (Lean.modToFilePath s!"ir/{mod.pkg.keyName}" mod.name ext).toString
 
-/-- `src/<Module/Path>.lean` in the action's input root. -/
-public def remoteSrcPath (mod : Module) : String :=
-  (Lean.modToFilePath "src" mod.name "lean").toString
+/--
+The module's source in the action's input root: its path relative to its package's directory, the path a local compile
+hands `lean` (`Module.buildLean`), so that `Core.Context.fileName` is the same wherever the module compiles.
+-/
+public def remoteSrcPath (mod : Module) (srcFile : FilePath) : String :=
+  mkRelPathString (relPathFrom mod.pkg.dir srcFile)
 
 /--
 The rest of `p` below the directory `dir`, in canonical form: its components without the empty ones and `.`, joined

@@ -9,6 +9,9 @@ prelude
 public import Lake.Config.Cache
 public import Lake.Config.InstallPath
 import Init.System.Platform
+import Init.Data.String.Legacy
+import Init.Data.Array.QSort
+import Init.Data.List.Basic
 
 open System
 open Lean hiding SearchPath
@@ -107,6 +110,14 @@ public structure Env where
   one per module of its closure, and a build keeps every job's log until it ends.
   -/
   logUsageCutoffRecords : Bool := false
+  /--
+  The variables of Lake's environment that a module's compile is given (i.e., `LAKE_LEAN_ENV`: their names, separated
+  by commas), each with its value, in the order of their names. A named variable that is not set is not given. A compile
+  gets no other variable but `LEAN_PATH`, which Lake sets (`Lake.compileLeanModule`, and the build service's request),
+  and these pairs are part of each module's key (`ModulePreSetup.localTrace`): a compile's key covers every input it is
+  given, so its environment is fixed except for what is declared here.
+  -/
+  leanEnv : Array (String × String) := #[]
   /-- Whether the system cache has been disabled (`LAKE_CACHE_DIR` is set but empty). -/
   noSystemCache : Bool := false
   /--
@@ -322,6 +333,7 @@ public def compute
     usageCutoff := ((← IO.getEnv "LAKE_USAGE_CUTOFF").bind envToBool?).getD false
     usageCutoffReadTasks? := (← IO.getEnv "LAKE_USAGE_CUTOFF_READ_TASKS").bind (·.trimAscii.toNat?)
     logUsageCutoffRecords := ((← IO.getEnv "LAKE_USAGE_CUTOFF_TRACE").bind envToBool?).getD false
+    leanEnv := ← computeLeanEnv
     lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
     cacheKey? := (← IO.getEnv "LAKE_CACHE_KEY").map (·.trimAscii.copy)
     cacheArtifactEndpoint? := (← IO.getEnv "LAKE_CACHE_ARTIFACT_ENDPOINT").map normalizeUrl
@@ -384,6 +396,13 @@ where
     match slots.trimAscii.copy.toNat? with
     | some n => return some n
     | none => throw s!"'LAKE_CLAIM_SLOTS' must be a number of compiles, got '{slots}'"
+  computeLeanEnv : EIO String (Array (String × String)) := do
+    let some names ← IO.getEnv "LAKE_LEAN_ENV" | return #[]
+    let names := (names.splitOn ",").toArray.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+    if names.contains "LEAN_PATH" then
+      throw "'LAKE_LEAN_ENV' may not name 'LEAN_PATH': Lake sets it for each compile"
+    let names := names.qsort (fun a b => compare a b == .lt) |>.toList.eraseDups.toArray
+    names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
   @[macro_inline] getUrlD var default := do
     if let some url ← IO.getEnv var then
       return normalizeUrl url

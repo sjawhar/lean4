@@ -83,10 +83,21 @@ chmod +x "$WORK_DIR/refuse-claim-curl.sh"
 # It records its process ID in `<log>.pid`, and stops the build after `$HANG_SECS` seconds, so that
 # a build that hangs (for example, waiting for a claim that never goes stale) fails instead.
 # `$LAKE_CMD` is the Lake command (by default `build`), and `$LAKE_PRELOAD` a library that Lake
-# (not this script) runs with as `LD_PRELOAD`.
+# (not this script) runs with as `LD_PRELOAD`. A module's compile gets none of Lake's environment,
+# so the settings that the modules of `claim/` read while they compile (`LAKE_TEST_CLAIM_FAIL`,
+# `LAKE_TEST_CLAIM_SLEEP`, `LAKE_TEST_CLAIM_GATE` and `LAKE_TEST_REBUILD_GATE`) go to files of their
+# names in the tree's `.claim-test/`, which the compiles read in their working directory, the
+# package's. Like the environment, those files are not part of an input hash, so one machine can
+# hold the claim of an input while another waits for it. Two builds at once always have trees of
+# their own.
 cat > "$WORK_DIR/build.sh" << 'EOF'
 tree=$1; cache=$2; log=$3; shift 3
 echo $$ > "$log.pid"
+rm -rf "$tree/.claim-test"
+mkdir -p "$tree/.claim-test"
+for v in LAKE_TEST_CLAIM_FAIL LAKE_TEST_CLAIM_SLEEP LAKE_TEST_CLAIM_GATE LAKE_TEST_REBUILD_GATE; do
+  if [ -n "${!v+x}" ]; then printf '%s' "${!v}" > "$tree/.claim-test/$v"; fi
+done
 LAKE_CACHE_DIR="$cache" exec timeout "$HANG_SECS" env LD_PRELOAD="${LAKE_PRELOAD:-}" \
   "$LAKE" -v --dir "$tree" "${LAKE_CMD:-build}" "$@" > "$log" 2>&1
 EOF

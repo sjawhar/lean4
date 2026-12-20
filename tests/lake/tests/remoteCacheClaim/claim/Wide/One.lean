@@ -1,9 +1,11 @@
 /-
-A module whose compile waits for `LAKE_TEST_CLAIM_SLEEP` milliseconds (see `Claim.Slow`).
+A module whose compile waits for `LAKE_TEST_CLAIM_SLEEP` milliseconds (see `Claim.Slow`: the
+setting is a file of the tree).
 -/
 #eval show IO Unit from do
-  if let some ms ← IO.getEnv "LAKE_TEST_CLAIM_SLEEP" then
-    IO.sleep (ms.toNat?.getD 0).toUInt32
+  let setting : System.FilePath := ".claim-test/LAKE_TEST_CLAIM_SLEEP"
+  if ← setting.pathExists then
+    IO.sleep ((← IO.FS.readFile setting).toNat?.getD 0).toUInt32
 
 namespace Wide
 

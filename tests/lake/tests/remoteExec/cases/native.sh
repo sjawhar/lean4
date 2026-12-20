@@ -363,20 +363,19 @@ row_N15() (
   mkdir -p "$NW/N15.bin"
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
-  # The module reads the paths of the fake's down file and log from the environment of its compile (FAKE_DOWN_FILE, set
-  # for the row's first build, and FAKE_LOG)
-  cat > Nat0/Slow.lean << 'EOF'
+  # The module holds the paths of the row's down file and of the fake's log (a compile gets none of Lake's environment;
+  # the service's compile of a promotion finds the down file gone)
+  cat > Nat0/Slow.lean << EOF
 import Nat0.Use
 
 /-! A module whose compile brings the build service back: it removes the fake's down file, then waits until the fake
-answered a `hello` as reachable (at most 120 s), and 2 s more. -/
+answered a \`hello\` as reachable (at most 120 s), and 2 s more. -/
 
 #eval show IO Unit from do
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | return
-  let down : System.FilePath := down
+  let down : System.FilePath := "$NW/N15.down"
   if !(← down.pathExists) then return
   IO.FS.removeFile down
-  let some log ← IO.getEnv "FAKE_LOG" | throw <| IO.userError "FAKE_LOG is not set"
+  let log : System.FilePath := "$FAKE_LOG"
   for _ in [0:1200] do
     if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
       IO.sleep 2000

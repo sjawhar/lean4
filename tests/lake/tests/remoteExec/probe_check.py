@@ -575,7 +575,7 @@ def self_test():
         with open(os.path.join(cas, "ac", "a" * 64), "w") as f:
             json.dump({"action": "a" * 64 + "/0",
                        "outputs": [{"rel": "lib/chain/Chain/C1.olean", "digest": svc, "executable": False}]}, f)
-        src = ["src/Chain/C2.lean", "e" * 64 + "/40", False]
+        src = ["Chain/C2.lean", "e" * 64 + "/40", False]
 
         def acted(*inputs):
             fake = write([answer(0, False)])

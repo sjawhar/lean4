@@ -4,7 +4,8 @@ source ../common.sh
 ./clean.sh
 
 # Test that changing `moreLean/Leanc/LinkArgs` triggers a rebuild
-# Test that changing `weakLean/Leanc/LinkArgs` does not
+# Test that changing `weakLeanc/LinkArgs` does not, and that changing `weakLeanArgs` does: a
+# compile's key covers every argument it is given, since compile-time code reads an option they set
 
 # Test `leanArgs`
 test_run build +Hello -R
@@ -13,8 +14,8 @@ test_out "warningAsError" build +Hello -R -KleanArgs=-DwarningAsError=true -v
 
 # Test `weakLeanArgs`
 test_run build +Hello -R
-# see https://github.com/leanprover/lake/issues/172
-test_run build +Hello -R -KweakLeanArgs=-DwarningAsError=true --no-build
+test_fails build +Hello -R -KweakLeanArgs=-DwarningAsError=true --no-build
+test_out "warningAsError" build +Hello -R -KweakLeanArgs=-DwarningAsError=true -v
 
 # Test `leancArgs`
 test_run build +Hello:o -R

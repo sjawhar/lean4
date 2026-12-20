@@ -28,6 +28,7 @@ open Lean hiding SearchPath
 
 namespace Lake
 
+/-- Runs `leanir` on a module's IR setup, with no environment but `LEAN_PATH`, as `compileLeanModule` runs `lean`. -/
 public def compileLeanIR
   (setupFile irFile cFile : FilePath)
   (leanPath : SearchPath := [])
@@ -40,6 +41,7 @@ public def compileLeanIR
     cmd := leanir.toString
     args := #[setupFile.toString, irFile.toString, cFile.toString]
     env := #[("LEAN_PATH", leanPath.toString)]
+    inheritEnv := Platform.isWindows
   }
 
 /--
@@ -78,8 +80,27 @@ public def logLeanOutput (out : IO.Process.Output) (relLeanFile : FilePath) : Lo
     error s!"Lean exited with code {out.exitCode}"
 
 /--
+The `PATH` of a module's compile (`compileLeanModule`) unless `LAKE_LEAN_ENV` names `PATH`: the directory of `lean`
+(the toolchain's `bin`, so that compile-time code that runs `lean`, e.g., `Lean.findSysroot`, runs the compiling
+toolchain's), then `/usr/local/bin:/usr/bin:/bin`. It names no directory of Lake's own `PATH`, which changes from one
+shell to the next.
+-/
+public def leanCompilePath (lean : FilePath) : String :=
+  match lean.parent with
+  | some dir => s!"{dir}:/usr/local/bin:/usr/bin:/bin"
+  | none => "/usr/local/bin:/usr/bin:/bin"
+
+/--
 Compiles a Lean module with `lean`, in a build slot (`withBuildSlot`), unless `takeSlot` is false:
 then the caller holds one for it (`withJobBuildSlot`).
+
+`lean` runs in `cwd?` (by default Lake's own working directory), and its environment is fixed: `LEAN_PATH`
+(`leanPath`), `PATH` (`leanCompilePath`: the toolchain's `bin` and the system's directories, unless `leanEnv` names
+`PATH`) and the variables `leanEnv` name, and nothing of Lake's own. A compile's key must cover every input the
+compile is given, so an input that is not in the key must not reach it: Lake's environment changes from one shell to
+the next, and code that runs at compile time reads it (`IO.getEnv`). The build service runs `lean` with `LEAN_PATH`
+and the variables of `leanEnv` (`Module.remoteRunRequest`). On Windows, where a process needs variables of the
+system's own, `lean` inherits Lake's environment, as a native action does (`nativeSpawnArgs`).
 -/
 public def compileLeanModule
   (leanFile relLeanFile : FilePath)
@@ -89,6 +110,8 @@ public def compileLeanModule
   (leanPath : SearchPath := [])
   (lean : FilePath := "lean")
   (takeSlot := true)
+  (cwd? : Option FilePath := none)
+  (leanEnv : Array (String × String) := #[])
 : LogIO Unit := do
   let mut args := leanArgs.push leanFile.toString
   if let some oleanFile := arts.olean? then
@@ -111,12 +134,16 @@ public def compileLeanModule
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
+  let env : Array (String × Option String) :=
+    #[("LEAN_PATH", some leanPath.toString)] ++
+    (if leanEnv.any (·.1 == "PATH") then #[] else #[("PATH", some (leanCompilePath lean))]) ++
+    leanEnv.map fun (n, v) => (n, some v)
   let run := rawProc (lend := true) {
     args
     cmd := lean.toString
-    env := #[
-      ("LEAN_PATH", leanPath.toString)
-    ]
+    cwd := cwd?
+    env := if Platform.isWindows then #[("LEAN_PATH", some leanPath.toString)] else env
+    inheritEnv := Platform.isWindows
   }
   let out ← if takeSlot then withBuildSlot run else run
   logLeanOutput out relLeanFile

@@ -62,7 +62,7 @@
                         "description": "An additional command-line argument to pass to `lean` when compiling a module's Lean source files."
                     },
                     "default": [],
-                    "description": "Additional command-line arguments to pass to `lean` when compiling a module's Lean source files.\n\nUnlike `moreLeanArgs`, these arguments do not affect the trace of the build result, so they can be changed without triggering a rebuild.\nThey come *before* `moreLeanArgs`."
+                    "description": "Additional command-line arguments to pass to `lean` when compiling a module's Lean source files.\n\nThey come *before* `moreLeanArgs`. Like `moreLeanArgs`, they are part of the trace of the build result, so changing them rebuilds the modules they are passed to."
                 },
                 "moreLeancArgs": {
                     "type": "array",
