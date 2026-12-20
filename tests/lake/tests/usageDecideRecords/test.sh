@@ -21,11 +21,14 @@ printf 'import T.A\ndef b := a + 1\n' > T/B.lean
 printf 'import T.B\ndef c := b\n' > T/C.lean
 
 failed=()
-# step NAME EXPECT... -- builds with records into NAME.jsonl and checks them (and that the build wrote them)
+# step NAME EXPECT... -- builds with records into NAME.jsonl and checks them (and that the build wrote them); STEP_ENV
+# holds extra `VAR=value` settings of the build, and STEP_ARGS its extra arguments
+STEP_ENV= STEP_ARGS=
 step() {
   local name=$1; shift
   rm -f "$name.jsonl"
-  LAKE_USAGE_DECISIONS="$PWD/$name.jsonl" "$LAKE" build -v > "$name.out" 2>&1
+  # shellcheck disable=SC2086 # the settings and arguments are words
+  env $STEP_ENV LAKE_USAGE_DECISIONS="$PWD/$name.jsonl" "$LAKE" build -v $STEP_ARGS > "$name.out" 2>&1
   echo "--- $name: build exit $?"
   if python3 ../check.py "$name.jsonl" "$MODS" "$@"; then echo "CASE $name: PASS"; else echo "CASE $name: FAIL"; failed+=("$name"); fi
 }
@@ -131,6 +134,46 @@ step rejected T/A:terminal=compiled T/B:attempt=keep@trace T/B:keepRejected=keep
   T/B:terminal=indexRestore@index T/B:order=attempt,keepRejected,attempt,terminal
 if grep -q "Built T.B" rejected.out; then echo "CASE rejected_no_compile: FAIL"; failed+=(rejected_no_compile)
 else echo "CASE rejected_no_compile: PASS"; fi
+
+# 8. An unused edit of A, and B's records cannot be read (the file the binding reads B's key from is a directory, an IO
+# error even for root): B's decision fails at the read of its first fact. Its attempt is still written, a compile at a
+# `read-error` site with the fact that failed, and the job fails as before, outside a compile
+seta 2 8
+keyfile=$OUT/B.usepack; [ -e "$keyfile" ] || keyfile=$OUT/B.usekey
+mv "$keyfile" key.saved && mkdir "$keyfile"
+step readerror T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-error T/B:site.check=binding \
+  T/B:site.module=T/B T/B:facts.binding=error T/B:facts.usage=notRead T/B:terminal=otherFailure T/C:terminal=blocked
+rmdir "$keyfile" && mv key.saved "$keyfile"
+
+# 9. The module's own archive: B's `.ltar` is packed, then B's `.olean` is removed while its trace stays current. With
+# the artifact cache off, there is no other restore, so the build unpacks B's archive: one terminal archiveUnpack, and
+# `--no-build` shows that nothing compiles
+"$LAKE" build > settle.out 2>&1 || { echo "--- settle: build failed"; cat settle.out; }
+"$LAKE" build +T.B:ltar > ltar.out 2>&1 || { echo "--- ltar: build failed"; cat ltar.out; }
+rm -f $OUT/B.olean
+STEP_ENV=LAKE_ARTIFACT_CACHE=false STEP_ARGS=--no-build step unpack T/A:terminal=traceReuse T/B:terminal=archiveUnpack \
+  T/C:terminal=traceReuse
+if grep -q leantar unpack.out; then echo "CASE unpack_ran: PASS"; else echo "CASE unpack_ran: FAIL"; failed+=(unpack_ran); fi
+
+# 10. A's header cannot be read: A's own presetup fails, which is no dependency's failure (otherFailure), and B and C,
+# whose import failed, are blocked
+printf 'import 1\n' > T/A.lean
+step badheader T/A:terminal=otherFailure T/B:terminal=blocked T/C:terminal=blocked
+seta 2 9
+
+# 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
+# whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped
+# because another job failed", as a job whose import failed is
+cp -r ../failfast ff
+(
+  cd ff
+  rm -f ../failfast.jsonl
+  LAKE_USAGE_DECISIONS="$PWD/../failfast.jsonl" "$LAKE" build -v --fail-fast > ../failfast.out 2>&1
+  echo "--- failfast: build exit $?"
+)
+if python3 ../check.py failfast.jsonl Fail,Importer Fail:terminal=compileFailed Importer:terminal=blocked; then
+  echo "CASE failfast: PASS"
+else echo "CASE failfast: FAIL"; failed+=(failfast); fi
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases failed: ${failed[*]}"
