@@ -12,7 +12,7 @@ toolchain (`Init`, `Std`, `Lean`, `Lake`, all imported here) keep that sound:
    a module of `sealedDataModules`. This check fails when a module that unseals is missing from the list: run without
    `Lean.Util.ModuleUsage`, it reports that module.
 2. **Toolchain modules are exempt only while their public surface records.** Lake cannot mark a toolchain module it does
-   not build, so every public declaration whose code calls a member of S must be a recording reader (the allowlist). A
+   not build, so every public declaration whose code calls a member of S must be in `allowed`, with its reason. A
    toolchain `Lean.*` module that `import all`s a sealed module and exposes a public raw reader fails this check.
 
 Planted failures, in this file (outside every listed module): the private `plantedRaw` must be reported by check 1, and
@@ -27,22 +27,55 @@ private def plantedRaw (_s : Lean.SealedData Nat) : Nat := 0
 /-- A public declaration whose code calls an unsealing declaration (check 2's planted failure). -/
 def plantedPublic (s : Lean.SealedData Nat) : Nat := plantedRaw s + 1
 
-/-- The recording readers: public declarations that call a member of S and record what they read. -/
-def recordingReaders : NameSet := [
-  `Lean.EnvironmentHeader.moduleData, `Lean.EnvironmentHeader.moduleDataRaw, `Lean.ModuleData.entries,
-  `Lean.ModuleData.withEntries, `Lean.Environment.allImportedConsts, `Lean.SealedData.mk].foldl (·.insert ·) {}
+/--
+The public declarations allowed to call an unsealing declaration (a member of S), each with why it passes no imported
+data past the seal without a record: the record call it makes, or that it reads nothing out of the seal (it builds a
+sealed value, transforms a view into a view, or is an eliminator that hands on a still-sealed value). File:line at the
+commit that added this test. A public caller outside this list fails check 2; a caller that reads without recording is
+a defect to fix, not an entry here.
+-/
+def allowed : List (Name × String) := [
+  -- recording readers
+  (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:233-234"),
+  (`Lean.EnvironmentHeader.moduleDataRaw, "is `moduleData`, Environment.lean:238-239"),
+  (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:168-169"),
+  (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:336-337"),
+  (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1137-1140"),
+  (`Lean.Environment.getKernelDeclarersIfOther?, "records noteResolved, Environment.lean:2151-2154"),
+  (`Lean.ImportedConsts.find?, "records noteFound, ConstTrie.lean:557-558"),
+  (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:752-753"),
+  (`Lean.ImportedConsts.containsResolvedNative, "native code of containsResolvedImpl, which records noteResolved, ConstTrie.lean:564-571"),
+  (`Lean.ImportedConsts.containsResolved, "is containsResolvedNative or containsResolvedImpl, both recording noteResolved, ConstTrie.lean:577-579"),
+  -- builders and transformers: they read nothing out of the seal
+  (`Lean.ModuleData.withEntries, "seals new entries (`.mk`), Environment.lean:172-173"),
+  (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
+  (`Lean.mkEmptyEnvironment, "builds an empty header, Environment.lean:2194-2203"),
+  (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3389"),
+  (`Lean.Environment.setMainModule, "copies the header with another mainModule, Environment.lean:1531-1533"),
+  (`Lean.Kernel.Environment._private_1, "the default header (`private_decl% {}`, Environment.lean:332), with moduleDataSealed := .mk #[] (Environment.lean:227)"),
+  (`Lean.ImportedConsts.empty, "builds the empty view, ConstTrie.lean:341"),
+  (`Lean.ImportedConsts.mkMerged, "builds a view from views, ConstTrie.lean:364-367"),
+  (`Lean.ImportedConsts.withCache, "wraps a view's root in a cached root, ConstTrie.lean:370-371"),
+  (`Lean.ImportedConsts.mergeModuleTreesLazy, "builds a view from module trees (the loader), ConstTrie.lean:687-689"),
+  (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:715-717"),
+  (`Lean.ImportedConsts.forceExpanded, "forces lazy nodes, returning a view, ConstTrie.lean:733-734"),
+  -- eliminators: they hand on the field's `SealedData` value, still sealed (`SealedData.get` stays private)
+  (`Lean.EnvironmentHeader.casesOn, "eliminator of EnvironmentHeader (Environment.lean:184): moduleDataSealed stays sealed"),
+  (`Lean.EnvironmentHeader.recOn, "eliminator of EnvironmentHeader (Environment.lean:184): moduleDataSealed stays sealed"),
+  (`Lean.ImportedConsts.casesOn, "eliminator of ImportedConsts (ConstTrie.lean:329-331): root stays sealed"),
+  (`Lean.ImportedConsts.recOn, "eliminator of ImportedConsts (ConstTrie.lean:329-331): root stays sealed"),
+  -- the usage writer itself
+  (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1532-1534), and its only \
+    outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1587, 1637-1638), after \
+    it snapshots the recorded reads (ReadSnapshot.take, :1536). Reading such a file back at elaboration is outside the \
+    cutoff's guarantee, as `include_str` or reading an `.olean` directly is")]
+
+def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 
 def valueOf? : ConstantInfo → Option Expr
   | .defnInfo v => some v.value
   | .opaqueInfo v => some v.value
   | _ => none
-
-/-- `n` without its trailing internal components (`_lambda_1`, `_redArg`, `_spec`, ...): the declaration it belongs to. -/
-partial def rootOf (n : Name) : Name :=
-  match n with
-  | .str p s => if s.startsWith "_" && !p.isAnonymous then rootOf p else n
-  | .num p _ => rootOf p
-  | .anonymous => n
 
 def modOf (env : Environment) (n : Name) : Name :=
   match env.getModuleIdxFor? n with
@@ -80,7 +113,7 @@ def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name �
 /-- Check 2: the public declarations whose code calls a member of `s` and that are no recording reader. -/
 def check2 (env : Environment) (s : NameSet) : Array (Name × Name) :=
   env.constants.fold (init := #[]) fun acc n ci =>
-    if isPrivateName n || recordingReaders.contains (rootOf n) then acc
+    if isPrivateName n || allowedNames.contains n then acc
     else if (valueOf? ci).any (·.getUsedConstants.any s.contains) then acc.push (n, modOf env n) else acc
 
 def showAll (xs : Array (Name × Name)) : String :=
