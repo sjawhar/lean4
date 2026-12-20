@@ -251,13 +251,13 @@ def declarationOrder (env : Environment) (names : Array Name) : Array Name := Id
 /--
 Leaner alternative to `.ir` for non-`import all` compilation, exported as `writeModule` exports the
 `.olean` of an unsplit module, with the extension entries computed from the environment as it is and
-filtered against `publicView`, the public view at the end of the module's file. It also holds those of
-`privateConsts`, the private declarations that the module's exported `.olean` lacks
-(`ImportState.privateConstsMissingFromExported`, those of a split module's private file), that the
-exported code needs, which `leanir` looks up where it compiles an importer that inlines that code:
-those whose code it exports (`isDeclPublic`), those its exported LCNF code names (an inductive type
-it matches on, say), and those that the types of these name (`closeConsts`). The others stay out, so
-that a change to them leaves the file, and the code generation of plain importers, as it was.
+filtered against `publicView`, the public view at the end of the module's file. Of `privateConsts`
+(`ImportState.privateConstsMissingFromExported`), it carries only the constants in that view that
+the exported code needs, including the private inductive types and constructors it matches on and
+their type dependencies (`closeConsts`). A helper called only by exported code is known through its
+LCNF/IR data and `extraConstNames`, as without the split; its kernel payload must not enter this file.
+An edit to an unused private declaration therefore leaves the signature and plain importers' code
+unchanged.
 -/
 def mkIRSigData (env : Environment) (publicView : Array Name) (privateConsts : Array ConstantInfo) :
     IO ModuleData := do
@@ -267,7 +267,8 @@ def mkIRSigData (env : Environment) (publicView : Array Name) (privateConsts : A
   let roots := privateConsts.filterMap (fun c => if isDeclPublic env c.name then some c.name else none) ++
     exportedLcnfConsts data
   let needed := closeConsts byName roots
-  let privateConsts := privateConsts.filter (needed.contains ·.name)
+  let privateConsts := privateConsts.filter fun c =>
+    needed.contains c.name && publicView.contains c.name
   return { data with
     extraConstNames := getIRExtraConstNames env .exported
     constNames := data.constNames ++ privateConsts.map (·.name)
