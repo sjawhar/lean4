@@ -418,18 +418,48 @@ structure TransImportEntry where
   /-- Whether this module has been transitively imported by a `meta import`. -/
   needsMeta : Bool
 
+/-- What a setup hands of each module that its importer's imports reach (`fetchTransImportArts`). -/
+inductive ImportArtsFor where
+  /--
+  A `lean` compile of a build: of each module, the parts that the importer's trace keys
+  (`ModuleImportInfo.addImport`), which are the parts the loader reads at the import level of a build
+  (`Lean.importModulesCore`; `.exported` for a `module` file, `.private` for any other): every part of a module reached
+  under `import all` and of each module that a file outside the module system reaches (`allArtsTrace`); the `.olean`
+  and IR of a module that a `meta import` reaches (`metaArtsTrace`); the public `.olean` of any other (`artsTrace`).
+  -/
+  | build
+  /--
+  A `leanir` run of a build (`Module.recBuildIRArts`), which ignores `meta` and loads the `.olean` of each module that a
+  `public` or `import all` chain reaches: of each such module, its `.olean` and `.ir.sig` (`irSigArtsTrace`), or
+  every part under `import all` (`allArtsTrace`). These are the parts that the importer's `irSigTrace` keys.
+  -/
+  | leanir
+  /--
+  A compile whose outputs no build keeps (the language server, `lake setup-file`, `lake lean`): every part of each
+  module, as the server reads at level `.server`.
+  -/
+  | server
+  deriving DecidableEq
+
+/--
+The artifacts of each module that `directImports` reach, as a setup hands them (`hand`): the direct imports' entries of
+`directArts` and the modules the imports reach transitively, each at the widest level an import path gives it.
+-/
 partial def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
+  (hand : ImportArtsFor)
 : FetchM (NameMap ImportArtifacts) := do
   let snap ← getBuildStoreSnapshot
   let q ← directImports.foldrM (init := #[]) fun imp q => do
     let some mod := imp.module? | return q
     let input ← (← fetchFrom snap mod.input).await
     let importAll := strictOr nonModule imp.importAll
-    return enqueue importAll imp.isMeta input q
-  walk snap directArts {} {} q
+    return enqueue importAll (imp.isMeta && hand != .leanir) input q
+  let (s, metaVisited) ← walk snap directArts {} {} q
+  return handed s metaVisited
 where
-  walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
+  walk (snap : BuildStore) (s : NameMap ImportArtifacts) (allVisited metaVisited : NameSet)
+      (q : Array TransImportEntry) : FetchM (NameMap ImportArtifacts × NameSet) := do
     if h : 0 < q.size then
       let {mod, importAll, needsMeta} := q.back
       let q := q.pop
@@ -461,17 +491,35 @@ where
       let q := enqueue importAll needsMeta input q
       walk snap s allVisited metaVisited q
     else
-      return s
+      return (s, metaVisited)
   enqueue importAll needsMeta input q :=
     input.imports.foldr (init := q) fun imp q =>
       if let some mod := imp.module? then
         let reachable := importAll || imp.isExported
         let importAll := nonModule || (importAll && imp.importAll)
-        let needsMeta := needsMeta || (reachable && imp.isMeta)
+        let needsMeta := hand != .leanir && (needsMeta || (reachable && imp.isMeta))
         if reachable || needsMeta then
           q.push {mod, importAll, needsMeta}
         else q
       else q
+  /-- The parts of each module of `s`, which holds every part a module has (`arts`, `allArts`), that `hand` hands. -/
+  handed (s : NameMap ImportArtifacts) (metaVisited : NameSet) : NameMap ImportArtifacts := Id.run do
+    if nonModule || hand == .server then return s
+    let mut r : NameMap ImportArtifacts := {}
+    for (m, arts) in s do
+      r := r.insert m <|
+        -- every part of a module under `import all` is keyed; a file outside the module system has only its `.olean`
+        if arts.oleanPrivate?.isSome || !arts.isModuleSystem then arts
+        else
+          let olean := arts.olean?.toArray
+          match hand with
+          | .leanir => .ofArrays #[olean, arts.irSig?.toArray]
+          | _ =>
+            if metaVisited.contains m || directImports.any (fun i => i.isMeta && i.module == m) then
+              .ofArrays #[olean, arts.irParts]
+            else
+              .ofArrays #[olean, #[]]
+    return r
 
 /-- The build's cell of `mod` (`ModuleCell`): the one `fresh` (made by this walk) or `facts` (the build's) holds, else
 one made now from the jobs `fetchTransImportArts` awaits for `mod`, added to `fresh`. -/
@@ -534,6 +582,7 @@ def ModuleImportInfo.nil (modName : Name) : ModuleImportInfo where
   legacyTransTrace := .nil s!"{modName} transitive imports (legacy)"
   irSigTrace := .nil s!"imports (leanir)"
   irSigTransTrace := .nil s!"{modName} transitive imports (leanir)"
+  irSigAllTransTrace := .nil s!"{modName} transitive imports (leanir, all)"
 
 def ModuleMetaExportInfo.disambiguationHash
   (self : ModuleMetaExportInfo) (nonModule : Bool) (imp : Import)
@@ -610,10 +659,17 @@ def ModuleImportInfo.addImport
         info.irSigTrace
         |>.mix expInfo.allTransTrace
         |>.mix expInfo.allArtsTrace.withoutInputs
+        -- the `.ir.sig` of each module below it whose `.olean` `leanir` loads (`ImportArtsFor.leanir`)
+        |>.mix expInfo.irSigAllTransTrace
       else
         info.irSigTrace
         |>.mix expInfo.irSigTransTrace
         |>.mix expInfo.irSigArtsTrace.withoutInputs
+    irSigAllTransTrace :=
+      let t := info.irSigAllTransTrace
+        |>.mix expInfo.irSigTransTrace
+        |>.mix expInfo.irSigArtsTrace.withoutInputs
+      (if imp.importAll then t.mix expInfo.irSigAllTransTrace else t).withoutInputs
   }
   if imp.isExported then
     {info with
@@ -809,8 +865,8 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
     let some ir := arts.ir?
       | throw noIRError
     return {info with
-      -- NOTE: always includes `.server` and full `.ir` as this data is used by the server and we
-      -- do not distinguish between it and cmdline build here (TODO: this is too dangerous!)
+      -- Every part but `.olean.private`, as the server reads them; a build's setup hands only the parts its importer's
+      -- trace keys (`ImportArtsFor`), as `artsTrace` keys only the `.olean`
       arts := .ofArrays #[#[arts.olean.path, oleanServer.path], #[irSig.path, ir.path]]
       metaArtsTrace := metaArtsTrace.mix arts.olean.trace |>.mix irSig.trace |>.mix ir.trace
       irSigArtsTrace := irSigArtsTrace.mix arts.olean.trace |>.mix irSig.trace
@@ -823,6 +879,7 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
       allTransTrace := importInfo.allTransTrace
       legacyTransTrace := importInfo.legacyTransTrace
       irSigTransTrace := importInfo.irSigTransTrace
+      irSigAllTransTrace := importInfo.irSigAllTransTrace
     }
   else
     return {info with
@@ -835,6 +892,7 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
       allTransTrace := importInfo.allTransTrace
       legacyTransTrace := importInfo.legacyTransTrace
       irSigTransTrace := importInfo.irSigTransTrace
+      irSigAllTransTrace := importInfo.irSigAllTransTrace
     }
 
 /-- Like `computeExportInfo`, but includes IR produced by a postponed code generation. -/
@@ -1021,12 +1079,14 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
 public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
 
-def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
+/-- The setup of a build's compile of `mod`: `lean`'s (`hand := .build`) or `leanir`'s (`.leanir`). -/
+def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : ImportArtsFor := .build) :
+    FetchM ModuleSetup := do
   -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
   let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
       fetchNonModuleImportArts presetup.directImports presetup.directImportArts
     else
-      fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
+      fetchTransImportArts presetup.directImports presetup.directImportArts (!presetup.isModule) hand
   return {
     name := mod.name
     isModule := presetup.isModule
@@ -1035,7 +1095,13 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
     importArts
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
-    options := presetup.leanOptions
+    -- A `module` file's import level, which its trace and `importArts` assume (`ImportArtsFor.build`): with
+    -- `Elab.inServer`, it would import at `.server` (`Lean.Elab.processHeaderCore`), where the loader reads the
+    -- `.olean.server` and IR of every import and looks up on the search path each module that `importArts` lacks. A
+    -- setup's options override `lean`'s `-D` options. Other files import at `.private` with any options.
+    options :=
+      if presetup.isModule then ⟨presetup.leanOptions.values.insert `Elab.inServer (.ofBool false)⟩
+      else presetup.leanOptions
   }
 
 /-- Recursively compute the contents of a `setup.json` for the module. -/
@@ -2738,7 +2804,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
   let importee? (m : Name) : JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
     if let some read := (← hashes.imports.get)[m]? then
       let .ok (some (olean, imp)) := read.2 | return none
-      if (importArts.find? m).any (·.oleanServer?.isSome) then return some (none, imp)
+      if (importArts.find? m).any (·.isModuleSystem) then return some (none, imp)
       return some (← hashes.find? olean, imp)
     let start ← IO.monoNanosNow
     let cpuStart ← IO.threadCpuNanosNow
@@ -3915,7 +3981,7 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
       createParentDirs mod.irSetupFile
-      let irSetup ← mkModuleSetup mod presetup
+      let irSetup ← mkModuleSetup mod presetup .leanir
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
       mod.clearIROutputArtifacts
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
@@ -4265,7 +4331,7 @@ def setupEditedModule
   dynlibsJob.bindM (sync := true) fun dynlibs => do
   pluginsJob.mapM fun plugins => do
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
-    let transImpArts ← fetchTransImportArts directImports info.directArts !header.isModule
+    let transImpArts ← fetchTransImportArts directImports info.directArts (!header.isModule) .server
     return {
       name := mod.name
       package? := mod.pkg.id?
@@ -4308,7 +4374,7 @@ def setupExternalModule
   pluginsJob.bindM (sync := true) fun plugins =>
   externLibsJob.mapM fun externLibs => do
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
-    let transImpArts ← fetchTransImportArts imports info.directArts !header.isModule
+    let transImpArts ← fetchTransImportArts imports info.directArts (!header.isModule) .server
     return {
       name := `_unknown
       isModule := header.isModule

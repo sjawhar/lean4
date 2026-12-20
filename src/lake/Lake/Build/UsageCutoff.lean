@@ -994,7 +994,7 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : J
   let snap ← usageFactsSnapshot
   let mut cands := #[]
   for (m, arts) in importArts do
-    unless arts.oleanServer?.isSome do continue
+    unless arts.isModuleSystem do continue
     if bound.contains m then continue
     let paths := arts.toArrays.flatten
     let some f := snap.artsFact? m paths.size | continue
@@ -1034,7 +1034,7 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
   let mut e : ModuleUsage.Enc := {}
   let mut read := #[]
   for (m, arts) in importArts do
-    if arts.oleanServer?.isSome then
+    if arts.isModuleSystem then
       let paths := arts.toArrays.flatten
       e := e.name m |>.nat paths.size
       if let some f := bound[m]? then
@@ -1129,7 +1129,7 @@ public def usageView? (importArts : NameMap ImportArtifacts) (m : Name) :
   if let some view := frozen? then
     let some view := view.get? UsageView | error s!"{usageFile}: cached usage view has the wrong type"
     return (view.read?, false)
-  freezeUsageView usageFile (← readImportSidecars olean arts.oleanServer?.isSome)
+  freezeUsageView usageFile (← readImportSidecars olean arts.isModuleSystem)
 
 /-- The `.olean` of importee `m` in `importArts` and what a read of its sidecars found (`readImportSidecars?`), or
 `none` if `importArts` has no `.olean` for it: what both bindings of `m` take (`readImportUsage?`). With the stamp of
@@ -1139,7 +1139,7 @@ def readImportSidecarsOf? (importArts : NameMap ImportArtifacts) (m : Name) :
       Option ModuleUsage.FileStamp) := do
   let some arts := importArts.find? m | return (none, none)
   let some olean := arts.olean? | return (none, none)
-  let (read?, stamp?) ← readImportSidecarsStamped? olean arts.oleanServer?.isSome
+  let (read?, stamp?) ← readImportSidecarsStamped? olean arts.isModuleSystem
   return (some (olean, read?), stamp?)
 
 /--
@@ -1231,7 +1231,7 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
     let some arts := importArts.find? m | continue
     let some olean := arts.olean? | continue
     let some f := snap.importFact? m | continue
-    unless f.olean == olean && f.modsys == arts.oleanServer?.isSome do continue
+    unless f.olean == olean && f.modsys == arts.isModuleSystem do continue
     if f.olean?.isSome then
       if (← hashes.findStamped? olean).isSome then continue
     cands := cands.push (m, f)
@@ -1322,7 +1322,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     if r.2 matches .ok (some _, _) then read := read + 1
     unless r.1.isEmpty do continue
     let .ok (_, _, olean?, (#[], .ok (some (olean, read?))), some stamp) := r.2 | continue
-    let modsys := (importArts.find? m).any (·.oleanServer?.isSome)
+    let modsys := (importArts.find? m).any (·.isModuleSystem)
     let sidecar := olean.withExtension (if modsys then "usage" else "usekey")
     imports := imports.push (m, ← ImportFact.make olean modsys sidecar stamp read? olean?)
   publishFacts { imports, frozen, taken, read }
@@ -1362,9 +1362,9 @@ def ContentHashes.closureView (hashes : ContentHashes) (importArts : NameMap Imp
     let findable ← match cell? with
       | some c => pure c.findable
       | none => do pure (← findModule? m).isSome
-    let keyed? := if arts.oleanServer?.isSome then none else some keyed.size
+    let keyed? := if arts.isModuleSystem then none else some keyed.size
     entries := entries.push { name := m, arts, cell?, findable, keyed? }
-    if arts.oleanServer?.isNone then keyed := keyed.push m else modsys := modsys.push m
+    if !arts.isModuleSystem then keyed := keyed.push m else modsys := modsys.push m
   let view := { entries, keyed, modsys }
   hashes.view.set (some { importArts, view })
   return view
@@ -1421,7 +1421,7 @@ def specProvidersIn (lookups : Array ModuleUsage.Digest) (importArts : NameMap I
     JobM (Option (Array (ModuleUsage.Digest × ModuleUsage.Digest))) := do
   let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
   for (m, arts) in importArts do
-    if arts.oleanServer?.isSome then continue
+    if arts.isModuleSystem then continue
     let some keys ← specKeys? m | return none
     modules := modules.push (m, keys)
   return some (ModuleUsage.specProviders lookups modules)
