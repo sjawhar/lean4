@@ -1,0 +1,4 @@
+scanned toolchain roots: #[Init, Std, Lean, Lake]
+check 1 (the list is complete): planted plantedRaw reported: true; other modules: []
+check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: true
+check 2 (public callers are recording readers): planted plantedPublic reported: true; others: []
