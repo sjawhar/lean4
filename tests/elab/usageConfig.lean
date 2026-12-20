@@ -6,7 +6,8 @@ open Lean Lake Lake.UsagePlan
 
 def lib (name : Name) (globs : Array Glob) (opts : LeanOptions := {}) : ConfigLibrary :=
   {name, srcDir := ".", roots := #[name], globs, precompileModules := false, precompileImports := false,
-    shouldPrecompile := false, dynlibs := #[], plugins := #[], buildType := "release", leanOptions := opts,
+    shouldPrecompile := false, dynlibs := #[], plugins := #[], moreLinkLibs := #[],
+    libName := name.toString, isPlugin := true, buildType := "release", leanOptions := opts,
     serverOptions := opts, leanArgs := #[], weakLeanArgs := #["-Dx=1"]}
 
 def rec0 : ConfigRecord := {

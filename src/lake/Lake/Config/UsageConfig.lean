@@ -65,6 +65,12 @@ public structure ConfigLibrary where
   /-- The targets of `LeanLib.dynlibs` and `LeanLib.plugins`, as build keys. -/
   dynlibs : Array String
   plugins : Array String
+  /-- The targets of `LeanLib.moreLinkLibs`, as build keys: its shared library links them. -/
+  moreLinkLibs : Array String
+  /-- `LeanLib.libName`, the name of its shared library. -/
+  libName : String
+  /-- `LeanLib.isPlugin`: whether its shared library loads as a plugin. -/
+  isPlugin : Bool
   buildType : String
   /-- `LeanLib.leanOptions`: build type, then package, then library, merged right-biased. -/
   leanOptions : LeanOptions
@@ -117,7 +123,7 @@ def globToJson : Glob → Json
   | .andSubmodules n => Json.mkObj [("kind", Json.str "andSubmodules"), ("module", nameToJson n)]
 
 /-- The JSON object `j`, which must have exactly the keys `keys` (in the object's sorted order). -/
-def exactObject (what : String) (keys : List String) (j : Json) : Except String Json := do
+public def exactObject (what : String) (keys : List String) (j : Json) : Except String Json := do
   let some ks := objectKeys? j | throw s!"{what} is an object, not {j.compress}"
   let keys := (keys.toArray.qsort (· < ·)).toList
   unless ks == keys do throw s!"{what} has the keys {keys}, not {ks}"
@@ -132,20 +138,24 @@ def globOfJson? (j : Json) : Except String Glob := do
   | "andSubmodules" => return .andSubmodules n
   | k => throw s!"a glob of kind {k}"
 
-def arrayOf (f : Json → Except String α) (j : Json) : Except String (Array α) := do
+/-- The array `j`, each element decoded by `f`. -/
+public def arrayOf (f : Json → Except String α) (j : Json) : Except String (Array α) := do
   (← j.getArr?).mapM f
 
 def stringsOfJson? (j : Json) : Except String (Array String) := arrayOf Json.getStr? j
 
 def libraryKeys : List String :=
   ["name", "srcDir", "roots", "globs", "precompileModules", "precompileImports", "shouldPrecompile", "dynlibs",
-    "plugins", "buildType", "leanOptions", "serverOptions", "leanArgs", "weakLeanArgs"]
+    "plugins", "moreLinkLibs", "libName", "isPlugin", "buildType", "leanOptions", "serverOptions", "leanArgs",
+    "weakLeanArgs"]
 
 def ConfigLibrary.toJson (l : ConfigLibrary) : Json :=
   Json.mkObj [("name", nameToJson l.name), ("srcDir", Lean.toJson l.srcDir), ("roots", .arr (l.roots.map nameToJson)),
     ("globs", .arr (l.globs.map globToJson)), ("precompileModules", Lean.toJson l.precompileModules),
     ("precompileImports", Lean.toJson l.precompileImports), ("shouldPrecompile", Lean.toJson l.shouldPrecompile),
-    ("dynlibs", Lean.toJson l.dynlibs), ("plugins", Lean.toJson l.plugins), ("buildType", Lean.toJson l.buildType),
+    ("dynlibs", Lean.toJson l.dynlibs), ("plugins", Lean.toJson l.plugins),
+    ("moreLinkLibs", Lean.toJson l.moreLinkLibs), ("libName", Lean.toJson l.libName),
+    ("isPlugin", Lean.toJson l.isPlugin), ("buildType", Lean.toJson l.buildType),
     ("leanOptions", Lean.toJson l.leanOptions), ("serverOptions", Lean.toJson l.serverOptions),
     ("leanArgs", Lean.toJson l.leanArgs), ("weakLeanArgs", Lean.toJson l.weakLeanArgs)]
 
@@ -162,6 +172,9 @@ def ConfigLibrary.ofJson? (j : Json) : Except String ConfigLibrary := do
     shouldPrecompile := ← (get "shouldPrecompile").getBool?
     dynlibs := ← stringsOfJson? (get "dynlibs")
     plugins := ← stringsOfJson? (get "plugins")
+    moreLinkLibs := ← stringsOfJson? (get "moreLinkLibs")
+    libName := ← (get "libName").getStr?
+    isPlugin := ← (get "isPlugin").getBool?
     buildType := ← (get "buildType").getStr?
     leanOptions := ← fromJson? (get "leanOptions")
     serverOptions := ← fromJson? (get "serverOptions")
@@ -231,6 +244,9 @@ public def ConfigRecord.ofWorkspace (ws : Workspace) (lakeOptions : NameMap Stri
       shouldPrecompile := lib.shouldPrecompile
       dynlibs := lib.dynlibs.map (toString ·.key)
       plugins := lib.plugins.map (toString ·.key)
+      moreLinkLibs := lib.moreLinkLibs.map (toString ·.key)
+      libName := lib.libName
+      isPlugin := lib.isPlugin
       buildType := toString lib.buildType
       leanOptions := lib.leanOptions
       serverOptions := lib.serverOptions
