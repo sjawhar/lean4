@@ -270,6 +270,31 @@ public structure DigestLogState where
   handle : Std.Mutex (Option (Option IO.FS.Handle))
 
 
+/-- A module's terminal result in the usage-cutoff decision records (`DecisionSink`). -/
+public structure DecisionTerminal where
+  /-- One of `traceReuse`, `inputHashRestore`, `archiveUnpack`, `serviceHit`, `indexRestore`, `kept`, `compiled`,
+  `compileFailed`, `otherFailure` and `blocked`. -/
+  kind : String
+  /-- The candidate whose outputs it took: `trace` (the module's own outputs), or the usage index entry. -/
+  candidate? : Option String := none
+  deriving Inhabited
+
+/-- What the usage-cutoff decision records note of a module's job while it runs (`DecisionSink.progress`). -/
+public structure DecisionProgress where
+  /-- The job's work ran: its presetup succeeded. -/
+  started : Bool := false
+  /-- A compile of the module began (`Lake.Module.buildLean`). -/
+  compiling : Bool := false
+  /-- The last result the job noted, which its end writes as its terminal record. -/
+  terminal? : Option DecisionTerminal := none
+  deriving Inhabited
+
+/-- Where a build writes its usage-cutoff decision records (`LAKE_USAGE_DECISIONS`), one JSON object per line, with
+what each module job noted toward its terminal record. -/
+public structure DecisionSink where
+  handle : Std.Mutex IO.FS.Handle
+  progress : Std.Mutex (Lean.NameMap DecisionProgress)
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
@@ -357,6 +382,9 @@ public structure BuildContext extends BuildConfig, Context where
   with that sealed module (second map). Headers are fixed for the build, so an entry is final.
   -/
   sealMemo : IO.Ref (Lean.PHashMap Lean.Name (Option Lean.Name) × Lean.PHashMap Lean.Name (Option (Lean.Name × Lean.Name)))
+  /-- The sink of the usage-cutoff decision records, if `LAKE_USAGE_DECISIONS` names a file
+  (`Lake.Module.recordDecision`). -/
+  decisionSink? : Option DecisionSink
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

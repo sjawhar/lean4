@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Lake's usage-cutoff decision records (LAKE_USAGE_DECISIONS, LINUX-2693): each module job writes exactly one terminal
+# record with the result of the outer build path, and each decision writes an attempt record with its candidate, its
+# decision, the site of a refusal and the facts it read. check.py reads the records; every step below names the result
+# it expects for each module. Prints one `CASE <step>: PASS|FAIL` line per step and exits 1 if any fails.
+set -u
+cd "$(dirname "$0")"
+./clean.sh
+mkdir -p work && cd work
+export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$PWD/cache"
+unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+LAKE=${LAKE:-lake}
+MODS=T.A,T.B,T.C
+OUT=.lake/build/lib/lean/T
+mkdir -p T
+printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+seta() { printf 'def a := %s\ndef unused := %s\n' "$1" "$2" > T/A.lean; }
+seta 1 0
+printf 'import T.A\ndef b := a + 1\n' > T/B.lean
+printf 'import T.B\ndef c := b\n' > T/C.lean
+
+failed=()
+# step NAME EXPECT... -- builds with records into NAME.jsonl and checks them (and that the build wrote them)
+step() {
+  local name=$1; shift
+  rm -f "$name.jsonl"
+  LAKE_USAGE_DECISIONS="$PWD/$name.jsonl" "$LAKE" build -v > "$name.out" 2>&1
+  echo "--- $name: build exit $?"
+  if python3 ../check.py "$name.jsonl" "$MODS" "$@"; then echo "CASE $name: PASS"; else echo "CASE $name: FAIL"; failed+=("$name"); fi
+}
+
+# 1. A cold build compiles every module, and each module's decision has no trace to decide from
+step cold T.A:terminal=compiled T.B:terminal=compiled T.C:terminal=compiled T.B:noVerdict T.B:noattempt
+
+# The checker's controls: it fails on a module with two terminal records, and on one with none
+cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
+grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
+for c in twice none; do
+  if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
+    echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
+  else
+    echo "CASE control_$c: PASS"
+  fi
+done
+
+# 2. Nothing changed: every module reuses its trace
+step noop T.A:terminal=traceReuse T.B:terminal=traceReuse T.C:terminal=traceReuse
+
+# 3. An unused edit of A: A compiles, and B is kept on its own outputs after a decision that read its facts
+seta 1 1
+step unused T.A:terminal=compiled T.B:terminal=kept@trace T.B:attempt=keep@trace T.B:facts.binding=ok \
+  T.B:facts.usage=ok T.B:facts.modsys=ok T.C:terminal!=compiled
+
+# 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
+seta 2 1
+step used T.A:terminal=compiled T.B:attempt=compile@trace T.B:site.rule=used-constant T.B:site.module=T.A \
+  T.B:terminal=compiled
+
+# 5. A fails to compile: A's compile failed, and B and C, whose import failed, are blocked
+printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
+step broken T.A:terminal=compileFailed T.B:terminal=blocked T.C:terminal=blocked
+
+# 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash, and
+# B and C still have the traces step 4 left
+seta 2 1
+step restored T.A:terminal=inputHashRestore T.B:terminal=traceReuse T.C:terminal=traceReuse
+
+# 7. An unrelated edit of A no tree has seen, and B.ilean replaced behind Lake's back: B's decision keeps it, the keep
+# is rejected (its outputs are not what its trace describes), and the usage index's candidate (step 4's compile of B)
+# passes and is restored: one terminal indexRestore, and no compile of B
+seta 2 7
+cat $OUT/B.ilean > good.tmp
+{ cat good.tmp; printf '\n'; } > B.tmp
+mv -f B.tmp $OUT/B.ilean
+step rejected T.A:terminal=compiled T.B:attempt=keep@trace T.B:keepRejected=keepOutputs T.B:attempt=keep@index \
+  T.B:terminal=indexRestore@index T.B:order=attempt,keepRejected,attempt,terminal
+if grep -q "Built T.B" rejected.out; then echo "CASE rejected_no_compile: FAIL"; failed+=(rejected_no_compile)
+else echo "CASE rejected_no_compile: PASS"; fi
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "FAILURE: cases failed: ${failed[*]}"
+  exit 1
+fi
