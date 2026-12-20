@@ -36,7 +36,7 @@ ws() {
   printf 'name = "ws"\n\n[[require]]\nname = "vendor"\npath = "../vendor"\n\n[[lean_lib]]\nname = "T"\n' \
     > "$1/ws/lakefile.toml"
   if [ "$2" = toolchain ]; then
-    printf 'import Lean\n#eval IO.println s!"value of N: {Lean.versionString.length > 0}"\n' > "$1/ws/T/N.lean"
+    printf 'import Lean\n#eval IO.println s!"value of N: {Lean.versionString.length}"\n' > "$1/ws/T/N.lean"
   else
     printf 'import Vend\n#eval IO.println s!"value of N: {Vend.v}"\n' > "$1/ws/T/N.lean"
   fi
