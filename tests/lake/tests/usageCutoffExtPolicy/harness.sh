@@ -7,6 +7,8 @@
 #   required CASE     the outcome the case requires: NO GAP, KEPT, or VALUE <v> (a value case, below)
 #   precondition CASE FILE  (optional) whether the fresh cutoff-on build in FILE ran as the case needs; a case that
 #                     fails it is INVALID
+#   fresh_cutoff CASE (optional) true when the case's fresh state-0 and state-1 builds must run with the cutoff on too,
+#                     for a value that only a compile writing its usage record prints (default false)
 # Per case: fresh cutoff-off builds of states 0 and 1, a fresh cutoff-on build of state 1 (the reference), then state
 # 0 with the cutoff on, the edit and state 1 with the cutoff on, in one tree. The value is read from the job block of
 # T.N in the `lake build -v` output only, so that another module's output (M's own compile prints the same markers)
@@ -75,8 +77,10 @@ run_case() {
   local c=$1 want rcf0=0 rcf1=0 rcr=0 rc=0
   want=$(required "$c")
   case "$want" in VALUE*) run_value_case "$c"; return ;; esac
-  mk "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rcf0=$?
-  mk "$c-f1" "$c" 1; build "$c-f1" false "$c-f1.out" || rcf1=$?
+  local fc=false
+  declare -F fresh_cutoff > /dev/null && fc=$(fresh_cutoff "$c")
+  mk "$c-f0" "$c" 0; build "$c-f0" "$fc" "$c-f0.out" || rcf0=$?
+  mk "$c-f1" "$c" 1; build "$c-f1" "$fc" "$c-f1.out" || rcf1=$?
   mk "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
   local f0 f1 r1
   f0=$(value "$c-f0.out" "$c"); f1=$(value "$c-f1.out" "$c"); r1=$(value "$c-r1.out" "$c")
