@@ -22,7 +22,9 @@ export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bi
 # `-lc++abi`, `-lgmp`, ...) with only `-L <sysroot>/lib/lean` (Lake and leanc give `<sysroot>/lib` only to Lean's own
 # compiler), and a standalone toolchain, as CI's, keeps those libraries as static archives in `<sysroot>/lib`, which the
 # service's links search. Each script expands the exported LAKE_REMOTE_EXEC_CC and LAKE_REMOTE_EXEC_SYSROOT when it
-# runs, so that no path of this machine is written into its source.
+# runs, so that no path of this machine is written into its source; a local compile gets only the variables that
+# LAKE_CC_ENV names (and a default PATH), so the scripts' variables are declared there.
+export LAKE_CC_ENV=LAKE_REMOTE_EXEC_CC,LAKE_REMOTE_EXEC_SYSROOT,LAKE_REMOTE_EXEC_PATH
 MODS=Nat0,Nat0.Tac,Nat0.Use,Use2
 # The native targets of `lake build Use2 Nat0:shared`: the object of each module, the module libraries that the
 # compiles of Nat0.Use and Nat0 load, and the library that Use2's compile loads
@@ -364,20 +366,24 @@ row_N15() (
   mkdir -p "$NW/N15.bin"
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
-  # The module reads the paths of the fake's down file and log from the environment of its compile (FAKE_DOWN_FILE, set
-  # for the row's first build, and FAKE_LOG)
-  cat > Nat0/Slow.lean << 'EOF'
+  # The module holds the paths of the row's down file and of a link to the fake's log (a compile gets none of Lake's
+  # environment; the service's compile of a promotion finds the down file gone). Both are under /tmp, which no
+  # compile's read record holds, so that they are not inputs of `Nat0.Slow`: its key stays the one a fresh tree computes
+  local down log
+  down=$(mktemp -u /tmp/lake-remoteExec-N15-down-XXXXXX)
+  log=$(mktemp -u /tmp/lake-remoteExec-N15-log-XXXXXX)
+  ln -s "$FAKE_LOG" "$log"
+  cat > Nat0/Slow.lean << EOF
 import Nat0.Use
 
 /-! A module whose compile brings the build service back: it removes the fake's down file, then waits until the fake
-answered a `hello` as reachable (at most 120 s), and 2 s more. -/
+answered a \`hello\` as reachable (at most 120 s), and 2 s more. -/
 
 #eval show IO Unit from do
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | return
-  let down : System.FilePath := down
+  let down : System.FilePath := "$down"
   if !(← down.pathExists) then return
   IO.FS.removeFile down
-  let some log ← IO.getEnv "FAKE_LOG" | throw <| IO.userError "FAKE_LOG is not set"
+  let log : System.FilePath := "$log"
   for _ in [0:1200] do
     if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
       IO.sleep 2000
@@ -387,10 +393,10 @@ answered a `hello` as reachable (at most 120 s), and 2 s more. -/
 def slow : Nat := zero
 EOF
   printf 'import Nat0.Tac\nimport Nat0.Use\nimport Nat0.Slow\n\n/-! The root of the library `Nat0`. -/\n' > Nat0.lean
-  touch "$NW/N15.down"
+  touch "$down"
   # Every build of the row's tree has the row's local C compiler, as in N14
   export LEAN_CC=cc PATH="$NW/N15.bin:$PATH"
-  FAKE_DOWN_FILE="$NW/N15.down" test_run build Use2 Nat0:shared -o "$NW/N15.outputs.jsonl"
+  FAKE_DOWN_FILE="$down" test_run build Use2 Nat0:shared -o "$NW/N15.outputs.jsonl"
   check_lines "$NW/N15.jsonl" --modules Nat0,Nat0.Tac,Nat0.Use,Nat0.Slow,Use2 \
     --expect 'Nat0.Tac|Nat0.Use|Nat0.Slow:result=local' --expect 'Nat0|Use2:result=executed|cached' \
     --expect 'Nat0.Tac:c.o.export|Nat0.Use:c.o.export|Nat0.Tac:dynlib|Nat0.Use:dynlib:result=local' \
@@ -440,6 +446,7 @@ sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 
       .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
     test_cmd cmp "$f" "$fresh/$f"
   done
+  rm -f "$down" "$log"
 )
 
 # N16: the shared library of `ext/`'s library Ext0, whose package has an `extern_lib`, is an action of the service

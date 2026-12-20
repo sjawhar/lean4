@@ -18,6 +18,9 @@ unset LAKE_REMOTE_EXEC_TIMEOUT LAKE_REMOTE_EXEC_FALLBACK LAKE_ARTIFACT_CACHE LAK
 LAKE_REMOTE_EXEC_CC=$(command -v cc)
 lld=$(command -v ld.lld)
 export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bin"
+# A local compile gets only the variables that LAKE_CC_ENV names (and a default PATH): the local compiler scripts read
+# LAKE_REMOTE_EXEC_CC
+export LAKE_CC_ENV=LAKE_REMOTE_EXEC_CC
 RX_MODS=Rx,Rx.A,Rx.B,Rx.C,Rx.M
 
 toolchain "$DW/tc"

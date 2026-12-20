@@ -534,10 +534,19 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("sealedReadsComplete", toJson u.sealedReadsComplete),
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
-/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 24 has the fields
-of 17, over `.usage` version 21, which adds `sealedReads` and `sealedReadsComplete`, and its importer view
-(`UsageSidecar.importerJson`) carries those two fields. No other toolchain writes 24. -/
-def usekeyVersion : Nat := 24
+/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 25 has the fields
+of 24 (over `.usage` version 21, with `sealedReads` and `sealedReadsComplete` in the importer view,
+`UsageSidecar.importerJson`) and layer 1's `log` (`UsekeySidecar.log`). No other toolchain writes 25. -/
+def usekeyVersion : Nat := 25
+
+/--
+The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
+Lake cache entry keeps of it (`Cache.writeOutputs`), so that a trace and a cache entry of one compile give one digest.
+A `.usekey` records the one of the compile that wrote it (`UsekeySidecar.log`), so that a check never pairs one
+compile's usage records with another compile's messages, which a keep replays (`Module.usageVerdict`).
+-/
+public def logDigest (log : Log) : ModuleUsage.Digest :=
+  ModuleUsage.Digest.ofBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
@@ -560,6 +569,8 @@ structure UsekeySidecar where
   importer : UsageImport
   /-- The input hash of the compile that wrote the key (`input`), if it records one (`Module.writeUsekey`). -/
   input? : Option Hash := none
+  /-- `logDigest` of the log of the compile that wrote the key (`log`): the messages its trace replays. -/
+  log : ModuleUsage.Digest
   deriving TypeName
 
 instance : FromJson UsekeySidecar where
@@ -573,6 +584,7 @@ instance : FromJson UsekeySidecar where
       extra := ← nameDigestPairs (← j.getObjVal? "extra")
       importer := ← j.getObjValAs? UsageImport "importer"
       input? := (j.getObjValAs? Hash "input").toOption
+      log := ← j.getObjValAs? ModuleUsage.Digest "log"
     }
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
@@ -2064,13 +2076,16 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
-`usageBytes?` supplies the exact bytes already checked against the service's digest. The key
-requires matching source stamps from before the source was hashed and after the compile
-(`sourceKeyMetadata?`), even if the old bytes were restored.
+The `.usage` is read at `usageFile`, where the compile wrote it (`Module.buildLean`: in the compile's own directory,
+before its outputs are published); `usageBytes?` supplies instead the exact bytes already checked against the
+service's digest. The key requires matching source stamps from before the source was hashed and after the compile
+(`sourceKeyMetadata?`), even if the old bytes were restored. The key records `logDigest` of `log`, the compile's log as
+its trace will record it, read last, after anything this function logs (`UsekeySidecar.log`).
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
+    (usageFile : FilePath) (log : JobM Log)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
     (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
     JobM (Option ByteArray) := countedInFlight do
@@ -2081,8 +2096,8 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
   unless sourceStampIdentity mdata == stamp do
     return ← refuseUsekey mod "its source's identity changed while it compiled"
   let read := match usageBytes? with
-    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
-    | none => readOwnUsage mod.usageFile
+    | some bytes => parseUsageBytes usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage usageFile
   let some (usage, usageDigest) ← read
     | refuseUsekey mod "its .usage cannot be read"
   unless usage.coversClosure importArts do
@@ -2119,6 +2134,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("extra", Json.arr extra),
     ("importer", usage.importerJson)
   ]
+  let fields := fields ++ [("log", toJson (logDigest (← log)))]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
   if let some art := usageArt? then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
@@ -2205,12 +2221,16 @@ usage record, or its records cannot show these unchanged. The cheaper checks com
 only for an unchanged closure.
 
 The records are `files`: by default the module's own, in its build directory; the usage index's lookup
-(`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in
+(`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. `log` is the log that a keep
+would replay (the module's trace's, or the cache entry's): the key must be of the compile that logged it
+(`UsekeySidecar.log`), and the `.olean` of the compile that wrote the key, so that a crash or another build that
+wrote some of the files never pairs one compile's records with another's messages or outputs. Every file is read in
 `hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
 (`countedInFlight`).
 -/
 def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (log : Log)
+    (files : UsageFiles := mod.usageFiles) :
     JobM UsageVerdict := countedInFlight do
   -- Code of the closure can read imported data past the seal, which no usage record covers (`Module.sealBreach?`)
   if let some (m, s) := presetup.sealBreach? then
@@ -2221,6 +2241,8 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
   -- library's root, which imports every module) then never parses its `.usage`.
   if key.localHash != presetup.localTrace.hash then return .compile "its local inputs changed"
+  unless key.log == logDigest log do
+    return .compile "its usage record is not from the compile whose messages its trace replays"
   unless (← contentHash hashes files.olean) == key.olean do
     return .compile "its usage record describes another .olean"
   unless (← modsysHash hashes importArts) == key.modsys do
@@ -2349,9 +2371,10 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
 /-- Checks all recorded imported reads and logs the verdict, including every compile reason,
 under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (log : Log)
+    (files : UsageFiles := mod.usageFiles) :
     JobM UsageVerdict := do
-  let verdict ← mod.usageVerdictCore presetup importArts hashes files
+  let verdict ← mod.usageVerdictCore presetup importArts hashes log files
   if ← logsUsageCutoffRecords then
     let result := match verdict with
       | .compile reason => s!"compile: {reason}"

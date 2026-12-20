@@ -101,14 +101,13 @@ open Std.Tactic.BVDecide.Reflect
 open Meta Tactic.BVDecide
 
 /--
-Get the directory that contains the Lean file which is currently being elaborated.
+Get the directory that contains the Lean file which is currently being elaborated: the working directory for a
+relative file name with no directory (e.g., `Foo.lean`, as Lake hands a package's root-level module to `lean`, which
+runs in the package's directory).
 -/
 def getSrcDir : TermElabM System.FilePath := do
   let ctx ← readThe Lean.Core.Context
-  let srcPath := System.FilePath.mk ctx.fileName
-  let some srcDir := srcPath.parent
-    | throwError "cannot compute parent directory of `{srcPath}`"
-  return srcDir
+  return (System.FilePath.mk ctx.fileName).parent.getD "."
 
 def mkContext (lratPath : System.FilePath) (cfg : BVDecideConfig)
     (types : Option (Array Name) := none) : TermElabM TacticContext := do

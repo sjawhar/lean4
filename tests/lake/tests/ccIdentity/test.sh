@@ -20,6 +20,9 @@ fi
 # the Lean toolchain's `bin` first on `PATH` (tests/CMakeLists.txt), so a `CC` of `clang` (as a Nix shell sets it)
 # names the toolchain's clang, which finds its own headers (`stddef.h`) only with leanc's flags.
 export REAL_CC=cc
+# A compile and the compiler's identity probe get only the variables `LAKE_CC_ENV` names (and a default `PATH`): the
+# fake compilers read these three. The log's path is the same in every build, so it keeps the input hashes comparable.
+export FAKECC_LOG="$PWD/.lake/cc/calls" LAKE_CC_ENV=REAL_CC,FAKECC_LOG,FAKECC_SLEEP
 for dir in plain plain2 avx2; do
   mkdir -p .lake/cc/$dir/tools
   cp fakecc.sh .lake/cc/$dir/cc
@@ -87,8 +90,8 @@ with_cc plain test_status 3 build "${TARGETS[@]}" --no-build
 echo as > .lake/cc/plain/tools/as
 with_cc plain test_run build "${TARGETS[@]}" --no-build
 
-# A weak `-D` changes no input hash; a weak argument that changes the target does, though
-# its text stays out of the trace
+# A weak argument is part of the trace like any other: a weak `-D` changes the input hash, and so
+# does a weak argument that changes the target
 if [ "$(uname -m)" = x86_64 ]; then
   if [ "$("$REAL_CC" -dM -E -x c - < /dev/null | grep -c __AVX2__)" != 0 ]; then
     weak_target=-march=x86-64
@@ -98,15 +101,15 @@ if [ "$(uname -m)" = x86_64 ]; then
 else
   weak_target=-ffast-math
 fi
-with_cc plain test_run build "${TARGETS[@]}" -R -KweakLeancArgs=-DBAR --no-build
+with_cc plain test_status 3 build "${TARGETS[@]}" -R -KweakLeancArgs=-DBAR --no-build
 with_cc plain test_status 3 build "${TARGETS[@]}" -R -KweakLeancArgs=$weak_target --no-build
 with_cc plain test_run build "${TARGETS[@]}" -R -KweakLeancArgs=$weak_target
 weak=($(input_hashes))
 echo "weak $weak_target: ${weak[*]}"
 for i in 0 1; do
   test_exp "${weak[$i]}" != "${plain[$i]}"
-  # The log of the compile names the argument; the inputs do not
-  test_cmd_fails grep -F -e "$weak_target" <(sed -n '/"inputs":/,$p' "${OBJS[$i]}.trace")
+  # The log of the compile names the argument
+  test_cmd grep -F -e "$weak_target" "${OBJS[$i]}.trace"
 done
 test_exp "${weak[2]}" = "${plain[2]}"
 

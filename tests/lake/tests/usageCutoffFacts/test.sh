@@ -4,6 +4,10 @@ source ../common.sh
 ./clean.sh
 mkdir work
 cd work
+# The files that hold and release builds (`waiter` and the like): under /tmp, which no compile's read record holds, so
+# that they are not inputs of the modules that wait on them
+GATES=$(mktemp -d /tmp/lake-usageCutoffFacts-XXXXXX)
+trap 'rm -rf "$GATES"' EXIT
 
 # The record of an importee's read is pure, so this direct check isolates it from later closure checks.
 test_out "ok" env lean ../project.lean
@@ -30,9 +34,9 @@ printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 # Lines of a command that holds the build of the module it is in until the test creates `release`.
 waiter() {
   printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$PWD/ready\" \"\"" \
+    "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
     '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$PWD/release\" then return" \
+    "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
     '    IO.sleep 100' \
     '  throw <| IO.userError "the test did not release the build"'
 }
@@ -47,7 +51,7 @@ write_a() {
 }
 printf 'import T.Slow\nimport T.X\nimport D\ntheorem kept : sharedValue = 1 := rfl\n' > a/T/M.lean
 write_a 0
-touch release
+touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build D)
 
@@ -56,7 +60,7 @@ touch release
 # its output is `race.log`.
 round=0
 race() {
-  rm -f ready release
+  rm -f "$GATES/ready" "$GATES/release"
   round=$((round + 1))
   write_a $round
   # stamps older than two seconds stand for their bytes on every file system, so `D`'s reads give records
@@ -65,13 +69,13 @@ race() {
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   for _ in $(seq 600); do
-    test -f ready && test a/.lake/build/lib/lean/T/X.trace -nt started && break
+    test -f "$GATES/ready" && test a/.lake/build/lib/lean/T/X.trace -nt started && break
     sleep 0.1
   done
-  test_exp -f ready
+  test_exp -f "$GATES/ready"
   test_exp a/.lake/build/lib/lean/T/X.trace -nt started
   eval "$1"
-  touch release
+  touch "$GATES/release"
   wait $pid && rc=0 || rc=$?
   cat race.log
 }
@@ -119,7 +123,7 @@ reset_d
 # A record that one check published reaches a later check. `T.Late` waits until `T.J` compiles, which is after
 # `T.J`'s check published `D`'s record, so `T.K`'s check takes that record (its decision line names `D`), and `T.K`,
 # which uses nothing that changed, is replayed; `project.lean` checks the binding the record holds.
-facts_ready="$PWD/facts-ready"
+facts_ready="$GATES/facts-ready"
 wait_for_facts() {
   printf '%s\n' '#eval do' \
     "  IO.FS.writeFile \"$facts_ready.waiting\" \"\"" \
@@ -259,8 +263,8 @@ match_text "usage cutoff: decision C.T9 fact arts C.P9" t9.log
 # A's record; J's closure read before its compile then takes that record (a fast binding). Once J's job is done, the
 # test rewrites A's `.olean` and gives A's key another digest of `a`. N's cached candidate passes the pre-filter only on
 # the frozen view, so it reaches the full check, which rejects the rewritten A.
-t12_ready="$PWD/t12-ready"
-t12_release="$PWD/t12-release"
+t12_ready="$GATES/t12-ready"
+t12_release="$GATES/t12-release"
 make_t12() {
   mkdir -p "$1/C"
   printf 'name = "t12"\n[[lean_lib]]\nname = "C"\n' > "$1/lakefile.toml"
@@ -389,8 +393,8 @@ match_text "Replayed C.DO" tc.log
 # A module-system module whose machinery a module used (an `extra` module of its `.usage`) has its `.olean` hash taken
 # by `modsysHash`. X1 reads PM first. X2 waits until X1 completed, then the test rewrites PM.olean with `lean -o`;
 # X2 must see the changed artifact and compile against its macro, which makes its theorem fail.
-pm_ready="$PWD/pm-ready"
-pm_release="$PWD/pm-release"
+pm_ready="$GATES/pm-ready"
+pm_release="$GATES/pm-release"
 pm_waiter() {
   printf '%s\n' '#eval do' \
     "  IO.FS.writeFile \"$pm_ready\" \"\"" \

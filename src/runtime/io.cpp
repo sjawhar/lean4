@@ -45,6 +45,10 @@ Authors: Leonardo de Moura, Sebastian Ullrich
 #include <cctype>
 #include <cmath>
 #include <sys/stat.h>
+#include <algorithm>
+#include <atomic>
+#include <vector>
+#include <unordered_map>
 #include <uv.h>
 #include "util/io.h"
 #include "runtime/alloc.h"
@@ -77,6 +81,136 @@ obj_res io_result_mk_error(char const * msg) {
 
 obj_res io_result_mk_error(std::string const & msg) {
     return io_result_mk_error(lean_mk_io_user_error(mk_string(msg)));
+}
+
+/*
+The read record of a compile (`lean --reads=file`, `IO.startReadRecord`): the paths that code running in this process
+read through the runtime's file system functions (`IO.FS.Handle.mk` for reading, `System.FilePath.readDir`,
+`metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath`, and `CompactedRegion.read`, which reads `.olean`s) and
+the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds them), each made absolute against the
+working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
+modification time, or `absent`). Lake hashes the paths into the module's key, so that a file that compile-time code
+reads (e.g., with `include_str`) is part of it, as a C compiler's dependency file (`-MD`) makes a header part of an
+object's, and compares each state with the file's after the compile, to tell whether the file changed while the
+compile ran. The runtime records nothing until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a
+precompiled extern), and the reads of a program the compile runs, past the program's own file.
+*/
+static std::atomic<bool> g_read_record_on(false);
+static mutex & read_record_mutex() { static mutex m; return m; }
+// Each path read, with its state at its first read
+static std::unordered_map<std::string, std::string> & read_record() {
+    static std::unordered_map<std::string, std::string> m;
+    return m;
+}
+// Suspensions of the record on this thread (`Lean.SearchPath.withoutReadRecord`): Lean's own search-path probes
+static thread_local unsigned g_read_record_suspended = 0;
+
+/* SearchPath.suspendReadRecord : IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_read_record_suspend(obj_arg) {
+    g_read_record_suspended++;
+    return io_result_mk_ok(box(0));
+}
+
+/* SearchPath.resumeReadRecord : IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_read_record_resume(obj_arg) {
+    if (g_read_record_suspended > 0) g_read_record_suspended--;
+    return io_result_mk_ok(box(0));
+}
+
+/* The state of the file at `p`, as Lake's `readState` writes it: `absent`, or `<kind>:<size>:<sec>.<nsec>` of its
+   modification time, with the kind `file`, `dir` or `other`. On Windows: `unknown`, which no state after a compile
+   equals. */
+static std::string read_state(std::string const & p) {
+#ifdef LEAN_WINDOWS
+    (void)p;
+    return "unknown";
+#else
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return "absent";
+    char const * kind = S_ISDIR(st.st_mode) ? "dir" : S_ISREG(st.st_mode) ? "file" : "other";
+#if defined(__APPLE__)
+    long long sec = st.st_mtimespec.tv_sec; long nsec = st.st_mtimespec.tv_nsec;
+#else
+    long long sec = st.st_mtim.tv_sec; long nsec = st.st_mtim.tv_nsec;
+#endif
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s:%lld:%lld.%09ld", kind, (long long)st.st_size, sec, nsec);
+    return buf;
+#endif
+}
+
+extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
+    if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
+    std::string p(path);
+#ifndef LEAN_WINDOWS
+    if (p.empty() || p[0] != '/') {
+        char buffer[PATH_MAX];
+        if (getcwd(buffer, sizeof(buffer))) p = std::string(buffer) + "/" + p;
+    }
+#endif
+    {
+        lock_guard<mutex> lock(read_record_mutex());
+        if (read_record().count(p)) return;
+    }
+    std::string state = read_state(p);
+    lock_guard<mutex> lock(read_record_mutex());
+    read_record().emplace(std::move(p), std::move(state));
+}
+
+extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    std::string c(cmd);
+#ifndef LEAN_WINDOWS
+    if (c.find('/') != std::string::npos) {
+        // a path: relative to the child's working directory, if the spawn gives one
+        if (c[0] != '/' && cwd) c = std::string(cwd) + "/" + c;
+        lean_io_record_read(c.c_str());
+        return;
+    }
+    // a name: the first executable of that name on `PATH`, as `posix_spawnp` finds it
+    char const * path = getenv("PATH");
+    std::string dirs(path ? path : "/usr/local/bin:/usr/bin:/bin");
+    size_t start = 0;
+    while (start <= dirs.size()) {
+        size_t end = dirs.find(':', start);
+        if (end == std::string::npos) end = dirs.size();
+        std::string dir = dirs.substr(start, end - start);
+        std::string candidate = (dir.empty() ? std::string(".") : dir) + "/" + c;
+        if (access(candidate.c_str(), X_OK) == 0) {
+            lean_io_record_read(candidate.c_str());
+            return;
+        }
+        start = end + 1;
+    }
+#else
+    (void)cwd;
+    lean_io_record_read(c.c_str());
+#endif
+}
+
+/* IO.startReadRecord : IO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
+    g_read_record_on.store(true, std::memory_order_release);
+    return io_result_mk_ok(box(0));
+}
+
+/* IO.takeReadRecord : IO (Array (String × String)): each path read so far with its state at its first read, sorted by
+   path; recording goes on */
+extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    {
+        lock_guard<mutex> lock(read_record_mutex());
+        entries.assign(read_record().begin(), read_record().end());
+    }
+    std::sort(entries.begin(), entries.end());
+    object * arr = array_mk_empty();
+    for (auto const & e : entries) {
+        object * pair = alloc_cnstr(0, 2, 0);
+        cnstr_set(pair, 0, mk_string(e.first));
+        cnstr_set(pair, 1, mk_string(e.second));
+        arr = lean_array_push(arr, pair);
+    }
+    return io_result_mk_ok(arr);
 }
 
 static bool g_initializing = true;
@@ -423,6 +557,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (strlen(fname) != lean_string_size(filename) - 1) {
         return mk_embedded_nul_error(filename);
     }
+    if (mode == 0 || mode == 3) lean_io_record_read(fname);  // read, readWrite
     int fd = open(fname, flags, 0666);
     if (fd == -1) {
         return io_result_mk_error(decode_io_error(errno, filename));
@@ -1063,6 +1198,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
         dec_ref(filename);
         return res;
     }
+    lean_io_record_read(fname);
 #if defined(LEAN_WINDOWS)
     constexpr unsigned BufferSize = 8192;
     char buffer[BufferSize];
@@ -1124,6 +1260,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_dir(b_obj_arg dirname) {
         return mk_embedded_nul_error(dirname);
     }
     object * arr = array_mk_empty();
+    lean_io_record_read(dirname_ptr);
     DIR * dp = opendir(dirname_ptr);
     if (!dp) {
         return io_result_mk_error(decode_io_error(errno, dirname));
@@ -1200,6 +1337,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
         return mk_embedded_nul_error(filename);
     }
     uv_fs_t req;
+    lean_io_record_read(fname);
     int ret = uv_fs_stat(NULL, &req, fname, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
@@ -1220,6 +1358,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
         return mk_embedded_nul_error(filename);
     }
     uv_fs_t req;
+    lean_io_record_read(fname);
     int ret = uv_fs_lstat(NULL, &req, fname, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
@@ -1242,6 +1381,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_is_same_file(b_obj_arg p1, b_obj_arg p2) 
             return mk_embedded_nul_error(ps[i]);
         }
         uv_fs_t req;
+        lean_io_record_read(fname);
         int ret = uv_fs_stat(NULL, &req, fname, NULL);
         if (ret < 0) {
             uv_fs_req_cleanup(&req);

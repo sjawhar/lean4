@@ -16,8 +16,11 @@ fi
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 unset LAKE_NO_BUILD_LOCK
-GO="$PWD/go"
-STARTED="$PWD/started"
+# The gate's files: under /tmp, which no compile's read record holds, so that `$GO` is not an input of `P.X`
+GATES=$(mktemp -d /tmp/lake-buildOrphan-XXXXXX)
+trap 'rm -rf "$GATES"' EXIT
+GO="$GATES/go"
+STARTED="$GATES/started"
 
 # mkp DIR -- package `p`: `P.X` defines `X.v` (see `setx`), `P.D` proves `X.v = 1`, `P.E` `X.v = 2`
 mkp() {

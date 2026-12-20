@@ -17,6 +17,7 @@ source ../remoteCache/lib.sh
 # The library `Prio`: a chain C0 <- C1 <- C2 and ten modules L1..L10 that import nothing. Each compile
 # takes a second, and appends `+ <name> <ns>` to `$LAKE_TEST_ORDER_LOG` when it starts and
 # `- <name> <ns>` when it ends, with times from `IO.monoNanosNow`, a clock that all processes share.
+# A compile gets only the variables `LAKE_LEAN_ENV` names, so the build declares that one there.
 mkdir -p Prio
 prio_mod() {
   local name=$1 dep=${2:-}
@@ -72,7 +73,7 @@ case_slot_priority() {
     for i in $LS; do printf '1000\t1000\tPrio.L%s\t\n' "$i"; done
   } | LC_ALL=C sort -t "$(printf '\t')" -k3,3 >> $REC
   : > "$ORDER"
-  LEAN_NUM_THREADS=1 LAKE_TEST_ORDER_LOG="$ORDER" LAKE_REMOTE_CACHE=slow \
+  LEAN_NUM_THREADS=1 LAKE_TEST_ORDER_LOG="$ORDER" LAKE_LEAN_ENV=LAKE_TEST_ORDER_LOG LAKE_REMOTE_CACHE=slow \
     test_out 'Built Prio' build Prio
   test_cmd cp produced.out prio-build.out
   # The build read the record (a record it cannot read only warns, and every priority is 0)
