@@ -43,7 +43,8 @@ builtin_initialize labelExtensionMapRef : IO.Ref LabelExtensionMap ← IO.mkRef 
 
 /-- Helper function for `registerLabelAttr`. -/
 def mkLabelExt (name : Name := by exact decl_name%) : IO LabelExtension :=
-  registerSimpleScopedEnvExtension {
+  -- every function the import runs is this helper's own, so a workspace set keeps its precision (LINUX-2693)
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, toolchainCallbacks := true }) {
     name     := name
     initial  := #[]
     addEntry := fun d e => if d.contains e then d else d.push e

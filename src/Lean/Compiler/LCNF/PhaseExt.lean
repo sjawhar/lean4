@@ -87,7 +87,8 @@ instance : Inhabited (DeclExt pu) :=
 def mkDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (DeclExt phase.toPurity) :=
   registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
+                        toolchainCallbacks := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -132,7 +133,8 @@ private abbrev findSigAtSorted? (sigs : Array (Signature pu)) (declName : Name) 
 def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (SigExt phase.toPurity) :=
   registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
+                        toolchainCallbacks := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},

@@ -293,7 +293,8 @@ def SymSimpExtension.getTheorems (ext : SymSimpExtension) : CoreM Theorems :=
   return ext.getState (← getEnv)
 
 def mkSymSimpExt (name : Name := by exact decl_name%) : IO SymSimpExtension :=
-  registerSimpleScopedEnvExtension {
+  -- every function the import runs is this helper's own, so a workspace set keeps its precision (LINUX-2693)
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, toolchainCallbacks := true }) {
     name     := name
     initial  := {}
     addEntry := fun thms thm => thms.insert thm

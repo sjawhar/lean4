@@ -184,7 +184,8 @@ def registerTagAttribute (name : Name) (descr : String)
     (asyncMode : EnvExtension.AsyncMode := .mainOnly)
     (logWrites : Bool := false) : IO TagAttribute := do
   let ext : PersistentEnvExtension Name Name NameSet ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true,
+                        toolchainCallbacks := true })
       (entryKey? := some id) {
     name            := ref
     logWrites       := logWrites
@@ -273,7 +274,8 @@ def registerParametricAttributeExt (ref : Name) (preserveOrder : Bool := false)
     (logWrites : Bool := false) :
     IO (PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α)) :=
   registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true }) (entryKey? := some Prod.fst) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, toolchainCallbacks := true })
+      (entryKey? := some Prod.fst) {
     name            := ref
     logWrites       := logWrites
     mkInitial       := pure ([], {})
@@ -359,7 +361,8 @@ def registerEnumAttributes (attrDescrs : List (Name × String × α))
     (applicationTime := AttributeApplicationTime.afterTypeChecking)
     (ref : Name := by exact decl_name%) : IO (EnumAttributes α) := do
   let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true,
+                        toolchainCallbacks := true })
       (entryKey? := some Prod.fst) {
     name            := ref
     mkInitial       := pure {}
