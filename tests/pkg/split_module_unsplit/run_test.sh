@@ -148,9 +148,10 @@ echo "compared $axiomsCompared axiom entries"
 #   differ only in the numbering of a local, which must compare equal
 printf 'void f(void) {\nputs("v_x_1_");\n}\n' > work/c-str-a.c
 printf 'void f(void) {\nputs("v_x_2_");\n}\n' > work/c-str-b.c
-if python3 compare.py c work/c-str-a.c work/c-str-b.c > /dev/null; then
+if python3 compare.py c work/c-str-a.c work/c-str-b.c > work/c-str.diff; then
   fail "control: C files that differ in a string literal compare equal"
 fi
+cat work/c-str.diff
 printf 'void f(void) {\nlean_object* v_y_3_ = 0;\n}\n' > work/c-var-a.c
 printf 'void f(void) {\nlean_object* v_y_7_ = 0;\n}\n' > work/c-var-b.c
 python3 compare.py c work/c-var-a.c work/c-var-b.c > /dev/null ||
@@ -162,10 +163,21 @@ helperDump=work/cmp/split_module_pkgs/dep/.lake/build/ir/Dep/Helper
 grep -qx '  wrapI ↦ inline' "$helperDump.split.view-exported" ||
   fail "control: the dump does not render wrapI's inline attribute"
 sed 's/^  wrapI ↦ inline$/  wrapI ↦ noinline/' "$helperDump.split.view-exported" > work/value-control
-if python3 compare.py data work/value-control "$helperDump.unsplit.view-exported" > /dev/null; then
+if python3 compare.py data work/value-control "$helperDump.unsplit.view-exported" > work/value-control.diff; then
   fail "control: a dump with another value for the same key compares equal"
 fi
+cat work/value-control.diff
 echo "== compiler-data control: rejected wrapI's changed inline attribute"
+# - axioms: a stored entry naming the deferred theorem itself instead of its real axioms must differ.
+axiomDump=work/cmp/split_module/.lake/build/ir/SplitMod/AxChoice
+grep -q '^axChoice ↦ ' "$axiomDump.split.axioms-private" ||
+  fail "control: no private-level axiom entry for axChoice"
+sed 's/^axChoice ↦ .*$/axChoice ↦ #[axChoice]/' "$axiomDump.split.axioms-private" > work/axiom-control
+if python3 compare.py subset work/axiom-control "$axiomDump.unsplit.axioms-private" > work/axiom-control.diff; then
+  fail "control: an axiom entry naming the deferred theorem itself compares equal"
+fi
+echo "== axiom control: rejected a stored entry naming axChoice instead of its axioms"
+cat work/axiom-control.diff
 # - the oracle: a copy of `Dep.Helper`'s IR files whose `.ir.sig` lacks the private constructor `Two.a`,
 #   which the exported code of `pickD` matches on, must fail the check of `pickD`, which the unplanted
 #   files pass (above)
