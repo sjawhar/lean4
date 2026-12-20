@@ -80,6 +80,10 @@ test_cmd lean --setup badimport.setup.json -DElab.inServer=true Plain/BadImport.
 echo '$' lake setup-file Plain/ServerEval.lean
 "$LAKE" setup-file Plain/ServerEval.lean > servereval.setup.json
 test_cmd_eq 42 lean --setup servereval.setup.json -DElab.inServer=true Plain/ServerEval.lean
+# `lake lean` of a workspace module keeps no output either, so it takes the server's setup: with
+# `-DElab.inServer=true`, it imports at `.server` and evaluates across the plain import too
+echo "# TEST: lake lean of a workspace module in server mode"
+test_eq 42 lean Plain/ServerEval.lean -- -DElab.inServer=true
 
 # The mixture links and runs
 test_eq 1123 exe mixed
