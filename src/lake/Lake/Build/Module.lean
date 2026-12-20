@@ -10,6 +10,7 @@ public import Lake.Config.FacetConfig
 public import Lake.Build.Job.Monad
 public import Lake.Build.Infos
 import Lean.Elab.ParseImportsFast
+import Lake.Config.UsagePlan
 import Lake.Build.UsageCutoff
 import Lake.Build.UsagePack
 import Lake.Util.BuildSlots
@@ -500,71 +501,33 @@ def computeModuleDeps
     plugins := plugins.insertIdx 0 (← getLakeInstall).sharedDynlib
   return {dynlibs, plugins}
 
-structure TransImportEntry where
-  mod : Module
-  /-- Whether to include all module artifacts and traverse the module's direct imports. -/
-  importAll : Bool
-  /--
-  Whether this module has been transitively imported by a `meta import`, or by an importer at the `.server` level
-  (`importsAtServerLevel`), which loads the IR of every module it reaches, as through a `meta import`.
-  -/
-  needsMeta : Bool
+/--
+The build's slot walk (`UsagePlan.walkSlots`), from the build store `snap`: a module's imports are its header's,
+resolved (`Module.input`), and its slot comes from its export information (`Module.fetchExportInfo`).
+-/
+@[inline] def exportSlotWalk (snap : BuildStore) : UsagePlan.SlotWalk FetchM Module ModuleImport ImportArtifacts where
+  name := (·.name)
+  imports mod := do return (← (← fetchFrom snap mod.input).await).imports
+  target := (·.module?)
+  importAll := (·.importAll)
+  isExported := (·.isExported)
+  isMeta := (·.isMeta)
+  slot mod all := do
+    let info ← (← mod.fetchExportInfo snap).await
+    return if all then info.allArts else info.arts
+  isModuleSlot := (·.oleanServer?.isSome)
+  isAllSlot := (·.oleanPrivate?.isSome)
 
-partial def fetchTransImportArts
+/--
+The artifacts of every module that a module with the direct imports `directImports` loads: `directArts` (the slots of
+its direct imports, `ModuleImportInfo.addImport`) with those of the modules they reach (`UsagePlan.walkSlots`), for an
+importer at the `.server` level (`atServer`, `importsAtServerLevel`) or not.
+-/
+def fetchTransImportArts
   (directImports : Array ModuleImport) (directArts : NameMap ImportArtifacts) (nonModule : Bool)
   (atServer := false)
 : FetchM (NameMap ImportArtifacts) := do
-  let snap ← getBuildStoreSnapshot
-  let q ← directImports.foldrM (init := #[]) fun imp q => do
-    let some mod := imp.module? | return q
-    let input ← (← fetchFrom snap mod.input).await
-    let importAll := strictOr nonModule imp.importAll
-    return enqueue importAll (atServer || imp.isMeta) input q
-  walk snap directArts {} {} q
-where
-  walk (snap : BuildStore) s (allVisited metaVisited : NameSet) (q : Array TransImportEntry) := do
-    if h : 0 < q.size then
-      let {mod, importAll, needsMeta} := q.back
-      let q := q.pop
-      /-
-      A module system `import` may need to be promoted to a
-      wider import (`meta import`, `import all`) on another branch.
-
-      Track the two import dimensions separately: `allVisited` = raised to `.private` by
-      `import all`; `metaVisited` = made meta-reachable by a `meta import`. An `import all` visit
-      must not mark a module meta-visited, otherwise a later `meta` visit is skipped and the
-      module's children never inherit the meta requirement.
-      -/
-      let doAll := importAll && !allVisited.contains mod.name
-      let doMeta := needsMeta && !metaVisited.contains mod.name
-      let existing? := s.find? mod.name
-      -- Re-process an existing entry only to widen a module-system entry (`.server` present) with a
-      -- newly-required dimension. Otherwise, leave it untouched (nothing new, or a non-module entry).
-      if let some arts := existing? then
-        unless arts.oleanServer?.isSome && (doAll || doMeta) do
-          return ← walk snap s allVisited metaVisited q
-      let allVisited := if importAll then allVisited.insert mod.name else allVisited
-      let metaVisited := if needsMeta then metaVisited.insert mod.name else metaVisited
-      -- Widest level seen so far, never below an existing entry's (no demotion).
-      let wantAll := allVisited.contains mod.name || existing?.any (·.oleanPrivate?.isSome)
-      let info ← (← mod.fetchExportInfo snap).await
-      let s := s.insert mod.name (if wantAll then info.allArts else info.arts)
-      let input ← (← fetchFrom snap mod.input).await
-      -- `import all`/`meta import` are transitive. Propagate both flags to children.
-      let q := enqueue importAll needsMeta input q
-      walk snap s allVisited metaVisited q
-    else
-      return s
-  enqueue importAll needsMeta input q :=
-    input.imports.foldr (init := q) fun imp q =>
-      if let some mod := imp.module? then
-        let reachable := importAll || imp.isExported
-        let importAll := nonModule || (importAll && imp.importAll)
-        let needsMeta := needsMeta || (reachable && imp.isMeta)
-        if reachable || needsMeta then
-          q.push {mod, importAll, needsMeta}
-        else q
-      else q
+  UsagePlan.walkSlots (exportSlotWalk (← getBuildStoreSnapshot)) nonModule atServer directImports directArts
 
 /-- The build's cell of `mod` (`ModuleCell`): the one `fresh` (made by this walk) or `facts` (the build's) holds, else
 one made now from the jobs `fetchTransImportArts` awaits for `mod`, added to `fresh`. -/
@@ -648,29 +611,19 @@ def ModuleImportInfo.addImport
   (info : ModuleImportInfo) (nonModule : Bool)
   (imp : Import) (expInfo : ModuleMetaExportInfo)
 : ModuleImportInfo :=
-  let info :=
-    if nonModule then
-      {info with
-        directArts := info.directArts.insert imp.module expInfo.allArts
-        trace := info.trace.mix expInfo.legacyTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
-      }
-    else if imp.importAll then
-      {info with
-        directArts := info.directArts.insert imp.module expInfo.allArts
-        trace := info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
-      }
-    else
-      let info :=
-        if !info.directArts.contains imp.module  then -- do not demote `import all`
-          {info with directArts := info.directArts.insert imp.module expInfo.arts}
-        else
-          info
-      {info with trace :=
-        if imp.isMeta then
-          info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
-        else
-          info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
-      }
+  let info := {info with
+    directArts := UsagePlan.addDirectSlot nonModule imp info.directArts fun all =>
+      if all then expInfo.allArts else expInfo.arts
+    trace :=
+      if nonModule then
+        info.trace.mix expInfo.legacyTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+      else if imp.importAll then
+        info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+      else if imp.isMeta then
+        info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
+      else
+        info.trace.mix expInfo.transTrace |>.mix expInfo.artsTrace.withoutInputs
+  }
   let info := {info with
     legacyTransTrace := info.legacyTransTrace
     |>.mix expInfo.legacyTransTrace
@@ -1153,7 +1106,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   pluginsJob.mapM fun plugins => do
     let libTrace ← takeTrace
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
-    let leanOptions := mod.leanOptions ++ extra
+    let leanOptions := UsagePlan.setupOptions mod.leanOptions extra
     let atServer := importsAtServerLevel input.header.isModule leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
     let trace := BuildTrace.nil "deps"
     let depTrace := trace.mix extraDepJob.getTrace |>.mix (info.importsTrace atServer)
@@ -1225,15 +1178,10 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (atServer := mod.im
       fetchNonModuleImportArts presetup.directImports presetup.directImportArts
     else
       fetchTransImportArts presetup.directImports presetup.directImportArts (!presetup.isModule) atServer
-  return {
-    name := mod.name
-    isModule := presetup.isModule
-    package? := mod.pkg.id?
-    imports? := none
-    importArts
+  return {UsagePlan.staticSetup mod.name presetup.isModule mod.pkg.id? presetup.leanOptions with
+    importArts := importArts
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
-    options := presetup.leanOptions
   }
 
 /-- Recursively compute the contents of a `setup.json` for the module. -/
@@ -2797,7 +2745,7 @@ part of a `precompileModules` library. Such a module's compiles are recorded in 
 (`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
 -/
 def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  if presetup.isModule || mod.shouldPrecompile then return false
+  unless UsagePlan.usageEligible presetup.isModule mod.shouldPrecompile do return false
   usageCutoffEnabled
 
 /--
@@ -4321,7 +4269,7 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       createParentDirs mod.irSetupFile
       -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
       let irSetup ← mkModuleSetup mod presetup (atServer := false)
-      IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
+      UsagePlan.writeSetupFile irSetup mod.irSetupFile
       mod.clearIROutputArtifacts
       compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
     let arts ← mod.computeIRArtifacts elabArts upToDate
@@ -4666,15 +4614,10 @@ def setupEditedModule
   pluginsJob.mapM fun plugins => do
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let transImpArts ← fetchTransImportArts directImports info.directArts !header.isModule
-    return {
-      name := mod.name
-      package? := mod.pkg.id?
-      isModule := header.isModule
-      imports? := none
+    return {UsagePlan.staticSetup mod.name header.isModule mod.pkg.id? mod.serverOptions with
       importArts := transImpArts
       dynlibs := dynlibs.map (·.path)
       plugins := plugins.map (·.path)
-      options := mod.serverOptions
     }
 
 /--
@@ -4709,14 +4652,10 @@ def setupExternalModule
   externLibsJob.mapM fun externLibs => do
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
     let transImpArts ← fetchTransImportArts imports info.directArts !header.isModule
-    return {
-      name := `_unknown
-      isModule := header.isModule
-      imports? := none
+    return {UsagePlan.staticSetup `_unknown header.isModule none leanOpts with
       importArts := transImpArts
       dynlibs := dynlibs.map (·.path)
       plugins := plugins.map (·.path)
-      options := leanOpts
     }
 
 /--
