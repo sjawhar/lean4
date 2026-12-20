@@ -22,8 +22,15 @@
 # 0 once with the cutoff off and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case gives the
 # outcome it requires, and when it ran no case.
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 MOD=T.N
+HARNESS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# CUTOFF_VIA=service (default local): every cutoff-on build compiles through Lake's service mode against the local
+# fake service of the remoteExec tests (remoteExec/fake_lean_remote.py), with no local fallback, as LINUX-2390's U1
+# runs its cases; the cutoff-off builds stay local. A case whose fresh cutoff-on build, or whose state 0, compiled N
+# anywhere but in the service is INVALID.
+CUTOFF_VIA=${CUTOFF_VIA:-local}
 
 # pkg DIR: an empty package with library T, root T (T.lean imports T.N)
 pkg() {
@@ -56,15 +63,32 @@ value() {
 # token: the last `value=<v>;` of a block (stdin), the value of a case whose N prints one
 token() { grep -oE 'value=[^;]*;' | tail -n 1; }
 
-# build DIR CUTOFF OUT: lake build -v T.N in DIR with the cutoff on or off, output to OUT; the exit status
+# build DIR CUTOFF OUT: lake build -v T.N in DIR with the cutoff on or off, output to OUT; the exit status. Through
+# the service (CUTOFF_VIA=service), the service's request log is OUT.requests.
 build() {
-  local rc=0
-  if [ "$2" = true ]; then
+  local rc=0 w=$PWD
+  if [ "$2" = true ] && [ "$CUTOFF_VIA" = service ]; then
+    (cd "$1" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 LAKE_REMOTE_EXEC=grpc://fake:1 \
+      LAKE_REMOTE_EXEC_CLIENT="$HARNESS_DIR/../remoteExec/fake_lean_remote.py" \
+      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
+      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_REMOTE_EXEC_FALLBACK=fail \
+      FAKE_CAS="$w/$1.svc-cas" FAKE_LOG="$w/$3.requests" LAKE_CACHE_DIR="$w/$1.svc-cache" \
+      $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
+  elif [ "$2" = true ]; then
     (cd "$1" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
   else
     (cd "$1" && LAKE_USAGE_CUTOFF=false $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
   fi
   return $rc
+}
+
+# served LOG: whether the service's request log LOG holds a `run` of N
+served() {
+  python3 -c 'import json, os, sys
+p = sys.argv[1]
+rs = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+sys.exit(0 if any(r.get("method") == "run" and r.get("params", {}).get("target") == sys.argv[2] for r in rs) else 1)' \
+    "$1" "$MOD"
 }
 
 run_value_case() {
@@ -105,6 +129,11 @@ run_case() {
     echo "RESULT[$c]: INVALID: the fresh cutoff-on build does not meet the case's precondition"
     return
   fi
+  if [ "$CUTOFF_VIA" = service ] && ! served "$c-r1.out.requests"; then
+    cat "$c-r1.out"
+    echo "RESULT[$c]: INVALID: the fresh cutoff-on build did not compile N through the service"
+    return
+  fi
   if [ "$want" = "NO GAP" ] && [ "$f0" = "$f1" ]; then
     echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh cutoff-off builds)"
     return
@@ -112,6 +141,11 @@ run_case() {
   mk "$c" "$c" 0
   build "$c" true "$c-s0.out" || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "RESULT[$c]: INVALID: state 0 with the cutoff on failed (exit $rc)"; return; fi
+  if [ "$CUTOFF_VIA" = service ] && ! served "$c-s0.out.requests"; then
+    cat "$c-s0.out"
+    echo "RESULT[$c]: INVALID: state 0 with the cutoff on did not compile N through the service"
+    return
+  fi
   edit "$c" "$c"
   build "$c" true "$c-s1.out" || rc=$?
   echo "--- $c: state 1 with the cutoff on, after state 0 in the same tree"; cat "$c-s1.out"
