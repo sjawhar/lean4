@@ -41,5 +41,6 @@ public import Lake.Config.PushQueue
 public import Lake.Config.RemoteCache
 public import Lake.Config.Script
 public import Lake.Config.TargetConfig
+public import Lake.Config.UsagePlan
 public import Lake.Config.Workspace
 public import Lake.Config.WorkspaceConfig

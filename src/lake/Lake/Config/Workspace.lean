@@ -12,6 +12,7 @@ public import Lake.Config.ExternLib
 public import Lake.Config.FacetConfig
 public import Lake.Config.TargetConfig
 public import Lake.Config.LakeConfig
+import Lake.Config.UsagePlan
 meta import Lake.Util.OpaqueType
 import Lean.DocString.Syntax
 import Init.Data.Range.Polymorphic.Iterators
@@ -275,13 +276,16 @@ public def isLocalModule (mod : Name) (self : Workspace) : Bool :=
 public def isBuildableModule (mod : Name) (self : Workspace) : Bool :=
   self.packages.any fun pkg => pkg.isBuildableModule mod
 
-/-- Locate the named, buildable, importable, local module in the workspace. -/
+/-- Locate the named, buildable, importable, local module in the workspace: the first package's that provides it. -/
 public protected def findModule? (mod : Name) (self : Workspace) : Option Module :=
   self.packages.findSome? (·.findModule? mod)
 
-/-- For each package in the workspace, locate the named, buildable, importable, local module. -/
+/--
+The providers of the named, buildable, importable, local module ({name}`UsagePlan.providersOf`): each package's, in
+order.
+-/
 public protected def findModules (mod : Name) (self : Workspace) : Array Module :=
-  self.packages.filterMap (·.findModule? mod)
+  UsagePlan.providersOf self.packages (·.findModule? mod)
 
 /-- Locate the named, buildable, but not necessarily importable, module in the workspace. -/
 public def findTargetModule? (mod : Name) (self : Workspace) : Option Module :=
