@@ -1907,6 +1907,14 @@ def ModuleLine.checkKeptSource (line? : Option ModuleLine) (mod : Module)
   else
     mod.checkSourceUnchanged presetup
 
+/-- `ModuleLine.checkKeptSource`, which writes a `keepRejected` decision record of the candidate (`entry?`: the
+module's own outputs, or the usage index entry) when the module's source changed during the build. -/
+def Module.checkKeptSourceRecorded (mod : Module) (line? : Option ModuleLine) (presetup : ModulePreSetup)
+    (entry? : Option String) : JobM Unit := do
+  try ModuleLine.checkKeptSource line? mod presetup catch e =>
+    mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson entry?), ("by", toJson "sourceChanged")]
+    throw e
+
 /-- Writes the job's line `o`, unless the job wrote its line already. -/
 def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
   let some log := line.log? | return
@@ -1915,6 +1923,29 @@ def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO
     | some s => pure s
     | none => RemoteLogStart.now
   appendRemoteLog log "lean" mod.name.toString start o
+
+/--
+Writes the terminal decision record of a module's job when the job ends, if the build writes decision records
+(`LAKE_USAGE_DECISIONS`). For a job that succeeded, it is the last result the job noted (`Module.noteTerminal`): a job
+that noted none writes `unrecorded`, which no test accepts. For a job that failed: `compileFailed` if a compile began
+and did not finish (`DecisionProgress.compiling`), `otherFailure` if the job's work ran, and `blocked` if it never ran
+(its presetup failed, which a failed dependency does; so does a header the presetup cannot read). A module's job runs
+once per build, so it writes one terminal record.
+-/
+def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts) :
+    SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ _ ctx _ => do
+  let some sink := ctx.decisionSink? | return job
+  job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
+    let p ← sink.progress.atomically (return ((← get).find? mod.name).getD {})
+    let t : DecisionTerminal := match r with
+      | .ok .. => p.terminal?.getD {kind := "unrecorded"}
+      | .error .. =>
+        if p.compiling && !(p.terminal?.any (·.kind == "compiled")) then {kind := "compileFailed"}
+        else if p.started then {kind := "otherFailure"}
+        else {kind := "blocked"}
+    sink.write <| Json.mkObj [("module", ModuleUsage.nameToJson mod.name), ("kind", toJson "terminal"),
+      ("result", toJson t.kind), ("candidate", toJson t.candidate?)]
+    return r
 
 /--
 Writes the line of a module job that ended before `fetchCore` wrote one: its presetup failed, so
@@ -2564,6 +2595,7 @@ def Module.buildLean
   (hashes? : Option ContentHashes := none)
 : JobM ModuleOutputArtifacts := do
   let depTrace ← getTrace
+  mod.noteDecisionProgress ({· with compiling := true})
   buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
   let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
@@ -2588,6 +2620,7 @@ def Module.buildLean
       (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
       (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
     mod.packUsageRecords key?
+  mod.noteTerminal "compiled"
   return arts
 
 /--
@@ -2723,7 +2756,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
     let checkCpuStart ← IO.threadCpuNanosNow
     let verdict ← id do
       try
-        mod.usageVerdict presetup importArts hashes files
+        mod.usageVerdict presetup importArts hashes files (entry? := some (file.fileStem.getD file.toString))
       catch e =>
         let log ← takeLogFrom e
         logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}")
@@ -2786,10 +2819,11 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
       mod.clearOutputArtifacts
       mod.clearOutputHashes
       return none
-    ModuleLine.checkKeptSource line? mod presetup
+    mod.checkKeptSourceRecorded line? presetup (some name)
     writeFetchTrace mod.traceFile depTrace.hash
       (toJson {arts.descrs.withoutRecords with ltar? := none}) log
       (some presetup.localTrace.hash) (remote? := remote?)
+    mod.noteTerminal "indexRestore" (some name)
     return some (arts, remote?)
 
 /--
@@ -2870,7 +2904,9 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) :
     JobM (SkipOrBuildResult α) := do
   let env ← getLakeEnv
-  if env.usageCutoff && !env.usageCutoffKeep then return .continued (← compile none none)
+  if env.usageCutoff && !env.usageCutoffKeep then
+    mod.recordDecision "mode" [("mode", toJson "recordOnly")]
+    return .continued (← compile none none)
   let hashes ← ContentHashes.new
   let build decided? : JobM (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
@@ -2883,6 +2919,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     build (some decided)
   -- Without a verdict of its own, the lookup's setup still goes to the compile
   let noVerdict (reason : String) : JobM (SkipOrBuildResult α) := do
+    mod.recordDecision "noVerdict" [("reason", toJson reason)]
     if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
   let .ok data := savedTrace | noVerdict "it has no trace"
   unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
@@ -2905,14 +2942,17 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
       cacheWith?
-    | lookupOrBuild (.compile "its outputs are not what its trace describes", setup)
-  ModuleLine.checkKeptSource line? mod presetup
+    | do
+      mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson none), ("by", toJson "keepOutputs")]
+      lookupOrBuild (.compile "its outputs are not what its trace describes", setup)
+  mod.checkKeptSourceRecorded line? presetup none
   updateAction .replay
   data.log.replay
   unless (← getNoBuild) do
     writeBuildTrace mod.traceFile depTrace (data.outputs?.getD .null) data.log
       (some presetup.localTrace.hash) (remote? := data.remote?)
     removeFileIfExists (mod.traceFile.addExtension "nobuild")
+  mod.noteTerminal "kept" (some "trace")
   return .kept arts data.remote?
 
 /--
@@ -3485,6 +3525,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             | none => mod.computeArtifacts presetup.isModule presetup.postponeCompile
           if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
           line.outcome.set (.ofRecord "local-cache" remote?)
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           return some arts
     unless cacheFirst do
       if let some arts ← restore then return some arts
@@ -3507,6 +3548,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         if usage then modify fun st => {st with action := prevAction}
         return none
     line.outcome.set b.outcome
+    mod.noteTerminal "serviceHit"
     if b.arts.untraced then
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
@@ -3759,6 +3801,7 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   -- While another build holds the claim of the module's input, the job waits without a thread,
   -- and then fetches again (see `runWithClaimWaits`)
   let job ← presetupJob.bindM (prio := prio) fun presetup => do
+    mod.noteDecisionProgress ({· with started := true})
     setTrace presetup.trace
     -- Its presetup read the source, so the record keeps this module's line without checking it.
     if let some mt := moduleTimes? then mt.markSeen mod.name
@@ -3777,6 +3820,7 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
             mt.record {name := mod.name, ms, imports}
         return .done (← adjustMTime arts mod.traceFile)
       | .wait wait => return .wait wait
+  let job ← mod.writeDecisionTerminal job
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
   /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
@@ -3830,6 +3874,7 @@ where
         discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
         return .incomplete .missing none
       discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
+      if inputHash?.isNone then mod.noteTerminal "archiveUnpack"
       -- An archive of `lake build -o` ships no usage-cutoff records, so the entry's go to the build directory, from
       -- which the entry below is rewritten. (An archive that `lake cache push` packed holds them itself, its pack or,
       -- before packs, its three files, and its entry names none.)
@@ -3886,6 +3931,7 @@ where
           (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
           (fromArchive := hit.fromArchive)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
+      if inputHash?.isNone then mod.noteTerminal "inputHashRestore"
       let arts ←
         if restoreAll then
           mod.restoreAllArtifacts arts
@@ -4012,6 +4058,7 @@ where
       line.outcome.set (.error "materialize")
       if let some arts ← stampedOutputs? presetup s savedTrace then
         line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
+        mod.noteTerminal "traceReuse" (keepArchive := true)
         return .done arts
     if let some arts ← mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
         (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) then
@@ -4060,6 +4107,7 @@ where
       if restore then
         if let some arts ← mod.unchangedOutputs? savedTrace depTrace.hash then
           ModuleLine.noteReplay line? savedTrace.remote?
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           return .done arts
       match (← fetchFromCache? presetup savedTrace restore line?) with
       | .complete arts =>
@@ -4150,6 +4198,7 @@ where
           let exist ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
           if exist then
             ModuleLine.noteReplay line? savedTrace.remote?
+            mod.noteTerminal "traceReuse" (keepArchive := true)
             let kept? ← withClaim none do
               unless status.isCacheable do return some (← uncacheable ltar?)
               let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
@@ -4179,6 +4228,7 @@ where
       if status.isUpToDate then
         if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then
           ModuleLine.noteReplay line? savedTrace.remote?
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
           return arts
         -- As above: restore on a hash match and rebuild on a mtime match.
@@ -4196,6 +4246,7 @@ where
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
               ModuleLine.noteReplay line? savedTrace.remote?
+              mod.noteTerminal "traceReuse" (keepArchive := true)
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
               return {arts with ltar? := arts.ltar? <|> ltar?}
             else

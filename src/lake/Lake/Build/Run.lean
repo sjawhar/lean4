@@ -448,6 +448,18 @@ def mkDigestLog (ws : Workspace) : BaseIO DigestLogState := do
   let file := DigestLog.file ws.root.lakeDir
   return { loaded := ← BaseIO.asTask (loadDigestLog file), file? := some file, handle := ← Std.Mutex.new none }
 
+/-- The sink of the usage-cutoff decision records (`BuildContext.decisionSink?`), opened for append at the file that
+`LAKE_USAGE_DECISIONS` names, if it names one; a file it cannot open is reported on standard error, and the build then
+writes no records. -/
+def mkDecisionSink? : BaseIO (Option DecisionSink) := do
+  let some path ← IO.getEnv "LAKE_USAGE_DECISIONS" | return none
+  if path.isEmpty then return none
+  match ← (IO.FS.Handle.mk path .append).toBaseIO with
+  | .ok h => return some { handle := ← Std.Mutex.new h, progress := ← Std.Mutex.new {} }
+  | .error e =>
+    discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
+    return none
+
 def mkBuildContext
   (ws : Workspace) (cfg : BuildConfig) (jobs : JobQueue)
   (cancelTk? : Option IO.CancelToken := none) (moduleTimes? : Option ModuleTimes := none)
@@ -480,6 +492,7 @@ def mkBuildContext
   usageFacts := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
   sealMemo := ← IO.mkRef ({}, {})
+  decisionSink? := ← mkDecisionSink?
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
     s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"

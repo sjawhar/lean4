@@ -47,22 +47,28 @@ public structure RefusalSite where
   artifact? : Option String := none
   deriving Inhabited, BEq, Repr
 
+/-- A refusal site as JSON; its module is a name component array (`Lean.ModuleUsage.nameToJson`), as every name of the
+usage cutoff's protocol is. -/
 public instance : ToJson RefusalSite where
   toJson s := Json.mkObj [
     ("rule", toJson s.rule),
     ("check", toJson s.check?),
-    ("module", toJson (s.module?.map toString)),
+    ("module", match s.module? with | some n => ModuleUsage.nameToJson n | none => .null),
     ("artifact", toJson s.artifact?)]
 
-public instance : FromJson RefusalSite where
-  fromJson? j := do
-    let module? ← (j.getObjValAs? (Option String) "module")
-    return {
-      rule := ← j.getObjValAs? String "rule"
-      check? := ← j.getObjValAs? (Option String) "check"
-      module? := module?.map String.toName
-      artifact? := ← j.getObjValAs? (Option String) "artifact"
-    }
+/-- Parses a refusal site as `ToJson RefusalSite` writes it. -/
+public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
+  let module? ← match j.getObjValD "module" with
+    | .null => pure none
+    | m => do let n ← fromJson? (α := SidecarName) m; pure (some n.name)
+  return {
+    rule := ← j.getObjValAs? String "rule"
+    check? := ← j.getObjValAs? (Option String) "check"
+    module?
+    artifact? := ← j.getObjValAs? (Option String) "artifact"
+  }
+
+public instance : FromJson RefusalSite := ⟨RefusalSite.ofJson?⟩
 
 /-- A verdict: keep the last compile's outputs, or compile, with the site and the reason of the first refusal. -/
 public inductive Decision where
@@ -441,6 +447,64 @@ public def decide (f : Facts m) : m Decision := do
 /-- `decide` over facts at hand. -/
 public def decidePure (f : Facts Id) : Decision := decide f
 
+/-- What a decision read of its facts, for the decision records: each scalar fact `ok`, `error`, `absent` or `notRead`,
+and each module whose record (`Facts.view`) or `extra` `.olean` (`Facts.extraOlean`) it asked for. Noting never forces a
+read: a fact `decide` did not ask for stays `notRead`. -/
+public structure FactReads where
+  scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "usage",
+    "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
+  views : NameMap Bool := {}
+  extraOleans : NameMap Bool := {}
+  deriving Inhabited
+
+/-- Notes the status of the scalar fact `fact`. -/
+public def FactReads.set (r : FactReads) (fact status : String) : FactReads :=
+  {r with scalars := r.scalars.map fun (k, v) => if k == fact then (k, status) else (k, v)}
+
+/-- The reads as JSON: each scalar fact's status, `views` as the count of records read and the modules without one,
+and `extraOlean` as the modules whose `.olean` was and was not the one the compile read. Names are component arrays. -/
+public def FactReads.toJson (r : FactReads) : Json :=
+  let names (ns : List Name) : Json := .arr (ns.toArray.map ModuleUsage.nameToJson)
+  let viewsAbsent := r.views.toList.filterMap fun (n, ok) => if ok then none else some n
+  Json.mkObj <| r.scalars.toList.map (fun (k, v) => (k, Lean.toJson v)) ++ [
+    ("views", Json.mkObj [("ok", Lean.toJson (r.views.size - viewsAbsent.length)), ("absent", names viewsAbsent)]),
+    ("extraOlean", Json.mkObj [
+      ("ok", names (r.extraOleans.toList.filterMap fun (n, ok) => if ok then some n else none)),
+      ("error", names (r.extraOleans.toList.filterMap fun (n, ok) => if ok then none else some n))])]
+
+/-- `f` with each accessor noting what it read through `note` (`FactReads`), without changing what it answers. -/
+public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m Unit) : Facts m :=
+  let status {α : Type} (r : Except Refusal α) (absent : RefusalSite → Bool := fun _ => false) : String :=
+    match r with
+    | .ok _ => "ok"
+    | .error (site, _) => if absent site then "absent" else "error"
+  { f with
+    binding := do
+      let r ← f.binding
+      note (·.set "binding" (status r (·.artifact? == some ".usekey")))
+      return r
+    modsys := do let r ← f.modsys; note (·.set "modsys" (status r)); return r
+    closureChangedFast := do let r ← f.closureChangedFast; note (·.set "closureChangedFast" "ok"); return r
+    recordedClosure := do let r ← f.recordedClosure; note (·.set "recordedClosure" "ok"); return r
+    usage := do let r ← f.usage; note (·.set "usage" (status r)); return r
+    resolved := do
+      let r ← f.resolved
+      note (·.set "resolved" (if r.isSome then "ok" else "absent"))
+      return r
+    importOrder := do let r ← f.importOrder; note (·.set "importOrder" "ok"); return r
+    kernelDisjoint := fun changed => do
+      let r ← f.kernelDisjoint changed
+      note (·.set "kernelDisjoint" "ok")
+      return r
+    view := fun mm => do
+      let r ← f.view mm
+      note fun reads => {reads with views := reads.views.insert mm r.isSome}
+      return r
+    extraOlean := fun mm => do
+      let r ← f.extraOlean mm
+      note fun reads => {reads with extraOleans := reads.extraOleans.insert mm r}
+      return r }
+
 end UsageDecide
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
@@ -550,16 +614,62 @@ the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInF
 (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
-    JobM UsageDecide.Decision := countedInFlight do
-  UsageDecide.decide (← mod.usageFacts presetup importArts hashes files)
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
+    (recordReads := false) : JobM (UsageDecide.Decision × Option UsageDecide.FactReads) := countedInFlight do
+  let facts ← mod.usageFacts presetup importArts hashes files
+  unless recordReads do return (← UsageDecide.decide facts, none)
+  let reads ← IO.mkRef ({} : UsageDecide.FactReads)
+  let decision ← UsageDecide.decide (facts.recording fun g => reads.modify g)
+  return (decision, some (← reads.get))
+
+/-- Writes `j` as one line of the build's decision records. -/
+public def DecisionSink.write (s : DecisionSink) (j : Json) : BaseIO Unit :=
+  s.handle.atomically do
+    let h ← get
+    discard <| (do h.putStrLn j.compress; h.flush : IO Unit).toBaseIO
+
+/-- Writes a decision record of `mod`, of kind `kind`, with `fields`, if the build writes decision records
+(`LAKE_USAGE_DECISIONS`, `BuildContext.decisionSink?`). Its module is a name component array. -/
+public def Module.recordDecision (mod : Module) (kind : String) (fields : List (String × Json) := []) : JobM Unit := do
+  let some s := (← getBuildContext).decisionSink? | return
+  s.write <| Json.mkObj (("module", ModuleUsage.nameToJson mod.name) :: ("kind", toJson kind) :: fields)
+
+/-- Updates what the decision records note of `mod`'s job (`DecisionProgress`), if the build writes them. -/
+public def Module.noteDecisionProgress (mod : Module) (f : DecisionProgress → DecisionProgress) : JobM Unit := do
+  let some s := (← getBuildContext).decisionSink? | return
+  s.progress.atomically (modify fun m => m.insert mod.name (f ((m.find? mod.name).getD {})))
+
+/-- Notes `kind` as the result of `mod`'s job so far: the job's end writes the last one noted as its terminal record.
+With `keepArchive`, an `archiveUnpack` noted before stays, so that replaying an unpacked archive's trace leaves the
+archive as the outputs' source. -/
+public def Module.noteTerminal (mod : Module) (kind : String) (candidate? : Option String := none)
+    (keepArchive := false) : JobM Unit :=
+  mod.noteDecisionProgress fun p =>
+    if keepArchive && p.terminal?.any (·.kind == "archiveUnpack") then p
+    else {p with terminal? := some {kind, candidate?}}
+
+/-- The candidate of a decision as its record names it: the module's own outputs (`trace`), or a usage index entry. -/
+public def decisionCandidateJson (entry? : Option String) : Json :=
+  match entry? with
+  | none => Json.mkObj [("kind", toJson "trace")]
+  | some e => Json.mkObj [("kind", toJson "index"), ("entry", toJson e)]
 
 /-- Checks all recorded imported reads and logs the verdict, including every compile reason,
-under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
+under LAKE_USAGE_CUTOFF_TRACE with verbose output. With decision records on (`LAKE_USAGE_DECISIONS`), writes the
+attempt: its candidate (`entry?`: the module's own outputs, or the usage index entry), its decision, the site and reason
+of a refusal, and the facts it read (`UsageDecide.FactReads`). -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
-    JobM UsageVerdict := do
-  let verdict := match ← mod.usageDecision presetup importArts hashes files with
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
+    (entry? : Option String := none) : JobM UsageVerdict := do
+  let recording := (← getBuildContext).decisionSink?.isSome
+  let (decision, reads?) ← mod.usageDecision presetup importArts hashes files (recordReads := recording)
+  if recording then
+    let (cls, site, reason) := match decision with
+      | .keep => ("keep", Json.null, Json.null)
+      | .compile site reason => ("compile", toJson site, toJson reason)
+    mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
+      ("site", site), ("reason", reason), ("facts", (reads?.getD {}).toJson)]
+  let verdict := match decision with
     | .keep => UsageVerdict.upToDate
     | .compile _ reason => .compile reason
   if ← logsUsageCutoffRecords then
