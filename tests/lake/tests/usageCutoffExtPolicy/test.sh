@@ -39,6 +39,9 @@
 #   impurectl        NO GAP   control: the default (impure) import policy
 #   impureexpctl     NO GAP   control of pureioexp with the default import policy
 #   simpletrace      NO GAP   `registerSimplePersistentEnvExtension`, whose own `addImportedFn` `dbgTrace`s the count
+#   cbstart          NO GAP   simpletrace's helper, whose fold writes `IMPORTCB says loud` only when an imported entry
+#                             is `T.loud`, which the edit adds
+#   cbstop           NO GAP   the same; M has the entry `T.loud` and the edit removes it
 #   frozenstate      NO GAP   `{ stateImports := false }`; N freezes the size of the state into a definition
 #   frozenentries    NO GAP   `{ moduleEntries := false }`, the same
 #   frozenctl        NO GAP   control: the default policy
@@ -51,7 +54,7 @@
 #                             after its snapshot, where nothing it reads is recorded. The registration gets the strict
 #                             policy, without its key: N prints no key output, and the edit (a `@[simp]` theorem in M)
 #                             keeps it
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace frozenstate frozenentries frozenctl simpunused simpused postsnapkey}"
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
@@ -66,6 +69,7 @@ required() {
 extract() {
   case "$1" in
     pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
+    cbstart|cbstop) if grep -q 'IMPORTCB says loud'; then echo 'value=loud;'; else echo 'value=quiet;'; fi ;;
     # the key's line, or none when N's own line shows N ran
     postsnapkey)
       local b v
@@ -274,6 +278,24 @@ end T
 elab "k_add " n:ident : command =>
   modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 '
+# KSIMPLE with a fold that writes only when an imported entry is `T.loud`
+KSIMPLELOUD='import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtension
+    { name := `T.kExt
+      addEntryFn := Array.push
+      addImportedFn := fun es =>
+        if es.any (·.contains `T.loud) then dbgTrace "IMPORTCB says loud" fun _ => #[] else #[] }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+'
 mk_cb() {
   local d=$1 c=$2
   case "$c" in
@@ -282,8 +304,10 @@ mk_cb() {
     impurectl) kgeneric '{}' > "$d/T/K.lean" ;;
     impureexpctl) kgeneric '{}' '(exportStateImports := false)' > "$d/T/K.lean" ;;
     simpletrace) printf '%s' "$KSIMPLE" > "$d/T/K.lean" ;;
+    cbstart|cbstop) printf '%s' "$KSIMPLELOUD" > "$d/T/K.lean" ;;
   esac
   printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
+  [ "$c" = cbstop ] && printf 'k_add T.loud\n' >> "$d/T/M.lean"
   printf 'import T.K\nimport T.M\ntheorem T.n : True := T.m1\n' > "$d/T/N.lean"
 }
 
@@ -401,7 +425,7 @@ mk() {
     scoped*) mk_scoped "$1" "$2" ;;
     stateimports*|modentries*) mk_state "$1" "$2" ;;
     export*) mk_export "$1" "$2" ;;
-    pureio*|impure*|simpletrace) mk_cb "$1" "$2" ;;
+    pureio*|impure*|simpletrace|cbstart|cbstop) mk_cb "$1" "$2" ;;
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
@@ -417,6 +441,8 @@ edit() {
     stateimports*|modentries*) printf 'add_t 2\n' >> "$1/T/M.lean" ;;
     export*) printf 'add_t 10\n' >> "$1/T/M0.lean" ;;
     pureio*|impure*|simpletrace) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
+    cbstart) printf 'k_add T.loud\n' >> "$1/T/M.lean" ;;
+    cbstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;

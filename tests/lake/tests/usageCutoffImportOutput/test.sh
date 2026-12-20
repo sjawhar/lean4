@@ -16,7 +16,12 @@
 #   finalizeimport  NO GAP  E's simple scoped extension's `finalizeImport` writes `FIN-SEEN <entry count>`
 #   startsprint     NO GAP  E's simple extension's callback writes `CB-SAYS loud` only when an imported entry is
 #                           "loud", which the edit adds
-#   stopsprint      NO GAP  the same callback; M has the entry "loud" and the edit removes it
+#   stopsprint      NO GAP  the same callback; M has the entry "loud" and the edit removes it (startsprint and
+#                           stopsprint are dbgtrace's two directions)
+#   panicstop       NO GAP  panic's extension; M has the entry "m2", so the import panics, and the edit removes it
+#   finstart        NO GAP  E's simple scoped extension's `finalizeImport` writes `FIN-SAYS loud` only when the state
+#                           holds "loud", which the edit adds
+#   finstop         NO GAP  the same; M has "loud" and the edit removes it
 #   genericprint    NO GAP  control: a generic extension, whose callback is not declared pure, writes `GEXT-SEEN`
 #   initprint       NO GAP  control: M's `initialize` blocks print at N's import; the edit adds one
 #   initchange      NO GAP  control: M's `initialize` prints the value of `T.msg`; the edit changes the value
@@ -28,7 +33,7 @@
 #   heartbeats      KEPT    N prints `IO.getNumHeartbeats` (RedChannels-04): the edit gives M a `@[simp]` theorem N does
 #                           not read. The count starts at the end of the import, so it does not grow with what the
 #                           import allocated, and a fresh build prints what the kept N printed
-: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint genericprint initprint initchange stateread precompiled precompiledctl heartbeats}"
+: "${CASES=dbgtrace panic finalizeimport startsprint stopsprint panicstop finstart finstop genericprint initprint initchange stateread precompiled precompiledctl heartbeats}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() { case "$1" in heartbeats) echo KEPT ;; *) echo "NO GAP" ;; esac; }
@@ -36,7 +41,8 @@ required() { case "$1" in heartbeats) echo KEPT ;; *) echo "NO GAP" ;; esac; }
 extract() {
   case "$1" in
     dbgtrace|precompiled) grep -oE 'EXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
-    panic) if grep -q 'PANIC-SEEN'; then echo panicked; else echo quiet; fi ;;
+    panic|panicstop) if grep -q 'PANIC-SEEN'; then echo panicked; else echo quiet; fi ;;
+    finstart|finstop) if grep -q 'FIN-SAYS loud'; then echo loud; else echo quiet; fi ;;
     finalizeimport) grep -oE 'FIN-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
     startsprint|stopsprint) if grep -q 'CB-SAYS loud'; then echo loud; else echo quiet; fi ;;
     genericprint|precompiledctl) grep -oE 'GEXT-SEEN [0-9]+' | sort -t' ' -k2,2n | tail -n 1 ;;
@@ -81,7 +87,7 @@ initialize T.ext : SimplePersistentEnvExtension String (Array String) ←
   }
 EOF
       printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
-    panic)
+    panic|panicstop)
       cat > "$1/T/E.lean" <<'EOF'
 import Lean
 open Lean
@@ -95,7 +101,24 @@ initialize T.sext : SimpleScopedEnvExtension String (Array String) ←
     addEntry := fun s e => if e == "m2" then panic! "PANIC-SEEN m2" else s.push e
   }
 EOF
-      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.sext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.sext.addEntry · "m1")\n' > "$1/T/M.lean"
+      [ "$2" = panicstop ] && printf 'run_cmd Lean.modifyEnv (T.sext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    finstart|finstop)
+      cat > "$1/T/E.lean" <<'EOF'
+import Lean
+open Lean
+
+/-- A simple scoped workspace extension whose `finalizeImport` writes a line only when the state holds "loud". -/
+initialize T.fext : SimpleScopedEnvExtension String (Array String) ←
+  registerSimpleScopedEnvExtension {
+    name := `T.fext
+    initial := #[]
+    addEntry := fun s e => s.push e
+    finalizeImport := fun s => if s.contains "loud" then dbgTrace "FIN-SAYS loud" fun _ => s else s
+  }
+EOF
+      printf 'import T.E\nrun_cmd Lean.modifyEnv (T.fext.addEntry · "m1")\n' > "$1/T/M.lean"
+      [ "$2" = finstop ] && printf 'run_cmd Lean.modifyEnv (T.fext.addEntry · "loud")\n' >> "$1/T/M.lean" ;;
     finalizeimport)
       cat > "$1/T/E.lean" <<'EOF'
 import Lean
@@ -189,6 +212,9 @@ edit() {
       "$([ "$2" = dbgtrace ] && echo m2 || echo loud)" >> "$1/T/M.lean" ;;
     stopsprint) printf 'import T.E\nrun_cmd Lean.modifyEnv (T.ext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
     panic) printf 'run_cmd Lean.modifyEnv (T.sext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
+    panicstop) printf 'import T.E\nrun_cmd Lean.modifyEnv (T.sext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
+    finstart) printf 'run_cmd Lean.modifyEnv (T.fext.addEntry · "loud")\n' >> "$1/T/M.lean" ;;
+    finstop) printf 'import T.E\nrun_cmd Lean.modifyEnv (T.fext.addEntry · "m1")\n' > "$1/T/M.lean" ;;
     finalizeimport) printf 'run_cmd Lean.modifyEnv (T.fext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
     genericprint) printf 'run_cmd Lean.modifyEnv (T.gext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
     precompiled) printf 'run_cmd Lean.modifyEnv (TK.ext.addEntry · "m2")\n' >> "$1/T/M.lean" ;;
