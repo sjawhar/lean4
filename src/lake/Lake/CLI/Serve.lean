@@ -148,7 +148,7 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
       let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
         | throw <| IO.userError "build failed"
       if needsFetch then
-        ws.runFetchM (cfg := cfg) (caption := "fetch server indexes") do
+        ws.runHeldReader .serve (lockHeld := false) (cfg := cfg) (caption := "fetch server indexes") do
           let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
           for pkg in ws.packages do
             for mod in ← pkg.tracedModules do

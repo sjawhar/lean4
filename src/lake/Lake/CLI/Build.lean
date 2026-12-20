@@ -70,7 +70,9 @@ def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.
   let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
   have : OptDataKind (BuildData self.info.key) := job.kind
   let reader ← job.mapM fun data => do
-    mod.fetchOutputs #[ext] (arts? := some (← artsJob.await))
+    let arts ← artsJob.await
+    mod.restoreRecordedOutput arts ext
+    mod.fetchOutputs #[ext] (arts? := some arts)
     return data
   -- The source job's registration does not report failures of this continuation.
   return {reader with caption := ""}

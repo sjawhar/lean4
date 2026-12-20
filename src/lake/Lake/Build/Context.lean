@@ -20,6 +20,14 @@ public import Lake.Build.StampStore
 open System
 namespace Lake
 
+/--
+A command that reads outputs the build service holds (README, "Outputs the service holds") and starts no build:
+`lake env`, `lake serve`, `lake pack`, `lake upload` and `lake shake`. `Workspace.runHeldReader` runs its fetch.
+-/
+public inductive HeldReader
+  | env | serve | pack | upload | shake
+  deriving DecidableEq
+
 /-- Configuration options for a Lake build. -/
 public structure BuildConfig extends LogConfig where
   /-- Whether to use modification times for trace checking. -/
@@ -77,6 +85,11 @@ public structure BuildConfig extends LogConfig where
   command that exits right after its build sets this (`lake build`). A process that runs more builds must not.
   -/
   forgetContext : Bool := false
+  /--
+  The reader whose fetch this build runs, or `none`. Only `Workspace.runHeldReader` sets it. Such a run starts no
+  build action and runs no producer of a lost held output (`getNoBuild`).
+  -/
+  heldReader? : Option HeldReader := none
 
 /--
 Whether the build should show progress information.
@@ -414,9 +427,14 @@ public def getIsOldMode [Functor m] [MonadBuild m] : m Bool :=
 public def getTrustHash [Functor m] [MonadBuild m] : m Bool :=
   (·.trustHash) <$> getBuildConfig
 
-@[inline, inherit_doc BuildConfig.noBuild]
-public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
-  (·.noBuild) <$> getBuildConfig
+/-- Whether the build may start no build action: under the user's `--no-build` (`BuildConfig.noBuild`), or in a
+reader's run (`BuildConfig.heldReader?`). -/
+@[inline] public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
+  (fun cfg => cfg.noBuild || cfg.heldReader?.isSome) <$> getBuildConfig
+
+@[inline, inherit_doc BuildConfig.heldReader?]
+public def getHeldReader? [Functor m] [MonadBuild m] : m (Option HeldReader) :=
+  (·.heldReader?) <$> getBuildConfig
 
 @[inline, inherit_doc BuildConfig.verbosity]
 public def getVerbosity [Functor m] [MonadBuild m] : m Verbosity :=
