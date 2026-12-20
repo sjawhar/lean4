@@ -87,21 +87,21 @@ BUILD_REMOTE_CONFIG_DIR="$W/limits-zero" service_at module-zero "$W/module-zero"
 match_command module-env-eager "$W/module-seed" module-zero "$W/module-zero"
 assert_fetched "$W/module-zero" module olean olean.server olean.private ir.sig ir
 
-# The service lost T.A1's .olean: only T.A1 is rebuilt, and the batch still brings the other eleven.
+# The service lost T.A1's .olean: the reader sends no run, writes no trace, marker or `.nobuild` file, keeps the eleven
+# files that came back and fails with the reader message for T.A1's. After the build it names, it succeeds with no run.
 cp -r "$W/plain-held" "$W/lost"
 export LAKE_CACHE_DIR="$W/lost-cache"
 lost=$(remote_digest "$W/lost" T.A1 olean)
 test_cmd rm "$FAKE_CAS/${lost%%/*}"
-service_at lost "$W/lost" env lean T/Root.lean
-match_command plain-env-eager "$W/plain-seed" lost "$W/lost"
-test_cmd_eq 'T.A1!' module_runs lost
-assert_fetched "$W/lost" plain olean
+lazy_check trace-state "$W/lost" > "$W/lost.state"
+lost_status=0
+service_at lost "$W/lost" env lean T/Root.lean || lost_status=$?
 
 # Materialize requests per closure: min(K, ceil(files / M)) with M = 32 files and K = 64 requests,
 # whatever the closure's depth. 12 plain imports have 12 files (1 request); 12 module-system
 # imports have 60 (2 requests). Lake at f4dcc527 sends one request per import, 12 each.
-# The lost row sends the batch (12 files, answered NOT_FOUND for T.A1's .olean), the batch again
-# without T.A1 (11), then T.A1's own request after its replay (1).
+# The lost row's first reader run sends the batch (12 files, answered NOT_FOUND for T.A1's .olean), then the batch again
+# without T.A1 (11), and no request for T.A1's alone.
 test_cmd "$PYTHON" - "$W" "$lost" <<'PY'
 import json, pathlib, sys
 root, lost = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -125,7 +125,18 @@ for label, (files, count) in want.items():
     reqs = got[label]
     assert len({f['path'] for r in reqs for f in r}) == sum(map(len, reqs)) == files, (label, reqs)
     assert len(reqs) == count, ('materialize requests', label, len(reqs), count)
-assert [len(r) for r in lost_reqs] == [12, 11, 1], ('lost materialize requests', lost_reqs)
+assert [len(r) for r in lost_reqs] == [12, 11], ('lost materialize requests', lost_reqs)
 assert lost in {f['digest'] for f in lost_reqs[0]} and lost not in {f['digest'] for f in lost_reqs[1]}, lost_reqs
-assert [f['digest'] for f in lost_reqs[2]] == [lost], lost_reqs
 PY
+test_exp "$lost_status" != 0
+test_cmd_eq '' requests lost run
+lazy_check reader-message "$W/lost" T.A1:olean "$W/lost.stdout" "$W/lost.stderr"
+test_cmd diff -u "$W/lost.state" <(lazy_check trace-state "$W/lost")
+held_only "$W/lost" T.A1
+for mod in "${closure[@]}"; do [ "$mod" = T.A1 ] || held_only "$W/lost" "$mod" olean; done
+remote_build lost-recover "$W/lost" T.A1:olean
+test_cmd_eq 'T.A1!' module_runs lost-recover
+service_at lost-again "$W/lost" env lean T/Root.lean
+test_cmd_eq '' requests lost-again run
+match_command plain-env-eager "$W/plain-seed" lost-again "$W/lost"
+assert_fetched "$W/lost" plain olean

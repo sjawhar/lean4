@@ -46,6 +46,13 @@ for line in sys.stdin:
 # `help` is also invoked above to obtain the top-level listing.
 grep -v '^#' commands.txt | cut -d ' ' -f 1 | sort > "$W/expected-commands"
 test_cmd diff -u "$W/expected-commands" "$W/actual-commands"
+# Each command's mode: `reader` when it reads a held output and the old Lake starts no build for it (the reader matrix,
+# ../remoteExecLazyReaderMatrix, runs these rows), `build` when the old Lake builds for it, `none` when it reads no held
+# output.
+grep -v '^#' commands.txt | while read -r command reads mode extra; do
+  [[ -z $extra && $mode =~ ^(reader|build|none)$ ]] || echo "$command"
+done > "$W/commands-without-mode"
+test_cmd_eq '' cat "$W/commands-without-mode"
 
 seed_chain
 fresh_chain held
@@ -511,7 +518,7 @@ sed 's/^/NOT RUN /' "$W/facet-not-run"
 
 # These commands inspect configuration, sources, scripts, or cache metadata,
 # not outputs of a module. Each starts with a copy of the held traces.
-while read -r command reader; do
+while read -r command reader _; do
   [ "$reader" = none ] || continue
   label="nonreader-$command"
   clone_held "$label"

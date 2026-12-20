@@ -381,11 +381,103 @@ def remote_digest(tree, module, ext):
     print(trace(tree, module)['remote']['outputs'][ext]['digest'])
 
 
+READER_FACETS = ('olean', 'olean.server', 'olean.private', 'ilean', 'ir', 'ir.sig', 'c', 'bc')
+
+
+def reader_message(tree, specs, *outs):
+    """The text of the files `outs` holds the reader message of one of `specs` (`|`-separated, each `MODULE` or
+    `MODULE:EXT,...`, by default every held facet): in this order `MODULE: `, the absolute path of a held file of the
+    module under the tree's `.lake/build`, and ``run `lake build MODULE:EXT` `` with that file's extension."""
+    text = ''.join(Path(out).read_text() for out in outs)
+    roots = {str(Path(tree).resolve()), str(Path(tree).absolute())}
+    tried = []
+    for spec in specs.split('|'):
+        mod, _, exts = spec.partition(':')
+        for ext in exts.split(',') if exts else READER_FACETS:
+            assert ext in READER_FACETS, spec
+            rel = str(local_path('', mod, ext))
+            for root in roots:
+                pieces = (f'{mod}: ', root + '/' + rel, f'run `lake build {mod}:{ext}`')
+                tried.append(pieces)
+                if re.search('.*?'.join(map(re.escape, pieces)), text, re.S):
+                    print('READER MESSAGE', mod, ext)
+                    return
+    assert False, (outs, tried, text)
+
+
+def run_action(log, p):
+    """The action of the `run` request `p` in `log`: the key of the line of the fake's action log (`<log>.actions`)
+    with its argv, outputs and inputs, which the fake writes also for a run that it answers with no action."""
+    want = {i['rel']: None if i.get('path') else i['digest'] for i in p['inputs']}
+    want.update({f['rel']: digest(f['contents'].encode()) for f in p.get('files', [])})
+    found = set()
+    for key, act in actions(Path(log)):
+        got = {rel: d for rel, d, _ in act['inputs']}
+        if ((act['argv'], act['outputs']) == (p['argv'], p['outputs']) and got.keys() == want.keys()
+                and all(d is None or got[rel] == d for rel, d in want.items())):
+            found.add(f'{key}/0')
+    assert len(found) == 1, (log, p['target'], found)
+    return found.pop()
+
+
+def target_actions(log, target):
+    return {run_action(log, r['params']) for r in rows(log)
+            if r.get('method') == 'run' and r['params']['target'] == target}
+
+
+def run_actions(log, target):
+    """The actions of the `run` requests of `target` in `log`, sorted."""
+    print('\n'.join(sorted(target_actions(log, target))))
+
+
+def kept_runs(log, today, trace_file, target):
+    """`log` has a `run`, and each `run` in it is one of `target` with `target`'s action of today, the action of its
+    `run` in `today` (the log of a fresh build of `target` from the same sources with empty caches), never the action of
+    the service record in the saved trace `trace_file` (read before the command) or another module's."""
+    record = read_json(Path(trace_file))['remote']['action']
+    want = target_actions(today, target)
+    assert len(want) == 1 and record not in want, (today, target, want, record)
+    got = [(r['params']['target'], run_action(log, r['params'])) for r in rows(log) if r.get('method') == 'run']
+    assert got and all(g == (target, *want) for g in got), (log, got, want, record)
+    print('KEPT RUNS', target, len(got), *want)
+
+
+def record_copy(log, seed, trace_file, target, out):
+    """Writes `out`, a copy of the capture `log` (with its action log) in which each `run` of `target` is the `run` of
+    `target` in `seed`, whose action is the service record's in the saved trace `trace_file`."""
+    record = read_json(Path(trace_file))['remote']['action']
+    runs = [r for r in rows(seed) if r.get('method') == 'run' and r['params']['target'] == target]
+    assert runs and run_action(seed, runs[0]['params']) == record, (seed, target, record)
+    copied = [runs[0] if r.get('method') == 'run' and r['params']['target'] == target else r for r in rows(log)]
+    assert copied != rows(log), (log, target)
+    Path(out).write_text(''.join(json.dumps(r) + '\n' for r in copied))
+    Path(f'{out}.actions').write_bytes(Path(f'{log}.actions').read_bytes() + Path(f'{seed}.actions').read_bytes())
+    assert all(run_action(out, r['params']) == record for r in copied
+               if r.get('method') == 'run' and r['params']['target'] == target), (out, record)
+    print('RECORD COPY', target, record)
+
+
+def lost(log, digest_value):
+    """A `materialize` answer in `log` names `digest_value` as missing, UNAVAILABLE or NOT_FOUND: the service lost that
+    blob."""
+    errors = [r['error'] for r in rows(log) if r.get('answer') == 'materialize' and 'error' in r]
+    assert any(e['code'] in ('UNAVAILABLE', 'NOT_FOUND') and digest_value in e.get('missing', []) for e in errors), \
+        (log, errors)
+    print('LOST', digest_value)
+
+
+def trace_state(tree):
+    """Each trace, `.nobuild` file and rejection marker under the tree's `.lake`, with its SHA-256."""
+    for path in sorted((Path(tree) / '.lake').rglob('*')):
+        if path.is_file() and (path.suffix in ('.trace', '.nobuild') or '.remote-rejected-' in path.name):
+            print(path.relative_to(tree), hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
     saved_artifacts, cutoff, same_record, service_files, untraced, service_fetched, promotion, setup_paths, all_fetched,
-    sandbox_result,
+    sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost, trace_state,
 )}
 COMMANDS['digest'] = remote_digest
 

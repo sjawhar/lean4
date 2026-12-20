@@ -1,0 +1,26 @@
+diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
+index 76a03bd7e2..7d1a5b7135 100644
+--- a/src/lake/Lake/Build/Module.lean
++++ b/src/lake/Lake/Build/Module.lean
+@@ -3973,7 +3973,7 @@ def Module.fetchOutputsAfter (mod : Module) (exts : Array String)
+   let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | return
+   let reader := (← getHeldReader?).isSome
+   -- An untraced result already registered the source mode of its action when it ran.
+-  let replay? := if reader || arts?.any (·.untraced) then none else some fun s =>
++  let replay? := if arts?.any (·.untraced) then none else some fun s =>
+     mod.serviceReplay s record (do (← mod.presetup.fetch).await)
+   let fetch := mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?
+   unless reader do
+diff --git a/src/lake/Lake/Build/RemoteExec.lean b/src/lake/Lake/Build/RemoteExec.lean
+index 828ace7c27..d414c3bd68 100644
+--- a/src/lake/Lake/Build/RemoteExec.lean
++++ b/src/lake/Lake/Build/RemoteExec.lean
+@@ -1794,7 +1794,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
+           files.filter fun (digest, _, _) => isLostBlob e digest
+     let (epoch, answer) : Nat × Except RemoteExec.Error RemoteExec.MaterializeResult ←
+       if missing.isEmpty then pure (epoch, answer) else do
+-        if (← getNoBuild) then
++        if (← getNoBuild) && (replay?.isNone || (← getHeldReader?).isNone) then
+           modifyThe JobState fun state => {state with wantsRebuild := true}
+           let (digest, file, _) := missing[0]!
+           error s!"{target}: {file} ({digest}) is missing from the build service; --no-build forbids rebuilding it"

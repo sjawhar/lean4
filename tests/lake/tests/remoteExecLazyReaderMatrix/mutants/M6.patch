@@ -1,0 +1,13 @@
+diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
+index 76a03bd7e2..874ccd6792 100644
+--- a/src/lake/Lake/Build/Module.lean
++++ b/src/lake/Lake/Build/Module.lean
+@@ -3976,7 +3976,7 @@ def Module.fetchOutputsAfter (mod : Module) (exts : Array String)
+   let replay? := if reader || arts?.any (·.untraced) then none else some fun s =>
+     mod.serviceReplay s record (do (← mod.presetup.fetch).await)
+   let fetch := mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?
+-  unless reader do
++  unless false do
+     unless (← fetch) do mod.buildHeldLocally exts (arts?.map (·.descrs))
+     return
+   let pos ← getLogPos
