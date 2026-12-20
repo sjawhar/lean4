@@ -51,9 +51,8 @@ axiom cacheAxB : True
   unless other do
     throwError "a walk over other imports read this import set's cache"
   -- A local constant added, collected and rolled back, then added again with another proof.
-  let add (value : Name) : CoreM Unit :=
-    addDecl (.thmDecl { name := `cacheRollback, levelParams := [], type := mkConst ``True,
-      value := mkConst value })
+  let add (value : Name) : CoreM Unit := addDecl <| .thmDecl
+    { name := `cacheRollback, levelParams := [], type := mkConst ``True, value := mkConst value }
   let first ← withoutModifyingEnv do
     add ``cacheAxA
     let r ← collectAxiomsCore `cacheRollback
