@@ -35,3 +35,17 @@ error: cannot collect the axioms of 'localThm': it depends on imported declarati
 /-- info: #[`chainAx] -/
 #guard_msgs in
 #eval show CoreM _ from collectAxioms ``localThm (onUnresolved := .interactive)
+
+/-! The batch API uses the same interactive resolver and preserves repeated inputs. -/
+
+/-- info: batch interactive equivalence passed -/
+#guard_msgs in
+#eval show CoreM Unit from do
+  let cs := #[``leftThm, ``localThm, ``chainThm, ``leftThm]
+  let batch ← collectAxiomsMany cs (onUnresolved := .interactive)
+  unless batch.size == cs.size do throwError "interactive batch size mismatch"
+  for (name, got) in batch, expectedName in cs do
+    unless name == expectedName do throwError "interactive batch order mismatch"
+    unless got == (← collectAxioms name (onUnresolved := .interactive)) do
+      throwError "interactive batch mismatch for {name}"
+  IO.println "batch interactive equivalence passed"
