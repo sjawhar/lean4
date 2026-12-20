@@ -5,6 +5,8 @@
 #   edit DIR CASE     turns DIR, the package at state 0, into state 1 in place; it edits only modules N imports
 #   extract CASE      reads N's job block (stdin) and prints the case's value
 #   required CASE     the outcome the case requires: NO GAP, KEPT, or VALUE <v> (a value case, below)
+#   precondition CASE FILE  (optional) whether the fresh cutoff-on build in FILE ran as the case needs; a case that
+#                     fails it is INVALID
 # Per case: fresh cutoff-off builds of states 0 and 1, a fresh cutoff-on build of state 1 (the reference), then state
 # 0 with the cutoff on, the edit and state 1 with the cutoff on, in one tree. The value is read from the job block of
 # T.N in the `lake build -v` output only, so that another module's output (M's own compile prints the same markers)
@@ -85,6 +87,10 @@ run_case() {
      [ -z "$(verb "$c-f0.out")" ] || [ -z "$(verb "$c-f1.out")" ] || [ -z "$(verb "$c-r1.out")" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
     echo "RESULT[$c]: INVALID: a fresh build failed or has no job for N (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
+    return
+  fi
+  if declare -F precondition > /dev/null && ! precondition "$c" "$c-r1.out"; then
+    echo "RESULT[$c]: INVALID: the fresh cutoff-on build does not meet the case's precondition"
     return
   fi
   if [ "$want" != KEPT ] && [ "$f0" = "$f1" ]; then
