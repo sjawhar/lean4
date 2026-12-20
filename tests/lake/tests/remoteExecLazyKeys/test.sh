@@ -3,14 +3,32 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/lazy.sh
 
+# The rows compared with the old Lake start from empty trees and Lake caches (all under $W, which clean.sh emptied) and
+# no shared cache, and each first checks that no output came from a shared cache: no trace holds `fromRemoteCache`.
+test_exp -z "${LAKE_REMOTE_CACHE:-}"
+test_cmd_eq tmp ls "$W"
+# no_shared_marks TREE...: the trees have traces, and none holds the key `fromRemoteCache`
+no_shared_marks() {
+  "$PYTHON" - "$@" <<'PY'
+import json, pathlib, sys
+traces = [p for tree in sys.argv[1:] for p in pathlib.Path(tree, '.lake').rglob('*.trace')]
+data = {p: json.loads(p.read_text()) for p in traces}
+marked = [str(p) for p, d in data.items() if isinstance(d, dict) and 'fromRemoteCache' in d]
+assert traces and not marked, (sys.argv[1:], marked)
+print('NO SHARED MARK', len(traces), 'traces')
+PY
+}
+
 mods=(T.A T.B)
 seed_chain T.B
+no_shared_marks "$W/seed"
 
 # O-1: default and explicit off must write exactly the old outputs and send the same requests.
 for mode in default off; do
   new_chain "$mode"
   if [ "$mode" = off ]; then export LAKE_REMOTE_EXEC_LAZY=0; fi
   remote_build "$mode" "$W/$mode" T.B
+  no_shared_marks "$W/$mode"
   lazy_check same-outputs "$W/seed" "$W/$mode" "${mods[@]}"
   lazy_check request-keys "$W/$mode.requests" "$W/$mode" "$LAKE_REMOTE_EXEC_SYSROOT" > "$W/$mode.keys"
 done
@@ -19,6 +37,7 @@ cat "$W/off.keys"
 
 # H-1 and H-2: compare the traces and action keys before and after a reader and another build.
 fresh_chain on T.B
+no_shared_marks "$W/on"
 lazy_check trace-keys "$W/off" "${mods[@]}" > "$W/eager.keys"
 lazy_check trace-keys "$W/on" "${mods[@]}" > "$W/lazy.keys"
 test_cmd diff -u "$W/eager.keys" "$W/lazy.keys"

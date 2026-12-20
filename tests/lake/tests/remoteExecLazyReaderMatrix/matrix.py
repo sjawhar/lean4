@@ -1,0 +1,647 @@
+# Copyright (c) 2026 Theorem Labs. All rights reserved.
+# Released under Apache 2.0 license as described in the file LICENSE.
+
+"""The checks of the reader matrix (`test.sh`): listings of a tree's `.lake` and of its Lake cache and their changes
+(assertion (b)), the fake service's requests (c), the facts of a build that the builds of (d) compare, the reader
+message (a) and the faults' traces in the fake's log (e). Paths of the matrix's trees, Lake caches and fake stores are
+replaced by `<tree>`, `<cache>` and `<cas>` wherever bytes are compared, so that copies of one start compare equal."""
+
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+import tarfile
+
+W = os.environ['W']
+ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
+OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'usage', 'resolved')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def norm_bytes(data):
+    for root in ROOTS:
+        r = re.escape(root.encode())
+        data = re.sub(r + rb'/(?:[^/\s"\'\\:]+/)*?(tree|cache|cas)(?=[/\s"\'\\:`),]|$)', rb'<\1>', data)
+        data = data.replace(root.encode(), b'<W>')
+    return data
+
+
+def norm_text(text):
+    return norm_bytes(text.encode()).decode(errors='replace')
+
+
+def rows(path):
+    p = Path(path)
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+
+def module_ext(rel):
+    """`(module, ext)` of an output path `.lake/build/{lib/lean,ir}/<Module/Path>.<ext>`, or None."""
+    m = re.fullmatch(r'\.lake/build/(?:lib/lean|ir)/(.+)', rel)
+    if not m:
+        return None
+    path = m.group(1)
+    for ext in OUTPUT_EXTS:
+        if path.endswith('.' + ext):
+            return path[:-len(ext) - 1].replace('/', '.'), ext
+    return None
+
+
+def stamp_records(data):
+    """The records of a stamp file (`Lake.StampStore`): key -> SHA-256 of the value; {} for a file of another form."""
+    if len(data) < 24 or data[:8] != b'LKSTAMP1':
+        return {}
+    n, size = struct.unpack_from('<QQ', data, 8)
+    if size != len(data):
+        return {}
+    out = {}
+    off = 24 + 16 * n
+    for _ in range(n):
+        if off + 16 > len(data):
+            return {}
+        klen, vlen = struct.unpack_from('<QQ', data, off)
+        key = data[off + 16:off + 16 + klen].decode(errors='replace')
+        out[key] = sha(data[off + 16 + klen:off + 16 + klen + vlen])
+        off += 16 + klen + vlen
+    return out
+
+
+def archive_members(path):
+    """Each member of a tar archive: its name, type and the SHA-256 of its normalized bytes (tar times differ). Stamp
+    files are left out: their records hold the inode and times of the files of the tree that packed them."""
+    members = []
+    with tarfile.open(path) as tar:
+        for m in tar.getmembers():
+            if m.name.endswith('.stamps'):
+                continue
+            data = b''
+            if m.isfile():
+                data = norm_bytes(tar.extractfile(m).read())
+            elif m.issym() or m.islnk():
+                data = m.linkname.encode()
+            members.append(f'{m.name} {m.type.decode(errors="replace")} {sha(data)}')
+    return sorted(members)
+
+
+def listing(tree, cache):
+    """Every file under `TREE/.lake` (lock files aside) and under the Lake cache: SHA-256 of its normalized bytes, of its
+    bytes and mode; each record of a stamp file as `<file>#<key>`; an archive by its members."""
+    out = {}
+    for base, prefix in ((Path(tree) / '.lake', '.lake/'), (Path(cache), 'cache/')):
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob('*')):
+            if p.is_symlink():
+                out[prefix + str(p.relative_to(base))] = {'sha': 'link:' + norm_text(os.readlink(p)), 'raw': None,
+                                                         'mode': None}
+                continue
+            if not p.is_file() or p.name.endswith('.lock'):
+                continue
+            rel = prefix + str(p.relative_to(base))
+            data = p.read_bytes()
+            mode = oct(stat.S_IMODE(p.stat().st_mode))
+            if p.name.endswith('.stamps'):
+                for key, value in stamp_records(data).items():
+                    out[f'{rel}#{key}'] = {'sha': value, 'raw': value, 'mode': None, 'stamp': True}
+                continue
+            entry = {'sha': sha(norm_bytes(data)), 'raw': sha(data), 'mode': mode}
+            if prefix == '.lake/' and rel.endswith('.tar.gz'):
+                try:
+                    entry['members'] = archive_members(p)
+                    entry['sha'] = sha('\n'.join(entry['members']).encode())
+                except (tarfile.TarError, OSError) as e:
+                    entry['members'] = [f'unreadable: {e}']
+            out[rel] = entry
+    return out
+
+
+def changes(before, after):
+    ch = {}
+    for k in sorted(before.keys() | after.keys()):
+        b, a = before.get(k), after.get(k)
+        if b == a:
+            continue
+        kind = 'added' if b is None else 'removed' if a is None else 'changed'
+        ch[k] = dict(a or b, kind=kind)
+    return ch
+
+
+def same_change(x, y, path):
+    if x['kind'] != y['kind']:
+        return False
+    if x['kind'] == 'removed' or x.get('stamp'):
+        return True
+    return x['sha'] == y['sha'] and x['mode'] == y['mode']
+
+
+def same_end(path, x, y, on_after, off_after):
+    """Whether PATH, which one run adds or changes (X, Y: the setting-on and setting-off change, or None) and neither
+    removes, ends with the same bytes and mode in both runs: plain shake's `checkNoBuild` restores into a lazy start what
+    an eager start already holds, so one run adds a file that the other changes or keeps."""
+    if (x and x['kind'] == 'removed') or (y and y['kind'] == 'removed'):
+        return False
+    a, b = on_after.get(path), off_after.get(path)
+    return a is not None and b is not None and a['sha'] == b['sha'] and a['mode'] == b['mode']
+
+
+def describe(path, c):
+    extra = '' if c['kind'] == 'removed' or c.get('stamp') else f' sha {c["sha"][:12]} mode {c["mode"]}'
+    return f'{path} {c["kind"]}{extra}'
+
+
+def log_key(row):
+    return (row.get('kind'), row.get('target'), row.get('result'))
+
+
+def cmd_list(tree, cache, out):
+    Path(out).write_text(json.dumps(listing(tree, cache), sort_keys=True, indent=0))
+
+
+def cmd_records(tree, out, *modules):
+    """The action key and output digests of each module's service record in its saved trace."""
+    recs = {}
+    for mod in modules:
+        p = Path(tree) / '.lake/build/lib/lean' / (mod.replace('.', '/') + '.trace')
+        try:
+            remote = json.loads(p.read_text()).get('remote') or {}
+        except (OSError, ValueError):
+            continue
+        recs[mod] = {'action': (remote.get('action') or '').split('/')[0],
+                     'outputs': {ext: o['digest'] for ext, o in (remote.get('outputs') or {}).items()}}
+    Path(out).write_text(json.dumps(recs, sort_keys=True))
+
+
+def cmd_run_keys(requests, target):
+    """The action keys, in the fake's action log `<requests>.actions`, of the runs of TARGET's module action (an action
+    whose argv names TARGET's source)."""
+    src = target.replace('.', '/') + '.lean'
+    p = Path(requests + '.actions')
+    for line in p.read_text().splitlines() if p.exists() else []:
+        if any(src in str(x) for x in json.loads(line).get('argv') or []):
+            print(sha(line.encode()))
+
+
+def cmd_record_has(trace, ext):
+    """Exit 0 if the service record in TRACE has an output EXT; prints the record's output names."""
+    outputs = (json.loads(Path(trace).read_text()).get('remote') or {}).get('outputs') or {}
+    print(f'{trace}: service record outputs {sorted(outputs)}')
+    sys.exit(0 if ext in outputs else 1)
+
+
+def cmd_absent(listing_file, *paths):
+    present = [p for p in paths if p in json.loads(Path(listing_file).read_text())]
+    for p in present:
+        print(f'(a) present before the command: {p}')
+    sys.exit(1 if present else 0)
+
+
+def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, records, *opts):
+    """(b): the setting-on run's changes are the setting-off run's (`-` for none: the change of no command), plus only
+    fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest and stamp-store
+    entries of the modules fetched; and its log lines beyond the setting-off run's have no `local` and no `executed`
+    result (a line of the setting off alone, such as an eager replay's `stamp`, is no write of the command). A path that
+    one run adds and the other changes or keeps counts as the same change when both runs end with the same bytes and mode
+    there (`same_end`). With `--fails` (a command expected to fail where the setting off may succeed) a change of the
+    setting off alone is no difference. With `--archive` (`lake pack` or `lake upload` with no setting-off run) the
+    archive that the command writes in `.lake` is allowed too."""
+    fails = '--fails' in opts
+    archive = '--archive' in opts
+    load = lambda p: {} if p == '-' else json.loads(Path(p).read_text())
+    on_end, off_end = load(on_after), load(off_after)
+    on = changes(load(on_before), on_end)
+    off = changes(load(off_before), off_end) if off_before != '-' else {}
+    recs = json.loads(Path(records).read_text())
+    digests = {d.split('/')[0] for r in recs.values() for d in r['outputs'].values()}
+    allowed, fetched_mods, bad = {}, set(), []
+    for path, c in on.items():
+        me = module_ext(path)
+        if me and c['kind'] in ('added', 'changed'):
+            mod, ext = me
+            want = recs.get(mod, {}).get('outputs', {}).get(ext)
+            if want and c['raw'] == want.split('/')[0]:
+                allowed[path] = f'fetched {mod}:{ext}'
+                fetched_mods.add(mod)
+    for path, c in on.items():
+        if path in allowed:
+            continue
+        if path.endswith('.hash') and path[:-5] in allowed and c['kind'] in ('added', 'changed'):
+            allowed[path] = 'hash of a fetched file'
+        elif path.startswith('cache/artifacts/') and c['kind'] == 'added' and c['raw'] in digests:
+            allowed[path] = 'cache entry of a fetched file'
+        elif archive and re.fullmatch(r'\.lake/[^/]+\.tar\.gz', path) and c['kind'] == 'added':
+            allowed[path] = "the command's archive"
+    for path, c in on.items():
+        m = re.fullmatch(r'\.lake/build/outputs\.stamps#(.+)', path)
+        if m and m.group(1) in fetched_mods and path not in allowed:
+            allowed[path] = 'stamp of a fetched module'
+    rest = {p: c for p, c in on.items() if p not in allowed}
+    for path in sorted(rest.keys() | off.keys()):
+        x, y = rest.get(path), off.get(path)
+        if x and y and same_change(x, y, path):
+            continue
+        if off_before != '-' and same_end(path, x, y, on_end, off_end):
+            continue
+        if x and not y:
+            bad.append(f'on only: {describe(path, x)}')
+        elif y and not x:
+            if not fails:
+                bad.append(f'off only: {describe(path, y)}')
+        else:
+            bad.append(f'differs: on {describe(path, x)}; off {describe(path, y)}')
+            if 'members' in x and 'members' in y:
+                bad.append('  members on only: ' + '; '.join(sorted(set(x['members']) - set(y['members']))))
+                bad.append('  members off only: ' + '; '.join(sorted(set(y['members']) - set(x['members']))))
+    on_lines = Counter(map(log_key, rows(on_log)))
+    off_lines = Counter(map(log_key, rows(off_log))) if off_log != '-' else Counter()
+    for key, n in (on_lines - off_lines).items():
+        if key[2] in ('local', 'executed'):
+            bad.append(f'log: {key[2]} line {key} x{n}')
+    for path, why in sorted(allowed.items()):
+        print(f'allowed: {path} ({why})')
+    for line in bad:
+        print(f'(b) {line}')
+    sys.exit(1 if bad else 0)
+
+
+def cmd_check_c(requests):
+    """(c): a reader sends only `hello` and `materialize`: no `run`, so no replay of a record, no `<module>:hashes` and
+    no promotion."""
+    reqs = [r for r in rows(requests) if 'method' in r]
+    bad = []
+    for r in reqs:
+        if r['method'] == 'run':
+            p = r['params']
+            bad.append(f'run {p.get("mnemonic")} {p.get("target")}{"!" if p.get("skipCacheLookup") else ""}')
+        elif r['method'] not in ('hello', 'materialize'):
+            bad.append(f'method {r["method"]}')
+    print('requests:', ' '.join(r['method'] for r in reqs) or 'none')
+    for line in bad:
+        print(f'(c) {line}')
+    sys.exit(1 if bad else 0)
+
+
+def find_reader_message(text, modules, facets):
+    """The first line holding the three pieces of the reader message, in order: `M: `, the absolute path of M's output
+    F under the tree's `.lake/build`, and `` run `lake build M:F` ``."""
+    for line in norm_text(text).splitlines():
+        for mod in modules:
+            i = line.find(f'{mod}: ')
+            if i < 0:
+                continue
+            for m in re.finditer(r'<tree>/(\.lake/build/(?:lib/lean|ir)/\S+?)(?=[\s,;:)(]|$)', line[i:]):
+                me = module_ext(m.group(1))
+                if not me or me[0] != mod or (facets and me[1] not in facets):
+                    continue
+                if f'run `lake build {mod}:{me[1]}`' in line[i + m.end():]:
+                    return mod, me[1], line
+    return None
+
+
+def cmd_reader_message(out, *opts):
+    modules, facets, args = [], [], list(opts)
+    while args:
+        o = args.pop(0)
+        (modules if o == '--module' else facets).append(args.pop(0))
+    found = find_reader_message(Path(out).read_text(errors='replace'), modules or ['T.A', 'T.B', 'T.C'], facets)
+    if not found:
+        print(f'(a) no reader message (module {"|".join(modules) or "any"}, facet {"|".join(facets) or "any"})')
+        sys.exit(1)
+    print(f'reader message: {found[0]} {found[1]}: {found[2].strip()}')
+
+
+def cmd_reader_facet(out, *modules):
+    """`M:F` of the first reader message in OUT, of one of MODULES (default: any of the chain), or nothing."""
+    found = find_reader_message(Path(out).read_text(errors='replace'), list(modules) or ['T.A', 'T.B', 'T.C'], [])
+    print(f'{found[0]}:{found[1]}' if found else '')
+
+
+def cmd_integrity_message(out, module):
+    text = norm_text(Path(out).read_text(errors='replace'))
+    stem = '<tree>/.lake/build/lib/lean/' + module.replace('.', '/') + '.'
+    for line in text.splitlines():
+        if stem in line and "the build service's bytes do not match" in line and module in line:
+            print(f'integrity message: {line.strip()}')
+            return
+    print(f'(a) no integrity message for {module}')
+    sys.exit(1)
+
+
+VERDICT = re.compile(r'^(?:[✔✖ℹ⚠] )?(?:\[\d+/\d+\] )?([A-Z][a-z]+) (T\.[A-Za-z0-9_.]+)(?=\s|$|:)')
+
+
+def build_facts(out, requests, status):
+    text = norm_text(Path(out).read_text(errors='replace'))
+    lines = []
+    messages, summary = [], []
+    for raw in text.splitlines():
+        line = re.sub(r' \(\d+(?:\.\d+)?m?s\)$', '', raw)
+        line = re.sub(r'\b\d+(?:\.\d+)?m?s\b', '<t>', line)
+        m = VERDICT.match(line)
+        if m:
+            lines.append(f'{m.group(1)} {m.group(2)}')
+        if re.match(r'^(info|warning|error): ', line):
+            messages.append(line)
+        if re.match(r'^lake: (remote|usage cutoff):', line):
+            summary.append(line)
+    # Module actions only: a lazy build also asks for `<module>:hashes` where an eager build reads its own files
+    runs = []
+    for r in rows(requests):
+        p = r.get('params') or {}
+        if r.get('method') == 'run' and p.get('mnemonic') == 'LeanModule':
+            runs.append(f'{p.get("target")}{"!" if p.get("skipCacheLookup") else ""}')
+    return {'exit': int(Path(status).read_text().strip()), 'lines': sorted(lines), 'runs': sorted(runs),
+            'messages': sorted(messages), 'summary': summary}
+
+
+def cmd_facts(out, requests, status, dest):
+    Path(dest).write_text(json.dumps(build_facts(out, requests, status), sort_keys=True, indent=1))
+
+
+def cmd_final(tree, dest, *modules):
+    facts = {}
+    for mod in modules:
+        p = Path(tree) / '.lake/build/lib/lean' / (mod.replace('.', '/') + '.trace')
+        try:
+            t = json.loads(norm_text(p.read_text()))
+        except (OSError, ValueError):
+            facts[mod] = None
+            continue
+        facts[mod] = {k: t.get(k) for k in ('depHash', 'outputs', 'remote')}
+    Path(dest).write_text(json.dumps(facts, sort_keys=True, indent=1))
+
+
+def cmd_compare(what, ref, got, *fields):
+    a, b = json.loads(Path(ref).read_text()), json.loads(Path(got).read_text())
+    bad = []
+    for k in fields or sorted(a.keys() | b.keys()):
+        if a.get(k) != b.get(k):
+            bad.append(f'{what} {k}: off {json.dumps(a.get(k))} | on {json.dumps(b.get(k))}')
+    for line in bad:
+        print(f'(d) {line}')
+    sys.exit(1 if bad else 0)
+
+
+def cmd_fault(kind, requests, *args):
+    """(e): the fake's log shows the fault."""
+    rs = rows(requests)
+    answers = [r for r in rs if r.get('answer') == 'materialize']
+    hellos = [r for r in rs if r.get('answer') == 'hello']
+    ok = False
+    if kind == 'down':
+        ok = any(h.get('reachable') is False for h in hellos)
+    elif kind == 'back':
+        i = next((n for n, r in enumerate(rs) if r.get('answer') == 'hello' and r.get('reachable') is False), None)
+        ok = i is not None and any((r.get('answer') == 'hello' and r.get('reachable')) or
+                                   (r.get('answer') == 'materialize' and 'result' in r) for r in rs[i + 1:])
+    elif kind == 'timeout':
+        ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' for a in answers)
+    elif kind == 'lost':
+        want = {d.split('/')[0] for d in args}
+        ok = any(want & {d.split('/')[0] for d in (a.get('error') or {}).get('missing', [])} for a in answers)
+    elif kind == 'mismatch':
+        ok = any(r.get('method') == 'hello' and r['params'].get('leanGithash') not in (None, args[0]) for r in rs)
+    elif kind == 'fetched':
+        ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
+    elif kind == 'no-fetch':
+        ok = not any(r.get('method') == 'materialize' for r in rs)
+    elif kind == 'no-usage-fetch':
+        ok = not any(f['path'].endswith(('.usage', '.resolved'))
+                     for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
+    else:
+        print(f'unknown fault check {kind}')
+        sys.exit(2)
+    if not ok:
+        print(f'(e) the fake\'s log does not show: {kind} {" ".join(args)}')
+        sys.exit(1)
+    print(f'fault shown: {kind}')
+
+
+def cmd_materialized_ok(requests):
+    """Exit 0 if some `materialize` was answered with a result (F9's condition)."""
+    sys.exit(0 if any(r.get('answer') == 'materialize' and 'result' in r for r in rows(requests)) else 1)
+
+
+def baseline_error(line):
+    """An error line of a `--no-build` row with its digests, and the module of the chain it names, left out: which held
+    file a fetch of several fails on first depends on the order in which they are fetched."""
+    return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line.strip()))
+
+
+def baseline_writes(ch, full=False):
+    """The writes of a row but, unless FULL, fetched outputs and their `.hash` files, whose set depends on the fetch order
+    when a fetch of several fails."""
+    return sorted(f'{c["kind"]} {p}' for p, c in ch.items()
+                  if not c.get('stamp') and (full or not module_ext(p[:-5] if p.endswith('.hash') else p)))
+
+
+def request_list(requests):
+    """The fake's requests, sorted: `hello`, `materialize` with the paths it asks for, `run <mnemonic> <target>`."""
+    out = []
+    for r in rows(requests):
+        m = r.get('method')
+        if not m:
+            continue
+        p = r.get('params') or {}
+        if m == 'run':
+            out.append(f'run {p.get("mnemonic")} {p.get("target")}{"!" if p.get("skipCacheLookup") else ""}')
+        elif m == 'materialize':
+            out.append(' '.join(['materialize'] + sorted(norm_text(f.get('path', '')) for f in p.get('files') or [])))
+        else:
+            out.append(m)
+    return sorted(out)
+
+
+def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after, *opts):
+    """A row against its record at c180a1e4: exit, error lines and the paths it writes; with `--full` (one module's file
+    facet, which fetches in one order) also the fetched outputs among the writes, and the requests. Prints the record
+    line to add when the file has none for CELL."""
+    full = '--full' in opts
+    text = norm_text(Path(out).read_text(errors='replace'))
+    errors = sorted({baseline_error(l) for l in text.splitlines() if l.startswith('error:')})
+    ch = changes(json.loads(Path(on_before).read_text()), json.loads(Path(on_after).read_text()))
+    got = {'cell': cell, 'exit': int(Path(status).read_text().strip()), 'errors': errors,
+           'writes': baseline_writes(ch, full)}
+    if full:
+        got['requests'] = request_list(requests)
+    print('BASELINE ' + json.dumps(got, sort_keys=True))
+    recorded = {r['cell']: r for r in rows(baseline_file)}
+    want = recorded.get(cell)
+    if want is None:
+        print(f'(a) no record at c180a1e4 of {cell} in {Path(baseline_file).name}')
+        sys.exit(1)
+    bad = []
+    for k in ('exit', 'errors', 'writes', 'requests'):
+        if want.get(k) != got.get(k):
+            bad.append(f'{k}: c180a1e4 {json.dumps(want.get(k))} | now {json.dumps(got.get(k))}')
+    for line in bad:
+        print(f'({"b" if line.startswith("writes") else "c" if line.startswith("requests") else "a"}) {line}')
+    sys.exit(1 if bad else 0)
+
+
+DESCR_KEYS = {'olean': ('o', 0), 'olean.server': ('o', 1), 'olean.private': ('o', 2), 'ilean': ('i', None),
+              'ir.sig': ('rs', None), 'ir': ('r', None), 'c': ('c', None), 'bc': ('b', None)}
+
+
+def saved_trace(tree, module):
+    p = Path(tree) / '.lake/build/lib/lean' / (module.replace('.', '/') + '.trace')
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def trace_descrs(trace):
+    """Each output's descriptor in a saved trace (`<hash>.<ext>`, the entry's path under the Lake cache's `artifacts`)."""
+    outs = (trace or {}).get('outputs')
+    found = {}
+    if not isinstance(outs, dict):
+        return found
+    for ext, (key, i) in DESCR_KEYS.items():
+        v = outs.get(key)
+        if i is not None:
+            v = v[i] if isinstance(v, list) and len(v) > i else None
+        if isinstance(v, str):
+            found[ext] = v
+    return found
+
+
+def file_facts(p):
+    return f'sha {sha(p.read_bytes())} links {p.stat().st_nlink}'
+
+
+def cmd_own_entry(tree, cache, module, ext, dest):
+    """Whether the Lake cache CACHE holds the entry of MODULE's output EXT that its saved trace in TREE describes: prints
+    `present` or `absent`, describes the entry on stderr, and saves it, with the record's digest, the output's path in
+    the build directory and the trace's other descriptors, in DEST."""
+    trace = saved_trace(tree, module)
+    descrs = trace_descrs(trace)
+    descr = descrs.get(ext)
+    digest = ((((trace or {}).get('remote') or {}).get('outputs') or {}).get(ext) or {}).get('digest')
+    entry = Path(cache) / 'artifacts' / descr if descr else None
+    present = bool(entry and entry.is_file())
+    sub = 'ir' if ext in ('c', 'bc') else 'lib/lean'
+    file = Path(tree) / '.lake/build' / sub / (module.replace('.', '/') + '.' + ext)
+    Path(dest).write_text(json.dumps({'file': str(file), 'descr': descr, 'entry': str(entry) if entry else None,
+                                      'digest': digest, 'descrs': descrs, 'present': present}, sort_keys=True, indent=1))
+    where = f'cache/artifacts/{descr}' if descr else 'none: the trace describes no such output'
+    print(f'Lake cache entry of {module}:{ext}: {where}, {"present" if present else "absent"}; '
+          f'record digest {digest}', file=sys.stderr)
+    print('present' if present else 'absent')
+
+
+def cmd_restored(entry_file):
+    """(r): the build directory holds the file of the entry in ENTRY_FILE (`own-entry`): a hard link to the entry or a file
+    with its bytes, a `.hash` file beside it with the entry's Lake hash, and the SHA-256 of the record's digest."""
+    info = json.loads(Path(entry_file).read_text())
+    f = Path(info['file'])
+    rel = norm_text(str(f))
+    if not info['present']:
+        print(f'(r) the Lake cache held no entry for {rel} before the build')
+        sys.exit(1)
+    entry = Path(info['entry'])
+    bad = []
+    if not f.is_file():
+        bad.append(f'{rel} is missing')
+    else:
+        data = f.read_bytes()
+        linked = entry.is_file() and os.path.samefile(f, entry)
+        if linked:
+            print(f'{rel} is a hard link to its entry')
+        elif entry.is_file() and entry.read_bytes() == data:
+            print(f'{rel} has the bytes of its entry')
+        else:
+            bad.append(f'{rel} is neither a link to its entry nor a copy of it')
+        h = Path(f'{f}.hash')
+        if not h.is_file():
+            bad.append(f'{rel}.hash is missing')
+        elif h.read_text().strip() != info['descr'].split('.')[0]:
+            bad.append(f'{rel}.hash holds {h.read_text().strip()}, not the entry\'s hash {info["descr"].split(".")[0]}')
+        if not info['digest'] or sha(data) != info['digest'].split('/')[0]:
+            bad.append(f'{rel} has SHA-256 {sha(data)}, not the record\'s digest {info["digest"]}')
+    for line in bad:
+        print(f'(r) {line}')
+    sys.exit(1 if bad else 0)
+
+
+def cmd_own_files(label, tree, cache, module, *entry_files):
+    """Lists, after the command LABEL, MODULE's files in TREE's build directory, its entries in the Lake cache CACHE (those
+    that its saved trace describes now or did in ENTRY_FILES) and the cache's quarantine, with SHA-256 and link count."""
+    print(f'{module} files after {label}:')
+    stem = module.replace('.', '/') + '.*'
+    for sub in ('lib/lean', 'ir'):
+        for p in sorted((Path(tree) / '.lake/build' / sub).glob(stem)):
+            if p.is_file():
+                print(f'  {p.relative_to(tree)} {file_facts(p)}')
+    descrs = set(trace_descrs(saved_trace(tree, module)).values())
+    for e in entry_files:
+        if Path(e).exists():
+            descrs |= set(json.loads(Path(e).read_text()).get('descrs', {}).values())
+    for d in sorted(descrs):
+        p = Path(cache) / 'artifacts' / d
+        print(f'  cache/artifacts/{d} {file_facts(p) if p.is_file() else "absent"}')
+    quarantine = Path(cache) / 'quarantine'
+    for p in sorted(quarantine.rglob('*')) if quarantine.is_dir() else []:
+        if p.is_file():
+            print(f'  cache/{p.relative_to(cache)} {file_facts(p)}')
+
+
+def cmd_runs(requests):
+    """Each `run` request of the fake's log, as `run <mnemonic> <target>`."""
+    for line in request_list(requests):
+        if line.startswith('run '):
+            print(line)
+
+
+def cmd_change_byte(entry_file):
+    """Replaces the cache entry of ENTRY_FILE (`own-entry`) by a copy with its middle byte changed, at the same size and
+    mode; a new file, so that other links to the entry keep its bytes. Prints the SHA-256 of the new bytes."""
+    p = Path(json.loads(Path(entry_file).read_text())['entry'])
+    data = bytearray(p.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    tmp = p.with_name(p.name + '.changing')
+    tmp.write_bytes(data)
+    os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))
+    os.replace(tmp, p)
+    print(sha(bytes(data)))
+
+
+def cmd_no_bytes(tree, digest):
+    """(r): no file under TREE's `.lake/build` has the SHA-256 DIGEST."""
+    found = [p for p in sorted((Path(tree) / '.lake/build').rglob('*'))
+             if p.is_file() and not p.is_symlink() and sha(p.read_bytes()) == digest]
+    for p in found:
+        print(f'(r) {p.relative_to(tree)} has the changed bytes')
+    sys.exit(1 if found else 0)
+
+
+def cmd_facets(tree, *exclude):
+    """`+M:F` for each output F that the saved trace of each module M of TREE records, but those of EXCLUDE."""
+    for p in sorted((Path(tree) / '.lake/build/lib/lean').rglob('*.trace')):
+        mod = str(p.relative_to(Path(tree) / '.lake/build/lib/lean'))[:-len('.trace')].replace('/', '.')
+        for ext in sorted(((json.loads(p.read_text()).get('remote') or {}).get('outputs') or {})):
+            if ext not in exclude:
+                print(f'+{mod}:{ext}')
+
+
+COMMANDS = {
+    'list': cmd_list, 'records': cmd_records, 'check-b': cmd_check_b, 'check-c': cmd_check_c,
+    'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
+    'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
+    'fault': cmd_fault, 'materialized-ok': cmd_materialized_ok, 'baseline': cmd_baseline, 'facets': cmd_facets,
+    'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
+    'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
+    'no-bytes': cmd_no_bytes,
+}
+
+if __name__ == '__main__':
+    COMMANDS[sys.argv[1]](*sys.argv[2:])

@@ -1,0 +1,14 @@
+diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
+index 76a03bd7e2..7fcf590f3c 100644
+--- a/src/lake/Lake/Build/Module.lean
++++ b/src/lake/Lake/Build/Module.lean
+@@ -5709,6 +5709,9 @@ public def fetchModuleOutputs (modules : Array (Module × Array String × Option
+   for (mod, exts, arts?) in modules do
+     let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | continue
+     let needed ← mod.missingRecordedOutputs record exts (some descrs) arts?
++    if (← getHeldReader?).isSome && !needed.isEmpty && record.outputs.contains "usage" then
++      mod.logReaderMessages record exts arts? "the usage cutoff can have kept it"
++      failure
+     unless needed.isEmpty do held := held.push ((mod, exts, arts?), needed)
+   let session? ← if held.size > 1 then remoteSession? else pure none
+   let lost : Array (Option RemoteExec.Error) ← match session? with
