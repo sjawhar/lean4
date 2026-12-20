@@ -106,10 +106,6 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   table : ModuleUsage.Digest
   /-- Each module the compile loaded, in load order (`FlatRow`). -/
   closureFlat : Array FlatRow
-  /-- The `module` files the compile loaded with their private part while another module it loaded with data loaded
-  them at the exported level (`Lean.ModuleUsage.guardedModules`), sorted: every part of each is pinned
-  (`UsageSidecar.pins`). -/
-  guarded : Array Name
   /-- A `module` file's view for importers that load its exported level only. -/
   exported? : Option ImporterView
   /-- The reads of the `module` files the compile loaded with `import all`, again against their exported view
@@ -288,7 +284,6 @@ instance : FromJson UsageSidecar where
       imports := ← j.getObjValAs? ModuleUsage.Digest "imports"
       table := ← tableDigestOfJson (← j.getObjVal? "table")
       closureFlat := ← flatRowsOfJson (← j.getObjVal? "closureFlat")
-      guarded := ← namesOfJson (← j.getObjVal? "guarded")
       exported? := ← match j.getObjVal? "exported" with
         | .ok e => some <$> importerViewOfJson e
         | .error _ => pure none
@@ -557,8 +552,6 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (foundAll, i) ← nullableDigest? b i
   let i ← lit? b i ",\"foundE\":".toUTF8
   let (foundE, i) ← arr? twoNameDigest? b i
-  let i ← lit? b i ",\"guarded\":".toUTF8
-  let (guarded, i) ← arr? name? b i
   let i ← lit? b i ",\"headerDigest\":".toUTF8
   let (headerDigest, i) ← digest? b i
   let i ← lit? b i ",\"importedClosures\":".toUTF8
@@ -623,7 +616,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, providesDigest, provides, indirect, specKeys, specLookups
-    imports, table, closureFlat, guarded, exported?, usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
+    imports, table, closureFlat, exported?, usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
   }
 
 end UsageLayout
@@ -1425,8 +1418,7 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
 
 /--
 The modules of a closure (`importArts`) whose bytes a skip requires unchanged, from the compile's `.usage`: each
-`module` file the compile loaded above the level another loaded module loaded it at (`UsageSidecar.guarded`), and each
-one it loaded without data, for its IR only (a `closureFlat` row without `hasData`), with every part (`true`); and each
+`module` file it loaded without data, for its IR only (a `closureFlat` row without `hasData`), with every part (`true`); and each
 other `module` file whose IR the compile loaded (`FlatRow.hasIR`), with its `.ir.sig` and `.ir` alone (`false`): the
 interpreter runs that code, and the runtime initializers it lists run, whatever the `.olean` digests say. A
 non-`module` file's IR is in its `.olean`, which its binding covers. The rows list every workspace module the compile
@@ -1434,16 +1426,13 @@ loaded, so a `module` file without a row was not loaded at all (it is reached on
 not pinned: the rows' header digests keep it unloaded (design R5.4).
 -/
 def UsageSidecar.pins (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) := Id.run do
-  if usage.closureFlat.isEmpty && usage.guarded.isEmpty then
+  if usage.closureFlat.isEmpty then
     -- no `module` file had digests: each one of the closure is pinned whole
     return importArts.foldl (init := #[]) fun ps m arts => if arts.oleanServer?.isSome then ps.push (m, true) else ps
   let rows : NameMap FlatRow := usage.closureFlat.foldl (init := {}) fun rs r => rs.insert r.module r
   let mut pins := #[]
   for (m, arts) in importArts do
     unless arts.oleanServer?.isSome do continue
-    if usage.guarded.binSearchContains m Name.quickLt then
-      pins := pins.push (m, true)
-      continue
     match rows.find? m with
     | none => if usage.closureFlat.isEmpty then pins := pins.push (m, true)
     | some r =>

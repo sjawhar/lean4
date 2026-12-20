@@ -237,18 +237,17 @@ C.Q 5
 C.R 5
 C.S 5" cat setup.out
 
-# A non-`module` importer of `module` files: `C.T9` loads every `module` file of its closure with its private part.
-# `C.P9`, `C.Q9` and `C.N9` are loaded at the exported level by another loaded `module` file too, so they are guarded and
-# pinned whole in `C.T9`'s key; `C.R9`, which only `C.T9` imports, is read through its private view (bound to all three
-# parts) and pinned for its IR alone. So an edit to `C.R9` that `C.T9` does not read and that leaves its IR as it was
-# (a theorem) keeps it, and an edit to `C.Q9` compiles it.
+# A non-`module` importer of `module` files: `C.T9` loads every `module` file of its closure with its private part and
+# its IR, so each is read through its private view (bound to all three parts) and pinned for its IR alone. So an edit to
+# `C.R9` that `C.T9` does not read and that leaves its IR as it was (a theorem) keeps it, and an edit to `C.Q9` that adds
+# a definition changes `C.Q9`'s IR and compiles it.
 printf 'module\npublic def p9 : Nat := 1\n' > c/C/P9.lean
 printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\n' > c/C/Q9.lean
 printf 'module\nimport C.Q9\nimport all C.P9\npublic def n9 : Nat := p9\n' > c/C/N9.lean
 printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\n' > c/C/R9.lean
 printf 'import C.R9\ntheorem t9 : p9 = 1 := rfl\n' > c/C/T9.lean
 (cd c && test_run build C.T9)
-test_cmd_out '[["C","P9"],true]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
+test_cmd_out '[["C","P9"],false]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
 test_cmd_out '[["C","R9"],false]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
 printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\npublic theorem r9t : 1 = 1 := rfl\n' > c/C/R9.lean
 sleep 3
