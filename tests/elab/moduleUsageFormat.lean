@@ -24,9 +24,9 @@ def formats : List (Nat × List String) := [
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
     "specKeys", "specLookups", "used", "version"])]
 
-/-- Versions whose fields are an earlier version's, each with why its records mean something else. -/
+/-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [
-  (20, "15's fields; the digested state imports have no exported-axioms row, and the build service's compiles write it")]
+  (20, "15's fields and records; a number of its own for the joined code, whose Lake members change files the usage member changes")]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") "def a := 1\n"

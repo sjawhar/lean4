@@ -1219,8 +1219,10 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
     else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
-version as absent. 20 has the fields of 15 with another meaning: no exported-axioms row in the digested state imports,
-and records of the build service's compiles. -/
+version as absent. 20 has the fields of 15 and the same records, with a number of its own for this release: its Lake
+members (the service-mode cutoff and the outputs stamp) change Lake files that the usage member also changes, and the
+joined code's records get numbers of its own. It costs no compile: a new toolchain's githash enters every module's
+hash, so every module compiles once after the move to this release anyway. -/
 def usageVersion : Nat := 20
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of

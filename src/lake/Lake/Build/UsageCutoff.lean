@@ -513,7 +513,8 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 21 has the fields
-of 17 with another meaning: keys of the build service's compiles, over `.usage` version 20. -/
+of 17, with a number of its own for this release's Lake, whose members change Lake files that the usage member also
+changes (keys over `.usage` version 20). It costs no compile: the new toolchain's githash enters every module's hash. -/
 def usekeyVersion : Nat := 21
 
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
