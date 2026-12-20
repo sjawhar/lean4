@@ -17,6 +17,12 @@
 #   recording      NO GAP  control: N reads the same count through the recording readers
 #   unrelated      KEPT    control: N runs code of a module that `import all`s only Init.Data.String.Defs, and reads
 #                          nothing of M, so the cutoff keeps it, and a fresh build prints the same
+#   reflect        GAP     (not in the default set) a plain N with no `import all` and no K, that reads M's entries
+#                          through private names it builds (`mkPrivateNameCore`); evidence of the cutoff's stated
+#                          limit for reflection on private names, run on purpose with CASES=reflect
+#   openprivate    GAP     (not in the default set) a plain N with no `import all` and no K, that reads M's entries
+#                          through Batteries' `open private` (copied in OpenPrivate.lean.in); evidence, run with
+#                          CASES=openprivate
 #   mangled        REJECTED  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
 #                          `module` file that `import all`s Lean.Environment (the control), and fails in a plain file
 #                          with the private-declaration error
@@ -35,6 +41,7 @@ required() {
   case "$1" in
     unrelated) echo KEPT ;;
     mangled) echo REJECTED ;;
+    reflect|openprivate) echo GAP ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -63,7 +70,7 @@ mk() {
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
   [ "$3" = 1 ] && printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"
-  local imports count header='import Lean'
+  local imports count header='import Lean' pre=''
   case "$2" in
     direct)
       k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
@@ -101,12 +108,24 @@ meta import Lean'
       imports='import D.K'; count='D.rawEntryCount env i.toNat' ;;
     recording)
       imports=''; count='(env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0' ;;
+    reflect)
+      imports=''
+      pre='open Lean Elab Term in
+elab "priv% " m:ident n:ident : term => elabTerm (mkIdent (mkPrivateNameCore m.getId n.getId)) none'
+      count='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i.toNat]!).foldl (fun n e => n + e.2.size) 0' ;;
+    openprivate)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      pre='open Lean
+open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
+open private SealedData.get from Lean.ConstTrie'
+      count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
     unrelated)
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
   esac
-  { printf '%s\n%s\nimport T.M\n' "$header" "$imports"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
+  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; } > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
@@ -198,7 +217,10 @@ import all Lean.Environment'
 }
 
 for c in $CASES; do
-  line=$(run_case "$c" | tee /dev/stderr | grep -E '^SEAL-RESULT\[' | tail -n 1)
+  # each case's output to a file of its own, then to the test's log (a `tee /dev/stderr` would reopen and truncate it)
+  run_case "$c" > "case-$c.log" 2>&1
+  cat "case-$c.log"
+  line=$(grep -E '^SEAL-RESULT\[' "case-$c.log" | tail -n 1)
   echo "$line"
   got=$(echo "$line" | sed -E 's/^SEAL-RESULT\[[^]]*\]: ([A-Z ]+):.*/\1/')
   want=$(required "$c")
