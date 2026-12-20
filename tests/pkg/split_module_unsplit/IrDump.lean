@@ -427,8 +427,10 @@ unsafe def plantLateFailure (pfx dst : String) : IO Bool := do
       (entries.push (ext, es.push (unsafeCast d)), true)
     else (entries.push (ext, es), found)
   let entries := if found then entries else entries.push (LCNF.baseExt.name, #[unsafeCast d])
-  let sig := { sig with entries := entries
-    constNames := sig.constNames.push privT, constants := sig.constants.push c
+  let sig := { sig with
+    entries := entries
+    constNames := sig.constNames.push privT
+    constants := sig.constants.push c
     extraConstNames := sig.extraConstNames.push d.name }
   saveModuleDataParts (modName ++ `ir) #[(dst ++ ".ir.sig", sig), (dst ++ ".ir", ir)]
   return true

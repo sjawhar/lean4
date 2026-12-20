@@ -10,7 +10,7 @@ its proof is not loaded here, so its axioms must be unresolved as well. -/
 
 #eval show Lean.CoreM Unit from do
   let helper := Lean.mkPrivateNameCore `SplitMod.HiddenEq `helperH
-  if (← Lean.getEnv).contains helper do
+  if (← Lean.getEnv).contains helper then
     throwError "control failed: {helper}'s kernel payload should not be loaded here"
   let { axioms, unresolved } ← Lean.collectAxiomsCore helper
   if unresolved.isEmpty then
