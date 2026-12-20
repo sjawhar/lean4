@@ -20,6 +20,8 @@
                                                      (srcHash, target, inputHash or sha256)
   restore_check.py mark TRACE                        the trace has the shared-cache mark and no service record
   restore_check.py unmarked TRACE                    the trace has neither mark and no service record
+  restore_check.py no-mark TREE...                   each TREE's build directory holds a trace, and none of its
+                                                     traces has the shared-cache mark
   restore_check.py retire TRACE CACHE                rejects the service record of the trace TRACE, which the Lake
                                                      cache CACHE's mapping of the trace's input also holds, as
                                                      `Module.retireRecord` does: writes the rejection's marker
@@ -190,6 +192,15 @@ def unmarked(trace):
     assert 'fromRemoteCache' not in data, f'{trace}: has the shared-cache mark'
     assert 'fromArchive' not in data, f'{trace}: has the archive mark'
     assert 'remote' not in data, f'{trace}: has a service record'
+
+
+def no_mark(trees):
+    for tree in trees:
+        traces = sorted((Path(tree) / BUILD).rglob('*.trace'))
+        assert traces, f'{tree}: no trace in {BUILD}'
+        marked = [str(t) for t in traces if 'fromRemoteCache' in json.loads(t.read_text())]
+        assert not marked, f'{tree}: the shared-cache mark in {", ".join(marked)}'
+        print(f'{tree}: {len(traces)} traces, none with the shared-cache mark')
 
 
 def retire(trace, cache):
@@ -395,6 +406,8 @@ def main():
         mark(*args)
     elif command == 'unmarked':
         unmarked(*args)
+    elif command == 'no-mark':
+        no_mark(args)
     elif command == 'retire':
         retire(*args)
     elif command == 'shared-reads':

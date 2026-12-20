@@ -138,9 +138,6 @@ TOML
   fi
 }
 
-# The directory of the shared cache's mappings of the package PACKAGE.
-pkg_mappings() { echo "${MAPPINGS%/cutoff/in}/$1/in"; }
-
 # P's native outputs: the `.c.o` of its native compile, its dynamic library and its library's shared library.
 NATIVE_TARGETS=(+P:c.o.export +P:dynlib P:shared)
 
@@ -551,16 +548,18 @@ escape_build() {
   done
 }
 
-# (4) A LEAN_CC that cannot run, or that never answers. Without LAKE_REMOTE_CACHE, service mode does not use it: the
-# requests, the results and the keys of the native outputs equal those with the client's compiler, and those of the
-# base Lake. With LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native outputs: the
-# requests, the results and the native outputs' keys (with the service marker) equal those with no native entry in the
-# shared cache. Lake kills the process group of each call of a compiler that never answers. A child that each call
-# leaves in a session of its own, holding the call's output, delays neither the build nor Lake's exit: a call that
-# never answers is a miss, and Lake takes the whole output of one that answers at once, so it identifies that
+# (4) A LEAN_CC that cannot run, or that never answers. Without LAKE_REMOTE_CACHE, from trees and caches that no restore
+# wrote (each a fresh tree and Lake cache, before the shared cache holds anything of the package), service mode does
+# not use it: the requests, the results and the keys of the native outputs equal those with the client's compiler, and
+# those of the base Lake. With LAKE_REMOTE_CACHE set, Lake cannot identify it, so it does not restore P's native
+# outputs: the requests, the results and the native outputs' keys (with the service marker) equal those with no native
+# entry in the shared cache. Lake kills the process group of each call of a compiler that never answers. A child that
+# each call leaves in a session of its own, holding the call's output, delays neither the build nor Lake's exit: a call
+# that never answers is a miss, and Lake takes the whole output of one that answers at once, so it identifies that
 # compiler and restores P's native outputs from the plain route's entries that the same compiler wrote.
 case_native_unrunnable() {
   local pkg=cc$cutoff esc=ccesc$cutoff label
+  test_exp ! -e "$(pkg_mappings "$pkg")"
   for label in "cc-ref-$s" "cc-unset-$s"; do
     make_precompiled "$W/$label" "$pkg" own
   done
@@ -568,16 +567,19 @@ case_native_unrunnable() {
     remote_build "cc-ref-$s" "$W/cc-ref-$s" -o "$W/cc-ref-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
   LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-unset-$s.cache" FAKE_CAS="$W/cc-unset-$s.cas" \
     remote_build "cc-unset-$s" "$W/cc-unset-$s" -o "$W/cc-unset-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
+  restore_check no-mark "$W/cc-ref-$s" "$W/cc-unset-$s"
   same_requests "cc-ref-$s" "cc-unset-$s"
   same_native_keys "cc-ref-$s" "cc-unset-$s"
   if [ -n "$BASE_LAKE" ]; then
     make_precompiled "$W/cc-base-$s" "$pkg" own
     LAKE="$BASE_LAKE" LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-base-$s.cache" FAKE_CAS="$W/cc-base-$s.cas" \
       remote_build "cc-base-$s" "$W/cc-base-$s" -o "$W/cc-base-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
+    restore_check no-mark "$W/cc-base-$s"
     same_requests "cc-base-$s" "cc-unset-$s"
     same_native_keys "cc-base-$s" "cc-unset-$s"
   fi
   hung_build "cc-hung-unset-$s" "$pkg"
+  restore_check no-mark "$W/cc-hung-unset-$s"
   test_exp ! -s "$W/cc-hung-unset-$s.calls"
   same_requests "cc-ref-$s" "cc-hung-unset-$s"
   same_native_keys "cc-ref-$s" "cc-hung-unset-$s"

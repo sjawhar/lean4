@@ -40,6 +40,9 @@ mapping_of() {
   echo "$MAPPINGS/$(dep_hash "$1/.lake/build/lib/lean/${2//.//}.trace").json"
 }
 
+# pkg_mappings PACKAGE: the directory of the shared cache's mappings of the package PACKAGE.
+pkg_mappings() { echo "${MAPPINGS%/cutoff/in}/$1/in"; }
+
 # line_result LABEL MODULE RESULT: MODULE's line in the build's LAKE_REMOTE_EXEC_LOG has RESULT.
 line_result() {
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$1.jsonl" --expect "$2:kind=lean,result=$3"
