@@ -4,6 +4,7 @@ If you want to make changes to Lean itself, start by [building Lean](../make/ind
 After that, read on below to find out how to set up your editor for changing the Lean source code,
 followed by further sections of the development manual where applicable
 such as on the [test suite](../../tests/README.md) and [commit convention](commit_convention.md).
+The fork's [split-module notes](split_modules.md) describe its public-file contract and compiler-generated auxiliary-name limit.
 
 If you are planning to make any changes that may affect the compilation of Lean itself, e.g. changes to the parser, elaborator, or compiler, you should first read about the [bootstrapping pipeline](bootstrap.md).
 You should not edit the `stage0` directory except using the commands described in that section when necessary.

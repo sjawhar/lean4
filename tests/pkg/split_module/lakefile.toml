@@ -23,3 +23,7 @@ name = "PostponeEval"
 [lean_lib.leanOptions]
 compiler.postponeCompile = true
 compiler.extract_closed = true
+
+[[lean_exe]]
+name = "partialClient"
+root = "PartialMain"

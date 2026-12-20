@@ -124,7 +124,12 @@ private def elabAxiomCore (modifiers : Modifiers) (stx declId binders typeStx : 
       let type ← instantiateMVars type
       let type ← mkForallFVars xs type
       let type ← if deferredKind?.isSome then
-          -- like the header of a theorem, as the body is not known
+          -- Match `levelMVarToParamHeaders`: name theorem/Prop universes while section variables
+          -- are still free, before their binder types can change the traversal order.
+          let type ← if ← pure (deferredKind? == some .thm) <||> isProp type then
+              Term.levelMVarToParam type
+            else
+              pure type
           Term.withSecVarsUsedBy vars sc #[type] (mkForallFVars · type)
         else
           mkForallFVars vars type (usedOnly := true)

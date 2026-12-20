@@ -1,7 +1,7 @@
 # Work on a copy as the test edits its sources.
 rm -rf produced.work .lake
 mkdir produced.work
-cp -r lakefile.toml lean-toolchain SplitMod Errors PostponeEval ReExp.lean produced.work/
+cp -r lakefile.toml lean-toolchain SplitMod Errors PostponeEval ReExp.lean PartialMain.lean produced.work/
 chmod -R u+w produced.work
 cd produced.work
 
@@ -35,6 +35,11 @@ jq -e '.importArts["SplitMod.Basic"] | tostring | test("\\.ir")' .lake/build/ir/
 # placeholder records that kind. The private run installs its parts only if it wrote the same `.olean`
 # as the public run.
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.PartialUse SplitMod.PartialAll
+LEAN_ABORT_ON_PANIC=1 lake build partialClient
+capture ./.lake/build/bin/partialClient
+printf '8\n' > "$CAPTURED.out.expected"
+check_out_file
+echo "== native deferred partial importer: exact output 8"
 test -e .lake/build/lib/lean/SplitMod/Partial.olean
 test -e .lake/build/lib/lean/SplitMod/Partial.olean.server
 test -e .lake/build/lib/lean/SplitMod/Partial.olean.private
@@ -63,6 +68,8 @@ test -s .lake/build/ir/SplitMod/ImportAllUse.c
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.BinderPostponed
 # A typeless theorem that includes the second of two anonymous instance section variables
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.AnonInstVar
+# Universe-sensitive theorem/Prop headers and non-Prop/partial-definition controls.
+LEAN_ABORT_ON_PANIC=1 lake build SplitMod.Universes
 # A `noncomputable section` marks a definition that cannot be compiled noncomputable, as without the
 # split, and `leanir` leaves it out; compiling it fails without a panic, split and unsplit
 LEAN_ABORT_ON_PANIC=1 lake build SplitMod.NoncompSection SplitMod.NoncompSectionPlain

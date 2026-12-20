@@ -18,6 +18,8 @@ it writes to `OUT` the data `KIND` of the module whose outputs have the path `PR
   `Dep.Helper` only in a jump's type argument (`synthJumpCheck`);
 * `upper-bound PREFIX UNSPLIT OUT`: every private kernel constant of `PREFIX.ir.sig` must equal the
   constant of the same name in `UNSPLIT.olean`, including its kind, universes, type and other fields;
+* `public-types PREFIX UNSPLIT OUT`: compare exported public types and ordered universe names without
+  renaming or hashing. Print and exclude only unsafe-rec auxiliaries of locally deferred owners;
 * `axioms-exported`, `axioms-server`, `axioms-private`: the axiom entries (`exportedAxiomsExt`) of the
   `.olean` part at that level, one `NAME ↦ AXIOMS` per line.
 
@@ -25,6 +27,10 @@ A line `plant-drop PREFIX NAME DST` writes the IR files of the module with outpu
 without the constant `NAME` in the `.ir.sig`: the planted control of the oracle.
 A line `plant-late PREFIX DST` adds an exported declaration with an early checker failure and a
 private type used only by a later expression, for the shared-failure corruption control.
+A line `plant-level-order PREFIX NAME DST` reverses a public placeholder's universe parameter list
+in a copy of its exported `.olean`, leaving its type unchanged.
+A line `plant-aux-type PREFIX NAME DST` changes a non-deferred owner's unsafe-rec auxiliary type
+in a copy of its exported `.olean`, so that an overly broad exclusion fails its control.
 
 A view takes each file the import loader takes for that importer (`dumpOne`), and each extension's
 entries as the compiler's lookups read them (`dumpView`). Only the compared extensions are printed
@@ -459,6 +465,76 @@ unsafe def upperBound (pfx unsplit out : String) : IO Bool := do
   h.putStrLn s!"checked {privateConsts.size}"
   return true
 
+/-- Public kernel signatures: type expressions and ordered universe names, independent of bodies. -/
+unsafe def publicTypes (pfx unsplit out : String) : IO Bool := do
+  let h ← IO.FS.Handle.mk out .write
+  let data ← readModuleDataParts #[pfx ++ ".olean"]
+  let other ← readModuleDataParts #[unsplit ++ ".olean"]
+  let some (data, _) := data[0]? | return false
+  let some (other, _) := other[0]? | return false
+  -- A public file cannot create a body's unsafe-rec implementation. Exclude only the compiler's
+  -- exact auxiliary suffix with a locally recorded deferred owner, not other internal names.
+  let deferred := data.entries.foldl (init := ({} : Std.HashSet Name)) fun s (ext, es) =>
+    if privateToUserName ext == `Lean.splitPlaceholderExt then
+      es.foldl (fun s e => s.insert (unsafeCast e : Name)) s
+    else s
+  let publicConsts (d : ModuleData) : Std.HashMap Name ConstantInfo :=
+    d.constants.foldl (init := {}) fun m c =>
+      if isPrivateName c.name then m else m.insert c.name c
+  let a := publicConsts data
+  let b := publicConsts other
+  let names := (a.toArray ++ b.toArray).foldl (fun s (n, _) => s.insert n) ({} : Std.HashSet Name)
+  let mut compared := 0
+  for n in names.toArray.qsort Name.lt do
+    if let some owner := isUnsafeRecName? n then
+      if deferred.contains owner && a.contains owner then
+        h.putStrLn s!"excluded {n}: unsafe-rec auxiliary of deferred {owner}; body unavailable in public file"
+        continue
+    match a[n]?, b[n]? with
+    | some c, some d =>
+      compared := compared + 1
+      unless c.levelParams == d.levelParams do
+        h.putStrLn s!"mismatch {n} levels: split {c.levelParams}; unsplit {d.levelParams}"
+      unless c.type == d.type do
+        h.putStrLn s!"mismatch {n} type"
+        h.putStrLn s!"  split: {c.type}"
+        h.putStrLn s!"  unsplit: {d.type}"
+    | some _, none => h.putStrLn s!"mismatch {n}: only exported split"
+    | none, some _ => h.putStrLn s!"mismatch {n}: only exported unsplit"
+    | none, none => unreachable!
+  h.putStrLn s!"compared {compared} public types"
+  return true
+
+/-- An actual exported-file corruption that changes universe argument order, not a rendered dump. -/
+unsafe def plantLevelOrder (pfx name dst : String) : IO Bool := do
+  let (modName, _) ← moduleOf pfx
+  let data ← readModuleDataParts #[pfx ++ ".olean"]
+  let some (data, _) := data[0]? | return false
+  let some i := data.constants.findIdx? (·.name.toString == name)
+    | IO.eprintln s!"missing public constant {name}"; return false
+  let .axiomInfo c := data.constants[i]!
+    | IO.eprintln s!"{name} is not a public placeholder axiom"; return false
+  if c.levelParams.reverse == c.levelParams then
+    IO.eprintln s!"{name} has no distinguishable universe parameter order"
+    return false
+  let constants := data.constants.set! i (.axiomInfo { c with levelParams := c.levelParams.reverse })
+  let data := { data with constants := constants }
+  saveModuleDataParts modName #[(dst ++ ".olean", data)]
+  return true
+
+/-- A non-deferred recursive auxiliary must remain in the public-type comparison. -/
+unsafe def plantAuxType (pfx name dst : String) : IO Bool := do
+  let (modName, _) ← moduleOf pfx
+  let data ← readModuleDataParts #[pfx ++ ".olean"]
+  let some (data, _) := data[0]? | return false
+  let some i := data.constants.findIdx? (·.name.toString == name)
+    | IO.eprintln s!"missing auxiliary {name}"; return false
+  let .defnInfo c := data.constants[i]!
+    | IO.eprintln s!"{name} is not an auxiliary definition"; return false
+  let constants := data.constants.set! i (.defnInfo { c with type := mkConst ``String })
+  saveModuleDataParts modName #[(dst ++ ".olean", { data with constants := constants })]
+  return true
+
 /-- Writes to `dst` (`.ir.sig` and `.ir`) the IR files of the module whose build outputs are `pfx`,
 without the constant `name` in the `.ir.sig`. -/
 unsafe def plantDrop (pfx name dst : String) : IO Bool := do
@@ -484,9 +560,12 @@ unsafe def mainUnsafe (args : List String) : IO UInt32 := do
     let done ← match line.splitOn " " with
       | ["plant-drop", pfx, name, dst] => plantDrop pfx name dst
       | ["plant-late", pfx, dst] => plantLateFailure pfx dst
+      | ["plant-level-order", pfx, name, dst] => plantLevelOrder pfx name dst
+      | ["plant-aux-type", pfx, name, dst] => plantAuxType pfx name dst
       | ["oracle", pfx, out] => oracle pfx out
       | ["synth-jump", pfx, out] => synthJumpCheck pfx out
       | ["upper-bound", pfx, unsplit, out] => upperBound pfx unsplit out
+      | ["public-types", pfx, unsplit, out] => publicTypes pfx unsplit out
       | [kind, pfx, out] => dumpOne env kind pfx out
       | _ => pure true
     unless done do

@@ -10,6 +10,8 @@
 # - the C file;
 # - the private kernel constants of the `.ir.sig`, each structurally equal to the unsplit `.olean`'s
 #   exported constant (the `.ir.sig` may hold fewer);
+# - exported public types and ordered universe parameter names, without universe renaming; only
+#   unsafe-rec auxiliaries of recorded deferred owners are excluded, each printed with its reason;
 # and checks, as an oracle independent of how `leanir` chooses the private declarations it writes into
 # the `.ir.sig`, the exported LCNF code of every module with the compiler's LCNF checker and its type
 # checking in the environment a plain importer's `leanir` imports (`IrDump.lean`, `oracle`), and by
@@ -56,7 +58,13 @@ copy split_module ../split_module split
 copy split_module ../split_module unsplit
 # with the importers of `SplitMod.AxChoice` that must report its axioms as unsplit does (`AxUseC`, a
 # plain importer that does not load it, reports them as unknown in the split build only)
-build split_module $splitMods SplitMod.AxUseAll SplitMod.AxUsePlain
+build split_module $splitMods SplitMod.AxUseAll SplitMod.AxUsePlain partialClient
+for v in split unsplit; do
+  capture "./work/$v/split_module/.lake/build/bin/partialClient"
+  printf '8\n' > "$CAPTURED.out.expected"
+  check_out_file
+done
+echo "== native deferred partial importer: split and unsplit both print exactly 8"
 copy split_module_pkgs ../split_module_pkgs split
 copy split_module_pkgs ../split_module_pkgs unsplit
 # the modules, not the executable: linking is `split_module_pkgs`'s own check, and a module whose
@@ -85,6 +93,7 @@ for c in $mods; do
   echo "oracle work/split/$lib $out.split.oracle" >> work/jobs
   echo "oracle work/unsplit/$lib $out.unsplit.oracle" >> work/jobs
   echo "upper-bound work/split/$lib work/unsplit/$lib $out.upper-bound" >> work/jobs
+  echo "public-types work/split/$lib work/unsplit/$lib $out.public-types" >> work/jobs
   for k in $axiomKinds; do
     echo "$k work/split/$lib $out.split.$k" >> work/jobs
     echo "$k work/unsplit/$lib $out.unsplit.$k" >> work/jobs
@@ -98,6 +107,7 @@ oracleChecked=0
 oracleNamed=0
 sigConsts=0
 axiomsCompared=0
+publicTypesCompared=0
 for c in $mods; do
   compared=$((compared + 1))
   out="work/cmp/${c#./}"; out="${out%.c}"
@@ -129,6 +139,12 @@ for c in $mods; do
     cat "$out.sig-consts.diff"; failed=1
   fi
   sigConsts=$((sigConsts + $(sed -n 's/^checked //p' "$out.upper-bound")))
+  if grep '^mismatch ' "$out.public-types" > "$out.public-types.diff"; then
+    echo "== $c: public kernel signatures differ"
+    cat "$out.public-types"; failed=1
+  fi
+  publicTypesCompared=$((publicTypesCompared + $(sed -n 's/^compared \([0-9]*\) public types$/\1/p' "$out.public-types")))
+  grep '^excluded ' "$out.public-types" || true
   for k in $axiomKinds; do
     python3 compare.py subset "$out.split.$k" "$out.unsplit.$k" > "$out.$k.diff" ||
       { echo "== $c: $k differs"; cat "$out.$k.diff"; failed=1; }
@@ -142,6 +158,33 @@ $oracleNamed named constants; the .ir.sig files hold $sigConsts private constant
 [ "$sigConsts" -gt 0 ] || fail "the upper-bound check saw no private constant of a .ir.sig"
 echo "compared $axiomsCompared axiom entries"
 [ "$axiomsCompared" -gt 0 ] || fail "the axiom entry check compared no entry"
+echo "compared $publicTypesCompared public types, including ordered universe parameter names"
+[ "$publicTypesCompared" -gt 0 ] || fail "the public kernel signature check compared no constant"
+# Universe-order control: corrupt the real exported file, preserving its type but reversing the
+# universe argument list of the deferred theorem.
+universeLib=split_module/.lake/build/lib/lean/SplitMod/Universes
+plantedUniverse=work/planted-universes/$universeLib
+mkdir -p "$(dirname "$plantedUniverse")"
+{
+  echo "plant-level-order work/split/$universeLib SplitMod.Universes.pairHolds $plantedUniverse"
+  echo "public-types $plantedUniverse work/unsplit/$universeLib work/universe-control"
+} > work/universe-jobs
+lean --run IrDump.lean work/universe-jobs || fail "IrDump failed on the universe-order control"
+grep '^mismatch SplitMod.Universes.pairHolds levels: ' work/universe-control ||
+  fail "control: reversing a public constant's universe argument order compares equal"
+echo "== public-type control: reversed universe arguments are rejected"
+# A non-deferred owner's auxiliary stays checked, even if another declaration in its module defers.
+recLib=split_module_pkgs/.lake/build/lib/lean/Client/InitRec
+plantedRec=work/planted-rec/$recLib
+mkdir -p "$(dirname "$plantedRec")"
+{
+  echo "plant-aux-type work/split/$recLib recF._unsafe_rec $plantedRec"
+  echo "public-types $plantedRec work/unsplit/$recLib work/aux-type-control"
+} > work/aux-type-jobs
+lean --run IrDump.lean work/aux-type-jobs || fail "IrDump failed on the auxiliary-scope control"
+grep '^mismatch recF._unsafe_rec type$' work/aux-type-control ||
+  fail "control: a non-deferred owner's unsafe-rec auxiliary was excluded"
+echo "== public-type exclusion control: non-deferred unsafe-rec auxiliary remains checked"
 # Controls of the comparison itself, each of which must report a difference:
 # - C: two functions that differ only in a string literal that reads like a local variable name
 #   (the renumbering of locals must leave literals alone), and, as the control's own control, two that
