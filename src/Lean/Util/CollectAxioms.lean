@@ -16,7 +16,7 @@ import Init.Data.String.Search
 
 namespace Lean
 
-/-- Result of `collectAxiomsCore`. -/
+/-- Result of `collectAxiomsCore` and `collectAxiomsManyCore`. -/
 public structure CollectedAxioms where
   /-- Axioms found in the loaded part of the constant's dependencies, sorted. -/
   axioms : Array Name := #[]
@@ -157,6 +157,19 @@ public def collectAxiomsCore [Monad m] [MonadEnv m] (constName : Name) (localOnl
   return CollectAxioms.runM env (localOnly := localOnly) do
     CollectAxioms.collectAndGet constName
 
+/--
+Collects the axioms and unresolved dependencies of each constant in `constNames`, in input order.
+
+Shares one dependency-walk state, including its cache of completed dependencies, across all input
+constants. Each result equals `collectAxiomsCore` on that constant with the same `localOnly` value;
+in particular, unresolved dependencies are retained separately for each constant.
+-/
+public def collectAxiomsManyCore [Monad m] [MonadEnv m] (constNames : Array Name)
+    (localOnly := false) : m (Array (Name × CollectedAxioms)) := do
+  let env := (← getEnv).setExporting false
+  return CollectAxioms.runM env (localOnly := localOnly) do
+    constNames.mapM fun c => return (c, ← CollectAxioms.collectAndGet c)
+
 namespace CollectAxioms
 
 /-- Request to `lake collect-axioms`. -/
@@ -250,15 +263,10 @@ public inductive CollectAxioms.OnUnresolved where
   | ignore
   deriving Inhabited, BEq
 
-/--
-Collects all axioms transitively used by a constant.
-
-Under the module system, the proofs and non-exposed bodies of imported declarations are not
-loaded. `onUnresolved` determines what happens if the constant depends on such declarations.
--/
-public def collectAxioms [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m] [MonadLiftT IO m]
-    (constName : Name) (onUnresolved : CollectAxioms.OnUnresolved := .error) : m (Array Name) := do
-  let { axioms, unresolved } ← collectAxiomsCore constName
+private def CollectAxioms.finish [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m]
+    [MonadLiftT IO m] (constName : Name) (result : CollectedAxioms)
+    (onUnresolved : CollectAxioms.OnUnresolved) : m (Array Name) := do
+  let { axioms, unresolved } := result
   if unresolved.isEmpty then
     return axioms
   match onUnresolved with
@@ -281,5 +289,34 @@ public def collectAxioms [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m] [M
       throw <| .userError s!"failed to collect the axioms of imported declarations: {e}")
   let all := resolved.foldl (init := axioms.foldl (·.insert ·) ({} : NameSet)) (·.insert ·)
   return all.toArray.qsort Name.lt
+
+/--
+Collects all axioms transitively used by a constant.
+
+Under the module system, the proofs and non-exposed bodies of imported declarations are not
+loaded. `onUnresolved` determines what happens if the constant depends on such declarations.
+-/
+public def collectAxioms [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m] [MonadLiftT IO m]
+    (constName : Name) (onUnresolved : CollectAxioms.OnUnresolved := .error) : m (Array Name) := do
+  CollectAxioms.finish constName (← collectAxiomsCore constName) onUnresolved
+
+/--
+Collects all axioms transitively used by each constant in `constNames`, in input order.
+
+Shares one dependency-walk state, including its cache of completed dependencies, across all input
+constants. Each result equals `collectAxioms` on that constant with the same `onUnresolved` value.
+An unresolved dependency raises the same error by default, for the first affected input constant.
+The `.ignore` and `.interactive` policies behave as in `collectAxioms`.
+-/
+public def collectAxiomsMany [Monad m] [MonadEnv m] [MonadLog m] [MonadOptions m] [MonadLiftT IO m]
+    (constNames : Array Name) (onUnresolved : CollectAxioms.OnUnresolved := .error) :
+    m (Array (Name × Array Name)) := do
+  let env := (← getEnv).setExporting false
+  let results := CollectAxioms.runM env do
+    constNames.mapM CollectAxioms.collectAndGet
+  let mut out := Array.mkEmpty constNames.size
+  for c in constNames, result in results do
+    out := out.push (c, ← CollectAxioms.finish c result onUnresolved)
+  return out
 
 end Lean
