@@ -383,6 +383,7 @@ if [ "$fd_relay" = 1 ]; then
   test_cmd_eq 1 grep -cx LOAD-LINE "$RB_STDERR"
   sbuild LAKE_RESIDENT=0 -- noop
   test_exp "$RB_EXIT" = 0
+  expect_local "$RB_PID" off
   no_match_text LOAD-LINE "$RB_STDERR"
   cd "$WORK/fdload-resident"
   sbuild LAKE_RESIDENT_POD_MAX=24 -- noop
