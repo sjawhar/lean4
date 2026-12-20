@@ -1170,7 +1170,8 @@ def checkExtensions : CoreM Unit := do
       errors := errors.push s!"unclassified persistent extension: {e.name}"
     if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
       let expected := expectedPolicy (userName e.name) cls e.toEnvExtension.replay?.isSome
-      let actual := e.usagePolicy
+      -- `toolchainCallbacks` says who built the extension's functions, not what its reads record
+      let actual := { e.usagePolicy with toolchainCallbacks := false }
       unless actual == expected do
         errors := errors.push s!"wrong import-read policy for {e.name}: expected \
           declKeyed={expected.declKeyed}, namespaceKeyed={expected.namespaceKeyed}, scoped={expected.scoped}, \
