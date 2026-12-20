@@ -2018,17 +2018,28 @@ the compile recorded. With every header the same, the loader computes the same c
 levels, IR loads and data loads; each table digest the compile recorded is the stored one when that record held under
 its resolver (`Lean.ModuleUsage.importedTableDigest`), and its module's own check keeps that record current, since the
 record's names are among the ones it used. A row without data (a module loaded for its IR only) is pinned whole
-(`UsageSidecar.pins`), which covers its header. A record with no row at all describes nothing, and fails.
+(`UsageSidecar.pins`), which covers its header. A record with no row at all describes nothing, and fails. A row's header
+digest covers the module's kind (`Lean.ModuleUsage.importsDigest`), so a module that changed between a `module` file
+and a plain one fails its row.
+
+With `moduleFilesOnly`, for a composed closure (not `flatClosure`): only the rows of the closure's current `module`
+files, and no rows is no failure. Such a closure is composed from its direct imports' recorded closures, which another
+workspace's rebuild of a `module` file below a row-checked plain intermediate can leave stale after that intermediate
+was checked: the intermediate records no closure edge to a `module` file (`importClosures` leaves them out), so
+`closureEdgesCurrent` cannot see it, and the importer's own rows of the `module` files are what still pin their headers
+and tables. Plain rows stay with the composed check, which covers the load order of plain files (design R5.7).
 -/
 def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) : JobM (Option String) := do
-  if usage.closureFlat.isEmpty then return some "its record has no closure rows"
+    (importArts : NameMap ImportArtifacts) (moduleFilesOnly : Bool := false) : JobM (Option String) := do
+  if usage.closureFlat.isEmpty then
+    return if moduleFilesOnly then none else some "its record has no closure rows"
   let (view, bound) ← boundKeyed hashes importArts
   let entries : NameMap ClosureEntry := view.entries.foldl (init := {}) fun m e => m.insert e.name e
   let snap ← usageFactsSnapshot
   for row in usage.closureFlat do
     let some e := entries.find? row.module
       | if ← closureFindable snap row.module then return some s!"{row.module} left the closure" else continue
+    if moduleFilesOnly && e.arts.oleanServer?.isNone then continue
     unless row.hasData do continue
     match ImportView.of e.arts with
     | .plain => pure ()
@@ -2428,9 +2439,8 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
   if let some m := usage.untrustedRead? flat (← untrustedClosureModules hashes importArts) then
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
-  if flat then
-    if let some why ← usage.flatClosureMismatch? hashes importArts then
-      return ← refuseUsekey mod s!"flat closure check: {why}"
+  if let some why ← usage.flatClosureMismatch? hashes importArts (moduleFilesOnly := !flat) then
+    return ← refuseUsekey mod s!"flat closure check: {why}"
   let some closure ← if flat then closureHash hashes presetup importArts
       else closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | refuseUsekey mod "a direct import's closure is not the one it compiled against"
@@ -2541,6 +2551,10 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
     return .compile "its usage record describes another .olean"
   unless (← pinsHash hashes importArts key.pins) == key.modsys do
     return .compile "a part of a `module` file of its closure that its key pins changed"
+  -- The way the closure is checked follows from the kinds of the module and its direct imports, which can change
+  -- while the module's own inputs do not (an import turns into a `module` file, or back).
+  unless key.flat == flatClosure presetup importArts do
+    return .compile "an import changed between a `module` file and a plain one, so its closure is checked another way"
   unless key.flat do
     if let some changed ← changedDirectImport? hashes presetup importArts key files.usekey then
       hashes.changedImport.set (some changed)
@@ -2569,6 +2583,8 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
   else
     unless (← closureEdgesCurrent hashes importArts) do
       return .compile "an import's closure changed after a module of its closure was compiled"
+    if let some why ← usage.flatClosureMismatch? hashes importArts (moduleFilesOnly := true) then
+      return .compile s!"a `module` file of its closure changed after a module of its closure was compiled ({why})"
   unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts key.flat) do
     return .compile "a name it looked up, used or referred to may now resolve to another module"
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
