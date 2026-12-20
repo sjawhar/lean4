@@ -406,6 +406,9 @@ def report (env : Environment) (olean? : Option System.FilePath := none) : IO Un
   let mut extra : Array (Name × Expr × Expr) := #[]
   for (n, d) in decls do
     if env.contains n then continue
+    -- a declaration of a discarded environment counts only if it ran (`#eval`'s `_eval`); an `example` or an
+    -- equation lemma made in such an environment is recorded too, and is not run
+    unless used.contains n do continue
     if let some v := d.value? then extra := extra.push (n, d.type, v)
   for i in [0:env.header.moduleNames.size] do
     let m := env.header.moduleNames[i]!
