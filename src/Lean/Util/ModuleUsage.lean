@@ -1870,11 +1870,12 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
   return { used, found, readDecls, readModules, readHeaders, closureRead,
            digested := digested.qsort (Name.quickLt ·.1 ·.1) }
 
-/-- A digest of a module's imports as its header lists them (`ModuleData.imports`, `ModuleHeader.imports`), each with
-its flags: Lake compares the one the compile recorded for each module of its closure (`closureFlat`) with the module's
-current header. -/
-def importsDigest (imports : Array Import) : Digest :=
-  (({} : Enc).array imports fun e imp =>
+/-- A digest of a module's header: whether it is a `module` file (`ModuleData.isModule`, `ModuleHeader.isModule`) and
+its imports as the header lists them, each with its flags. Lake compares the one the compile recorded for each module of
+its closure (`closureFlat`) with the module's current header; the kind is in it because it decides how the module loads,
+and whether a `module` importer may import it at all (`importModulesCore`). -/
+def importsDigest (isModule : Bool) (imports : Array Import) : Digest :=
+  (({} : Enc).bool isModule |>.array imports fun e imp =>
     e.name imp.module |>.bool imp.importAll |>.bool imp.isExported |>.bool imp.isMeta).finish
 
 /-- The code of `IRPhases` in `closureFlat`. -/
@@ -2026,7 +2027,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     let acc := nameJsonInto (acc.push '[') m ++
       s!",{imp.isExported},{imp.importAll},{imp.hasData},{irPhasesCode imp.irPhases},{imp.hasIR},"
     let acc := match moduleData[i]? with
-      | some d => digestJsonInto acc (importsDigest d.imports)
+      | some d => digestJsonInto acc (importsDigest d.isModule d.imports)
       | none => acc ++ "null"
     let acc := acc.push ','
     let acc := match closures.tables[m]? with
@@ -2047,7 +2048,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     out := arrayJsonInto (out ++ ",\"extScopes\":") rd.extScopes twoNameDigestJsonInto
     out := digestJsonInto (out ++ ",\"headerDigest\":") rd.headerDigest
     out := out ++ ",\"importedClosures\":[]"
-    out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.imports)
+    out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.isModule env.header.imports)
     out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
     out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf ownE)
     out := arrayJsonInto (out ++ ",\"own\":") ownE pair
@@ -2075,7 +2076,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
       (m, ·) <$> closures.direct[m]?) pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":")
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
-  out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.imports)
+  out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.isModule env.header.imports)
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
