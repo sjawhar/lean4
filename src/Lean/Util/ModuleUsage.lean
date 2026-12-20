@@ -1680,7 +1680,5 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let body := (body ++ ",\"complete\":" ++ toString recordedAll ++ ",\"version\":" ++ toString bodyReadsVersion).push '}'
   writeFileReplacing (path.withExtension "bodyreads") body.toUTF8
   writeFileReplacing path out.toUTF8
-  -- A read another thread recorded after the snapshot (`markUsageSnapshot`) drops the record just written.
-  discard usageOutputsWritten
 
 end Lean.ModuleUsage

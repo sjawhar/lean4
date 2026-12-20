@@ -5,8 +5,8 @@
 # enum and parametric attributes, simp and label sets, the tag and map declaration extensions) keep them for a
 # workspace's registration; any other registration a workspace makes, whose import callback, exporter or key function
 # is its own, gets the strict policy, so its import and its readers record what they read. The cases are the honest
-# routes of the red-team lanes extstate (extstate-01..03), codeexec (codeexec-04, -05) and RedEnvAPI (RedEnvAPI-01,
-# -03); each but the controls kept a stale N on the first sealed-reads round (86e72731f7).
+# routes of the red-team lanes extstate (extstate-01..03), codeexec (codeexec-02, -04, -05) and RedEnvAPI
+# (RedEnvAPI-01, -03); each but the controls kept a stale N on the first sealed-reads round (86e72731f7).
 #
 # Cases (CASES, default all), each with the outcome it requires:
 #   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
@@ -45,12 +45,18 @@
 #   simpunused       KEPT     K declares a simp set (`register_simp_attr`); M tags a lemma with it, and the edit tags
 #                             another; N uses nothing of the set: the set's import keeps its precision
 #   simpused         NO GAP   control: N reads whether the set holds the edit's lemma
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace frozenstate frozenentries frozenctl simpunused simpused}"
+#   postsnapkey      KEPT     codeexec-02: K's declaration-keyed extension has a key of its own, which prints the count
+#                             of M's extension entries through an environment N hands it (`unsafeBaseIO`); N records a
+#                             read of the key (`noteUsageDecl`), so that the key would run only in the usage writer,
+#                             after its snapshot, where nothing it reads is recorded. The registration gets the strict
+#                             policy, without its key: N prints no key output, and the edit (a `@[simp]` theorem in M)
+#                             keeps it
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace frozenstate frozenentries frozenctl simpunused simpused postsnapkey}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused) echo KEPT ;;
+    mapdecl*|simpunused|postsnapkey) echo KEPT ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -60,6 +66,14 @@ required() {
 extract() {
   case "$1" in
     pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
+    # the key's line, or none when N's own line shows N ran
+    postsnapkey)
+      local b v
+      b=$(cat)
+      v=$(printf '%s\n' "$b" | grep -oE 'POSTSNAP entries of T\.M: [0-9]+' | tail -n 1)
+      if [ -n "$v" ]; then echo "$v"
+      elif printf '%s\n' "$b" | grep -q 'noted 7'; then echo 'no key output'
+      fi ;;
     *) token ;;
   esac
 }
@@ -328,6 +342,58 @@ EOF
   fi
 }
 
+# --- codeexec-02: a key of the workspace's own, which the usage writer would run after its snapshot
+K_POSTSNAP='import Lean
+open Lean Elab Command
+
+namespace T
+
+/-- The environment of the module that reads, which its `#eval` sets; `none` in every other module. -/
+initialize envRef : IO.Ref (Option Environment) ← IO.mkRef none
+
+/-- `envRef`'"'"'s value, from pure code. -/
+unsafe def readEnvImpl (_ : Unit) : Option Environment := unsafeBaseIO do envRef.get
+
+@[never_extract, implemented_by readEnvImpl]
+opaque readEnv (u : Unit) : Option Environment
+
+/-- The number of extension entries of module `T.M`, through the recording reader. -/
+def countM (env : Environment) : Nat :=
+  match env.getModuleIdx? `T.M with
+  | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
+  | none => 0
+
+/-- The key of an entry: the name itself. With the reader'"'"'s environment handed over, it prints `countM`. -/
+def postKey (n : Name) : Name :=
+  match readEnv () with
+  | some env => dbgTrace s!"POSTSNAP entries of T.M: {countM env}" fun _ => n
+  | none => n
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true })
+    (entryKey? := some postKey)
+    { name := `T.kExt
+      addEntryFn := Array.push
+      addImportedFn := fun es => es.foldl (· ++ ·) #[] }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+'
+mk_postsnap() {
+  printf '%s' "$K_POSTSNAP" > "$1/T/K.lean"
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  cat > "$1/T/N.lean" <<'EOF'
+import T.K
+import T.M
+open Lean
+#eval show CoreM Unit from do
+  T.envRef.set (some (← getEnv))
+  IO.println s!"noted {noteUsageDecl `T.kExt `T.m1 (7 : Nat)}"
+EOF
+}
+
 mk() {
   pkg "$1"
   case "$2" in
@@ -338,6 +404,7 @@ mk() {
     pureio*|impure*|simpletrace) mk_cb "$1" "$2" ;;
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
+    postsnapkey) mk_postsnap "$1" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
   return 0
@@ -352,6 +419,7 @@ edit() {
     pureio*|impure*|simpletrace) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
+    postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
 
