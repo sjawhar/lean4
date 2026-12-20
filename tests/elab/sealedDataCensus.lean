@@ -62,6 +62,7 @@ opaque plantedOpaque : Nat → Nat
 @[extern "lean_census_planted_native"]
 opaque plantedNative : Lean.SealedData Nat → Nat
 
+-- census:shared:begin (the scan copies this part into each subprocess)
 /--
 The public declarations allowed to call an unsealing declaration (a member of S), each with why it passes no imported
 data past the seal without a record: the record call it makes, or that it reads nothing out of the seal (it builds a
@@ -191,6 +192,25 @@ def check4 (env : Environment) : Array (Name × Name) :=
     else if isNative env n && mentionsSealedType ci.type then acc.push (n, modOf env n)
     else acc
 
+def fmt (xs : Array (Name × Name)) : Array String := xs.map fun (n, m) => s!"{n} ({m})"
+
+/-- The census lines of the environment `env`: one per finding of checks 1, 2 and 4 (and of check 1 without
+`Lean.Util.ModuleUsage` in the list), one per loaded module and one per `import all` edge of a loaded module's header. -/
+def report (env : Environment) : IO Unit := do
+  let s := unsealing env
+  for x in fmt (check1 env s sealedDataModules) do IO.println s!"C1 {x}"
+  for x in fmt (check1 env s (sealedDataModules.filter (· != `Lean.Util.ModuleUsage))) do IO.println s!"C1W {x}"
+  for x in fmt (check2 env s) do IO.println s!"C2 {x}"
+  for x in fmt (check4 env) do IO.println s!"C4 {x}"
+  let mds := env.header.moduleData
+  for i in [0:env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]!
+    IO.println s!"LOADED {m}"
+    let some md := mds[i]? | continue
+    for imp in md.imports do
+      if imp.importAll then IO.println s!"EDGE {m} {imp.module}"
+-- census:shared:end
+
 /-- The roots the toolchain is known to ship; the census fails if one of them is missing from `lib/lean`. -/
 def expectedRoots : Array Name :=
   #[`Init, `Lake, `LakeMain, `Lean, `LeanChecker, `LeanExport, `LeanIR, `Leanc, `Std]
@@ -207,69 +227,73 @@ def shippedModules : IO (Array Name) := do
     mods := mods.push ((comps.dropLast ++ [stem]).foldl Name.mkStr .anonymous)
   return mods
 
-/-- What the scan of the shipped modules found: names as strings, since they outlive the imported environments. -/
-structure Scan where
-  roots : Array String := #[]
-  allScanned : Bool := false
-  check1 : Array String := #[]
-  check1Without : Array String := #[]
-  check2 : Array String := #[]
-  check4 : Array String := #[]
-  /-- Every `import all` edge of a shipped module's header: (importer, imported). -/
-  edges : Array (String × String) := #[]
-
-def fmt (xs : Array (Name × Name)) : Array String := xs.map fun (n, m) => s!"{n} ({m})"
-
 def dedup (xs : Array String) : Array String :=
   (xs.foldl (fun (s : Std.HashSet String) x => s.insert x) {}).toArray.qsort (· < ·)
 
-/-- Imports each root of the toolchain, then each module no root reaches, in an environment of its own, and runs the
-checks there. -/
-unsafe def scanImpl : IO Scan := do
+/-- The lines of `report` for an environment that imports `mods` (with `Lean` and `Std`, for the census code), from a
+`lean` process of its own: an import frees its compacted regions at the end, while process-global lookup caches may
+still point into them, so the scans do not share a process. -/
+def scanIn (lean : String) (dir : System.FilePath) (shared : String) (tag : String) (mods : Array Name) :
+    IO (Array String) := do
+  let imports := (#[`Lean, `Std] ++ mods).foldl (fun (a : Array Name) m => if a.contains m then a else a.push m) #[]
+  let file := dir / s!"Census{tag}.lean"
+  IO.FS.writeFile file <| String.join (imports.toList.map (s!"import {·}\n")) ++
+    "open Lean Elab Command\n" ++ shared ++ "\nrun_cmd do report (← getEnv)\n"
+  let out ← IO.Process.output { cmd := lean, args := #[file.toString] }
+  unless out.exitCode == 0 do
+    throw <| IO.userError s!"census: the scan of {mods} failed (exit {out.exitCode}):\n{out.stdout}\n{out.stderr}"
+  return (out.stdout.splitOn "\n").toArray
+
+/-- What the scan of the shipped modules found. -/
+structure Scan where
+  roots : Array String := #[]
+  allScanned : Bool := false
+  lines : Array String := #[]
+
+def Scan.get (o : Scan) (tag : String) : Array String :=
+  dedup <| o.lines.filterMap fun l => if l.startsWith (tag ++ " ") then some (l.drop (tag.length + 1)) else none
+
+/-- Scans each root of the toolchain, then each module no root reaches, in a `lean` process of its own. -/
+def scan (shared : String) : IO Scan := do
   let mods ← shippedModules
   if mods.isEmpty then throw <| IO.userError "census: no module found in the toolchain's lib/lean"
   let roots := (mods.filter (·.isAtomic)).qsort (toString · < toString ·)
   for r in expectedRoots do
     unless roots.contains r do throw <| IO.userError s!"census: the toolchain's lib/lean has no root {r}"
-  let out ← IO.mkRef ({} : Scan)
-  let loaded ← IO.mkRef ({} : Std.HashSet String)
-  let without := sealedDataModules.filter (· != `Lean.Util.ModuleUsage)
-  let scanOne (m : Name) : IO Unit :=
-    withImportModules #[{ module := m }] {} fun env => do
-      loaded.modify fun l => env.header.moduleNames.foldl (fun l n => l.insert (toString n)) l
-      let s := unsealing env
-      let v1 := fmt (check1 env s sealedDataModules)
-      let v1w := fmt (check1 env s without)
-      let v2 := fmt (check2 env s)
-      let v4 := fmt (check4 env)
-      let mut es := #[]
-      let mds := env.header.moduleData
-      for i in [0:env.header.moduleNames.size] do
-        let some md := mds[i]? | continue
-        for imp in md.imports do
-          if imp.importAll then es := es.push (toString env.header.moduleNames[i]!, toString imp.module)
-      out.modify fun o => { o with check1 := o.check1 ++ v1 }
-      out.modify fun o => { o with check1Without := o.check1Without ++ v1w }
-      out.modify fun o => { o with check2 := o.check2 ++ v2 }
-      out.modify fun o => { o with check4 := o.check4 ++ v4 }
-      out.modify fun o => { o with edges := o.edges ++ es }
-  for r in roots do scanOne r
+  let lean := (← IO.appPath).toString
+  let dir : System.FilePath := "sealedDataCensus.tmp"
+  if ← dir.pathExists then IO.FS.removeDirAll dir
+  IO.FS.createDirAll dir
+  let mut lines := #[]
+  for r in roots do
+    lines := lines ++ (← scanIn lean dir shared (toString r) #[r])
+  let loaded (ls : Array String) : Std.HashSet String :=
+    ls.foldl (fun s l => if l.startsWith "LOADED " then s.insert (l.drop 7) else s) {}
+  let mut seen := loaded lines
+  let mut i := 0
   for m in mods do
-    unless (← loaded.get).contains (toString m) do scanOne m
-  let l ← loaded.get
-  let o ← out.get
-  let edges := (o.edges.foldl (fun (s : Std.HashSet (String × String)) e => s.insert e) {}).toArray
-  return { roots := roots.map toString, allScanned := mods.all (l.contains <| toString ·),
-           check1 := dedup o.check1, check1Without := dedup o.check1Without, check2 := dedup o.check2,
-           check4 := dedup o.check4, edges }
-
-@[implemented_by scanImpl] opaque scan : IO Scan
+    unless seen.contains (toString m) do
+      i := i + 1
+      let ls ← scanIn lean dir shared s!"Unreached{i}" #[m]
+      lines := lines ++ ls
+      seen := loaded lines
+  IO.FS.removeDirAll dir
+  return { roots := roots.map toString, allScanned := mods.all (seen.contains <| toString ·), lines }
 
 run_cmd do
-  let o ← scan
+  let src ← IO.FS.readFile (← getFileName)
+  -- the markers, built so that this code does not contain them
+  let (beginMark, endMark) := ("-- census:" ++ "shared:begin", "-- census:" ++ "shared:end")
+  let parts := src.splitOn beginMark
+  unless parts.length == 2 do throwError "census: {← getFileName} needs one shared part"
+  let some shared := ((parts[1]!).splitOn endMark).head? | throwError "census: the shared part has no end"
+  let o ← scan shared
   IO.println s!"toolchain roots: {o.roots.toList}"
   IO.println s!"every shipped module scanned: {o.allScanned}"
-  IO.println s!"import all edges scanned: {decide (o.edges.size > 0)}"
+  let edges := (o.get "EDGE").filterMap fun l => match l.splitOn " " with
+    | [m, t] => some (m, t)
+    | _ => none
+  IO.println s!"import all edges scanned: {decide (edges.size > 0)}"
   -- the planted failures are in this file, so checks 1, 2 and 4 also run on this file's environment
   let env ← getEnv
   let s := unsealing env
@@ -278,18 +302,18 @@ run_cmd do
   let planted1 := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRaw n
   let planted1n := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedPrivateNative n
   IO.println s!"check 1 (the list is complete): planted plantedRaw reported: {planted1}; planted native \
-    plantedPrivateNative reported: {planted1n}; other modules: {o.check1.toList}"
+    plantedPrivateNative reported: {planted1n}; other modules: {(o.get "C1").toList}"
   IO.println s!"check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: \
-    {o.check1Without.any (·.endsWith "(Lean.Util.ModuleUsage)")}"
+    {(o.get "C1W").any (·.endsWith "(Lean.Util.ModuleUsage)")}"
   let v2 := check2 env s
   IO.println s!"check 2 (public callers are allowed readers): planted plantedPublic reported: \
     {v2.any (·.1 == `plantedPublic)}; planted implemented_by plantedOpaque reported: {v2.any (·.1 == `plantedOpaque)}; \
-    others: {o.check2.toList}"
+    others: {(o.get "C2").toList}"
   let planted3 := (check3 #[("Planted.Forwarder", "Lean.Environment")] sealedDataModules).size == 1
   IO.println s!"check 3 (the list is closed under import all): planted Planted.Forwarder reported: {planted3}; \
-    others: {(dedup (check3 o.edges sealedDataModules)).toList}"
+    others: {(dedup (check3 edges sealedDataModules)).toList}"
   let without3 := sealedDataModules.filter (· != `Lean.Attributes)
   IO.println s!"check 3 without Lean.Attributes in the list: reports Lean.Attributes: \
-    {(check3 o.edges without3).any (·.startsWith "Lean.Attributes ")}"
+    {(check3 edges without3).any (·.startsWith "Lean.Attributes ")}"
   IO.println s!"check 4 (public natives over sealed types are allowed): planted plantedNative reported: \
-    {(check4 env).any (·.1 == `plantedNative)}; others: {o.check4.toList}"
+    {(check4 env).any (·.1 == `plantedNative)}; others: {(o.get "C4").toList}"
