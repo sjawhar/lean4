@@ -103,6 +103,56 @@ public structure ClosureModule where
 /-- A refusal of one of the caller's own checks, with its site and reason. -/
 public abbrev Refusal := RefusalSite × String
 
+/-- The fingerprint of a file that a compile read, as its read record and the caller give it, parsed once at the record's
+boundary (`Fingerprint.ofString`): the file absent, a file's content hash, a directory's hash of its entries' names, or
+another kind of file, which no fingerprint describes and which therefore never matches. -/
+public inductive Fingerprint where
+  | absent
+  | file (hash : String)
+  | dir (hash : String)
+  | other
+  deriving Inhabited, BEq, Repr
+
+/-- A fingerprint from its text in a read record: `absent`, `file:HASH`, `dir:HASH` or `other`. Any other text is
+`other`, which never matches. -/
+public def Fingerprint.ofString (s : String) : Fingerprint :=
+  if s == "absent" then .absent
+  else if let some h := s.dropPrefix? "file:" then .file h.toString
+  else if let some h := s.dropPrefix? "dir:" then .dir h.toString
+  else .other
+
+/-- One read of the last compile's read record (`<module>.reads.json`): the path as the record names it, its
+fingerprint when the compile ended, and the caller's current fingerprint of it, if the caller can give one. -/
+public structure RecordedRead where
+  path : String
+  recorded : Fingerprint
+  current? : Option Fingerprint
+  deriving Inhabited, Repr
+
+/--
+Why the read record (`reads?`) does not show that every file the last compile read outside its handed inputs, and every
+handed import artifact it read through the file layer, is as the compile read it, or `none` if it shows that. `reads?`
+is `none` when the module has no read record, the record cannot be read, or its version is unknown: that compiles, as
+nothing then shows which files the compile read. A known record with no read keeps. A read compiles when the caller
+cannot fingerprint its path now, when either fingerprint is `other`, or when the fingerprints differ; a path that was
+absent and is still absent keeps.
+-/
+public def readsRefusal? (reads? : Option (Array RecordedRead)) : Option Refusal := Id.run do
+  let some reads := reads?
+    | return some ({rule := "read-record", artifact? := ".reads.json"},
+        "it has no read record of a known version, so nothing shows which files its compile read")
+  for r in reads do
+    let site : RefusalSite := {rule := "read-changed", artifact? := r.path}
+    let some now := r.current?
+      | return some ({site with rule := "read-unfingerprinted"},
+          s!"its compile read {r.path}, whose current state the caller cannot give")
+    if r.recorded == .other || now == .other then
+      return some (site, s!"its compile read {r.path}, a kind of file that no fingerprint describes")
+    if now == r.recorded then continue
+    if now == .absent then return some (site, s!"{r.path}, which its compile read, is absent now")
+    return some (site, s!"{r.path}, which its compile read, changed")
+  return none
+
 /-- The facts a verdict reads. The caller gathers them, from files or from memory; `decide` reads nothing else. -/
 public structure Facts (m : Type → Type) where
   /-- The decided module. -/
