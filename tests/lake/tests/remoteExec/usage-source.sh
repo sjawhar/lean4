@@ -26,7 +26,8 @@ LEAN
 # restores B's first source during its own elaboration, before Lake checks it. A's one-shot rewrite of B's source is
 # done from outside A's compile, which the runtime holds at a probe under the toolchain (keyed) while a watcher of this
 # script rewrites B, if `armed` exists, and releases it (LINUX-2693: a compile that wrote into the tree would have no
-# key). The hold reaches `lean` locally and on the service as a variable that `LAKE_LEAN_ENV` declares.
+# key). Lake passes `LAKE_TEST_HOLD_AFTER` to `lean`, locally and in a service request, as `LEAN_TEST_HOLD_AFTER`, which
+# every Lean process's runtime, Lake's own included, takes out of its environment at startup.
 make_import_race() {
   local tree=$1 cp_cmd restore_args
   make_source_race "$tree"
@@ -42,7 +43,7 @@ LEAN
 #eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-race").pathExists
 LEAN
   touch "$tree/armed"
-  export LAKE_LEAN_ENV=LEAN_TEST_HOLD_AFTER LEAN_TEST_HOLD_AFTER="lake-test-hold-race=$tree/race-gate"
+  export LAKE_TEST_HOLD_AFTER="lake-test-hold-race=$tree/race-gate"
   ( for _ in $(seq 1 3000); do
       if [ -e "$tree/race-gate.waiting" ]; then
         if [ -e "$tree/armed" ]; then rm -f "$tree/armed"; cp "$tree/B.rewritten" "$tree/T/B.lean"; fi

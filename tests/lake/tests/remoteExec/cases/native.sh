@@ -458,7 +458,7 @@ sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 
       .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
     test_cmd cmp "$f" "$fresh/$f"
   done
-  rm -f "$down" "$log"
+  rm -f "$down" "$gate" "$gate.waiting"
 )
 
 # N16: the shared library of `ext/`'s library Ext0, whose package has an `extern_lib`, is an action of the service

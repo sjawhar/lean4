@@ -3645,7 +3645,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     ("argv", (toJson argv : Json)),
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
-      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v))),
+      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
+      -- The test hook that holds a compile (`Module.buildLean`), as for a local compile
+      ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toList.map fun v => ("LEAN_TEST_HOLD_AFTER", toJson v))),
     ("workingDirectory", ""),
     ("inputDirs", Json.arr #[]),
     ("outputs", (toJson outs : Json)),

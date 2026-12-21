@@ -1232,13 +1232,17 @@ EOF
 rd_dotted_backtrack_s1() { rd_add_g; }
 rd_dotted_backtrack_c_check() { rd_kept; }
 
-# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups.
+# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups. The compile writes the
+# snapshot at a fixed name in the package's directory, a write that its key does not determine, so the module gets no
+# key and compiles again with the fresh value (LINUX-2693, layer 1): the build must name the snapshot as the reason.
 rd_dotted_snapshot_s0() {
   rd_dotted_backtrack_s0
   printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml
 }
 rd_dotted_snapshot_s1() { rd_add_g; }
-rd_dotted_snapshot_c_check() { test -s B.snap && rd_kept; }
+rd_dotted_snapshot_c_check() {
+  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B.snap' (" "$(rd_log 1)"
+}
 
 rd_pattern_backtrack_s0() {
   rd_package; rd_absent_a
