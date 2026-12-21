@@ -715,7 +715,9 @@ private def elabCommandUsing (s : State) (stx : Syntax) : List (KeyedDeclsAttrib
         -- supported commands)
         withoutCommandIncrementality (!(← isIncrementalElab elabFn.declName)) do
         withInfoTreeContext (mkInfoTree := mkInfoTree elabFn.declName stx) do
-         elabFn.value stx)
+         -- marks the construct for the usage records of the whole reads it makes (`noteConstructEnter`, LINUX-4034);
+         -- the next top-level command drops its frame
+         elabFn.value (noteConstructEnter (constructKind stx) stx stx))
       (fun _ => do set s; elabCommandUsing s stx elabFns)
 
 /-- Elaborate `x` with `stx` on the macro stack -/
@@ -904,7 +906,8 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit := 
 `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
 macro expansion etc.
 -/
-def elabCommandTopLevel (stx : Syntax) : CommandElabM Unit := withRef stx do profileitM Exception "elaboration" (← getOptions) do
+-- a top-level command starts with no construct frames (`noteConstructReset`, LINUX-4034)
+def elabCommandTopLevel (stx : Syntax) : CommandElabM Unit := withRef (noteConstructReset stx) do profileitM Exception "elaboration" (← getOptions) do
   withReader ({ · with suppressElabErrors :=
     stx.hasMissing && !showPartialSyntaxErrors.get (← getOptions) }) do
   -- initialize quotation context using hash of input string
