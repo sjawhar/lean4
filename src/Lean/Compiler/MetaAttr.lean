@@ -16,7 +16,9 @@ namespace Lean
 private builtin_initialize metaExt : TagDeclarationExtension ←
   -- set by `addPreDefinitions`; if we ever make `def` elaboration async, it should be moved to
   -- remain on the main environment branch
-  mkTagDeclarationExtension (asyncMode := .async .mainEnv)
+  -- Exporting private tags: an importer runs the `initialize` declarations of an imported module,
+  -- which are private, according to their `meta` tag (`runInitAttrForMod` via `getIRPhases`)
+  mkTagDeclarationExtensionExportingPrivate (asyncMode := .async .mainEnv)
 
 /-- Marks in the environment extension that the given declaration has been declared by the user as `meta`. -/
 def markMeta (env : Environment) (declName : Name) : Environment :=

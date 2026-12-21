@@ -92,19 +92,44 @@ end SimplePersistentEnvExtension
     Declarations must only be tagged in the module where they were declared. -/
 @[expose] def TagDeclarationExtension := SimplePersistentEnvExtension Name NameSet
 
-def mkTagDeclarationExtension (name : Name := by exact decl_name%)
-  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
-  (logWrites : Bool := false) : IO TagDeclarationExtension :=
+private def mkTagDeclarationExtensionCore (name : Name) (asyncMode : EnvExtension.AsyncMode)
+    (logWrites : Bool) (exportPrivate : Bool) : IO TagDeclarationExtension :=
   registerSimplePersistentEnvExtension {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
     addEntryFn    := fun s n => s.insert n,
     toArrayFn     := fun es => es.toArray.qsort Name.quickLt
+    exportEntriesFnEx? := if exportPrivate then none else some fun env _ entries =>
+      let all := entries.toArray.qsort Name.quickLt
+      let exported := all.filter ((env.setExporting true).contains (skipRealize := false))
+      { exported, server := all, «private» := all }
     asyncMode
     replay?       := some <|
       SimplePersistentEnvExtension.replayOfFilter (!·.contains ·) (·.insert ·)
   }
+
+/--
+The tags of declarations that the exported environment does not contain, such as the private
+auxiliary declarations of a module's proofs, are written only at the server and private levels, so
+that they do not change the module's public `.olean`. The server level keeps them, as it keeps the
+declaration ranges of private declarations. A tag that importers read for declarations they cannot
+see uses `mkTagDeclarationExtensionExportingPrivate` instead.
+-/
+def mkTagDeclarationExtension (name : Name := by exact decl_name%)
+  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
+  (logWrites : Bool := false) : IO TagDeclarationExtension :=
+  mkTagDeclarationExtensionCore name asyncMode logWrites (exportPrivate := false)
+
+/--
+Like `mkTagDeclarationExtension`, but writes every tag at every `.olean` level, also the tags of
+declarations that the exported environment does not contain: for a tag that importers read for such
+declarations.
+-/
+def mkTagDeclarationExtensionExportingPrivate (name : Name := by exact decl_name%)
+  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
+  (logWrites : Bool := false) : IO TagDeclarationExtension :=
+  mkTagDeclarationExtensionCore name asyncMode logWrites (exportPrivate := true)
 
 namespace TagDeclarationExtension
 
