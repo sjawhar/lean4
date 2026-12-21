@@ -13,6 +13,11 @@ The reader of a usage-cutoff pack (`Lake.UsagePack.readSidecar`), on the files t
 It also writes packs of its own: one that holds its parts, and one that names its `.usage` and `.resolved` by the
 build service's digests (`PartData.remote`), each read back part by part (the second as `remote` with the digest it
 was written with); and the second with its header turned into format 1, which reads as `invalid` for every part.
+
+It also checks the line by which a usage-index entry names a compact record the build service holds
+(`compactFileBytes`, `compactRef?`): the line reads back as its digest, and nothing else reads as a digest (a record's
+own bytes, an empty file, the line without its newline or with one byte more, another version, upper-case hex, a size
+with a leading zero).
 -/
 open Lake Lake.UsagePack System
 
@@ -54,6 +59,17 @@ def tooLarge : String := s!"invalid: it is larger than the {maxWhole} bytes that
   for ext in ["usekey", "usage", "resolved"] do
     let r ← readSidecar (dir / s!"old.{ext}")
     check (kind r == "invalid: not a pack of this format") s!"old.{ext}: {kind r}"
+  -- a usage-index entry's ref to a compact record the build service holds reads back as exactly its digest
+  let line := compactFileBytes (.remote u)
+  check (String.fromUTF8! line == s!"lake-compact-ref 1 {u.hash}/1234\n") "compact ref line"
+  check (compactRef? line == some u) "compact ref round trip"
+  let notRefs : List (String × ByteArray) := [
+    ("held record", compactFileBytes (.held key)), ("empty", .empty), ("no newline", line.extract 0 (line.size - 1)),
+    ("one byte more", line.push 10), ("version 2", s!"lake-compact-ref 2 {u}\n".toUTF8),
+    ("upper-case hex", s!"lake-compact-ref 1 {u.hash.toUpper}/1234\n".toUTF8),
+    ("leading zero", s!"lake-compact-ref 1 {u.hash}/01234\n".toUTF8)]
+  for (what, bytes) in notRefs do
+    check (compactRef? bytes).isNone s!"compactRef? of {what}"
   -- larger than the bound: invalid for every record
   for ext in ["usekey", "usage", "resolved"] do
     let r ← readSidecar (dir / s!"big.{ext}")
