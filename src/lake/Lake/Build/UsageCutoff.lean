@@ -1992,8 +1992,12 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
   -- No key if the compile read an untrusted closure module (kept, or without a key binding its fields to its
   -- `.olean`): `untrustedBefore?` is that check as the compile started, rechecked here, since another workspace can
   -- give a kept dependency an ordinary key while this module compiles.
-  if untrustedBefore?.isSome then return none
-  if (← untrustedClosureModule? hashes importArts).isSome then return none
+  if let some m := untrustedBefore? then
+    logVerbose s!"{mod.name}: no usage key: its closure module {m} was untrusted when its compile started"
+    return none
+  if let some m ← untrustedClosureModule? hashes importArts then
+    logVerbose s!"{mod.name}: no usage key: its closure module {m} is untrusted"
+    return none
   let some closure ← closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | return none
   let mut extra := #[]
