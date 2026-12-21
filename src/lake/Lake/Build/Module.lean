@@ -3081,6 +3081,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     timedStep mod.name "fin.acceptUsekey" <|
     mod.acceptUsekey presetup inputs.importArts (some part) none inputs.untrusted?
       (inputHash? := some depTrace.hash) (keep := indexed) (roots? := inputs.roots?)
+      (recorded? := some fun ext => (record.outputs.get? ext).map (·.digest.hash))
   removeFileIfExists mod.usekeyPartFile
   timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)

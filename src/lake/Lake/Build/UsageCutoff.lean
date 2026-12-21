@@ -2501,6 +2501,9 @@ structure UsekeyPart where
   usage : ModuleUsage.Digest
   /-- `Lean.ModuleUsage.fileDigest` of the `.olean` the compile wrote. -/
   olean : ModuleUsage.Digest
+  /-- `Lean.ModuleUsage.Digest.ofBytes` of the `.olean` the compile wrote: the first 128 bits of its SHA-256, which a
+  service record's digest of the `.olean` begins with. -/
+  oleanSha : ModuleUsage.Digest
   /-- `modsysHash` of the compile's import closure, of the files it read. -/
   modsys : ModuleUsage.Digest
   /-- Each direct import's `closure` as the compile computed it (`UsageSidecar.importedClosures`). -/
@@ -2543,6 +2546,7 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
   return {
     usage := ← j.getObjValAs? ModuleUsage.Digest "usage"
     olean := ← j.getObjValAs? ModuleUsage.Digest "olean"
+    oleanSha := ← j.getObjValAs? ModuleUsage.Digest "oleanSha"
     modsys := ← j.getObjValAs? ModuleUsage.Digest "modsys"
     importedClosures, extra
     refused? := ← j.getObjValAs? (Option String) "refused"
@@ -2590,11 +2594,15 @@ With `keep`, it keeps what the usage index reads of the compile, the key's hash 
 (`KeptKey`), so that the index does not read them again (`Module.indexUsage`). The key requires matching source stamps
 from before the source was hashed and after the compile (`sourceKeyMetadata?`), even if the old bytes were restored.
 With `roots?` (`memoRoots?`), the check for an untrusted closure module may come from the build's memo
-(`untrustedClosureModule?`). Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
+(`untrustedClosureModule?`). With `recorded?`, the digest a service run's record names for each output, by its
+extension, the record must name the `.usage` and the `.olean` the compile wrote (the part's `usage` and `oleanSha`,
+which its SHA-256 digests begin with), or there is no key. Counted in `BuildContext.usageCutoffInFlight` while it runs
+(`countedInFlight`).
 -/
 public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (part? : Option ByteArray) (modsysBefore? : Option ModuleUsage.Digest) (untrustedBefore? : Option Name)
-    (inputHash? : Option Hash := none) (keep := false) (roots? : Option (Array Module) := none) :
+    (inputHash? : Option Hash := none) (keep := false) (roots? : Option (Array Module) := none)
+    (recorded? : Option (String → Option String) := none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2611,6 +2619,11 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     return ← refuseUsekey mod <|
       if why == "uncovered" then "a workspace module of its closure had no digests when it compiled"
       else s!"its compile refused a key: {why}"
+  -- A service run's record must name the outputs the compile wrote: their SHA-256 begins with the part's digests
+  if let some recorded := recorded? then
+    let names (ext : String) (d : ModuleUsage.Digest) := (recorded ext).any (·.startsWith d.hex)
+    unless names "usage" part.usage && names "olean" part.oleanSha do
+      return ← refuseUsekey mod "the run's record names other outputs than its compile wrote"
   if let some before := modsysBefore? then
     unless part.modsys == before do
       return ← refuseUsekey mod "a module-system file of its closure changed while it compiled"
