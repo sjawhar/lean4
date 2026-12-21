@@ -57,6 +57,15 @@ printf 'import T.Mid\ntheorem top : mid = mid := rfl\n' > T/Top.lean
 printf 'def ub : Nat := 3\n' > T/UmbBase.lean
 printf 'import T.UmbBase\ndef um : Nat := ub\n' > T/UmbMid.lean
 printf 'import T.UmbMid\nimport T.UmbBase\ntheorem umb : True := trivial\n' > T/Umb.lean
+# Dotted module names, as ImportCone's fixture has (`UsageImportsFixture.«Notation.only»`): a notation-only module at
+# the root namespace, whose compile reads namespacesExt at the root namespace, and an instance-only one. Revision 8's
+# analyze refused the root namespace in the read set (ImportCone's replay, Job lc-import-r8-inputs-rvznw, log
+# gs://theorem-build-io/out/linux/lean-build-job/lc-import-r8-inputs-rvznw/build.log)
+printf 'notation "⟪⟪" n "⟫⟫" => n + 3\n' > T/Notation.only.lean
+printf 'import T.«Notation.only»\nimport T.Y\ntheorem useDotNota : ⟪⟪(1 : Nat)⟫⟫ = 4 := rfl\n' > T/UseDotNota.lean
+printf 'import T.Cls\ninstance : Coe Bool Wrap := ⟨fun b => Wrap.mk b.toNat⟩\n' > T/Inst.only.lean
+printf 'import T.Cls\nimport T.«Inst.only»\nimport T.Y\ntheorem useDotInst : ((true : Bool) : Wrap).n = 1 := rfl\n' \
+  > T/UseDotInst.lean
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -201,6 +210,22 @@ cp rs4.json rs4-root.json
 test_cmd $FIX rootscope rs4-root.json T.UmbMid
 test_status 1 usage-imports analyze --manifest umb.json --readsets rs4-root.json --out umb-root-report.json
 test_cmd cmp umb-report.json umb-root-report.json
+# The dotted modules: the root namespace is read in the namespace position of a scope, and the analysis goes on
+DOT="T.Cls T.Y T.«Notation.only» T.UseDotNota T.«Inst.only» T.UseDotInst"
+test_cmd $FIX chunk chunk5.json $DOT
+test_status 0 usage-imports project --manifest chunk5.json --out rs5.json
+test_cmd $FIX manifest dot.json "$(echo $DOT | tr ' ' ,)" $DOT
+test_status 1 usage-imports analyze --manifest dot.json --readsets rs5.json --out dot-report.json
+test_cmd $FIX expect dot-report.json findings 6 'T.Cls' 'T.Y' 'T.«Notation.only»' \
+  'T.UseDotNota remove=T.Y keep=T.«Notation.only»/T.«Notation.only»/read' \
+  'T.«Inst.only» keep=T.Cls/T.Cls/read' \
+  'T.UseDotInst remove=T.Cls,T.Y keep=T.«Inst.only»/T.«Inst.only»/read'
+test_cmd $FIX hasroot rs5.json $DOT
+# The root namespace is a name only in that position: in a module position it is bad evidence
+cp rs5.json rs5-rootread.json
+test_cmd $FIX rootread rs5-rootread.json T.UseDotNota
+test_status 2 usage-imports analyze --manifest dot.json --readsets rs5-rootread.json --out dot-rootread-report.json
+test_cmd $FIX errors dot-rootread-report.json T.UseDotNota 'root namespace'
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \

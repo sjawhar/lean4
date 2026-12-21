@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 5).
+"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 9).
+
+Module names are written as Lean writes them: dotted, with `«»` around a component that holds a dot.
 
   fixture.py chunk OUT MODULE...
-      The chunk manifest of MODULE... (dotted names of the test, whose components are plain), from the records Lake
+      The chunk manifest of MODULE... (names of the test, as Lean writes them), from the records Lake
       packed in .lake/build/lib/lean (`X.usepack`): each module's `.usage` and `.resolved` sidecar paths, the path of a
       `DIGESTS` file written for it under digests/ (machcsl-riscv's form: `usage` and `resolved` entries
       `<sha256>:<size>`), and the `.usage`'s `moduleDigest`.
@@ -36,6 +38,11 @@
       means empty (the row's status then follows from remove and add) and WHY `*` accepts any. Lists compare as sets.
   fixture.py errors REPORT MODULE TEXT
       Checks that the read sets or the report at REPORT have an error row of MODULE whose reason contains TEXT.
+  fixture.py rootread RS MODULE
+      Adds the root namespace `[]` to MODULE's `reads` in the read-sets file RS: a module position, which no reader
+      may take as a name.
+  fixture.py hasroot RS MODULE
+      Checks that MODULE's read set in the read-sets file RS reads a scope of the root namespace.
 """
 import hashlib
 import json
@@ -48,8 +55,23 @@ INIT = [{'module': ['Init'], 'all': False, 'public': True, 'meta': False},
         {'module': ['Init'], 'all': False, 'public': True, 'meta': True}]
 
 
-def comps(dotted):
-    return dotted.split('.')
+def comps(name):
+    """The components of a module name in Lean's string form: dotted, a component that holds a dot in `«»`."""
+    out, i = [], 0
+    while i < len(name):
+        if name[i] == '«':
+            j = name.index('»', i)
+            out.append(name[i + 1:j])
+            i = j + 1
+        else:
+            j = name.find('.', i)
+            j = len(name) if j < 0 else j
+            out.append(name[i:j])
+            i = j
+        if i < len(name):
+            assert name[i] == '.', name
+            i += 1
+    return out
 
 
 def part(pack_path, tag):
@@ -131,7 +153,7 @@ def is_name(v):
 
 def dotted(v):
     assert is_name(v), f'not a component array: {v!r}'
-    return '.'.join(str(c) for c in v)
+    return '.'.join(f'«{c}»' if isinstance(c, str) and '.' in c else str(c) for c in v)
 
 
 def expect(argv):
@@ -237,6 +259,20 @@ def main(argv):
             mods.append({'name': comps(m), 'kind': 'module', 'isModule': is_module, 'analyze': m in analyzed,
                          'imports': imports})
         write(argv[1], {'version': 1, 'modules': mods})
+    elif cmd == 'rootread':
+        d = json.load(open(argv[1]))
+        d['names'].append([])
+        for m in d['modules']:
+            if m['name'] == comps(argv[2]):
+                m['reads'].append(len(d['names']) - 1)
+        json.dump(d, open(argv[1], 'w'))
+    elif cmd == 'hasroot':
+        d = json.load(open(argv[1]))
+        hits = [(m['name'], d['names'][e]) for m in d['modules'] if dotted(m['name']) in argv[2:]
+                for e, ns in m['scopes'] if d['names'][ns] == []]
+        assert hits, f'none of {argv[2:]} reads a scope of the root namespace'
+        for n, e in hits:
+            print(f'ok {dotted(n)} reads the root scope of {dotted(e)}')
     elif cmd == 'rootscope':
         d = json.load(open(argv[1]))
         d['names'].append([])
