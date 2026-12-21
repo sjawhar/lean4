@@ -205,6 +205,17 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
+/-- Records each instance in `cs` from position `i` as returned by a retrieval on the tree `tree`
+(`noteTreeReturned`), for the usage writer's self-check. Called once per lookup; it allocates nothing. -/
+@[noinline] private partial def noteInstancesReturned (tree : UInt64) (i : Nat) (cs : Array InstanceEntry) :
+    Array InstanceEntry :=
+  if h : i < cs.size then
+    let cs' := match cs[i].globalName? with
+      | some n => noteTreeReturned tree n cs
+      | none => cs
+    noteInstancesReturned tree (i + 1) cs'
+  else cs
+
 /-- The head constant of the root key the instance index gives `type`, when it is not the class `className` itself. The
 index keys a lookup (`getUnify`), and files each instance, under `DiscrTree.reduceDT`'s root reduction, which stops before
 an unfolding into a `let` or a beta redex: a reducible alias of a class with such a body
@@ -216,9 +227,11 @@ private def indexKeyClass? (type : Expr) (className : Name) : MetaM (Option Name
   | .const c _ => return if c == className then none else some c
   | _ => return none
 
-/-- Return globals and locals instances that may unify with `type`. The usage record reads the instances of the class,
-and of the alias the instance index keys `type` under when that differs (`indexKeyClass?`): the alias's instances are
-filed under it. -/
+/-- Return globals and locals instances that may unify with `type`. The instance table is read by key
+(`noteTreeKeyed`, LINUX-4034): the unification query `getUnifyIn` records, with metavariables (the outParams
+`synthInstance` replaced) as wildcards, stands for the read; the instances of the class, and of the alias the index keys
+`type` under when that differs (`indexKeyClass?`), are recorded too (`noteUsageInstance`), the whole form a decision falls
+back to when the instance key is off. -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -229,11 +242,12 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let keyClass? ← indexKeyClass? type className
-      let env := noteUsageInstance className (← getEnv)
+      let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
       let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
-      let result ← globalInstances.getUnify type
+      let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+      let result := noteInstancesReturned tree 0 (← globalInstances.getUnifyIn type tree)
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority

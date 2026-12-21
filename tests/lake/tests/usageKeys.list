@@ -46,3 +46,12 @@ grind usageCutoffTreeKeys tk_grind_other pair
 grind usageCutoffTreeKeys tk_grind_struct pair
 grind usageCutoffTreeKeys tk_off_grind off
 grind usageCutoffTreeKeys tk_grind_listed whole
+inst usageCutoffTreeKeys tk_inst_hit control
+inst usageCutoffTreeKeys tk_inst_star control
+inst usageCutoffTreeKeys tk_inst_prio control
+inst usageCutoffTreeKeys tk_inst_cache control
+inst usageCutoffTreeKeys tk_inst_fvar control
+inst usageCutoffTreeKeys tk_inst_outparam control
+inst usageCutoffTreeKeys tk_inst_default whole
+inst usageCutoffTreeKeys tk_inst_other pair
+inst usageCutoffTreeKeys tk_off_inst off
