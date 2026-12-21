@@ -852,6 +852,63 @@ cancelled job's run.
   try x finally inFlight.modify (· - 1)
 
 /--
+The file that `LAKE_STEP_TIMES` names, opened for appending when the process starts; `none` when the variable is not
+set or the file cannot be opened. `timedStep` appends a line to it for each step of a module's job that it times, for
+measurements of what each step costs (the usage cutoff's steps among them).
+-/
+builtin_initialize stepTimesHandle : Option IO.FS.Handle ← do
+  let some path := (← IO.getEnv "LAKE_STEP_TIMES").filter (!·.isEmpty) | return none
+  try return some (← IO.FS.Handle.mk path .append) catch _ => return none
+
+builtin_initialize stepTimesLock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- Whether `LAKE_STEP_TIMES` is on (`stepTimesHandle`). -/
+public def stepTimesOn : Bool := stepTimesHandle.isSome
+
+/-- The clock `timedStep` reads (`IO.monoNanosNow`) with `LAKE_STEP_TIMES` set, else `0` without reading it: the start
+of a step that `noteStepSince` times. -/
+public def stepClock : BaseIO Nat := if stepTimesHandle.isSome then IO.monoNanosNow else pure 0
+
+/-- Appends `line` to the `LAKE_STEP_TIMES` file, if there is one, as one write under `stepTimesLock`. -/
+def writeStepLine (line : String) : BaseIO Unit := do
+  let some h := stepTimesHandle | return
+  discard <| (stepTimesLock.atomically (m := IO) do h.putStr line; h.flush).toBaseIO
+
+/--
+Runs `x`, the step `step` of module `mod`'s job. With `LAKE_STEP_TIMES` set (`stepTimesHandle`), appends the line
+`MODULE STEP START_NS WALL_NS CPU_NS`: when the step started (`IO.monoNanosNow`), how long it took, and the CPU time of
+the thread that ran it (`IO.threadCpuNanosNow`), which leaves out the tasks it waited for. A step that throws writes no
+line.
+-/
+public def timedStep (mod : Name) (step : String) (x : JobM α) : JobM α := do
+  unless stepTimesHandle.isSome do return ← x
+  let w0 ← IO.monoNanosNow
+  let c0 ← IO.threadCpuNanosNow
+  let a ← x
+  let w1 ← IO.monoNanosNow
+  let c1 ← IO.threadCpuNanosNow
+  writeStepLine s!"{mod} {step} {w0} {w1 - w0} {c1 - c0}\n"
+  return a
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `MODULE STEP = N` (`timedStep`): a count that goes with module `mod`'s
+steps, such as the size of its closure. `n` is computed only then. -/
+public def noteStepCount (mod : Name) (step : String) (n : Unit → Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"{mod} {step} = {n ()}\n"
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `timedStep` writes for the step `step` of module `mod`'s job that
+started at `start` (`stepClock`) and ends now, with no CPU time: for a step that is not one action, such as a loop. -/
+public def noteStepSince (mod : Name) (step : String) (start : Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"{mod} {step} {start} {(← IO.monoNanosNow) - start} 0\n"
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `- STEP START_NS WALL_NS 0 COUNT...` (`timedStep`) of a step of no one
+module's job that started at `start` (`stepClock`) and ends now, with counts of what it did. -/
+public def noteStepCounts (step : String) (start : Nat) (counts : List Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"- {step} {start} {(← IO.monoNanosNow) - start} 0 {" ".intercalate (counts.map toString)}\n"
+
+/--
 How many tasks one usage-cutoff check, key write or closure read before a compile may spawn for its reads:
 `LAKE_USAGE_CUTOFF_READ_TASKS` if set (`Lake.Env.usageCutoffReadTasks?`), else twice the hardware threads shared by
 those that run now (`BuildContext.usageCutoffInFlight`). At least 1, so that a slice is never empty and the count of
@@ -1033,6 +1090,7 @@ published for later decisions (`publishFacts`).
 -/
 public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
     JobM ModuleUsage.Digest := do
+  let start ← stepClock
   let artsTaken ← bindArts hashes importArts
   let bound ← hashes.arts.get
   let mut e : ModuleUsage.Enc := {}
@@ -1060,6 +1118,11 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
     let some stamps := stamps.mapM id | continue
     arts := arts.push ((m, paths.size), ({ paths, stamps, digests, observed := ← ModuleUsage.ObservedAt.new } : ArtsFact))
   publishFacts { artsTaken, artsRead := read.size, arts }
+  if stepTimesOn then
+    let mut modsysCount := 0
+    for (_, a) in importArts do
+      if a.oleanServer?.isSome then modsysCount := modsysCount + 1
+    noteStepCounts "modsysHash" start [importArts.size, modsysCount, artsTaken, read.size]
   return e.finish
 
 /--
@@ -1269,6 +1332,7 @@ shows the view exists.
 -/
 def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (mods : Array Name)
     (kept := false) : JobM Unit := do
+  let start ← stepClock
   let reads := hashes.reads kept
   let known ← reads.get
   let mods := mods.filter (!known.contains ·)
@@ -1299,6 +1363,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     reads.modify fun all => fast.foldl (fun a (m, r) => a.insert m r) all
   if slow.isEmpty then
     publishFacts { frozen, taken }
+    if stepTimesOn then noteStepCounts "readImports" start [mods.size, taken, fast.size, 0, 0]
     return
   let runs ← parallelRuns slow fun m => do
     let (read, stamp?, fresh) ← match sidecars[m]? with
@@ -1330,6 +1395,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     let sidecar := olean.withExtension (if modsys then "usage" else "usekey")
     imports := imports.push (m, ← ImportFact.make olean modsys sidecar stamp read? olean?)
   publishFacts { imports, frozen, taken, read }
+  if stepTimesOn then noteStepCounts "readImports" start [mods.size, taken, fast.size, slow.size, read]
 
 /--
 `readImportUsage?` of `m`, read once per decision, and once with `kept` (`readImports`): a decision binds `m` once,
@@ -1551,12 +1617,14 @@ only when they still hold, because another workspace can change a shared depende
 `decision?`, the module's decision before the compile (`Module.skipOrBuild`), the `modsysHash` is taken from the
 files it read, which were read earlier, so the comparison is stricter. The untrusted module is read now: a dependency
 can be kept between the decision and the compile. Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
+(`countedInFlight`). `who`, the module whose compile it is, names the steps it times (`timedStep`).
 -/
-public def usekeyBefore (importArts : NameMap ImportArtifacts) (decision? : Option ContentHashes := none) :
+public def usekeyBefore (importArts : NameMap ImportArtifacts) (decision? : Option ContentHashes := none)
+    (who : Name := .anonymous) :
     JobM (ModuleUsage.Digest × Option Name) := countedInFlight do
   let hashes ← ContentHashes.new
-  return (← modsysHash (decision?.getD hashes) importArts, ← untrustedClosureModule? hashes importArts)
+  let modsys ← timedStep who "ub.modsys" <| modsysHash (decision?.getD hashes) importArts
+  return (modsys, ← timedStep who "ub.untrusted" <| untrustedClosureModule? hashes importArts)
 
 /--
 Whether every edge of the closure is current: for every module `x` of the closure that is not a module-system file
@@ -1982,17 +2050,18 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
   let read := match usageBytes? with
     | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
     | none => readOwnUsage mod.usageFile
-  let some (usage, usageDigest) ← read | return none
+  let some (usage, usageDigest) ← timedStep mod.name "wk.parse" read | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new
-  let modsys ← modsysHash hashes importArts
+  let modsys ← timedStep mod.name "wk.modsys" <| modsysHash hashes importArts
   unless modsys == modsysBefore do return none
   -- No key if the compile read an untrusted closure module (kept, or without a key binding its fields to its
   -- `.olean`): `untrustedBefore?` is that check as the compile started, rechecked here, since another workspace can
   -- give a kept dependency an ordinary key while this module compiles.
   if untrustedBefore?.isSome then return none
-  if (← untrustedClosureModule? hashes importArts).isSome then return none
-  let some closure ← closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
+  if (← timedStep mod.name "wk.untrusted" <| untrustedClosureModule? hashes importArts).isSome then return none
+  let some closure ← timedStep mod.name "wk.closure" <|
+      closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | return none
   let mut extra := #[]
   for m in usage.extra do
