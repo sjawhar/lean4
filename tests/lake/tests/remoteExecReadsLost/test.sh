@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Theorem Labs. All rights reserved.
+# Released under Apache 2.0 license as described in the file LICENSE.
+
+# A compile on the build service whose read record is lost fails closed (LINUX-2693, layer 1, item 2). When the result
+# has no `reads.json` (a bridge that drops `--reads`: FAKE_READS_TARGET=T.B:missing) or one that Lake cannot read (of
+# version 99: T.B:v99), T.B's record is not known, so nothing keeps T.B across a changed input. With the usage cutoff on,
+# an unused edit of its import T.A, which the cutoff alone keeps T.B across, sends T.B to the service again; its outputs
+# get no Lake cache entry, so a fresh tree in service mode on the same Lake cache sends T.B's request too (the service
+# decides, not the Lake cache), and a fresh tree outside service mode compiles it. Each case is:
+#   NO GAP   the second build sent T.B (not `kept`), the fresh service-mode tree did not restore it from the Lake cache
+#            (`local-cache`), and the fresh local tree compiled it
+#   GAP      any of those failed (the details follow)
+# The control, `known`, is the same with the service's own record: T.B is kept (KEPT, else NOT KEPT).
+
+source ../common.sh
+./clean.sh
+source ../remoteExec/usage-cutoff.sh
+export LAKE_ARTIFACT_CACHE=true
+
+results=()
+lost_case() {  # lost_case MODE: known, missing or v99
+  local mode=$1 tree="$W/$1" status b2 bf bl
+  export LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
+  if [ "$mode" = known ]; then unset FAKE_READS_TARGET; else export FAKE_READS_TARGET="T.B:$mode"; fi
+  make_chain "$tree"
+  remote_build "$mode-1" "$tree" T.B:elabArts || true
+  unused_edit "$tree"
+  remote_build "$mode-2" "$tree" T.B:elabArts || true
+  b2=$({ remote_results "$mode-2" | grep ' T\.B$' || true; } | tr '\n' ' ')
+  # A fresh tree in service mode, then one outside it, each on the same Lake cache, with T.A's edit
+  make_chain "$tree-fresh"
+  unused_edit "$tree-fresh"
+  remote_build "$mode-fresh" "$tree-fresh" T.B:elabArts || true
+  bf=$({ remote_results "$mode-fresh" | grep ' T\.B$' || true; } | tr '\n' ' ')
+  make_chain "$tree-local"
+  unused_edit "$tree-local"
+  build_at "$mode-local" "$tree-local" T.B:elabArts || true
+  bl=$(grep -c 'Built T\.B' "$W/$mode-local.out" || true)
+  if [ "$mode" = known ]; then
+    if [ "$b2" = "kept T.B " ]; then status=KEPT; else status="NOT KEPT"; fi
+  elif [ -n "$b2" ] && [ "$b2" = "${b2#kept}" ] && [ "$bf" = "${bf#local-cache}" ] && [ "$bl" -ge 1 ]; then
+    status="NO GAP"
+  else
+    status=GAP
+  fi
+  echo "LAYER1-RESULT[$mode]: $status: second build's T.B: ${b2:-none}; fresh service tree's T.B: ${bf:-none};" \
+    "fresh local tree built T.B $bl time(s); T.B's record: $(cat "$tree/$OUT/B.reads.json" 2>&1)"
+  results+=("$mode=$status")
+}
+
+lost_case known
+lost_case missing
+lost_case v99
+unset FAKE_READS_TARGET
+
+echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
+ok=1
+for r in "${results[@]}"; do
+  case "$r" in known=KEPT|*="NO GAP") ;; *) ok=0 ;; esac
+done
+[ "$ok" = 1 ]
