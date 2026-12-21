@@ -864,6 +864,21 @@ public def remoteIrPath (mod : Module) (ext : String) : String :=
   (Lean.modToFilePath s!"ir/{mod.pkg.keyName}" mod.name ext).toString
 
 /--
+The name in a module action's input root of the read record its compile writes (`lean --reads`), a declared output of
+every module compile on the service, cutoff on or off: fixed, so that every machine sends the same action.
+-/
+public def serviceReadsName : String := "reads.json"
+
+/--
+What a module's `run` request hands the action, for reading its compile's read record (`ModuleReads.ofServiceRecord`):
+each name in the input root that the request takes as an input, writes inline or declares as an output, with its local
+file, and the names of the imports' artifacts among them.
+-/
+public structure ServiceHanded where
+  names : Array (String × FilePath) := #[]
+  imports : Array String := #[]
+
+/--
 The module's source in the action's input root: its path relative to its package's directory, the path a local compile
 hands `lean` (`Module.buildLean`), so that `Core.Context.fileName` is the same wherever the module compiles.
 -/
