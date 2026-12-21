@@ -43,6 +43,16 @@ The module `T.N` prints a value it reads at compile time from outside its declar
              a temporary file does): the removed file, in a directory under the left-out root, stays out of the record,
              and after the state-1 build one more build with nothing changed does not compile `T.N` again (else
              RECOMPILED)
+  aliashanded reads `alias.bin` as bytes, a link in the workspace to `T.M`'s `.olean`, a handed import artifact:
+             state 1 points the link at a file outside with other bytes, and leaves the `.olean` as it was
+  aliassetup the same with `alias.json`, a link to the setup file Lake writes for `T.N`'s compile (a handed input in both
+             ways), read as text
+  tmpalias   at compile time, makes a link under `/tmp` to a file outside, reads the file through it, and removes the
+             link; state 1 changes the outside file: the read went outside `/tmp` when it happened, though its name is
+             under `/tmp` and missing at Lake's check
+  tmpdirdel  reads `data/sel.txt`, and makes a directory under `/tmp` with a file in it, reads the file, and removes the
+             directory with its parent (as a temporary directory's cleanup does): after the state-1 build, one more
+             build with nothing changed does not compile `T.N` again (else RECOMPILED)
   crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
              hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
@@ -96,6 +106,10 @@ READ = {
     "relinkdotdot": 'IO.FS.readFile "link/../data.txt"',
     "relink": 'IO.FS.readFile "link/data.txt"',
     "tmpdel": 'IO.FS.readFile "data/sel.txt"',
+    "aliashanded": 'pure (toString (← IO.FS.readBinFile "alias.bin").size)',
+    "aliassetup": 'pure (toString (← IO.FS.readFile "alias.json").length)',
+    "tmpdirdel": 'IO.FS.readFile "data/sel.txt"',
+    "tmpalias": 'pure ""',
     "crlf": 'pure (if (← IO.FS.readBinFile "T/N.lean").toList.contains 13 then "crlf" else "lf")',
 }
 
@@ -116,6 +130,16 @@ def module(case, ext=None):
                  '  for _ in [0:1200] do\n'
                  f'    if ← System.FilePath.pathExists "{GATES}/go" then break\n'
                  '    IO.sleep 50\n')
+    if case == "tmpalias":
+        # The link is made and removed by the compile itself, as `ln -sfn` and `IO.FS.removeFile` (of the link)
+        a = f"{GATES}/alias-{ext.name}"
+        body = (f'  discard <| IO.Process.run {{cmd := "ln", args := #["-sfn", "{ext}/data.txt", "{a}"]}}\n'
+                f'  let v ← IO.FS.readFile "{a}"\n'
+                f'  IO.FS.removeFile "{a}"\n')
+    if case == "tmpdirdel":
+        d = f"{GATES}/dir-{ext.name}"
+        body += (f'  IO.FS.createDirAll "{d}/sub"\n  IO.FS.writeFile "{d}/sub/f.txt" "x"\n'
+                 f'  discard <| IO.FS.readFile "{d}/sub/f.txt"\n  IO.FS.removeDirAll "{d}"\n')
     if case == "tmpdel":
         body += (f'  let t : System.FilePath := "{GATES}/tmpdel.txt"\n'
                  '  IO.FS.writeFile t "x"\n  discard <| IO.FS.readFile t\n  IO.FS.removeFile t\n')
@@ -153,6 +177,16 @@ def write_state(p, case, way, state):
     put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
     # The outside directory of `tmpdotdot` and `tmplinkdotdot`, one per case and way: its `missing/flag` appears in state 1
     ext = p.parent / f"{case}-{way}-ext"
+    if case == "tmpalias":
+        put(ext / "data.txt", v + "\n")
+    if case in ("aliashanded", "aliassetup"):
+        name, handed = (("alias.bin", ".lake/build/lib/lean/T/M.olean") if case == "aliashanded" else
+                        ("alias.json", ".lake/build/ir/T/N.setup.json"))
+        if (p / name).is_symlink():
+            (p / name).unlink()
+        outside = p.parent / f"{p.name}-outside"
+        put(outside / "other.bin", "xyz")
+        (p / name).symlink_to(outside / "other.bin" if state else p / handed)
     if case in ("tmpdotdot", "tmplinkdotdot"):
         ext.mkdir(parents=True, exist_ok=True)
         if state:
@@ -283,7 +317,7 @@ def case(case, way):
             set_path_program(1)
         b1 = run(f1, name + "-f1", False, extra)
         s1 = run(inc, name + "-s1", cutoff, extra)
-        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf", "tmpdel") else None
+        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf", "tmpdel", "tmpdirdel") else None
     finally:
         if case == "spawnpath":
             (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
@@ -320,7 +354,7 @@ def case(case, way):
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
                           "caption", "dotdot", "dotdotsetup", "relinkdotdot", "relink", "tmpdotdot",
-                          "tmplinkdotdot", "tmpdel", "crlf")
+                          "tmplinkdotdot", "tmpdel", "tmpdirdel", "aliashanded", "aliassetup", "tmpalias", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
 for n in names:
     c, w = n.rsplit("-", 1)
