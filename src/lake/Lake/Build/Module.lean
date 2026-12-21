@@ -1335,13 +1335,15 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : ImportArtsF
     importArts
     dynlibs := presetup.dynlibs.map (·.path)
     plugins := presetup.plugins.map (·.path)
-    -- A build's `module` file imports at the level its trace and `importArts` assume (`ImportArtsFor.build`): with
-    -- `Elab.inServer`, it would import at `.server` (`Lean.Elab.processHeaderCore`), where the loader reads the
-    -- `.olean.server` and IR of every import and looks up on the search path each module that `importArts` lacks. A
-    -- setup's options override `lean`'s `-D` options. Other files import at `.private` with any options, and a compile
-    -- that keeps no output (`.server`) may import at any level.
+    -- A build's `module` file imports at the level its trace and `importArts` assume (`ImportArtsFor.build`). Below the
+    -- `.server` level (`atServer` false; `leanir` always), `Elab.inServer` would raise it to `.server`
+    -- (`Lean.Elab.processHeaderCore`), where the loader reads the `.olean.server` and IR of every import and looks up on
+    -- the search path each module that `importArts` lacks; the setup sets it false, as a setup's options override
+    -- `lean`'s `-D` options. At the `.server` level (`atServer`) the setup hands, and the trace keys, what the loader
+    -- reads there (`ModuleImportInfo.serverTrace`), so the options stay as given. Other files import at `.private` with
+    -- any options, and a compile that keeps no output (`.server`) may import at any level.
     options :=
-      if presetup.isModule && hand != .server then
+      if presetup.isModule && hand != .server && !atServer then
         ⟨presetup.leanOptions.values.insert `Elab.inServer (.ofBool false)⟩
       else presetup.leanOptions
   }
