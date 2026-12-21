@@ -6,7 +6,8 @@ source ../common.sh
 # module's outputs while a build is held, and the importer is decided after that write, in the same build: the build
 # keeps it against what it bound first. An edit then sends the importer to its check, and the next build compiles
 # it, with the result of a build from scratch. The control, a planted Lake that keeps the memo across builds
-# (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the next build too, and the check fails on it.
+# (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the next build too, and the check fails on it. With the rewritten
+# module a `module` file, the held build reads its provided names from its files and compiles the importer.
 ./clean.sh
 mkdir -p work && cd work
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_MEMO_PLANT
@@ -26,15 +27,20 @@ waiter() {
     '  throw <| IO.userError "the test did not release the build"'
 }
 
-# mkpkg DIR [V] -- package `p` in DIR: `P.D` defines `sharedValue := V` (default 2). `P.Slow` imports `P.D` and holds
-# its compile until the test creates `DIR/release`. `P.M` imports `P.D`, `P.E` and `P.Slow`, so that its check comes
-# after that hold, and proves `sharedValue = 2`. `P.R` imports `P.M`.
+# mkpkg DIR [V] -- package `p` in DIR: `P.D` defines `sharedValue := V` (default 2); with MODSYS=1, `P.D` is a `module`
+# file, whose artifact hashes the checks take (`modsysHash`). `P.Slow` imports `P.D` and holds its compile until the
+# test creates `DIR/release`. `P.M` imports `P.D`, `P.E` and `P.Slow`, so that its check comes after that hold, and
+# proves `sharedValue = 2`. `P.R` imports `P.M`.
 mkpkg() {
   mkdir -p "$1/P"
   local dir
   dir=$(cd "$1" && pwd)
   printf 'name = "p"\n[[lean_lib]]\nname = "P"\n' > "$1/lakefile.toml"
-  printf 'def sharedValue : Nat := %s\n' "${2:-2}" > "$1/P/D.lean"
+  if [ "$MODSYS" = 1 ]; then
+    printf 'module\npublic def sharedValue : Nat := %s\n' "${2:-2}" > "$1/P/D.lean"
+  else
+    printf 'def sharedValue : Nat := %s\n' "${2:-2}" > "$1/P/D.lean"
+  fi
   printf 'def e0 : Nat := 0\n' > "$1/P/E.lean"
   { printf 'import P.D\n'; waiter "$dir"; printf 'def slow : Nat := 0\n'; } > "$1/P/Slow.lean"
   printf 'import P.D\nimport P.E\nimport P.Slow\ntheorem kept : sharedValue = 2 := rfl\n' > "$1/P/M.lean"
@@ -91,50 +97,79 @@ next_build_compiles() {
   test_exp $rc = 1 && match_text "usage cutoff: decision P.M: compile" produced.out &&
     match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
 }
+# next_build_fails DIR -- the next build, after an edit to `P.E`, compiles `P.M` against the `P.D` on disk: its proof
+# fails, as it does from scratch, and `P.M` is not kept (after a held build that compiled it, it has no outputs to keep)
+next_build_fails() {
+  ede "$1" 2
+  "$LAKE" -d "$1" build -v P.R > produced.out 2>&1 && rc=0 || rc=$?
+  cat produced.out
+  test_exp $rc = 1 && match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
+}
 
-mkpkg alt 3
-test_run -d alt build P.D
+# scenario -- the case, its control and the memo-off check, in the current directory
+scenario() {
+  mkpkg alt 3
+  test_run -d alt build P.D
 
-# The case with this Lake. The held build decides `P.M` after the hook (`P.M` imports `P.Slow`, which holds the build
-# until the hook is done) and keeps it against the `P.D` it bound before the hook: the stale keep happens in that
-# build. The next build compiles it.
-mkpkg t
-touch t/release
-test_run -d t build P.R
-held_build t
-kept_stale
-test_cmd next_build_compiles t
-# from scratch: the same failure
-mkpkg fresh
-touch fresh/release
-cp alt/P/D.lean fresh/P/D.lean
-test_status_out 1 "P/M.lean" -d fresh build P.R
+  # The case with this Lake. The held build decides `P.M` after the hook (`P.M` imports `P.Slow`, which holds the
+  # build until the hook is done). For an ordinary `P.D` it keeps `P.M` against the `P.D` it bound before the hook:
+  # the stale keep happens in that build, and the next build compiles it. For a `module` file the memo holds `P.D`'s
+  # artifact hashes, but the check of the names `P.M` looked up reads the provided names from `P.D`'s files: the held
+  # build sees the hook's `P.D` and compiles `P.M`, whose proof fails, as does the next build.
+  mkpkg t
+  touch t/release
+  test_run -d t build P.R
+  held_build t
+  if [ "$MODSYS" = 1 ]; then
+    test_exp $rc = 1
+    match_text "usage cutoff: memo arts P.D" held.out
+    match_text "usage cutoff: decision P.M: compile: a name it looked up" held.out
+    no_match_text "Replayed P.M" held.out
+    test_cmd next_build_fails t
+  else
+    kept_stale
+    test_cmd next_build_compiles t
+  fi
+  # from scratch: the same failure
+  mkpkg fresh
+  touch fresh/release
+  cp alt/P/D.lean fresh/P/D.lean
+  test_status_out 1 "P/M.lean" -d fresh build P.R
+  # the control and the memo-off check need the stale keep, which only an ordinary `P.D` makes
+  if [ "$MODSYS" = 1 ]; then rm -f produced.out held.out; return; fi
 
-# The control: the same case with a Lake that keeps the memo across builds keeps `P.M` in the next build too, so the
-# check fails on it.
-mkpkg c
-touch c/release
-test_run -d c build P.R
-export LAKE_USAGE_MEMO_PLANT="$PWD/plant"
-held_build c
-test_exp $rc = 0
-match_text "usage cutoff: decision P.M: upToDate" held.out
-test_exp -d plant/P.D
-test_cmd_fails next_build_compiles c
-match_text "Replayed P.M" produced.out
-unset LAKE_USAGE_MEMO_PLANT
+  # The control: the same case with a Lake that keeps the memo across builds keeps `P.M` in the next build too, so
+  # the check fails on it.
+  mkpkg c
+  touch c/release
+  test_run -d c build P.R
+  export LAKE_USAGE_MEMO_PLANT="$PWD/plant"
+  held_build c
+  test_exp $rc = 0
+  match_text "usage cutoff: decision P.M: upToDate" held.out
+  test_exp -d plant/P.D
+  test_cmd_fails next_build_compiles c
+  match_text "Replayed P.M" produced.out
+  unset LAKE_USAGE_MEMO_PLANT
 
-# With the memo off (`LAKE_USAGE_CUTOFF_MEMO=0`), each check reads `P.D` again: the held build compiles `P.M` against
-# the hook's `P.D`, and its proof fails. So the keep above came from the memo.
-mkpkg o
-touch o/release
-test_run -d o build P.R
-export LAKE_USAGE_CUTOFF_MEMO=0
-held_build o
-unset LAKE_USAGE_CUTOFF_MEMO
-test_exp $rc = 1
-match_text "usage cutoff: decision P.M: compile" held.out
-match_text "P/M.lean" held.out
-no_match_text "Replayed P.M" held.out
+  # With the memo off (`LAKE_USAGE_CUTOFF_MEMO=0`), each check reads `P.D` again: the held build compiles `P.M`
+  # against the hook's `P.D`, and its proof fails. So the keep above came from the memo.
+  mkpkg o
+  touch o/release
+  test_run -d o build P.R
+  export LAKE_USAGE_CUTOFF_MEMO=0
+  held_build o
+  unset LAKE_USAGE_CUTOFF_MEMO
+  test_exp $rc = 1
+  match_text "usage cutoff: decision P.M: compile" held.out
+  match_text "P/M.lean" held.out
+  no_match_text "Replayed P.M" held.out
+  rm -f produced.out held.out
+}
 
-rm -f produced.out held.out
+# `P.D` an ordinary module (its binding: `readImports`), then a `module` file (its artifact hashes: `modsysHash`)
+for MODSYS in 0 1; do
+  echo "=== MODSYS=$MODSYS"
+  mkdir "m$MODSYS"
+  (cd "m$MODSYS"; scenario)
+done
