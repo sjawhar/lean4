@@ -154,14 +154,14 @@ public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) 
   return some <| self.files.foldl (init := .nil "reads") fun t (p, f) =>
     t.mix (.ofHash (Hash.ofString s!"{p}\n{f}") s!"read: {p} {f}")
 
-/-- `path` with `.` components and empty ones dropped and `..` resolved against the components before it. -/
+/--
+`path` with `.` components and empty ones dropped: the same file as `path`. Its `..` components stay, since the
+filesystem resolves a `..` after a link against the link's target, not against the component before it.
+-/
 public def normalizePath (path : FilePath) : String := Id.run do
   let s := path.toString
-  let mut out : Array String := #[]
-  for c in s.splitOn "/" do
-    if c == "" || c == "." then continue
-    if c == ".." && !out.isEmpty then out := out.pop else out := out.push c
-  let body := "/".intercalate out.toList
+  let parts := (s.splitOn "/").filter fun c => c != "" && c != "."
+  let body := "/".intercalate parts
   return if s.startsWith "/" then "/" ++ body else body
 
 /-- Whether `path` is `dir` or under it (both normalized). -/
@@ -188,10 +188,33 @@ public def realPathOrSelf (p : FilePath) : BaseIO String := do
   | .error _ => return normalizePath p
 
 /--
+The file that a read of `path` (normalized, with a `..` component) reached, as a path without `..`: its real path if it
+exists; else its parent's real path with its name; else `path` itself, whose `..` the filesystem resolves when the file
+is fingerprinted.
+-/
+def resolveDotDot (path : String) : BaseIO String := do
+  if let .ok r ← (IO.FS.realPath path).toBaseIO then return normalizePath r
+  let fp := FilePath.mk path
+  if let (some parent, some name) := (fp.parent, fp.fileName) then
+    if name != ".." then
+      if let .ok r ← (IO.FS.realPath parent).toBaseIO then return normalizePath (r / name)
+  return path
+
+/-- The real paths of `paths` (`realPathOrSelf`). -/
+def realPaths (paths : Std.HashSet String) : BaseIO (Std.HashSet String) := do
+  let mut out : Std.HashSet String := {}
+  for p in paths do
+    out := out.insert (← realPathOrSelf (FilePath.mk p))
+  return out
+
+/--
 The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
 inputs `handed` (absolute and normalized: the source, the setup, plugins, dynlibs), the paths
 under each directory of `dropDirs`, the toolchain's files, and the handed imports' artifacts `imports` where their key
 covers them, and the package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now.
+A path is compared, left out and fingerprinted as the file its spelling names; a path with `..`, as the file the read
+reached (`resolveDotDot`), by real paths: a `..` after a link leads under the link's target, so cancelling it against
+the component before it can name a handed file the read never reached.
 
 An import artifact the header resolves that is not one of `imports` (e.g., a prebuilt `.olean` on the search path,
 which Lake does not build) stays in the record and is keyed by its bytes. The header's load of one of `imports` is
@@ -217,16 +240,33 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
   let mut files : Array (String × String) := #[]
   let mut seen : Std.HashSet String := {}
   let mut unchanged := true
+  -- The handed files and the left-out directories by their real paths, made once if a path with `..` needs them
+  let mut real? : Option (Std.HashSet String × Std.HashSet String × Array String) := none
   for r in reads do
     let some (r0 : String) := r[0]? | return (.unknown, false)
     let some (state : String) := r[1]? | return (.unknown, false)
     let some (phases : String) := r[2]? | return (.unknown, false)
-    let p := normalizePath r0
-    if handed.contains p || dropDirs.any (isUnder · p) then continue
-    if imports.contains p && !(cutoff && phases.contains 'c') then continue
+    let mut p := normalizePath r0
+    let mut handedHere := handed
+    let mut importsHere := imports
+    let mut dropHere := dropDirs
+    -- A path without `..` names the file its spelling names. A path with `..` names the file the read reached,
+    -- which, after a link, is under the link's target: it is compared by that file's real path with the real paths of
+    -- the handed files and the left-out directories, and fingerprinted at it
+    if (p.splitOn "/").contains ".." then
+      p ← resolveDotDot p
+      if real?.isNone then
+        real? := some (← realPaths handed, ← realPaths imports,
+          ← dropDirs.mapM fun (d : String) => realPathOrSelf (FilePath.mk d))
+      if let some (h, i, d) := real? then
+        handedHere := h
+        importsHere := i
+        dropHere := d
+    if handedHere.contains p || dropHere.any (isUnder · p) then continue
+    if importsHere.contains p && !(cutoff && phases.contains 'c') then continue
     let rp ← realPathOrSelf p
     if toolDirs.any (isUnder · rp) then continue
-    -- Two spellings of one path (e.g., with `..`) are one file, fingerprinted once; each spelling's state is checked
+    -- Two spellings of one file are one file, fingerprinted once; each spelling's state is checked
     if seen.contains p then
       unchanged := unchanged && (← readState p) == state
       continue
