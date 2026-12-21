@@ -18,8 +18,12 @@ public structure OrderedTagAttribute where
 
 public def registerOrderedTagAttribute (name : Name) (descr : String)
     (validate : Name → AttrM Unit := fun _ => pure ()) (ref : Name := by exact decl_name%) : IO OrderedTagAttribute := do
+  -- Its only callers are Lake's own attributes, registered by its `builtin_initialize` while the process initializes,
+  -- which keeps the relaxed flags (`ToolchainMark`); loaded as a plugin, as Lake is into a `lean` compile, they do not
+  -- (LINUX-2693)
   let ext ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true }) (entryKey? := some id) {
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true })
+      (entryKey? := some id) {
     name            := ref
     mkInitial       := pure {}
     addImportedFn   := fun _ _ => pure {}

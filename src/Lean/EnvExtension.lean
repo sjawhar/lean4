@@ -54,9 +54,10 @@ unless `usagePolicy` says `pureImport := some false`, for a callback that panics
 state, which holds the imported entries whenever `addImportedFn` uses them. -/
 def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
     (descr : SimplePersistentEnvExtensionDescr α σ) (usagePolicy : ImportReadPolicy := {})
-    (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
+    (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
+    (mark? : Option ToolchainMark := none) :
     IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtensionWithPolicy
+  registerPersistentEnvExtensionWithPolicy (mark? := mark?)
       (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) })
       (entryKey? := entryKey?) (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
@@ -80,6 +81,38 @@ def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
 a caller's term does not change with this fork. -/
 def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
   registerSimplePersistentEnvExtensionWithPolicy descr
+
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the entry-array, tag and map
+declaration helpers below build every function their relaxed read-policy flags vouch for, so they pass it, and a
+workspace's extension registered through them keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/--
+Registers a simple extension whose state is its imported entries in import order, then its own: the helper builds the
+push of a new entry and the concatenation of the imported modules' entries itself, so they are the toolchain's code,
+as the tag, simp and label helpers' are. A registration through it keeps its relaxed flags in a workspace too (it
+passes this module's mark, `ToolchainMark`): the import records nothing, for the concatenation neither throws, prints nor
+reads anything else, and what it builds is observable only through the state, whose readers record the module arrays
+they read (`stateImports`, `moduleEntries`). A registration that passes its own `addImportedFn`, even this same
+concatenation, gets the strict policy, so that its import records a read of its entries (LINUX-2693). Not inlined and
+not specialized: its body names this module's toolchain mark (`toolchainMark`), which a copy in other code would name
+too.
+-/
+@[noinline, nospecialize]
+def registerEntryArrayExtension {α : Type} (name : Name := by exact decl_name%)
+    (asyncMode : EnvExtension.AsyncMode := .mainOnly) (logWrites : Bool := false) :
+    IO (SimplePersistentEnvExtension α (Array α)) :=
+  registerSimplePersistentEnvExtensionWithPolicy (mark? := toolchainMark) (usagePolicy := { pureImport := some true }) {
+    name          := name,
+    asyncMode     := asyncMode,
+    logWrites     := logWrites,
+    addEntryFn    := Array.push,
+    addImportedFn := Array.flatten
+  }
 
 namespace SimplePersistentEnvExtension
 
@@ -122,11 +155,15 @@ end SimplePersistentEnvExtension
     Declarations must only be tagged in the module where they were declared. -/
 @[expose] def TagDeclarationExtension := SimplePersistentEnvExtension Name NameSet
 
+/-- A `TagDeclarationExtension`. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkTagDeclarationExtension (name : Name := by exact decl_name%)
   (asyncMode : EnvExtension.AsyncMode := .mainOnly)
   (logWrites : Bool := false) : IO TagDeclarationExtension :=
-  registerSimplePersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true }) (entryKey? := some id) {
+  registerSimplePersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true })
+      (entryKey? := some id) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
@@ -174,6 +211,9 @@ end TagDeclarationExtension
 structure MapDeclarationExtension (α : Type) extends PersistentEnvExtension (Name × α) (Name × α) (NameMap α)
 deriving Inhabited
 
+/-- A `MapDeclarationExtension`. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkMapDeclarationExtension (name : Name := by exact decl_name%)
     (asyncMode : EnvExtension.AsyncMode := .async .mainEnv)
     (logWrites : Bool := false)
@@ -185,7 +225,7 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
           (env.setExporting true).contains (skipRealize := false) n
         { exported, server := exported, «private» := all }) :
     IO (MapDeclarationExtension α) :=
-  .mk <$> registerPersistentEnvExtensionWithPolicy
+  .mk <$> registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
       (entryKey? := some Prod.fst) {
     name            := name,
@@ -193,7 +233,13 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
     mkInitial       := pure {}
     addImportedFn   := fun _ => pure {}
     addEntryFn      := fun s (n, v) => s.insert n v
-    exportEntriesFnEx env s := exportEntriesFn env s
+    -- `find?` and `contains` binary-search the declaring module's array, so the helper sorts whatever the exporter
+    -- returns: an exporter that filters or reorders cannot make a read find another declaration's entry or miss its
+    -- own, and every function the policy's relaxed flags vouch for stays the helper's (LINUX-2693).
+    exportEntriesFnEx env s :=
+      let sort (a : Array (Name × α)) := a.qsort fun a b => Name.quickLt a.1 b.1
+      let e := exportEntriesFn env s
+      { exported := sort e.exported, server := sort e.server, «private» := sort e.«private» }
     asyncMode
     replay?         := some fun _ newState newConsts s =>
       newConsts.foldl (init := s) fun s c =>

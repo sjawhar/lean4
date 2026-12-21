@@ -34,6 +34,11 @@
 #                          (interpreted): N's usage record must name no reader past the seal
 #   genericraw     MARKED  the control: K's command calls the unrecorded reader under it, `indirectModUseIdxs`, by its
 #                          private name; N's record must name it in `sealedReads`
+#   markpriv       MARKED  N names the simp-set helper's private toolchain mark (`toolchainMark` of
+#                          Lean.Meta.Tactic.Simp.SimpTheorems) by its built private name (`priv%`), as a workspace that
+#                          forges a registration's trust would: N's record must name it in `sealedReads`
+#   simpimportall  UNMARKED  (Batteries' Lint.Simp) a `module` N that `import all`s Lean.Meta.Tactic.Simp.SimpTheorems
+#                          and reads a simp set, not the mark: N's record must name no reader past the seal
 #   headerproj     UNMARKED  a plain N's `#eval` reads the module names of the environment's header
 #                          (`env.header.moduleNames`), a public field: elaborating the projection finds the header's
 #                          private constructor by name, which builds sealed data and reads none; N's record must name no
@@ -47,6 +52,9 @@
 #                          (K is precompiled, in library TK, so that the interpreter can call it)
 #   recordingkept  KEPT    control: N reads an unrelated constant through the recording `Environment.find?`, which
 #                          the edit does not change, so the cutoff keeps it
+#   ownenvstate    KEPT    (machcsl's MachCSLMeta.SymSimp) K registers an `EnvExtension` of its own and reads it with
+#                          `getState`, which the compiler compiles to its private implementation `getStateUnsafe`; N
+#                          runs K's reader: the read is recorded (`usageStateWrapper`), so the cutoff keeps N
 #   mangled        RESOLVES  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
 #                          `module` file that `import all`s Lean.Environment (the control), and in a plain file too
 #                          (shown with the inaccessible mark): name privacy is no seal, which is why the usage record
@@ -54,9 +62,23 @@
 #   customext      NO GAP  K registers a compiler signature table of its own (`mkSigDeclExt`); M writes T.m1's entry in
 #                          it; N reads it with the public `getSigCore?`, which records T.m1 alone for a fixed table
 #   customdecl     NO GAP  the same with a declaration table (`mkDeclExt`) read with the public `getDeclCore?`
+#   customextcore  NO GAP  customext's table read with the precise core `getDigestedSigCore?` directly, which records
+#                          T.m1 alone for any table it is passed (V5SealReview's P2 on 489e603fbe); it is private, so N
+#                          reaches it by its built private name (`priv%`), as a workspace that bypasses the checked
+#                          `getSigCore?` would
+#   customdeclcore NO GAP  customdecl's table read with `getDigestedDeclCore?` the same way
 #   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
 #                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
 #                          declares T.m2
+#   objdigesthdr   NO GAP  (RedUnsafe's unsafe-15) a plain N reaches the private native `ModuleUsage.objDigest` by
+#                          `priv%`, as reflect does, and prints its digest of the whole environment header, whose sealed
+#                          module data holds every import: a native over `@& α`, whose type names no sealed type. The
+#                          digest covers the header's `regions`, which differ in each process, so N's recompile and the
+#                          read its decision names decide the outcome, not the printed value
+#   specalias      NO GAP  a plain N reaches the private native `ModuleUsage.specCacheEntries` by `priv%` (an alias of
+#                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
+#                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
+#                          the edit adds a call that the compiler specializes
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -64,18 +86,18 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled customext customdecl findname genericreader genericraw headerproj}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
   case "$1" in
-    unrelated|recordingkept) echo KEPT ;;
+    unrelated|recordingkept|ownenvstate) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
-    genericreader|headerproj) echo UNMARKED ;;
-    genericraw) echo MARKED ;;
+    genericreader|headerproj|simpimportall) echo UNMARKED ;;
+    genericraw|markpriv) echo MARKED ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -109,12 +131,13 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 edit() {
   case "$2" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
-    customext)
+    customext|customextcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
-    customdecl)
+    customdecl|customdeclcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
+    specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
@@ -125,14 +148,17 @@ mk() {
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   case "$2" in
     inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customext)
+    customext|customextcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.SigExt .impure ← Lean.Compiler.LCNF.mkSigDeclExt .impure `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customdecl)
+    customdecl|customdeclcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.DeclExt .pure ← Lean.Compiler.LCNF.mkDeclExt .base `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    specalias)
+      printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
+        > "$1/T/M.lean" ;;
     *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
@@ -176,6 +202,12 @@ meta import Lean'
       imports=''; count='(env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0' ;;
     reflect)
       imports=''; pre=$PRIV; count="(fun (i : Nat) => $PRIV_COUNT) i.toNat" ;;
+    specalias)
+      imports=''; pre=$PRIV
+      count='((priv% Lean.Util.ModuleUsage Lean.ModuleUsage.specCacheEntries) env (some i)).size' ;;
+    objdigesthdr)
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) env.header).map (·.hex)).getD "none"' ;;
     evalconst)
       imports=''
       pre="$PRIV
@@ -232,12 +264,35 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
       imports='import TK.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
     recordingkept)
       imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
+    ownenvstate)
+      printf 'import Lean
+open Lean
+/-- A cache of K'"'"'s own, as MachCSLMeta.SymSimp keeps. -/
+initialize T.cachesExt : EnvExtension Nat ← registerEnvExtension (pure 7) (asyncMode := .local)
+/-- K'"'"'s reader of its cache. -/
+def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
+' \
+        > "$1/T/K.lean"
+      imports='import T.K'; count='T.getCaches env' ;;
     headerproj)
       imports=''; count='env.header.moduleNames.size' ;;
+    simpimportall)
+      imports=''; count='0' ;;
+    markpriv)
+      imports=''; pre=$PRIV
+      count='if ((priv% Lean.Meta.Tactic.Simp.SimpTheorems Lean.Meta.toolchainMark) : Option Lean.ToolchainMark).isSome then 1 else 0' ;;
     customext)
       imports=''; count='((Lean.Compiler.LCNF.getSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customdecl)
       imports=''; count='((Lean.Compiler.LCNF.getDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+    customextcore)
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedSigCore?) env T.myExt `T.m1)'
+      count+='.map (·.levelParams.length)).getD 0' ;;
+    customdeclcore)
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedDeclCore?) env T.myExt `T.m1)'
+      count+='.map (·.levelParams.length)).getD 0' ;;
     genericreader|genericraw)
       { printf 'import Lean\n%s\n' "$PRIV"
         printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'
@@ -337,9 +392,22 @@ import all Lean.Environment'
     fi
     return
   fi
-  if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ]; then
+  if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ] || [ "$c" = markpriv ] ||
+     [ "$c" = simpimportall ]; then
     mk "$c" "$c" 0
     local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
+    [ "$c" = markpriv ] &&
+      reader='["_private","Lean","Meta","Tactic","Simp","SimpTheorems",0,"Lean","Meta","toolchainMark"]'
+    if [ "$c" = simpimportall ]; then
+      # a module file of the module system, as Batteries' Lint.Simp is, whose proof reads the default simp set (a
+      # `module` imports no plain file, so N imports neither K nor M)
+      cat > "$c/T/N.lean" <<'EOF'
+module
+public import Lean
+import all Lean.Meta.Tactic.Simp.SimpTheorems
+theorem T.n (a : Nat) : a + 0 = a := by simp
+EOF
+    fi
     (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
       cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
@@ -411,6 +479,16 @@ import all Lean.Environment'
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+  elif [ "$c" = objdigesthdr ]; then
+    # The header's digest covers its `regions`, the addresses of this process's loaded `.olean` files, so no two builds
+    # print the same value: N's recompile and the read its decision names decide the outcome
+    if [ "$rebuilt" = yes ] && printf '%s' "$n" | grep -qF 'Lean.ModuleUsage.objDigest'; then
+      echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N for its read of objDigest (no two builds print the same digest); $n"
+    elif [ "$rebuilt" = no ]; then
+      echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', a digest of the header of state 0; $n"
+    else
+      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and its decision names no read of objDigest; $n"
+    fi
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
     echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $n"
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then

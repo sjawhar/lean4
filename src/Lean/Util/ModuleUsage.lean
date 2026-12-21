@@ -1380,11 +1380,22 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       let d ← s.importedModuleDigest? i
       return (m, kernelModuleReadDigest d ds.ownTheorems) }
   let mut entryIndexes : Std.HashMap (Name × ModuleIdx) (NameMap Nat × Array (Array EnvExtensionEntry)) := {}
+  -- A declaration read of an extension whose policy is not declaration-keyed (`ImportReadPolicy.declKeyed`, which a
+  -- registration keeps only where the toolchain built its functions) has no declaration row in the declaring module's
+  -- record: it is recorded as a read of that module's whole array of the extension, the row the module writes
+  -- (`moduleEntries`), or, where it writes none, leaves the record incomplete (LINUX-2693).
+  let mut declModules : Array (Name × Name) := #[]
   for (extName, n) in reads.decls do
     let some i := env.getModuleIdxFor? n | continue
     unless s.hasEntries i do continue
     unless entryIndexes.contains (extName, i) do
       let some ext := exts.find? (·.name == extName) | out := { out with complete := false }; continue
+      unless ext.usagePolicy.declKeyed do
+        if ext.usagePolicy.moduleEntries then
+          declModules := declModules.push (extName, env.header.moduleNames[i]!)
+        else
+          out := { out with complete := false }
+        continue
       let some key := ext.entryKey? | out := { out with complete := false }; continue
       -- Only entries actually read are digested.
       let index := keyedGroups (ext.getModuleEntriesRaw env i) fun e => some (key e)
@@ -1396,7 +1407,8 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- does not record them, as the module data `EnvironmentHeader.moduleData` records covers them. A read of one through a
   -- generic accessor (`getModuleEntries`, `EnvExtension.getState`) records the table alone, so it is unvouched.
   let ownTables := #[ext.name, providesExt.name, tableExt.name, extDigestsExt.name]
-  for (extName, m) in reads.modules do
+  let moduleReads := declModules.foldl (init := reads.modules) fun acc r => if acc.contains r then acc else acc.push r
+  for (extName, m) in moduleReads do
     let some i := env.getModuleIdx? m | continue
     unless s.hasEntries i do continue
     let some d := importedAt? i | out := { out with complete := false }; continue

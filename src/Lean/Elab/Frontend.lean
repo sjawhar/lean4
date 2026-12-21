@@ -404,6 +404,8 @@ def runFrontend
       -- `Language.Lean.process` (taken when the loaded header doesn't match the new file's
       -- imports) calls `importModules`, which in turn requires the flag to be set. Restore it.
       unsafe enableInitializersExecution
+      -- As after an import (`Elab.processHeaderCore`), this thread's heartbeats count from here (LINUX-2693).
+      IO.setNumHeartbeats 0
     return snap
   let processor := Language.Lean.process
   let snap ← processor setup old? ctx

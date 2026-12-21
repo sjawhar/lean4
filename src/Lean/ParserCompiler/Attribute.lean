@@ -20,9 +20,22 @@ structure CombinatorAttribute where
   deriving Inhabited
 -- TODO(Sebastian): We'll probably want priority support here at some point
 
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the helper below builds
+every function its relaxed read-policy flags vouch for, so it passes it, and a workspace's combinator attribute
+registered through it keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/-- A combinator attribute. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def registerCombinatorAttribute (name : Name) (descr : String) (ref : Name := by exact decl_name%)
     : IO CombinatorAttribute := do
-  let ext : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ← registerSimplePersistentEnvExtension {
+  let ext : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ←
+      registerSimplePersistentEnvExtensionWithPolicy (mark? := toolchainMark) {
     name            := ref,
     addImportedFn   := mkStateFromImportedEntries (fun s p => s.insert p.1 p.2) {},
     addEntryFn      := fun (s : NameMap Name) (p : Name × Name) => s.insert p.1 p.2,

@@ -132,10 +132,10 @@ def classification : List (Name × UsageClass × String) := [
   (`Lean.noncomputableExt, .R1, "Own-declaration marker, in `attrsEnc`. The only writer is `TagDeclarationExtension.tag`, directly or through `addNoncomputable` (src/Lean/Compiler/NoncomputableAttr.lean:19-20); it asserts the declaration is not imported (src/Lean/EnvExtension.lean:121) and a failed assertion returns the unchanged environment. `isTagged` of an imported name reads only its own module's entries."),
   (`reducibilityExtra, .R5, "Entries another module may add for an imported decl's reducibility; `tableDigest` reads the module's exported entries."),
   (`Lean.Compiler.LCNF.baseExt, .R1, "Own-declaration LCNF base-phase code, read by `entriesEnc` whoever wrote it. An entry written for another module's name is not read: importers resolve a name's code through its defining module."),
-  (`Lean.builtinInitAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `builtin_init` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332), which `setBuiltinInitAttr` (src/Lean/Compiler/InitAttr.lean:146-147) and `declareBuiltin` (:149-157, a fresh name) call. `getParam?` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:314-320)."),
+  (`Lean.builtinInitAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `builtin_init` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334), which `setBuiltinInitAttr` (src/Lean/Compiler/InitAttr.lean:146-147) and `declareBuiltin` (:149-157, a fresh name) call. `getParam?` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:316-322)."),
   (`Lean.Compiler.LCNF.specExtension, .R1, "Own-declaration spec entries, read by `entriesEnc` whoever wrote them. An entry written for another module's name is not read: importers resolve a name's entries through its defining module."),
-  (`Lean.Compiler.inlineAttrs, .R1, "Own-declaration marker, in `attrsEnc`. The five inline attributes' handler rejects imported declarations (src/Lean/Attributes.lean:383-384), as does `EnumAttributes.setValue` (:406-407), which `Compiler.setInlineAttribute` (src/Lean/Compiler/InlineAttrs.lean:80-81) calls. `getValue` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:396-400)."),
-  (`Lean.neverExtractAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:210-211), as does `TagAttribute.setTag` (:225-226). `hasTag` of an imported name reads only its own module's entries (:232-233)."),
+  (`Lean.Compiler.inlineAttrs, .R1, "Own-declaration marker, in `attrsEnc`. The five inline attributes' handler rejects imported declarations (src/Lean/Attributes.lean:386-387), as does `EnumAttributes.setValue` (:409-410), which `Compiler.setInlineAttribute` (src/Lean/Compiler/InlineAttrs.lean:80-81) calls. `getValue` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:399-403)."),
+  (`Lean.neverExtractAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:211-212), as does `TagAttribute.setTag` (:226-227). `hasTag` of an imported name reads only its own module's entries (:233-234)."),
   (`Lean.auxRecExt, .R1,
     "`markAuxRecursor` (src/Lean/AuxRecursor.lean:29-30) is public; the elaborator calls it right after \
     the `addDecl`/`addAndCompile` of the aux recursor each generator builds (e.g. \
@@ -146,7 +146,7 @@ def classification : List (Name × UsageClass × String) := [
     "`addProjectionFnInfo` (src/Lean/ProjFns.lean:33-34) is public; the elaborator calls it in \
     `mkProjections` (src/Lean/Meta/Structure.lean:117) for the projection it is synthesizing. `attrsEnc` \
     encodes the entry of each own declaration (`getProjectionFnInfo?`)."),
-  (`Lean.Compiler.specializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `specialize` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:314-320)."),
+  (`Lean.Compiler.specializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `specialize` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:316-322)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt, .R1,
     "The module's package, included in every node digest of the module (`ModuleUsage.ownNodes`)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTrivialStructureInfoExt, .R1,
@@ -156,9 +156,9 @@ def classification : List (Name × UsageClass × String) := [
     `isTypeFormerType`, and the constructor fields are read at default transparency \
     (src/Lean/Compiler/LCNF/Irrelevant.lean:21-72). Encoded per own inductive by `entriesEnc` \
     (`findTrivialImpureStructureInfo?`)."),
-  (`Lean.Compiler.weakSpecializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:210-211), as does `TagAttribute.setTag` (:225-226). `hasTag` of an imported name reads only its own module's entries (:232-233)."),
+  (`Lean.Compiler.weakSpecializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:211-212), as does `TagAttribute.setTag` (:226-227). `hasTag` of an imported name reads only its own module's entries (:233-234)."),
   (`Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt, .R1, "Own-declaration summaries, read by `entriesEnc` whoever wrote them. An entry written for another module's name is not read: importers resolve a name's summary through its defining module."),
-  (`Lean.exportAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `export` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:314-320)."),
+  (`Lean.exportAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `export` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:316-322)."),
   (`Lean.IR.declMapExt, .R1,
     "Own-declaration IR code, read by `entriesEnc` for each own name, whoever wrote it. Importers resolve a \
     name's IR through the module `getModuleIdxFor?` picks among the modules that list it (`findExtEntryByName?`), which \
@@ -213,7 +213,7 @@ def classification : List (Name × UsageClass × String) := [
     type through the base, mono and impure type caches, at default transparency. Encoded per own \
     constructor by `entriesEnc` (`findCtorLayout?`)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.MetaAttr `Lean.metaExt, .R1, "Own-declaration `meta` mark, in `attrsEnc`. The only writer is `markMeta` (src/Lean/Compiler/MetaAttr.lean; callers: `addAndCompile` in src/Lean/AddDecl.lean and src/Lean/Elab/MutualDef.lean:1080,1215), which goes through `TagDeclarationExtension.tag`; it asserts the declaration is not imported (src/Lean/EnvExtension.lean:121) and a failed assertion returns the unchanged environment."),
-  (`Lean.regularInitAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `init` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:314-320)."),
+  (`Lean.regularInitAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `init` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:316-322)."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.MonoTypes `Lean.Compiler.LCNF.trivialStructureInfoExt, .R1,
     "Trivial-structure info of an inductive, written by `compileInductives` \
     (`setHasTrivialStructure?`, src/Lean/Compiler/LCNF/MonoTypes.lean). Not a function of the kernel \
@@ -252,17 +252,17 @@ def classification : List (Name × UsageClass × String) := [
     "`markNoConfusion` (src/Lean/AuxRecursor.lean:87-88) is called only right after each \
     `noConfusion`-generator's own `addDecl` of the declaration it is building \
     (src/Lean/Meta/Constructions/NoConfusion.lean:258,353,429), so only the defining module writes it \
-    (`MapDeclarationExtension.insert` drops a write for an imported name, src/Lean/EnvExtension.lean:181-182). \
+    (`MapDeclarationExtension.insert` drops a write for an imported name, src/Lean/EnvExtension.lean:182-183). \
     Both `.regular` and `.perCtor` entries of an own declaration are in `attrsEnc`."),
   (Lean.mkPrivateNameCore `Lean.OriginalConstKind `Lean.privateConstKindsExt, .R1,
     "`recordOriginalConstKind` (src/Lean/AddDecl.lean) is public and `addDeclCore` (same file) \
     writes the kind of the declaration it adds when the exported constant differs. `attrsEnc` encodes \
     the kind of each own declaration (`getOriginalConstKind?`)."),
-  (`Lean.Compiler.implementedByAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `implemented_by` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332), which `Compiler.setImplementedBy` (src/Lean/Compiler/ImplementedByAttr.lean:70-71) and its monadic wrapper (:75-79) call. `getParam?` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:314-320)."),
-  (`Lean.externAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `extern` handler rejects imported declarations (src/Lean/Attributes.lean:296-297), as does `ParametricAttribute.setParam` (:331-332); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:314-320)."),
+  (`Lean.Compiler.implementedByAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `implemented_by` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334), which `Compiler.setImplementedBy` (src/Lean/Compiler/ImplementedByAttr.lean:70-71) and its monadic wrapper (:75-79) call. `getParam?` of an imported name reads only its own module's entries (src/Lean/Attributes.lean:316-322)."),
+  (`Lean.externAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `extern` handler rejects imported declarations (src/Lean/Attributes.lean:298-299), as does `ParametricAttribute.setParam` (:333-334); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:316-322)."),
   (`reducibilityCore, .R1, "Own-declaration reducibility, in `attrsEnc`. The only writer, `setReducibilityStatusCore` (src/Lean/ReducibilityAttrs.lean:94-105), sends a global status for an imported name to `reducibilityExtra` (:96-99); `setReducibilityStatus` (:267-268) and the attribute handler (:191) go through it. `getReducibilityStatusCore` reads only the imported name's own module entries from this table (:86-91)."),
   (`Lean.Compiler.CSimp.ext, .R5, "`@[csimp]` entries another module may add for an imported decl; every exported entry is in `tableDigest`."),
-  (`Lean.Compiler.nospecializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:210-211), as does `TagAttribute.setTag` (:225-226). `hasTag` of an imported name reads only its own module's entries (:232-233)."),
+  (`Lean.Compiler.nospecializeAttr, .R1, "Own-declaration marker, in `attrsEnc`. The attribute handler rejects imported declarations (src/Lean/Attributes.lean:211-212), as does `TagAttribute.setTag` (:226-227). `hasTag` of an imported name reads only its own module's entries (:233-234)."),
   (`Lean.Compiler.LCNF.impureSigExt, .R1, "Own-declaration impure signature, read by `entriesEnc` whoever wrote it. An entry written for another module's name is not read: importers resolve a name's signature through its defining module."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpure `Lean.Compiler.LCNF.taggedReturnAttr, .viaOwnEntries,
     "Module-private, read only at src/Lean/Compiler/LCNF/ToImpure.lean:347 for the declaration \
@@ -326,18 +326,18 @@ deriving BEq
 
 /-- Reasons shared by the writers that go through one library function. -/
 def tagAttrReason : String :=
-  "`registerTagAttribute`'s handler rejects declarations of imported modules (src/Lean/Attributes.lean:210-211), \
-  as does `setTag` (:225-226); the tag is in `attrsEnc` (src/Lean/Util/ModuleUsage/Compiled.lean)."
+  "`registerTagAttribute`'s handler rejects declarations of imported modules (src/Lean/Attributes.lean:211-212), \
+  as does `setTag` (:226-227); the tag is in `attrsEnc` (src/Lean/Util/ModuleUsage/Compiled.lean)."
 def parametricAttrReason : String :=
-  "`registerParametricAttribute`'s handler rejects declarations of imported modules (src/Lean/Attributes.lean:296-297), \
-  as does `setParam` (:331-332); the value is in `attrsEnc` (src/Lean/Util/ModuleUsage/Compiled.lean)."
+  "`registerParametricAttribute`'s handler rejects declarations of imported modules (src/Lean/Attributes.lean:298-299), \
+  as does `setParam` (:333-334); the value is in `attrsEnc` (src/Lean/Util/ModuleUsage/Compiled.lean)."
 def tagDeclReason : String :=
   "`TagDeclarationExtension.tag` asserts the declaration is not imported (src/Lean/EnvExtension.lean:121); a failed \
   assertion panics and returns the unchanged environment (the `Inhabited` instance at :120), so the write is dropped, \
   and `isTagged` of an imported name reads only its own module's entries; the tag is in `attrsEnc`."
 def mapDeclReason : String :=
   "`MapDeclarationExtension.insert` panics on imported declarations and on a second write and returns the unchanged \
-  environment (src/Lean/EnvExtension.lean:180-182,188-191); `find?` of an imported name reads only its own module's entries."
+  environment (src/Lean/EnvExtension.lean:181-183,189-193); `find?` of an imported name reads only its own module's entries."
 
 /-- Writers per table: `table → [(function that writes it, mechanism, reason)]`: every function in `src/` that
 calls `addEntry`, `modifyState`, `setState`, `insert`, `tag`, `setTag`, `setParam`,
@@ -375,13 +375,13 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
       "The five reducibility attributes (src/Lean/ReducibilityAttrs.lean:187-260); `validate` rejects a global status on an imported name unless `allowUnsafeReducibility` is set (:147-148).")]),
   (`Lean.Compiler.LCNF.baseExt, [
     (`Lean.Compiler.LCNF.saveBaseDeclCore, .ownDeclDigest,
-      "Writes the entry (src/Lean/Compiler/LCNF/PhaseExt.lean:172-173); a base declaration of an own name is in `entriesEnc`, whoever wrote it. An entry for another module's name is not read by importers, which resolve a name's declaration through its defining module."),
+      "Writes the entry (src/Lean/Compiler/LCNF/PhaseExt.lean:206-207); a base declaration of an own name is in `entriesEnc`, whoever wrote it. An entry for another module's name is not read by importers, which resolve a name's declaration through its defining module."),
     (`Lean.Compiler.LCNF.Decl.saveBase, .ownDeclDigest,
-      "Saves a declaration under its name (src/Lean/Compiler/LCNF/PhaseExt.lean:182-183); called by passes."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:191-198).")]),
+      "Saves a declaration under its name (src/Lean/Compiler/LCNF/PhaseExt.lean:216-217); called by passes."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.builtinInitAttr, [
     (`Lean.setBuiltinInitAttr, .ownDeclDigest,
-      "`setParam` on the attribute, which rejects imported declarations (src/Lean/Attributes.lean:331-332) (src/Lean/Compiler/InitAttr.lean:146-147)."),
+      "`setParam` on the attribute, which rejects imported declarations (src/Lean/Attributes.lean:333-334) (src/Lean/Compiler/InitAttr.lean:146-147)."),
     (`Lean.declareBuiltin, .ownDeclDigest,
       "Adds a fresh auxiliary declaration and sets the attribute on that own name (src/Lean/Compiler/InitAttr.lean:149-157)."),
     (`Lean.registerInitAttrUnsafe, .ownDeclDigest, parametricAttrReason)]),
@@ -392,10 +392,10 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
       "Writes `alreadySpecialized` entries in the same pass (src/Lean/Compiler/LCNF/Specialize.lean).")]),
   (`Lean.Compiler.inlineAttrs, [
     (`Lean.Compiler.setInlineAttribute, .ownDeclDigest,
-      "`setValue`, which rejects imported declarations (src/Lean/Attributes.lean:406-407) (src/Lean/Compiler/InlineAttrs.lean:80-81)."),
+      "`setValue`, which rejects imported declarations (src/Lean/Attributes.lean:409-410) (src/Lean/Compiler/InlineAttrs.lean:80-81)."),
     (`Lean.Meta.setInlineAttribute, .ownDeclDigest, "Wrapper of `Compiler.setInlineAttribute` (src/Lean/Meta/Basic.lean:2348-2352)."),
     (`Lean.registerEnumAttributes, .ownDeclDigest,
-      "The five inline attributes' handler rejects imported declarations (src/Lean/Attributes.lean:383-384); the value is in `attrsEnc`.")]),
+      "The five inline attributes' handler rejects imported declarations (src/Lean/Attributes.lean:386-387); the value is in `attrsEnc`.")]),
   (`Lean.neverExtractAttr, [
     (`Lean.TagAttribute.setTag, .ownDeclDigest, tagAttrReason),
     (`Lean.registerTagAttribute, .ownDeclDigest, tagAttrReason)]),
@@ -463,9 +463,9 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.Compiler.LCNF.Simp.ConstantFold.registerFolder, .tableDigest,
       "Public, any declaration (src/Lean/Compiler/LCNF/Simp/ConstantFold.lean:837-839): the entry is exported and the module's cross-module table digest holds it with the folder's digest. State written without an entry (`modifyState`) is not exported, so it changes only the writing module's own compile, whose results are in its compiled entries.")]),
   (`Lean.Compiler.LCNF.monoExt, [
-    (`Lean.Compiler.LCNF.saveMonoDeclCore, .ownDeclDigest, "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:175-176)."),
-    (`Lean.Compiler.LCNF.Decl.saveMono, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:185-186)."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:191-198).")]),
+    (`Lean.Compiler.LCNF.saveMonoDeclCore, .ownDeclDigest, "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:209-210)."),
+    (`Lean.Compiler.LCNF.Decl.saveMono, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:219-220)."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.sparseCasesOnExt, [
     (`Lean.markSparseCasesOn, .ownDeclDigest,
       "Public (src/Lean/AuxRecursor.lean:57-58); called in src/Lean/Meta/Constructions/CtorElim.lean:206 and SparseCasesOn.lean:149. The tag of an own declaration is in `attrsEnc` (`isSparseCasesOn`)."),
@@ -498,20 +498,20 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
   (`Lean.Compiler.CSimp.ext, [
     (`Lean.Compiler.CSimp.add, .tableDigest,
       "No imported-declaration check (`CSimp.add`, src/Lean/Compiler/CSimpAttr.lean); the `csimp` attribute registered there calls it. Every entry is in the cross-module table digest."),
-    (`Lean.ScopedEnvExtension.add, .tableDigest, "Generic scoped-extension writer (src/Lean/ScopedEnvExtension.lean:276-278).")]),
+    (`Lean.ScopedEnvExtension.add, .tableDigest, "Generic scoped-extension writer (src/Lean/ScopedEnvExtension.lean:281-283).")]),
   (`Lean.Compiler.nospecializeAttr, [
     (`Lean.TagAttribute.setTag, .ownDeclDigest, tagAttrReason),
     (`Lean.registerTagAttribute, .ownDeclDigest, tagAttrReason)]),
   (`Lean.Compiler.LCNF.impureSigExt, [
     (`Lean.Compiler.LCNF.saveImpureDeclCore, .ownDeclDigest,
-      "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:178-180). The standalone `leanir` tool also adds the signatures of externs (src/LeanIR.lean:121); it re-adds what this module's own run already exported and writes no usage file."),
-    (`Lean.Compiler.LCNF.Decl.saveImpure, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:188-189)."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:191-198).")]),
+      "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:212-214). The standalone `leanir` tool also adds the signatures of externs (src/LeanIR.lean:121); it re-adds what this module's own run already exported and writes no usage file."),
+    (`Lean.Compiler.LCNF.Decl.saveImpure, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:222-223)."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.Compiler.LCNF.taggedReturnAttr, [
     (`Lean.TagAttribute.setTag, .ownDeclDigest,
-      "The attribute is read only while lowering the tagged declaration itself (src/Lean/Compiler/LCNF/ToImpure.lean:347), so it changes only that declaration's impure signature and IR, which `entriesEnc` encodes. `setTag` rejects declarations of imported modules (src/Lean/Attributes.lean:225-226)."),
+      "The attribute is read only while lowering the tagged declaration itself (src/Lean/Compiler/LCNF/ToImpure.lean:347), so it changes only that declaration's impure signature and IR, which `entriesEnc` encodes. `setTag` rejects declarations of imported modules (src/Lean/Attributes.lean:226-227)."),
     (`Lean.registerTagAttribute, .ownDeclDigest,
-      "As `setTag`: the attribute handler rejects imported declarations (src/Lean/Attributes.lean:210-211), and the attribute's only effect is on the declaration's own digested entries.")]),
+      "As `setTag`: the attribute handler rejects imported declarations (src/Lean/Attributes.lean:211-212), and the attribute's only effect is on the declaration's own digested entries.")]),
   (`Lean.matchPatternAttr, [
     (`Lean.TagAttribute.setTag, .ownDeclDigest, tagAttrReason),
     (`Lean.registerTagAttribute, .ownDeclDigest, tagAttrReason)]),
@@ -591,9 +591,9 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.Compiler.LCNF.impureTransparentDeclsExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.declOrderExt, .moduleLocal,
-    "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:222): non-persistent, initially empty."),
+    "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:256): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.impureExt, .moduleLocal,
-    "`registerEnvExtension (mkInitial := pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean:109-110)."),
+    "`registerEnvExtension (mkInitial := pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean:110-111)."),
   (`Lean.closedTermCacheExt, .moduleLocal,
     "`registerEnvExtension (pure {})` (src/Lean/Compiler/ClosedTermCache.lean:22-23)."),
   (`Lean.Compiler.LCNF.publicDeclsExt, .moduleLocal,
@@ -1346,6 +1346,22 @@ def coarseAccessors : List Name := [
   `Lean.Meta.getErasedInstances, `Lean.EnvironmentHeader.moduleDataRaw,
   `Lean.PersistentEnvExtension.exportedEntries, `Lean.noteUsageHeaders]
 
+/-- Planted failure (LINUX-2693): a reader listed as precise (`recordsK1`, `plantedPreciseRows`) that calls the coarse
+compiler-table lookup `findExtEntry?` directly, as `findExtEntryByName?` did on round 2's undigested branch. The
+inventory must report it (`checkReadSites`); a precise reader may reach `findExtEntry?` only through a dispatcher that
+checks the table first (`findExtDispatchers`). Its lookups search what they are passed, as `getDeclCore?`'s do: with
+lookups that ignore their arguments, the compiler drops the inlined reads of the module arrays and the state, and the
+walk has nothing to see. -/
+def plantedPreciseFallback (env : Environment) (declName : Name) :
+    Option (Compiler.LCNF.Decl .pure) :=
+  Compiler.LCNF.findExtEntry? env Compiler.LCNF.baseExt declName
+    (fun decls n => decls.find? (·.name == n)) (·.find?)
+
+/-- The planted precise readers, and the error each must give. -/
+def plantedPreciseRows : List (Name × String) := [
+  (`ModuleUsageReadInventory.plantedPreciseFallback,
+    "precise/internal reader reaches coarse recording: ModuleUsageReadInventory.plantedPreciseFallback -> ")]
+
 /-- Reviewed boundaries. Existing compiler-writer rows below are also checked transitively. -/
 def siteGroups : List (SiteClass × String × List Name) := [
   (.recorder, "recording primitive, a recording alias under a pre-cutover raw name, or a raw half private to its \
@@ -1386,8 +1402,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getAuxParentProjectionInfo?, `Lean.isClass, `Lean.getOutParamPositions?,
     `Lean.getOutLevelParamPositions?, `Lean.Meta.isInstanceCore, `Lean.Meta.getInstancePriority?,
     `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
-    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDeclCore?,
-    `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
+    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDigestedDeclCore?,
+    `Lean.Compiler.LCNF.getDigestedSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
     `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
     `Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
     `Lean.IR.findEnvDecl, `Lean.Compiler.LCNF.getBaseDecl?, `Lean.Compiler.LCNF.getMonoDecl?,
@@ -1414,6 +1430,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK2, "records the declaration as resolved (noteResolved) before it reads indirectModUseIdxs: the modules it \
+      returns are those whose provides digest gives the name an indirect use (ModuleUsage.ownIndirect), which Lake \
+      checks against resolved", [
+    `Lean.indirectExtraModUses]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
@@ -1435,6 +1455,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
       getModuleEntries and getModuleIREntries (K5) and the extension's state through getState (K6), which record \
       them; the precise compiler readers call findExtEntryByName? instead", [
     `Lean.Compiler.LCNF.findExtEntry?]),
+  (.recordsK5, "public lookup of a compiler table it is passed: for a table of declDigestedCompilerTables the precise \
+      core (getDigestedDeclCore?, getDigestedSigCore?), for any other findExtEntry?, which records the module arrays \
+      and the state (K5, K6); findExtDispatchers checks the guard", [
+    `Lean.Compiler.LCNF.getDeclCore?, `Lean.Compiler.LCNF.getSigCore?]),
   (.recordsK6, "whole-state/importedEntries reader records its extension", [
     `Lean.Meta.getGlobalInstancesIndex, `Lean.Meta.getErasedInstances,
     `Lean.Meta.initFn, `Lean.Parser.Tactic.Doc.aliases, `Lean.Parser.Tactic.Doc.allTags,
@@ -1454,7 +1478,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       local entries the extension exports, so it records the extension's state through \
       PersistentEnvExtension.modifyState (recordStateRead), as getState does", [
     `Lean.SimplePersistentEnvExtension.modifyState, `Lean.ScopedEnvExtension.modifyState]),
-  (.recordsK6, "Environment.lean:2381-2386 gives the imported state to exportEntriesFn; this is \
+  (.recordsK6, "Environment.lean:2399-2404 gives the imported state to exportEntriesFn; this is \
       public metaprogramming API, not an output-writer exemption", [
     `Lean.PersistentEnvExtension.exportedEntries]),
   (.outputCallbacks, "output drivers call user exporters or force deferred payloads with recording \
@@ -1528,8 +1552,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.EnvExtension.modifyStateImpl]),
   (.noImportedData, "Environment.lean EnvExtension.setState replaces the entire state with a supplied value", [
     `Lean.EnvExtension.setState]),
-  (.noImportedData, "EnvExtension.lean:102,159 drops imported state at registration; tag/insert \
-      (:115-127,178-193) inspect only current-module state, never importedEntries", [
+  (.noImportedData, "EnvExtension.lean:102,160 drops imported state at registration; tag/insert \
+      (:115-127,179-195) inspect only current-module state, never importedEntries", [
     `Lean.TagDeclarationExtension.tag, `Lean.MapDeclarationExtension.insert]),
   (.noImportedData, "ScopedEnvExtension.lean pushScope/popScope only copy/restore the scope stack or change \
       delimiting flags; Classical.lean brackets a local instance in those scopes, and adds it through \
@@ -1608,6 +1632,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
 
 def siteTable : List (Name × SiteClass × String) := Id.run do
   let mut rows := siteGroups.flatMap fun (cls, why, ns) => ns.map fun n => (n, cls, why)
+  rows := rows ++ plantedPreciseRows.map fun (n, _) =>
+    (n, .recordsK1, "PLANTED: a precise reader that must be reported")
   let mut seen : NameSet := .ofList (rows.map (·.1))
   for (_, ws) in writers do
     for (n, _, why) in ws do
@@ -1698,10 +1724,10 @@ def reductionStops : List (Name × String) :=
 /-- Forwarding callers are explicit too, so a generic raw reader cannot accept an undigested
 extension without changing the inventory. -/
 def findExtReaders : List (Name × List Name × String) := [
-  (`Lean.Compiler.LCNF.getDeclCore?, [`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt],
-    "DeclExt forwarding; callers below bind the persistent DeclExt values"),
-  (`Lean.Compiler.LCNF.getSigCore?, [`Lean.Compiler.LCNF.impureSigExt],
-    "SigExt forwarding; getImpureSignature? binds the persistent signature table"),
+  (`Lean.Compiler.LCNF.getDigestedDeclCore?, [`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt],
+    "DeclExt forwarding; callers below bind the persistent DeclExt values, and getDeclCore? only a digested one"),
+  (`Lean.Compiler.LCNF.getDigestedSigCore?, [`Lean.Compiler.LCNF.impureSigExt],
+    "SigExt forwarding; getImpureSignature? binds the persistent signature table, and getSigCore? only a digested one"),
   (`Lean.Compiler.LCNF.getBaseDecl?, [`Lean.Compiler.LCNF.baseExt], "base-phase code"),
   (`Lean.Compiler.LCNF.getMonoDecl?, [`Lean.Compiler.LCNF.monoExt], "mono-phase code"),
   (`Lean.Compiler.LCNF.getImpureSignature?, [`Lean.Compiler.LCNF.impureSigExt], "impure signature"),
@@ -1710,6 +1736,14 @@ def findExtReaders : List (Name × List Name × String) := [
     "dead-branch summary"),
   (`Lean.Compiler.LCNF.getSpecEntryCore?, [`Lean.Compiler.LCNF.specExtension], "specialization information"),
   (`Lean.IR.findEnvDecl, [`Lean.IR.declMapExt], "IR code")]
+
+/-- The public compiler-table lookups that take any table: each passes it to its precise core (`findExtEntryByName?`
+through the core) only when `declDigestedCompilerTables` holds its name, and reads any other with `findExtEntry?`
+(LINUX-2693). `checkReadSites` checks that each one's value names the guard, the core and `findExtEntry?`, and is a
+coarse row, not a walked one. -/
+def findExtDispatchers : List (Name × Name × String) := [
+  (`Lean.Compiler.LCNF.getDeclCore?, `Lean.Compiler.LCNF.getDigestedDeclCore?, "a DeclExt it is passed"),
+  (`Lean.Compiler.LCNF.getSigCore?, `Lean.Compiler.LCNF.getDigestedSigCore?, "a SigExt it is passed")]
 
 abbrev RefGraph := Std.HashMap Name NameSet
 
@@ -1861,6 +1895,11 @@ def referenceGraph (env : Environment) (constants : List (Name × ConstantInfo))
     for d in Compiler.LCNF.baseExt.getModuleEntries env i ++ Compiler.LCNF.baseExt.getModuleIREntries env i ++
         Compiler.LCNF.monoExt.getModuleEntries env i ++ Compiler.LCNF.monoExt.getModuleIREntries env i do
       compiled := compiled.push (d.name, CompiledRefs.decl projections d)
+  -- The planted precise readers are this file's own declarations, whose compiled code no imported module holds; the
+  -- walk sees them through their local IR (a plain file compiles each definition as it elaborates it)
+  for d in IR.getDecls env do
+    if plantedPreciseRows.any (·.1 == d.name) then
+      compiled := compiled.push (d.name, NameSet.ofArray (IR.collectUsedDecls env [d]))
   let mut shared : Std.HashMap Name NameSet := compiled.foldl (init := {}) fun m (n, refs) =>
     if isSharedCode n then m.insert n (refs ++ m.getD n {}) else m
   for (n, ci) in constants do
@@ -2035,10 +2074,24 @@ def checkReadSites : CoreM Unit := do
         errors := errors.push s!"findExtEntryByName? caller `{caller}` passes unlisted extension `{passed}`"
   for (source, refs) in graph do
     if refs.contains `Lean.Compiler.LCNF.findExtEntryByName? ||
-        refs.contains `Lean.Compiler.LCNF.getDeclCore? || refs.contains `Lean.Compiler.LCNF.getSigCore? then
+        refs.contains `Lean.Compiler.LCNF.getDigestedDeclCore? ||
+        refs.contains `Lean.Compiler.LCNF.getDigestedSigCore? then
       unless (owners source).any (fun s => s == `Lean.Compiler.LCNF.findExtEntryByName? ||
-          findExtReaders.any (·.1 == s)) do
+          findExtReaders.any (·.1 == s) || findExtDispatchers.any (·.1 == s)) do
         errors := errors.push s!"findExtEntryByName? caller lacks an extension argument row: {source}"
+  -- A dispatcher reaches the precise core only behind the guard on the table's name, and is a coarse row
+  for (dispatcher, core, why) in findExtDispatchers do
+    if why.isEmpty then errors := errors.push s!"findExtEntryByName? dispatcher has no reason: {dispatcher}"
+    match env.find? dispatcher with
+    | some ci =>
+      -- By user name: the precise cores are private (`normalize` maps a private name to its user name)
+      let used := (ci.value? (allowOpaque := true)).map (·.getUsedConstants.map normalize) |>.getD #[]
+      for n in [`Lean.Compiler.LCNF.declDigestedCompilerTables, core, `Lean.Compiler.LCNF.findExtEntry?] do
+        unless used.contains n do
+          errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` does not name `{n}`"
+    | none => errors := errors.push s!"findExtEntryByName? dispatcher names no constant: {dispatcher}"
+    if (sites.find? dispatcher).any (·.1.walked) then
+      errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` is a walked row"
   let stops : NameSet := (walkStops ++ reductionStops).foldl (fun s (n, _) => s.insert n) {}
   -- An initialized declaration holds the value its initializer computed once, at initialization.
   let initialized : NameSet := constants.foldl (init := {}) fun s (n, _) =>
@@ -2058,6 +2111,14 @@ def checkReadSites : CoreM Unit := do
     for path in coarsePaths graph stop fun n base => n != stop && (initialized.contains n ||
         [n, base].any fun b => raw.contains b || stops.contains b || sites.contains b) do
       errors := errors.push s!"reduction walk stop reaches an unclassed coarse recording: {showPath path}"
+  -- Each planted reader must be reported, and its error is the planted one, not a finding.
+  for (planted, expected) in plantedPreciseRows do
+    let hits := errors.filter (·.startsWith expected)
+    if hits.isEmpty then
+      errors := errors.push s!"planted precise reader `{planted}` was not reported: the walk cannot see a precise \
+        reader that calls the coarse lookup"
+    else
+      errors := errors.filter (!·.startsWith expected)
   unless errors.isEmpty do
     throwError "imported-data read-site inventory found {errors.size} issue(s):\n{"\n".intercalate errors.toList}"
 

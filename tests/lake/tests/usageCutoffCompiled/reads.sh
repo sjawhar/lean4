@@ -790,7 +790,10 @@ rd_scoped_other_s0() { rd_scoped_key_s0; }
 rd_scoped_other_s1() {
   rd_scoped_key_a 1 $'namespace Bar\nrun_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env `Bar 7\nend Bar'
 }
-rd_scoped_other_c_check() { rd_kept && rd_message opened; }
+# `myScoped` is a workspace registration whose `addEntry` the import runs on every imported entry: its relaxed flags
+# (the simple scoped helper's `pureImport`) do not hold (`ToolchainMark`), so the import records
+# a read of its entries, and A's new entry in `Bar` compiles B again, with the same message (LINUX-2693).
+rd_scoped_other_c_check() { rd_built && rd_message opened; }
 
 rd_find_computed_s0() {
   rd_package; rd_find_a 1 10
@@ -1083,7 +1086,9 @@ open Lean
 EOF
 }
 rd_state_other_s1() { rd_state_other_a 2; }
-rd_state_other_c_check() { rd_kept && rd_message 'state: #\[1\]'; }
+# `ext2`'s `addImportedFn` is the registrant's own, so the import records a read of its entries (LINUX-2693): A's
+# changed `ext2` entry compiles B again, which still prints `ext1`'s state.
+rd_state_other_c_check() { rd_built && rd_message 'state: #\[1\]'; }
 
 # Real elaboration and code generation must keep their per-declaration/per-class precision.
 rd_none_a() {

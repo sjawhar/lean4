@@ -169,6 +169,11 @@ def processHeaderCore
     let env ← mkEmptyEnvironment
     let pos := inputCtx.fileMap.toPosition startPos
     pure (env, messages.add { fileName := inputCtx.fileName, data := toString e, pos := pos })
+  -- The heartbeats of this thread count from the end of the import (LINUX-2693): what the import allocated depends on
+  -- every imported module, so a count that included it would change with any of them, read or not, and a kept module
+  -- would replay a count a fresh compile does not print. A task of the pool starts its own count at zero
+  -- (`run_task`); this resets the thread that imported, on which the frontend goes on.
+  IO.setNumHeartbeats 0
   let env := env.setMainModule mainModule |>.setModulePackage package?
   let messages := checkDeprecatedImports env imports opts inputCtx startPos messages headerStx? origHeaderStx?
   let messages := checkModuleNamePortability mainModule inputCtx startPos messages
