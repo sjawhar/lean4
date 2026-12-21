@@ -11,7 +11,8 @@ source ../common.sh
 mkdir -p work && cd work
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_MEMO_PLANT
 unset LAKE_USAGE_CUTOFF_MEMO
-export LAKE_USAGE_CUTOFF=1
+# the decision lines (`usage cutoff: decision M: ...`) and the memo's lines, in a verbose build
+export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1
 
 OUT=.lake/build/lib/lean/P
 
@@ -72,13 +73,23 @@ held_build() {
   wait $pid && rc=0 || rc=$?
   cat held.out
 }
+# kept_stale -- in the held build (`held.out`), `P.Slow`'s compile bound `P.D` before the hook and the memo kept that
+# binding; `P.M`'s check, which comes after the hook, took it and kept `P.M`: the stale keep happened in that build
+kept_stale() {
+  test_exp $rc = 0
+  match_text "usage cutoff: memo bind P.D" held.out
+  match_text "usage cutoff: memo taken P.D" held.out
+  match_text "usage cutoff: decision P.M: upToDate" held.out
+  match_text "Replayed P.M" held.out
+}
 # next_build_compiles DIR -- the next build, after an edit to `P.E` that sends `P.M` to its check, compiles `P.M`
 # against the `P.D` on disk (`sharedValue := 3`): its proof fails, as it does from scratch, and `P.M` is not kept
 next_build_compiles() {
   ede "$1" 2
   "$LAKE" -d "$1" build -v P.R > produced.out 2>&1 && rc=0 || rc=$?
   cat produced.out
-  test_exp $rc = 1 && match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
+  test_exp $rc = 1 && match_text "usage cutoff: decision P.M: compile" produced.out &&
+    match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
 }
 
 mkpkg alt 3
@@ -91,8 +102,7 @@ mkpkg t
 touch t/release
 test_run -d t build P.R
 held_build t
-test_exp $rc = 0
-match_text "Replayed P.M" held.out
+kept_stale
 test_cmd next_build_compiles t
 # from scratch: the same failure
 mkpkg fresh
@@ -108,6 +118,7 @@ test_run -d c build P.R
 export LAKE_USAGE_MEMO_PLANT="$PWD/plant"
 held_build c
 test_exp $rc = 0
+match_text "usage cutoff: decision P.M: upToDate" held.out
 test_exp -d plant/P.D
 test_cmd_fails next_build_compiles c
 match_text "Replayed P.M" produced.out
@@ -122,6 +133,7 @@ export LAKE_USAGE_CUTOFF_MEMO=0
 held_build o
 unset LAKE_USAGE_CUTOFF_MEMO
 test_exp $rc = 1
+match_text "usage cutoff: decision P.M: compile" held.out
 match_text "P/M.lean" held.out
 no_match_text "Replayed P.M" held.out
 
