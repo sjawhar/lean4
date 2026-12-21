@@ -1823,8 +1823,8 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
       if bound.contains m then continue
       let some a := (memo.arts.find? m).bind (·.get? MemoArts) | continue
       unless a.paths == arts.toArrays.flatten do continue
-      -- as for a fact (`bindArts`): a decision that hashed a file of the module itself keeps those hashes
-      if ← a.paths.anyM fun p => return (← hashes.findStamped? p).isSome then continue
+      -- a decision that holds another hash of a file of the module (it hashed the file itself) hashes it again
+      if ← (a.paths.zip a.digests).anyM fun (p, d) => return (← hashes.find? p).any (· != d) then continue
       fromMemo := fromMemo.insert m a
     unless fromMemo.isEmpty do
       hashes.taken.modify fun all => fromMemo.fold (init := all) fun t _ a => Id.run do
@@ -2151,8 +2151,8 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     if let some b := (memo.bindings.find? (ImportFact.key m (viewOf m))).bind (·.get? MemoBinding) then
       if (importArts.find? m).any fun a => a.olean? == some b.olean && ImportView.of a == b.view &&
           a.toArrays.flatten == b.paths then
-        -- as for a fact (`bindFacts`): a decision that hashed a file of the binding itself keeps that hash
-        unless ← b.hashed.anyM fun (p, _) => return (← hashes.findStamped? p).isSome do
+        -- a decision that holds another hash of a file of the binding (it hashed the file itself) reads it again
+        unless ← b.hashed.anyM fun (p, d) => return (← hashes.find? p).any (· != d) do
           memoed := memoed.push (m, b)
           continue
     unmemoed := unmemoed.push m
@@ -2223,11 +2223,16 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   for m in slow, r in runs do
     if r.2 matches .ok (some _, _) then read := read + 1
     unless r.1.isEmpty do continue
-    let .ok (_, b, some hashed, (#[], .ok (some (olean, read?))), stamp?) := r.2 | continue
+    let .ok (_, b, hashed?, (#[], .ok (some (olean, read?))), stamp?) := r.2 | continue
     let view := viewOf m
     if usageMemoOn then
-      keepMemoBinding memo m
-        {olean, view, paths := pathsOf m, hashed := hashed.map fun (p, _, d) => (p, d), binding := b}
+      -- the hashes the binding compared: those its read stamped, or else those the decision holds, such as a
+      -- `module` file's artifact hashes that `modsysHash` took from the memo (`ContentHashes.taken`, no stamp)
+      let files : Array (FilePath × ModuleUsage.Digest) ← match hashed? with
+        | some hashed => pure (hashed.map fun (p, _, d) => (p, d))
+        | none => (read?.elim #[] (·.1)).filterMapM fun (p, _) => return (← hashes.find? p).map (p, ·)
+      keepMemoBinding memo m {olean, view, paths := pathsOf m, hashed := files, binding := b}
+    let some hashed := hashed? | continue
     let some stamp := stamp? | continue
     imports := imports.push
       (ImportFact.key m view,
@@ -2613,7 +2618,7 @@ it is that one): there, the closure does not compose from the direct imports' re
 record is of its own level, which is not what an importer loads under it, and a `module` importer's import flags vary),
 so the recursive check (`closureHash`, `UsageDecide.edgesCurrent`) does not apply. Each workspace module the compile loaded with digests
 must still be in the closure (`importArts`), at the level the compile loaded it (`ImportView.of`), with a binding
-(`boundKeyed`) whose header imports (`UsageImport.imports`) and compiler-table digest (`UsageImport.table`) are those
+(`importUsage?`) whose header imports (`UsageImport.imports`) and compiler-table digest (`UsageImport.table`) are those
 the compile recorded. With every header the same, the loader computes the same closure in the same order with the same
 levels, IR loads and data loads; each table digest the compile recorded is the stored one when that record held under
 its resolver (`Lean.ModuleUsage.importedTableDigest`), and its module's own check keeps that record current, since the
@@ -2627,26 +2632,31 @@ files, and no rows is no failure. Such a closure is composed from its direct imp
 workspace's rebuild of a `module` file below a row-checked plain intermediate can leave stale after that intermediate
 was checked: the intermediate records no closure edge to a `module` file (`importClosures` leaves them out), so
 `UsageDecide.edgesCurrent` cannot see it, and the importer's own rows of the `module` files are what still pin their headers
-and tables. Plain rows stay with the composed check, which covers the load order of plain files (design R5.7).
+and tables. Plain rows stay with the composed check, which covers the load order of plain files (design R5.7). The
+check binds the modules of the rows it compares, together (`readImports`), not the whole closure.
 -/
 def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHashes)
     (importArts : NameMap ImportArtifacts) (moduleFilesOnly : Bool := false) : JobM (Option String) := do
   if usage.closureFlat.isEmpty then
     return if moduleFilesOnly then none else some "its record has no closure rows"
-  let (view, bound) ← boundKeyed hashes importArts
-  let entries : NameMap ClosureEntry := view.entries.foldl (init := {}) fun m e => m.insert e.name e
   let snap ← usageFactsSnapshot
+  let mut toBind := #[]
   for row in usage.closureFlat do
-    let some e := entries.find? row.module
+    let some arts := importArts.find? row.module | continue
+    if (moduleFilesOnly && !arts.isModuleSystem) || !row.hasData then continue
+    if ← closureFindable snap row.module then toBind := toBind.push row.module
+  readImports hashes importArts toBind
+  for row in usage.closureFlat do
+    let some arts := importArts.find? row.module
       | if ← closureFindable snap row.module then return some s!"{row.module} left the closure" else continue
-    if moduleFilesOnly && !e.arts.isModuleSystem then continue
+    if moduleFilesOnly && !arts.isModuleSystem then continue
     unless row.hasData do continue
-    match ImportView.of e.arts with
+    match ImportView.of arts with
     | .plain => pure ()
     | .exported => if row.importAll then return some s!"{row.module} is loaded at its exported level now"
     | .private => unless row.importAll do return some s!"{row.module} is loaded with its private part now"
-    unless e.findable do continue
-    let some (_, imp) ← bound.usage? hashes importArts e
+    unless ← closureFindable snap row.module do continue
+    let some (_, imp) ← importUsage? hashes importArts row.module
       | return some s!"{row.module} has no usage key that binds its records"
     unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
     unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
