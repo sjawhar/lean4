@@ -30,19 +30,13 @@ printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 printf 'import K\ndef x : Nat := 0\n' > a/T/X.lean
 printf 'import T.X\nimport T.Slow\nimport T.Hold\ndef p : Nat := x\n' > a/T/P.lean
 
-# Lines of a command that holds the build of the module it is in until the test creates `release`. The two files are
-# under /tmp, which a compile's read record leaves out (`Lake.ModuleReads`): the compile sees `release` appear while it
-# runs, and a recorded read of a file that changed while the compile ran would leave `Hold` without a key, so that `P`
-# would compile for that, not for `K`'s pins
+# A line that holds the compile of the module it is in until the test creates `release`; the held compile writes
+# `release.waiting`. The runtime holds it (`hold_eval`), outside the compile's own observations, so that `Hold` keeps
+# its key and `P` compiles for `K`'s pins alone: a gate file that the compile polled or created itself would leave it
+# with none (`Lake.ModuleReads`)
 sync=$(mktemp -d /tmp/lake-modules-race.XXXXXX)
-waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$sync/ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$sync/release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the build"'
-}
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$sync/release"
+waiter() { hold_eval release; }
 # `T.Hold` reads `T.Slow`'s value, so it compiles whenever `slow` changes, and holds the build while it compiles; `P`,
 # which imports both and `X`, is decided after it.
 write_slow() { printf 'def slow : Nat := %s\n' "$1" > a/T/Slow.lean; }
@@ -55,15 +49,15 @@ touch "$sync/release"
 test_cmd usepack_has a/.lake/build/lib/lean/T/P.usepack k
 
 # The race: an edit to `Slow` that `P` does not read makes `P` stale; while `Slow` holds the build, `b` rebuilds `K`.
-rm -f "$sync/ready" "$sync/release"
+rm -f "$sync/release.waiting" "$sync/release"
 write_slow 1
 (cd a && "$LAKE" build -v T.P) > race.log 2>&1 &
 pid=$!
 for _ in $(seq 600); do
-  test -f "$sync/ready" && break
+  test -f "$sync/release.waiting" && break
   sleep 0.1
 done
-test_exp -f "$sync/ready"
+test_exp -f "$sync/release.waiting"
 write_k 'attribute [instance] l\n'
 (cd b && test_run build K)
 touch "$sync/release"
