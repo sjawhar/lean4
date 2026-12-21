@@ -13,7 +13,16 @@ Changes:
   `namespacesExt` keeps the order check, which Revision 13 had waived: `getNamespaces` enumerates the namespaces in an
   order that the order of their providers decides (review-usage-imports-r3.md R3-1); only its scoped reads, one
   namespace looked up, stay exempt. On F0, no compile of 9313 reads that whole state (Job
-  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there.
+  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there. Two public structures of Lean
+  core change, an interface change of core API: `Lean.Meta.SynthInstance.Context` gains the private field `unobserved`
+  (default `false`; only `SynthInstance.main` sets it, src/Lean/Meta/SynthInstance.lean:727), and
+  `Lean.Meta.SynthInstance.Instance` the field `cls` (default `.anonymous`). Code that builds an `Instance` with named
+  fields still elaborates, as `getInstancesFor` does for local instances; an anonymous constructor (`⟨…⟩`) of it no
+  longer does; whether code outside that file can still build a `Context` is untested (the private field may forbid it).
+  Nothing in Lean or Lake builds either outside that file, and F0 builds neither:
+  its one user of these internals, `MachCSLMeta/IpmFast.lean:69, :89`, calls `SynthInstance.getInstances`, whose
+  signature is unchanged, and reads `Instance.val`. The check is F0's compile-output comparison on the unmodified
+  commit (ARTIFACT.md).
 - Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
@@ -353,11 +362,11 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    - `Lean.Meta.SynthInstance.getInstances` (SynthInstance.lean:269), the public reader of the candidates, used by
      `Lean.Elab.ConfigEval` (src/Lean/Elab/ConfigEval/Util.lean:68) and open to any metaprogram: records the class
      (SynthInstance.lean:227);
-   - `SynthInstance.mkGeneratorNode?` (:289), which returns a generator node holding the candidates: records the class;
-   - the search's own nodes, `newSubgoal` (:297): unrecorded only in `SynthInstance.main`'s search, whose state no
-     caller receives (`Context.unobserved`, a private field that `main` alone sets, :190, :725); any other run of the
+   - `SynthInstance.mkGeneratorNode?` (:290), which returns a generator node holding the candidates: records the class;
+   - the search's own nodes, `newSubgoal` (:299): unrecorded only in `SynthInstance.main`'s search, whose state no
+     caller receives (`Context.unobserved`, a private field that `main` alone sets, :190, :727); any other run of the
      search's steps records the class;
-   - `generate` (:662) records the class when it tries a global candidate, a constant, as opposed to a local one, a
+   - `generate` (:664) records the class when it tries a global candidate, a constant, as opposed to a local one, a
      free variable;
    - the trace class `Meta.synthInstance.instances` prints the candidates in their order: with it on, the class is
      recorded (:259-262);
