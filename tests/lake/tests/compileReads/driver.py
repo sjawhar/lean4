@@ -117,6 +117,13 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   the tree's `data/sel.txt`, and opens it: keyed under the toolchain's directory (KEPT), and the record
                   keeps the observation, whose real path is not the toolchain's, else RECORD; `data/other.txt` changes.
                   With `LEAN_READ_RECORD_PLANT=prefix` (a writer that tests a spelling's raw prefix only), both must fail
+  save-existing   reads `Init/Prelude.olean` under the toolchain and saves its module data with `Lean.saveModuleData`
+                  over `data/snap.olean`, which exists before the build: the runtime's save through a temporary file and
+                  a rename observes nothing of the name, as a write through `IO.FS` over an existing file does (KEPT);
+                  `data/other.txt` changes
+  save-new        the same save at a name that does not exist before either build: the save records a create there,
+                  which the key does not determine (NO KEY, naming `data/snap.olean` (create)); the change removes the
+                  file again
 and two held rows, built twice with nothing changed: `renamed`, which lists a directory it made with `IO.FS.createTempDir`
 after a writer outside the compile renamed an entry into it (the runtime holds the compile between the two), must give
 no key (NO KEY), else KEPT; `restored`, which reads `data/sel.txt`, declared, while the test has rewritten it (`b`) and
@@ -523,9 +530,15 @@ RULE.update({
                   '    IO.FS.readFile (tc.toString ++ "/" ++ up ++ "@TREE_REL@/data/other.txt")', False),
     "tc-symlink": ('do\n    ' + TC + 'IO.FS.readFile (tc / "lib" / "lean" / "cachehit-ws-link.txt")', False),
 })
+# The saves of module data through the runtime (`Lean.saveModuleData`): over a file that exists, which observes
+# nothing of it, as a write through `IO.FS` over an existing file does; and at a new name, a create
+SAVE = ('do\n    ' + TC + 'let (d, _) ← Lean.readModuleData (tc / "lib" / "lean" / "Init" / "Prelude.olean")\n'
+        '    Lean.saveModuleData "data/snap.olean" `T.snap d\n    pure "saved"')
+RULE.update({"save-existing": (SAVE, False), "save-new": (SAVE, False)})
 # A toolchain row's import beyond `T.M`, and its observation: the path (under the toolchain, or `ws:` under the tree) and
 # the operation
-TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n"}
+TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n",
+              "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n"}
 TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/Init.olean", "open"),
           "tc-mmap": ("lib/lean/Init/Prelude.olean", "mmap"), "tc-dlopen": ("lib/lean/libLake_shared.so", "dlopen"),
           "tc-exec": ("bin/lean", "exec"), "tc-metadata": ("lib/lean/Init.olean", "metadata"),
@@ -534,14 +547,14 @@ TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/
 # The toolchain rows whose observation the record keeps; it leaves out the others'
 TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
-               "tc-exec", "tc-symlink")
+               "tc-exec", "tc-symlink", "save-existing")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
              "nokey-rewind": "data/sel.txt", "tc-metadata": "lib/lean/Init.olean", "tc-realpath": "/lib/lean'",
              "tc-listing": "/lib/lean'", "tc-dotdot": "data/other.txt", "nokey-remove": "data/flag'",
              "nokey-rename": "data/flag'", "nokey-link": "data/flag'", "nokey-rmdir": "data/d'",
-             "nokey-remove-reuse": "data/flag'"}
+             "nokey-remove-reuse": "data/flag'", "save-new": "data/snap.olean' (create)"}
 # The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied
 DESTRUCTIVE_RULES = ("nokey-remove", "nokey-rename", "nokey-link", "nokey-rmdir", "nokey-remove-reuse")
 
@@ -625,6 +638,9 @@ def rule_change(name, t):
         put(t / "data/flag", "x")
     elif name == "nokey-rmdir":
         (t / "data/d").mkdir(exist_ok=True)
+    elif name == "save-new":
+        # each build saves at a name that does not exist
+        (t / "data/snap.olean").unlink(missing_ok=True)
 
 
 WARNING = "which its key does not determine"
@@ -655,6 +671,8 @@ def rule_case(name, way):
     tmpfile.write_text("a\n")
     body = body.replace("@TMPFILE@", str(tmpfile)).replace("@TREE_REL@", str(t).lstrip("/"))
     rule_tree(t, body, declared, imports=TC_IMPORTS.get(name, ""))
+    if name == "save-existing":
+        put(t / "data/snap.olean", "a file the save replaces\n")
     (t / "data/link").symlink_to("sel.txt")
     # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
     cache = ROOT / f"{name}-{way}-cache"
