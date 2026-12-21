@@ -33,9 +33,10 @@ compiles (`ModuleReads.load`): a missing record never stands for a clean one.
 
 Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs, the header's load of the imports Lake builds (and,
 with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under the temporary
-directory, and under the compile's own directory, and the files a `needs` declaration (an `input_file` or
-`input_dir`) already puts in the key, which are keyed once, through it. Not seen by the record: a raw system call
-(e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
+directory, and under the compile's own directory. A file that a `needs` declaration also puts in the key (an
+`input_file` or `input_dir`) stays in the record: keying it twice is redundant, not wrong, and a trace's caption is no
+typed path (a custom target's trace can name a file whose content it does not hold). Not seen by the record: a raw
+system call (e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
 -/
 
 namespace Lake
@@ -188,7 +189,7 @@ public def realPathOrSelf (p : FilePath) : BaseIO String := do
 
 /--
 The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
-inputs `handed` (absolute and normalized: the source, the setup, plugins, dynlibs, the files `needs` keys), the paths
+inputs `handed` (absolute and normalized: the source, the setup, plugins, dynlibs), the paths
 under each directory of `dropDirs`, the toolchain's files, and the handed imports' artifacts `imports` where their key
 covers them, and the package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now.
 
@@ -239,9 +240,5 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
     unchanged := unchanged && (← readState p) == state
     files := files.push (rel, fp)
   return ({files := files.qsort (fun a b => compare a.1 b.1 == .lt)}, unchanged)
-
-/-- The captions of `t` and of every trace under it: an input file's trace has its path as caption. -/
-public partial def traceCaptions (t : BuildTrace) : Array String :=
-  t.inputs.foldl (init := #[t.caption]) fun acc i => acc ++ traceCaptions i
 
 end Lake
