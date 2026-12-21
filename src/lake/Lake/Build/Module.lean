@@ -2585,7 +2585,7 @@ def Module.buildLean
       (← mod.pkg.restoreAllArtifacts)
     let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
       (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
-      (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
+      (keepParsed := indexed)
     mod.packUsageRecords key?
   return arts
 
@@ -2826,8 +2826,9 @@ Records the module's outputs, `arts`, which are in the cache, in the usage index
 lookup can read them: they name a `.usekey` (in their pack, or as a file before packs), the build restores artifacts
 (`restore`), as a lookup requires, and usage cutoff can apply to the module. The entry has no archive and holds
 `log` and `remote?` from the same build as its outputs. With it goes the compact record of its `.usage` that the
-pre-filter reads (`compactUsage?`), unless the index has a usable one already (`hasCompactUsage`: it has the current
-format, decodes and was made from the `.usage` the key names). The entry is named by its dependency state
+pre-filter reads (`compactUsageToWrite?`, from this process's parse of that `.usage` when its compile made the key),
+unless the index has a usable one already (`hasCompactUsage`: it has the current format, decodes and was made from the
+`.usage` the key names). The entry is named by its dependency state
 (`usageIndexName`); a record that is not usable is written again here.
 -/
 def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (restore : Bool)
@@ -2849,12 +2850,8 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
     cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash name
   let compact? ← id do
     let some usage := arts.usagePath? | return none
-    let some usageArt := arts.usepack? <|> arts.usage? | return none
-    -- the record of the `.usage` this process's compile parsed, if it did (`takeCompactUsage?`)
-    let made? ← takeCompactUsage? usageArt.hash
-    if (← hasCompactUsage compact usekey) then return none
-    if let some made := made? then return made
-    compactUsage? usage
+    unless (arts.usepack? <|> arts.usage?).isSome do return none
+    compactUsageToWrite? compact usekey usage
   cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact? (remote? := remote?)
 
@@ -3066,9 +3063,12 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless ← timedStep mod.name "fin.usageDigest" (do return matchesDigest "usage" usageBytes) do return none
+    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`)
+    let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
+      (← mod.pkg.restoreAllArtifacts)
     timedStep mod.name "fin.writeUsekey" <|
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
-      (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash)) (usageBytes? := some usageBytes)
+      (inputHash? := some depTrace.hash) (keepParsed := indexed) (usageBytes? := some usageBytes)
   timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 

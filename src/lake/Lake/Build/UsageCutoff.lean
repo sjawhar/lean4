@@ -2090,12 +2090,13 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
   usage.kernelDisjoint presetup hashes importArts changed
 
 /--
-The `.usage` files this process's compiles wrote a key for, as `Module.writeUsekey` parsed them, with the digest of
-their bytes, by their artifact hash (`Artifact.hash`): the usage index's compact record of one is made from here
-(`takeCompactUsage?`), not from a second parse. An entry is removed when it is taken, and all are dropped once
-`maxParsedUsages` wait, so that compiles whose outputs no index takes cannot keep their records for the whole build.
+The `.usage` records this process's compiles wrote a key for, as `Module.writeUsekey` parsed them, by the digest of
+their bytes (`ModuleUsage.Digest.ofBytes`, the `usage` field of the key): the usage index's compact record of one is
+made from here (`compactUsageToWrite?`), not from a second parse. An entry is removed when it is taken, and all are
+dropped once `maxParsedUsages` wait, so that compiles whose outputs no index takes cannot keep their records for the
+whole build.
 -/
-builtin_initialize parsedUsages : Std.Mutex (Std.HashMap Hash (UsageSidecar × ModuleUsage.Digest)) ←
+builtin_initialize parsedUsages : Std.Mutex (Std.HashMap ModuleUsage.Digest UsageSidecar) ←
   Std.Mutex.new {}
 
 /-- How many entries `parsedUsages` holds at most. -/
@@ -2130,8 +2131,8 @@ Another workspace can rebuild that dependency while this module compiles, so a m
 it can have an ordinary key by the time the compile ends; the key is made only when neither the state the compile read
 nor the state now has an untrusted closure module. The key also records `inputHash?`, the input hash of the compile,
 so that a build that later keeps these outputs for another input can name the compile that made them
-(`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
-index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+(`queueRemoteAlias`). With `keepParsed`, it keeps the `.usage` it read for the usage index when it makes the key
+(`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
 `usageBytes?` supplies the exact bytes already checked against the service's digest. The key
 requires matching source stamps from before the source was hashed and after the compile
 (`sourceKeyMetadata?`), even if the old bytes were restored.
@@ -2140,7 +2141,7 @@ Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    (keepParsed := false) (usageBytes? : Option ByteArray := none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2189,11 +2190,11 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("importer", usage.importerJson)
   ]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
-  if let some art := usageArt? then
+  if keepParsed then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
     -- does not cache; an entry no build takes is dropped at the next insert past `maxParsedUsages`
     parsedUsages.atomically <| modify fun m =>
-      (if m.size ≥ maxParsedUsages then {} else m).insert art (usage, usageDigest)
+      (if m.size ≥ maxParsedUsages then {} else m).insert usageDigest usage
   return some key.compress.toUTF8
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
@@ -2678,25 +2679,9 @@ def readHeader? (file : FilePath) : BaseIO (Option Header) := do
 end PrefilterUsage
 
 /--
-The compact record (`PrefilterUsage.encode`) of the `.usage` record at the sidecar path `path` (`Lake.UsagePack`), a
-cached compile's that a usage index entry names, or `none` if it cannot be read or parsed, or has another format
-version (it is then never read in its place).
--/
-public def compactUsage? (path : FilePath) : BaseIO (Option ByteArray) := do
-  let .ok (some bytes) ← (UsagePack.readSidecarBytes? path).toBaseIO | return none
-  let .ok (some usage) := UsageSidecar.parse? bytes | return none
-  return usage.toPrefilter.encode (ModuleUsage.Digest.ofBytes bytes)
-
-/-- `compactUsage?` of the `.usage` with artifact hash `art` that `Module.writeUsekey` parsed in this process
-(`parsedUsages`), which it removes, if there is one; `none` otherwise. -/
-public def takeCompactUsage? (art : Hash) : BaseIO (Option (Option ByteArray)) := do
-  let parsed? ← parsedUsages.atomically (modifyGet fun m => (m[art]?, m.erase art))
-  return parsed?.map fun (usage, digest) => usage.toPrefilter.encode digest
-
-/--
-The compact record at `compactFile` (`compactUsage?`) if it decodes and was made from a `.usage` with the digest
-`usage`, the one the compile's key records: the only record any reader takes. With `current`, only a record of the
-current format (`PrefilterUsage.isCurrent`). `none` otherwise.
+The compact record at `compactFile` (`compactUsageToWrite?`) if it decodes and was made from a `.usage` with the
+digest `usage`, the one the compile's key records: the only record any reader takes. With `current`, only a record of
+the current format (`PrefilterUsage.isCurrent`). `none` otherwise.
 -/
 def readCompactUsage? (compactFile : FilePath) (usage : ModuleUsage.Digest) (current := false) :
     BaseIO (Option PrefilterUsage) := do
@@ -2721,12 +2706,28 @@ public def hasCompactUsage (compactFile usekeyFile : FilePath) : BaseIO Bool := 
   return (← readCompactUsage? compactFile key.usage (current := true)).isSome
 
 /--
+The compact record (`PrefilterUsage.encode`) of the `.usage` at the sidecar path `usageFile` (`Lake.UsagePack`) that
+`Module.indexUsage` writes beside its usage index entry, or `none` when the index has a usable one at `compactFile` for
+the compile whose `.usekey` is at `usekeyFile` (`hasCompactUsage`), or the `.usage` cannot be read or parsed, or has
+another format version (the record is then never read in its place). The record is made from this process's parse of
+that `.usage` (`parsedUsages`, by the digest of its bytes), which it removes, if there is one, else from a parse of its
+bytes.
+-/
+public def compactUsageToWrite? (compactFile usekeyFile usageFile : FilePath) : BaseIO (Option ByteArray) := do
+  let .ok (some bytes) ← (UsagePack.readSidecarBytes? usageFile).toBaseIO | return none
+  let usage := ModuleUsage.Digest.ofBytes bytes
+  let parsed? ← parsedUsages.atomically (modifyGet fun m => (m[usage]?, m.erase usage))
+  if (← hasCompactUsage compactFile usekeyFile) then return none
+  let some parsed := parsed? <|> (UsageSidecar.parse? bytes).toOption.join | return none
+  return parsed.toPrefilter.encode usage
+
+/--
 Reads what the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: from the compile's
-compact record at `compactFile` (`compactUsage?`), if it decodes and was made from a `.usage` with the digest `usage`,
-the one the compile's key records (`readCompactUsage?`); else from the `.usage` at `usageFile`, without checking its
-digest. Both give the same values while the cached `.usage` has the bytes its key names; the check that decides
-(`Module.usageVerdict`) reads it by that digest. `none` if neither can be read, or the `.usage` cannot be parsed or
-has another format version.
+compact record at `compactFile` (`compactUsageToWrite?`), if it decodes and was made from a `.usage` with the digest
+`usage`, the one the compile's key records (`readCompactUsage?`); else from the `.usage` at `usageFile`, without
+checking its digest. Both give the same values while the cached `.usage` has the bytes its key names; the check that
+decides (`Module.usageVerdict`) reads it by that digest. `none` if neither can be read, or the `.usage` cannot be parsed
+or has another format version.
 -/
 def readCandidateUsage? (compactFile usageFile : FilePath) (usage : ModuleUsage.Digest) :
     BaseIO (Option PrefilterUsage) := do
