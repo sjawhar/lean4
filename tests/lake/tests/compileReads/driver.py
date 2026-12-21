@@ -24,6 +24,17 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   symlink    reads `link/sel.txt`, where `link` is a link in the workspace to a directory outside it (beside the
              tree, not under the toolchain or /tmp): Lake leaves out only the toolchain's files, by their real paths,
              so the file stays in the record (state 1 changes the file outside). Plain way only.
+  dotdot     reads `link/../T/N.lean`, where `link` is a link in the workspace to `subdir` of a directory outside it:
+             the read reaches that directory's `T/N.lean`, not the module's source, whose name the path spells once
+             `..` is cancelled without the filesystem (state 1 changes the outside file only)
+  crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
+             writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
+             hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
+             nothing changed does not compile `T.N` again (else RECOMPILED)
+  declkeep   (cutoff way only) `T.N` uses `T.a` of its import `T.M` and holds `include_str "../data/sel.txt"`, a file
+             the library declares through `needs`; state 1 adds an unrelated declaration to `T.M` and changes nothing
+             else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
+             (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
 Each runs in the way `plain` (usage cutoff off) and the way `cutoff` (usage cutoff on; the state-1 edit also adds an
 unrelated declaration to `T.M`, which `T.N` imports, so that the cutoff decides).
 
@@ -64,10 +75,14 @@ READ = {
     "spawnpath": f'IO.Process.run {{cmd := "{PATH_PROGRAM}"}}',
     "changed": 'IO.FS.readFile "data/sel.txt"',
     "symlink": 'IO.FS.readFile "link/sel.txt"',
+    "dotdot": 'IO.FS.readFile "link/../T/N.lean"',
+    "crlf": 'pure (if (← IO.FS.readBinFile "T/N.lean").toList.contains 13 then "crlf" else "lf")',
 }
 
 
 def module(case):
+    if case == "declkeep":
+        return 'import T.M\ndef T.n : Nat := T.a\ndef T.s : String := include_str "../data/sel.txt"\n'
     if case == "includestr":
         body = '  let v := include_str "sel.txt"\n'
     else:
@@ -91,7 +106,7 @@ def put(p, text, mode=None):
 def write_state(p, case, way, state):
     v = "b" if state else "a"
     libs = '[[lean_lib]]\nname = "T"\n'
-    if case == "declared":
+    if case in ("declared", "declkeep"):
         libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
                 '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
     if case == "caption":
@@ -102,10 +117,15 @@ def write_state(p, case, way, state):
     else:
         put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
     put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
-    put(p / "T/N.lean", module(case))
+    if case == "crlf":
+        (p / "T").mkdir(parents=True, exist_ok=True)
+        text = module(case)
+        (p / "T/N.lean").write_bytes((text.replace("\n", "\r\n") if state == 0 else text).encode())
+    else:
+        put(p / "T/N.lean", module(case))
     shutil.rmtree(p / "data", ignore_errors=True)
     (p / "data").mkdir(parents=True)
-    put(p / "data/sel.txt", v + "\n")
+    put(p / "data/sel.txt", ("a" if case == "declkeep" else v) + "\n")
     put(p / "T/sel.txt", v + "\n")
     if case == "readdir" and state:
         put(p / "data/extra", "x\n")
@@ -117,6 +137,12 @@ def write_state(p, case, way, state):
         put(outside / "sel.txt", v + "\n")
         if not (p / "link").is_symlink():
             (p / "link").symlink_to(outside, target_is_directory=True)
+    if case == "dotdot":
+        outside = p.parent / f"{p.name}-outside"
+        (outside / "subdir").mkdir(parents=True, exist_ok=True)
+        put(outside / "T/N.lean", v + "\n")
+        if not (p / "link").is_symlink():
+            (p / "link").symlink_to(outside / "subdir", target_is_directory=True)
 
 
 def set_path_program(state):
@@ -201,7 +227,7 @@ def case(case, way):
             set_path_program(1)
         b1 = run(f1, name + "-f1", False, extra)
         s1 = run(inc, name + "-s1", cutoff, extra)
-        again = run(inc, name + "-again", cutoff) if case == "declared" else None
+        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf") else None
     finally:
         if case == "spawnpath":
             (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
@@ -215,7 +241,12 @@ def case(case, way):
     record = inc / ".lake/build/lib/lean/T/N.reads.json"
     if case in ("declared", "caption"):
         row["in_read_record"] = record.exists() and "data/sel.txt" in record.read_text()
-    if any(x["exit"] or x["value"] is None for x in [b0, b1, s0, s1] + ([again] if again else [])):
+    if case == "declkeep":
+        # The fresh builds agree by design and print nothing: the state-1 build must keep `T.N`
+        ok = not any(x["exit"] for x in [b0, b1, s0, s1])
+        status = "INVALID" if not ok else ("RECOMPILED" if s1["built"] else "NO GAP")
+        row["in_read_record"] = record.exists() and "data/sel.txt" in record.read_text()
+    elif any(x["exit"] or x["value"] is None for x in [b0, b1, s0, s1] + ([again] if again else [])):
         status = "INVALID"
     elif b0["value"] == b1["value"]:
         status = "INVALID"
@@ -232,8 +263,8 @@ def case(case, way):
 
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
-                          "caption")
-                         for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain"]
+                          "caption", "dotdot", "crlf")
+                         for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
 for n in names:
     c, w = n.rsplit("-", 1)
     case(c, w)
