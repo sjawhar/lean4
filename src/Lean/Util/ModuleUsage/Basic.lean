@@ -120,6 +120,20 @@ def TreeKind.key : TreeKind → UsageKey
 landed is dropped, so that it does not run by default. Lake's decision reads whole the union of the two. -/
 def UsageKey.releaseDefaultOff : Array UsageKey := #[]
 
+/-- The read sites the finer keys record, as `<site rule>.<lookup>`: each a lookup of an indexed extension whose read a
+key records, and each with a probe command `hbprobe.site.<site>` and its twin in tests/elab/heartbeatReportProbe.lean,
+which tests/elab/heartbeatReportProbeCheck.lean holds to this list (LINUX-4034's c-heartbeats: recording adds no
+heartbeat). -/
+def recordedReadSites : Array String := #[
+  -- simp: the queries of the simp set's tries, the names rewriting asks about, rewriting itself (its queries and the
+  -- entries they return), and the by-key reads of the set
+  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLemma", "simp.rewrite",
+  "simp.tactic",
+  -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
+  "simprocs.getMatchWithExtra",
+  -- instances: a class's lookup, its unification query and the entries it returns
+  "inst.getInstances"]
+
 scoped instance : Inhabited TreeKind := ⟨.strict⟩
 scoped instance : BEq TreeKind := ⟨fun a b => a.toNat == b.toNat⟩
 
