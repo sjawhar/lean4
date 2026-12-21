@@ -10,7 +10,7 @@
 #   plain     usage cutoff off
 #   cutoff    usage cutoff on
 #   toolchain (control) `T.N` imports `Lean` and nothing else: its second build compiles nothing, and its read record
-#             names no file (`N.reads.json` is absent)
+#             names no file (`"files":[]`)
 # Each read case builds states 0 and 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
 # in one tree. Result: GAP when the state-1 build did not compile `T.N` and printed another value than the fresh
 # state-1 build; NO GAP when it printed the fresh value; INVALID when a build failed or the fresh builds agree. The
@@ -83,15 +83,18 @@ rc0=$(build "$c" "$c-s0.out" false)
 rc1=$(build "$c" "$c-s1.out" false)
 cat "$c-s0.out" "$c-s1.out"
 record="$c/ws/.lake/build/lib/lean/T/N.reads.json"
+# Every compile writes its read record; the control's names no file (`"files":[]`)
+names_files=no
+if [ -e "$record" ] && ! grep -q '"files":\[\]' "$record"; then names_files=yes; fi
 if [ "$rc0" -ne 0 ] || [ "$rc1" -ne 0 ] || [ -z "$(value "$c-s0.out")" ]; then
   status=INVALID
-elif grep -qE 'Built T\.N\b' "$c-s1.out" || [ -e "$record" ]; then
+elif grep -qE 'Built T\.N\b' "$c-s1.out" || [ "$names_files" = yes ]; then
   status=REKEYED
-  [ -e "$record" ] && cat "$record"
+  if [ -e "$record" ]; then cat "$record"; fi
 else
   status=KEPT
 fi
-echo "LAYER1-RESULT[$c]: $status: second build $(grep -qE 'Built T\.N\b' "$c-s1.out" && echo compiled || echo 'did not compile') T.N; read record $([ -e "$record" ] && echo present || echo absent)"
+echo "LAYER1-RESULT[$c]: $status: second build $(grep -qE 'Built T\.N\b' "$c-s1.out" && echo compiled || echo 'did not compile') T.N; read record names a file: $names_files"
 results+=("[\"$c\", \"$status\"]")
 
 echo "LAYER1-SUMMARY: [$(IFS=,; echo "${results[*]}" | sed 's/\]\[/], [/g')]"

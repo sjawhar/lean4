@@ -79,13 +79,14 @@ export RESERVOIR_API_URL="$URL/ok/api/v1"
 export ELAN_TOOLCHAIN=
 
 # The `Test` library transfers one bundle per module, each of which a
-# build unpacks into an olean, an ilean, and a C file
+# build unpacks into an olean, an ilean, a C file, and a read record (the
+# two modules' records are known and empty, one artifact)
 NUM_ARTS=2
-NUM_REPLAY_ARTS=8
+NUM_REPLAY_ARTS=9
 
 # The `dep` package's library has a single module
 NUM_DEP_ARTS=1
-NUM_DEP_REPLAY_ARTS=4
+NUM_DEP_REPLAY_ARTS=5
 
 # Runs a command with the cache endpoints set through the environment,
 # which is the deprecated alternative to a configured service

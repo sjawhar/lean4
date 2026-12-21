@@ -53,7 +53,9 @@ public def isCacheExtension (ext : String) : Bool :=
   ext == "" || ext == "art" || ext == "olean" || ext == "olean.server" ||
   ext == "olean.private" || ext == "ilean" || ext == "ir.sig" || ext == "ir" ||
   ext == "c" || ext == "bc" || ext == "o" || ext == "a" || ext == "so" ||
-  ext == "dylib" || ext == "dll" || ext == "exe" || ext == "ltar"
+  ext == "dylib" || ext == "dll" || ext == "exe" || ext == "ltar" ||
+  -- A module's read record (`Lake.ModuleReads`), one of its outputs
+  ext == "reads.json"
 
 public instance : ToString ArtifactDescr := ⟨(·.relPath.toString)⟩
 public instance : ToJson ArtifactDescr := ⟨(toJson ·.relPath)⟩

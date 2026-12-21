@@ -71,8 +71,9 @@ match_text olean .lake/cache/outputs/test/*.json
 no_match_text reservoir .lake/cache/outputs/test/*.json
 LAKE_ARTIFACT_CACHE=true test_not_out "leantar" build +Test --no-build -v
 
-# Test that Lake prefers the local trace outputs over the cache
-rm -f .lake/build/lib/lean/*.[!t]*
+# Test that Lake prefers the local trace outputs over the cache. The trace and the read record stay: a module with a
+# trace and no read record compiles (a missing record is not known)
+find .lake/build/lib/lean -maxdepth 1 -type f ! -name '*.trace' ! -name '*.reads.json' -delete
 test_run cache add .lake/outputs.jsonl
 match_text ltar .lake/cache/outputs/test/*.json
 LAKE_ARTIFACT_CACHE=true test_not_out "leantar" build +Test --no-build -v

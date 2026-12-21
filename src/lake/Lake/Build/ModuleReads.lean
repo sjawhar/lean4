@@ -102,8 +102,14 @@ public def ModuleReads.load (file : FilePath) (fresh : Bool) : BaseIO ModuleRead
     | .ok r => return r
     | .error _ => return .unknown
 
-/-- Writes the record to `file`, a known record with no files included. -/
-public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit :=
+/--
+Writes the record to `file`, a known record with no files included. A file already there goes first: it can be a
+link to the Lake cache's copy of an earlier record (a restore links outputs), which writing in place would change.
+-/
+public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := do
+  match ← (IO.FS.removeFile file).toBaseIO with
+  | .ok _ | .error (.noFileOrDirectory ..) => pure ()
+  | .error e => throw e
   IO.FS.writeFile file self.toJson.compress
 
 /--
