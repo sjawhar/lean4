@@ -536,7 +536,7 @@ import Lean
 import T.A
 open Lean
 #eval show CoreM Unit from do
-  IO.println s!"value={indirectExtraModUses (← getEnv) `T.foo};"
+  IO.println s!"value={(← indirectExtraModUses (← getEnv) `T.foo)};"
 EOF
 }
 

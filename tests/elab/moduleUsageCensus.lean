@@ -2084,7 +2084,8 @@ def checkReadSites : CoreM Unit := do
     if why.isEmpty then errors := errors.push s!"findExtEntryByName? dispatcher has no reason: {dispatcher}"
     match env.find? dispatcher with
     | some ci =>
-      let used := (ci.value? (allowOpaque := true)).map (·.getUsedConstants) |>.getD #[]
+      -- By user name: the precise cores are private (`normalize` maps a private name to its user name)
+      let used := (ci.value? (allowOpaque := true)).map (·.getUsedConstants.map normalize) |>.getD #[]
       for n in [`Lean.Compiler.LCNF.declDigestedCompilerTables, core, `Lean.Compiler.LCNF.findExtEntry?] do
         unless used.contains n do
           errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` does not name `{n}`"

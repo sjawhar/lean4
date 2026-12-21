@@ -166,15 +166,19 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
 /-- `ext`'s entry for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
-`declDigestedCompilerTables` only (`baseExt`, `monoExt`), whose entries the declaration's usage digest covers. -/
+`declDigestedCompilerTables` only (`baseExt`, `monoExt`), whose entries the declaration's usage digest covers. Private,
+so that no caller passes it another table: the public lookups are `getDeclCore?`, which checks the table's name, and
+`getBaseDecl?` and `getMonoDecl?`, which pass a fixed digested table (LINUX-2693). -/
 @[noinline]
-def getDigestedDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+private def getDigestedDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
   findExtEntryByName? env ext declName findDeclAtSorted? (·.find?)
 
 /-- `ext`'s signature for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
-`declDigestedCompilerTables` only (`impureSigExt`), whose entries the declaration's usage digest covers. -/
+`declDigestedCompilerTables` only (`impureSigExt`), whose entries the declaration's usage digest covers. Private, so
+that no caller passes it another table: the public lookups are `getSigCore?`, which checks the table's name, and
+`getImpureSignature?`, which passes `impureSigExt` (LINUX-2693). -/
 @[noinline]
-def getDigestedSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+private def getDigestedSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
   findExtEntryByName? env ext declName findSigAtSorted? (·.find?)
 
 /--
@@ -201,9 +205,14 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
   else
     findExtEntry? env ext declName findSigAtSorted? (·.find?)
 
+/-- The base-phase code of `declName` (`getDigestedDeclCore?` of `baseExt`). Not inlined: its body calls the private
+precise core, which a copy in other code would call too (LINUX-2693). -/
+@[noinline]
 def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
   return getDigestedDeclCore? (← getEnv) baseExt declName
 
+/-- The mono-phase code of `declName` (`getDigestedDeclCore?` of `monoExt`). Not inlined, as `getBaseDecl?`. -/
+@[noinline]
 def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
   return getDigestedDeclCore? (← getEnv) monoExt declName
 
@@ -213,6 +222,8 @@ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
 def getLocalImpureDecls : CoreM (Array Name) := do
   return impureExt.getState (← getEnv) |>.toArray |>.map (·.fst)
 
+/-- The impure signature of `declName` (`getDigestedSigCore?` of `impureSigExt`). Not inlined, as `getBaseDecl?`. -/
+@[noinline]
 def getImpureSignature? (declName : Name) : CoreM (Option (Signature .impure)) := do
   return getDigestedSigCore? (← getEnv) impureSigExt declName
 

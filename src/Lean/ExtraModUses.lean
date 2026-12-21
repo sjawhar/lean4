@@ -118,15 +118,22 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
 
 /--
 The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
-It records `declName` as resolved, a lookup that found no module too (`noteResolved`): those indirect uses are in each
-module's provides digest (`ModuleUsage.ownIndirect`), so Lake compiles the caller again when a module of its closure
-starts or stops giving that name one. A recording reader: monomorphic, not inlined and not specialized, so that no other
-code, the toolchain's or a workspace's, gets a copy of the unrecorded read in it. `recordExtraModUseFromDecl` is generic
-and its callers specialize it, so a copy of that read in it would sit in the caller's own code, where the interpreter
-names the reader for the module it runs for (LINUX-2693).
+It records `declName` as resolved, a lookup that found no module too (`noteResolved`), so that Lake compiles the caller
+again when a module of its closure starts to give that name one; and, with usage recording on, an extra module use of
+each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module changes, as
+it does when it stops giving that name one. A recording reader: monomorphic, not inlined and not specialized, so that
+no other code, the toolchain's or a workspace's, gets a copy of the unrecorded read in it. `recordExtraModUseFromDecl`
+is generic and its callers specialize it, so a copy of that read in it would sit in the caller's own code, where the
+interpreter names the reader for the module it runs for (LINUX-2693).
 -/
-@[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) : Array Name :=
-  (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
+@[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
+    BaseIO (Array Name) := do
+  let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
+  if (← usageRecordingEnabled) then
+    for mod in mods do
+      recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e))
+        { module := mod, isExported := env.isExporting, isMeta := false }
+  return mods
 
 /--
 Records an additional import dependency for the current module, using `Environment.isExporting` as
@@ -150,7 +157,9 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    for indirect in indirectExtraModUses (← getEnv) declName do
+    -- `m` lifts `IO` only, so the reader's `BaseIO` goes through `IO`
+    let indirects ← (liftM (indirectExtraModUses (← getEnv) declName) : IO (Array Name))
+    for indirect in indirects do
       recordExtraModUseCore indirect (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←

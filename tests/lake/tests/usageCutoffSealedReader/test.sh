@@ -63,8 +63,10 @@
 #                          it; N reads it with the public `getSigCore?`, which records T.m1 alone for a fixed table
 #   customdecl     NO GAP  the same with a declaration table (`mkDeclExt`) read with the public `getDeclCore?`
 #   customextcore  NO GAP  customext's table read with the precise core `getDigestedSigCore?` directly, which records
-#                          T.m1 alone for any table it is passed (V5SealReview's P2 on 489e603fbe)
-#   customdeclcore NO GAP  customdecl's table read with `getDigestedDeclCore?` directly
+#                          T.m1 alone for any table it is passed (V5SealReview's P2 on 489e603fbe); it is private, so N
+#                          reaches it by its built private name (`priv%`), as a workspace that bypasses the checked
+#                          `getSigCore?` would
+#   customdeclcore NO GAP  customdecl's table read with `getDigestedDeclCore?` the same way
 #   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
 #                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
 #                          declares T.m2
@@ -284,9 +286,13 @@ def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
     customdecl)
       imports=''; count='((Lean.Compiler.LCNF.getDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customextcore)
-      imports=''; count='((Lean.Compiler.LCNF.getDigestedSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedSigCore?) env T.myExt `T.m1)'
+      count+='.map (·.levelParams.length)).getD 0' ;;
     customdeclcore)
-      imports=''; count='((Lean.Compiler.LCNF.getDigestedDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedDeclCore?) env T.myExt `T.m1)'
+      count+='.map (·.levelParams.length)).getD 0' ;;
     genericreader|genericraw)
       { printf 'import Lean\n%s\n' "$PRIV"
         printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'

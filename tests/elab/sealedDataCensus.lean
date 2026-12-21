@@ -205,10 +205,18 @@ def allowed : List (Name × String) := [
     module's own state (addImportedFn, EnvExtension.lean:196), EnvExtension.lean:239-247"),
   (`Lean.MapDeclarationExtension.contains, "records noteUsageDecl for an imported declaration; otherwise reads the \
     module's own state (addImportedFn, EnvExtension.lean:196), EnvExtension.lean:250-255"),
-  (`Lean.Compiler.LCNF.getDigestedDeclCore?, "calls findExtEntryByName?, which records noteFound \
-    (LCNF/Basic.lean:1289-1299), PhaseExt.lean:158-159"),
-  (`Lean.Compiler.LCNF.getDigestedSigCore?, "calls findExtEntryByName?, which records noteFound \
-    (LCNF/Basic.lean:1289-1299), PhaseExt.lean:164-165"),
+  (`Lean.Compiler.LCNF.getDeclCore?, "calls the private precise core getDigestedDeclCore? only for a table of \
+    declDigestedCompilerTables, and findExtEntry?, which records the module arrays and the state, for any other, \
+    PhaseExt.lean:190-194; it is not inlined"),
+  (`Lean.Compiler.LCNF.getSigCore?, "calls the private precise core getDigestedSigCore? only for a table of \
+    declDigestedCompilerTables, and findExtEntry? for any other, PhaseExt.lean:202-206; it is not inlined"),
+  (`Lean.Compiler.LCNF.getBaseDecl?, "calls the private precise core getDigestedDeclCore? with baseExt, a table of \
+    declDigestedCompilerTables (its findExtEntryByName? records noteFound, LCNF/Basic.lean:1289-1299), \
+    PhaseExt.lean:211-212; it is not inlined"),
+  (`Lean.Compiler.LCNF.getMonoDecl?, "calls getDigestedDeclCore? with monoExt, a table of \
+    declDigestedCompilerTables, PhaseExt.lean:216-217; it is not inlined"),
+  (`Lean.Compiler.LCNF.getImpureSignature?, "calls getDigestedSigCore? with impureSigExt, a table of \
+    declDigestedCompilerTables, PhaseExt.lean:227-228; it is not inlined"),
   (`Lean.Compiler.LCNF.getSpecEntryCore?, "calls findExtEntryByName?, which records noteFound \
     (LCNF/Basic.lean:1289-1299), SpecInfo.lean:276-277"),
   (`Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, "calls findExtEntryByName?, which records noteFound \
@@ -261,9 +269,9 @@ def allowed : List (Name × String) := [
     CollectAxioms.lean:189-193"),
   (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:199-200"),
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
-  (`Lean.indirectExtraModUses, "records the declaration as resolved (noteResolved) and returns the names of the \
-    imported modules that gave it a non-local attribute, which the provides digests hold (indirectModUseIdxs, \
-    ExtraModUses.lean:42-46, 128-129)"),
+  (`Lean.indirectExtraModUses, "records the declaration as resolved (noteResolved) and an extra module use of each \
+    imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
+    ExtraModUses.lean:42-46, 129-136"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1561-1574"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
