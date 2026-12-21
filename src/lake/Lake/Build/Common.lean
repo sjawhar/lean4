@@ -738,6 +738,31 @@ def readEntryBytes? (file : FilePath) (text : Bool) : IO (Option (ByteArray × H
   else
     return some (contents, Hash.ofByteArray contents)
 
+/-- The device and inode of the object `path` names now (following links), if any. -/
+public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
+  match ← path.metadata.toBaseIO with
+  | .ok m => return some (m.device, m.inode)
+  | .error _ => return none
+
+/--
+The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two agree,
+so that the hash is of that object; else `none`.
+-/
+@[specialize] public def withFileId [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
+    m (α × Option (UInt64 × UInt64)) := do
+  let before ← fileId? path
+  let a ← take
+  let after ← fileId? path
+  return (a, if before == after then before else none)
+
+/--
+The identity (`Artifact.id?`) of `file` where it is the cache entry `entry` (the same device and inode), which holds the
+bytes its name records; else `none`.
+-/
+public def entryId? (file entry : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
+  let e ← fileId? entry
+  return if e.isSome && (← fileId? file) == e then e else none
+
 /--
 Like `Cache.saveArtifact`, but if `expected?` is a hash that `file`'s contents do not have,
 caches nothing, leaves `file` and its `.hash` untouched, and returns `file`'s actual hash (`none`
@@ -747,7 +772,7 @@ public def Cache.saveArtifactIfMatches
   (cache : Cache) (file : FilePath) (expected? : Option Hash)
   (ext := "art") (text exe useLocalFile := false) (writeHash := true)
 : LogIO (Except (Option Hash) Artifact) := do
-  let some (bytes, hash) ← cacheIO <| readEntryBytes? file text
+  let (some (bytes, hash), fileId) ← withFileId file (cacheIO <| readEntryBytes? file text)
     | if expected?.isSome then return .error none else
         error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
   if let some expected := expected? then
@@ -764,7 +789,9 @@ public def Cache.saveArtifactIfMatches
     if writeHash then writeFileHash file hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
-  return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
+  -- The cache entry holds the bytes its name records; `file`, those it had when read
+  let id? ← if path == cacheFile then fileId? cacheFile else pure fileId
+  return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached, id?}
 
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
@@ -947,9 +974,10 @@ public def resolveArtifact
 : JobM Artifact := do
   let ws ← getWorkspace
   let path := ws.lakeCache.artifactDir / descr.relPath
+  -- A cache entry holds the bytes its name records, so its identity now is that of its hash
   match (← getMTime path |>.toBaseIO) with
   | .ok mtime =>
-    return {descr, path, mtime}
+    return {descr, path, mtime, id? := ← fileId? path}
   | .error (.noFileOrDirectory ..) => withLogErrorPos do
     -- we redownload artifacts on any error
     if let some serviceName := service? then
@@ -996,7 +1024,7 @@ public def resolveArtifact
           logWarning s!"could not mark downloaded artifact read-only: {e}"
         match (← getMTime path |>.toBaseIO) with
         | .ok mtime =>
-          return {descr, path, mtime}
+          return {descr, path, mtime, id? := ← fileId? path}
         | .error e =>
           error s!"download succeeded, but artifact failed to resolve: {e}"
       else
@@ -1019,18 +1047,19 @@ def XArtifact (exe : Bool) := Artifact
 instance : ResolveOutputs (XArtifact exe) := ⟨(resolveArtifactOutput (exe := exe))⟩
 
 /--
-Construct an artifact from a path outside the Lake artifact cache.
+Construct an artifact from a path outside the Lake artifact cache, with the identity of the file whose hash it took
+(`withFileId`).
 
 If `text := true`, `file` is hashed as a text file rather than a binary file.
 -/
 public def computeArtifact (path : FilePath) (ext := "art") (text := false) : JobM Artifact := do
-  let hash ← fetchFileHash path text
+  let (hash, id?) ← withFileId path (fetchFileHash path text)
   let mtime := (← getMTime path |>.toBaseIO).toOption.getD 0
-  return {descr := artifactWithExt hash ext, name := path.toString, path, mtime}
+  return {descr := artifactWithExt hash ext, name := path.toString, path, mtime, id?}
 
 /--
 `computeArtifact` for a file whose hash the caller computed from the bytes it just read: saves that hash to the
-file's `.hash` file, as `fetchFileHash` does.
+file's `.hash` file, as `fetchFileHash` does. Its identity is unknown (`Artifact.id?`): the read is the caller's.
 -/
 public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art") : JobM Artifact := do
   writeFileHash path hash
@@ -1067,6 +1096,9 @@ copying the artifact to the new path.
 
 With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.saveArtifact`).
 
+The restored artifact has the entry's identity (`Artifact.id?`) where `file` is a link to the entry, and none where it
+is a copy.
+
 **For internal use.**
 -/
 public def restoreArtifact
@@ -1075,7 +1107,8 @@ public def restoreArtifact
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
-    return art.useLocalFile file
+    if art.path == file then return {art.useLocalFile file with id? := art.id?}
+    return {art.useLocalFile file with id? := ← entryId? file art.path}
   if art.path != file && (← file.pathExists) then
     if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
       -- Link it to the entry, so that later builds take the identity path above, but only to an
@@ -1108,7 +1141,7 @@ public def restoreArtifact
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
       if writeHash then writeFileHash file art.hash
-      return art.useLocalFile file
+      return {art.useLocalFile file with id? := ← entryId? file art.path}
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
@@ -1129,7 +1162,7 @@ public def restoreArtifact
     setAccessRightsIfChanged file ⟨r, r, r⟩
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
-  return art.useLocalFile file
+  return {art.useLocalFile file with id? := ← entryId? file art.path}
 
 /-- **For internal use only.** -/
 @[inline] public def Internal.getOutputsRef? [Functor m] [MonadBuild m] (pkg : Package) : m (Option CacheRef) :=

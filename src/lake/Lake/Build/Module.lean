@@ -773,6 +773,24 @@ def noIRSigError :=
 def noCError :=
   "No `.c` generated. This may be a bug in Lean or Lake."
 
+/-- The name by which `Module.buildLean` knows a file it hands a compile: absolute (against Lake's working directory
+`cwd`) and normalized. -/
+def handedName (cwd p : FilePath) : String := (normalizePath (cwd / p)).getD (cwd / p).toString
+
+/--
+Records in the build's `BuildContext.importIds` the identity of each of `arts` (`Artifact.id?`), which become import
+artifacts: a file that two artifacts of the build give different identities, or that one gives none, gets none.
+-/
+def recordImportIds (arts : Array Artifact) : JobM Unit := do
+  let cwd ← IO.currentDir
+  let ctx ← getBuildContext
+  let record (m : Std.HashMap String (Option (UInt64 × UInt64))) (a : Artifact) :=
+    let k := handedName cwd a.path
+    match m.get? k with
+    | none => m.insert k a.id?
+    | some prev => if prev == a.id? then m else m.insert k none
+  (ctx.importIds.atomically (modify fun m => arts.foldl record m) : BaseIO Unit)
+
 /-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
 def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
     ModuleExportInfo where
@@ -786,6 +804,7 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
   (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
     let input ← (← mod.input.fetch).await
     let importInfo ← (← mod.importInfo.fetch).await
+    recordImportIds #[arts.olean]
     return mkExportInfo mod.name input.trace arts.olean importInfo
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
@@ -844,6 +863,8 @@ def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportIn
   irJob.bindM (sync := true) fun arts =>
   expInfoJob.mapM (sync := true) fun info => do
     let importInfo ← (← mod.importInfo.fetch).await
+    recordImportIds <| #[arts.olean] ++ arts.oleanServer?.toArray ++ arts.oleanPrivate?.toArray ++
+      arts.irSig?.toArray ++ arts.ir?.toArray
     match mkMetaExportInfo mod.name info arts importInfo with
     | .ok info => return info
     | .error e => error e
@@ -2854,17 +2875,22 @@ def Module.buildLean
       -- bytes the key hashes (the setup, dynlibs, plugins, the `input_file`s the library `needs`), each hashed now to
       -- compare after the compile; the artifacts of the imports Lake builds; the toolchain's directories; the stage
       let cwd ← IO.currentDir
-      let abs (p : FilePath) : String := (normalizePath (cwd / p)).getD (cwd / p).toString
+      let abs := handedName cwd
       let needed ← mod.lib.neededInputFiles
       let rawFiles := #[abs mod.setupFile] ++ setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) ++
         needed.map (abs ·.1)
       let rawBefore ← rawFiles.mapM fun (p : String) =>
         return (p, (← computeBinFileHash (FilePath.mk p) |>.toBaseIO).toOption)
       let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
-      let mut imports : Std.HashSet String := {}
+      -- Each with the identity of the file whose hash the key holds
+      let importIds ← ((← getBuildContext).importIds.atomically get :
+        BaseIO (Std.HashMap String (Option (UInt64 × UInt64))))
+      let mut imports : Std.HashMap String (Option (String × String)) := {}
       for (_, a) in setup.importArts do
         for part in a.toArrays do
-          for p in part do imports := imports.insert (abs p)
+          for p in part do
+            let id? := (importIds.get? (abs p)).join.map fun (d, i) => (toString d, toString i)
+            imports := imports.insert (abs p) id?
       let sysroot := abs (← getLeanSysroot)
       let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]
       let inputs : ReadInputs := {
@@ -2887,21 +2913,24 @@ def Module.buildLean
           (leanEnv := (← getLakeEnv).leanEnv ++ holdAfter)
       mod.checkSourceUnchanged presetup
       -- A compile whose observations its key does not all determine (`ModuleReads.ofLeanRecord`), or one that reached
-      -- a keyed object other than the one at its name, or a keyed file whose bytes changed while it ran, gets no key:
+      -- a keyed file other than the one its key holds, or a keyed file whose bytes changed while it ran, gets no key:
       -- a trace no build matches, no usage key, and no cache entry (`cacheOutputs` checks the record)
       let verdict ← ModuleReads.ofLeanRecord leanReads inputs
-      let unchanged := verdict.unchanged && (← verdict.check hashBefore)
+      let changed? ← match verdict.changed? with
+        | some p => pure (some p)
+        | none => verdict.check hashBefore
       let reads := verdict.reads
-      let keyed := reads.known && unchanged
+      let keyed := reads.known && changed?.isNone
       unless keyed do
         if let some nonce ← ModuleReads.unknown.trace? then
           final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
       if let some (p, op) := reads.first? then
         logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets \
           no key and compiles on every build; to key a file it reads, declare it in the library's `needs`"
-      else unless keyed do
-        logVerbose s!"{mod.name}: a file its key covers changed while it compiled; its outputs get no cache entry \
-          and the next build compiles it again"
+      else if let some p := changed? then
+        logVerbose s!"{mod.name}: its compile read '{p}', which is not the file its key holds (it changed while the \
+          module compiled, or is not the one Lake hashed), so its outputs get no cache entry and the next build \
+          compiles it again"
       reads.save (staged mod.readsFile)
       -- One read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the outputs record are
       -- the bytes the key binds
@@ -2935,10 +2964,13 @@ def Module.buildLean
       mod.clearOutputHashes
       let mut arts : Array Artifact := #[]
       for (file, ext, hash) in outputs do
+        -- The staged file, whose bytes gave `hash` and which only this compile writes, keeps its identity in a rename
+        let stagedId? ← fileId? (staged file)
         publishFile (staged file) file
+        let id? := if (← fileId? file) == stagedId? then stagedId? else none
         writeFileHash file hash
         let mtime := (← getMTime file |>.toBaseIO).toOption.getD 0
-        arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
+        arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime, id?}
       if (← (staged mod.usepackFile).pathExists) then
         publishFile (staged mod.usepackFile) mod.usepackFile
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
@@ -3354,14 +3386,16 @@ inductive ModuleFetchState
 
 /--
 The artifacts of the module's outputs that `descrs` describes, each at its file in the module's
-build directory with the modification time that `mtime` gives for its position, and the
-descriptions and files in that order.
+build directory with the modification time and identity (`Artifact.id?`) that `mtime` and `id` give for its position,
+and the descriptions and files in that order.
 -/
-def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime) :
+def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime)
+    (id : Nat → Option (UInt64 × UInt64) := fun _ => none) :
     ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
   let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
     modifyGet fun files =>
-      ({descr, name := path.toString, path, mtime := mtime files.size}, files.push (descr, path))
+      ({descr, name := path.toString, path, mtime := mtime files.size, id? := id files.size},
+        files.push (descr, path))
   StateT.run (s := #[]) do return {
     isModule := descrs.isModule
     olean := ← art descrs.olean mod.oleanFile
@@ -3434,7 +3468,9 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       setStamp mod.outputsStampFile mod.name.toString now
   -- The trace is current (checked above), so this replays its log
   discard <| savedTrace.replayCachedIfUpToDate inputHash
-  let arts := (mod.outputArtifacts descrs fun i => files[i]?.map (·.2.modified) |>.getD default).1
+  -- Each file is the cache entry its trace names, which holds the bytes its name records: its identity is the hash's
+  let arts := (mod.outputArtifacts descrs (fun i => files[i]?.map (·.2.modified) |>.getD default)
+    (fun i => files[i]?.map fun (_, m) => (m.device, m.inode))).1
   if arts.ltar?.isNone then
     if let some ltar ← mod.verifiedLocalLtar? then
       return some {arts with ltar? := some ltar}

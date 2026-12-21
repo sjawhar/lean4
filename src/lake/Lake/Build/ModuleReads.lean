@@ -163,47 +163,48 @@ def identityOf (path : String) : BaseIO (String × String) := do
 /--
 What Lake handed a compile, whose observations the key determines (`ModuleReads.ofLeanRecord`), all absolute and
 normalized: the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the `needs` files); the import
-artifacts Lake builds and hands it; the toolchain's directories (as spelled and by their real paths), which the key
-covers by the toolchain's identity; the compile's stage directory, which Lake creates new for each compile, with its
-device and inode; and whether the usage cutoff is on, with which the key stands for each import's usage, not its
-bytes.
+artifacts Lake builds and hands it, each with the device and inode of the file Lake took its hash from (`none` if
+unknown); the toolchain's directories (as spelled and by their real paths), which the key covers by the toolchain's
+identity; the compile's stage directory, which Lake creates new for each compile, with its device and inode; and whether
+the usage cutoff is on, with which the key stands for each import's usage, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
-  imports : Std.HashSet String := {}
+  imports : Std.HashMap String (Option (String × String)) := {}
   roots : Array String := #[]
   stage : String
   stageId : String × String
   cutoff : Bool
 
 /--
-The verdict on a compile's record: its record (`ModuleReads`); whether every keyed object it reached is the one at
-its name after the compile (else the compile gets no key, as for a file that changed while it ran); and the keyed
-files whose bytes it read (the files of `ReadInputs.raw`), each with the digest of the bytes its reads handed back
-(the entry's `read`, empty for a `dlopen` or an `exec`), which the caller checks against the file's bytes after the
-compile and their hash before it (`ReadVerdict.check`).
+The verdict on a compile's record: its record (`ModuleReads`); the first keyed file it reached as another object than
+the one its key holds, if any (an import artifact other than the object Lake took its hash from, or a raw file other
+than the one at its name after the compile), which leaves the compile with no key; and the keyed files whose bytes it
+read (the files of `ReadInputs.raw`), each with the digest of the bytes its reads handed back (the entry's `read`,
+empty for a `dlopen` or an `exec`), which the caller checks against the file's bytes after the compile and their hash
+before it (`ReadVerdict.check`).
 -/
 public structure ReadVerdict where
   reads : ModuleReads
-  unchanged : Bool
+  changed? : Option String
   rehash : Array (String × String)
 
 /--
-Whether each keyed file of `v.rehash` holds, after the compile, the bytes it held before (`before`, its hash then)
-and, where its reads handed back bytes, began with exactly those bytes (the entry's `read`): a file rewritten during
-the compile and back again, which a hash after the compile alone misses, gives a digest that differs.
+The first keyed file of `v.rehash` that does not hold, after the compile, the bytes it held before (`before`, its hash
+then) or, where its reads handed back bytes, does not begin with exactly those bytes (the entry's `read`): a file
+rewritten during the compile and back again, which a hash after the compile alone misses, gives a digest that differs.
 -/
-public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash) : BaseIO Bool := do
+public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash) : BaseIO (Option String) := do
   for (p, read) in v.rehash do
-    let .ok bytes ← (IO.FS.readBinFile p).toBaseIO | return false
-    unless before p == some (Hash.ofByteArray bytes) do return false
+    let .ok bytes ← (IO.FS.readBinFile p).toBaseIO | return some p
+    unless before p == some (Hash.ofByteArray bytes) do return some p
     if read.isEmpty then continue
-    let [count, hex] := read.splitOn ":" | return false
-    let some n := count.toNat? | return false
-    if n > bytes.size then return false
+    let [count, hex] := read.splitOn ":" | return some p
+    let some n := count.toNat? | return some p
+    if n > bytes.size then return some p
     let d := Lean.ReadRecord.digest bytes n.toUSize
-    unless hex == String.ofList ((Nat.toDigits 16 d.toNat).leftpad 16 '0') do return false
-  return true
+    unless hex == String.ofList ((Nat.toDigits 16 d.toNat).leftpad 16 '0') do return some p
+  return none
 
 /--
 The verdict on the record that `lean --reads` wrote at `file` (`Lean.ReadRecord`, version 5), given what Lake handed
@@ -216,15 +217,18 @@ the compile (`ReadInputs`). Each observation is, in this order:
   absence.
 * keyed, only when the key determines its result: an `exists` of a handed file or under the toolchain; an `open`,
   `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
-  the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes), each only if
-  the object it reached is the one at that name now. The source is never keyed here: a compile-time read of it as bytes
-  sees line endings, which Lake's source hash leaves out.
+  the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
+  artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device and
+  inode, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile; a raw file's,
+  only if it reached the object at that name after the compile, whose bytes the caller compares (`ReadVerdict.check`).
+  The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
+  out.
 * else, it leaves the compile with no key; `first?` names the first such observation.
 
-A missing or unreadable file, or one of another version, or an entry that is not seven strings, is an unknown record.
+A missing or unreadable file, or one of another version, or an entry that is not eight strings, is an unknown record.
 -/
 public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO ReadVerdict := do
-  let unknown : ReadVerdict := {reads := .unknown, unchanged := false, rehash := #[]}
+  let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
   let .ok text ← (IO.FS.readFile file).toBaseIO | return unknown
   let .ok j := Json.parse text | return unknown
   unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
@@ -245,7 +249,7 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
       let name := (FilePath.mk p).fileName.getD p
       createdIn := createdIn.insert (parentOf p) ((createdIn.getD (parentOf p) #[]).push name)
   let mut first? : Option (String × String) := none
-  let mut unchanged := true
+  let mut changed? : Option String := none
   let mut rehash : Array (String × String) := #[]
   for r in reads do
     let (spelling, op, phases, state, dev, ino, created, read) :=
@@ -273,11 +277,17 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
           -- Reads that handed back no prefix of one content (a write, rewind or truncate through the handle, or two
           -- handles that read different bytes): the key determines no bytes they saw
           pure false
-        else if inp.raw.contains p || (inp.imports.contains p && !(inp.cutoff && phases.contains 'c')) then do
-          -- The object it reached is the one at that name now, and a raw file's bytes are compared after the compile
-          unless (← identityOf p) == id do unchanged := false
-          if inp.raw.contains p then rehash := rehash.push (p, read)
+        else if inp.raw.contains p then do
+          -- The object it reached is the one at that name now, whose bytes are compared after the compile
+          unless (← identityOf p) == id do changed? := changed? <|> some p
+          rehash := rehash.push (p, read)
           pure true
+        else if let some hashed := inp.imports.get? p then
+          if inp.cutoff && phases.contains 'c' then pure false
+          else do
+            -- The object it reached is the one whose hash the key holds
+            unless hashed == some id do changed? := changed? <|> some p
+            pure true
         else pure false
       | _, _ => pure false
     if keyed then continue
@@ -285,6 +295,6 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
     | none => {}
-  return {reads, unchanged, rehash := rehash.qsort (fun a b => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt))}
+  return {reads, changed?, rehash := rehash.qsort (fun a b => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt))}
 
 end Lake

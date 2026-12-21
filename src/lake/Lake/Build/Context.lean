@@ -364,6 +364,13 @@ public structure BuildContext extends BuildConfig, Context where
   with no mutex, and a build makes two per counted run.
   -/
   usageCutoffInFlight : IO.Ref Nat
+  /--
+  The identity (device and inode, `Artifact.id?`) of each file this build hands compiles as an import artifact, by
+  its absolute normalized path, from where the build took the artifact's hash (`Lake.Module.recordImportIds`); `none`
+  for a file whose identity is unknown or that two artifacts of the build gave different identities. A compile's open
+  of an import artifact is keyed only if it reached the identity recorded here (`Lake.ModuleReads.ofLeanRecord`).
+  -/
+  importIds : Std.Mutex (Std.HashMap String (Option (UInt64 × UInt64)))
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext
