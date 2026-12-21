@@ -1478,13 +1478,15 @@ private def nameMapRows (rows : Array (Name × Digest)) : Array (Name × Digest)
   let m : NameMap Digest := rows.foldl (fun m (n, d) => m.insert n d) {}
   m.foldl (init := Array.emptyWithCapacity m.size) fun a n d => a.push (n, d)
 
-/-- Where `writeUsage` writes the module's part of its usage key (`writeUsekeyPart`, `lean --usekey`), and what it
-reads of the compile besides the usage data: the closure's artifacts as the setup gives them (`ModuleSetup.importArts`)
-and the `.olean` the compile wrote. -/
+/-- Where `writeUsage` writes the module's part of its usage key (`writeUsekeyPart`, `lean --usekey`) and, with
+`compact?` (`lean --usage-compact`), the compact record of its `.usage`, and what it reads of the compile besides the
+usage data: the closure's artifacts as the setup gives them (`ModuleSetup.importArts`) and the `.olean` the compile
+wrote. -/
 structure UsekeyPartRequest where
   path : System.FilePath
   importArts : NameMap ImportArtifacts
   olean : System.FilePath
+  compact? : Option System.FilePath := none
 
 /-- What `writeUsekeyPart` takes of the `.usage` that `writeUsage` wrote, each field as the `.usage` holds it, and the
 digest of the `.usage` bytes (`usage`). -/
@@ -1509,7 +1511,7 @@ structure UsekeyPartData where
   specLookups : Array (Digest × Digest)
 
 /-- The version of the `usekey.part` layout (`writeUsekeyPart`, `doc/dev/usekey-part.md`). -/
-def usekeyPartVersion : Nat := 1
+def usekeyPartVersion : Nat := 2
 
 /-- The importer view of the `.usage` (the `.usekey`'s `importer`): the bytes Lake's `UsageSidecar.importerJson` gives,
 compressed, for the `.usage` that `d` describes. Lake reads `own` and `importedClosures` into a `NameMap`
@@ -1549,14 +1551,16 @@ private def modsysDigest (importArts : NameMap ImportArtifacts) : IO Digest := d
 
 /--
 Writes the module's part of its usage key to `req.path` (`lean --usekey`; the layout is `doc/dev/usekey-part.md`): a
-header line of JSON, then the importer view of the `.usage` (`importerJsonOf`), then its compact record
-(`PrefilterUsage.encode`). The header holds what Lake checks or copies into the key: the `extra` modules with the
-`fileDigest` of each one's `.olean` in `req.importArts` and its `moduleDigest` as the compile imported it, the direct
-imports' closures, the closure's module-system digest (`modsysDigest`), the `fileDigest` of `req.olean` and the
-`Digest.ofBytes` of the same bytes (`oleanSha`, which a client compares with the SHA-256 a service records for the file),
-the digest of the `.usage` bytes, and `refused`: `"uncovered"`, with both segments empty, when a module of
-`req.importArts` carried no digests (is not among `d.digested`). Lake joins the part with what only it has (its trace
-hashes and the closure of the imports' current keys) into the `.usekey`.
+header line of JSON, then the importer view of the `.usage` (`importerJsonOf`). The header holds what Lake checks or
+copies into the key: the `extra` modules with the `fileDigest` of each one's `.olean` in `req.importArts` and its
+`moduleDigest` as the compile imported it, the direct imports' closures, the closure's module-system digest
+(`modsysDigest`), the `fileDigest` of `req.olean` and the `Digest.ofBytes` of the same bytes (`oleanSha`, which a client
+compares with the SHA-256 a service records for the file), the digest of the `.usage` bytes, and `refused`:
+`"uncovered"`, with the importer view empty, when a module of `req.importArts` carried no digests (is not among
+`d.digested`). Lake joins the part with what only it has (its trace hashes and the closure of the imports' current keys)
+into the `.usekey`. With `req.compact?`, it first writes there the compact record of the `.usage` that the usage index
+keeps (`PrefilterUsage.encode`, `lean --usage-compact`): empty with `refused`, or when the record cannot encode a name,
+and written either way, since a service action's declared outputs must exist.
 -/
 def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := do
   let digested := d.digested.map (·.1)
@@ -1579,8 +1583,9 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
       let compact := (PrefilterUsage.encode p d.usage).getD .empty
       ((importerJsonOf d).toUTF8, compact)
     else (ByteArray.empty, ByteArray.empty)
-  let mut h := "{\"compact\":" ++ toString compact.size
-  h := arrayJsonInto (h ++ ",\"extra\":") extra fun acc (m, o, x) =>
+  if let some path := req.compact? then
+    writeFileReplacing path compact
+  let mut h := arrayJsonInto "{\"extra\":" extra fun acc (m, o, x) =>
     (optDigestJsonInto ((optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') o).push ',') x).push ']'
   h := arrayJsonInto (h ++ ",\"importedClosures\":") d.importedClosures nameDigestJsonInto
   h := h ++ ",\"importer\":" ++ toString importer.size
@@ -1590,7 +1595,7 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   h := h ++ ",\"refused\":" ++ (if covered then "null" else "\"uncovered\"")
   h := digestJsonInto (h ++ ",\"usage\":") d.usage
   h := (h ++ ",\"version\":" ++ toString usekeyPartVersion).push '}'
-  writeFileReplacing req.path ((h.toUTF8.push 10 ++ importer) ++ compact)
+  writeFileReplacing req.path (h.toUTF8.push 10 ++ importer)
 
 /-- The version of the `.bodyreads` layout (`writeUsage`). -/
 def bodyReadsVersion : Nat := 1
