@@ -33,6 +33,8 @@ import Lean.Util.Profile
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
 import Init.Data.String.Iterate
+public import Lean.Setup
+import Lean.Util.ModuleUsage.Prefilter
 public section
 
 /-!
@@ -1785,6 +1787,230 @@ private def threeNameDigestJsonInto (acc : String) (row : Name × Name × Name �
   let acc := (nameJsonInto ((nameJsonInto (acc.push '[') a).push ',') b).push ','
   (digestJsonInto ((nameJsonInto acc c).push ',') d).push ']'
 
+/-- `acc` followed by the pair `[n, d]` as `Json.compress` prints it. -/
+private def nameDigestJsonInto (acc : String) (nd : Name × Digest) : String :=
+  (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
+
+/-- `acc` followed by `d` as `Json.compress` prints it, or by `null`. -/
+private def optDigestJsonInto (acc : String) : Option Digest → String
+  | some d => digestJsonInto acc d
+  | none => acc ++ "null"
+
+/-- The rows of `rows` in the order a `NameMap` built from them in order gives them back: sorted by `Name.quickCmp`,
+each name once, with the digest of its last row. Lake reads such rows of a `.usage` into a `NameMap`. -/
+private def nameMapRows (rows : Array (Name × Digest)) : Array (Name × Digest) :=
+  let m : NameMap Digest := rows.foldl (fun m (n, d) => m.insert n d) {}
+  m.foldl (init := Array.emptyWithCapacity m.size) fun a n d => a.push (n, d)
+
+/-- Where `writeUsage` writes the module's part of its usage key (`writeUsekeyPart`, `lean --usekey`) and, with
+`compact?` (`lean --usage-compact`), the compact record of its `.usage`, and what it reads of the compile besides the
+usage data: the closure's artifacts as the setup gives them (`ModuleSetup.importArts`) and the `.olean` the compile
+wrote. -/
+structure UsekeyPartRequest where
+  path : System.FilePath
+  importArts : NameMap ImportArtifacts
+  olean : System.FilePath
+  compact? : Option System.FilePath := none
+
+/-- The fields of one importer view of the `.usage` that differ between the private view and a `module` file's exported
+one (`writeUsekeyPart`, Lake's `ImporterView`). -/
+structure UsekeyPartView where
+  ext : OwnReadDigests
+  moduleDigest : Digest
+  own : Array (Name × Digest)
+  provides : Array Name × Array Name
+  providesDigest : Digest
+  specKeys : Array (Digest × Name)
+  /-- The digest of the view's compiler-table record (`TableRecord.digest`). -/
+  table : Digest
+
+/-- What `writeUsekeyPart` takes of the `.usage` that `writeUsage` wrote, each field as the `.usage` holds it, and the
+digest of the `.usage` bytes (`usage`). -/
+structure UsekeyPartData where
+  usage : Digest
+  isModule : Bool
+  /-- The modules the header imports, in its order. -/
+  directImports : Array Name
+  closure : Digest
+  /-- The `.usage`'s `closureFlat` value, as written. -/
+  closureFlat : String
+  /-- Each row of `closureFlat`: its module, whether it was loaded with data, and whether its IR was. -/
+  flatRows : Array (Name × Bool × Bool)
+  digested : Array (Name × Digest)
+  importedClosures : Array (Name × Digest)
+  importedDigests : Array (Name × Digest)
+  extra : Array Name
+  imports : Digest
+  indirect : Array Name
+  sealedReads : Array Name
+  sealedReadsComplete : Bool
+  /-- The private view. -/
+  privateView : UsekeyPartView
+  /-- A `module` file's exported view, if the `.usage` has an `exported` object. -/
+  exported? : Option UsekeyPartView
+  noskip : Bool
+  used : Array (Name × Array (Name × Digest))
+  specLookups : Array (Digest × Digest)
+
+/-- The version of the `usekey.part` layout (`writeUsekeyPart`, `doc/dev/usekey-part.md`). -/
+def usekeyPartVersion : Nat := 3
+
+/-- An importer view of the `.usage` (the `.usekey`'s `importer` or `importerE`): the bytes Lake's
+`ImporterView.importerJson` gives, compressed, for view `v` of the `.usage` that `d` describes, with `importedClosures`
+(empty for the exported view). Lake reads `own` and `importedClosures` into a `NameMap` (`nameMapRows`); the other
+fields keep the `.usage`'s order. -/
+private def importerViewJsonOf (d : UsekeyPartData) (v : UsekeyPartView) (importedClosures : Array (Name × Digest)) :
+    String := Id.run do
+  let mut out := digestJsonInto "{\"closure\":" d.closure
+  out := arrayJsonInto (out ++ ",\"extDecls\":") v.ext.extDecls twoNameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"extInsts\":") v.ext.extInsts nameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"extMods\":") v.ext.extMods nameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"extScopes\":") v.ext.extScopes twoNameDigestJsonInto
+  out := digestJsonInto (out ++ ",\"headerDigest\":") v.ext.headerDigest
+  out := arrayJsonInto (out ++ ",\"importedClosures\":") (nameMapRows importedClosures) nameDigestJsonInto
+  out := digestJsonInto (out ++ ",\"imports\":") d.imports
+  out := arrayJsonInto (out ++ ",\"indirect\":") d.indirect nameJsonInto
+  out := digestJsonInto (out ++ ",\"moduleDigest\":") v.moduleDigest
+  out := arrayJsonInto (out ++ ",\"own\":") (nameMapRows v.own) nameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"ownTheorems\":") v.ext.ownTheorems nameDigestJsonInto
+  out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") v.provides.1 nameJsonInto).push ',') v.provides.2
+    nameJsonInto |>.push ']'
+  out := digestJsonInto (out ++ ",\"providesDigest\":") v.providesDigest
+  out := arrayJsonInto (out ++ ",\"sealedReads\":") d.sealedReads nameJsonInto
+  out := out ++ ",\"sealedReadsComplete\":" ++ toString d.sealedReadsComplete
+  out := arrayJsonInto (out ++ ",\"specKeys\":") v.specKeys fun acc (k, n) =>
+    (nameJsonInto ((digestJsonInto (acc.push '[') k).push ',') n).push ']'
+  out := digestJsonInto (out ++ ",\"table\":") v.table
+  return out.push '}'
+
+/-- Whether `arts` are a `module` file's (Lake's `ImportArtifacts.isModuleSystem`: an IR row besides the `.olean` row). -/
+private def isModuleSystemArts (arts : ImportArtifacts) : Bool :=
+  arts.toArrays.size > 1
+
+/-- Lake's `modsysHash` of the closure `importArts`: for each `module` file, in the map's order, its name, the number of
+its artifacts and the `fileDigest` of each (`ImportArtifacts.toArrays`). -/
+private def modsysDigest (importArts : NameMap ImportArtifacts) : IO Digest := do
+  let mut e : Enc := {}
+  for (m, arts) in importArts do
+    if isModuleSystemArts arts then
+      let paths := arts.toArrays.flatten
+      e := e.name m |>.nat paths.size
+      for p in paths do
+        e := e.digest (← fileDigest p)
+  return e.finish
+
+/-- Lake's `UsageSidecar.pins` of the closure `importArts` for the closure rows `rows` (module, loaded with data, IR
+loaded): with no rows, every `module` file pinned whole; otherwise each `module` file with a row, whole when the row
+has no data, for its IR when the row has IR. -/
+private def usekeyPins (rows : Array (Name × Bool × Bool)) (importArts : NameMap ImportArtifacts) :
+    Array (Name × Bool) := Id.run do
+  if rows.isEmpty then
+    return importArts.foldl (init := #[]) fun ps m arts => if isModuleSystemArts arts then ps.push (m, true) else ps
+  let byName : NameMap (Bool × Bool) := rows.foldl (init := {}) fun rs (m, r) => rs.insert m r
+  let mut pins := #[]
+  for (m, arts) in importArts do
+    unless isModuleSystemArts arts do continue
+    if let some (hasData, hasIR) := byName.find? m then
+      if !hasData then pins := pins.push (m, true)
+      else if hasIR then pins := pins.push (m, false)
+  return pins
+
+/-- Lake's `pinsHash` of `pins` over the closure `importArts`: every part of a module pinned whole, the IR row of one
+pinned for its IR, with their names. -/
+private def pinsDigest (importArts : NameMap ImportArtifacts) (pins : Array (Name × Bool)) : IO Digest := do
+  let mut e := ({} : Enc).nat pins.size
+  for (m, whole) in pins do
+    e := e.name m |>.bool whole
+    match importArts.find? m with
+    | none => e := e.u8 0
+    | some arts =>
+      let parts := arts.toArrays
+      let paths := if whole then parts.flatten else parts[1]?.getD #[]
+      e := e.u8 1 |>.nat paths.size
+      for p in paths do
+        e := e.digest (← fileDigest p)
+  return e.finish
+
+/--
+Writes the module's part of its usage key to `req.path` (`lean --usekey`; the layout is `doc/dev/usekey-part.md`,
+format 3): a header line of JSON, then the private importer view of the `.usage` (`importerViewJsonOf`) and, for a
+`module` file with an exported view, that one. The header holds what Lake checks or copies into its version-27 key: the
+closure rows as the `.usage` has them, the `extra` modules with the `fileDigest` of each one's `.olean` in
+`req.importArts` and its `moduleDigest` as the compile imported it, the closure strategy (`flat`, Lake's
+`flatClosure`), the direct imports' closures, the pins (Lake's `UsageSidecar.pins`) and their hash (`modsys`, Lake's
+`pinsHash`), the hash of every `module` file of the closure (`modsysAll`, Lake's `modsysHash`), the `fileDigest` and
+`Digest.ofBytes` of `req.olean`, for a `module` file the `fileDigest` of its `.olean.server` and `.olean.private`, the
+digest of the `.usage` bytes, and `refused`: `"uncovered"`, with the views empty, when a module of `req.importArts` that
+the compile loaded with data carried no digests (Lake's `UsageSidecar.uncoveredModule?`), which `uncovered` names. Lake
+joins the part with what only it has (its trace hashes, the compile's log and the closure of the imports' current keys)
+into the `.usekey`. With `req.compact?`, it first writes there the compact record of the `.usage` that the usage index
+keeps (`PrefilterUsage.encode`, `lean --usage-compact`): empty with `refused`, or when the record cannot encode a name,
+and written either way, since a service action's declared outputs must exist.
+-/
+def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := do
+  let importArts := req.importArts
+  let flat := if d.isModule then importArts.any fun _ arts => isModuleSystemArts arts
+    else d.directImports.any fun m => (importArts.find? m).any isModuleSystemArts
+  -- the modules the compile loaded with data, for a closure checked row by row that has rows
+  let loaded? : Option NameSet := if flat && !d.flatRows.isEmpty then
+      some (d.flatRows.foldl (init := {}) fun s (m, hasData, _) => if hasData then s.insert m else s)
+    else none
+  let digested := d.digested.map (·.1)
+  let uncovered := importArts.foldl (init := (none : Option Name)) fun found? m _ =>
+    if found?.isSome then found?
+    else if loaded?.any (!·.contains m) then none
+    else if (digested.binSearch m Name.quickLt).isSome then none
+    else some m
+  let covered := uncovered.isNone
+  let importedDigests : NameMap Digest := d.importedDigests.foldl (fun m (n, x) => m.insert n x) {}
+  let mut oleans : NameMap (Option Digest) := {}
+  let mut extra : Array (Name × Option Digest × Option Digest) := Array.emptyWithCapacity d.extra.size
+  for m in d.extra do
+    let olean? ← match oleans.find? m with
+      | some o => pure o
+      | none => ((importArts.find? m).bind (·.olean?)).mapM fileDigest
+    oleans := oleans.insert m olean?
+    extra := extra.push (m, olean?, importedDigests.find? m)
+  let pins := usekeyPins d.flatRows importArts
+  let modsys ← pinsDigest importArts pins
+  let modsysAll ← modsysDigest importArts
+  let oleanBytes ← IO.FS.readBinFile req.olean
+  let parts? ← if d.isModule then do
+      let server ← fileDigest (req.olean.addExtension "server")
+      let priv ← fileDigest (req.olean.addExtension "private")
+      pure (some (server, priv))
+    else pure none
+  let (importer, importerE?, compact) :=
+    if covered then
+      let p : PrefilterUsage :=
+        { noskip := d.noskip, digested, used := d.used, extra := d.extra, specLookups := d.specLookups }
+      let compact := (PrefilterUsage.encode p d.usage).getD .empty
+      ((importerViewJsonOf d d.privateView d.importedClosures).toUTF8,
+        d.exported?.map (fun v => (importerViewJsonOf d v #[]).toUTF8), compact)
+    else (ByteArray.empty, none, ByteArray.empty)
+  if let some path := req.compact? then
+    writeFileReplacing path compact
+  let mut h := "{\"closureFlat\":" ++ d.closureFlat
+  h := arrayJsonInto (h ++ ",\"extra\":") extra fun acc (m, o, x) =>
+    (optDigestJsonInto ((optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') o).push ',') x).push ']'
+  h := h ++ ",\"flat\":" ++ toString flat
+  h := arrayJsonInto (h ++ ",\"importedClosures\":") d.importedClosures nameDigestJsonInto
+  h := h ++ ",\"importer\":" ++ toString importer.size
+  h := h ++ ",\"importerE\":" ++ (importerE?.elim "null" (toString ·.size))
+  h := digestJsonInto (h ++ ",\"modsys\":") modsys
+  h := digestJsonInto (h ++ ",\"modsysAll\":") modsysAll
+  h := digestJsonInto (h ++ ",\"olean\":") (fileDigestOfBytes oleanBytes)
+  h := digestJsonInto (h ++ ",\"oleanSha\":") (Digest.ofBytes oleanBytes)
+  h := arrayJsonInto (h ++ ",\"pins\":") pins fun acc (m, whole) =>
+    (nameJsonInto (acc.push '[') m ++ (if whole then ",true]" else ",false]"))
+  h := optDigestJsonInto (h ++ ",\"private\":") (parts?.map (·.2))
+  h := h ++ ",\"refused\":" ++ (if covered then "null" else "\"uncovered\"")
+  h := optDigestJsonInto (h ++ ",\"server\":") (parts?.map (·.1))
+  h := h ++ ",\"uncovered\":" ++ (uncovered.elim "null" (nameJsonInto ""))
+  h := digestJsonInto (h ++ ",\"usage\":") d.usage
+  h := (h ++ ",\"version\":" ++ toString usekeyPartVersion).push '}'
+  writeFileReplacing req.path ((h.toUTF8.push 10 ++ importer) ++ importerE?.getD .empty)
+
 /-- The version of the `.bodyreads` layout (`writeUsage`). -/
 def bodyReadsVersion : Nat := 1
 
@@ -1968,7 +2194,8 @@ definition-body rule (LINUX-2693, step 6b), whose own digests will cover stateme
 @[noinline]
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {}) : IO Unit := do
+    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {})
+    (part? : Option UsekeyPartRequest := none) : IO Unit := do
   -- Before any bookkeeping: none of the writer's own reads may reach the usage data.
   let snapshot ← ReadSnapshot.take
   let bodyReads ← kernelBodyReads
@@ -2061,9 +2288,17 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
       | some d => digestJsonInto acc d
       | none => acc ++ "null"
     acc.push ']'
+  let closureFlatJson := arrayJsonInto "" flatRows flatRow
+  let digested := digestedModules env
+  let importedClosures := (env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
+    (m, ·) <$> closures.direct[m]?
+  let importedDigests := imported (extraMods.map (·.module)) s.importedModuleDigest?
+  let importsD := importsDigest env.header.isModule env.header.imports
+  let specKeys := ownSpecKeys env
+  let lookedUp := specLookups env lookups
   let mut out := digestJsonInto "{\"closure\":" closure
-  out := arrayJsonInto (out ++ ",\"closureFlat\":") flatRows flatRow
-  out := arrayJsonInto (out ++ ",\"digested\":") (digestedModules env) pair
+  out := out ++ ",\"closureFlat\":" ++ closureFlatJson
+  out := arrayJsonInto (out ++ ",\"digested\":") digested pair
   out := arrayJsonInto (out ++ ",\"digestedE\":") readsE.digested pair
   -- A `module` file's view for importers that load only its exported level, under the names of the private view's
   -- fields that `Lake.UsageImport` reads.
@@ -2097,12 +2332,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
-  out := arrayJsonInto (out ++ ",\"importedClosures\":")
-    ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
-      (m, ·) <$> closures.direct[m]?) pair
-  out := arrayJsonInto (out ++ ",\"importedDigests\":")
-    (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
-  out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.isModule env.header.imports)
+  out := arrayJsonInto (out ++ ",\"importedClosures\":") importedClosures pair
+  out := arrayJsonInto (out ++ ",\"importedDigests\":") importedDigests pair
+  out := digestJsonInto (out ++ ",\"imports\":") importsD
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
@@ -2132,9 +2364,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- imported-read recording is off; a heartbeat exhaustion (`noskip`) leaves them complete.
   let recordedAll := !incrLoaded && usageReadsEnabled ()
   out := out ++ ",\"sealedReadsComplete\":" ++ toString recordedAll
-  out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
+  out := arrayJsonInto (out ++ ",\"specKeys\":") specKeys fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
-  out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>
+  out := arrayJsonInto (out ++ ",\"specLookups\":") lookedUp fun acc (k, p) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') k).push ',') p).push ']'
   out := tableRecordJsonInto (out ++ ",\"table\":") record
   out := arrayJsonInto (out ++ ",\"used\":") usedMods usedJsonInto
@@ -2144,6 +2376,23 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   let body := (body ++ ",\"complete\":" ++ toString recordedAll ++ ",\"version\":" ++ toString bodyReadsVersion).push '}'
   writeFileReplacing (path.withExtension "bodyreads") body.toUTF8
-  writeFileReplacing path out.toUTF8
+  let usageBytes := out.toUTF8
+  writeFileReplacing path usageBytes
+  if let some part := part? then
+    let rows := flatRows.map fun (m, i) =>
+      let imp := env.header.modules[i]!
+      (m, imp.hasData, imp.hasIR)
+    let privateView : UsekeyPartView := {
+      ext := ownExt, moduleDigest := moduleDigestOf own, own, provides
+      providesDigest := providesDigestOf provides indirect, specKeys, table := record.digest }
+    let exportedView? : Option UsekeyPartView := exported?.map fun (rd, pr, r, ownE) => {
+      ext := rd, moduleDigest := moduleDigestOf ownE, own := ownE, provides := pr
+      providesDigest := providesDigestOf pr indirect, specKeys := exportedSpecKeys env, table := r.digest }
+    writeUsekeyPart part {
+      usage := Digest.ofBytes usageBytes, isModule := env.header.isModule
+      directImports := env.header.imports.map (·.module), closure, closureFlat := closureFlatJson, flatRows := rows
+      digested, importedClosures, importedDigests, extra := extraMods.map (·.module), imports := importsD, indirect
+      sealedReads, sealedReadsComplete := recordedAll, privateView, exported? := exportedView?
+      noskip, used := usedMods, specLookups := lookedUp }
 
 end Lean.ModuleUsage

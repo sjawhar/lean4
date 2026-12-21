@@ -141,6 +141,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
   out.putStrLn    "      --usage=file       with -o, add usage-cutoff digests to the olean and write its sidecar to file"
+  out.putStrLn    "      --usekey=file      with -o and --usage, write the compile's part of its usage key to file"
+  out.putStrLn    "      --usage-compact=file  with --usekey, write the compact record of the usage sidecar to file"
   out.putStrLn    "      --reads=file       write the paths the compile read through Lean's file functions to file"
   out.putStrLn    "  -c, --c=fname          name of the C output file"
   out.putStrLn    "  -b, --bc=fname         name of the LLVM bitcode file"
@@ -233,6 +235,8 @@ structure ShellOptions where
   setupFileName? : Option System.FilePath := none
   oleanFileName? : Option System.FilePath := none
   usageFileName? : Option System.FilePath := none
+  usekeyFileName? : Option System.FilePath := none
+  usageCompactFileName? : Option System.FilePath := none
   readsFileName? : Option System.FilePath := none
   ileanFileName? : Option System.FilePath := none
   cFileName? : Option System.FilePath := none
@@ -347,6 +351,10 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with ileanFileName? := ← checkOptArg "i" optArg?}
   | 'U' => -- `--usage=file`
     return {opts with usageFileName? := ← checkOptArg "U" optArg?}
+  | 'k' => -- `--usekey=file`
+    return {opts with usekeyFileName? := ← checkOptArg "k" optArg?}
+  | 'y' => -- `--usage-compact=file`
+    return {opts with usageCompactFileName? := ← checkOptArg "y" optArg?}
   | 'K' => -- `--reads=file`
     return {opts with readsFileName? := ← checkOptArg "K" optArg?}
   | 'R' => -- `-R, --root=dir`
@@ -486,6 +494,12 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
   | .worker =>
     return ← Server.FileWorker.workerMain opts.leanOpts
+  if opts.usekeyFileName?.isSome && (opts.oleanFileName?.isNone || opts.usageFileName?.isNone) then
+    IO.eprintln "error: --usekey requires -o and --usage"
+    return 1
+  if opts.usageCompactFileName?.isSome && opts.usekeyFileName?.isNone then
+    IO.eprintln "error: --usage-compact requires --usekey"
+    return 1
   if opts.onlyDeps && opts.depsJson then
     let fns ←
       if opts.useStdin then
@@ -573,6 +587,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
     (usageFileName? := opts.usageFileName?)
+    (usekeyFileName? := opts.usekeyFileName?)
+    (usageCompactFileName? := opts.usageCompactFileName?)
     (codegen := codegen)
   if let some readsFileName := opts.readsFileName? then
     ReadRecord.write readsFileName
