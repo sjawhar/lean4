@@ -23,11 +23,12 @@ source ../remoteExec/usage-cutoff.sh
 #   d  a fresh tree that `cached`'s Lake cache restores (packs with digests, through the cache) decides as in b; a pack
 #      of format 1 is refused, with a warning, so its module compiles.
 #   e  the usage index entry that the all-cached build wrote for T.B names T.B's compact usage record by the service's
-#      digest (the line `lake-compact-ref 1 <sha256>/<size>`), the digest of its trace's service record.
+#      digest (the line `lake-compact-ref 1 <sha256>/<size>`), the digest of its trace's service record; when the
+#      service declares no `usage.compact` (no compile writes one yet), the entry holds the record Lake made.
 #   f  a fresh tree with the edit of b, built from a copy of `cached`'s Lake cache: T.B is restored from the usage index,
-#      whose pre-filter fetched T.B's compact record by its digest.
+#      whose pre-filter fetched T.B's compact record by its digest when the index names it so.
 #   g  the same after the service lost T.B's compact record: the lookup cannot read the record, so it is a miss (it does
-#      not read the `.usage` instead), and T.B compiles.
+#      not read the `.usage` instead), and T.B compiles. It needs a `usage.compact` output, and says so when there is none.
 : "${CASES=a b c d e f g}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
@@ -83,6 +84,12 @@ cp "$W/cached/$OUT/B.trace" "$W/cached-B.trace"
 # whether the outputs hold the compile's part of the key, so that a plain module's `.usage` stays with the service
 part=$("$PYTHON" "$RECORD_CHECK" key-part "$W/cached.requests")
 if [ "$part" = yes ]; then plain='eager=0 fetched=0'; else plain='eager=1 fetched=0'; fi
+# whether the service record names the compile's compact usage record (`usage.compact`, from `lean --usage-compact`),
+# which the usage index then names by the service's digest (cases e, f, g); without one, the index holds the compact
+# record Lake made of the `.usage` it took
+compact=$("$PYTHON" -c 'import json, sys
+print("yes" if "usage.compact" in json.load(open(sys.argv[1]))["remote"]["outputs"] else "no")' "$W/cached-B.trace")
+echo "the service declares usage.compact: $compact"
 
 if want a; then
   test_cmd_eq "M usage eager=1 fetched=0
@@ -93,10 +100,12 @@ T.B usage $plain
 T.B resolved eager=0 fetched=0
 T.C usage $plain
 T.C resolved eager=0 fetched=0" fetches cached "$W/cached"
-  # nor any compact usage record, which only the usage index's pre-filter reads
-  test_cmd_eq "T.A usage.compact eager=0 fetched=0
+  if [ "$compact" = yes ]; then
+    # nor any compact usage record, which only the usage index's pre-filter reads
+    test_cmd_eq "T.A usage.compact eager=0 fetched=0
 T.B usage.compact eager=0 fetched=0
 T.C usage.compact eager=0 fetched=0" compact_fetches cached "$W/cached" T.A T.B T.C
+  fi
   for mod in "${mods[@]}"; do
     if [ "$mod" = M ]; then stem="$W/cached/.lake/build/lib/lean/M"; else stem="$W/cached/$OUT/${mod#T.}"; fi
     usepack_alone "$stem"
@@ -212,7 +221,12 @@ if want e; then
   pres=("$W/index-cache/usage-index/cutoff/$lh/"*.pre)
   test_exp "${#pres[@]}" = 1
   test_exp -f "${pres[0]}"
-  test_exp "$(cat "${pres[0]}")" = "lake-compact-ref 1 $(recorded "$W/cached-B" usage.compact)"
+  if [ "$compact" = yes ]; then
+    test_exp "$(cat "${pres[0]}")" = "lake-compact-ref 1 $(recorded "$W/cached-B" usage.compact)"
+  else
+    # the compact record Lake made of the `.usage` it took, held in the index
+    test_cmd_out 'LKUP' head -c 4 "${pres[0]}"
+  fi
 fi
 
 if want f; then
@@ -222,12 +236,16 @@ if want f; then
   LAKE_CACHE_DIR="$W/index-f-cache" remote_build index-f "$W/index-f" -v "${targets[@]}"
   match_text 'usage index: restored' "$W/index-f.out"
   test_cmd_eq 'kept T.B' remote_results index-f kept
-  compact_fetches index-f "$W/index-f" T.B > "$W/index-f.fetches"
-  cat "$W/index-f.fetches"
-  match_pat '^T\.B usage\.compact eager=0 fetched=[1-9][0-9]*$' "$W/index-f.fetches"
+  if [ "$compact" = yes ]; then
+    compact_fetches index-f "$W/index-f" T.B > "$W/index-f.fetches"
+    cat "$W/index-f.fetches"
+    match_pat '^T\.B usage\.compact eager=0 fetched=[1-9][0-9]*$' "$W/index-f.fetches"
+  fi
 fi
 
-if want g; then
+if want g && [ "$compact" != yes ]; then
+  echo "g: not run: the service declares no usage.compact, so no index entry names a compact record by digest"
+elif want g; then
   (
     export FAKE_CAS="$W/nocompact-cas"
     cp -r "$W/cas" "$FAKE_CAS"
