@@ -42,5 +42,12 @@ Lean.ImportBookkeepingToken` can have its own reads listed as import bookkeeping
 count as needs, though the cutoff still counts them as reads; the Lake test `importBookkeepingCensus` watches the
 toolchain's own holders of the token (INTERFACE.md, Limits).
 
+On F0 (machcsl-riscv `a821da127635137a16be9ac01ae25998cdc8475f`, 9313 modules built from nothing with the usage cutoff
+on), this toolchain and Revision 10's, whose Lean core is the base's, compile all 29,900 outputs byte for byte the same
+(9313 `.c`, 9313 `.ilean`, 9314 `.olean`, 490 each of `.ir`, `.ir.sig`, `.olean.private` and `.olean.server`, each
+toolchain's githash masked): Job `usage-imports-f0outputs-plh6r`, result archive
+`gs://theorem-build-io/out/linux/release-integration/f0probe/6c26b168cc93942be99eb889e05e8cd3df86446a/build/usage-imports-f0outputs-plh6r-65g2x.tar.zst`.
+Its control, Revision 10's toolchain against itself, is identical too (Job `usage-imports-f0outputs-bh48z`).
+
 Replaces the toolchain of `4664b001e017` (Revision 13; Job `usage-imports-main-l7bc8`, SHA-256
 `8c905ffcc4f2185d26b9b6914f196d9404862c5be2f0cb90b40ca0eedb574011`).
