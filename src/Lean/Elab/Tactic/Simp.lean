@@ -824,7 +824,7 @@ def withSimpDiagnostics (x : TacticM Simp.Diagnostics) : TacticM Unit := do
   "simp" optConfig (discharger)? (" only")? (" [" ((simpStar <|> simpErase <|> simpLemma),*,?) "]")?
   (location)?
 -/
-@[builtin_tactic Lean.Parser.Tactic.simp] def evalSimp : Tactic := fun stx => withMainContext do withSimpDiagnostics do
+@[builtin_tactic Lean.Parser.Tactic.simp, noinline] def evalSimp : Tactic := fun stx => withMainContext do withSimpDiagnostics do
   let r@{ ctx, simprocs, dischargeWrapper, simpArgs } ← mkSimpContextByKey stx (eraseLocal := false)
   if ctx.config.suggestions then
     throwError "+suggestions requires using simp? instead of simp"
@@ -838,7 +838,7 @@ def withSimpDiagnostics (x : TacticM Simp.Diagnostics) : TacticM Unit := do
       warnUnusedSimpArgs simpArgs stats.usedTheorems
   return stats.diag
 
-@[builtin_tactic Lean.Parser.Tactic.simpAll] def evalSimpAll : Tactic := fun stx => withMainContext do withSimpDiagnostics do
+@[builtin_tactic Lean.Parser.Tactic.simpAll, noinline] def evalSimpAll : Tactic := fun stx => withMainContext do withSimpDiagnostics do
   withInstancesTypeCheckNote (← getMainTarget) do
   let r@{ ctx, simprocs, dischargeWrapper := _, simpArgs } ←
     mkSimpContextByKey stx (eraseLocal := true) (kind := .simpAll) (ignoreStarArg := true)
@@ -878,7 +878,7 @@ where
       mvarId.withContext <| traceSimpCall (← getRef) stats.usedTheorems
     return stats.diag
 
-@[builtin_tactic Lean.Parser.Tactic.dsimp] def evalDSimp : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.dsimp, noinline] def evalDSimp : Tactic := fun stx => do
   let { ctx, simprocs, .. } ← withMainContext <| mkSimpContextByKey stx (eraseLocal := false) (kind := .dsimp)
   dsimpLocation ctx simprocs (expandOptLocation stx[5])
 
