@@ -10,6 +10,7 @@ public import Lean.Parser.Module
 meta import Lean.Parser.Module
 import Lean.Compiler.ModPkgExt
 public import Lean.DeprecatedModule
+import all Lean.DeprecatedModule  -- for the private reader of the reads an import itself makes
 import Init.Data.String.Modify
 
 public section
@@ -58,6 +59,7 @@ When called from the Language Server, the main header syntax may have its traili
 stripped by `unsetTrailing` for caching purposes, so `origHeaderStx?` can supply the original
 (untrimmed) syntax to preserve `-- deprecated_module: ignore` annotations on the last import.
 -/
+@[noinline]
 def checkDeprecatedImports
     (env : Environment) (imports : Array Import) (opts : Options)
     (inputCtx : Parser.InputContext) (startPos : String.Pos.Raw) (messages : MessageLog)
@@ -89,7 +91,7 @@ def checkDeprecatedImports
     else
     match env.getModuleIdx? imp.module with
     | some idx =>
-      match env.getDeprecatedModuleByIdxForImport? idx with
+      match Environment.getDeprecatedModuleByIdxForImport? env idx with
       | some entry =>
         let pos := importPositions.find? imp.module |>.getD startPos
         messages.add {

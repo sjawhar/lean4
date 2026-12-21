@@ -40,10 +40,11 @@ public def getStateByIdx? [Inhabited σ] (ext : ModuleEnvExtension σ) (env : En
   (ext.getModuleEntries env idx)[0]?
 
 /-- {name}`getStateByIdx?` for a read that the import of module {lean}`idx` itself makes: recorded as import bookkeeping
-({name}`PersistentEnvExtension.getModuleEntriesForImport`), not as a read of the compile's own code. -/
-public def getStateByIdxForImport? [Inhabited σ] (ext : ModuleEnvExtension σ) (env : Environment) (idx : ModuleIdx) :
+({name}`PersistentEnvExtension.getModuleEntriesForImport`), not as a read of the compile's own code. Private: the
+import-only readers that `import all` this file call it (the Lake test {lit}`importBookkeepingCensus`). -/
+def getStateByIdxForImport? [Inhabited σ] (ext : ModuleEnvExtension σ) (env : Environment) (idx : ModuleIdx) :
     Option σ :=
-  (ext.getModuleEntriesForImport env idx)[0]?
+  (PersistentEnvExtension.getModuleEntriesForImport ext env idx)[0]?
 
 end ModuleEnvExtension
 
@@ -55,10 +56,10 @@ initialize modPkgExt : ModuleEnvExtension (Option PkgId) ←
 public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
   modPkgExt.getStateByIdx? env idx |>.join
 
-/-- {name}`getModulePackageByIdx?` for the C emitter's per-import initializer names, a read that the import itself
-makes ({name}`ModuleEnvExtension.getStateByIdxForImport?`). -/
-public def Environment.getModulePackageByIdxForImport? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
-  modPkgExt.getStateByIdxForImport? env idx |>.join
+/-- {name}`getModulePackageByIdx?` for the C and LLVM emitters' per-import initializer names, a read that the import
+itself makes ({name}`ModuleEnvExtension.getStateByIdxForImport?`). Private: the emitters `import all` this file. -/
+def Environment.getModulePackageByIdxForImport? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
+  (ModuleEnvExtension.getStateByIdxForImport? modPkgExt env idx).join
 
 /--
 {name}`getModulePackageByIdx?` without its record of a read of module {lean}`idx`'s entries ({name}`noteUsageModule`).

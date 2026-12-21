@@ -11,7 +11,7 @@ public import Lean.Compiler.IR.EmitUtil
 public import Lean.Compiler.IR.NormIds
 public import Lean.Compiler.IR.LLVMBindings
 import Lean.Compiler.LCNF.Types
-import Lean.Compiler.ModPkgExt
+import all Lean.Compiler.ModPkgExt  -- for the private reader of the reads an import itself makes
 import Lean.Runtime
 import Lean.Compiler.ClosedTermCache
 import Init.Data.Range.Polymorphic.Iterators
@@ -1345,6 +1345,7 @@ def callModInitFn (builder : LLVM.Builder llvmctx)
   let fnty ← LLVM.functionType retty argtys
   LLVM.buildCall2 builder fnty fn #[input, world] retName
 
+@[noinline]
 def emitInitFn (mod : LLVM.Module llvmctx) (builder : LLVM.Builder llvmctx) : M llvmctx Unit := do
   let env ← getEnv
   let modName ← getModName
@@ -1372,7 +1373,7 @@ def emitInitFn (mod : LLVM.Module llvmctx) (builder : LLVM.Builder llvmctx) : M 
     let world ← callLeanIOMkWorld builder
     let some idx := env.getModuleIdx? import_.module
       | throw "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdxForImport? idx
+    let pkg? := Environment.getModulePackageByIdxForImport? env idx
     let res ← callModInitFn builder import_.module pkg? builtin world ("res_" ++ import_.module.mangle)
     let err? ← callLeanIOResultIsError builder res ("res_is_error_"  ++ import_.module.mangle)
     buildIfThen_ builder ("IsError" ++ import_.module.mangle) err?

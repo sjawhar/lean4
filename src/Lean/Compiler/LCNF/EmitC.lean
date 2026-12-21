@@ -11,7 +11,7 @@ import Lean.Compiler.LCNF.EmitUtil
 import Lean.Compiler.NameMangling
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.ExportAttr
-import Lean.Compiler.ModPkgExt
+import all Lean.Compiler.ModPkgExt  -- for the private reader of the reads an import itself makes
 import Lean.Compiler.LCNF.SimpleGroundExpr
 import Lean.Compiler.ClosedTermCache
 import Lean.Runtime
@@ -1004,6 +1004,7 @@ def emitDeclInit (decl : Decl .impure) (isBuiltin : Bool) : EmitM Unit := do
       emitCName decl.name; emit " = "; emitCInitName decl.name; emitLn "();"
       emitMarkPersistent decl
 
+@[noinline]
 def emitInitFn (phases : IRPhases) : EmitM Unit := do
   let env ← getEnv
   let impInitFns ← env.imports.filterMapM fun imp => do
@@ -1011,7 +1012,7 @@ def emitInitFn (phases : IRPhases) : EmitM Unit := do
       return none
     let some idx := env.getModuleIdx? imp.module
       | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdxForImport? idx
+    let pkg? := Environment.getModulePackageByIdxForImport? env idx
     let fn := mkModuleInitializationFunctionName (phases := if phases == .all then .all else if imp.isMeta then .runtime else phases) imp.module pkg?
     emitLn s!"lean_object* {fn}(uint8_t builtin);"
     return some fn
@@ -1051,12 +1052,13 @@ def emitInitFn (phases : IRPhases) : EmitM Unit := do
   emitLn "}"
 
 /-- Init function used before phase split under module system, keep for compatibility. -/
+@[noinline]
 def emitLegacyInitFn : EmitM Unit := do
   let env ← getEnv
   let impInitFns ← env.imports.filterMapM fun imp => do
     let some idx := env.getModuleIdx? imp.module
       | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdxForImport? idx
+    let pkg? := Environment.getModulePackageByIdxForImport? env idx
     let fn := mkModuleInitializationFunctionName imp.module pkg?
     emitLn s!"lean_object* {fn}(uint8_t builtin);"
     return some fn
