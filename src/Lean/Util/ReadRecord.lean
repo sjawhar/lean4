@@ -5,16 +5,21 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 prelude
 public import Lean.Data.Json.FromToJson
+public import Std.Data.HashMap.Basic
 import Init.System.IO
+import Init.Data.String.Search
+import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
 import Lean.Util.Path
 
 public section
 
 /-!
-The read record of a compile (`lean --reads=file`), format version 5: every observation that the compile made of the
-file system through the runtime's primitives, as a dependency file records a compile's inputs (a C compiler's `-MD`).
-Lake decides from it whether the compile gets a key (`Lake.ModuleReads`): an observation the key determines is keyed,
-one of an object the compile itself allocated is scratch, and any other leaves the module with no key.
+The read record of a compile (`lean --reads=file`), format version 6: every observation that the compile made of the
+file system through the runtime's primitives, as a dependency file records a compile's inputs (a C compiler's `-MD`),
+less those that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets
+a key (`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated is
+scratch, and any other leaves the module with no key.
 
 Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
 primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
@@ -40,8 +45,9 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. -/
-def version : Nat := 5
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 6
+leaves out the observations that the toolchain's identity determines (`keyedByToolchain`), which version 5 held. -/
+def version : Nat := 6
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
@@ -59,17 +65,129 @@ opaque take : IO (Array (Array String))
 opaque digest (bytes : @& ByteArray) (n : USize) : UInt64
 
 /--
+The operations whose observation of a path under the toolchain Lake keys by the toolchain's identity: an existence
+check, an open, an `mmap`, a `dlopen` and an `exec`. A `metadata`, `lstat`, `realpath`, `samefile`, `stamp`, `statfs`
+or `readdir` under the toolchain stays in the record, and leaves the compile with no key: a toolchain install's
+modification times, real paths and listings differ between machines with the same toolchain.
+-/
+def toolchainKeyedOps : Array String := #["exists", "open", "mmap", "dlopen", "exec"]
+
+/--
+`path` (absolute) lexically normalized as Lake normalizes a recorded spelling (`Lake.normalizePath`): `.` and empty
+components dropped, and each `..` cancelled against the component before it; `none` for a `..` with no component
+before it to cancel.
+-/
+def normalizePath (path : String) : Option String := Id.run do
+  let mut out : Array String := #[]
+  for c in path.splitOn "/" do
+    if c == "" || c == "." then continue
+    if c == ".." then
+      if out.isEmpty then return none
+      out := out.pop
+    else
+      out := out.push c
+  let body := "/".intercalate out.toList
+  return some (if path.startsWith "/" then "/" ++ body else body)
+
+/-- Whether the normalized `path` is the normalized `dir` or under it. -/
+def isUnder (dir path : String) : Bool :=
+  path == dir || path.startsWith (if dir.endsWith "/" then dir else dir ++ "/")
+
+/-- The normalized real path of `path`: its directory's (`IO.FS.realPath`, once per directory in `dirs`) and its own
+name, unless it is itself a link, whose target is resolved; `none` if it has none (e.g., it does not exist). -/
+def realPathVia (dirs : IO.Ref (Std.HashMap String (Option String))) (path : String) : IO (Option String) := do
+  let fp := System.FilePath.mk path
+  let some parent := fp.parent | return none
+  let some name := fp.fileName | return none
+  let dir? ← match (← dirs.get)[parent.toString]? with
+    | some d => pure d
+    | none => do
+      let d := (← (IO.FS.realPath parent).toBaseIO).toOption.bind fun r => normalizePath r.toString
+      dirs.modify (·.insert parent.toString d)
+      pure d
+  let some dir := dir? | return none
+  let .ok m ← fp.symlinkMetadata.toBaseIO | return none
+  match m.type with
+  | .symlink => return (← (IO.FS.realPath fp).toBaseIO).toOption.bind fun r => normalizePath r.toString
+  | _ => return some (if dir == "/" then "/" ++ name else dir ++ "/" ++ name)
+
+/--
+Whether the record leaves out `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`): an observation that
+Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
+refuses a record that names another): an operation of `toolchainKeyedOps` that allocated nothing, of a path whose
+spelling, lexically normalized, is under one of `roots`, the record's own `sysroot` and `libDir`, normalized, and
+whose real path (that of the spelling as the compile gave it) is under one of `realRoots`, their real paths. A spelling
+that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is unknown.
+-/
+def keyedByToolchain (roots realRoots : Array String) (dirs : IO.Ref (Std.HashMap String (Option String)))
+    (entry : Array String) : IO Bool := do
+  unless entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do return false
+  let spelling := entry[0]?.getD ""
+  let some p := normalizePath spelling | return false
+  unless roots.any (isUnder · p) do return false
+  let some real ← realPathVia dirs spelling | return false
+  return realRoots.any (isUnder · real)
+
+/--
+A planted defect of the record's filter, for its tests' controls (`LEAN_READ_RECORD_PLANT`), never set in a real
+build: `toolchain` leaves out every observation under the toolchain; `prefix` leaves out each observation of an
+operation of `toolchainKeyedOps` whose spelling begins with the record's `sysroot` or `libDir`, as written, without
+normalizing it or reading its real path; `root` also leaves out the first observation under the working directory that
+the filter keeps.
+-/
+inductive Plant where
+  | none | toolchain | «prefix» | root
+  deriving BEq
+
+/-- The planted defect `LEAN_READ_RECORD_PLANT` names (`Plant`). -/
+def Plant.ofEnv (v : Option String) : Plant :=
+  match v with
+  | some "toolchain" => .toolchain
+  | some "prefix" => .prefix
+  | some "root" => .root
+  | _ => .none
+
+/--
+The observations `reads` of a record whose working directory is `cwd` and whose toolchain is `sysroot` and `libDir`,
+less those it leaves out (`keyedByToolchain`), in their order; with a planted defect (`Plant`), less others too.
+-/
+def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none) :
+    IO (Array (Array String)) := do
+  let roots := #[sysroot, libDir].filterMap normalizePath
+  let realRoots ← #[sysroot, libDir].filterMapM fun d =>
+    return (← (IO.FS.realPath d).toBaseIO).toOption.bind fun r => normalizePath r.toString
+  let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
+  let mut kept := #[]
+  for e in reads do
+    let spelling := e[0]?.getD ""
+    let drop ← match plant with
+      | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder · p))
+      | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") && #[sysroot, libDir].any spelling.startsWith)
+      | _ => keyedByToolchain roots realRoots dirs e
+    unless drop do kept := kept.push e
+  if plant != .root then return kept
+  let some root := normalizePath cwd | return kept
+  match kept.findIdx? fun e => (normalizePath (e[0]?.getD "")).any (isUnder root ·) with
+  | some i => return kept.eraseIdx! i
+  | none => return kept
+
+/--
 Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "reads":
 [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the build service, the
 action's input root) and the toolchain directory and library directory this `lean` runs from (`getBuildDir`,
-`getLibDir`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the real path
-of `lean`'s directory) are not among them.
+`getLibDir`), less the observations that the toolchain's identity determines (`filterEntries`); with
+`LEAN_READ_RECORD_FULL=1`, every observation, for the check that compares Lake's verdict on both
+(`LAKE_READS_CHECK`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the real
+path of `lean`'s directory) are not among them.
 -/
 def write (file : System.FilePath) : IO Unit := do
   let reads ← take
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
   let cwd ← IO.currentDir
+  let full := (← IO.getEnv "LEAN_READ_RECORD_FULL") == some "1"
+  let plant := Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
+  let reads ← if full then pure reads else filterEntries cwd.toString sysroot.toString libDir.toString reads plant
   IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version), ("cwd", toJson cwd.toString),
     ("sysroot", toJson sysroot.toString), ("libDir", toJson libDir.toString), ("reads", toJson reads)]
 
