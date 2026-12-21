@@ -134,14 +134,24 @@ test_cmd_eq T.A run_targets quiet
 build_at nonservice "$W/nonservice" T.A
 for label in quiet nonservice; do no_match_pat '^lake: (remote|usage cutoff): ' "$W/$label.out"; done
 
-# The fallback keeps B and the count reflects it even when no run was sent.
+# The fallback counts what it compiled even when no run was sent. A tree the service built keeps B's `.resolved` with
+# the service (`doc/dev/usepack.md`), which does not answer, so B's records cannot be fetched and B compiles here too.
 make_chain "$W/outage"
 FAKE_CAS="$W/outage-cas" remote_build outage-seed "$W/outage" T.B
 unused_edit "$W/outage"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 remote_build outage "$W/outage" T.B
 hello_only outage
-test_cmd_eq $'kept T.B\nlocal T.A' remote_results outage
-summary outage on on unreachable 0 0 1
+test_cmd_eq $'local T.A\nlocal T.B' remote_results outage
+summary outage on on unreachable 0 0 2
+# The fallback keeps B, and the count reflects it, when B's records are in its pack: a tree built here.
+make_chain "$W/outage-local"
+build_at outage-local-seed "$W/outage-local" T.B
+unused_edit "$W/outage-local"
+LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 FAKE_CAS="$W/outage-local-cas" \
+  remote_build outage-local "$W/outage-local" T.B
+hello_only outage-local
+test_cmd_eq $'kept T.B\nlocal T.A' remote_results outage-local
+summary outage-local on on unreachable 0 0 1
 
 # The toolchain-mismatch, error and import-failed results: each also checks that the row comes from
 # the expected module's job rather than being a second row for a different job.

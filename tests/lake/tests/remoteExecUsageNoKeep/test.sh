@@ -47,8 +47,9 @@ same_actions() {
   done
 )
 
-# The same index candidate that answers the changed input with keep on
-# must not answer it with keep off. Use separate copies of the seed cache.
+# The same index candidate that answers the changed input with keep on must not answer it with keep off. Use separate
+# copies of the seed cache, each with a copy of the seed's service store: the candidate's pack names its `.resolved` by
+# the service's digest (`doc/dev/usepack.md`), and a store that lacks it could not supply it.
 (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   export FAKE_CAS="$W/index-seed-cas" LAKE_CACHE_DIR="$W/index-seed-cache"
@@ -59,6 +60,7 @@ same_actions() {
     make_chain "$tree"
     unused_edit "$tree"
     cp -r "$LAKE_CACHE_DIR" "$W/index-$mode-cache"
+    cp -r "$FAKE_CAS" "$W/index-$mode-cas"
     LAKE_CACHE_DIR="$W/index-$mode-cache" FAKE_CAS="$W/index-$mode-cas" LAKE_USAGE_CUTOFF_KEEP="$mode" \
       remote_build "index-$mode" "$tree" -v T.B
   done
