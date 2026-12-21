@@ -471,19 +471,28 @@ def no_usekey(t):
     """Whether `T.N` has no usage key: no `.usekey` and no part `k` in its pack (`Lake.UsagePack`'s header line)."""
     lib = t / ".lake/build/lib/lean/T"
     if (lib / "N.usekey").exists():
+        print(f"USEKEY: {lib / 'N.usekey'} exists", flush=True)
         return False
     pack = lib / "N.usepack"
     if not pack.exists():
         return True
     header = pack.read_bytes().split(b"\n", 1)[0].decode()
-    return "k=-" in header.split()
+    if "k=-" not in header.split():
+        print(f"USEKEY: {pack} holds a key: {header}", flush=True)
+        return False
+    return True
 
 
 def published_nothing(t, cache):
     """Whether Lake's cache `cache` holds no file with the bytes of `T.N`'s `.olean` or `.ilean`."""
     lib = t / ".lake/build/lib/lean/T"
     outs = {f.read_bytes() for f in (lib / "N.olean", lib / "N.ilean") if f.exists()}
-    return not any(f.is_file() and f.read_bytes() in outs for f in cache.rglob("*")) if cache.exists() else True
+    hits = [f for f in cache.rglob("*") if f.is_file() and f.read_bytes() in outs] if cache.exists() else []
+    for f in hits:
+        print(f"PUBLISHED: {f.relative_to(cache)} has the bytes of an output of T.N", flush=True)
+    if cache.exists():
+        print(f"CACHE: {sorted(str(f.relative_to(cache)) for f in cache.rglob('*') if f.is_file())[:40]}", flush=True)
+    return not hits
 
 
 def names_path(label, part):

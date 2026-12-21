@@ -149,11 +149,11 @@ nokey_row() {
 # no_key_published_nothing TREE MOD: MOD has no usage key, and Lake's cache holds no file with the bytes of its `.olean`
 no_key_published_nothing() {
   local lib="$1/$OUT" f
-  [ ! -e "$lib/$2.usekey" ] || return 1
-  ! usepack_has "$lib/$2.usepack" k || return 1
+  if [ -e "$lib/$2.usekey" ]; then echo "USEKEY: $lib/$2.usekey exists"; return 1; fi
+  if usepack_has "$lib/$2.usepack" k; then echo "USEKEY: $lib/$2.usepack holds a key"; return 1; fi
   [ -d "$LAKE_CACHE_DIR" ] || return 0
   while IFS= read -r -d '' f; do
-    if cmp -s "$f" "$lib/$2.olean"; then return 1; fi
+    if cmp -s "$f" "$lib/$2.olean"; then echo "PUBLISHED: $f has the bytes of $2.olean"; return 1; fi
   done < <(find "$LAKE_CACHE_DIR" -type f -print0)
 }
 nokey_row metadata T.Mt data/keyed.txt
@@ -193,7 +193,10 @@ LEAN
 printf 'e' > "$W/rn-entry.txt"
 ( for _ in $(seq 1 3000); do
     if [ -e "$W/rn-gate.waiting" ]; then
-      for dd in "$W/rn-tmp"/*/; do mv "$W/rn-entry.txt" "$dd/entry.txt"; break; done
+      # the compile's own directory, which holds its `mine.txt` (the fake's input roots are under `rn-tmp` too)
+      for dd in "$W/rn-tmp"/*/ "$W/rn-tmp"/*/*/; do
+        if [ -e "$dd/mine.txt" ]; then mv "$W/rn-entry.txt" "$dd/entry.txt"; break; fi
+      done
       touch "$W/rn-gate"
       exit 0
     fi
@@ -216,8 +219,9 @@ for h in 0 1; do
   make_pkg "$W/hold$h" svc
   printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
 done
-remote_build hold0 "$W/hold0" T.H
-LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
+# (with the artifact cache off: the second tree would restore T.H from the first's outputs, and send nothing)
+LAKE_ARTIFACT_CACHE=false remote_build hold0 "$W/hold0" T.H
+LAKE_ARTIFACT_CACHE=false LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
 if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
 import json, sys
 def action(path):
