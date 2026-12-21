@@ -816,15 +816,19 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     m.insert k s!"its header is read by {", ".intercalate ((rs.qsort nameLt).toList.map toString)}"
   let toImport (imp : Imp) : Lean.Import :=
     { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
-  -- The order in which Lean discovers the modules that the imports of node `j` reach, given each node's imports: Lean's
-  -- own import code (`importModulesCore`) over headers that `impsOf` describes, at a legacy root's level
-  let discovery (impsOf : Nat → Array Imp) (j : Nat) : IO (Array Name) := do
-    let reader (i : Lean.Import) : IO (Array Lean.ModuleData) := do
-      let some k := index[i.module]? | return #[]
-      let md : Lean.ModuleData := { (default : Lean.ModuleData) with
-        isModule := nodes[k]!.isModule, imports := (impsOf k).map toImport }
-      return #[md, md, md]
-    let ((), s) ← (Lean.importModulesCore ((impsOf j).map toImport) (globalLevel := .private)
+  -- Each module's header, as `importModulesCore` reads it (one part per level, so a module-system file's private part
+  -- is there too), given its imports
+  let stubOf (k : Nat) (imps : Array Imp) : Array Lean.ModuleData :=
+    let md : Lean.ModuleData := { (default : Lean.ModuleData) with
+      isModule := nodes[k]!.isModule, imports := imps.map toImport }
+    #[md, md, md]
+  let origStubs := (Array.range n).map fun k => stubOf k nodes[k]!.imports
+  -- The order in which Lean discovers the modules that `roots` reach, given each module's header: Lean's own import
+  -- code (`importModulesCore`) at a legacy root's level
+  let discovery (stubs : Array (Array Lean.ModuleData)) (roots : Array Imp) : IO (Array Name) := do
+    let reader (i : Lean.Import) : IO (Array Lean.ModuleData) :=
+      return (index[i.module]?.map (stubs[·]!)).getD #[]
+    let ((), s) ← (Lean.importModulesCore (roots.map toImport) (globalLevel := .private)
       (readParts? := some reader)).run
     return s.discoveryOrder
   let mut props : Array (Option Bits) := Array.replicate n none
@@ -915,29 +919,42 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let kept := nodes[j]!.imports.filter fun imp => finals[j]!.contains index[imp.module]!
       let added := (finals[j]!.filter (!deps[j]!.contains ·)).map (nodes[·]!.name) |>.qsort nameLt
       kept ++ added.map fun m => { module := m, all := false, isPublic := true, isMeta := false }
-    let mut violation : Option (Nat × String) := none
+    let finalStubs := (Array.range n).map fun k => if changed[k]! then stubOf k (finalImps k) else origStubs[k]!
+    -- Whether `s` has two members or more: an order of fewer cannot change
+    let several (s : Bits) : Bool := Id.run do
+      let mut seen := 0
+      for k in [0:s.data.size] do
+        let v := s.data.get! k
+        if v != 0 then
+          seen := seen + (if v &&& (v - 1) != 0 then 2 else 1)
+          if seen ≥ 2 then return true
+      return false
+    let mut violations : Array (Nat × String) := #[]
     for j in [0:n] do
       let some rs := readSets[j]! | continue
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
-      if rs.states.isEmpty && rs.scopes.isEmpty && rs.classes.isEmpty then continue
-      let before ← discovery (nodes[·]!.imports) j
-      let after ← discovery finalImps j
       let c := clo[j]!
-      let keyed : Array (String × Option Bits) :=
-        rs.classes.map (fun k => (s!"the instances of {k}", provClasses[k]?)) ++
-        rs.scopes.map (fun (e, ns) => (s!"the entries of {e} scoped to {ns}", provScopes[(e, ns)]?)) ++
-        rs.states.map (fun e => (s!"the state of {e}", provStates[e]?))
-      for (what, p?) in keyed do
-        let some p := p? | continue
-        let inP (m : Name) : Bool := (index[m]?.map fun k => c.get k && p.get k).getD false
-        unless before.filter inP == after.filter inP do
-          violation := some (j, what)
+      let keyed : Array (String × Bits) :=
+        (rs.classes.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
+        (rs.scopes.filterMap fun (e, ns) =>
+          (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
+        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p))
+      let keyed := keyed.filterMap fun (what, p) =>
+        let q := (Bits.zeros n).unionInter p c
+        if several q then some (what, q) else none
+      if keyed.isEmpty then continue
+      let before ← discovery origStubs nodes[j]!.imports
+      let after ← discovery finalStubs (finalImps j)
+      for (what, q) in keyed do
+        let inQ (m : Name) : Bool := (index[m]?.map q.get).getD false
+        unless before.filter inQ == after.filter inQ do
+          violations := violations.push (j, what)
           break
-      if violation.isSome then break
-    let some (j, what) := violation | break
-    for k in [0:n] do
-      if changed[k]! && (k == j || clo[j]!.get k) && !frozen.contains k then
-        frozen := frozen.insert k s!"its edit would change the order of {what}, which {nodes[j]!.name} reads"
+    if violations.isEmpty then break
+    for (j, what) in violations do
+      for k in (clo[j]!.set j).toArrayDesc do
+        if changed[k]! && !frozen.contains k then
+          frozen := frozen.insert k s!"its edit would change the order of {what}, which {nodes[j]!.name} reads"
   -- Every need again, in the final graph
   let mut fclo : Array Bits := #[]
   for j in [0:n] do
