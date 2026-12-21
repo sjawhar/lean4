@@ -1,9 +1,10 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 6, 2026-12-21.
+Revision 7, 2026-12-21.
 
 Changes:
 
+- Revision 7: strict `analyze` (exit 1) also prints each finding on standard error, one per line.
 - Revision 6: `reads` leaves out two reads of each direct import that go with the import itself (its deprecation
   entry, its package); with them, every direct import counted as read and nothing was removable.
 - Revision 5: a chunk row's optional `verdict` (the gate's usage verdict and its spec) lets a module whose earlier
@@ -50,6 +51,17 @@ Any error of the command itself (an unreadable file, a malformed manifest, an un
 `--report-only` changes only the exit status: it is the same analysis, and it writes the same report, byte for byte,
 whose `status` says clean, findings or invalid. A build that discards the outputs of an action that exits 1 runs it to
 keep the proposed edits; enforcement runs `analyze` without it.
+
+Every error row is also printed on standard error. When strict `analyze` exits 1, it then prints each finding on
+standard error, one per line, after the errors, so that a build that discards the report still shows them:
+
+```
+usage-imports analyze: MachCSL.Foo: remove import MachCSL.Umbrella
+usage-imports analyze: MachCSL.Foo: add import MachCSL.Bar (in place of [MachCSL.Umbrella])
+```
+
+These lines name modules in Lean's string form, for a reader; the report is the machine-readable record. With
+`--report-only` they are not printed.
 
 ## `project`
 
