@@ -36,7 +36,9 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     (match a.exported?, b.exported? with
       | some x, some y => sameView x y
       | none, none => true
-      | _, _ => false)
+      | _, _ => false) &&
+    a.uncovered == b.uncovered && a.treeWhole.map (fun (n, c) => (n, c.name)) == b.treeWhole.map (fun (n, c) => (n, c.name)) &&
+    a.extraUses == b.extraUses && a.wholeConstructs == b.wholeConstructs
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -168,6 +170,10 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"extScopes\":") id two
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
+  -- extra uses: a machinery use and a declaration use (LINUX-4034)
+  out := arrayJsonInto (out ++ ",\"extraUses\":") (extra.zip #["machinery", "declaration"]) fun acc (n, k) =>
+    let acc := (nameJsonInto (acc.push '[') n).push ','
+    (nameJsonInto ((acc ++ (Json.str k).compress).push ',') (if k == "machinery" then .anonymous else n)).push ']'
   out := arrayJsonInto (out ++ ",\"found\":") own two
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
@@ -201,12 +207,23 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') d).push ',') d).push ']'
   out := table (out ++ ",\"table\":")
+  let causes := WholeCause.all
+  out := arrayJsonInto (out ++ ",\"treeWhole\":") (own.zipIdx.map fun ((n, _), i) =>
+    (n, (causes[i % causes.size]?).getD .notKeyed)) treeWholeJsonInto
+  out := arrayJsonInto (out ++ ",\"uncovered\":")
+    (own.map fun (n, _) => ({ rule := "simp", module := n, ext := n, trie := 0 } : TreeUncovered))
+    treeUncoveredJsonInto
   let usedRows := um.zip #[uc, uc.extract 0 1]
   let usedRow (acc : String) (row : Name × Array (Name × Digest)) : String :=
     (arrayJsonInto ((nameJsonInto (acc.push '[') row.1).push ',') row.2 pair).push ']'
   out := arrayJsonInto (out ++ ",\"used\":") usedRows usedRow
   out := arrayJsonInto (out ++ ",\"usedE\":") usedRows usedRow
-  out := (out ++ ",\"version\":" ++ toString version).push '}'
+  out := out ++ ",\"version\":" ++ toString version
+  -- the constructs of the whole reads: of the name map (no module) and of a header
+  out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") (indirect.map fun n => (n, seed % 2 == 0)) fun acc (n, h) =>
+    let acc := (acc.push '[' ++ (Json.str (if h then "header" else "resolved-all")).compress).push ','
+    let acc := (if h then nameJsonInto acc n else acc ++ "null").push ','
+    (nameJsonInto acc n).push ']').push '}'
   return out.toUTF8
 
 /-- `b` with `bytes` in place of the byte at `i`. -/
@@ -258,6 +275,16 @@ public def main (args : List String) : IO UInt32 := do
       cases := cases + 1
       unless sameResult (UsageSidecar.parse? v) (slow v) do
         IO.eprintln s!"failed: the readers differ on a text made from {what} (case {cases})"
+        -- where the variant departs from its text, and what each reader made of it
+        let first := (List.range (min b.size v.size)).find? (fun k => b[k]! != v[k]!) |>.getD (min b.size v.size)
+        let lo := first - min first 120
+        IO.eprintln s!"variant from byte {first} (text {b.size} bytes, variant {v.size}): \
+          {String.fromUTF8! (v.extract lo (min v.size (first + 120)))}"
+        let fast := match UsageLayout.decode? v with
+          | none => "none" | some none => "some none" | some (some _) => "some record"
+        let slowS := match slow v with
+          | .ok none => "ok none" | .ok (some _) => "ok record" | .error e => s!"error {e}"
+        IO.eprintln s!"layout reader: {fast}; JSON reader: {slowS}"
         return 1
   unless cases > 5000 do
     IO.eprintln s!"failed: only {cases} cases"

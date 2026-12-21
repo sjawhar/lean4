@@ -129,6 +129,17 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- Each `module` file the compile loaded with `import all`, with the provides digest of its exported view then
   (`Lean.ModuleUsage.exportedReads`): a presence query in its public scope depends on its exported names. -/
   digestedE : Array (Name × ModuleUsage.Digest)
+  /-- The usage writer's self-check misses (`Lean.ModuleUsage.TreeUncovered`); each extension so listed is a whole
+  read (`readStates`). -/
+  uncovered : Array ModuleUsage.TreeUncovered
+  /-- Each indexed extension the module read whole, with why (`Lean.ModuleUsage.WholeCause`). -/
+  treeWhole : Array (Name × ModuleUsage.WholeCause)
+  /-- Why each extra module was used (`[module, kind, declaration]`: kind `machinery`, `declaration`, `indirect` or
+  `compiler-code`; the declaration anonymous unless the use was for one declaration's data). -/
+  extraUses : Array (Name × String × Name)
+  /-- The construct that made each whole read (`[read, module, construct]`: read `resolved-all` or `header`, the module
+  of a header read, the syntax kind of the elaborating command or term). -/
+  wholeConstructs : Array (String × Option Name × Name)
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -302,6 +313,17 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       readScopes := ← twoNameDigestRows (← j.getObjVal? "readScopes")
       readStates := ← nameDigestRows (← j.getObjVal? "readStates")
       readInstances := ← nameDigestRows (← j.getObjVal? "readInstances")
+      uncovered := ← (← j.getObjValAs? (Array Json) "uncovered").mapM ModuleUsage.TreeUncovered.ofJson?
+      treeWhole := ← (← j.getObjValAs? (Array Json) "treeWhole").mapM ModuleUsage.treeWholeOfJson?
+      extraUses := ← (← j.getObjValAs? (Array Json) "extraUses").mapM fun r => do
+        let #[m, k, d] ← r.getArr? | throw s!"expected an extra use, got {r.compress}"
+        return ((← fromJson? (α := SidecarName) m).name, ← k.getStr?, (← fromJson? (α := SidecarName) d).name)
+      wholeConstructs := ← (← j.getObjValAs? (Array Json) "wholeConstructs").mapM fun r => do
+        let #[w, m, k] ← r.getArr? | throw s!"expected a whole read's construct, got {r.compress}"
+        let m? ← match m with
+          | .null => pure none
+          | m => some <$> (·.name) <$> fromJson? (α := SidecarName) m
+        return (← w.getStr?, m?, (← fromJson? (α := SidecarName) k).name)
       noskip := ← j.getObjValAs? Bool "noskip"
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
@@ -569,6 +591,51 @@ def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect, moduleDigest, own
     provides, providesDigest, specKeys, table }
   return (view, i + 1)
+/-- An `extraUses` row: module, kind, declaration. -/
+def extraUse? (b : ByteArray) (i : Nat) : Option ((Name × String × Name) × Nat) := do
+  guard (byteAt b i == 91)
+  let (m, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (k, i) ← str? b (i + 1)
+  guard (byteAt b i == 44)
+  let (d, i) ← name? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((m, k, d), i + 1)
+
+/-- A `wholeConstructs` row: read, module or null, construct. -/
+def wholeConstruct? (b : ByteArray) (i : Nat) : Option ((String × Option Name × Name) × Nat) := do
+  guard (byteAt b i == 91)
+  let (w, i) ← str? b (i + 1)
+  guard (byteAt b i == 44)
+  let (m?, i) ← match lit? b (i + 1) "null".toUTF8 with
+    | some i => pure (none, i)
+    | none => (fun (m, i) => (some m, i)) <$> name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (k, i) ← name? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((w, m?, k), i + 1)
+
+/-- A `treeWhole` row (`ModuleUsage.treeWholeJsonInto`): extension, cause. -/
+def treeWhole? (b : ByteArray) (i : Nat) : Option ((Name × ModuleUsage.WholeCause) × Nat) := do
+  guard (byteAt b i == 91)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (cause, i) ← str? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((ext, ← ModuleUsage.WholeCause.ofName? cause), i + 1)
+
+/-- An `uncovered` row (`ModuleUsage.treeUncoveredJsonInto`): rule, module, extension, trie. -/
+def treeUncovered? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeUncovered × Nat) := do
+  guard (byteAt b i == 91)
+  let (rule, i) ← str? b (i + 1)
+  guard (byteAt b i == 44)
+  let (module, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (trie, i) ← nat? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ rule, module, ext, trie := trie.toUInt64 }, i + 1)
 
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
@@ -598,6 +665,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (extScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"extra\":".toUTF8
   let (extra, i) ← arr? (pair? name? bool?) b i
+  let i ← lit? b i ",\"extraUses\":".toUTF8
+  let (extraUses, i) ← arr? extraUse? b i
   let i ← lit? b i ",\"found\":".toUTF8
   let (found, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"foundAll\":".toUTF8
@@ -658,23 +727,44 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (specLookups, i) ← arr? (pair? digest? digest?) b i
   let i ← lit? b i ",\"table\":".toUTF8
   let (table, i) ← table? b i
+  let i ← lit? b i ",\"treeWhole\":".toUTF8
+  let (treeWhole, i) ← arr? treeWhole? b i
+  let i ← lit? b i ",\"uncovered\":".toUTF8
+  let (uncovered, i) ← arr? treeUncovered? b i
   let i ← lit? b i ",\"used\":".toUTF8
   let (used, i) ← arr? (pair? name? (arr? nameDigest?)) b i
   let i ← lit? b i ",\"usedE\":".toUTF8
   let (usedE, i) ← arr? (pair? name? (arr? nameDigest?)) b i
   let i ← lit? b i ",\"version\":".toUTF8
   let (version, i) ← nat? b i
+  let i ← lit? b i ",\"wholeConstructs\":".toUTF8
+  let (wholeConstructs, i) ← arr? wholeConstruct? b i
   guard (byteAt b i == 125 && i + 1 == b.size)
+  -- only a text in the layout reads as another version's: a text cut short or broken past `version` is not one
   if version != ModuleUsage.usageVersion then return none
   return some {
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
-    readDecls, readHeaders, readInstances, readModules, readScopes, readStates
+    readDecls, readHeaders, readInstances, readModules, readScopes, readStates, uncovered, treeWhole
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
-    extra := extra.map (·.1)
+    extra := extra.map (·.1), extraUses, wholeConstructs
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
     imports, table, closureFlat, exported? := exported?.map fun v => {v with sealedReads, sealedReadsComplete}
     usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
   }
+
+/-- The position just past the first `pat` in `b` at or after `i`, or none. -/
+partial def findAfter (b pat : ByteArray) (i : Nat := 0) : Option Nat :=
+  if i + pat.size > b.size then none
+  else if matchFrom i 0 then some (i + pat.size)
+  else findAfter b pat (i + 1)
+where
+  matchFrom (i k : Nat) : Bool := k ≥ pat.size || (byteAt b (i + k) == byteAt pat k && matchFrom i (k + 1))
+
+/-- The self-check misses (`uncovered`) of the `.usage` bytes `b`, read without the rest of the record, or none if the
+bytes hold no such field. -/
+public def uncovered? (b : ByteArray) : Option (Array ModuleUsage.TreeUncovered) := do
+  let i ← findAfter b ",\"uncovered\":".toUTF8
+  return (← arr? treeUncovered? b i).1
 
 end UsageLayout
 

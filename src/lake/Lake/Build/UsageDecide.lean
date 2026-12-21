@@ -38,35 +38,88 @@ open System Lean
 namespace Lake.UsageDecide
 
 /-- Where a refusal comes from: the rule that refused (a stable id, `RefusalSite.rule`), the caller check when one of the
-caller's own checks refused (`binding`, `modsys`, `usage`, `extraOlean`, `eligible`), and the module and the artifact
-it concerns, when there is one. -/
+caller's own checks refused (`binding`, `modsys`, `usage`, `extraOlean`, `eligible`), the module (the provider of what
+changed) and the artifact it concerns, when there is one; for a read of an extension, the extension, the tree of
+an indexed extension and the stop point of the query that selected what changed (its position in the query's key
+codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`); for an extra module, the
+kind of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one
+declaration whose data it was used for; and for a whole read of the name map or of a header, the syntax kinds of the
+constructs that made it (comma-separated, sorted). A harness groups decisions by these fields, never by the reason's
+text. -/
 public structure RefusalSite where
   rule : String
   check? : Option String := none
   module? : Option Name := none
   artifact? : Option String := none
+  extension? : Option Name := none
+  tree? : Option Nat := none
+  stop? : Option Nat := none
+  cause? : Option String := none
+  useKind? : Option String := none
+  declaration? : Option Name := none
+  construct? : Option String := none
   deriving Inhabited, BEq, Repr
 
-/-- A refusal site as JSON; its module is a name component array (`Lean.ModuleUsage.nameToJson`), as every name of the
-usage cutoff's protocol is. -/
+/-- A refusal site as JSON; its module, extension and declaration are name component arrays
+(`Lean.ModuleUsage.nameToJson`), as every name of the usage cutoff's protocol is. -/
 public instance : ToJson RefusalSite where
-  toJson s := Json.mkObj [
-    ("rule", toJson s.rule),
-    ("check", toJson s.check?),
-    ("module", match s.module? with | some n => ModuleUsage.nameToJson n | none => .null),
-    ("artifact", toJson s.artifact?)]
+  toJson s :=
+    let name (n? : Option Name) : Json := match n? with | some n => ModuleUsage.nameToJson n | none => .null
+    Json.mkObj [
+      ("rule", toJson s.rule),
+      ("check", toJson s.check?),
+      ("module", name s.module?),
+      ("artifact", toJson s.artifact?),
+      ("extension", name s.extension?),
+      ("tree", toJson s.tree?),
+      ("stop", toJson s.stop?),
+      ("cause", toJson s.cause?),
+      ("useKind", toJson s.useKind?),
+      ("declaration", name s.declaration?),
+      ("construct", toJson s.construct?)]
 
 /-- Parses a refusal site as `ToJson RefusalSite` writes it. -/
 public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
-  let module? ← match j.getObjValD "module" with
+  let name? (field : String) : Except String (Option Name) := match j.getObjValD field with
     | .null => pure none
     | m => do let n ← fromJson? (α := SidecarName) m; pure (some n.name)
   return {
     rule := ← j.getObjValAs? String "rule"
     check? := ← j.getObjValAs? (Option String) "check"
-    module?
+    module? := ← name? "module"
     artifact? := ← j.getObjValAs? (Option String) "artifact"
+    extension? := ← name? "extension"
+    tree? := ← j.getObjValAs? (Option Nat) "tree"
+    stop? := ← j.getObjValAs? (Option Nat) "stop"
+    cause? := ← j.getObjValAs? (Option String) "cause"
+    useKind? := ← j.getObjValAs? (Option String) "useKind"
+    declaration? := ← name? "declaration"
+    construct? := ← j.getObjValAs? (Option String) "construct"
   }
+
+/-- The kind of use and the one declaration of the extra uses of `mm` a usage record names (`extraUses`): `machinery`
+if any use is of the module itself (or of compiler code), else the kind and the declaration when every use is for one
+declaration's data, else `declarations`. -/
+public def extraUseOf (uses : Array (Name × String × Name)) (mm : Name) : Option String × Option Name :=
+  let mine := uses.filter (·.1 == mm)
+  if mine.isEmpty then (none, none)
+  else if mine.any fun (_, k, _) => k == "machinery" || k == "compiler-code" then
+    (some (if mine.any (·.2.1 == "machinery") then "machinery" else "compiler-code"), none)
+  else
+    let decls := (mine.map (·.2.2)).qsort Name.quickLt |>.eraseReps
+    if h : decls.size = 1 then
+      (some (if mine.any (·.2.1 == "declaration") then "declaration" else "indirect"), some decls[0])
+    else (some "declarations", none)
+
+/-- The syntax kinds of the constructs that made a whole read (`wholeConstructs`) of kind `read` (and of module `mm`
+for a header), comma-separated and sorted, or none if the record names none. -/
+public def constructsOf (rows : Array (String × Option Name × Name)) (read : String) (mm? : Option Name := none) :
+    Option String :=
+  let ks := (rows.filter fun (r, m?, _) => r == read && m? == mm?).map (·.2.2.toString)
+  if ks.isEmpty then none else some (",".intercalate (ks.qsort (· < ·)).toList)
+
+/-- The instance table's extension (`Lean.Meta.instanceExtension`), which a refusal of a read of instances names. -/
+public def instanceExtensionName : Name := `Lean.Meta.instanceExtension
 
 public instance : FromJson RefusalSite := ⟨RefusalSite.ofJson?⟩
 
@@ -612,8 +665,12 @@ public def decide (f : Facts m) : m Decision := do
   for mm in usage.extra do
     let kind ← f.kind mm
     if kind == .toolchain then continue
+    -- why the module was used: its own machinery or one declaration's data (`extraUses`, LINUX-4034)
+    let (kind?, decl?) := extraUseOf usage.extraUses mm
     let some recorded ← f.extraRecorded mm
-      | return .compile {rule := "extra-unrecorded", module? := mm, artifact? := ".usekey"} <|
+      | return .compile
+          {rule := "extra-unrecorded", module? := mm, artifact? := ".usekey", useKind? := kind?,
+           declaration? := decl?} <|
           s!"its usage key does not record {mm}, whose machinery it used"
     match ← rowView f mm "whose machinery it used" with
     | .error d => return d
@@ -622,8 +679,9 @@ public def decide (f : Facts m) : m Decision := do
       let olean ← f.extraOlean mm
       unless olean && imp.moduleDigest == recorded do
         return .compile
-          (if olean then {rule := "extra-changed", module? := mm}
-           else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean"})
+          (if olean then {rule := "extra-changed", module? := mm, useKind? := kind?, declaration? := decl?}
+           else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean",
+                 useKind? := kind?, declaration? := decl?})
           s!"{mm}, whose machinery it used, changed"
   f.prefetch (f.closure.map (·.name))
   if flat then
@@ -637,7 +695,9 @@ public def decide (f : Facts m) : m Decision := do
       return .compile {rule := "closure-edge", check? := "flat"} <|
         s!"a `module` file of its closure changed after a module of its closure was compiled ({why})"
   let some changed ← resolvedChanges? f usage flat
-    | return .compile {rule := "resolved-changed"}
+    | return .compile
+        {rule := "resolved-changed", construct? := constructsOf usage.wholeConstructs "resolved-all",
+         cause? := if usage.resolvedAll then some ModuleUsage.WholeCause.notKeyed.name else none}
         "a name it looked up, used or referred to may now resolve to another module"
   if let some (site, reason) ← kernelDuplicate? f usage changed then return .compile site reason
   for cm in f.closure do
@@ -659,7 +719,10 @@ public def decide (f : Facts m) : m Decision := do
     | .ok none => continue
     | .ok (some imp) =>
       unless imp.headerDigest.vouchedEq recorded do
-        return .compile {rule := "read-header", module? := mm} s!"the ordered header of {mm} that it read changed"
+        return .compile
+            {rule := "read-header", module? := mm, cause? := ModuleUsage.WholeCause.notKeyed.name,
+             construct? := constructsOf usage.wholeConstructs "header" (some mm)}
+          s!"the ordered header of {mm} that it read changed"
   for (ext, mm, n, recorded) in usage.readDecls do
     match ← rowView f mm s!"whose {ext} entry of {n} it read" with
     | .error d => return d
@@ -668,7 +731,8 @@ public def decide (f : Facts m) : m Decision := do
       let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
         |>.getD ModuleUsage.absentEntryDigest
       unless current.vouchedEq recorded do
-        return .compile {rule := "read-decl-entry", module? := mm} s!"the {ext} entry of {n} that it read changed"
+        return .compile {rule := "read-decl-entry", module? := mm, extension? := ext}
+          s!"the {ext} entry of {n} that it read changed"
   for (ext, mm, recorded) in usage.readModules do
     match ← rowView f mm s!"whose {ext} entries it read" with
     | .error d => return d
@@ -676,7 +740,8 @@ public def decide (f : Facts m) : m Decision := do
     | .ok (some imp) =>
       let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
       unless current.vouchedEq recorded do
-        return .compile {rule := "read-module-entries", module? := mm} s!"the {ext} entries of {mm} that it read changed"
+        return .compile {rule := "read-module-entries", module? := mm, extension? := ext}
+          s!"the {ext} entries of {mm} that it read changed"
   if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
       !usage.readInstances.isEmpty then
     let workspace : NameSet := f.closure.foldl (init := {}) fun s cm => if cm.workspace then s.insert cm.name else s
@@ -694,27 +759,35 @@ public def decide (f : Facts m) : m Decision := do
         return .compile {rule := "closure-order", module? := cm.name} <|
           s!"the import order of {cm.name}, whose imported data it read, is unavailable"
     let digest := ModuleUsage.readClosureDigest
+    -- a read the record keeps whole names why (`WholeCause`): the record's `treeWhole` row, else that no key covers it
+    let cause (ext : Name) : Option String := some (ModuleUsage.WholeCause.of usage.treeWhole ext).name
     if let some recorded := usage.foundAll then
       unless (digest (current.map fun (mm, imp) =>
           (mm, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
-        return .compile {rule := "read-all"} "it read every imported declaration, and a module of its closure changed"
+        return .compile {rule := "read-all", cause? := ModuleUsage.WholeCause.notKeyed.name}
+          "it read every imported declaration, and a module of its closure changed"
     let stateRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
       usage.readStates.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
     for (ext, recorded) in usage.readStates do
       let now := digest (stateRows.getD ext #[])
       unless now.vouchedEq recorded do
-        return .compile {rule := "read-states"} s!"the {ext} entries of its closure changed"
+        return .compile {rule := "read-states", extension? := ext, cause? := cause ext}
+          s!"the {ext} entries of its closure changed"
     let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
       usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
     for (ext, ns, recorded) in usage.readScopes do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
-        return .compile {rule := "read-scopes"} s!"the {ext} entries of namespace {ns} in its closure changed"
+        return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
+          s!"the {ext} entries of namespace {ns} in its closure changed"
     let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
       usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
     for (cls, recorded) in usage.readInstances do
       let now := digest (instRows.getD cls #[])
       unless now.vouchedEq recorded do
-        return .compile {rule := "read-instances"} s!"the instances of {cls} in its closure changed"
+        return .compile
+            {rule := "read-instances", extension? := instanceExtensionName,
+             cause? := cause instanceExtensionName}
+          s!"the instances of {cls} in its closure changed"
   f.prefetch <| ← usage.used.filterMapM fun (mm, _) => do
     return if (← f.kind mm) == .closure then some mm else none
   for (mm, consts) in usage.used do
@@ -1416,8 +1489,11 @@ public structure DecisionRecord where
 
 /-- The format version of the decision records. Any change to a record's fields bumps it: a reader refuses a record of a
 version it does not know, and a record with none (`DecisionRecord.ofJson?`). Version 2 adds the facts `recordedFlat` and
-`viewsE` of a module-file decision (`FactReads`). -/
-public def DecisionRecord.formatVersion : Nat := 2
+`viewsE` of a module-file decision (`FactReads`). 3 (LINUX-4034) adds the refusal site's `extension`, `tree`, `stop`,
+`cause`, `useKind`, `declaration` and `construct`, the attempt's `verdictNs` (monotonic nanoseconds from the verdict's
+start to its decision) and the terminal record's `uncovered` (the module's self-check misses per rule, `{}` when
+none). -/
+public def DecisionRecord.formatVersion : Nat := 3
 
 /-- The kinds of decision record. -/
 public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]
@@ -1489,9 +1565,12 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   let recording := (← getBuildContext).decisionSink?.isSome
   let reads ← IO.mkRef ({} : UsageDecide.FactReads)
   let failed ← IO.mkRef (none : Option FailedRead)
+  -- the verdict's time, from its start to its decision, on the monotonic clock (`verdictNs`)
+  let start ← IO.monoNanosNow
   let attempt (cls : String) (site reason : Json) : JobM Unit := do
+    let ns := (← IO.monoNanosNow) - start
     mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
-      ("site", site), ("reason", reason), ("facts", (← reads.get).toJson)]
+      ("site", site), ("reason", reason), ("facts", (← reads.get).toJson), ("verdictNs", toJson ns)]
   let replay? ← decideReplay?
   let eagerMode? ← decideEager?
   if eagerMode? == some .poisonCache then poisonUsekeyParse files.usekey
