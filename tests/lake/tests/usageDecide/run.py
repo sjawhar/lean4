@@ -8,7 +8,7 @@ files, as the gate reads them, twice: with the build's memoization (the toolchai
 decide eager: M: same`) and without it (`usage decide eagerbare: M: same`), which catches a lazy reader that drifts
 from the files and a memoization that changes a decision. Lake's own decision uses the memoization, so a row checks
 three ways: Lake's build with it, `decidePure` with it and `decidePure` without it. Each expected module's decisions
-must replay the same, and decide the same eagerly both ways. Five controls run a row with one
+must replay the same, and decide the same eagerly both ways. Nine controls run a row with one
 side damaged, and its expected module must log a disagreement, which shows that one is seen: on `keep_unused_change`,
 `control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), `control_eager_perturb`
 feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb), and
@@ -19,46 +19,67 @@ recorded answer of the closure shortcut from the replay (LAKE_USAGE_DECIDE_REPLA
 answer (true: the direct import has no key) equals the replay's stand-in, so only a report of the unrecorded question
 can show it; on `compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's
 edges (LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must
-then not refuse at the seal (`seal-breach`). The `buck_*` cases run rows with the eager reader on the gate's input as
-it is today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only, every `import all` flag unknown. A
-row whose closure has an edge to a sealed module, `import all` or not, must then refuse at the seal with a reason that
-names the unknown flag; a row without one must decide as Lake does. The merge-queue gate's `parity.py` runs the same
-rows through `usage_verdict`.
+then not refuse at the seal (`seal-breach`). Four controls damage one fact of the module-file cutoff each, and the
+damaged side must refuse at the rule that reads it: on `modfile_flat_keep`, `control_flip_flat` negates the replay's
+`recordedFlat` (LAKE_USAGE_DECIDE_REPLAY=flip-flat, refusal `flat-changed`) and `control_swap_levels` swaps the
+replay's exported and private levels (`ClosureModule.level`; swap-levels, refusal `closure-changed` from the rows); on
+`modfile_composed_deep_keep`, `control_flip_module` negates the replay's `isModule` (flip-module, refusal
+`flat-changed`); on `modfile_exported_view_keep`, `control_drop_views_e` drops every exported view of the eager reader
+(`viewE`; LAKE_USAGE_DECIDE_EAGER=drop-views-e, refusal `no-exported-view`). The `buck_*` cases run rows with the
+eager reader on the gate's input as it is today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only,
+every `import all` flag unknown. A row whose closure has an edge to a sealed module, `import all` or not, must then
+refuse at the seal with a reason that names the unknown flag; a row without one must decide as Lake does. The
+merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
   base         {path: text}, the files of the package's base state;
   edits        [{path: text}], one edit (a scenario) or two (a sequence, decided after each);
-  expect       [{module, class: keep|compile, reason: prefix|null}], the decisions after the last edit;
+  expect       [{module, class: keep|compile, reason: prefix|null, site}], the decisions after the last edit; `site` is
+               null (not checked; always null for a keep) or the refusal site, an object with exactly `rule`, `check`,
+               `module` (a dotted name) and `artifact`, each a string or null, which must equal the site of the
+               module's last attempt on its own outputs in the build's decision records (LAKE_USAGE_DECISIONS);
   mustCompile  [module], the modules Lake must compile beside the edited ones, so a row cannot pass vacuously;
   damage       null or an id: binding, modsys_pin, extra_olean (each applied to the first expected module's records
                after the last edit's files are written, before its build), direct_key (the key of the module the first
                expected module's source imports first is removed, its other records and outputs left as they are), or
                one of the gate's input damages, which this runner marks n/a;
-  modules      [path], the files that are written as `module` files (the text says so too; the gate uses the list).
+  modules      [path], the files that are written as `module` files after the last edit (the text says so too; the
+               gate uses the list);
+  dependency   null or {name, lib}: a dependency package in the directory `name`, required by path, with the library
+               `lib`, globs `lib.+`; the rows' paths of its files start with `name/`.
 
-The package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails the
-row. Each row prints `CASE <name>: PASS|FAIL|N/A`; the runner exits 1 if any row fails, and with no row run. CASES
-selects rows by name (and the controls by theirs).
+The root package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails
+the row. Each row prints `CASE <name>: PASS|FAIL|N/A`; the runner exits 1 if any row fails, and with no row run. CASES
+selects rows by name (and the controls by theirs). FORMAT.md gives the format's changes for the gate's runner.
 """
 import hashlib, json, os, re, shutil, subprocess, sys
 
-FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules"}
+FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules", "dependency"}
+SITE_FIELDS = {"rule", "check", "module", "artifact"}
 LAKE_DAMAGES = {"binding", "modsys_pin", "extra_olean", "direct_key"}
 GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line", "ifc_digest", "toolchain_index"}
 LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
 DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
 BUILT = re.compile(r"Built (\S+)")
 CHECKS = re.compile(r"usage decide (replay|eager|eagerbare): (\S+): (same|differs)")
-# Each control: its setting, the check that must disagree, its row, and a site the damaged side must not refuse at
+# Each control: its setting, the check that must disagree, its row, a site the damaged side must not refuse at, and the
+# site it must refuse at
 CONTROLS = {
-    "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay", "keep_unused_change", None),
-    "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager", "keep_unused_change", None),
+    "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay", "keep_unused_change", None, None),
+    "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager", "keep_unused_change", None, None),
     "control_drop_import_all": ("LAKE_USAGE_DECIDE_EAGER", "drop-import-all", "eager", "compile_seal_breach",
-                                "seal-breach"),
-    "control_eager_poison": ("LAKE_USAGE_DECIDE_EAGER", "poison-cache", "eager", "keep_unused_change", None),
+                                "seal-breach", None),
+    "control_eager_poison": ("LAKE_USAGE_DECIDE_EAGER", "poison-cache", "eager", "keep_unused_change", None, None),
     "control_replay_unrecorded": ("LAKE_USAGE_DECIDE_REPLAY", "drop-closure-fast", "replay", "compile_direct_key",
-                                  None),
+                                  None, None),
+    "control_flip_flat": ("LAKE_USAGE_DECIDE_REPLAY", "flip-flat", "replay", "modfile_flat_keep", None, "flat-changed"),
+    "control_swap_levels": ("LAKE_USAGE_DECIDE_REPLAY", "swap-levels", "replay", "modfile_flat_keep", None,
+                            "closure-changed"),
+    "control_flip_module": ("LAKE_USAGE_DECIDE_REPLAY", "flip-module", "replay", "modfile_composed_deep_keep", None,
+                            "flat-changed"),
+    "control_drop_views_e": ("LAKE_USAGE_DECIDE_EAGER", "drop-views-e", "eager", "modfile_exported_view_keep", None,
+                             "no-exported-view"),
 }
 # The gate's input today (LAKE_USAGE_DECIDE_EAGER=buck): each case's row, and whether the eager decision must equal
 # Lake's (`same`) or refuse at the seal because a flag is unknown (`unknown-flag`)
@@ -85,11 +106,21 @@ def check_row(row):
     if not isinstance(row["edits"], list) or len(row["edits"]) not in (1, 2):
         fail_row("edits must hold one or two edits")
     for e in row["expect"]:
-        if set(e) != {"module", "class", "reason"} or e["class"] not in ("keep", "compile"):
+        if set(e) != {"module", "class", "reason", "site"} or e["class"] not in ("keep", "compile"):
             fail_row(f"ill-formed expectation {e}")
+        s = e["site"]
+        if s is not None and (e["class"] == "keep" or not isinstance(s, dict) or set(s) != SITE_FIELDS or
+                              not isinstance(s["rule"], str) or
+                              any(v is not None and not isinstance(v, str) for v in s.values())):
+            fail_row(f"ill-formed site {s} of {e['module']}")
     d = row["damage"]
     if d is not None and d not in LAKE_DAMAGES and d not in GATE_DAMAGES:
         fail_row(f"unknown damage id {d}")
+    dep = row["dependency"]
+    if dep is not None and (not isinstance(dep, dict) or set(dep) != {"name", "lib"} or
+                            not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", v)
+                                    for v in dep.values())):
+        fail_row(f"ill-formed dependency {dep}")
 
 
 def write_files(files):
@@ -100,9 +131,35 @@ def write_files(files):
 
 
 def build(lake, env, log):
+    """Builds, logging to `log` and writing the decision records to `log`.decisions."""
+    records = os.path.abspath(log + ".decisions")
     with open(log, "w") as out:
-        rc = subprocess.run([lake, "build", "-v"], env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run([lake, "build", "-v"], env=dict(env, LAKE_USAGE_DECISIONS=records), stdout=out,
+                            stderr=subprocess.STDOUT).returncode
     return rc, open(log, errors="replace").read()
+
+
+def dotted(components):
+    return ".".join(str(c) for c in components)
+
+
+def attempt_sites(log):
+    """The site of each module's last attempt on its own outputs (candidate `trace`) in the decision records of the
+    build that logged to `log`, as an expectation's `site` spells it (null for a keep)."""
+    sites, path = {}, log + ".decisions"
+    if not os.path.exists(path):
+        return sites
+    for line in open(path):
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if r.get("kind") != "attempt" or (r.get("candidate") or {}).get("kind") != "trace":
+            continue
+        s = r.get("site")
+        sites[dotted(r["module"])] = None if s is None else {
+            "rule": s.get("rule"), "check": s.get("check"),
+            "module": None if s.get("module") is None else dotted(s["module"]), "artifact": s.get("artifact")}
+    return sites
 
 
 def pack_path(module):
@@ -209,7 +266,12 @@ def run_row(row, lake, root, control=None, buck=None):
         env[var] = value
     if buck:
         env["LAKE_USAGE_DECIDE_EAGER"] = "buck"
-    write_files({"lakefile.toml": LAKEFILE})
+    lakefile = LAKEFILE
+    if dep := row["dependency"]:
+        lakefile += f'\n[[require]]\nname = "{dep["name"]}"\npath = "{dep["name"]}"\n'
+        write_files({os.path.join(dep["name"], "lakefile.toml"):
+                     f'name = "{dep["name"]}"\n\n[[lean_lib]]\nname = "{dep["lib"]}"\nglobs = ["{dep["lib"]}.+"]\n'})
+    write_files({"lakefile.toml": lakefile})
     write_files(row["base"])
     rc, out = build(lake, env, "base.log")
     if rc != 0:
@@ -226,13 +288,15 @@ def run_row(row, lake, root, control=None, buck=None):
             ok, why = buck_outcome(last, row["expect"][0]["module"], BUCK_CASES[buck][1])
             return ok, ("" if ok else f"{why} (rc {rc}):\n{last[-3000:]}")
         if control and i == len(row["edits"]) - 1:
-            mod, (_, _, check, _, forbidden) = row["expect"][0]["module"], CONTROLS[control]
+            mod, (_, _, check, _, forbidden, required) = row["expect"][0]["module"], CONTROLS[control]
             damaged = [m.group(3) for line in last.splitlines() if (m := DIFFERS.search(line))
                        and m.group(1) == check and m.group(2) == mod]
             if not damaged:
                 return False, f"no disagreement of the {check} check logged for {mod} (rc {rc}):\n{last[-3000:]}"
             if forbidden and any(d.startswith(f"compile at {forbidden}:") for d in damaged):
                 return False, f"the damaged {check} side of {mod} still refused at {forbidden}: {damaged}"
+            if required and not all(d.startswith(f"compile at {required}:") for d in damaged):
+                return False, f"the damaged {check} side of {mod} did not refuse at {required}: {damaged}"
             return True, ""
         if rc != 0:
             return False, f"edit {i} does not build (rc {rc}):\n{last[-3000:]}"
@@ -245,6 +309,7 @@ def run_row(row, lake, root, control=None, buck=None):
     checks = {}
     for m in CHECKS.finditer(last):
         checks.setdefault((m.group(1), m.group(2)), set()).add(m.group(3))
+    sites = attempt_sites(f"edit{len(row['edits']) - 1}.log")
     problems = []
     if not row["expect"]:
         problems.append("the row expects no decision")
@@ -253,10 +318,13 @@ def run_row(row, lake, root, control=None, buck=None):
         if got is None:
             problems.append(f"no decision for {e['module']}")
             continue
+        site = sites.get(e["module"], "no decision record")
         if got[0] != e["class"]:
-            problems.append(f"{e['module']}: {got[0]} ({got[1]}), expected {e['class']}")
+            problems.append(f"{e['module']}: {got[0]} ({got[1]}, site {site}), expected {e['class']}")
         elif e["reason"] is not None and not (got[1] or "").startswith(e["reason"]):
-            problems.append(f"{e['module']}: reason '{got[1]}' does not start with '{e['reason']}'")
+            problems.append(f"{e['module']}: reason '{got[1]}' (site {site}) does not start with '{e['reason']}'")
+        elif e["site"] is not None and site != e["site"]:
+            problems.append(f"{e['module']}: site {site}, expected {e['site']} (reason '{got[1]}')")
         if e["class"] == "keep" and e["module"] in built:
             problems.append(f"{e['module']} was kept by its decision but built")
         for check in ("replay", "eager", "eagerbare"):
