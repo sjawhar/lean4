@@ -1751,8 +1751,7 @@ structure ImportReadPolicy where
   `registerSimpleScopedEnvExtensionWithPolicy`) is, and `some false` makes a simple one recorded too. The usage cutoff
   assumes that a callback declared pure, the simple helpers' folds included, is total and writes no output: a `panic!`
   or `dbgTrace` there is a bug in that extension, which a kept module need not reproduce. That holds only for the
-  toolchain's code: a registration whose callback is its registrant's own does not keep this flag
-  (`toolchainCallbacks`). -/
+  toolchain's code: a registration whose callback is its registrant's own does not keep this flag (`ToolchainMark`). -/
   pureImport : Option Bool := none
   /-- Whether the extension's `replay?` function, which a realization (`Environment.realizeConst`) or
   `Environment.replayConsts` runs to carry entries from one environment branch to another, ignores the extension's
@@ -1760,21 +1759,36 @@ structure ImportReadPolicy where
   constants. Any other replay receives the imported state and can decide from it which entries the module keeps and
   exports, so running it records a read of the extension's imported entries (`replayConsts.replayKernel`). -/
   pureReplay : Bool := false
-  /-- Whether the relaxed flags of this policy (`declKeyed`, `namespaceKeyed`, `stateImports := false`,
-  `moduleEntries := false`, `pureImport`, `pureReplay`, and the registration's `exportStateImports := false`) vouch only
-  for functions the toolchain's own code builds: the import callback, the exporter, the entry key and the replay. A
-  registration helper sets it when it builds all of them itself, so that a workspace's attribute or table registered
-  through it keeps its precision; a registration whose registrant passes any of those functions does not get it. Such
-  a registration keeps its relaxed flags only when the toolchain itself makes it, while the process initializes and
-  before any plugin loads (`registerPersistentEnvExtensionWithPolicyUnsafe`); any other gets the strict policy
-  (`ImportReadPolicy.strict`), so that the import records a read of its imported entries, whatever its callback does
-  with them (LINUX-2693). -/
-  toolchainCallbacks : Bool := false
   deriving Inhabited
 
-/-- The policy of a registration whose relaxed flags are not honoured (`ImportReadPolicy.toolchainCallbacks`): every
-flag at its strict default, so that its readers and its import record the module arrays and the state; only `scoped`
-stays, which says how the extension keys its own scoped entries, and the import callback is not pure. -/
+/--
+The toolchain's mark on a registration whose relaxed read-policy flags (`declKeyed`, `namespaceKeyed`,
+`stateImports := false`, `moduleEntries := false`, `pureImport`, `pureReplay`, and `exportStateImports := false`) vouch
+only for functions the toolchain's own code builds: the import callback, the exporter, the entry key and the replay. A
+registration keeps its relaxed flags only when it is made while the toolchain itself initializes, or through a helper
+that builds all of those functions itself and passes the mark it minted then (`mark?` of
+`registerPersistentEnvExtensionWithPolicy`); any other gets the strict policy (`ImportReadPolicy.strict`), so that the
+import records a read of its imported entries, whatever its callback does with them (LINUX-2693).
+
+Only `mintToolchainMark` makes one, and only while the toolchain initializes: its constructor is private. Each helper
+keeps the mark of its module in a private constant set by its `builtin_initialize`; the sealed-reader census's set S
+holds those constants and this constructor (every private declaration whose type ends in a mark), so a compile that
+names one, through `import all` of the helper's module or a built private name, is marked by its sealed reads
+(`Lean.sealedDataReaders`) and kept by no importer.
+-/
+structure ToolchainMark where private mk ::
+
+/-- The toolchain's mark (`ToolchainMark`): `some` only while the process initializes (`IO.initializing`, the
+toolchain's `builtin_initialize`) and no plugin loads (`pluginLoading`). A module's `initialize`, which an import runs
+after the frontend has ended initialization, a precompiled workspace library's initializer, which runs at the import
+too, and a plugin's get `none`. Not inlined: its body builds a mark, which a copy in other code would do too. -/
+@[noinline]
+def mintToolchainMark : IO (Option ToolchainMark) := do
+  if (← IO.initializing) && !(← pluginLoading) then return some ⟨⟩ else return none
+
+/-- The policy of a registration whose relaxed flags are not honoured (`ToolchainMark`): every flag at its strict
+default, so that its readers and its import record the module arrays and the state; only `scoped` stays, which says how
+the extension keys its own scoped entries, and the import callback is not pure. -/
 def ImportReadPolicy.strict (p : ImportReadPolicy) : ImportReadPolicy :=
   { «scoped» := p.«scoped», pureImport := some false }
 
@@ -2613,7 +2627,8 @@ private def registerUsageExtensionNative (idx : @& Nat) (name : @& Name) (policy
 
 unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inhabited σ]
     (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})
-    (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
+    (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
+    (mark? : Option ToolchainMark := none) :
     IO (PersistentEnvExtension α β σ) := do
   let pExts ← persistentEnvExtensionsRef.get
   if pExts.any (fun ext => ext.name == descr.name) then throw (IO.userError s!"invalid environment extension, '{descr.name}' has already been used")
@@ -2622,12 +2637,12 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
     throw (IO.userError s!"invalid environment extension '{descr.name}': its usage policy cannot be both \
       namespace-keyed and scoped")
   -- The relaxed flags hold only where every function they vouch for is the toolchain's code (LINUX-2693): a helper
-  -- that builds them all says so (`toolchainCallbacks`); any other registration is the toolchain's only when made while
-  -- the process initializes (`builtin_initialize` of the linked toolchain) and no plugin is loading. An `initialize`
-  -- of an imported module runs after the frontend has ended initialization (`lean_io_mark_end_initialization`, before
-  -- it processes the header), so `IO.initializing` is false for it; `Lean.initializing`, which is true during an
-  -- import too, is not the test.
-  let honoured := usagePolicy.toolchainCallbacks || ((← IO.initializing) && !(← pluginLoading))
+  -- that builds them all passes the mark it minted while the toolchain initialized (`ToolchainMark`); any other
+  -- registration is the toolchain's only when made while the process initializes (`builtin_initialize` of the linked
+  -- toolchain) and no plugin is loading (`mintToolchainMark`). An `initialize` of an imported module runs after the
+  -- frontend has ended initialization (`lean_io_mark_end_initialization`, before it processes the header), so
+  -- `IO.initializing` is false for it; `Lean.initializing`, which is true during an import too, is not the test.
+  let honoured := mark?.isSome || (← mintToolchainMark).isSome
   let (usagePolicy, entryKey?, exportStateImports) :=
     if honoured then (usagePolicy, entryKey?, exportStateImports) else (usagePolicy.strict, none, true)
   let replay? := descr.replay?.map fun replay =>
@@ -2664,11 +2679,14 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
 /-- Registers a persistent extension with imported-read metadata kept outside its native layout.
 `entryKey?` supplies declaration keys for `usagePolicy.declKeyed` and namespace keys for
 `usagePolicy.namespaceKeyed`. Set `exportStateImports` to false only when the exporter is proved not
-to inspect imported sigma; its own getter calls and deferred computations still record reads. -/
+to inspect imported sigma; its own getter calls and deferred computations still record reads. The relaxed flags, the
+key and `exportStateImports := false` hold only for the toolchain's own registrations: those made while it initializes,
+and those whose helper passes its mark (`mark?`, `ToolchainMark`). -/
 @[implemented_by registerPersistentEnvExtensionWithPolicyUnsafe]
 opaque registerPersistentEnvExtensionWithPolicy {α β σ : Type} [Inhabited σ]
   (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})
-  (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true) :
+  (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
+  (mark? : Option ToolchainMark := none) :
   IO (PersistentEnvExtension α β σ)
 
 unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ) :=
@@ -2850,6 +2868,10 @@ private def mkIRData (env : Environment) : ModuleData :=
     extraConstNames := getIRExtraConstNames env .private (includeDecls := true)
   }
 
+/-- Writes the module's `.olean` files. Not inlined and not specialized (LINUX-2693): its body calls `mkIRData`, which
+reads the IR entries through a private native alias of a member of the sealed-reader set
+(`Lean.sealedDataReaders`), and a copy of it in other code would name that reader. -/
+@[noinline, nospecialize]
 def writeModule (env : Environment) (fname : System.FilePath) (writeIR := true) : IO Unit := do
   if env.header.isModule then
     let extEntries ← computeExtEntries env

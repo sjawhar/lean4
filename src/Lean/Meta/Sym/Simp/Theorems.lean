@@ -292,9 +292,22 @@ abbrev SymSimpExtension := SimpleScopedEnvExtension Theorem Theorems
 def SymSimpExtension.getTheorems (ext : SymSimpExtension) : CoreM Theorems :=
   return ext.getState (← getEnv)
 
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the helper below builds
+every function its relaxed read-policy flags vouch for, so it passes it, and a workspace's symbolic simp set registered
+through it keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/-- The extension of a symbolic simp set. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkSymSimpExt (name : Name := by exact decl_name%) : IO SymSimpExtension :=
-  -- every function the import runs is this helper's own, so a workspace set keeps its precision (LINUX-2693)
-  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, toolchainCallbacks := true }) {
+  -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
+  -- precision (LINUX-2693)
+  registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
     name     := name
     initial  := {}
     addEntry := fun thms thm => thms.insert thm

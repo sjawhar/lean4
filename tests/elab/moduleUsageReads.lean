@@ -53,6 +53,12 @@ def lookup (xs : Array (Array Json)) (key : Array Json) : IO Json := do
 def absent (xs : Array (Array Json)) (key : Array Json) : IO Unit :=
   require (!(xs.any fun row => row.pop == key)) s!"unexpected read of {Json.arr key}"
 
+/-- No read of `key` in `xs` beyond the one `base` holds: the fixture's own extensions are workspace registrations,
+whose import records a read of their imported entries (the strict policy, `ToolchainMark`), so a compile that only
+imports `A` (`base`) has that row already; an operation adds no read when its row is the import's. -/
+def absentBeyond (base xs : Array (Array Json)) (key : Array Json) : IO Unit :=
+  require (!(xs.any fun row => row.pop == key && !base.contains row)) s!"unexpected read of {Json.arr key}"
+
 def pairDigest (pairs : Array (Name × Json)) : IO Json := do
   let pairs ← pairs.mapM fun (n, j) => do
     let s ← IO.ofExcept j.getStr?
@@ -284,6 +290,22 @@ run_cmd do
   modifyEnv fun env => payloadExt.addEntry env p
 "##
 
+/-- A workspace's `MapDeclarationExtension` of payloads: `mkMapDeclarationExtension` builds every function its relaxed
+flags vouch for (`ToolchainMark`), so a workspace's registration keeps them (LINUX-2693). -/
+def attrMap : String := r##"import Attr
+open Lean
+initialize payloadMapExt : MapDeclarationExtension Payload ← mkMapDeclarationExtension `payloadMapExt
+"##
+
+/-- A provider of one reference-bearing entry of `payloadMapExt`, and nothing of `Attr`'s own extensions. -/
+def mapProvider : String := r##"import AttrMap
+open Lean
+def f2 : Nat := nat_lit 2
+run_cmd do
+  let p ← makePayload
+  modifyEnv fun env => payloadMapExt.insert env `f2 p
+"##
+
 def compile (dir : System.FilePath) (moduleName source : String) : IO Json := do
   IO.FS.writeFile (dir / s!"{moduleName}.lean") source
   let inherited := (← IO.getEnv "LEAN_PATH").getD ""
@@ -425,7 +447,18 @@ def noCoarse (j : Json) : IO Unit := do
     (← theoremObservation (← lookup own #[name `Shape]) (← lookup (← rows a "ownTheorems" 2) #[name `Shape]))
     "digested per-declaration K1"
   noCoarse byDecl
-  checkEqual (← field byDecl "noskip") (.bool false) "unread reference-bearing exports do not disable cutoff"
+  -- `Attr`'s extensions are this workspace's own registrations, each with an import callback of its own, so they get
+  -- the strict policy (`ToolchainMark`): B's import records a read of their imported entries,
+  -- and A's reference-bearing ones (`payloadExt`, `refScopeExt`, `delayedExt`) have no digest. B is never kept.
+  checkEqual (← field byDecl "noskip") (.bool true)
+    "a workspace extension's import records its reference-bearing entries, so they disable cutoff"
+  -- The same unread reference-bearing entry in a workspace's `MapDeclarationExtension`, whose functions the toolchain
+  -- builds: its import reads nothing, so an importer that reads nothing of it keeps its cutoff.
+  let _ ← compile dir "AttrMap" attrMap
+  let _ ← compile dir "A2" mapProvider
+  let unreadMap ← compile dir "B2" "import A2\n#eval (1 : Nat)\n"
+  checkEqual (← field unreadMap "noskip") (.bool false)
+    "unread reference-bearing entries of a toolchain-built extension do not disable cutoff"
 
   -- K5: compare the importer's load-time digest with the provider's private-level entries.
   let byModule ← compile dir "B" <| importer r##"run_cmd do
@@ -521,24 +554,24 @@ run_cmd do
   require unrecorded.isEmpty ("\n".intercalate unrecorded.toList)
   -- `addEntry` hands the state to the registration's own `addEntryFn` alone, and a simple extension exports its local
   -- entries, not the state: no record.
+  -- What a compile that only imports A reads: the import's own records
+  let importOnly ← rows (← compile dir "B" <| importer "") "readStates" 2
   let added ← compile dir "B" <| importer "run_cmd modifyEnv fun env => sumExt.addEntry env 1\n"
-  absent (← rows added "readStates" 2) #[name `sumExt]
+  absentBeyond importOnly (← rows added "readStates" 2) #[name `sumExt]
   -- Nor do the scope-stack operations and a local entry, which hand no caller the state.
   let scopeOps ← compile dir "B" <| importer
     "section\nnamespace FixtureScope\nend FixtureScope\nend\nrun_cmd modifyEnv (scopeExt.addLocalEntry · 5)\n"
-  absent (← rows scopeOps "readStates" 2) #[name `scopeExt]
+  absentBeyond importOnly (← rows scopeOps "readStates" 2) #[name `scopeExt]
 
   -- No command reads callbackExt in B. Its automatic exporter still consumes imported sigma.
   let automatic ← compile dir "B" "import A\n"
   checkEqual (← lookup (← rows automatic "readStates" 2) #[name `callbackExt])
     (← pairDigest #[(`A, ← lookup mods #[name `callbackExt])]) "K6 automatic export callback input"
-  -- The import records the extensions that decline the simple helpers' purity (`pureImport := some false`), and only
-  -- those of the simple ones.
+  -- The import records every extension of the fixture: each is a workspace registration with a callback of its own,
+  -- so it gets the strict policy (`ToolchainMark`), the simple helpers' pure default included.
   let automaticStates ← rows automatic "readStates" 2
-  for ext in [`recordedSimpleExt, `recordedScopeExt] do
-    require (automaticStates.any (·[0]! == name ext)) s!"the import does not record {ext}, declared not pure"
-  for ext in [`sumExt, `sumScopeExt] do
-    absent automaticStates #[name ext]
+  for ext in [`recordedSimpleExt, `recordedScopeExt, `sumExt, `sumScopeExt] do
+    require (automaticStates.any (·[0]! == name ext)) s!"the import does not record {ext}, a workspace registration"
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do
@@ -623,7 +656,10 @@ run_cmd Elab.Command.liftTermElabM do
     checkEqual (← field usage "noskip") (.bool true) "selected reference-bearing observation is unvouched"
   let plain ← compile dir "B" <| importer
     "run_cmd modifyEnv fun env => refScopeExt.activateScoped env `PlainScope\n"
-  checkEqual (← field plain "noskip") (.bool false) "unread reference in another namespace does not disable cutoff"
+  -- `refScopeExt` is the workspace's own registration (strict policy): B's import records every one of its imported
+  -- entries, the reference in `ReferenceScope` included, so even a scope with no reference disables cutoff.
+  checkEqual (← field plain "noskip") (.bool true)
+    "a workspace scoped extension's import records its reference in another namespace, so it disables cutoff"
 
 /-- Controlled proof annotations must affect exact observations, not semantic own. -/
 def theoremProvider (binder kind : String) (marker : Nat) : String :=

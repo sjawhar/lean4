@@ -61,17 +61,35 @@
 #                             records M's whole array of the extension, and N compiles again (its output need not
 #                             change)
 #   keyallctl        NO GAP   control: N also reads M's whole array (`getModuleEntries`)
-#   indirecthelper   NO GAP   N calls the public `addIndirectExtraModUses` on `T.foo` directly and prints the modules it
-#                             adds; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A, which
-#                             N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the lookup finds
-#                             A (V5SealReview's finding on round 2)
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper}"
+#   forgecopy        NO GAP   a workspace copy of mkMapDeclarationExtension's registration (its flags: declaration-keyed,
+#                             stateImports off, pure import and replay) with an import callback of its own that prints
+#                             the count of imported entries, asking for the toolchain's trust in the form the toolchain
+#                             offers: `toolchainCallbacks := true` where the policy has that field (round 2), the mark
+#                             `mintToolchainMark` returns where it exists, which is `none` at a workspace's `initialize`
+#   indirecthelper   NO GAP   N calls the public `indirectExtraModUses` on `T.foo` directly and prints the modules it
+#                             returns; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A,
+#                             which N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the
+#                             lookup finds A (V5SealReview's finding on round 2)
+#   indirecthelperstop NO GAP the reverse: at state 0, A gives `T.foo` the global attribute; the edit removes it, so the
+#                             lookup finds no module (V5SealReview's P1 on 489e603fbe)
+#   entryarray       KEPT     K registers a simple extension through the toolchain helper `registerEntryArrayExtension`
+#                             (push and concatenate, the toolchain's code); M adds an entry, and the edit another; N
+#                             reads nothing of the extension: the registration keeps its precision
+#   entryarrayown    COMPILE  control: machcsl-riscv's form of the same extension, its own push and concatenation passed
+#                             to `registerSimplePersistentEnvExtension`: the strict policy, so N compiles again
+#   entryarrayused   NO GAP   control: entryarray's registration; N prints the size of the state
+#   entryarrayprecomp KEPT    entryarray with K in its own library with `precompileModules = true`, whose native code
+#                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
+#                             caller's
+#   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused entryarrayprecomp
+  entryarrayprecompown}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused|postsnapkey) echo KEPT ;;
-    keyall) echo COMPILE ;;
+    mapdecl*|simpunused|postsnapkey|entryarray|entryarrayprecomp) echo KEPT ;;
+    keyall|entryarrayown|entryarrayprecompown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -83,7 +101,7 @@ fresh_cutoff() { case "$1" in keyall*) echo true ;; *) echo false ;; esac; }
 # Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
 extract() {
   case "$1" in
-    pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
+    pureioexp|pureio|impurectl|impureexpctl|simpletrace|forgecopy) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
     cbstart|cbstop) if grep -q 'IMPORTCB says loud'; then echo 'value=loud;'; else echo 'value=quiet;'; fi ;;
     keyall*) grep -oE 'KEYSEEN [A-Za-z0-9_.]+|entries keyed T\.m1: [0-9]+|all entries: [0-9]+' | sort -u ;;
     # the key's line, or none when N's own line shows N ran
@@ -277,6 +295,35 @@ elab "k_add " n:ident : command =>
   modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 EOF
 }
+# Whether the toolchain has the unforgeable mark (`Lean.mintToolchainMark`) or the policy field it replaced
+if printf 'import Lean\n#check @Lean.mintToolchainMark\n' | lean --stdin > /dev/null 2>&1; then HAS_MARK=1; else HAS_MARK=0; fi
+# kforge: K registers kgeneric's extension with mkMapDeclarationExtension's flags and asks for the toolchain's trust
+kforge() {
+  local policy='{ declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true' trust=''
+  if [ "$HAS_MARK" = 1 ]; then policy="$policy }"; trust='(mark? := (← Lean.mintToolchainMark))'
+  else policy="$policy, toolchainCallbacks := true }"; fi
+  cat <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : PersistentEnvExtension Name Name (Array Name) ← do
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := $policy) $trust (entryKey? := some id)
+    { name := \`T.kExt
+      mkInitial := pure #[]
+      addImportedFn := fun es => do
+        IO.println s!"IMPORTCB entries of T.kExt: {es.foldl (fun n a => n + a.size) 0}"
+        pure #[]
+      addEntryFn := Array.push
+      exportEntriesFn := id }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+}
 KSIMPLE='import Lean
 open Lean Elab Command
 
@@ -320,6 +367,7 @@ mk_cb() {
     impurectl) kgeneric '{}' > "$d/T/K.lean" ;;
     impureexpctl) kgeneric '{}' '(exportStateImports := false)' > "$d/T/K.lean" ;;
     simpletrace) printf '%s' "$KSIMPLE" > "$d/T/K.lean" ;;
+    forgecopy) kforge > "$d/T/K.lean" ;;
     cbstart|cbstop) printf '%s' "$KSIMPLELOUD" > "$d/T/K.lean" ;;
   esac
   printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
@@ -477,18 +525,64 @@ open Lean
 EOF
 }
 
-# --- a direct call of the public addIndirectExtraModUses, from a miss to a hit
+# --- a direct call of the public indirectExtraModUses, from a miss to a hit (indirecthelper) or from a hit to a miss
+# (indirecthelperstop)
 mk_indirect() {
   printf 'theorem T.foo (n : Nat) : n + 0 = n := rfl\n' > "$1/T/M.lean"
   printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean"
+  [ "$2" = indirecthelperstop ] && printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean"
   cat > "$1/T/N.lean" <<'EOF'
 import Lean
 import T.A
 open Lean
 #eval show CoreM Unit from do
-  let (_, added) ← (addIndirectExtraModUses (← getEnv) `T.foo : IO _)
-  IO.println s!"value={added};"
+  IO.println s!"value={(← indirectExtraModUses (← getEnv) `T.foo)};"
 EOF
+}
+
+# --- the push-and-concatenate helper (LINUX-2693, the extension rule's option C)
+mk_entryarray() {
+  local reg='registerEntryArrayExtension `T.kExt' k=T
+  if [ "$2" = entryarrayown ] || [ "$2" = entryarrayprecompown ]; then
+    reg='registerSimplePersistentEnvExtension
+    { name := `T.kExt
+      addEntryFn := fun a e => a.push e
+      addImportedFn := fun as => as.foldl (· ++ ·) #[] }'
+  fi
+  case "$2" in
+    entryarrayprecomp*)
+      # K in library TK, precompiled
+      k=TK
+      mkdir -p "$1/TK"
+      printf '\n[[lean_lib]]\nname = "TK"\nprecompileModules = true\n' >> "$1/lakefile.toml"
+      printf 'import TK.K\n' > "$1/TK.lean" ;;
+  esac
+  cat > "$1/$k/K.lean" <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  $reg
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+  printf 'import %s.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' "$k" > "$1/T/M.lean"
+  local read='IO.println "value=none;"'
+  [ "$2" = entryarrayused ] && read='IO.println s!"value={(T.kExt.getState (← getEnv)).size};"'
+  printf 'import %s.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$k" "$read" > "$1/T/N.lean"
+}
+
+# A precompiled case's fresh build must have built K's native library
+precondition() {
+  case "$1" in
+    entryarrayprecomp*) find "${2%.out}/.lake/build" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | grep -q . ;;
+    *) return 0 ;;
+  esac
 }
 
 mk() {
@@ -498,12 +592,13 @@ mk() {
     scoped*) mk_scoped "$1" "$2" ;;
     stateimports*|modentries*) mk_state "$1" "$2" ;;
     export*) mk_export "$1" "$2" ;;
-    pureio*|impure*|simpletrace|cbstart|cbstop) mk_cb "$1" "$2" ;;
+    pureio*|impure*|simpletrace|cbstart|cbstop|forgecopy) mk_cb "$1" "$2" ;;
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
     keyall*) mk_keyall "$1" "$2" ;;
-    indirecthelper) mk_indirect "$1" ;;
+    indirecthelper*) mk_indirect "$1" "$2" ;;
+    entryarray*) mk_entryarray "$1" "$2" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
   return 0
@@ -515,7 +610,7 @@ edit() {
     scoped*) printf 'run_cmd Lean.modifyEnv fun env => T.sext.addScopedEntry env `X 5\n' >> "$1/T/M.lean" ;;
     stateimports*|modentries*) printf 'add_t 2\n' >> "$1/T/M.lean" ;;
     export*) printf 'add_t 10\n' >> "$1/T/M0.lean" ;;
-    pureio*|impure*|simpletrace) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
+    pureio*|impure*|simpletrace|forgecopy) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     cbstart) printf 'k_add T.loud\n' >> "$1/T/M.lean" ;;
     cbstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
@@ -523,6 +618,8 @@ edit() {
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
+    indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;
+    entryarray*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
   esac
 }
 

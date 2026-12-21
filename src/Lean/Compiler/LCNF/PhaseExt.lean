@@ -84,11 +84,22 @@ private abbrev findDeclAtSorted? (decls : Array (Decl pu)) (declName : Name) : O
 instance : Inhabited (DeclExt pu) :=
   inferInstanceAs (Inhabited (PersistentEnvExtension (Decl pu) (Decl pu) (DeclExtState pu)))
 
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the compiler-table helpers
+below build every function their relaxed read-policy flags vouch for, so they pass it, and a workspace's table
+registered through them keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/-- A compiler declaration table. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (DeclExt phase.toPurity) :=
-  registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true }) {
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -130,11 +141,13 @@ private abbrev findSigAtSorted? (sigs : Array (Signature pu)) (declName : Name) 
   let tmpSig := { tmpSig with name := declName }
   sigs.binSearch tmpSig sigLt
 
+/-- A compiler signature table. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (SigExt phase.toPurity) :=
-  registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true }) {
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -152,19 +165,56 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
+/-- `ext`'s entry for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
+`declDigestedCompilerTables` only (`baseExt`, `monoExt`), whose entries the declaration's usage digest covers. Private,
+so that no caller passes it another table: the public lookups are `getDeclCore?`, which checks the table's name, and
+`getBaseDecl?` and `getMonoDecl?`, which pass a fixed digested table (LINUX-2693). -/
 @[noinline]
-def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+private def getDigestedDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
   findExtEntryByName? env ext declName findDeclAtSorted? (·.find?)
 
+/-- `ext`'s signature for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
+`declDigestedCompilerTables` only (`impureSigExt`), whose entries the declaration's usage digest covers. Private, so
+that no caller passes it another table: the public lookups are `getSigCore?`, which checks the table's name, and
+`getImpureSignature?`, which passes `impureSigExt` (LINUX-2693). -/
 @[noinline]
-def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+private def getDigestedSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
   findExtEntryByName? env ext declName findSigAtSorted? (·.find?)
 
-def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) baseExt declName
+/--
+`ext`'s entry for `declName`. For a table of `declDigestedCompilerTables` it records `declName` alone
+(`getDigestedDeclCore?`); for any other, such as a workspace's own `DeclExt` (`mkDeclExt`), whose entries no declaration
+digest covers, it is `findExtEntry?`, which records the module arrays and the state it reads (LINUX-2693).
+-/
+@[noinline]
+def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+  if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
+    getDigestedDeclCore? env ext declName
+  else
+    findExtEntry? env ext declName findDeclAtSorted? (·.find?)
 
+/--
+`ext`'s signature for `declName`. For a table of `declDigestedCompilerTables` it records `declName` alone
+(`getDigestedSigCore?`); for any other, such as a workspace's own `SigExt` (`mkSigDeclExt`), whose entries no
+declaration digest covers, it is `findExtEntry?`, which records the module arrays and the state it reads (LINUX-2693).
+-/
+@[noinline]
+def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+  if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
+    getDigestedSigCore? env ext declName
+  else
+    findExtEntry? env ext declName findSigAtSorted? (·.find?)
+
+/-- The base-phase code of `declName` (`getDigestedDeclCore?` of `baseExt`). Not inlined: its body calls the private
+precise core, which a copy in other code would call too (LINUX-2693). -/
+@[noinline]
+def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+  return getDigestedDeclCore? (← getEnv) baseExt declName
+
+/-- The mono-phase code of `declName` (`getDigestedDeclCore?` of `monoExt`). Not inlined, as `getBaseDecl?`. -/
+@[noinline]
 def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) monoExt declName
+  return getDigestedDeclCore? (← getEnv) monoExt declName
 
 def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
   return impureExt.getState (← getEnv) |>.find? declName
@@ -172,8 +222,10 @@ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
 def getLocalImpureDecls : CoreM (Array Name) := do
   return impureExt.getState (← getEnv) |>.toArray |>.map (·.fst)
 
+/-- The impure signature of `declName` (`getDigestedSigCore?` of `impureSigExt`). Not inlined, as `getBaseDecl?`. -/
+@[noinline]
 def getImpureSignature? (declName : Name) : CoreM (Option (Signature .impure)) := do
-  return getSigCore? (← getEnv) impureSigExt declName
+  return getDigestedSigCore? (← getEnv) impureSigExt declName
 
 def saveBaseDeclCore (env : Environment) (decl : Decl .pure) : Environment :=
   baseExt.addEntry env decl

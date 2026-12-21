@@ -178,14 +178,26 @@ structure TagAttribute where
   ext  : PersistentEnvExtension Name Name NameSet
   deriving Inhabited
 
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the attribute helpers below
+build every function their relaxed read-policy flags vouch for, so they pass it, and a workspace's attribute registered
+through them keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/-- A tag attribute. Not inlined and not specialized: its body names this module's toolchain mark (`toolchainMark`),
+which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def registerTagAttribute (name : Name) (descr : String)
     (validate : Name → AttrM Unit := fun _ => pure ()) (ref : Name := by exact decl_name%)
     (applicationTime := AttributeApplicationTime.afterTypeChecking)
     (asyncMode : EnvExtension.AsyncMode := .mainOnly)
     (logWrites : Bool := false) : IO TagAttribute := do
-  let ext : PersistentEnvExtension Name Name NameSet ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true })
+  let ext : PersistentEnvExtension Name Name NameSet ←
+      registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
       (entryKey? := some id) {
     name            := ref
     logWrites       := logWrites
@@ -268,13 +280,16 @@ structure ParametricAttributeImpl (α : Type) extends AttributeImplCore where
   filterExport : Environment → Name → α → Bool := fun env n _ =>
     env.contains (skipRealize := false) n
 
+/-- The extension of a parametric attribute. Not inlined and not specialized: its body names this module's toolchain
+mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def registerParametricAttributeExt (ref : Name) (preserveOrder : Bool := false)
     (filterExport : Environment → Name → α → Bool := fun env n _ =>
       env.contains (skipRealize := false) n)
     (logWrites : Bool := false) :
     IO (PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α)) :=
-  registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, toolchainCallbacks := true })
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true })
       (entryKey? := some Prod.fst) {
     name            := ref
     logWrites       := logWrites
@@ -356,13 +371,16 @@ structure EnumAttributes (α : Type) where
   ext   : PersistentEnvExtension (Name × α) (Name × α) (NameMap α)
   deriving Inhabited
 
+/-- Enum attributes. Not inlined and not specialized: its body names this module's toolchain mark (`toolchainMark`),
+which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def registerEnumAttributes (attrDescrs : List (Name × String × α))
     (validate : Name → α → AttrM Unit := fun _ _ => pure ())
     (applicationTime := AttributeApplicationTime.afterTypeChecking)
     (ref : Name := by exact decl_name%) : IO (EnumAttributes α) := do
-  let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true })
+  let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ←
+      registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
       (entryKey? := some Prod.fst) {
     name            := ref
     mkInitial       := pure {}

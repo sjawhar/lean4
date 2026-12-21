@@ -375,10 +375,10 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
       "The five reducibility attributes (src/Lean/ReducibilityAttrs.lean:187-260); `validate` rejects a global status on an imported name unless `allowUnsafeReducibility` is set (:147-148).")]),
   (`Lean.Compiler.LCNF.baseExt, [
     (`Lean.Compiler.LCNF.saveBaseDeclCore, .ownDeclDigest,
-      "Writes the entry (src/Lean/Compiler/LCNF/PhaseExt.lean:174-175); a base declaration of an own name is in `entriesEnc`, whoever wrote it. An entry for another module's name is not read by importers, which resolve a name's declaration through its defining module."),
+      "Writes the entry (src/Lean/Compiler/LCNF/PhaseExt.lean:206-207); a base declaration of an own name is in `entriesEnc`, whoever wrote it. An entry for another module's name is not read by importers, which resolve a name's declaration through its defining module."),
     (`Lean.Compiler.LCNF.Decl.saveBase, .ownDeclDigest,
-      "Saves a declaration under its name (src/Lean/Compiler/LCNF/PhaseExt.lean:184-185); called by passes."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:193-200).")]),
+      "Saves a declaration under its name (src/Lean/Compiler/LCNF/PhaseExt.lean:216-217); called by passes."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.builtinInitAttr, [
     (`Lean.setBuiltinInitAttr, .ownDeclDigest,
       "`setParam` on the attribute, which rejects imported declarations (src/Lean/Attributes.lean:333-334) (src/Lean/Compiler/InitAttr.lean:146-147)."),
@@ -463,9 +463,9 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.Compiler.LCNF.Simp.ConstantFold.registerFolder, .tableDigest,
       "Public, any declaration (src/Lean/Compiler/LCNF/Simp/ConstantFold.lean:837-839): the entry is exported and the module's cross-module table digest holds it with the folder's digest. State written without an entry (`modifyState`) is not exported, so it changes only the writing module's own compile, whose results are in its compiled entries.")]),
   (`Lean.Compiler.LCNF.monoExt, [
-    (`Lean.Compiler.LCNF.saveMonoDeclCore, .ownDeclDigest, "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:177-178)."),
-    (`Lean.Compiler.LCNF.Decl.saveMono, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:187-188)."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:193-200).")]),
+    (`Lean.Compiler.LCNF.saveMonoDeclCore, .ownDeclDigest, "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:209-210)."),
+    (`Lean.Compiler.LCNF.Decl.saveMono, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:219-220)."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.sparseCasesOnExt, [
     (`Lean.markSparseCasesOn, .ownDeclDigest,
       "Public (src/Lean/AuxRecursor.lean:57-58); called in src/Lean/Meta/Constructions/CtorElim.lean:206 and SparseCasesOn.lean:149. The tag of an own declaration is in `attrsEnc` (`isSparseCasesOn`)."),
@@ -504,9 +504,9 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.registerTagAttribute, .ownDeclDigest, tagAttrReason)]),
   (`Lean.Compiler.LCNF.impureSigExt, [
     (`Lean.Compiler.LCNF.saveImpureDeclCore, .ownDeclDigest,
-      "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:180-182). The standalone `leanir` tool also adds the signatures of externs (src/LeanIR.lean:121); it re-adds what this module's own run already exported and writes no usage file."),
-    (`Lean.Compiler.LCNF.Decl.saveImpure, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:190-191)."),
-    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:193-200).")]),
+      "As `saveBaseDeclCore` (src/Lean/Compiler/LCNF/PhaseExt.lean:212-214). The standalone `leanir` tool also adds the signatures of externs (src/LeanIR.lean:121); it re-adds what this module's own run already exported and writes no usage file."),
+    (`Lean.Compiler.LCNF.Decl.saveImpure, .ownDeclDigest, "As `Decl.saveBase` (src/Lean/Compiler/LCNF/PhaseExt.lean:222-223)."),
+    (`Lean.Compiler.LCNF.Decl.save, .ownDeclDigest, "Dispatches on the phase to the three `save*` functions (src/Lean/Compiler/LCNF/PhaseExt.lean:225-232).")]),
   (`Lean.Compiler.LCNF.taggedReturnAttr, [
     (`Lean.TagAttribute.setTag, .ownDeclDigest,
       "The attribute is read only while lowering the tagged declaration itself (src/Lean/Compiler/LCNF/ToImpure.lean:347), so it changes only that declaration's impure signature and IR, which `entriesEnc` encodes. `setTag` rejects declarations of imported modules (src/Lean/Attributes.lean:226-227)."),
@@ -591,7 +591,7 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.Compiler.LCNF.impureTransparentDeclsExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.declOrderExt, .moduleLocal,
-    "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:224): non-persistent, initially empty."),
+    "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:256): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.impureExt, .moduleLocal,
     "`registerEnvExtension (mkInitial := pure {})` (src/Lean/Compiler/LCNF/PhaseExt.lean:110-111)."),
   (`Lean.closedTermCacheExt, .moduleLocal,
@@ -1170,8 +1170,7 @@ def checkExtensions : CoreM Unit := do
       errors := errors.push s!"unclassified persistent extension: {e.name}"
     if let some (_, cls, _) := extensionTable.find? (·.1 == userName e.name) then
       let expected := expectedPolicy (userName e.name) cls e.toEnvExtension.replay?.isSome
-      -- `toolchainCallbacks` says who built the extension's functions, not what its reads record
-      let actual := { e.usagePolicy with toolchainCallbacks := false }
+      let actual := e.usagePolicy
       unless actual == expected do
         errors := errors.push s!"wrong import-read policy for {e.name}: expected \
           declKeyed={expected.declKeyed}, namespaceKeyed={expected.namespaceKeyed}, scoped={expected.scoped}, \
@@ -1347,6 +1346,22 @@ def coarseAccessors : List Name := [
   `Lean.Meta.getErasedInstances, `Lean.EnvironmentHeader.moduleDataRaw,
   `Lean.PersistentEnvExtension.exportedEntries, `Lean.noteUsageHeaders]
 
+/-- Planted failure (LINUX-2693): a reader listed as precise (`recordsK1`, `plantedPreciseRows`) that calls the coarse
+compiler-table lookup `findExtEntry?` directly, as `findExtEntryByName?` did on round 2's undigested branch. The
+inventory must report it (`checkReadSites`); a precise reader may reach `findExtEntry?` only through a dispatcher that
+checks the table first (`findExtDispatchers`). Its lookups search what they are passed, as `getDeclCore?`'s do: with
+lookups that ignore their arguments, the compiler drops the inlined reads of the module arrays and the state, and the
+walk has nothing to see. -/
+def plantedPreciseFallback (env : Environment) (declName : Name) :
+    Option (Compiler.LCNF.Decl .pure) :=
+  Compiler.LCNF.findExtEntry? env Compiler.LCNF.baseExt declName
+    (fun decls n => decls.find? (·.name == n)) (·.find?)
+
+/-- The planted precise readers, and the error each must give. -/
+def plantedPreciseRows : List (Name × String) := [
+  (`ModuleUsageReadInventory.plantedPreciseFallback,
+    "precise/internal reader reaches coarse recording: ModuleUsageReadInventory.plantedPreciseFallback -> ")]
+
 /-- Reviewed boundaries. Existing compiler-writer rows below are also checked transitively. -/
 def siteGroups : List (SiteClass × String × List Name) := [
   (.recorder, "recording primitive, a recording alias under a pre-cutover raw name, or a raw half private to its \
@@ -1387,8 +1402,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getAuxParentProjectionInfo?, `Lean.isClass, `Lean.getOutParamPositions?,
     `Lean.getOutLevelParamPositions?, `Lean.Meta.isInstanceCore, `Lean.Meta.getInstancePriority?,
     `Lean.Meta.getInstanceAttrKind?, `Lean.Meta.Match.Extension.getMatcherInfo?,
-    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDeclCore?,
-    `Lean.Compiler.LCNF.getSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
+    `Lean.isDeclMeta, `Lean.Compiler.LCNF.findExtEntryByName?, `Lean.Compiler.LCNF.getDigestedDeclCore?,
+    `Lean.Compiler.LCNF.getDigestedSigCore?, `Lean.IR.findInterpDecl, `Lean.IR.findInterpDeclBoxed,
     `Lean.ExportedAxiomsState.find?, `Lean.collectAxioms, `Lean.getOriginalConstKind?,
     `Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, `Lean.Compiler.LCNF.getSpecEntryCore?,
     `Lean.IR.findEnvDecl, `Lean.Compiler.LCNF.getBaseDecl?, `Lean.Compiler.LCNF.getMonoDecl?,
@@ -1415,6 +1430,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK2, "records the declaration as resolved (noteResolved) before it reads indirectModUseIdxs: the modules it \
+      returns are those whose provides digest gives the name an indirect use (ModuleUsage.ownIndirect), which Lake \
+      checks against resolved", [
+    `Lean.indirectExtraModUses]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
@@ -1436,6 +1455,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
       getModuleEntries and getModuleIREntries (K5) and the extension's state through getState (K6), which record \
       them; the precise compiler readers call findExtEntryByName? instead", [
     `Lean.Compiler.LCNF.findExtEntry?]),
+  (.recordsK5, "public lookup of a compiler table it is passed: for a table of declDigestedCompilerTables the precise \
+      core (getDigestedDeclCore?, getDigestedSigCore?), for any other findExtEntry?, which records the module arrays \
+      and the state (K5, K6); findExtDispatchers checks the guard", [
+    `Lean.Compiler.LCNF.getDeclCore?, `Lean.Compiler.LCNF.getSigCore?]),
   (.recordsK6, "whole-state/importedEntries reader records its extension", [
     `Lean.Meta.getGlobalInstancesIndex, `Lean.Meta.getErasedInstances,
     `Lean.Meta.initFn, `Lean.Parser.Tactic.Doc.aliases, `Lean.Parser.Tactic.Doc.allTags,
@@ -1609,6 +1632,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
 
 def siteTable : List (Name × SiteClass × String) := Id.run do
   let mut rows := siteGroups.flatMap fun (cls, why, ns) => ns.map fun n => (n, cls, why)
+  rows := rows ++ plantedPreciseRows.map fun (n, _) =>
+    (n, .recordsK1, "PLANTED: a precise reader that must be reported")
   let mut seen : NameSet := .ofList (rows.map (·.1))
   for (_, ws) in writers do
     for (n, _, why) in ws do
@@ -1699,10 +1724,10 @@ def reductionStops : List (Name × String) :=
 /-- Forwarding callers are explicit too, so a generic raw reader cannot accept an undigested
 extension without changing the inventory. -/
 def findExtReaders : List (Name × List Name × String) := [
-  (`Lean.Compiler.LCNF.getDeclCore?, [`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt],
-    "DeclExt forwarding; callers below bind the persistent DeclExt values"),
-  (`Lean.Compiler.LCNF.getSigCore?, [`Lean.Compiler.LCNF.impureSigExt],
-    "SigExt forwarding; getImpureSignature? binds the persistent signature table"),
+  (`Lean.Compiler.LCNF.getDigestedDeclCore?, [`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt],
+    "DeclExt forwarding; callers below bind the persistent DeclExt values, and getDeclCore? only a digested one"),
+  (`Lean.Compiler.LCNF.getDigestedSigCore?, [`Lean.Compiler.LCNF.impureSigExt],
+    "SigExt forwarding; getImpureSignature? binds the persistent signature table, and getSigCore? only a digested one"),
   (`Lean.Compiler.LCNF.getBaseDecl?, [`Lean.Compiler.LCNF.baseExt], "base-phase code"),
   (`Lean.Compiler.LCNF.getMonoDecl?, [`Lean.Compiler.LCNF.monoExt], "mono-phase code"),
   (`Lean.Compiler.LCNF.getImpureSignature?, [`Lean.Compiler.LCNF.impureSigExt], "impure signature"),
@@ -1711,6 +1736,14 @@ def findExtReaders : List (Name × List Name × String) := [
     "dead-branch summary"),
   (`Lean.Compiler.LCNF.getSpecEntryCore?, [`Lean.Compiler.LCNF.specExtension], "specialization information"),
   (`Lean.IR.findEnvDecl, [`Lean.IR.declMapExt], "IR code")]
+
+/-- The public compiler-table lookups that take any table: each passes it to its precise core (`findExtEntryByName?`
+through the core) only when `declDigestedCompilerTables` holds its name, and reads any other with `findExtEntry?`
+(LINUX-2693). `checkReadSites` checks that each one's value names the guard, the core and `findExtEntry?`, and is a
+coarse row, not a walked one. -/
+def findExtDispatchers : List (Name × Name × String) := [
+  (`Lean.Compiler.LCNF.getDeclCore?, `Lean.Compiler.LCNF.getDigestedDeclCore?, "a DeclExt it is passed"),
+  (`Lean.Compiler.LCNF.getSigCore?, `Lean.Compiler.LCNF.getDigestedSigCore?, "a SigExt it is passed")]
 
 abbrev RefGraph := Std.HashMap Name NameSet
 
@@ -1862,6 +1895,11 @@ def referenceGraph (env : Environment) (constants : List (Name × ConstantInfo))
     for d in Compiler.LCNF.baseExt.getModuleEntries env i ++ Compiler.LCNF.baseExt.getModuleIREntries env i ++
         Compiler.LCNF.monoExt.getModuleEntries env i ++ Compiler.LCNF.monoExt.getModuleIREntries env i do
       compiled := compiled.push (d.name, CompiledRefs.decl projections d)
+  -- The planted precise readers are this file's own declarations, whose compiled code no imported module holds; the
+  -- walk sees them through their local IR (a plain file compiles each definition as it elaborates it)
+  for d in IR.getDecls env do
+    if plantedPreciseRows.any (·.1 == d.name) then
+      compiled := compiled.push (d.name, NameSet.ofArray (IR.collectUsedDecls env [d]))
   let mut shared : Std.HashMap Name NameSet := compiled.foldl (init := {}) fun m (n, refs) =>
     if isSharedCode n then m.insert n (refs ++ m.getD n {}) else m
   for (n, ci) in constants do
@@ -2036,10 +2074,24 @@ def checkReadSites : CoreM Unit := do
         errors := errors.push s!"findExtEntryByName? caller `{caller}` passes unlisted extension `{passed}`"
   for (source, refs) in graph do
     if refs.contains `Lean.Compiler.LCNF.findExtEntryByName? ||
-        refs.contains `Lean.Compiler.LCNF.getDeclCore? || refs.contains `Lean.Compiler.LCNF.getSigCore? then
+        refs.contains `Lean.Compiler.LCNF.getDigestedDeclCore? ||
+        refs.contains `Lean.Compiler.LCNF.getDigestedSigCore? then
       unless (owners source).any (fun s => s == `Lean.Compiler.LCNF.findExtEntryByName? ||
-          findExtReaders.any (·.1 == s)) do
+          findExtReaders.any (·.1 == s) || findExtDispatchers.any (·.1 == s)) do
         errors := errors.push s!"findExtEntryByName? caller lacks an extension argument row: {source}"
+  -- A dispatcher reaches the precise core only behind the guard on the table's name, and is a coarse row
+  for (dispatcher, core, why) in findExtDispatchers do
+    if why.isEmpty then errors := errors.push s!"findExtEntryByName? dispatcher has no reason: {dispatcher}"
+    match env.find? dispatcher with
+    | some ci =>
+      -- By user name: the precise cores are private (`normalize` maps a private name to its user name)
+      let used := (ci.value? (allowOpaque := true)).map (·.getUsedConstants.map normalize) |>.getD #[]
+      for n in [`Lean.Compiler.LCNF.declDigestedCompilerTables, core, `Lean.Compiler.LCNF.findExtEntry?] do
+        unless used.contains n do
+          errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` does not name `{n}`"
+    | none => errors := errors.push s!"findExtEntryByName? dispatcher names no constant: {dispatcher}"
+    if (sites.find? dispatcher).any (·.1.walked) then
+      errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` is a walked row"
   let stops : NameSet := (walkStops ++ reductionStops).foldl (fun s (n, _) => s.insert n) {}
   -- An initialized declaration holds the value its initializer computed once, at initialization.
   let initialized : NameSet := constants.foldl (init := {}) fun s (n, _) =>
@@ -2059,6 +2111,14 @@ def checkReadSites : CoreM Unit := do
     for path in coarsePaths graph stop fun n base => n != stop && (initialized.contains n ||
         [n, base].any fun b => raw.contains b || stops.contains b || sites.contains b) do
       errors := errors.push s!"reduction walk stop reaches an unclassed coarse recording: {showPath path}"
+  -- Each planted reader must be reported, and its error is the planted one, not a finding.
+  for (planted, expected) in plantedPreciseRows do
+    let hits := errors.filter (·.startsWith expected)
+    if hits.isEmpty then
+      errors := errors.push s!"planted precise reader `{planted}` was not reported: the walk cannot see a precise \
+        reader that calls the coarse lookup"
+    else
+      errors := errors.filter (!·.startsWith expected)
   unless errors.isEmpty do
     throwError "imported-data read-site inventory found {errors.size} issue(s):\n{"\n".intercalate errors.toList}"
 
