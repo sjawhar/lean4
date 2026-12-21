@@ -205,5 +205,23 @@ public def main (args : List String) : IO UInt32 := do
   unless cases > 300 && sharedNames > 1000 do
     IO.eprintln s!"failed: only {cases} cases and {sharedNames} names"
     return 1
+  -- An importer view built without the compile's readers past the seal (as a `module` file's `exported` object, which
+  -- does not repeat them) names none and is incomplete, so an importer that takes it does not keep; the controls: the
+  -- same view with a complete record that names no reader keeps, and one that names a reader does not.
+  let bare : ImporterView := {
+    toOwnReadDigests := default, moduleDigest := default, closure := default, imports := default, own := {}
+    providesDigest := default, provides := (#[], #[]), indirect := #[], specKeys := #[], table := default }
+  let reason (v : ImporterView) : Except String (Option String) :=
+    return sealedReadsReason? (some (← fromJson? (α := UsageImport) (v.importerJson {})))
+  let sealChecks := [
+    (reason bare matches .ok (some _), "an importer view built without its seal fields does not keep its importers"),
+    (reason {bare with sealedReadsComplete := true} matches .ok none,
+      "an importer view with a complete record that names no reader keeps"),
+    (reason {bare with sealedReads := #[`r], sealedReadsComplete := true} matches .ok (some _),
+      "an importer view whose record names a reader does not keep")]
+  for (ok, what) in sealChecks do
+    unless ok do
+      IO.eprintln s!"failed: {what}"
+      return 1
   IO.println "ok"
   return 0

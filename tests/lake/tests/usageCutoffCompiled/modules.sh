@@ -789,6 +789,53 @@ md_t48b_present_s0() { md_package T.N; md_t48_m 'noncomputable def Foo.x : Nat :
 md_t48b_present_s1() { md_t48_m ''; }
 md_t48b_present_c_check() { md_decision N; md_failed N; }
 
+## T49: a module whose compile read imported data past the seal through no `import all` (round 2's record,
+## `sealedReads`, for `module` files)
+
+# R binds an `@[extern]` declaration of its own to the toolchain's raw, unrecorded lookup of an imported constant
+# (`lean_imported_consts_find_entry_cached_raw`, a member of `Lean.sealedDataSymbols`); its header has no `import all`,
+# so the seal walk (`Module.sealBreach?`) finds nothing, and only the record names the reader: R's `.usage` lists
+# `extern.lean_imported_consts_find_entry_cached_raw` in `sealedReads`, and is complete. M's names are at the root, so
+# that the edit, which adds `m2`, changes no namespace R or N reads. T49: N imports R publicly and T.M, whose edit N does
+# not read: R compiles for its own record, and N for R's (a module of its closure whose record names a reader). T49's
+# control: R instead prints whether M declares `m2` through the recording readers, in an `#eval`: R compiles (its
+# recorded read changed), and N is kept.
+md_t49_m() { printf 'module\npublic theorem m1 : True := trivial\n%b' "$1" > T/M.lean; }
+# md_t49_r IMPORT FACT: R, which imports IMPORT for its `#eval` and prints FACT, whether M declares `m2`
+md_t49_r() {
+  { printf 'module\nmeta import Lean\n%s\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n' "$1"
+    printf '  let env ← getEnv\n  let some i := env.getModuleIdx? `T.M | throwError "no T.M"\n'
+    printf '  IO.println s!"m2 in T.M: {%s}"\npublic def T.r : Nat := 1\n' "$2"
+  } > T/R.lean
+}
+md_t49_n() { printf 'module\npublic import T.R\nimport T.M\npublic def T.n : Nat := T.r\n' > T/N.lean; }
+md_t49_sealed_s0() {
+  md_package T.N; md_t49_m ''; md_t49_n
+  { printf 'module\npublic import Lean\nimport T.M\n'
+    printf '/-- The toolchain'"'"'s raw, unrecorded lookup of an imported constant, bound to an opaque of this module. -/\n'
+    printf '@[extern "lean_imported_consts_find_entry_cached_raw"]\n'
+    printf 'opaque T.rawFind : @& Lean.ImportedConsts Lean.ConstantInfo → @& Lean.Name → Option (Lean.ConstantInfo × Nat)\n'
+    printf 'public def T.r : Nat := 1\n'
+  } > T/R.lean
+}
+md_t49_sealed_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
+md_t49_sealed_c_check() {
+  md_decision R; md_decision N
+  local u
+  u=$(md_usage R) &&
+    printf '%s' "$u" | grep -qF '"sealedReads":[["extern","lean_imported_consts_find_entry_cached_raw"]]' &&
+    printf '%s' "$u" | grep -qF '"sealedReadsComplete":true' &&
+    md_built R && md_built N &&
+    grep -qF 'usage cutoff: decision T.R: compile: its compile read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)' "$(md_log 1)" &&
+    grep -qF 'usage cutoff: decision T.N: compile: T.R, of its closure, read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)' "$(md_log 1)"
+}
+md_t49_ctl_s0() {
+  md_package T.N; md_t49_m ''
+  md_t49_r '' '(env.header.moduleData[i.toNat]!).constNames.contains `m2'; md_t49_n
+}
+md_t49_ctl_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
+md_t49_ctl_c_check() { md_decision R; md_decision N; md_built R && md_kept N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -798,4 +845,5 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t34_exported_contains md_t36_private_unread md_t37_turns_public md_t38_import_all
   md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
   md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module
-  md_t46_string_defs md_t47_chain md_t47b_public md_t48_absent md_t48b_present md_t1_public:cache"
+  md_t46_string_defs md_t47_chain md_t47b_public md_t48_absent md_t48b_present md_t49_sealed md_t49_ctl
+  md_t1_public:cache"
