@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+source ../common.sh
+
+# `lake usage-imports`: the imports each module's usage records show it can drop, decided jointly over the header graph
+# (INTERFACE.md at the repository root). Lake builds the fixture with the usage cutoff on; fixture.py writes the
+# manifests from the records it packed, and checks the reports.
+
+./clean.sh
+mkdir work
+cd work
+
+export LAKE_CACHE_DIR=
+export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
+PY="${PYTHON:-python3}"
+FIX="$PY ../fixture.py"
+
+mkdir T
+printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+printf 'def x : Nat := 1\n' > T/X.lean
+printf 'def y : Nat := 4\n' > T/Y.lean
+printf 'import T.X\ndef a : Nat := 2\n' > T/A.lean
+printf 'import T.X\ndef b : Nat := 3\n' > T/B.lean
+# A clean module: it reads its one import
+printf 'import T.X\ntheorem clean : x = 1 := rfl\n' > T/Clean.lean
+# A plainly unused import (T.Y), beside a toolchain import that no other import reaches
+printf 'import T.X\nimport T.Y\nimport Std.Data.HashMap\ntheorem unused : x = 1 := rfl\n' > T/Unused.lean
+# Two overlapping cuts: T.A and T.B each carry T.X, the one module read; each is removable alone, both are not
+printf 'import T.A\nimport T.B\ntheorem overlap : x = 1 := rfl\n' > T/Overlap.lean
+# An import that provides only a notation: the elaborated statement names nothing of T.Nota
+printf 'notation "⟪" n "⟫" => n + 1\n' > T/Nota.lean
+printf 'import T.Nota\nimport T.Y\ntheorem useNota : ⟪(1 : Nat)⟫ = 2 := rfl\n' > T/UseNota.lean
+# An import that provides only an instance: the coercion is unfolded, so the statement names nothing of T.Inst
+printf 'structure Wrap where\n  n : Nat\n' > T/Cls.lean
+printf 'import T.Cls\ninstance : Coe Nat Wrap := ⟨Wrap.mk⟩\n' > T/Inst.lean
+printf 'import T.Cls\nimport T.Inst\nimport T.Y\ntheorem useInst : ((3 : Nat) : Wrap).n = 3 := rfl\n' > T/UseInst.lean
+# A legacy re-export: T.Reexp reads neither import, and T.Down reads T.X only through T.Reexp
+printf 'import T.X\nimport T.Y\ntheorem reexp : True := trivial\n' > T/Reexp.lean
+printf 'import T.Reexp\ntheorem down : x = 1 ∧ True := ⟨rfl, reexp⟩\n' > T/Down.lean
+# Module-system dependencies of legacy files: T.UsePub reaches T.MBase only through T.MPub's `public import`, and
+# T.UsePriv reaches T.MBase2 only through T.MPriv's private `import`, which a legacy importer loads too
+# (src/Lean/Environment.lean:3146-3147, 3205-3207): both count as reach
+printf 'module\npublic def mbase : Nat := 5\n' > T/MBase.lean
+printf 'module\npublic import T.MBase\n' > T/MPub.lean
+printf 'import T.MPub\nimport T.Y\ntheorem usePub : mbase = mbase := rfl\n' > T/UsePub.lean
+printf 'module\npublic def mbase2 : Nat := 6\n' > T/MBase2.lean
+printf 'module\nimport T.MBase2\n' > T/MPriv.lean
+printf 'import T.MPriv\nimport T.Y\ntheorem usePriv : mbase2 = mbase2 := rfl\n' > T/UsePriv.lean
+# A pinned import (the manifest's `keep`): T.X is unread and pinned, T.Y unread and not
+printf 'import T.X\nimport T.Y\ntheorem pin : True := trivial\n' > T/Pin.lean
+test_run build
+
+ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
+ALL="$ALL T.MBase T.MPub T.UsePub T.MBase2 T.MPriv T.UsePriv T.Pin"
+LEGACY="T.X,T.Y,T.A,T.B,T.Clean,T.Unused,T.Overlap,T.Nota,T.UseNota,T.Cls,T.Inst,T.UseInst,T.Reexp,T.Down"
+LEGACY="$LEGACY,T.UsePub,T.UsePriv,T.Pin"
+
+# `project` in chunks, as a build caches one per chunk
+test_cmd $FIX chunk chunk0.json T.Clean
+test_cmd $FIX chunk chunk1.json T.X T.Y T.A T.B T.Unused T.Overlap
+test_cmd $FIX chunk chunk2.json T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down
+test_cmd $FIX chunk chunk3.json T.MBase T.MPub T.UsePub T.MBase2 T.MPriv T.UsePriv T.Pin
+for c in 0 1 2 3; do
+  test_status 0 usage-imports project --manifest chunk$c.json --out rs$c.json
+done
+RS="--readsets rs0.json --readsets rs1.json --readsets rs2.json --readsets rs3.json"
+
+# Every legacy module analyzed: findings
+test_cmd $FIX manifest all.json "$LEGACY" $ALL
+test_cmd $FIX pin all.json T.Pin T.X 'CI selects its theorems'
+test_status 1 usage-imports analyze --manifest all.json $RS --out all-report.json
+test_cmd $FIX expect all-report.json findings 17 \
+  'T.X' 'T.Y' 'T.Nota' 'T.Cls' \
+  'T.A remove=T.X' \
+  'T.B remove=T.X' \
+  'T.Clean keep=T.X/T.X/read' \
+  'T.Unused remove=T.Y keep=T.X/T.X/read,Std.Data.HashMap/Std.Data.HashMap/*' \
+  'T.Overlap remove=T.A,T.B add=T.X<T.A+T.B' \
+  'T.UseNota remove=T.Y keep=T.Nota/T.Nota/read' \
+  'T.Inst keep=T.Cls/T.Cls/read' \
+  'T.UseInst remove=T.Cls,T.Y keep=T.Inst/T.Inst/read' \
+  'T.Reexp remove=T.Y keep=T.X/T.X/consumer/T.Down' \
+  'T.Down keep=T.Reexp/T.Reexp/read' \
+  'T.UsePub remove=T.MPub,T.Y add=T.MBase<T.MPub' \
+  'T.UsePriv remove=T.MPriv,T.Y add=T.MBase2<T.MPriv' \
+  'T.Pin remove=T.Y pinned=T.X'
+
+# --report-only: the same report, byte for byte, and exit 0 for findings
+test_status 0 usage-imports analyze --manifest all.json $RS --out all-report-only.json --report-only
+test_cmd cmp all-report.json all-report-only.json
+
+# A legacy re-export with its consumer not analyzed: the consumer keeps its imports, and still constrains T.Reexp
+test_cmd $FIX manifest reexp.json T.Reexp $ALL
+test_status 1 usage-imports analyze --manifest reexp.json $RS --out reexp-report.json
+test_cmd $FIX expect reexp-report.json findings 1 'T.Reexp remove=T.Y keep=T.X/T.X/consumer/T.Down'
+
+# Clean modules only: exit 0
+test_cmd $FIX manifest clean.json T.Clean,T.Inst,T.Down $ALL
+test_status 0 usage-imports analyze --manifest clean.json $RS --out clean-report.json
+test_cmd $FIX expect clean-report.json clean 3 'T.Clean keep=T.X/T.X/read' 'T.Inst keep=T.Cls/T.Cls/read' \
+  'T.Down keep=T.Reexp/T.Reexp/read'
+test_status 0 usage-imports analyze --manifest clean.json $RS --out clean-report-only.json --report-only
+test_cmd cmp clean-report.json clean-report-only.json
+
+# An analyzed module-system file: unsupported, and the report is invalid
+test_cmd $FIX manifest modsys.json T.Clean,T.MPub $ALL
+test_status 2 usage-imports analyze --manifest modsys.json $RS --out modsys-report.json
+test_cmd $FIX expect modsys-report.json invalid 2 'T.Clean keep=T.X/T.X/read' 'T.MPub status=unsupported'
+test_cmd $FIX errors modsys-report.json T.MPub 'module-system'
+test_status 2 usage-imports analyze --manifest modsys.json $RS --out modsys-report-only.json --report-only
+test_cmd cmp modsys-report.json modsys-report-only.json
+
+# Stale evidence: a `.usage` whose bytes are not the ones the compile's DIGESTS names
+test_cmd $FIX chunk stale.json T.X
+test_cmd $PY -c '
+import json; p = "digests/T.X.json"; d = json.load(open(p))
+h, n = d["usage"].split(":"); d["usage"] = ("0" if h[0] != "0" else "1") + h[1:] + ":" + n
+json.dump(d, open(p, "w"))'
+test_status 2 usage-imports project --manifest stale.json --out stale-rs.json
+test_cmd $FIX errors stale-rs.json T.X 'digest'
+
+# Missing evidence: no `.usage` (a module compiled with the cutoff off writes none), and no DIGESTS
+test_cmd $PY -c '
+import json; d = json.load(open("chunk1.json")); e = d["modules"][0]
+e["usage"] = "nowhere/X.usage"; e["resolved"] = "nowhere/X.resolved"
+d["modules"] = [e]; json.dump(d, open("missing.json", "w"))
+e = json.load(open("chunk1.json"))["modules"][0]; e["digests"] = "nowhere/X.json"
+d["modules"] = [e]; json.dump(d, open("nodigests.json", "w"))'
+test_status 2 usage-imports project --manifest missing.json --out missing-rs.json
+test_cmd $FIX errors missing-rs.json T.X 'no .usage'
+test_status 2 usage-imports project --manifest nodigests.json --out nodigests-rs.json
+test_cmd $FIX errors nodigests-rs.json T.X 'DIGESTS'
+
+# A `.usage` of an unknown format version, whose bytes the row names
+entry=$($FIX plain ver T.X version=99)
+printf '{"version":1,"modules":[%s]}\n' "$entry" > version.json
+test_status 2 usage-imports project --manifest version.json --out version-rs.json
+test_cmd $FIX errors version-rs.json T.X 'version'
+
+# An incomplete record is projected and marked; `analyze` refuses it for an analyzed module
+entry=$($FIX plain noskip T.Clean noskip)
+printf '{"version":1,"modules":[%s]}\n' "$entry" > noskip.json
+test_status 0 usage-imports project --manifest noskip.json --out noskip-rs.json
+test_status 2 usage-imports analyze --manifest clean.json --readsets noskip-rs.json --readsets rs1.json \
+  --readsets rs2.json --readsets rs3.json --out noskip-report.json
+test_cmd $FIX errors noskip-report.json T.Clean 'incomplete'
+
+# A read set made against another header graph: the manifest gives T.Clean an import its compile did not have
+cp clean.json moved.json
+test_cmd $FIX header moved.json T.Clean T.X T.Y
+test_status 2 usage-imports analyze --manifest moved.json $RS --out moved-report.json
+test_cmd $FIX errors moved-report.json T.Clean 'closure'
+
+# A `keep` that names an import the module does not have is bad evidence
+cp all.json badpin.json
+test_cmd $FIX pin badpin.json T.Pin T.A 'not an import'
+test_status 2 usage-imports analyze --manifest badpin.json $RS --out badpin-report.json
+test_cmd $FIX errors badpin-report.json T.Pin 'keep'
+
+# Missing read set: chunk0 (T.Clean) is not projected
+test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \
+  --out norecord-report.json
+test_cmd $FIX errors norecord-report.json T.Clean 'no read set'
+
+# A bad argument is exit 2, never 1 (findings)
+test_status 2 usage-imports analyze --manifest all.json --no-such-option
+test_status 2 usage-imports frobnicate

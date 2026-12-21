@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 4).
+
+  fixture.py chunk OUT MODULE...
+      The chunk manifest of MODULE... (dotted names of the test, whose components are plain), from the records Lake
+      packed in .lake/build/lib/lean (`X.usepack`): each module's `.usage` and `.resolved` sidecar paths, the path of a
+      `DIGESTS` file written for it under digests/ (machcsl-riscv's form: `usage` and `resolved` entries
+      `<sha256>:<size>`), and the `.usage`'s `moduleDigest`.
+  fixture.py manifest OUT ANALYZED MODULE...
+      The analysis manifest of MODULE..., every one a `module` entry with `isModule` and the effective imports of its
+      source's header, as `lean --deps-json` gives them (`Lean.Elab.HeaderSyntax.imports`: the two `Init` entries of a
+      file without `prelude`, then each import, `public` for every import of a legacy file); ANALYZED is a
+      comma-separated list of the analyzed ones.
+  fixture.py header OUT MODULE IMPORT...
+      Rewrites MODULE's entry in the analysis manifest OUT: its imports become the `Init` entries and IMPORT...
+  fixture.py pin OUT MODULE IMPORT REASON
+      Adds `{module: IMPORT, reason: REASON}` to the `keep` list of MODULE's entry in the analysis manifest OUT.
+  fixture.py plain DIR MODULE [version=N] [noskip]
+      Writes MODULE's `.usage` and `.resolved` as plain files DIR/<last component>.usage and .resolved, the `.usage`
+      with its `version` replaced by N, or its `noskip` set, and prints a chunk row of that module for them, with the
+      digests as literal strings.
+  fixture.py expect REPORT STATUS ANALYZED [ROW...]
+      Checks the report: its status, its analyzed count, that every name in it is a component array, and each ROW:
+      `MODULE [status=S] remove=A,B add=X<A+B,... keep=I/C/WHY[/CONSUMER],... pinned=P,...`, where an absent field
+      means empty (the row's status then follows from remove and add) and WHY `*` accepts any. Lists compare as sets.
+  fixture.py errors REPORT MODULE TEXT
+      Checks that the read sets or the report at REPORT have an error row of MODULE whose reason contains TEXT.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+
+LIB = os.path.join('.lake', 'build', 'lib', 'lean')
+INIT = [{'module': ['Init'], 'all': False, 'public': True, 'meta': False},
+        {'module': ['Init'], 'all': False, 'public': True, 'meta': True}]
+
+
+def comps(dotted):
+    return dotted.split('.')
+
+
+def part(pack_path, tag):
+    """Part TAG (k, u or v) of the pack at PACK_PATH (`Lake.UsagePack`)."""
+    with open(pack_path, 'rb') as f:
+        data = f.read()
+    nl = data.index(b'\n')
+    words = data[:nl].decode().split(' ')
+    assert words[:2] == ['lake-usepack', '1'], words
+    off = nl + 1
+    for w in words[2:]:
+        t, rest = w.split('=', 1)
+        if rest == '-':
+            if t == tag:
+                raise SystemExit(f'{pack_path} holds no part {tag}')
+            continue
+        n = int(rest.split(':', 1)[0])
+        if t == tag:
+            return data[off:off + n]
+        off += n
+    raise SystemExit(f'{pack_path} has no part {tag}')
+
+
+def digest(data):
+    """A digest as machcsl-riscv's lean_messages.py `file_digest` writes one."""
+    return f'{hashlib.sha256(data).hexdigest()}:{len(data)}'
+
+
+def stem(mod):
+    return os.path.join(LIB, *comps(mod))
+
+
+def records(mod):
+    pack = stem(mod) + '.usepack'
+    return part(pack, 'u'), part(pack, 'v')
+
+
+def chunk_entry(mod):
+    usage, resolved = records(mod)
+    os.makedirs('digests', exist_ok=True)
+    path = os.path.join('digests', mod + '.json')
+    with open(path, 'w') as f:
+        json.dump({'olean': 'not read', 'resolved': digest(resolved), 'usage': digest(usage)}, f)
+    return {'name': comps(mod), 'usage': stem(mod) + '.usage', 'resolved': stem(mod) + '.resolved',
+            'digests': path, 'moduleDigest': json.loads(usage)['moduleDigest']}
+
+
+def header(mod):
+    """`isModule` and the effective imports of MODULE's header, as `Lean.Elab.HeaderSyntax.imports` makes them."""
+    is_module, prelude, out = False, False, []
+    with open(os.path.join(*comps(mod)) + '.lean') as f:
+        for line in f:
+            words = line.split()
+            if not words:
+                continue
+            if words == ['module']:
+                is_module = True
+            elif words == ['prelude']:
+                prelude = True
+            elif 'import' in words:
+                i = words.index('import')
+                flags, rest = words[:i], words[i + 1:]
+                assert set(flags) <= {'public', 'meta'} and len(rest) in (1, 2), line
+                out.append({'module': comps(rest[-1]), 'all': len(rest) == 2 and rest[0] == 'all',
+                            'public': 'public' in flags or not is_module, 'meta': 'meta' in flags})
+            else:
+                break
+    return is_module, ([] if prelude else INIT) + out
+
+
+def write(path, value):
+    with open(path, 'w') as f:
+        json.dump(value, f, indent=1)
+
+
+def is_name(v):
+    return isinstance(v, list) and v and all(isinstance(c, (str, int)) and not isinstance(c, bool) for c in v)
+
+
+def dotted(v):
+    assert is_name(v), f'not a component array: {v!r}'
+    return '.'.join(str(c) for c in v)
+
+
+def expect(argv):
+    report = json.load(open(argv[0]))
+    assert report['version'] == 1, report['version']
+    assert report['status'] == argv[1], (report['status'], report.get('errors'))
+    assert report['analyzed'] == int(argv[2]), report['analyzed']
+    assert len(report['modules']) == int(argv[2]), report['modules']
+    rows = {dotted(r['name']): r for r in report['modules']}
+    for r in report['modules']:
+        assert r['status'] in ('clean', 'findings', 'unsupported'), r
+        for p in r['pinned']:
+            dotted(p['import'])
+            assert isinstance(p['reason'], str), p
+        for n in r['remove']:
+            dotted(n)
+        for a in r['add']:
+            dotted(a['import'])
+            [dotted(n) for n in a['replaces']]
+        for k in r['keep']:
+            dotted(k['import'])
+            dotted(k['carries'])
+            assert k['why'] in ('read', 'consumer', 'unrecorded'), k
+            assert (k['consumer'] is None) == (k['why'] != 'consumer'), k
+            if k['consumer'] is not None:
+                dotted(k['consumer'])
+        names = [dotted(n) for n in r['remove']] + [dotted(a['import']) for a in r['add']] + \
+            [dotted(k['import']) for k in r['keep']]
+        assert 'Init' not in names, f'{dotted(r["name"])} lists Init: {r}'
+    for spec in argv[3:]:
+        mod, *fields = spec.split(' ')
+        want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': ''}
+        for f in fields:
+            k, v = f.split('=', 1)
+            want[k] = v
+        r = rows.get(mod)
+        assert r is not None, f'no row of {mod}'
+        got_remove = sorted(dotted(n) for n in r['remove'])
+        exp_remove = sorted(x for x in want['remove'].split(',') if x)
+        assert got_remove == exp_remove, f'{mod}: remove {got_remove}, expected {exp_remove}'
+        got_add = sorted(dotted(a['import']) + '<' + '+'.join(sorted(dotted(n) for n in a['replaces']))
+                         for a in r['add'])
+        exp_add = sorted('<'.join([x.split('<')[0], '+'.join(sorted(x.split('<')[1].split('+')))])
+                         for x in want['add'].split(',') if x)
+        assert got_add == exp_add, f'{mod}: add {got_add}, expected {exp_add}'
+        got_keep = {dotted(k['import']): k for k in r['keep']}
+        exp_keep = [x.split('/') for x in want['keep'].split(',') if x]
+        assert sorted(got_keep) == sorted(x[0] for x in exp_keep), \
+            f'{mod}: keep {sorted(got_keep)}, expected {[x[0] for x in exp_keep]}'
+        for x in exp_keep:
+            k = got_keep[x[0]]
+            assert dotted(k['carries']) == x[1], f'{mod}: keep {x[0]} carries {dotted(k["carries"])}, expected {x[1]}'
+            if x[2] != '*':
+                assert k['why'] == x[2], f'{mod}: keep {x[0]} why {k["why"]}, expected {x[2]}'
+            if len(x) > 3:
+                assert k['consumer'] is not None and dotted(k['consumer']) == x[3], \
+                    f'{mod}: keep {x[0]} consumer {k["consumer"]}, expected {x[3]}'
+        got_pinned = sorted(dotted(p['import']) for p in r['pinned'])
+        exp_pinned = sorted(x for x in want['pinned'].split(',') if x)
+        assert got_pinned == exp_pinned, f'{mod}: pinned {got_pinned}, expected {exp_pinned}'
+        status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
+        assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
+        print(f'ok {spec}')
+    print(f'ok status {argv[1]}, {argv[2]} analyzed')
+
+
+def main(argv):
+    cmd = argv[0]
+    if cmd == 'chunk':
+        write(argv[1], {'version': 1, 'modules': [chunk_entry(m) for m in argv[2:]]})
+    elif cmd == 'manifest':
+        analyzed = set(argv[2].split(',')) if argv[2] else set()
+        mods = []
+        for m in argv[3:]:
+            is_module, imports = header(m)
+            mods.append({'name': comps(m), 'kind': 'module', 'isModule': is_module, 'analyze': m in analyzed,
+                         'imports': imports})
+        write(argv[1], {'version': 1, 'modules': mods})
+    elif cmd == 'pin':
+        d = json.load(open(argv[1]))
+        for e in d['modules']:
+            if e['name'] == comps(argv[2]):
+                e.setdefault('keep', []).append({'module': comps(argv[3]), 'reason': argv[4]})
+        write(argv[1], d)
+    elif cmd == 'header':
+        d = json.load(open(argv[1]))
+        for e in d['modules']:
+            if e['name'] == comps(argv[2]):
+                e['imports'] = INIT + [{'module': comps(i), 'all': False, 'public': True, 'meta': False}
+                                       for i in argv[3:]]
+        write(argv[1], d)
+    elif cmd == 'plain':
+        d, mod = argv[1], argv[2]
+        usage, resolved = records(mod)
+        for opt in argv[3:]:
+            if opt.startswith('version='):
+                usage, n = re.subn(rb'"version":21}$', b'"version":' + opt[8:].encode() + b'}', usage)
+                assert n == 1, 'the .usage does not end in version 21'
+            elif opt == 'noskip':
+                usage, n = re.subn(rb'"noskip":false', b'"noskip":true', usage)
+                assert n == 1, 'the .usage has no "noskip":false'
+            else:
+                raise SystemExit(f'unknown option {opt}')
+        os.makedirs(d, exist_ok=True)
+        base = os.path.join(d, comps(mod)[-1])
+        with open(base + '.usage', 'wb') as f:
+            f.write(usage)
+        with open(base + '.resolved', 'wb') as f:
+            f.write(resolved)
+        print(json.dumps({'name': comps(mod), 'usage': base + '.usage', 'resolved': base + '.resolved',
+                          'usageDigest': digest(usage), 'resolvedDigest': digest(resolved)}))
+    elif cmd == 'expect':
+        expect(argv[1:])
+    elif cmd == 'errors':
+        out = json.load(open(argv[1]))
+        assert out['errors'], 'no error rows'
+        hits = [e for e in out['errors'] if e['module'] is not None and dotted(e['module']) == argv[2]
+                and argv[3] in e['reason']]
+        assert hits, f'no error of {argv[2]} with {argv[3]!r}: {out["errors"]}'
+        print(f'ok error {argv[2]}: {hits[0]["reason"]}')
+    else:
+        raise SystemExit(f'unknown command {cmd}')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
