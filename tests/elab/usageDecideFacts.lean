@@ -35,6 +35,7 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
     closure := #[{name := `Fix.A, isModuleFile := false, workspace := true}]
     directImports := #[{module := `Fix.A, importAll := some false, workspace := true}]
     binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+    recordedClosureParts := none
     usage := .ok (usageOf used)
     view := fun m => if m == `Fix.A then some impA else none
     kind := fun m => if m == `Fix.A then .closure else if m == `Fix.P then kindP else .toolchain
@@ -92,6 +93,7 @@ def factsB (ix? : Option ToolchainIndex) : Facts Id := {
   directImports := #[{module := `Fix.T, importAll := some false, workspace := false},
     {module := `Fix.C, importAll := some false, workspace := true}]
   binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+  recordedClosureParts := none
   usage := .ok (usageOf #[])
   view := fun m => if m == `Fix.C then some impC else none
   kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
@@ -119,7 +121,8 @@ def impX : UsageImport := {impA with provides := (#[`Fix.x], #[]), providesDiges
 def counting (f : Facts Id) : Facts (StateM Nat) := {
   module := f.module, eligible := f.eligible, closure := f.closure, directImports := f.directImports
   binding := pure f.binding, modsys := pure f.modsys, closureChangedFast := pure f.closureChangedFast
-  recordedClosure := pure f.recordedClosure, usage := pure f.usage, view := fun m => pure (f.view m)
+  recordedClosure := pure f.recordedClosure, recordedClosureParts := pure f.recordedClosureParts
+  usage := pure f.usage, view := fun m => pure (f.view m)
   kind := fun m => pure (f.kind m), extraRecorded := fun m => pure (f.extraRecorded m)
   extraOlean := fun m => pure (f.extraOlean m), prefetch := fun _ => pure (), importOrder := pure f.importOrder
   resolved := pure f.resolved, modsysKernel := fun ms => pure (f.modsysKernel ms)
@@ -175,15 +178,20 @@ def usedSite (was : ModuleUsage.Digest) (bodyReads : Array (Name × Array Name))
 #guard (usedSite ⟨1, 2⟩ #[]).map (fun s => (s.cause?, s.recorders?, s.declaration?)) ==
   some (some "used-body", some "kernel", some `Fix.a)
 
--- which part of the closure changed (LINUX-4034): `Fix.A`'s closure parts now against the parts the compile recorded.
--- One table part changed (the unification hints, `tableParts[6]`): `closure-tables`, naming that table alone; the
--- order alone: `closure-order`, naming none
+-- which part of the closure changed (LINUX-4034): `Fix.A`'s closure parts now against the parts the compile recorded,
+-- which the key gives folded (`recordedClosureParts`, `foldClosureParts`); the module's `.usage` is not read, so these
+-- facts give none. One table part changed (the unification hints, `tableParts[6]`): `closure-tables`, naming that table
+-- alone; the order alone: `closure-order`, naming none
 def partsNow : Array ModuleUsage.Digest := ModuleUsage.tableParts.mapIdx fun k _ => d (60 + k)
+def unreadUsage : Except Refusal UsageSidecar :=
+  .error ({rule := "replay-unread", check? := some "usage"}, "a closure-changed decision read the .usage")
+def recordedA (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) :
+    Option (ModuleUsage.Digest × Array ModuleUsage.Digest) :=
+  foldClosureParts #[`Fix.A] fun m => if m == `Fix.A then some recorded else none
 def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Option RefusalSite :=
   match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
-      recordedClosure := d 99
-      usage := .ok {usageOf #[] with importedClosureParts := ({} : NameMap _).insert `Fix.A recorded}} with
+      recordedClosure := d 99, recordedClosureParts := recordedA recorded, usage := unreadUsage} with
   | .compile s _ => some s
   | .keep => none
 #guard (closureSite (d 50, partsNow.set! 6 (d 99))).map (fun s => (s.rule, s.cause?, s.tables?)) ==
@@ -195,18 +203,28 @@ def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Op
   some (some "closure-derived", some "derivedConsts")
 #guard (closureSite (d 50, (partsNow.set! 9 (d 98)).set! 1 (d 97))).map (fun s => (s.cause?, s.tables?)) ==
   some (some "closure-tables", some "Lean.Meta.instanceExtension,derivedConsts")
+#guard (closureSite (d 51, partsNow.set! 6 (d 99))).map (fun s => (s.cause?, s.tables?)) ==
+  some (some "closure-both", some "Lean.Meta.unificationHintExtension")
 -- a direct import whose current record holds no parts: what changed cannot be told, `uncomputed` (never `closure-both`)
 #guard (match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some impA else none
-      recordedClosure := d 99
-      usage := .ok {usageOf #[] with importedClosureParts := ({} : NameMap _).insert `Fix.A (d 51, partsNow)}} with
+      recordedClosure := d 99, recordedClosureParts := recordedA (d 51, partsNow), usage := unreadUsage} with
+    | .compile s _ => (s.cause?, s.tables?)
+    | .keep => (some "keep", none)) == (some "uncomputed", none)
+-- a key that records no parts: `uncomputed`, whatever the current parts
+#guard (match decidePure {factsOf #[] .closure with
+      view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
+      recordedClosure := d 99, recordedClosureParts := none, usage := unreadUsage} with
     | .compile s _ => (s.cause?, s.tables?)
     | .keep => (some "keep", none)) == (some "uncomputed", none)
 -- the closure shortcut's path (`closureChangedFast`) names the part as the slow path does
 #guard (match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
-      closureChangedFast := true
-      usage := .ok {usageOf #[] with
-        importedClosureParts := ({} : NameMap _).insert `Fix.A (d 50, partsNow.set! 9 (d 98))}} with
+      closureChangedFast := true, recordedClosureParts := recordedA (d 50, partsNow.set! 9 (d 98))
+      usage := unreadUsage} with
     | .compile s _ => (s.rule, s.cause?, s.tables?)
     | .keep => ("keep", none, none)) == ("closure-changed", some "closure-derived", some "derivedConsts")
+-- the fold tells parts apart by module: the same digests under another module's name are another fold
+#guard foldClosureParts #[`Fix.A] (fun _ => some (d 50, partsNow)) !=
+  foldClosureParts #[`Fix.B] (fun _ => some (d 50, partsNow))
+#guard foldClosureParts #[`Fix.A] (fun _ => some (d 50, #[d 1])) == none
