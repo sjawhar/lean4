@@ -89,9 +89,9 @@ Knobs, all through the environment:
                       declare, whose blob is in the CAS
   FAKE_MALFORMED_TARGET a target name: its result's `exitCode` is a string, not a number
   FAKE_READS_TARGET   `TARGET:missing` or `TARGET:v99`: that target's result leaves out the compile's read record
-                      (the output `reads.json`), or names in its place one of version 99, whose blob is in the CAS,
-                      as a bridge that drops `--reads` or a record of another format; the action cache keeps the
-                      original result
+                      (the output `reads.json`), or names in its place the compile's own record with its `version`
+                      changed to 99, whose blob is in the CAS, as a bridge that drops `--reads` or a record of
+                      another format (only its version tells it apart); the action cache keeps the original result
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
@@ -297,9 +297,12 @@ def tamper_reads(res, target):
     if not reads_target or reads_target != target or not res.get("outputs"): return res
     outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
     if mode == "v99":
+        own = [o for o in res["outputs"] if o["rel"] == "reads.json"]
+        rec = json.load(open(blob_path(own[0]["digest"]))) if own else {"reads": []}
+        rec["version"] = 99
         fd, tmp = tempfile.mkstemp(prefix="fake-reads-")
         try:
-            with os.fdopen(fd, "wb") as f: f.write(b'{"version":99,"reads":[]}')
+            with os.fdopen(fd, "wb") as f: f.write(json.dumps(rec).encode())
             outs.append({"rel": "reads.json", "digest": put(tmp), "executable": False})
         finally:
             os.remove(tmp)

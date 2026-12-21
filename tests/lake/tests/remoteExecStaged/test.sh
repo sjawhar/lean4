@@ -21,7 +21,9 @@
 # Each is GAP when the second build printed the value of the first state, NO GAP when it printed the new one (the
 # module's request went to the service again), INVALID otherwise. Three controls must hold, with no request for the
 # module in the second build (else RESENT):
-#   handed    T.R reads only its own source, which the request hands it: kept, and its record known (else NOT KNOWN)
+#   handed    T.R reads only `data/handed.txt`, a file its library `needs`, which the request hands it: kept, and its
+#             record known (else NOT KNOWN). (A compile-time read of its own source is not keyed: Lake's source hash
+#             leaves out line endings, which a read of its bytes sees; LINUX-2693.)
 #   imports   T.I imports T.A and reads nothing at compile time: kept, also after an unused edit of T.A
 #   unread    T.U has a declared file `data/unread.txt` that it never reads; the file changes alone: kept
 
@@ -32,8 +34,10 @@ source ../remoteExec/usage-cutoff.sh
 make_staged() {
   local tree=$1
   make_pkg "$tree" staged
+  printf 'needs = ["handed"]\n\n[[input_file]]\nname = "handed"\npath = "data/handed.txt"\n' >> "$tree/lakefile.toml"
   write_a "$tree"
   mkdir -p "$tree/data"
+  printf 'handed\n' > "$tree/data/handed.txt"
   printf 'one\n' > "$tree/data/input.txt"
   printf 'unread one\n' > "$tree/data/unread.txt"
   printf 'flag\n' > "$tree/data/flag"
@@ -63,10 +67,9 @@ LEAN
 def p : Nat := 1
 LEAN
   cat > "$tree/T/R.lean" <<'LEAN'
-import Lean.Elab.Command
-/-! Prints the length of its own source, which the request hands it. -/
-#eval show Lean.Elab.Command.CommandElabM Unit from do
-  IO.println s!"STAGED-VALUE: {(← IO.FS.readFile (← Lean.getFileName)).length}"
+/-! Prints `data/handed.txt`, a file its library needs, which the request hands it. -/
+#eval show IO Unit from do
+  IO.println s!"STAGED-VALUE: {(← IO.FS.readFile "data/handed.txt").trimAscii.copy}"
 def r : Nat := 1
 LEAN
   printf 'import T.A\n/-! Imports `T.A` and reads nothing at compile time. -/\ndef i : Nat := a + 1\n' > "$tree/T/I.lean"
