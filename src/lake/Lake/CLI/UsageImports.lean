@@ -36,9 +36,9 @@ namespace Lake.UsageImports
 def nameJson (n : Name) : Json := ModuleUsage.nameToJson n
 
 /-- A name from the JSON array of its components, root first, each a string or a number. -/
-def nameOfJson (j : Json) : Except String Name := do
+def nameOfJson (j : Json) (anonymous := false) : Except String Name := do
   let cs ← j.getArr?
-  if cs.isEmpty then throw s!"expected a name (a nonempty array of components), got {j.compress}"
+  if cs.isEmpty && !anonymous then throw s!"expected a name (a nonempty array of components), got {j.compress}"
   cs.foldlM (init := Name.anonymous) fun p c => match c with
     | .str s => pure (Name.mkStr p s)
     | .num _ => do return Name.mkNum p (← fromJson? (α := Nat) c)
@@ -59,14 +59,7 @@ def optStr (j : Json) (k : String) : Except String (Option String) :=
 def namesOfJson (j : Json) : Except String (Array Name) := do
   (← j.getArr?).mapM nameOfJson
 
-def pairsOfJson (j : Json) : Except String (Array (Name × Name)) := do
-  (← j.getArr?).mapM fun p => do
-    let #[a, b] ← p.getArr? | throw s!"expected a pair of names, got {p.compress}"
-    return (← nameOfJson a, ← nameOfJson b)
-
 def namesJson (ns : Array Name) : Json := .arr (ns.map nameJson)
-
-def pairsJson (ps : Array (Name × Name)) : Json := .arr (ps.map fun (a, b) => .arr #[nameJson a, nameJson b])
 
 /-- A name order for output files, independent of hashing. -/
 def nameLt (a b : Name) : Bool := Name.cmp a b == .lt
@@ -74,11 +67,6 @@ def nameLt (a b : Name) : Bool := Name.cmp a b == .lt
 /-- `ns` sorted by `nameLt`, each name once. -/
 def sortedNames (ns : Array Name) : Array Name :=
   (ns.qsort nameLt).foldl (init := #[]) fun acc n => if acc.back? == some n then acc else acc.push n
-
-/-- `ps` sorted by their first, then their second name, each pair once. -/
-def sortedPairs (ps : Array (Name × Name)) : Array (Name × Name) :=
-  (ps.qsort fun a b => nameLt a.1 b.1 || (a.1 == b.1 && nameLt a.2 b.2)).foldl (init := #[]) fun acc p =>
-    if acc.back? == some p then acc else acc.push p
 
 /-- An error row: the module it is about, if any, and why. -/
 structure Problem where
@@ -229,11 +217,15 @@ def incompleteness? (u : UsageSidecar) : Option String :=
     some s!"its compile read imported data past the seal ({u.sealedReads.toList.take 3})"
   else none
 
-/-- A projected module: its read set's fields, and its recorded closure, which the read-sets file writes by name. -/
+/-- A projected module: its read set's scalar fields, and its name-valued fields (`lists`, `pairs`, and those of
+`provides`), which the read-sets file writes as indices into its table of names (`INTERFACE.md`, Revision 9). -/
 structure Projected where
   name : Name
   fields : List (String × Json)
-  closure : Array Name
+  lists : List (String × Array Name)
+  pairs : List (String × Array (Name × Name))
+  provLists : List (String × Array Name)
+  provPairs : List (String × Array (Name × Name))
 
 /-- The read set of one module, checked against its bindings. -/
 def project (row : ChunkRow) : ExceptT String IO Projected := do
@@ -282,24 +274,22 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   let mut imports : Array Name := #[]
   for (m, _) in u.importedClosures do imports := imports.push m
   let incomplete? := incompleteness? u
-  return { name := row.name, closure := u.digested.map (·.1), fields := [
-    ("name", nameJson row.name),
-    ("usageDigest", .str usageDigest),
-    ("resolvedDigest", .str resolvedDigest),
-    ("moduleDigest", .str u.moduleDigest.hex),
-    ("complete", .bool incomplete?.isNone),
-    ("incomplete", incomplete?.elim .null .str),
-    ("verdict", if keeps then .str "keep" else .null),
-    ("imports", namesJson (sortedNames imports)),
-    ("reads", namesJson (sortedNames reads.toArray)),
-    ("readAll", .bool (u.foundAll.isSome || u.resolvedAll)),
-    ("states", namesJson (sortedNames (u.readStates.map (·.1)))),
-    ("scopes", pairsJson (sortedPairs (u.readScopes.map fun (e, ns, _) => (e, ns)))),
-    ("classes", namesJson (sortedNames (u.readInstances.map (·.1)))),
-    ("provides", Json.mkObj [
-      ("states", namesJson (sortedNames (u.extMods.map (·.1)))),
-      ("scopes", pairsJson (sortedPairs (u.extScopes.map fun (e, ns, _) => (e, ns)))),
-      ("classes", namesJson (sortedNames (u.extInsts.map (·.1))))])] }
+  return {
+    name := row.name
+    fields := [
+      ("name", nameJson row.name),
+      ("usageDigest", .str usageDigest),
+      ("resolvedDigest", .str resolvedDigest),
+      ("moduleDigest", .str u.moduleDigest.hex),
+      ("complete", .bool incomplete?.isNone),
+      ("incomplete", incomplete?.elim .null .str),
+      ("verdict", if keeps then .str "keep" else .null),
+      ("readAll", .bool (u.foundAll.isSome || u.resolvedAll))]
+    lists := [("imports", imports), ("closure", u.digested.map (·.1)), ("reads", reads.toArray),
+      ("states", u.readStates.map (·.1)), ("classes", u.readInstances.map (·.1))]
+    pairs := [("scopes", u.readScopes.map fun (e, ns, _) => (e, ns))]
+    provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1))]
+    provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))] }
 
 /-- `lake usage-imports project`: exit 0 when every row projected, 2 otherwise. -/
 def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
@@ -312,15 +302,27 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
     | .ok (.ok p) => projected := projected.push p
     | .ok (.error e) => problems := problems.push (.of row.name e)
     | .error e => problems := problems.push (.of row.name (toString e))
-  -- Each recorded closure by name, as indices into one table of the file's names
+  -- Every name of the file once, in one table; each name-valued field holds indices into it, ascending
   let mut all : Std.HashSet Name := {}
   for p in projected do
-    for m in p.closure do all := all.insert m
+    for (_, ns) in p.lists ++ p.provLists do
+      for n in ns do all := all.insert n
+    for (_, ps) in p.pairs ++ p.provPairs do
+      for (a, b) in ps do all := (all.insert a).insert b
   let names := sortedNames all.toArray
   let index : Std.HashMap Name Nat := names.foldl (init := {}) fun m n => m.insert n m.size
+  let ids (ns : Array Name) : Json :=
+    .arr ((ns.map (index[·]!)).qsort (fun a b => a < b)
+      |>.foldl (init := #[]) (fun acc k => if acc.back? == some k then acc else acc.push k)
+      |>.map toJson)
+  let pairIds (ps : Array (Name × Name)) : Json :=
+    .arr ((ps.map fun (a, b) => (index[a]!, index[b]!)).qsort (fun x y => x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))
+      |>.foldl (init := #[]) (fun acc p => if acc.back? == some p then acc else acc.push p)
+      |>.map fun (a, b) => .arr #[toJson a, toJson b])
   let sets := projected.map fun p =>
-    let ids := (p.closure.map (index[·]!)).qsort (fun a b => a < b)
-    Json.mkObj (p.fields ++ [("closure", .arr (ids.map toJson))])
+    Json.mkObj (p.fields ++ p.lists.map (fun (k, ns) => (k, ids ns)) ++ p.pairs.map (fun (k, ps) => (k, pairIds ps)) ++
+      [("provides", Json.mkObj (p.provLists.map (fun (k, ns) => (k, ids ns)) ++
+        p.provPairs.map (fun (k, ps) => (k, pairIds ps))))])
   emit out? <| (Json.mkObj [("version", toJson 1), ("names", namesJson names), ("modules", .arr sets),
     ("errors", .arr (problems.map (·.toJson)))]).compress ++ "\n"
   for p in problems do
@@ -445,29 +447,34 @@ structure ReadSet where
   provClasses : Array Name
   deriving Inhabited
 
-/-- A read set of the read-sets file whose `names` table is `names`. -/
+/-- A read set of the read-sets file whose `names` table is `names`: each name-valued field holds indices into it. -/
 def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × ReadSet) := do
   let name ← nameOfJson (← field j "name")
   let provides ← field j "provides"
-  let closure ← (← (← field j "closure").getArr?).mapM fun i => do
+  let nm (i : Json) : Except String Name := do
     let k ← i.getNat?
     match names[k]? with
     | some m => pure m
-    | none => throw s!"{name}: closure index {k} is not in the file's names"
+    | none => throw s!"{name}: index {k} is not in the file's names"
+  let ids (o : Json) (k : String) : Except String (Array Name) := do (← (← field o k).getArr?).mapM nm
+  let pairs (o : Json) (k : String) : Except String (Array (Name × Name)) := do
+    (← (← field o k).getArr?).mapM fun p => do
+      let #[a, b] ← p.getArr? | throw s!"{name}: expected a pair of indices, got {p.compress}"
+      return (← nm a, ← nm b)
   return (name, {
     complete := ← (← field j "complete").getBool?
     incomplete := (j.getObjValD "incomplete").getStr?.toOption.getD ""
-    imports := ← namesOfJson (← field j "imports")
-    closure
+    imports := ← ids j "imports"
+    closure := ← ids j "closure"
     keep := (j.getObjValD "verdict").getStr?.toOption == some "keep"
-    reads := ← namesOfJson (← field j "reads")
+    reads := ← ids j "reads"
     readAll := ← (← field j "readAll").getBool?
-    states := ← namesOfJson (← field j "states")
-    scopes := ← pairsOfJson (← field j "scopes")
-    classes := ← namesOfJson (← field j "classes")
-    provStates := ← namesOfJson (← field provides "states")
-    provScopes := ← pairsOfJson (← field provides "scopes")
-    provClasses := ← namesOfJson (← field provides "classes")
+    states := ← ids j "states"
+    scopes := ← pairs j "scopes"
+    classes := ← ids j "classes"
+    provStates := ← ids provides "states"
+    provScopes := ← pairs provides "scopes"
+    provClasses := ← ids provides "classes"
   })
 
 /-- The `lib/lean` directory of the toolchain this Lake runs under. -/
@@ -636,7 +643,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut readSets : Array (Option ReadSet) := Array.replicate n none
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
-    let names ← IO.ofExcept <| namesOfJson (j.getObjValD "names")
+    let names ← IO.ofExcept ((j.getObjValD "names").getArr? >>= (·.mapM (nameOfJson (anonymous := true))))
     for e in (j.getObjValD "errors").getArr?.toOption.getD #[] do
       problems := problems.push ⟨(e.getObjValD "module" |> nameOfJson).toOption,
         s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}"⟩
