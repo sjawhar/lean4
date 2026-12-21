@@ -34,15 +34,23 @@ untraced
 EOF
 )
 
-# Test Lean<->TOML equivalence
+# Test Lean<->TOML equivalence: a translated configuration leaves every trace as it was, so `--no-build` reports the
+# same as with the original. (`test` is never up to date: its module reads undeclared files, so it has no key.)
+no_build() {  # no_build FILE ARG...: what `lake ARG... -q build --no-build` prints, in FILE
+  "$LAKE" "${@:2}" -q build --no-build > "$1" 2>&1 || true
+  cat "$1"
+}
+no_build produced.nobuild
 echo "# TEST: Lean->TOML translation"
 test_no_out -f lakefileAlt.lean translate-config toml lakefileAlt.produced.toml
 test_cmd diff -u --strip-trailing-cr lakefileAlt.expected.toml lakefileAlt.produced.toml
-test_no_out -f lakefileAlt.lean -q build --no-build
+no_build produced.nobuild.alt -f lakefileAlt.lean
+test_cmd diff -u produced.nobuild produced.nobuild.alt
 echo "# TEST: TOML->Lean translation"
 test_no_out translate-config lean lakefile.produced.lean
 test_cmd diff -u --strip-trailing-cr lakefile.expected.lean lakefile.produced.lean
-test_no_out -f lakefile.expected.lean -q build --no-build
+no_build produced.nobuild.lean -f lakefile.expected.lean
+test_cmd diff -u produced.nobuild produced.nobuild.lean
 
 # Test input targets
 echo "# TEST: input_file target"

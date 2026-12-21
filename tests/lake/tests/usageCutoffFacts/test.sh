@@ -335,12 +335,13 @@ make_t12 t12-view marker
 # `C.TCB` is not built. A walk that went on past the first unreadable module would warn twice.
 # From here on workspace `c` requires the package `toolchain`, whose library directory Lake adds to `LEAN_PATH`; a later
 # block that rewrites `c/lakefile.toml` must keep the `[[require]]`, or run `lake update` again, since the manifest
-# lists the package. The package stands for the toolchain, so it sits under /tmp (`$GATES`): Lake keys an import the
-# header resolves from a directory it does not build by the import's bytes, as an input (`importsUnbuilt`), but leaves
-# out the files under the temporary directory, as it leaves out the toolchain's, which is keyed as a whole. So `C.TCA`'s
-# key does not cover the package's `.olean` files, as it would not cover the toolchain's, and `C.TCA` stays up to date
-# when they become unreadable.
-TC="$GATES/toolchain"
+# lists the package. The package stands for the toolchain, so it is one: a directory of links to the files of the
+# toolchain the test runs, in the test's own directory, with the package's files beside them, which the builds of this
+# block run as their toolchain (`LAKE_OVERRIDE_LEAN`, `LEAN_SYSROOT`). The key holds the toolchain by its identity, so
+# `C.TCA`'s key does not cover the package's `.olean` files, as it does not cover the toolchain's, and `C.TCA` stays up
+# to date when they become unreadable.
+TC="$(mktemp -d "$PWD/tc-XXXXXX")"
+for f in "$(lean --print-prefix)"/*; do ln -s "$f" "$TC/"; done
 mkdir -p "$TC/.lake/build/lib/lean"
 printf 'name = "toolchain"\n' > "$TC/lakefile.toml"
 printf '\n[[require]]\nname = "toolchain"\npath = "%s"\n' "$TC" >> c/lakefile.toml
@@ -355,12 +356,12 @@ printf 'import Tool\nimport Tool2\ndef tca : Nat := toolValue + toolValue2\n' > 
 printf 'def tick : Nat := 0\n' > c/C/TCTrigger.lean
 printf 'import C.TCA\nimport C.TCTrigger\ndef early : Nat := tca + tick\n' > c/C/TCEarly.lean
 printf 'import C.TCEarly\nimport C.TCTrigger\ndef target : Nat := early + tick\n' > c/C/TCB.lean
-(cd c && test_run build C.TCB)
+(cd c && LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$TC" test_run build C.TCB)
 printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > c/C/TCTrigger.lean
 sleep 3
 : > "$TC/.lake/build/lib/lean/Tool.olean"
 : > "$TC/.lake/build/lib/lean/Tool2.olean"
-(cd c && "$LAKE" build -v C.TCB) > t10.log 2>&1 && rc=0 || rc=$?
+(cd c && LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$TC" "$LAKE" build -v C.TCB) > t10.log 2>&1 && rc=0 || rc=$?
 for t in Tool Tool2; do test_cmd cp "$TC/$t.good" "$TC/.lake/build/lib/lean/$t.olean"; done
 cat t10.log
 test_exp $rc != 0
