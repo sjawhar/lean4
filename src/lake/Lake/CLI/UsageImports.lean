@@ -122,6 +122,8 @@ structure ChunkRow where
   /-- The compile's `DIGESTS` file, or the two digests it gives, literally. -/
   digests : Sum FilePath (String × String)
   moduleDigest? : Option String
+  /-- The gate's usage verdict for this module in this build: its line (`result`) and its spec. -/
+  verdict? : Option (FilePath × FilePath) := none
 
 def ChunkRow.ofJson (j : Json) : Except String ChunkRow := do
   let name ← nameOfJson (← field j "name")
@@ -132,7 +134,14 @@ def ChunkRow.ofJson (j : Json) : Except String ChunkRow := do
     | some p, none, none => pure (.inl ⟨p⟩)
     | none, some u, some r => pure (.inr (u, r))
     | _, _, _ => throw s!"{name}: a row gives `digests`, or both `usageDigest` and `resolvedDigest`"
-  return { name, usage := ⟨usage⟩, resolved := ⟨resolved⟩, digests, moduleDigest? := ← optStr j "moduleDigest" }
+  let verdict? : Option (FilePath × FilePath) ← match j.getObjValD "verdict" with
+    | .null => pure none
+    | v => do
+      let some result ← optStr v "result" | throw s!"{name}: its `verdict` has no `result`"
+      let some spec ← optStr v "spec" | throw s!"{name}: its `verdict` has no `spec`"
+      pure (some (⟨result⟩, ⟨spec⟩))
+  return { name, usage := ⟨usage⟩, resolved := ⟨resolved⟩, digests, moduleDigest? := ← optStr j "moduleDigest",
+           verdict? }
 
 /-- A file's digest as machcsl-riscv's `DIGESTS` gives one (`lean_messages.py` `file_digest`): the SHA-256 of the
 bytes in 64 lowercase hex digits, a colon, and the size in bytes in decimal. -/
@@ -145,18 +154,71 @@ def readRecord (what : String) (path : FilePath) : ExceptT String IO ByteArray :
   | .absent => throw s!"no {what} at {path}"
   | .invalid pack reason => throw s!"no readable {what}: its pack {pack} is invalid: {reason}"
 
-/-- The `usage` and `resolved` digests the row binds its records to. -/
-def ChunkRow.bindings (row : ChunkRow) : ExceptT String IO (String × String) := do
+/-- The `usage` and `resolved` digests the row binds its records to, and the digest of its `DIGESTS` file if it names
+one. -/
+def ChunkRow.bindings (row : ChunkRow) : ExceptT String IO (String × String × Option String) := do
   match row.digests with
-  | .inr ds => return ds
+  | .inr (u, r) => return (u, r, none)
   | .inl p =>
-    let text ← match ← (IO.FS.readFile p).toBaseIO with
-      | .ok text => pure text
+    let bytes ← match ← (IO.FS.readBinFile p).toBaseIO with
+      | .ok bytes => pure bytes
       | .error e => throw s!"no DIGESTS at {p}: {e}"
+    let some text := String.fromUTF8? bytes | throw s!"its DIGESTS {p} is not UTF-8"
     let .ok j := Json.parse text | throw s!"its DIGESTS {p} is not JSON"
     match j.getObjValAs? String "usage", j.getObjValAs? String "resolved" with
-    | .ok u, .ok r => return (u, r)
+    | .ok u, .ok r => return (u, r, some (fileDigestOf bytes))
     | _, _ => throw s!"its DIGESTS {p} has no `usage` and `resolved` digests"
+
+/-- The components of a module name in Lean's string form (`Name.toString`), as machcsl-riscv's gate reads one
+(tools/usage_cutoff/UsageVerdict.lean `nameComponents`): joined by `.`, a component that is no plain identifier between
+`«` and `»`. `none` for an empty name or component, a lone `«` or `»`, or an escape that does not end a component. -/
+partial def nameComponents (cs : List Char) (acc : Array String := #[]) : Option (Array String) :=
+  match cs with
+  | '«' :: rest =>
+    match rest.span (· != '»') with
+    | (inside, ['»']) => some (acc.push (String.ofList inside))
+    | (inside, '»' :: '.' :: more@(_ :: _)) => nameComponents more (acc.push (String.ofList inside))
+    | _ => none
+  | _ =>
+    match cs.span (· != '.') with
+    | ([], _) => none
+    | (plain, after) =>
+      if plain.contains '«' || plain.contains '»' then none else
+      match after with
+      | [] => some (acc.push (String.ofList plain))
+      | _ :: more@(_ :: _) => nameComponents more (acc.push (String.ofList plain))
+      | _ => none
+
+/-- Whether the gate's verdict of the row certifies a keep of the records it binds (`usageDigest`, `resolvedDigest`,
+and the `DIGESTS` file's digest `digestsDigest?`): `false` without a verdict or for a `compile: …` line, an error for any
+other line, or for a `keep` whose spec names another module or other records (`INTERFACE.md`, Revision 5). The line
+carries no digest: the gate's own inputs bind it to this build, and its spec to the records it decided on. -/
+def ChunkRow.verdictKeeps (row : ChunkRow) (usageDigest resolvedDigest : String) (digestsDigest? : Option String) :
+    ExceptT String IO Bool := do
+  let some (result, spec) := row.verdict? | return false
+  let line ← match ← (IO.FS.readFile result).toBaseIO with
+    | .ok line => pure line
+    | .error e => throw s!"no verdict at {result}: {e}"
+  if line.startsWith "compile: " then return false
+  unless line == "keep\n" || line == "keep" do
+    throw s!"its verdict {result} is neither `keep` nor `compile: <reason>`"
+  let text ← match ← (IO.FS.readFile spec).toBaseIO with
+    | .ok text => pure text
+    | .error e => throw s!"no verdict spec at {spec}: {e}"
+  let .ok j := Json.parse text | throw s!"its verdict spec {spec} is not JSON"
+  let module? := ((j.getObjValD "module").getStr?.toOption.bind (nameComponents ·.toList)).map
+    (·.foldl Name.mkStr .anonymous)
+  unless module? == some row.name do
+    throw s!"its keep verdict is for another module ({(j.getObjValD "module").compress}): a verdict for other inputs"
+  let mut entry : Std.HashMap String String := {}
+  for e in (j.getObjValD "entry").getArr?.toOption.getD #[] do
+    if let .ok #[.str k, .str d] := e.getArr? then entry := entry.insert k d
+  unless entry["usage"]? == some usageDigest && entry["resolved"]? == some resolvedDigest do
+    throw "its keep verdict's entry names other records than these: a verdict for other inputs"
+  if let some d := digestsDigest? then
+    unless entry["digests"]? == some d do
+      throw "its keep verdict's entry names another DIGESTS file than this: a verdict for other inputs"
+  return true
 
 /-- Why a record may miss a read, if it may. -/
 def incompleteness? (u : UsageSidecar) : Option String :=
@@ -166,13 +228,15 @@ def incompleteness? (u : UsageSidecar) : Option String :=
     some s!"its compile read imported data past the seal ({u.sealedReads.toList.take 3})"
   else none
 
-/-- The digest of a sorted list of module names, as `project` records the closure (`closure.digest`). -/
-def namesDigest (ns : Array Name) : ModuleUsage.Digest :=
-  (({} : ModuleUsage.Enc).array ns fun e n => e.name n).finish
+/-- A projected module: its read set's fields, and its recorded closure, which the read-sets file writes by name. -/
+structure Projected where
+  name : Name
+  fields : List (String × Json)
+  closure : Array Name
 
 /-- The read set of one module, checked against its bindings. -/
-def project (row : ChunkRow) : ExceptT String IO Json := do
-  let (usageDigest, resolvedDigest) ← row.bindings
+def project (row : ChunkRow) : ExceptT String IO Projected := do
+  let (usageDigest, resolvedDigest, digestsDigest?) ← row.bindings
   let usageBytes ← readRecord ".usage" row.usage
   let got := fileDigestOf usageBytes
   unless got == usageDigest do
@@ -205,19 +269,19 @@ def project (row : ChunkRow) : ExceptT String IO Json := do
   for m? in table.modules do
     if let some m := m? then reads := reads.insert m
   reads := reads.erase row.name
-  let digested := (u.digested.map (·.1)).qsort Name.quickLt
+  let keeps ← row.verdictKeeps usageDigest resolvedDigest digestsDigest?
   let mut imports : Array Name := #[]
   for (m, _) in u.importedClosures do imports := imports.push m
   let incomplete? := incompleteness? u
-  return Json.mkObj [
+  return { name := row.name, closure := u.digested.map (·.1), fields := [
     ("name", nameJson row.name),
     ("usageDigest", .str usageDigest),
     ("resolvedDigest", .str resolvedDigest),
     ("moduleDigest", .str u.moduleDigest.hex),
     ("complete", .bool incomplete?.isNone),
     ("incomplete", incomplete?.elim .null .str),
+    ("verdict", if keeps then .str "keep" else .null),
     ("imports", namesJson (sortedNames imports)),
-    ("closure", Json.mkObj [("count", toJson digested.size), ("digest", .str (namesDigest digested).hex)]),
     ("reads", namesJson (sortedNames reads.toArray)),
     ("readAll", .bool (u.foundAll.isSome || u.resolvedAll)),
     ("states", namesJson (sortedNames (u.readStates.map (·.1)))),
@@ -226,20 +290,29 @@ def project (row : ChunkRow) : ExceptT String IO Json := do
     ("provides", Json.mkObj [
       ("states", namesJson (sortedNames (u.extMods.map (·.1)))),
       ("scopes", pairsJson (sortedPairs (u.extScopes.map fun (e, ns, _) => (e, ns)))),
-      ("classes", namesJson (sortedNames (u.extInsts.map (·.1))))])]
+      ("classes", namesJson (sortedNames (u.extInsts.map (·.1))))])] }
 
 /-- `lake usage-imports project`: exit 0 when every row projected, 2 otherwise. -/
 def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
   let j ← readJsonFile "chunk manifest" manifest
   let rows ← IO.ofExcept <| (modulesOf "chunk manifest" manifest j).bind (·.mapM ChunkRow.ofJson)
-  let mut sets : Array Json := #[]
+  let mut projected : Array Projected := #[]
   let mut problems : Array Problem := #[]
   for row in rows do
     match ← (project row).run.toBaseIO with
-    | .ok (.ok s) => sets := sets.push s
-    | .ok (.error e) => problems := problems.push { module? := some row.name, reason := e : Problem }
-    | .error e => problems := problems.push { module? := some row.name, reason := toString e : Problem }
-  emit out? <| (Json.mkObj [("version", toJson 1), ("modules", .arr sets),
+    | .ok (.ok p) => projected := projected.push p
+    | .ok (.error e) => problems := problems.push (.of row.name e)
+    | .error e => problems := problems.push (.of row.name (toString e))
+  -- Each recorded closure by name, as indices into one table of the file's names
+  let mut all : Std.HashSet Name := {}
+  for p in projected do
+    for m in p.closure do all := all.insert m
+  let names := sortedNames all.toArray
+  let index : Std.HashMap Name Nat := names.foldl (init := {}) fun m n => m.insert n m.size
+  let sets := projected.map fun p =>
+    let ids := (p.closure.map (index[·]!)).qsort (fun a b => a < b)
+    Json.mkObj (p.fields ++ [("closure", .arr (ids.map toJson))])
+  emit out? <| (Json.mkObj [("version", toJson 1), ("names", namesJson names), ("modules", .arr sets),
     ("errors", .arr (problems.map (·.toJson)))]).compress ++ "\n"
   for p in problems do
     IO.eprintln s!"usage-imports project: {p.module?.getD .anonymous}: {p.reason}"
@@ -347,8 +420,10 @@ structure ReadSet where
   complete : Bool
   incomplete : String
   imports : Array Name
-  closureCount : Nat
-  closureDigest : String
+  /-- The recorded closure, by name: the modules with digests when the module compiled (`digested`). -/
+  closure : Array Name
+  /-- Whether the gate's verdict certified a keep of these records in this build (`INTERFACE.md`, Revision 5). -/
+  keep : Bool
   reads : Array Name
   readAll : Bool
   states : Array Name
@@ -359,16 +434,21 @@ structure ReadSet where
   provClasses : Array Name
   deriving Inhabited
 
-def ReadSet.ofJson (j : Json) : Except String (Name × ReadSet) := do
+/-- A read set of the read-sets file whose `names` table is `names`. -/
+def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × ReadSet) := do
   let name ← nameOfJson (← field j "name")
-  let closure ← field j "closure"
   let provides ← field j "provides"
+  let closure ← (← (← field j "closure").getArr?).mapM fun i => do
+    let k ← i.getNat?
+    match names[k]? with
+    | some m => pure m
+    | none => throw s!"{name}: closure index {k} is not in the file's names"
   return (name, {
     complete := ← (← field j "complete").getBool?
     incomplete := (j.getObjValD "incomplete").getStr?.toOption.getD ""
     imports := ← namesOfJson (← field j "imports")
-    closureCount := ← (← field closure "count").getNat?
-    closureDigest := ← (← field closure "digest").getStr?
+    closure
+    keep := (j.getObjValD "verdict").getStr?.toOption == some "keep"
     reads := ← namesOfJson (← field j "reads")
     readAll := ← (← field j "readAll").getBool?
     states := ← namesOfJson (← field j "states")
@@ -538,11 +618,12 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut readSets : Array (Option ReadSet) := Array.replicate n none
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
+    let names ← IO.ofExcept <| namesOfJson (j.getObjValD "names")
     for e in (j.getObjValD "errors").getArr?.toOption.getD #[] do
       problems := problems.push ⟨(e.getObjValD "module" |> nameOfJson).toOption,
         s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}"⟩
     for r in rows do
-      let (name, rs) ← IO.ofExcept <| ReadSet.ofJson r
+      let (name, rs) ← IO.ofExcept <| ReadSet.ofJson names r
       let some i := index[name]? | continue
       if nodes[i]!.toolchain then continue
       if readSets[i]!.isSome then
@@ -565,11 +646,21 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         unless names.contains m do
           problems := problems.push
             (.of nd.name s!"its record's direct import {m} is not among the manifest's imports of it")
-      -- The modules with digests in its closure, as its compile saw them (`digested`)
-      let ds := (clo[i]!.toArrayDesc.filter (!nodes[·]!.toolchain)).map (nodes[·]!.name) |>.qsort Name.quickLt
-      unless ds.size == rs.closureCount && (namesDigest ds).hex == rs.closureDigest do
-        problems := problems.push (.of nd.name s!"its record's closure ({rs.closureCount} modules with digests) \
-          is not the manifest's ({ds.size}): the record was made against another header graph")
+      -- The modules with digests in its closure now, by name, against the recorded closure (`digested`): equal, or a
+      -- subset where a keep verdict certified the earlier records for this build. A count is no evidence of a subset.
+      let current := (clo[i]!.toArrayDesc.filter (!nodes[·]!.toolchain)).map (nodes[·]!.name)
+      let recorded : Std.HashSet Name := rs.closure.foldl (·.insert ·) {}
+      match current.find? (!recorded.contains ·) with
+      | some m =>
+        problems := problems.push (.of nd.name s!"its current closure holds {m}, which its recorded closure does \
+          not: the record was made against another header graph")
+      | none =>
+        unless rs.keep do
+          let now : Std.HashSet Name := current.foldl (·.insert ·) {}
+          if let some m := rs.closure.find? (!now.contains ·) then
+            problems := problems.push (.of nd.name s!"its recorded closure holds {m}, which its current closure does \
+              not, and no keep verdict certifies its records for this build: the record was made against another \
+              header graph")
       for m in rs.reads do
         unless (index[m]?.map clo[i]!.get).getD false do
           problems := problems.push (.of nd.name s!"it reads {m}, which is not in its closure")
