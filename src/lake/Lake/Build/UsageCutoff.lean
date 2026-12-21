@@ -27,7 +27,7 @@ open System Lean
 namespace Lake
 
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
-structure UsageSidecar extends ModuleUsage.OwnReadDigests where
+public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   noskip : Bool
   moduleDigest : ModuleUsage.Digest
   /-- A digest of the module's import closure (`Lean.ModuleUsage.closureDigest`), which only the `.usage` records: no
@@ -635,7 +635,7 @@ where
 
 /-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
 in the layout `Lean.ModuleUsage.writeUsage` writes (`UsageLayout.decode?`). -/
-def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar) :=
+public def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar) :=
   match UsageLayout.decode? bytes with
   | some r => .ok r
   | none => parseUsageSidecar.parse UsageSidecar ModuleUsage.usageVersion bytes

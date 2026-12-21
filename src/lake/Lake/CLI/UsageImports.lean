@@ -1,0 +1,756 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Init.System.IO
+import Lake.Build.UsageCutoff
+import Lake.Build.UsagePack
+import Lake.Config.InstallPath
+import Lake.Util.Sha256
+import Lean.Data.Json
+import Lean.Environment
+import Lean.Util.ModuleUsage
+import Lean.Util.Path
+import Std.Data.HashMap
+import Std.Data.HashSet
+import Init.Data.String.TakeDrop
+
+/-! # `lake usage-imports`: an import minimizer from usage-cutoff records
+
+`project` turns the `.usage` and `.resolved` records of one chunk of modules into read sets, each bound to the digests
+the compile's `DIGESTS` gives for its records; `analyze` decides, over all read sets and the header graph, which imports
+each analyzed legacy module can drop and which imports replace them. `INTERFACE.md` at the repository root is the
+contract of both: the files, the exit codes and the rule.
+-/
+
+open Lean System
+
+namespace Lake.UsageImports
+
+/-! ## Names, JSON and problems -/
+
+/-- A name as the JSON array of its components (`Lean.ModuleUsage.nameToJson`). -/
+def nameJson (n : Name) : Json := ModuleUsage.nameToJson n
+
+/-- A name from the JSON array of its components, root first, each a string or a number. -/
+def nameOfJson (j : Json) : Except String Name := do
+  let cs ← j.getArr?
+  if cs.isEmpty then throw s!"expected a name (a nonempty array of components), got {j.compress}"
+  cs.foldlM (init := Name.anonymous) fun p c => match c with
+    | .str s => pure (Name.mkStr p s)
+    | .num _ => do return Name.mkNum p (← fromJson? (α := Nat) c)
+    | _ => throw s!"expected a name component (a string or a number), got {c.compress}"
+
+/-- The value of field `k` of the object `j`, which must have it. -/
+def field (j : Json) (k : String) : Except String Json :=
+  match j.getObjVal? k with
+  | .ok v => .ok v
+  | .error _ => .error s!"no field `{k}` in {(j.compress.take 200).copy}"
+
+/-- The string of field `k`, or `none` if `j` has no such field or it is `null`. -/
+def optStr (j : Json) (k : String) : Except String (Option String) :=
+  match j.getObjValD k with
+  | .null => .ok none
+  | v => some <$> v.getStr?
+
+def namesOfJson (j : Json) : Except String (Array Name) := do
+  (← j.getArr?).mapM nameOfJson
+
+def pairsOfJson (j : Json) : Except String (Array (Name × Name)) := do
+  (← j.getArr?).mapM fun p => do
+    let #[a, b] ← p.getArr? | throw s!"expected a pair of names, got {p.compress}"
+    return (← nameOfJson a, ← nameOfJson b)
+
+def namesJson (ns : Array Name) : Json := .arr (ns.map nameJson)
+
+def pairsJson (ps : Array (Name × Name)) : Json := .arr (ps.map fun (a, b) => .arr #[nameJson a, nameJson b])
+
+/-- A name order for output files, independent of hashing. -/
+def nameLt (a b : Name) : Bool := Name.cmp a b == .lt
+
+/-- `ns` sorted by `nameLt`, each name once. -/
+def sortedNames (ns : Array Name) : Array Name :=
+  (ns.qsort nameLt).foldl (init := #[]) fun acc n => if acc.back? == some n then acc else acc.push n
+
+/-- `ps` sorted by their first, then their second name, each pair once. -/
+def sortedPairs (ps : Array (Name × Name)) : Array (Name × Name) :=
+  (ps.qsort fun a b => nameLt a.1 b.1 || (a.1 == b.1 && nameLt a.2 b.2)).foldl (init := #[]) fun acc p =>
+    if acc.back? == some p then acc else acc.push p
+
+/-- An error row: the module it is about, if any, and why. -/
+structure Problem where
+  module? : Option Name
+  reason : String
+
+def Problem.toJson (p : Problem) : Json :=
+  Json.mkObj [("module", p.module?.elim .null nameJson), ("reason", .str p.reason)]
+
+/-- Writes `text` to `out?`, or to standard output. -/
+def emit (out? : Option FilePath) (text : String) : IO Unit :=
+  match out? with
+  | some p => IO.FS.writeFile p text
+  | none => IO.print text
+
+/-- Reads the JSON file at `path`, as `what`. -/
+def readJsonFile (what : String) (path : FilePath) : IO Json := do
+  let text ← try IO.FS.readFile path catch e => throw <| IO.userError s!"cannot read the {what} {path}: {e}"
+  match Json.parse text with
+  | .ok j => return j
+  | .error e => throw <| IO.userError s!"the {what} {path} is not JSON: {e}"
+
+/-- The modules of a file of version 1. -/
+def modulesOf (what : String) (path : FilePath) (j : Json) : Except String (Array Json) := do
+  match j.getObjValD "version" with
+  | .num 1 => pure ()
+  | v => throw s!"the {what} {path} has version {v.compress}, not 1"
+  (← field j "modules").getArr?
+
+/-! ## `project` -/
+
+/-- One row of a chunk manifest. -/
+structure ChunkRow where
+  name : Name
+  usage : FilePath
+  resolved : FilePath
+  /-- The compile's `DIGESTS` file, or the two digests it gives, literally. -/
+  digests : Sum FilePath (String × String)
+  moduleDigest? : Option String
+
+def ChunkRow.ofJson (j : Json) : Except String ChunkRow := do
+  let name ← nameOfJson (← field j "name")
+  let some usage ← optStr j "usage" | throw s!"{name}: no `usage`"
+  let some resolved ← optStr j "resolved" | throw s!"{name}: no `resolved`"
+  let digests : Sum FilePath (String × String) ←
+    match ← optStr j "digests", ← optStr j "usageDigest", ← optStr j "resolvedDigest" with
+    | some p, none, none => pure (.inl ⟨p⟩)
+    | none, some u, some r => pure (.inr (u, r))
+    | _, _, _ => throw s!"{name}: a row gives `digests`, or both `usageDigest` and `resolvedDigest`"
+  return { name, usage := ⟨usage⟩, resolved := ⟨resolved⟩, digests, moduleDigest? := ← optStr j "moduleDigest" }
+
+/-- A file's digest as machcsl-riscv's `DIGESTS` gives one (`lean_messages.py` `file_digest`): the SHA-256 of the
+bytes in 64 lowercase hex digits, a colon, and the size in bytes in decimal. -/
+def fileDigestOf (bytes : ByteArray) : String := s!"{(sha256Bytes bytes).hex}:{bytes.size}"
+
+/-- The bytes of the record at the sidecar path `path`, from its pack if there is one (`UsagePack.readSidecar`). -/
+def readRecord (what : String) (path : FilePath) : ExceptT String IO ByteArray := do
+  match ← (UsagePack.readSidecar path : IO _) with
+  | .found bytes _ _ => return bytes
+  | .absent => throw s!"no {what} at {path}"
+  | .invalid pack reason => throw s!"no readable {what}: its pack {pack} is invalid: {reason}"
+
+/-- The `usage` and `resolved` digests the row binds its records to. -/
+def ChunkRow.bindings (row : ChunkRow) : ExceptT String IO (String × String) := do
+  match row.digests with
+  | .inr ds => return ds
+  | .inl p =>
+    let text ← match ← (IO.FS.readFile p).toBaseIO with
+      | .ok text => pure text
+      | .error e => throw s!"no DIGESTS at {p}: {e}"
+    let .ok j := Json.parse text | throw s!"its DIGESTS {p} is not JSON"
+    match j.getObjValAs? String "usage", j.getObjValAs? String "resolved" with
+    | .ok u, .ok r => return (u, r)
+    | _, _ => throw s!"its DIGESTS {p} has no `usage` and `resolved` digests"
+
+/-- Why a record may miss a read, if it may. -/
+def incompleteness? (u : UsageSidecar) : Option String :=
+  if u.noskip then some "its record sets noskip"
+  else if !u.sealedReadsComplete then some "its record does not hold every read (sealedReadsComplete is false)"
+  else if !u.sealedReads.isEmpty then
+    some s!"its compile read imported data past the seal ({u.sealedReads.toList.take 3})"
+  else none
+
+/-- The digest of a sorted list of module names, as `project` records the closure (`closure.digest`). -/
+def namesDigest (ns : Array Name) : ModuleUsage.Digest :=
+  (({} : ModuleUsage.Enc).array ns fun e n => e.name n).finish
+
+/-- The read set of one module, checked against its bindings. -/
+def project (row : ChunkRow) : ExceptT String IO Json := do
+  let (usageDigest, resolvedDigest) ← row.bindings
+  let usageBytes ← readRecord ".usage" row.usage
+  let got := fileDigestOf usageBytes
+  unless got == usageDigest do
+    throw s!"its .usage {row.usage} has the digest {got}, not the one its compile's DIGESTS gives ({usageDigest}): \
+      a stale record"
+  let resolvedBytes ← readRecord ".resolved" row.resolved
+  let got := fileDigestOf resolvedBytes
+  unless got == resolvedDigest do
+    throw s!"its .resolved {row.resolved} has the digest {got}, not the one its compile's DIGESTS gives \
+      ({resolvedDigest}): a stale record"
+  let u ← match UsageSidecar.parse? usageBytes with
+    | .ok (some u) => pure u
+    | .ok none => throw s!"its .usage has a format version other than {ModuleUsage.usageVersion}"
+    | .error e => throw s!"its .usage does not parse: {e}"
+  if let some d := row.moduleDigest? then
+    unless d == u.moduleDigest.hex do
+      throw s!"its .usage records the moduleDigest {u.moduleDigest.hex}, not {d}: a stale record"
+  unless ModuleUsage.Digest.ofBytes resolvedBytes == u.resolvedDigest do
+    throw "its .resolved is not the one its .usage records (resolvedDigest)"
+  let table ← match ModuleUsage.ResolvedTable.decode? resolvedBytes with
+    | .ok t => pure t
+    | .error e => throw s!"its .resolved does not decode: {e}"
+  let mut reads : Std.HashSet Name := {}
+  for (m, _) in u.used do reads := reads.insert m
+  for (m, _, _) in u.found do reads := reads.insert m
+  for (_, m, _, _) in u.readDecls do reads := reads.insert m
+  for (_, m, _) in u.readModules do reads := reads.insert m
+  for (m, _) in u.readHeaders do reads := reads.insert m
+  for m in u.extra do reads := reads.insert m
+  for m? in table.modules do
+    if let some m := m? then reads := reads.insert m
+  reads := reads.erase row.name
+  let digested := (u.digested.map (·.1)).qsort Name.quickLt
+  let mut imports : Array Name := #[]
+  for (m, _) in u.importedClosures do imports := imports.push m
+  let incomplete? := incompleteness? u
+  return Json.mkObj [
+    ("name", nameJson row.name),
+    ("usageDigest", .str usageDigest),
+    ("resolvedDigest", .str resolvedDigest),
+    ("moduleDigest", .str u.moduleDigest.hex),
+    ("complete", .bool incomplete?.isNone),
+    ("incomplete", incomplete?.elim .null .str),
+    ("imports", namesJson (sortedNames imports)),
+    ("closure", Json.mkObj [("count", toJson digested.size), ("digest", .str (namesDigest digested).hex)]),
+    ("reads", namesJson (sortedNames reads.toArray)),
+    ("readAll", .bool (u.foundAll.isSome || u.resolvedAll)),
+    ("states", namesJson (sortedNames (u.readStates.map (·.1)))),
+    ("scopes", pairsJson (sortedPairs (u.readScopes.map fun (e, ns, _) => (e, ns)))),
+    ("classes", namesJson (sortedNames (u.readInstances.map (·.1)))),
+    ("provides", Json.mkObj [
+      ("states", namesJson (sortedNames (u.extMods.map (·.1)))),
+      ("scopes", pairsJson (sortedPairs (u.extScopes.map fun (e, ns, _) => (e, ns)))),
+      ("classes", namesJson (sortedNames (u.extInsts.map (·.1))))])]
+
+/-- `lake usage-imports project`: exit 0 when every row projected, 2 otherwise. -/
+def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
+  let j ← readJsonFile "chunk manifest" manifest
+  let rows ← IO.ofExcept <| (modulesOf "chunk manifest" manifest j).bind (·.mapM ChunkRow.ofJson)
+  let mut sets : Array Json := #[]
+  let mut problems : Array Problem := #[]
+  for row in rows do
+    match ← (project row).run.toBaseIO with
+    | .ok (.ok s) => sets := sets.push s
+    | .ok (.error e) => problems := problems.push { module? := some row.name, reason := e : Problem }
+    | .error e => problems := problems.push { module? := some row.name, reason := toString e : Problem }
+  emit out? <| (Json.mkObj [("version", toJson 1), ("modules", .arr sets),
+    ("errors", .arr (problems.map (·.toJson)))]).compress ++ "\n"
+  for p in problems do
+    IO.eprintln s!"usage-imports project: {p.module?.getD .anonymous}: {p.reason}"
+  return if problems.isEmpty then 0 else 2
+
+/-! ## Bit sets over the nodes of the header graph -/
+
+/-- A set of node indices. -/
+structure Bits where
+  data : ByteArray
+
+namespace Bits
+
+def zeros (n : Nat) : Bits := Id.run do
+  let k := (n + 7) / 8
+  let mut b := ByteArray.emptyWithCapacity k
+  for _ in [0:k] do b := b.push 0
+  return ⟨b⟩
+
+@[inline] def get (s : Bits) (i : Nat) : Bool :=
+  (s.data.get! (i / 8) >>> (i % 8).toUInt8) &&& 1 == 1
+
+@[inline] def set (s : Bits) (i : Nat) : Bits :=
+  ⟨s.data.set! (i / 8) (s.data.get! (i / 8) ||| ((1 : UInt8) <<< (i % 8).toUInt8))⟩
+
+/-- `s ∪ t`. -/
+def union (s t : Bits) : Bits := Id.run do
+  let mut d := s.data
+  for k in [0:t.data.size] do
+    let v := t.data.get! k
+    if v != 0 then d := d.set! k (d.get! k ||| v)
+  return ⟨d⟩
+
+/-- `s ∪ (a ∩ b)`. -/
+def unionInter (s a b : Bits) : Bits := Id.run do
+  let mut d := s.data
+  for k in [0:a.data.size] do
+    let v := a.data.get! k &&& b.data.get! k
+    if v != 0 then d := d.set! k (d.get! k ||| v)
+  return ⟨d⟩
+
+/-- `s \ t`. -/
+def diff (s t : Bits) : Bits := Id.run do
+  let mut d := s.data
+  for k in [0:s.data.size] do
+    let v := d.get! k
+    if v != 0 then d := d.set! k (v &&& ~~~(t.data.get! k))
+  return ⟨d⟩
+
+/-- Whether `s ∩ t` is not empty. -/
+def meets (s t : Bits) : Bool := Id.run do
+  for k in [0:s.data.size] do
+    if s.data.get! k &&& t.data.get! k != 0 then return true
+  return false
+
+/-- The members of `s`, largest first. -/
+def toArrayDesc (s : Bits) : Array Nat := Id.run do
+  let mut out := #[]
+  let mut k := s.data.size
+  while k > 0 do
+    k := k - 1
+    let v := s.data.get! k
+    if v != 0 then
+      for b' in [0:8] do
+        let b := 7 - b'
+        if (v >>> b.toUInt8) &&& 1 == 1 then out := out.push (8 * k + b)
+  return out
+
+end Bits
+
+/-! ## `analyze` -/
+
+/-- One import entry of a header, as `lean --deps-json` gives it. -/
+structure Imp where
+  module : Name
+  all : Bool
+  isPublic : Bool
+  isMeta : Bool
+
+def Imp.ofJson (j : Json) : Except String Imp := do
+  return {
+    module := ← nameOfJson (← field j "module")
+    all := ← (j.getObjValD "all").getBool?
+    isPublic := ← (j.getObjValD "public").getBool?
+    isMeta := ← (j.getObjValD "meta").getBool?
+  }
+
+/-- A module of the header graph: a manifest entry, or a toolchain module read from the sysroot. -/
+structure Node where
+  name : Name
+  toolchain : Bool
+  isModule : Bool
+  analyze : Bool
+  imports : Array Imp
+  /-- The position of its manifest entry, if it has one. -/
+  entry? : Option Nat
+  /-- The imports its manifest entry pins (`keep`), each with its reason: never proposed for removal. -/
+  pins : Array (Name × String) := #[]
+
+/-- A module's read set, as `project` wrote it. -/
+structure ReadSet where
+  complete : Bool
+  incomplete : String
+  imports : Array Name
+  closureCount : Nat
+  closureDigest : String
+  reads : Array Name
+  readAll : Bool
+  states : Array Name
+  scopes : Array (Name × Name)
+  classes : Array Name
+  provStates : Array Name
+  provScopes : Array (Name × Name)
+  provClasses : Array Name
+
+def ReadSet.ofJson (j : Json) : Except String (Name × ReadSet) := do
+  let name ← nameOfJson (← field j "name")
+  let closure ← field j "closure"
+  let provides ← field j "provides"
+  return (name, {
+    complete := ← (← field j "complete").getBool?
+    incomplete := (j.getObjValD "incomplete").getStr?.toOption.getD ""
+    imports := ← namesOfJson (← field j "imports")
+    closureCount := ← (← field closure "count").getNat?
+    closureDigest := ← (← field closure "digest").getStr?
+    reads := ← namesOfJson (← field j "reads")
+    readAll := ← (← field j "readAll").getBool?
+    states := ← namesOfJson (← field j "states")
+    scopes := ← pairsOfJson (← field j "scopes")
+    classes := ← namesOfJson (← field j "classes")
+    provStates := ← namesOfJson (← field provides "states")
+    provScopes := ← pairsOfJson (← field provides "scopes")
+    provClasses := ← namesOfJson (← field provides "classes")
+  })
+
+/-- The `lib/lean` directory of the toolchain this Lake runs under. -/
+def toolchainLibDir? : BaseIO (Option FilePath) := do
+  if let some home ← findLakeLeanJointHome? then return some (home / "lib" / "lean")
+  return (← findLeanInstall?).map (·.leanLibDir)
+
+/-- `isModule` and the imports of the toolchain module `m`, from its `.olean` in `lib`, or `none` if it has none. -/
+def toolchainHeader? (lib : FilePath) (m : Name) : IO (Option (Bool × Array Imp)) := do
+  let p := modToFilePath lib m "olean"
+  unless ← p.pathExists do return none
+  let (d, _) ← readModuleData p
+  return some (d.isModule, d.imports.map fun i =>
+    { module := i.module, all := i.importAll, isPublic := i.isExported, isMeta := i.isMeta })
+
+/-- A row of the report. -/
+structure ReportRow where
+  name : Name
+  status : String
+  remove : Array Name := #[]
+  add : Array (Name × Array Name) := #[]
+  /-- Each kept import, the module it carries, why, and the consumer that reads it, for `consumer`. -/
+  keep : Array (Name × Name × String × Option Name) := #[]
+  /-- Each import the manifest pins, with its reason. -/
+  pinned : Array (Name × String) := #[]
+
+def ReportRow.toJson (r : ReportRow) : Json :=
+  Json.mkObj [
+    ("name", nameJson r.name), ("status", .str r.status),
+    ("remove", namesJson r.remove),
+    ("add", .arr <| r.add.map fun (a, rs) => Json.mkObj [("import", nameJson a), ("replaces", namesJson rs)]),
+    ("keep", .arr <| r.keep.map fun (i, c, why, consumer?) => Json.mkObj [
+      ("import", nameJson i), ("carries", nameJson c), ("why", .str why),
+      ("consumer", consumer?.elim .null nameJson)]),
+    ("pinned", .arr <| r.pinned.map fun (i, reason) => Json.mkObj [("import", nameJson i), ("reason", .str reason)])]
+
+/-- How the removals of a module are judged against what its imports still reach. `joint` judges the set of all its
+removals together, the rule; `alone` judges each removal against the module's other original imports (only the
+removal control of the usageImports test uses it, to show that the test sees the difference). -/
+inductive Judge | joint | alone
+
+/-- The result of an analysis: the rows of the analyzed modules, and the problems that make it invalid. -/
+structure Analysis where
+  rows : Array ReportRow := #[]
+  problems : Array Problem := #[]
+
+/-- The analysis of the manifest `mj` against the read sets `sets` (`INTERFACE.md`, section The rule). -/
+def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint) :
+    IO Analysis := do
+  let entries ← IO.ofExcept <| modulesOf "manifest" manifest mj
+  let mut problems : Array Problem := #[]
+  -- The nodes: the manifest's entries, then the toolchain modules they reach, from the sysroot
+  let mut nodes : Array Node := #[]
+  let mut index : Std.HashMap Name Nat := {}
+  for e in entries, k in [0:entries.size] do
+    let name ← IO.ofExcept <| nameOfJson (← IO.ofExcept <| field e "name")
+    if index.contains name then
+      problems := problems.push { module? := some name, reason := "the manifest lists it twice" }
+      continue
+    let kind ← IO.ofExcept <| (← IO.ofExcept <| field e "kind").getStr?
+    match kind with
+    | "module" =>
+      let isModule ← IO.ofExcept <| (← IO.ofExcept <| field e "isModule").getBool?
+      let analyze := ((e.getObjValD "analyze").getBool?.toOption).getD false
+      let imports ← IO.ofExcept <| (← IO.ofExcept <| field e "imports").getArr? >>= (·.mapM Imp.ofJson)
+      let pins ← IO.ofExcept <| ((e.getObjValD "keep").getArr?.toOption.getD #[]).mapM fun p => do
+        return (← nameOfJson (← field p "module"), (← field p "reason").getStr?.toOption.getD "")
+      for (m, _) in pins do
+        unless imports.any (·.module == m) do
+          problems := problems.push { module? := some name,
+            reason := s!"its keep names {m}, which is not among its effective imports" }
+      index := index.insert name nodes.size
+      nodes := nodes.push { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins }
+    | "toolchain" =>
+      index := index.insert name nodes.size
+      nodes := nodes.push { name, toolchain := true, isModule := false, analyze := false, imports := #[],
+        entry? := some k }
+    | k => throw <| IO.userError s!"{name}: unknown kind `{k}` in the manifest"
+  let lib? ← toolchainLibDir?
+  let headerOf (m : Name) : IO (Except String (Bool × Array Imp)) := do
+    let some lib := lib? | return .error "this Lake has no toolchain sysroot to read it from"
+    match ← toolchainHeader? lib m with
+    | some h => return .ok h
+    | none => return .error s!"the toolchain at {lib} has no .olean of it"
+  let mut next := 0
+  let mut headed : Std.HashSet Nat := {}
+  while next < nodes.size do
+    let i := next
+    next := next + 1
+    if nodes[i]!.toolchain && !headed.contains i then
+      headed := headed.insert i
+      match ← headerOf nodes[i]!.name with
+      | .ok (isModule, imports) => nodes := nodes.modify i fun nd => { nd with isModule, imports }
+      | .error e =>
+        problems := problems.push { module? := some nodes[i]!.name, reason := s!"it is a toolchain module, and {e}" }
+        continue
+    for imp in nodes[i]!.imports do
+      unless index.contains imp.module do
+        match ← headerOf imp.module with
+        | .ok (isModule, imports) =>
+          headed := headed.insert nodes.size
+          index := index.insert imp.module nodes.size
+          nodes := nodes.push { name := imp.module, toolchain := true, isModule, analyze := false, imports,
+            entry? := none }
+        | .error e =>
+          problems := problems.push { module? := some nodes[i]!.name,
+            reason := s!"it imports {imp.module}, which is not in the manifest, and {e}" }
+  unless problems.isEmpty do return { problems }
+  let n := nodes.size
+  -- Each node's imports, as node indices, each once, in header order
+  let deps0 : Array (Array Nat) := nodes.map fun nd => Id.run do
+    let mut out := #[]
+    for imp in nd.imports do
+      let d := index[imp.module]!
+      unless out.contains d do out := out.push d
+    return out
+  -- Topological order, imports first; an import cycle is bad evidence
+  let mut state := Array.replicate n 0
+  let mut order : Array Nat := #[]
+  for s in [0:n] do
+    if state[s]! != 0 then continue
+    state := state.set! s 1
+    let mut stack : Array (Nat × Nat) := #[(s, 0)]
+    while !stack.isEmpty do
+      let (v, k) := stack.back!
+      if k < deps0[v]!.size then
+        stack := stack.pop.push (v, k + 1)
+        let w := deps0[v]![k]!
+        if state[w]! == 0 then
+          state := state.set! w 1
+          stack := stack.push (w, 0)
+        else if state[w]! == 1 then
+          return { problems := #[{ module? := some nodes[v]!.name,
+            reason := s!"its import of {nodes[w]!.name} closes an import cycle" }] }
+      else
+        stack := stack.pop
+        state := state.set! v 2
+        order := order.push v
+  let mut pos := Array.replicate n 0
+  for o in order, k in [0:n] do pos := pos.set! o k
+  let nodes := order.map (nodes[·]!)
+  let deps := order.map fun o => deps0[o]!.map (pos[·]!)
+  let index : Std.HashMap Name Nat := nodes.foldl (init := {}) fun m nd => m.insert nd.name m.size
+  -- The strict closure of each node: what its imports reach
+  let mut clo : Array Bits := #[]
+  for i in [0:n] do
+    let mut c := Bits.zeros n
+    for d in deps[i]! do c := (c.union clo[d]!).set d
+    clo := clo.push c
+  let isLegacy (i : Nat) := !nodes[i]!.toolchain && !nodes[i]!.isModule
+  let analyzed (i : Nat) := nodes[i]!.analyze && isLegacy i
+  let mut tcBits := Bits.zeros n
+  let mut analyzedBits := Bits.zeros n
+  for i in [0:n] do
+    if nodes[i]!.toolchain then tcBits := tcBits.set i
+    if analyzed i then analyzedBits := analyzedBits.set i
+  -- A node whose reach can change: an analyzed module, or one whose closure holds one
+  let mutable : Array Bool := (Array.range n).map fun i => analyzed i || clo[i]!.meets analyzedBits
+  -- The read sets
+  let mut readSets : Array (Option ReadSet) := Array.replicate n none
+  for (path, j) in sets do
+    let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
+    for e in (j.getObjValD "errors").getArr?.toOption.getD #[] do
+      problems := problems.push { module? := (e.getObjValD "module" |> nameOfJson).toOption,
+        reason := s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}" }
+    for r in rows do
+      let (name, rs) ← IO.ofExcept <| ReadSet.ofJson r
+      let some i := index[name]? | continue
+      if nodes[i]!.toolchain then continue
+      if readSets[i]!.isSome then
+        problems := problems.push { module? := some name, reason := "two read sets name it" }
+      readSets := readSets.set! i (some rs)
+  -- Rows of analyzed module-system files: unsupported
+  let mut unsupported : Array Problem := #[]
+  for i in [0:n] do
+    let nd := nodes[i]!
+    if nd.analyze && nd.isModule && !nd.toolchain then
+      unsupported := unsupported.push { module? := some nd.name,
+        reason := "it is a module-system file: lake usage-imports proposes edits for legacy files only" }
+    if nd.toolchain then continue
+    match readSets[i]! with
+    | none => problems := problems.push { module? := some nd.name, reason := "no read set" }
+    | some rs =>
+      if !isLegacy i then continue
+      let names := nd.imports.map (·.module)
+      for m in rs.imports do
+        unless names.contains m do
+          problems := problems.push { module? := some nd.name,
+            reason := s!"its record's direct import {m} is not among the manifest's imports of it" }
+      -- The modules with digests in its closure, as its compile saw them (`digested`)
+      let ds := (clo[i]!.toArrayDesc.filter (!nodes[·]!.toolchain)).map (nodes[·]!.name) |>.qsort Name.quickLt
+      unless ds.size == rs.closureCount && (namesDigest ds).hex == rs.closureDigest do
+        problems := problems.push { module? := some nd.name,
+          reason := s!"its record's closure ({rs.closureCount} modules with digests) is not the manifest's \
+            ({ds.size}): the record was made against another header graph" }
+      for m in rs.reads do
+        unless (index[m]?.map clo[i]!.get).getD false do
+          problems := problems.push { module? := some nd.name, reason := s!"it reads {m}, which is not in its closure" }
+      if mutable[i]! && !rs.complete then
+        problems := problems.push { module? := some nd.name,
+          reason := s!"its usage record is incomplete: {rs.incomplete}" }
+  unless problems.isEmpty do return { problems := problems ++ unsupported }
+  -- The providers of each key
+  let mut provStates : Std.HashMap Name Bits := {}
+  let mut provScopes : Std.HashMap (Name × Name) Bits := {}
+  let mut provClasses : Std.HashMap Name Bits := {}
+  for i in [0:n] do
+    let some rs := readSets[i]! | continue
+    for k in rs.provStates do provStates := provStates.insert k (((provStates[k]?).getD (Bits.zeros n)).set i)
+    for k in rs.provScopes do provScopes := provScopes.insert k (((provScopes[k]?).getD (Bits.zeros n)).set i)
+    for k in rs.provClasses do provClasses := provClasses.insert k (((provClasses[k]?).getD (Bits.zeros n)).set i)
+  -- What each mutable legacy module read (`rec`), and what must stay in its reach (`need`)
+  let mut recs : Array (Option Bits) := Array.replicate n none
+  let mut needs : Array (Option Bits) := Array.replicate n none
+  for i in [0:n] do
+    unless mutable[i]! && isLegacy i do continue
+    let some rs := readSets[i]! | continue
+    let c := clo[i]!
+    let mut r := if rs.readAll then c else Bits.zeros n
+    for m in rs.reads do r := r.set index[m]!
+    for k in rs.states do if let some p := provStates[k]? then r := r.unionInter p c
+    for k in rs.scopes do if let some p := provScopes[k]? then r := r.unionInter p c
+    for k in rs.classes do if let some p := provClasses[k]? then r := r.unionInter p c
+    recs := recs.set! i (some r)
+    needs := needs.set! i (some (r.unionInter tcBits c))
+  -- One pass, importers first
+  let reachOf (xs : Array Nat) : Bits := xs.foldl (init := Bits.zeros n) fun b x => (b.union clo[x]!).set x
+  let antichain (req seed : Bits) : Array Nat := Id.run do
+    let mut covered := seed
+    let mut out := #[]
+    for r in req.toArrayDesc do
+      if covered.get r then continue
+      out := out.push r
+      covered := (covered.union clo[r]!).set r
+    return out
+  let initIdx? := index[`Init]?
+  let mut props : Array (Option Bits) := Array.replicate n none
+  let mut origins : Array (Std.HashMap Nat Nat) := Array.replicate n {}
+  let mut finals : Array (Array Nat) := deps
+  let mut rows : Std.HashMap Nat ReportRow := {}
+  let mut internal : Array Problem := #[]
+  let mut i := n
+  while i > 0 do
+    i := i - 1
+    let some need := needs[i]! | continue
+    let req := match props[i]! with
+      | some p => need.union p
+      | none => need
+    let imps := deps[i]!
+    let mut final := imps
+    if analyzed i then
+      let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
+      let mut fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x
+      let mut target := antichain req (reachOf fixed)
+      if let some init := initIdx? then
+        if target.contains init && !imps.contains init then
+          fixed := fixed ++ imps.filter fun x => clo[x]!.get init
+          target := antichain req (reachOf fixed)
+      let remove := imps.filter fun x => !fixed.contains x && !target.contains x
+      let kept := imps.filter fun x => fixed.contains x || target.contains x
+      let lost := match judge with
+        | .joint => req.diff (reachOf kept)
+        | .alone => remove.foldl (init := Bits.zeros n) fun b x =>
+            b.union (req.diff (reachOf (imps.filter (· != x))))
+      let add := antichain lost (Bits.zeros n)
+      final := kept ++ add
+      let recI := recs[i]!.getD (Bits.zeros n)
+      let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
+        let nm := nodes[a]!.name
+        if recI.get a then (nm, nm, "read", none)
+        else if (props[i]!.map (·.get a)).getD false then
+          (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
+        else (nm, nm, "unrecorded", none)
+      let addRows := (add.map fun a => (nodes[a]!.name,
+          (remove.filter fun x => clo[x]!.get a).map (nodes[·]!.name))).qsort fun x y => nameLt x.1 y.1
+      rows := rows.insert i {
+        name := nodes[i]!.name
+        status := if remove.isEmpty && add.isEmpty then "clean" else "findings"
+        remove := remove.map (nodes[·]!.name)
+        add := addRows
+        keep
+        pinned := nodes[i]!.pins }
+    finals := finals.set! i final
+    -- Each member of `req` that is not an import is reached through one; a mutable carrier must keep it
+    let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
+    let recI := recs[i]!.getD (Bits.zeros n)
+    for r in req.toArrayDesc do
+      if final.contains r then continue
+      match carriers.find? (clo[·]!.get r) with
+      | none =>
+        internal := internal.push { module? := some nodes[i]!.name,
+          reason := s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs" }
+      | some a =>
+        if mutable[a]! then
+          props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
+          unless nodes[r]!.toolchain || origins[a]!.contains r do
+            let o := if recI.get r then i else (origins[i]![r]?).getD i
+            origins := origins.modify a (·.insert r o)
+  -- Every need again, in the final graph
+  let mut fclo : Array Bits := #[]
+  for j in [0:n] do
+    if mutable[j]! then
+      let mut c := Bits.zeros n
+      for d in finals[j]! do c := (c.union fclo[d]!).set d
+      fclo := fclo.push c
+    else
+      fclo := fclo.push clo[j]!
+  for j in [0:n] do
+    let some need := needs[j]! | continue
+    let lost := need.diff fclo[j]!
+    if let some r := lost.toArrayDesc[0]? then
+      internal := internal.push { module? := some nodes[j]!.name,
+        reason := s!"internal: the proposed imports lose {nodes[r]!.name}, which it needs" }
+  unless internal.isEmpty do return { problems := internal ++ unsupported }
+  -- The rows, in manifest order
+  let analyzedEntries := (Array.range n).filter (fun j => nodes[j]!.analyze && !nodes[j]!.toolchain)
+    |>.qsort fun a b => nodes[a]!.entry?.getD 0 < nodes[b]!.entry?.getD 0
+  let out : Array ReportRow := analyzedEntries.map fun j =>
+    if nodes[j]!.isModule then { name := nodes[j]!.name, status := "unsupported" }
+    else rows[j]?.getD { name := nodes[j]!.name, status := "clean" }
+  return { rows := out, problems := unsupported }
+
+/-- `lake usage-imports analyze`: exit 0 clean, 1 findings (0 with `reportOnly`), 2 invalid. -/
+def runAnalyze (manifest : FilePath) (readsets : Array FilePath) (out? : Option FilePath) (reportOnly : Bool)
+    (judge := Judge.joint) : IO UInt32 := do
+  let mj ← readJsonFile "manifest" manifest
+  let sets ← readsets.mapM fun p => do return (p, ← readJsonFile "read-sets file" p)
+  let a ← analyze mj manifest sets judge
+  let status :=
+    if !a.problems.isEmpty then "invalid"
+    else if a.rows.any (·.status == "findings") then "findings"
+    else "clean"
+  let analyzedCount := mj.getObjValD "modules" |>.getArr?.toOption.getD #[] |>.filter (fun e =>
+    (e.getObjValD "analyze").getBool?.toOption.getD false && (e.getObjValD "kind").getStr?.toOption == some "module")
+    |>.size
+  emit out? <| (Json.mkObj [
+    ("version", toJson 1), ("status", .str status), ("analyzed", toJson analyzedCount),
+    ("modules", .arr (a.rows.map (·.toJson))),
+    ("errors", .arr (a.problems.map (·.toJson)))]).pretty ++ "\n"
+  for p in a.problems do
+    IO.eprintln s!"usage-imports analyze: {p.module?.getD .anonymous}: {p.reason}"
+  return match status with
+    | "invalid" => 2
+    | "findings" => if reportOnly then 0 else 1
+    | _ => 0
+
+/-- The options of a subcommand. -/
+structure Args where
+  manifest? : Option FilePath := none
+  out? : Option FilePath := none
+  readsets : Array FilePath := #[]
+  reportOnly : Bool := false
+
+def parseArgs (analyzing : Bool) : List String → Args → Except String Args
+  | [], a => .ok a
+  | "--manifest" :: p :: rest, a => parseArgs analyzing rest { a with manifest? := some ⟨p⟩ }
+  | "--out" :: p :: rest, a => parseArgs analyzing rest { a with out? := some ⟨p⟩ }
+  | "--readsets" :: p :: rest, a =>
+    if analyzing then parseArgs analyzing rest { a with readsets := a.readsets.push ⟨p⟩ }
+    else .error "`--readsets` is an option of `analyze`"
+  | "--report-only" :: rest, a =>
+    if analyzing then parseArgs analyzing rest { a with reportOnly := true }
+    else .error "`--report-only` is an option of `analyze`"
+  | arg :: _, _ => .error s!"unexpected argument `{arg}`"
+
+/-- Runs `lake usage-imports <args>` and returns its exit code. Any error of the command itself (an argument, an
+unreadable or malformed file) is exit 2, never 1, which means findings. -/
+public def run (args : List String) : IO UInt32 := do
+  try
+    match args with
+    | "project" :: rest =>
+      let a ← IO.ofExcept <| parseArgs false rest {}
+      let some manifest := a.manifest? | throw <| IO.userError "`project` needs `--manifest <chunk.json>`"
+      runProject manifest a.out?
+    | "analyze" :: rest =>
+      let a ← IO.ofExcept <| parseArgs true rest {}
+      let some manifest := a.manifest? | throw <| IO.userError "`analyze` needs `--manifest <manifest.json>`"
+      runAnalyze manifest a.readsets a.out? a.reportOnly
+    | cmd :: _ => throw <| IO.userError s!"unknown subcommand `{cmd}`; expected `project` or `analyze`"
+    | [] => throw <| IO.userError "expected `project` or `analyze`"
+  catch e =>
+    IO.eprintln s!"error: lake usage-imports: {e}"
+    return 2
+
+end Lake.UsageImports

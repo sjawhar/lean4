@@ -36,6 +36,7 @@ import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
+import Lake.CLI.UsageImports
 import Init.Data.String.Modify
 
 -- # CLI
@@ -1311,6 +1312,13 @@ protected def shake : CliM PUnit := do
   if exitCode != 0 then
     exit exitCode
 
+/-- The `lake usage-imports` command: propose import edits from usage-cutoff records (`INTERFACE.md`). It parses its
+own arguments, so that every error of the command exits 2, never 1, which means findings. -/
+protected def usageImports : CliM PUnit := do
+  let rc ← UsageImports.run (← takeArgs)
+  if rc != 0 then
+    exit rc
+
 /-- The `lake comparator` command: judge a solution against a challenge. -/
 protected def comparator : CliM PUnit := do
   processOptions lakeOption
@@ -1522,6 +1530,7 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "check-lint"          => lake.checkLint
 | "clean"               => lake.clean
 | "shake"               => lake.shake
+| "usage-imports"       => lake.usageImports
 | "comparator"          => lake.comparator
 | "check"               => lake.check
 | "script"              => lake.script

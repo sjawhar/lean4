@@ -31,6 +31,7 @@ COMMANDS:
   check-lint            check if there is a properly configured lint driver
   clean                 remove build outputs
   shake                 minimize imports in source files
+  usage-imports         propose import edits from usage-cutoff records
   comparator            judge a solution against a challenge
   check                 check this project against external checker(s)
   env <cmd> <args>...   execute a command in Lake's environment
@@ -494,6 +495,27 @@ ANNOTATIONS:
 
   * `import X -- shake: keep`
     Preserves this specific import"
+
+def helpUsageImports :=
+"Propose import edits from usage-cutoff records
+
+USAGE:
+  lake usage-imports project --manifest <chunk.json> [--out <readsets.json>]
+  lake usage-imports analyze --manifest <manifest.json> --readsets <file>...
+                             [--out <report.json>] [--report-only]
+
+`project` turns the `.usage` and `.resolved` records of one chunk of modules,
+each bound to the digests its compile's DIGESTS gives, into a read-sets file.
+`analyze` decides over all read sets and the header graph which imports each
+analyzed legacy module can drop, and which imports replace them. It reads no
+`.olean` but the toolchain's, and runs no build. INTERFACE.md at the root of
+the Lean repository gives the files and the rule.
+
+EXIT CODES:
+  0  project: every module projected; analyze: every analyzed module is clean
+     (with --report-only, also when there are findings)
+  1  analyze: findings, some module has a removal or an addition
+  2  missing, invalid, stale or incomplete evidence, or a bad argument"
 
 def helpComparator :=
 "Judge a solution against a challenge
@@ -1261,6 +1283,7 @@ public def help : (cmd : String) → String
 | "check-lint"          => helpCheckLint
 | "clean"               => helpClean
 | "shake"               => helpShake
+| "usage-imports"       => helpUsageImports
 | "comparator"          => helpComparator
 | "check"               => helpCheck
 | "script"              => helpScriptCli
