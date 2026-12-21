@@ -167,7 +167,8 @@ key_set() {
 # cause `uncomputed`. `importer.sealedReads` and `importer.sealedReadsComplete` are the readers past the seal that the
 # importer's decision binds (`UsageImport`, LINUX-2693): a key without either is no key.
 fields=$(echo version local usage olean modsys pins flat closure extra log importer \
-  importer.closure importer.extDecls importer.extInsts importer.extMods importer.extScopes importer.headerDigest \
+  importer.closure importer.extDecls importer.extInsts importer.extMods importer.extScopes importer.extTrees \
+  importer.headerDigest \
   importer.importedClosures importer.imports importer.indirect importer.moduleDigest importer.own \
   importer.ownTheorems importer.provides importer.providesDigest importer.sealedReads importer.sealedReadsComplete \
   importer.specKeys importer.table)
