@@ -94,8 +94,9 @@ should be linked and loaded separately.
 -/
 @[export lean_load_plugin]
 def loadPlugin (path : System.FilePath) (initFn? : Option String := none) : IO Unit := do
-  -- We never want to look up plugins using the system library search
-  let path ← IO.FS.realPath path
+  -- We never want to look up plugins using the system library search: an absolute path avoids it. Not the real path,
+  -- whose lookup a compile's read record (`Lean.ReadRecord`) would see; the load itself is recorded as a `dlopen`.
+  let path ← if path.isAbsolute then pure path else pure ((← IO.currentDir) / path)
   let name ← initFn?.getDM do
     let some name := path.fileStem
     | throw <| IO.userError s!"error, plugin has invalid file name '{path}'"

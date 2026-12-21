@@ -762,6 +762,24 @@ def noIRSigError :=
 def noCError :=
   "No `.c` generated. This may be a bug in Lean or Lake."
 
+/-- The name by which `Module.buildLean` knows a file it hands a compile: absolute (against Lake's working directory
+`cwd`) and normalized. -/
+def handedName (cwd p : FilePath) : String := (normalizePath (cwd / p)).getD (cwd / p).toString
+
+/--
+Records in the build's `BuildContext.importIds` the identity of each of `arts` (`Artifact.id?`), which become import
+artifacts: a file that two artifacts of the build give different identities, or that one gives none, gets none.
+-/
+def recordImportIds (arts : Array Artifact) : JobM Unit := do
+  let cwd ← IO.currentDir
+  let ctx ← getBuildContext
+  let record (m : Std.HashMap String (Option (UInt64 × UInt64))) (a : Artifact) :=
+    let k := handedName cwd a.path
+    match m.get? k with
+    | none => m.insert k a.id?
+    | some prev => if prev == a.id? then m else m.insert k none
+  (ctx.importIds.atomically (modify fun m => arts.foldl record m) : BaseIO Unit)
+
 /-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
 def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
     ModuleExportInfo where
@@ -775,6 +793,7 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
   (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
     let input ← (← mod.input.fetch).await
     let importInfo ← (← mod.importInfo.fetch).await
+    recordImportIds #[arts.olean]
     return mkExportInfo mod.name input.trace arts.olean importInfo
 
 /-- The `ModuleFacetConfig` for the builtin `exportInfoFacet`. -/
@@ -853,6 +872,8 @@ def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportIn
   irJob.bindM (sync := true) fun arts =>
   expInfoJob.mapM (sync := true) fun info => do
     let importInfo ← (← mod.importInfo.fetch).await
+    recordImportIds <| #[arts.olean] ++ arts.oleanServer?.toArray ++ arts.oleanPrivate?.toArray ++
+      arts.irSig?.toArray ++ arts.ir?.toArray
     match mkMetaExportInfo mod.name info arts importInfo with
     | .ok info => return info
     | .error e => error e
@@ -915,6 +936,51 @@ def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJ
     dynlibs := ("module dynlibs", ← mod.dynlibs.mapM (·.fetchIn mod.pkg))
     plugins := ("module plugins", ← mod.plugins.mapM (·.fetchIn mod.pkg))
   }
+
+/-- The `input_dir`s among the library's `needs`, by their declarations: a compile's listing of one is keyed by the
+names it held (`ModulePreSetup.neededListings`). -/
+def LeanLib.neededInputDirs (self : LeanLib) : FetchM (Array FilePath) := do
+  let ws ← getWorkspace
+  let mut out := #[]
+  for key in self.config.needs do
+    let target? := match key with
+      | .packageTarget p t | .facet (.packageTarget p t) _ => some (p, t)
+      | _ => none
+    let some (p, t) := target? | continue
+    let pkg := if p.isAnonymous then some self.pkg else ws.findPackageByName? p
+    let some pkg := pkg | continue
+    let some decl := pkg.findTargetDecl? t | continue
+    if let some cfg := decl.config? InputDir.configKind then out := out.push (pkg.dir / cfg.path)
+  return out
+
+/-- The sorted names of every entry of `dir`, or `none` if it does not exist, as a compile's read record lists them. -/
+def listingNames (dir : FilePath) : IO (Option (Array String)) := do
+  match ← dir.readDir.toBaseIO with
+  | .ok entries => return some ((entries.map (·.fileName)).qsort (· < ·))
+  | .error _ => return none
+
+/--
+The files among the library's `needs` that compile-time code may read, each as its path and whether Lake hashes it as
+text: each `input_file`, and each file of each `input_dir` that its filter takes (listed as the target lists them), by
+their declarations (not by a trace's caption, which names no typed path). Any other target is not among them.
+-/
+def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)) := do
+  let ws ← getWorkspace
+  let mut out := #[]
+  for key in self.config.needs do
+    let target? := match key with
+      | .packageTarget p t | .facet (.packageTarget p t) _ => some (p, t)
+      | _ => none
+    let some (p, t) := target? | continue
+    let pkg := if p.isAnonymous then some self.pkg else ws.findPackageByName? p
+    let some pkg := pkg | continue
+    let some decl := pkg.findTargetDecl? t | continue
+    if let some cfg := decl.config? InputFile.configKind then
+      out := out.push (pkg.dir / cfg.path, cfg.text)
+    else if let some cfg := decl.config? InputDir.configKind then
+      let files ← (← inputDir (pkg.dir / cfg.path) cfg.text cfg.filter.matches).await
+      out := out ++ files.map (·, cfg.text)
+  return out
 
 /--
 Recursively build a module's dependencies, including:
@@ -988,20 +1054,35 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- swaps it). These are all the compile is given (`Module.buildLean`): its arguments, weak ones included (a weak
     -- option is read through `getOptions` like any other), the path of its source as it is handed to `lean`
     -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
-    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; and the files its last compile read besides them
-    -- (`Lake.ModuleReads`), each with its fingerprint now.
-    -- A module never built in this tree (no trace) and with no record has the record of a compile that read nothing
-    -- more, the key under which a cache entry of such a compile is found; a built one with no record is unknown
+    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; the raw bytes of each file of the library's `needs` that
+    -- Lake hashes as text (whose trace leaves line endings out), so that a compile that reads one as bytes is keyed
+    -- (`Lake.ModuleReads`); and whether its last compile observed only what its key determines.
+    -- A module never built in this tree (no trace) and with no record has the record of a compile that observed only
+    -- that, the key under which a cache entry of such a compile is found; a built one with no record is unknown
     let fresh := !(← mod.traceFile.pathExists) && !(← mod.readsFile.pathExists)
-    let reads ← (← ModuleReads.load mod.readsFile fresh).refresh mod.pkg.dir
+    let reads ← ModuleReads.load mod.readsFile fresh
     let readsTrace? ← reads.trace?
+    let neededRaw ← (← mod.lib.neededInputFiles).filterMapM fun (p, text) => do
+      if text then
+        let t : BuildTrace ← computeTrace p
+        return some (t.withCaption s!"raw: {p}")
+      else return none
+    -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
+    let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
+    let listingTraces := neededListings.map fun (d, names?) =>
+      let rel := mkRelPathString (relPathFrom mod.pkg.dir d)
+      let names := match names? with
+        | some ns => "\n".intercalate ns.toList
+        | none => "<absent>"
+      pureTrace s!"{rel}\n{names}" s!"listing: {rel}"
     let baseInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
       pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
-      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"]
+      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
+      listingTraces
     let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
     addTrace depTrace
     baseInputs.forM addTrace
@@ -1017,7 +1098,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       isModule := input.header.isModule
       directImports := input.imports
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace, neededListings
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
@@ -1109,6 +1190,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.usageFile
     removeOutputFile mod.resolvedFile
     removeOutputFile mod.usekeyFile
+    removeFileIfExists mod.usebindFile
     removeOutputFile mod.readsFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
@@ -1577,11 +1659,12 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
 
 def Module.computeArtifacts
   (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
+  (oleanId? : Option (UInt64 × UInt64) := none)
 : FetchM ModuleOutputArtifacts :=
   return {
     isModule
     olean := ← match oleanHash? with
-      | some hash => computeArtifactOfHash mod.oleanFile hash "olean"
+      | some hash => computeArtifactOfHash mod.oleanFile hash "olean" oleanId?
       | none => compute mod.oleanFile "olean"
     oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
     oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
@@ -1973,12 +2056,12 @@ Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the a
 goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
 -/
 def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
-  let cwd ← IO.currentDir
-  let names : Std.HashMap String FilePath :=
-    handed.names.foldl (init := {}) fun m (n, p) => m.insert n (FilePath.mk (normalizePath (cwd / p)))
-  let imports : Std.HashSet String := handed.imports.foldl (init := {}) (·.insert ·)
-  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile names imports (← usageCutoffEnabled)
-    (normalizePath (cwd / mod.pkg.dir))
+  let notRaw : Std.HashSet String := (handed.outputs ++ handed.sources ++ handed.imports).foldl (·.insert ·) {}
+  -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
+  -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
+  let inputs := handed.names.filterMap fun (n, _) => if notRaw.contains n then none else some n
+  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile inputs handed.imports handed.outputs handed.sysroot
+    handed.cutoff
   removeFileIfExists mod.serviceReadsFile
   return reads
 
@@ -2564,7 +2647,8 @@ def Module.buildLean
   mod.noteDecisionProgress ({· with compiling := true})
   -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
   let lock ← IO.mkRef (none : Option IO.FS.Handle)
-  -- The trace and local hash that a compile whose read record extends its key saves (`buildAction`'s `finalize`)
+  -- The trace and local hash that the compile saves (`buildAction`'s `finalize`): the build's own, or for a compile
+  -- with no key, one no build matches
   let final ← IO.mkRef (depTrace, some presetup.localTrace.hash)
   try
     buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash)
@@ -2573,7 +2657,13 @@ def Module.buildLean
     let logPos ← getLogPos
     let usage ← usageCutoffEnabled
     let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
-    IO.FS.createDirAll stage
+    -- New and empty for this compile: `createDir` fails on a name that exists, so that nothing in the stage existed
+    -- before the compile but what Lake puts there, and the stage is scratch for the compile
+    -- (`ModuleReads.ofLeanRecord`)
+    IO.FS.createDirAll mod.pkg.stageDir
+    IO.FS.createDir stage
+    let stageMeta ← stage.metadata
+    let stageId := (toString stageMeta.device, toString stageMeta.inode)
     -- Held until the compile ends: a later build removes a stage whose lock it can take (`Module.removeStaleStages`)
     let stageLock ← IO.FS.Handle.mk (stage / stageLockName) .append
     discard <| stageLock.tryLock
@@ -2599,56 +2689,84 @@ def Module.buildLean
       -- A compile that fails leaves no outputs, as before: the old ones describe sources that changed
       mod.clearOutputArtifacts
       let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
-      withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
-        (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
-        (leanEnv := (← getLakeEnv).leanEnv)
-      mod.checkSourceUnchanged presetup
-      -- The files the compile read besides the inputs it was handed (`Lake.ModuleReads`), and whether each is in the
-      -- state it was in when the compile first read it. Its key covered the record of the module's last compile, with
-      -- the files' fingerprints when the build began (`presetup.reads`). A compile that read those same files,
-      -- unchanged, has outputs that its key describes. A compile that read other files, none changed since it read
-      -- them, has outputs that its own record describes: its record extends the key (the trace, the job's trace and
-      -- the usage key cover it), and the next build replays it if the files stay. Neither gets a cache entry under the
-      -- key the build began with (`cacheOutputs` checks the record), and any other compile's outputs are published for
-      -- this build only: the next build compiles the module again.
+      -- What the compile is handed whose observations its key determines (`Lake.ModuleReads`): the files whose raw
+      -- bytes the key hashes (the setup, dynlibs, plugins, the `input_file`s the library `needs`), each hashed now to
+      -- compare after the compile; the artifacts of the imports Lake builds; the toolchain's directories; the stage
       let cwd ← IO.currentDir
-      let abs (p : FilePath) : String := normalizePath (cwd / p)
-      let mut handed : Std.HashSet String := {}
-      for p in #[abs presetup.srcFile, abs mod.setupFile] ++
-          setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
-        handed := handed.insert p
-      -- The artifacts of the imports Lake builds: the header's load of them is keyed as Lake keys those modules, and a
-      -- compile-time read of them only with the usage cutoff off, which keys their bytes; with it on, the usage record
-      -- stands for an import's `.olean` and does not see a read of its bytes through the file layer (e.g.,
-      -- `readModuleData` or `IO.FS.readBinFile`), so such a read stays in the record. Any other import artifact the
-      -- header resolves (e.g., a prebuilt `.olean` on the search path) stays in it too (`ModuleReads.ofLeanRecord`).
-      let mut imports : Std.HashSet String := {}
+      let abs := handedName cwd
+      let needed ← mod.lib.neededInputFiles
+      let rawFiles := #[abs mod.setupFile] ++ setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) ++
+        needed.map (abs ·.1)
+      let rawBefore ← rawFiles.mapM fun (p : String) =>
+        return (p, (← computeBinFileHash (FilePath.mk p) |>.toBaseIO).toOption)
+      let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
+      -- Each with the identity of the file whose hash the key holds
+      let importIds ← ((← getBuildContext).importIds.atomically get :
+        BaseIO (Std.HashMap String (Option (UInt64 × UInt64))))
+      let mut imports : Std.HashMap String (Option (String × String)) := {}
       for (_, a) in setup.importArts do
         for part in a.toArrays do
-          for p in part do imports := imports.insert (abs p)
-      let tmpDir := ((← getLakeEnv).leanEnv.find? (·.1 == "TMPDIR")).map (·.2) |>.getD "/tmp"
-      let (reads, unchanged) ← ModuleReads.ofLeanRecord leanReads handed imports usage #[abs stage, abs tmpDir]
-        #[abs (← getLeanSysroot)] (abs mod.pkg.dir)
-      let same := reads == presetup.reads
-      let extended := !same && reads.known && unchanged
-      let keyed := (same && unchanged) || extended
-      -- A compile that read a file that changed while it ran saves a trace no build matches, so the next one compiles
+          for p in part do
+            let id? := (importIds.get? (abs p)).join.map fun (d, i) => (toString d, toString i)
+            imports := imports.insert (abs p) id?
+      let sysroot := abs (← getLeanSysroot)
+      let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]
+      -- The real directories of the toolchain Lake runs: its `lean`'s sysroot and library directory
+      let real (p : FilePath) : JobM (Option String) := do
+        return (← (IO.FS.realPath p).toBaseIO).toOption.bind normalizePath
+      let leanSysroot? := (← real (← getLean)).bind fun l =>
+        (FilePath.mk l).parent.bind (·.parent) |>.map (·.toString)
+      let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
+      let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
+      let inputs : ReadInputs := {
+        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := some (abs stage), stageId := some stageId,
+        cutoff := usage, ranFrom, listings}
+      -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
+      -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
+      -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
+      -- `LEAN_TEST_HOLD_AFTER`, which holds the compile after it observes a path (`lean_io_record_observe`)
+      let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
+      let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (fun v => #[("LEAN_TEST_HOLD_AFTER", v)]) |>.getD #[]
+      withJobBuildSlot do
+        if let some dir := holdDir? then
+          if ← (dir / s!"{mod.name}.hold").pathExists then
+            IO.FS.writeFile (dir / s!"{mod.name}.started") ""
+            repeat
+              if ← (dir / s!"{mod.name}.go").pathExists then break
+              IO.sleep 20
+        compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
+          (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
+          (leanEnv := (← getLakeEnv).leanEnv ++ holdAfter)
+      mod.checkSourceUnchanged presetup
+      -- A compile whose observations its key does not all determine (`ModuleReads.ofLeanRecord`), or one that reached
+      -- a keyed file other than the one its key holds, or a keyed file whose bytes changed while it ran, gets no key:
+      -- a trace no build matches, no usage key, and no cache entry (`cacheOutputs` checks the record)
+      let verdict ← ModuleReads.ofLeanRecord leanReads inputs
+      let changed? ← match verdict.changed? with
+        | some p => pure (some p)
+        | none => verdict.check hashBefore
+      let reads := verdict.reads
+      let keyed := reads.known && changed?.isNone
+      let mut nonce? : Option BuildTrace := none
       unless keyed do
         if let some nonce ← ModuleReads.unknown.trace? then
+          nonce? := some nonce
           final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
-      -- The key the outputs carry: the build's own, or the one the compile's record extends
-      let presetup ← if extended then do
-          let (trace, localTrace) := presetup.tracesWith (← reads.trace?)
-          final.set (trace, some localTrace.hash)
-          setTrace trace
-          logVerbose s!"{mod.name}: its compile read files outside its key; its record of them now keys it"
-          pure {presetup with trace, localTrace, reads}
+      -- A keyed compile is saved, trace and usage key, as the next build computes it from the record this compile
+      -- writes (a module whose last compile observed only what its key determines), whatever the record before it said
+      -- (e.g., none, lost with the outputs of a compile that failed): else the next build compiles the module once more
+      let presetup ← if keyed && !presetup.reads.known && depTrace.hash == presetup.trace.hash then do
+          let known := presetup.withReads {} none
+          final.set (known.trace, some known.localTrace.hash)
+          pure known
         else pure presetup
-      unless keyed do
-        let new := reads.files.filter (fun (p, f) => !presetup.reads.files.contains (p, f)) |>.map (·.1)
-        logVerbose s!"{mod.name}: its compile read files that changed while it ran \
-          ({", ".intercalate (new.extract 0 5).toList}{if new.size > 5 then ", …" else ""}); its outputs get no \
-          cache entry and the next build compiles it again"
+      if let some (p, op) := reads.first? then
+        logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets \
+          no key and compiles on every build; to key a file it reads, declare it in the library's `needs`"
+      else if let some p := changed? then
+        logVerbose s!"{mod.name}: its compile read '{p}', which is not the file its key holds (it changed while the \
+          module compiled, or is not the one Lake hashed), so its outputs get no cache entry and the next build \
+          compiles it again"
       reads.save (staged mod.readsFile)
       -- One read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the outputs record are
       -- the bytes the key binds
@@ -2667,12 +2785,21 @@ def Module.buildLean
       -- The compile's read record (`Lake.ModuleReads`), a known empty one included: an output like the others, cached
       -- and restored with them, which the next build's key covers
       outputs := outputs.push (mod.readsFile, "reads.json", ← computeFileHash (staged mod.readsFile))
-      if let some (modsysBefore, untrustedBefore) := before?.filter (fun _ => keyed) then
-        let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
+      -- A keyed compile writes its usage key; one with no key writes no `.usekey`, but the same record as the binding
+      -- of its `.usage` to its outputs for its importers (`Module.usebindFile`), so that they decide on its outputs and
+      -- a module with no key costs them nothing while its outputs stay the same. That record holds the local hash of
+      -- the compile's trace, which no other build computes
+      if let some (modsysBefore, untrustedBefore) := before? then
+        let keyPresetup := match nonce? with
+          | some n => {presetup with localTrace := presetup.localTrace.mix n}
+          | none => presetup
+        let key? ← mod.writeUsekey keyPresetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
           (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
           (inputHash? := some (← final.get).1.hash) (outputFile := staged)
-        packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
+        packUsageRecords (key?.filter fun _ => keyed) (staged mod.usageFile) (staged mod.resolvedFile)
+          (staged mod.usepackFile)
+        if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile (staged mod.usebindFile) bind
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
       lock.set (some (← mod.lockPublication))
@@ -2682,12 +2809,17 @@ def Module.buildLean
       mod.clearOutputHashes
       let mut arts : Array Artifact := #[]
       for (file, ext, hash) in outputs do
+        -- The staged file, whose bytes gave `hash` and which only this compile writes, keeps its identity in a rename
+        let stagedId? ← fileId? (staged file)
         publishFile (staged file) file
+        let id? := if (← fileId? file) == stagedId? then stagedId? else none
         writeFileHash file hash
         let mtime := (← getMTime file |>.toBaseIO).toOption.getD 0
-        arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
+        arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime, id?}
       if (← (staged mod.usepackFile).pathExists) then
         publishFile (staged mod.usepackFile) mod.usepackFile
+      if (← (staged mod.usebindFile).pathExists) then
+        publishFile (staged mod.usebindFile) mod.usebindFile
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
@@ -3187,8 +3319,10 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let matchesDigest (ext : String) (bytes : ByteArray) :=
     (record.outputs.get? ext).any fun o => bytes.size == o.digest.size && (sha256Bytes bytes).hex == o.digest.hash
   let (arts, oleanDigest?) ← withBuildSlot do
-    let olean ← IO.FS.readBinFile mod.oleanFile
+    -- The identity of the `.olean` whose bytes give its hash, so that an importer's compile can be keyed by it
+    let (olean, oleanId?) ← withFileId mod.oleanFile (IO.FS.readBinFile mod.oleanFile)
     let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (some (Hash.ofByteArray olean))
+      (oleanId? := oleanId?)
     let oleanDigest? := if inputs?.isSome && matchesDigest "olean" olean then
       some (ModuleUsage.fileDigestOfBytes olean) else none
     return (arts, oleanDigest?)
@@ -3208,7 +3342,12 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted mod.usageFile log
       (oleanDigest? := some oleanDigest) (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash))
       (usageBytes? := some usageBytes)
-  packUsageRecords key? mod.usageFile mod.resolvedFile mod.usepackFile (records? := some (usageBytes, resolvedBytes))
+  -- A compile with no key writes no `.usekey`, but the binding for its importers (`Module.usebindFile`), as locally
+  let keyed := presetup.reads.known
+  removeFileIfExists mod.usebindFile
+  packUsageRecords (key?.filter fun _ => keyed) mod.usageFile mod.resolvedFile mod.usepackFile
+    (records? := some (usageBytes, resolvedBytes))
+  if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile mod.usebindFile bind
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
 mutual
@@ -3320,6 +3459,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.usageFile
     removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
+  removeFileIfExists mod.usebindFile
   -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
   let reads ← mod.serviceReads (← handed.get)
   reads.save mod.readsFile
@@ -3460,8 +3600,14 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       source.state.set .byPath
       return none
     return some source
-  let inputs := if inline?.isSome then importPaths ++ head.inputFiles else
-    srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles
+  -- The files of the library's `needs` under the package's directory that compile-time code may read
+  -- (`LeanLib.neededInputFiles`), at their paths relative to that directory, as the source is: a read of one by the
+  -- name a local compile uses (`lean` runs in the package's directory) finds it in the input root
+  let needed := (← mod.lib.neededInputFiles).filterMap fun (p, _) =>
+    let rel := remoteSrcPath mod p
+    if (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel)
+  let inputs := if inline?.isSome then importPaths ++ head.inputFiles ++ needed else
+    srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++ needed
   let digestInputs := importDigests ++ head.digestInputs
   -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
   let names := inputs.map (·.2)
@@ -3480,6 +3626,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
         digestInputs.map (fun (path, rel, _) => (rel, path)) ++ #[("setup.json", mod.setupFile)] ++
         (mod.remoteOutputFiles usage).toArray.map (fun (rel, _, path) => (rel, path))
       imports := importFiles.map (·.2)
+      sources := srcRels
+      outputs := outs
+      sysroot := head.sysroot
+      cutoff := usage
     }
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
@@ -3515,13 +3665,15 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
 end
 
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
-service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
-(`Module.retrace`). -/
+service's record of them, the module's line, the trace of the module's inputs after the request promoted them
+(`Module.retrace`), and the local hash of the module's inputs with the compile's read record (`ModulePreSetup.withReads`),
+which its trace and its usage key record. -/
 structure RemoteBuild where
   arts : ModuleOutputArtifacts
   record : RemoteExec.Record
   outcome : RemoteOutcome
   depTrace : BuildTrace
+  localHash : Hash
 
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
@@ -3610,7 +3762,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- the log that `buildAction` saves in the trace: every entry from the request on
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs?
     (do return (← getLog).takeFrom pos)
-  return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
+  return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace, localHash := presetup.localTrace.hash}
 
 /--
 Whether outputs go to the service, given the record of those that the caller would use and whether they come from an
@@ -3723,6 +3875,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let some b ← retryWhileUnavailable s line.outcome fun attempt =>
         buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome attempt usage source? setup?)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
+          (finalLocalHash := fun b => localHash?.map fun _ => b.localHash)
           (saveTrace := fun b => !b.arts.untraced)
       | do
         -- Do not let the abandoned service attempt mask a replay in the fallback.
@@ -3774,14 +3927,16 @@ inductive ModuleFetchState
 
 /--
 The artifacts of the module's outputs that `descrs` describes, each at its file in the module's
-build directory with the modification time that `mtime` gives for its position, and the
-descriptions and files in that order.
+build directory with the modification time and identity (`Artifact.id?`) that `mtime` and `id` give for its position,
+and the descriptions and files in that order.
 -/
-def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime) :
+def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime)
+    (id : Nat → Option (UInt64 × UInt64) := fun _ => none) :
     ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
   let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
     modifyGet fun files =>
-      ({descr, name := path.toString, path, mtime := mtime files.size}, files.push (descr, path))
+      ({descr, name := path.toString, path, mtime := mtime files.size, id? := id files.size},
+        files.push (descr, path))
   StateT.run (s := #[]) do return {
     isModule := descrs.isModule
     olean := ← art descrs.olean mod.oleanFile
@@ -3916,7 +4071,9 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       setStamp mod.outputsStampFile mod.name.toString now
   -- The trace is current (checked above), so this replays its log
   discard <| savedTrace.replayCachedIfUpToDate inputHash
-  let arts := (mod.outputArtifacts descrs fun i => files[i]?.map (·.2.2.modified) |>.getD default).1
+  -- Each file is the cache entry its trace names, which holds the bytes its name records: its identity is the hash's
+  let arts := (mod.outputArtifacts descrs (fun i => files[i]?.map (·.2.2.modified) |>.getD default)
+    (fun i => files[i]?.map fun (_, _, m) => (m.device, m.inode))).1
   if arts.ltar?.isNone then
     if let some ltar ← mod.verifiedLocalLtar? then
       return some {arts with ltar? := some ltar}
@@ -4351,7 +4508,9 @@ where
           -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
           -- Outputs of a compile whose read record is not the one the key covers (`Module.buildLean`) get no mapping,
           -- no queue line and no index entry: the key does not describe them
-          let keyed := (← ModuleReads.load mod.readsFile (fresh := false)) == presetup.reads
+          -- A compile with no key gets no cache entry; the marker of a service compile keys its entry stably
+          let saved ← ModuleReads.load mod.readsFile (fresh := false)
+          let keyed := saved.known || (saved.notRecorded && saved == presetup.reads)
           unless arts.cacheSkipped || !keyed do
             if (← compiledHere) then
               -- `lake cache push` packs the per-file outputs into the archive it uploads

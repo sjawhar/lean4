@@ -925,11 +925,18 @@ public def serviceReadsName : String := "reads.json"
 /--
 What a module's `run` request hands the action, for reading its compile's read record (`ModuleReads.ofServiceRecord`):
 each name in the input root that the request takes as an input, writes inline or declares as an output, with its local
-file, and the names of the imports' artifacts among them.
+file; the names of the imports' artifacts among them; the names of the module's source, which Lake's key holds without
+its line endings, so that a compile-time read of it is not keyed (as locally); the action's declared outputs; the
+toolchain directory the request names (the action's key holds that toolchain by its digest); and whether the usage
+cutoff is on.
 -/
 public structure ServiceHanded where
   names : Array (String × FilePath) := #[]
   imports : Array String := #[]
+  sources : Array String := #[]
+  outputs : Array String := #[]
+  sysroot : String := ""
+  cutoff : Bool := false
 
 /--
 The module's source in the action's input root: its path relative to its package's directory, the path a local compile

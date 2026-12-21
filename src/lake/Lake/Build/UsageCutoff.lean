@@ -1618,8 +1618,12 @@ version, or it has no view for that level. With the stamp of the sidecar the val
 def readImportSidecarsStamped? (arts : ImportArtifacts) (olean : FilePath) :
     JobM (Option (KeyBinding × UsageImport) × Option ModuleUsage.FileStamp) := do
   let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey")
-  let some key := key? | return (none, stamp?)
-  return (keyView arts olean key, stamp?)
+  if let some key := key? then return (keyView arts olean key, stamp?)
+  -- An importee whose compile had no key binds its `.usage` to its outputs for its importers in a record of its own
+  -- (`Module.usebindFile`), which its own keep never reads
+  let (bind?, bindStamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usebind")
+  let some bind := bind? | return (none, stamp?)
+  return (keyView arts olean bind, bindStamp?)
 
 @[inherit_doc readImportSidecarsStamped?]
 def readImportSidecars? (arts : ImportArtifacts) (olean : FilePath) : JobM (Option (KeyBinding × UsageImport)) :=

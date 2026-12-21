@@ -140,6 +140,14 @@ The path of the module's `.resolved` record (`Lake.UsagePack`): the file Lean wr
   self.leanLibPath "usepack"
 
 /--
+The binding of the module's `.usage` to its outputs for its importers that a compile with no key writes in place of a
+`.usekey`: the same record, whose local hash no build computes, which only importers read (`Lake.readImportSidecars?`),
+so that they decide on the module's outputs while the module itself is never kept.
+-/
+@[inline] public def usebindFile (self : Module) : FilePath :=
+  self.leanLibPath "usebind"
+
+/--
 The module's read record (`Lake.ModuleReads`): the files its last compile read outside the inputs Lake handed it, with
 their fingerprints. Every compile writes it, a known empty one included.
 -/

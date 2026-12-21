@@ -10,10 +10,11 @@ source ../common.sh
 ./clean.sh
 LAKEFILE="$PWD/lakefile.toml"
 mkdir -p work && cd work
-# The files that hold and release builds (case 6a's `waiter`): under /tmp, which no compile's read record holds, so that
-# they are not inputs of the modules that wait on them
+# The file that releases a held build (case 6a's `waiter`), and `release.waiting`, which a held compile writes: outside
+# the compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their keys
 GATES=$(mktemp -d /tmp/lake-usageCutoffCrossTree-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release"
 unset LAKE_USAGE_CUTOFF
 # The cutoff is off by default; every case except the explicit cutoff-off control runs it on.
 export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -224,14 +225,7 @@ case5() {
 # and its full check, which reads `D` again, rejects it. `M2`, which uses only `otherValue`, is restored against the
 # rewritten `D`. (Theorems keep `D` out of a module's `extra` modules.)
 case6a() {
-  waiter() {
-    printf '%s\n' '#eval do' \
-      "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
-      '  for _ in [:600] do' \
-      "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
-      '    IO.sleep 100' \
-      '  throw <| IO.userError "the test did not release the build"'
-  }
+  waiter() { hold_eval release; }
   mka() {
     mkdir -p "$1/T"
     printf 'name = "a"\n[[require]]\nname = "shared"\npath = "../dep"\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
@@ -255,14 +249,14 @@ case6a() {
   mka a
   printf 'def u2 := 0\n' >> a/T/U.lean
   printf 'def slow2 := 0\n' >> a/T/Slow.lean
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   "$LAKE" -d a build -v T.M T.M2 > race.log 2>&1 &
   local pid=$!
   for _ in $(seq 600); do
-    test -f "$GATES/ready" && break
+    test -f "$GATES/release.waiting" && break
     sleep 0.1
   done
-  test_exp -f "$GATES/ready"
+  test_exp -f "$GATES/release.waiting"
   printf "$d_src" rfl > dep/D.lean
   test_run -d b build D
   touch "$GATES/release"

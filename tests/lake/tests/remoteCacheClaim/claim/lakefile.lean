@@ -38,8 +38,9 @@ lean_lib Rebuild where
   roots := #[`Rebuild.Held, `Rebuild.Next]
 
 /--
-Starts the build of `Rebuild.Held`, waits until its compile has made the file `started` in the
-directory that `LAKE_TEST_REBUILD_GATE` names (and fails after 300 s, which only ends a hang), and
+Starts the build of `Rebuild.Held`, waits until its compile holds (the runtime has written the file
+`go.waiting` in the directory that `LAKE_TEST_REBUILD_GATE` names; it fails after 300 s, which only
+ends a hang), and
 only then starts the build of `Rebuild.Next`: so `Rebuild.Next` is decided while `Rebuild.Held`
 compiles.
 -/
@@ -51,9 +52,9 @@ target rebuildThenNext : Unit := do
     let some dir ← IO.getEnv "LAKE_TEST_REBUILD_GATE" | error "LAKE_TEST_REBUILD_GATE is not set"
     let deadline := (← IO.monoMsNow) + 300000
     repeat
-      if ← (FilePath.mk dir / "started").pathExists then break
+      if ← (FilePath.mk dir / "go.waiting").pathExists then break
       if (← IO.monoMsNow) ≥ deadline then
-        error s!"{dir}/started did not appear within 300 s"
+        error s!"{dir}/go.waiting did not appear within 300 s"
       IO.sleep 50
   started.await
   let nextJob ← nextMod.olean.fetch

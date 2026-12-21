@@ -4,10 +4,15 @@ source ../common.sh
 ./clean.sh
 mkdir work
 cd work
-# The files that hold and release builds (`waiter` and the like): under /tmp, which no compile's read record holds, so
-# that they are not inputs of the modules that wait on them
+# The files that release held builds (`waiter` and the like) and the `.waiting` files that held compiles write: outside
+# the compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their keys. A module that only
+# signals that it compiles holds at a gate that is always open (`j-go`, `t12-j-go`): its `.waiting` is the signal.
 GATES=$(mktemp -d /tmp/lake-usageCutoffFacts-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
+touch "$GATES/j-go" "$GATES/t12-j-go"
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release;lake-test-hold-facts-j=$GATES/j-go;\
+lake-test-hold-facts-late=$GATES/j-go.waiting;lake-test-hold-t12-j=$GATES/t12-j-go;\
+lake-test-hold-t12-gate=$GATES/t12-release;lake-test-hold-pm=$GATES/pm-release"
 
 # The record of an importee's read is pure, so this direct check isolates it from later closure checks.
 test_out "ok" env lean ../project.lean
@@ -31,15 +36,8 @@ for ws in a b; do
 done
 printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 
-# Lines of a command that holds the build of the module it is in until the test creates `release`.
-waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the build"'
-}
+# A line that holds the compile of the module it is in until the test creates `release` (it writes `release.waiting`).
+waiter() { hold_eval release; }
 
 # `T.E` and `T.X` read `D` early in a build of `a`, and publish its records. `T.Slow` holds the build and does not import
 # `D`, so that no read of `D` comes between a rewrite of `D` during the hold and the check of `T.M`, which waits for
@@ -60,7 +58,7 @@ touch "$GATES/release"
 # its output is `race.log`.
 round=0
 race() {
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   round=$((round + 1))
   write_a $round
   # stamps older than two seconds stand for their bytes on every file system, so `D`'s reads give records
@@ -69,10 +67,10 @@ race() {
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   for _ in $(seq 600); do
-    test -f "$GATES/ready" && test a/.lake/build/lib/lean/T/X.trace -nt started && break
+    test -f "$GATES/release.waiting" && test a/.lake/build/lib/lean/T/X.trace -nt started && break
     sleep 0.1
   done
-  test_exp -f "$GATES/ready"
+  test_exp -f "$GATES/release.waiting"
   test_exp a/.lake/build/lib/lean/T/X.trace -nt started
   eval "$1"
   touch "$GATES/release"
@@ -123,17 +121,11 @@ reset_d
 # A record that one check published reaches a later check. `T.Late` waits until `T.J` compiles, which is after
 # `T.J`'s check published `D`'s record, so `T.K`'s check takes that record (its decision line names `D`), and `T.K`,
 # which uses nothing that changed, is replayed; `project.lean` checks the binding the record holds.
-facts_ready="$GATES/facts-ready"
-wait_for_facts() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$facts_ready.waiting\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$facts_ready\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not publish facts"'
-}
+# `T.J` writes `facts_ready` as it compiles (`hold_eval facts-j`, at an open gate), and `T.Late` waits for it
+facts_ready="$GATES/j-go.waiting"
+wait_for_facts() { hold_eval facts-late; }
 write_j() {
-  printf 'import D\n#eval IO.FS.writeFile "%s" ""\ndef j : Nat := sharedValue + %s\n' "$facts_ready" "$1" > a/T/J.lean
+  { printf 'import D\n'; hold_eval facts-j; printf 'def j : Nat := sharedValue + %s\n' "$1"; } > a/T/J.lean
 }
 write_late() {
   { wait_for_facts; printf 'def late : Nat := %s\n' "$1"; } > a/T/Late.lean
@@ -165,11 +157,12 @@ for i in $(seq 48); do
 done
 printf 'import F.Base\n' > a/F.lean
 for i in $(seq 48); do printf 'import F.I%s\n' $i >> a/F.lean; done
-(cd a && test_run build F)
+(cd a && test_run build -v F)
 for r in $(seq 5); do
   printf 'def fv : Nat := 1\ndef unused%s : Nat := 0\n' $r > a/F/Base.lean
   sleep 3
   (cd a && "$LAKE" build -v F) > fan.log 2>&1 || { cat fan.log; test_exp false; }
+  [ "$(grep -c 'Replayed F.I' fan.log)" = 48 ] || cat fan.log
   test_exp "$(grep -c 'Replayed F.I' fan.log)" = 48
   printf 'def fv : Nat := 2\n' > a/F/Base.lean
   (cd a && "$LAKE" build -v F) > fan.log 2>&1 && rc=0 || rc=$?
@@ -268,7 +261,7 @@ match_text "usage cutoff: decision C.T9: compile: a part of a \`module\` file of
 # A's record; J's closure read before its compile then takes that record (a fast binding). Once J's job is done, the
 # test rewrites A's `.olean` and gives A's key another digest of `a`. N's cached candidate passes the pre-filter only on
 # the frozen view, so it reaches the full check, which rejects the rewritten A.
-t12_ready="$GATES/t12-ready"
+t12_ready="$GATES/t12-j-go.waiting"
 t12_release="$GATES/t12-release"
 make_t12() {
   mkdir -p "$1/C"
@@ -277,7 +270,7 @@ make_t12() {
   printf 'def tick : Nat := 0\n' > "$1/C/Tick.lean"
   printf 'def gate : Nat := 0\n' > "$1/C/Gate.lean"
   if [ "$2" = marker ]; then
-    printf 'import C.A\nimport C.Tick\n#eval IO.FS.writeFile "%s" ""\ndef j : Nat := tick\n' "$t12_ready" > "$1/C/J.lean"
+    { printf 'import C.A\nimport C.Tick\n'; hold_eval t12-j; printf 'def j : Nat := tick\n'; } > "$1/C/J.lean"
   else
     printf 'import C.A\nimport C.Tick\ndef j : Nat := tick\n' > "$1/C/J.lean"
   fi
@@ -297,12 +290,7 @@ make_t12 t12-view marker
   (cd t12-view && LAKE_ARTIFACT_CACHE=false test_run build C.J)
   rm -f "$t12_ready" "$t12_release"
   printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > t12-view/C/Tick.lean
-  printf '%s\n' '#eval show IO Unit from do' \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$t12_release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the index pre-filter"' \
-    'def gate : Nat := 0' > t12-view/C/Gate.lean
+  { hold_eval t12-gate; printf 'def gate : Nat := 0\n'; } > t12-view/C/Gate.lean
   { usepack_part t12-view/.lake/build/lib/lean/C/J.usepack u; printf ' '; } > t12-view/J.usage.tmp
   test_cmd usepack_set t12-view/.lake/build/lib/lean/C/J.usepack u t12-view/J.usage.tmp
   sleep 3
@@ -343,12 +331,13 @@ make_t12 t12-view marker
 # `C.TCB` is not built. A walk that went on past the first unreadable module would warn twice.
 # From here on workspace `c` requires the package `toolchain`, whose library directory Lake adds to `LEAN_PATH`; a later
 # block that rewrites `c/lakefile.toml` must keep the `[[require]]`, or run `lake update` again, since the manifest
-# lists the package. The package stands for the toolchain, so it sits under /tmp (`$GATES`): Lake keys an import the
-# header resolves from a directory it does not build by the import's bytes, as an input (`importsUnbuilt`), but leaves
-# out the files under the temporary directory, as it leaves out the toolchain's, which is keyed as a whole. So `C.TCA`'s
-# key does not cover the package's `.olean` files, as it would not cover the toolchain's, and `C.TCA` stays up to date
-# when they become unreadable.
-TC="$GATES/toolchain"
+# lists the package. The package stands for the toolchain, so it is one: a directory of links to the files of the
+# toolchain the test runs, in the test's own directory, with the package's files beside them, which the builds of this
+# block run as their toolchain (`LAKE_OVERRIDE_LEAN`, `LEAN_SYSROOT`). The key holds the toolchain by its identity, so
+# `C.TCA`'s key does not cover the package's `.olean` files, as it does not cover the toolchain's, and `C.TCA` stays up
+# to date when they become unreadable.
+TC="$(mktemp -d "$PWD/tc-XXXXXX")"
+for f in "$(lean --print-prefix)"/*; do ln -s "$f" "$TC/"; done
 mkdir -p "$TC/.lake/build/lib/lean"
 printf 'name = "toolchain"\n' > "$TC/lakefile.toml"
 printf '\n[[require]]\nname = "toolchain"\npath = "%s"\n' "$TC" >> c/lakefile.toml
@@ -363,12 +352,12 @@ printf 'import Tool\nimport Tool2\ndef tca : Nat := toolValue + toolValue2\n' > 
 printf 'def tick : Nat := 0\n' > c/C/TCTrigger.lean
 printf 'import C.TCA\nimport C.TCTrigger\ndef early : Nat := tca + tick\n' > c/C/TCEarly.lean
 printf 'import C.TCEarly\nimport C.TCTrigger\ndef target : Nat := early + tick\n' > c/C/TCB.lean
-(cd c && test_run build C.TCB)
+(cd c && LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$TC" test_run build C.TCB)
 printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > c/C/TCTrigger.lean
 sleep 3
 : > "$TC/.lake/build/lib/lean/Tool.olean"
 : > "$TC/.lake/build/lib/lean/Tool2.olean"
-(cd c && "$LAKE" build -v C.TCB) > t10.log 2>&1 && rc=0 || rc=$?
+(cd c && LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$TC" "$LAKE" build -v C.TCB) > t10.log 2>&1 && rc=0 || rc=$?
 for t in Tool Tool2; do test_cmd cp "$TC/$t.good" "$TC/.lake/build/lib/lean/$t.olean"; done
 cat t10.log
 test_exp $rc != 0
@@ -404,16 +393,9 @@ match_text "Replayed C.DO" tc.log
 # A module-system module whose machinery a module used (an `extra` module of its `.usage`) has its `.olean` hash taken
 # by `modsysHash`. X1 reads PM first. X2 waits until X1 completed, then the test rewrites PM.olean with `lean -o`;
 # X2 must see the changed artifact and compile against its macro, which makes its theorem fail.
-pm_ready="$GATES/pm-ready"
 pm_release="$GATES/pm-release"
-pm_waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$pm_ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$pm_release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release PM"'
-}
+pm_ready="$pm_release.waiting"
+pm_waiter() { hold_eval pm; }
 printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
 printf 'def ou : Nat := 0\n' > c/C/OU.lean
 printf 'def slow2 : Nat := 0\n' > c/C/Slow2.lean

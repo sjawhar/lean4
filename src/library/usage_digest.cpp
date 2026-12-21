@@ -579,14 +579,21 @@ FILE * open_for_digest(b_obj_arg path, obj_res & err) {
     int fd = open(fname, O_RDONLY | O_CLOEXEC);
 #endif
     if (fd == -1) {
-        err = io_result_mk_error(decode_io_error(errno, path));
+        int e = errno;
+        lean_io_record_observe(fname, "digest", nullptr, 0, nullptr);
+        err = io_result_mk_error(decode_io_error(e, path));
         return nullptr;
     }
+    // A read of compile-time code, through any of `fileDigest`, `fileDigestStamped` and `readFileStamped`
+    lean_io_record_fd(fname, "digest", fd, 0);
     FILE * f = fdopen(fd, "rb");
     if (f == nullptr) {
         int e = errno;
         close(fd);
         err = io_result_mk_error(decode_io_error(e, path));
+    } else {
+        // The bytes the primitive reads, which its result describes (`read_record_entry::read`)
+        lean_io_record_read_handle(fname, "digest", fd, f);
     }
     return f;
 }
@@ -601,6 +608,7 @@ object * digest_stream(FILE * f) {
     size_t n;
     while ((n = fread(buf.get(), 1, chunk, f)) > 0) {
         XXH3_128bits_update(&state, buf.get(), n);
+        lean_io_record_read_bytes(f, buf.get(), n);
     }
     if (ferror(f)) return nullptr;
     XXH128_hash_t h = XXH3_128bits_digest(&state);
@@ -732,6 +740,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_digest(b_obj_arg path) {
     if (f == nullptr) return err;
     object * d = digest_stream(f);
     int e = d == nullptr ? errno : 0;
+    lean_io_record_read_closed(f);
     fclose(f);
     if (d == nullptr) return io_result_mk_error(decode_io_error(e, path));
     return io_result_mk_ok(d);
@@ -812,7 +821,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_stamp(b_obj_arg path) {
 #else
     char const * fname = string_cstr(path);
     struct stat st;
-    if (strlen(fname) != lean_string_size(path) - 1 || stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
+    if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(mk_option_none());
+    lean_io_record_path(fname, "stamp");
+    if (stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
     uint64_t s[stamp_fields];
     stamp_of(st, s);
     return io_result_mk_ok(mk_option_some(mk_stamp(s)));
@@ -827,7 +838,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_mode(b_obj_arg path) {
 #else
     char const * fname = string_cstr(path);
     struct stat st;
-    if (strlen(fname) != lean_string_size(path) - 1 || stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
+    if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(mk_option_none());
+    lean_io_record_path(fname, "stamp");
+    if (stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
     return io_result_mk_ok(mk_option_some(lean_box_uint32(static_cast<uint32_t>(st.st_mode & 07777))));
 #endif
 }
@@ -841,7 +854,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_stamps_fine(b_obj_arg path) {
 #if defined(__linux__)
     char const * fname = string_cstr(path);
     struct statfs sf;
-    if (strlen(fname) != lean_string_size(path) - 1 || statfs(fname, &sf) != 0) return io_result_mk_ok(box(0));
+    if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(box(0));
+    lean_io_record_path(fname, "statfs");
+    if (statfs(fname, &sf) != 0) return io_result_mk_ok(box(0));
     bool fine = coarse_tick_ns() > 0 && fine_fs_type(static_cast<uint64_t>(static_cast<uint32_t>(sf.f_type)));
     return io_result_mk_ok(box(fine ? 1 : 0));
 #else
@@ -876,6 +891,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_digest_stamped(b_obj_arg path) {
         if (same && stamp_stands(fileno(f), start, after)) stamp = mk_option_some(mk_stamp(after));
     }
 #endif
+    lean_io_record_read_closed(f);
     fclose(f);
     if (d == nullptr) return io_result_mk_error(decode_io_error(e, path));
     object * r = lean_alloc_ctor(0, 2, 0);
@@ -911,6 +927,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
         expected = static_cast<size_t>(st.st_size);
     }
     if (expected > max_stamped_read) {
+        lean_io_record_read_closed(f);
         fclose(f);
         return too_large_error();
     }
@@ -922,6 +939,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
         size_t cap = lean_sarray_capacity(bytes);
         if (size == cap) {
             if (cap > max_stamped_read) {
+                lean_io_record_read_closed(f);
                 fclose(f);
                 lean_dec(bytes);
                 return too_large_error();
@@ -934,11 +952,13 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
         }
         size_t want = cap - size;
         size_t got = fread(lean_sarray_cptr(bytes) + size, 1, want, f);
+        lean_io_record_read_bytes(f, lean_sarray_cptr(bytes) + size, got);
         size += got;
         if (got < want) break;
     }
     if (ferror(f)) {
         int e = errno;
+        lean_io_record_read_closed(f);
         fclose(f);
         lean_dec(bytes);
         return io_result_mk_error(decode_io_error(e, path));
@@ -953,6 +973,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
         if (same && stamp_stands(fileno(f), start, after)) stamp = mk_option_some(mk_stamp(after));
     }
 #endif
+    lean_io_record_read_closed(f);
     fclose(f);
     object * r = lean_alloc_ctor(0, 2, 0);
     lean_ctor_set(r, 0, bytes);

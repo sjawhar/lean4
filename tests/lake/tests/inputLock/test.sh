@@ -131,31 +131,33 @@ case_3() {
 }
 
 case_4() {
-  # Holder whose compile fails: t1 releases the lock when `P.X` fails, while its process lives on
-  # (it still compiles `P.Hold`), so t2 compiles `P.X` itself and reports the error
+  # Holder whose compile fails: t1 releases the lock when its compile of `P.X` fails (the test kills
+  # that `lean`, which its counter names), while its process lives on (it still compiles `P.Hold`),
+  # so t2 compiles `P.X` itself, whose compile the test kills too, and reports the error
   case_dir 4
   probe mkp P.X
   local lock
   lock="$(lock_path "$HASH_P_X")"
   mkp t1
   mkp t2
-  test_cmd touch "$X_FAILS"
   start_lake t1 t1 build P.X P.Hold
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   wait_until 60 "t1 compiles P.Hold" counter_is 1 "$HOLD_COUNTER"
   start_lake t2 t2 build P.X
   wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
   show_locks "$lock"
-  test_cmd touch "$GO"
+  test_cmd kill -9 "$(sed -n 1p "$COUNTER")"
+  wait_until 60 "t2 compiles P.X (the second compile)" counter_is 2 "$COUNTER"
+  test_cmd kill -9 "$(sed -n 2p "$COUNTER")"
   wait_lake t2 60
   expect_running "the Lake of t1" "$PID_t1"
   expect_rc t2 '!0'
-  match_text 'P.X fails on purpose' t2.log
+  match_text 'Lean exited with code' t2.log
   expect_eq "compiles of P.X" 2 "$(lines "$COUNTER")"
   test_cmd touch "$HOLD"
   wait_lake t1 60
   expect_rc t1 '!0'
-  match_text 'P.X fails on purpose' t1.log
+  match_text 'Lean exited with code' t1.log
   test_exp -f "$lock"
 }
 

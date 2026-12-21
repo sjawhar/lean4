@@ -5,7 +5,8 @@
 # 1. `tc`: the toolchain as Lake identifies it in traces (`getLeanTrace`: Lean's githash, which `LEAN_GITHASH`
 #    overrides) changes, and nothing else does.
 # 2. `xd`: the output of the library's `extraDepTargets` target changes. `T.B` reads that file with `include_str`, which
-#    no import records, so a kept `T.B` would replay the old text.
+#    no import records, so a kept `T.B` would replay the old text. The library also declares the file in `needs` (an
+#    `input_file`), so that `T.B`'s read of it is keyed (LINUX-2693: a read of an undeclared file gives no key).
 # 3. `uk`: `T.B`'s `.usekey` (in its pack, if it has one) lacks one required field, each field in turn, and `T.A` gains
 #    a declaration `T.B` does not read. The build warns that it cannot read the key, and `T.B` compiles as a module
 #    with no key does. (`usageCutoffFacts/usekeyintern.lean` checks the decoders of the key's `importer` alone.)
@@ -120,9 +121,14 @@ package test
 target gen pkg : FilePath := do
   inputTextFile (pkg.dir / "data" / "foo.txt")
 
+input_file foo where
+  path := "data" / "foo.txt"
+  text := true
+
 @[default_target]
 lean_lib T where
   extraDepTargets := #[`gen]
+  needs := #[foo]
 EOF
 printf 'import T.B\n' > xd/T.lean
 printf 'def a : Nat := 1\n' > xd/T/A.lean

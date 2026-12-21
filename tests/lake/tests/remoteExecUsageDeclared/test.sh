@@ -9,7 +9,8 @@
 # import T.A. Each reads its declared input while it elaborates, so it compiles only with its declaration.
 # Each runs with plain sources and with executable ones (`exec`), in two copies of the tree:
 # - inline: with `inlineSourcePath`, each source goes as bytes with its `path` (and `executable: true` for an
-#   executable one), and the declared modules' compiles write usage keys.
+#   executable one). The declared modules' compiles read files that Lake does not hand them (only their declarations
+#   stage them), so they get no key (LINUX-2693, layer 1): no usage key, and their verdicts name the declared file.
 # - by-path: without it, each source goes by path, with the actions of `inline`, and no compile writes a usage key.
 # Then, once:
 # - later: a client that loses `inlineSourcePath` after Lake decided is refused before any `run`.
@@ -140,7 +141,11 @@ declared_arm() (
   for mod in T.A T.D T.S; do test_cmd_eq "$form" source_form "$label" "$tree" "$mod"; done
   test_cmd check_declared_actions "$label" "$tree"
   if [ "$hello" = inline ]; then
-    for mod in D S; do test_cmd usepack_has "$tree/$OUT/$mod.usepack" k; done
+    for mod in D S; do
+      test_cmd_fails usepack_has "$tree/$OUT/$mod.usepack" k
+      test_cmd grep -q '"known":false' "$tree/$OUT/$mod.reads.json"
+    done
+    test_cmd grep -q 'data/input.txt' "$tree/$OUT/D.reads.json"
   else
     check_lines "$label" --modules T.A,T.D,T.S --expect '*:result=executed,action=digest' \
       --same-as "$W/$mode-inline.jsonl:action"
