@@ -114,7 +114,8 @@ These lines name modules in Lean's string form, for a reader; the report is the 
   other records (another `usage`, `resolved` or `digests` digest in its `entry`): a verdict for other inputs;
 - a record whose bytes do not have the digest that `DIGESTS` (or the row) gives, or a `.usage` whose `moduleDigest` is
   not the given one: a stale record;
-- a `.usage` that does not parse, or whose `version` is not this toolchain's `Lean.ModuleUsage.usageVersion` (21);
+- a `.usage` that does not parse as Lake parses it (`Lake.UsageSidecar.parse?`), or whose `version` is not this
+  toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it);
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
 An incomplete record is projected, marked (`complete`); `analyze` refuses it where its reads decide anything.
