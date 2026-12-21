@@ -9,6 +9,10 @@ The reader of a usage-cutoff pack (`Lake.UsagePack.readSidecar`), on the files t
 * `edge.usepack`, of `maxWhole` bytes exactly and valid: read.
 * `locked-big.usepack` and `locked-small.usepack`, which this user may not read (absent when the test runs as root):
   every read throws the file system's error. An error of the file system is never taken for the bound.
+
+It also writes packs of its own: one that holds its parts, and one that names its `.usage` and `.resolved` by the
+build service's digests (`PartData.remote`), each read back part by part (the second as `remote` with the digest it
+was written with); and the second with its header turned into format 1, which reads as `invalid` for every part.
 -/
 open Lake Lake.UsagePack System
 
@@ -17,6 +21,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
 
 def kind : Read → String
   | .found bytes .. => s!"found {bytes.size}"
+  | .remote d .. => s!"remote {d}"
   | .absent => "absent"
   | .invalid _ reason => s!"invalid: {reason}"
 
@@ -26,10 +31,29 @@ def tooLarge : String := s!"invalid: it is larger than the {maxWhole} bytes that
   let dir : FilePath := "reader"
   let key ← IO.FS.readBinFile (dir / "key")
   -- a pack this module writes is read back
-  write (dir / "ok.usepack") (some key) (some "usage".toUTF8) none
+  write (dir / "ok.usepack") (some key) (some (.held "usage".toUTF8)) none
   check (kind (← readSidecar (dir / "ok.usekey")) == s!"found {key.size}") "ok.usekey"
   check (kind (← readSidecar (dir / "ok.usage")) == "found 5") "ok.usage"
   check (kind (← readSidecar (dir / "ok.resolved")) == "absent") "ok.resolved"
+  -- a pack that names its `.usage` and `.resolved` by the build service's digests holds the key alone
+  let u : RemoteExec.Digest := ⟨"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1234⟩
+  let v : RemoteExec.Digest := ⟨"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", 98765⟩
+  write (dir / "ref.usepack") (some key) (some (.remote u)) (some (.remote v))
+  check (kind (← readSidecar (dir / "ref.usekey")) == s!"found {key.size}") "ref.usekey"
+  for (ext, d) in [("usage", u), ("resolved", v)] do
+    let r ← readSidecar (dir / s!"ref.{ext}")
+    check (kind r == s!"remote {d}") s!"ref.{ext}: {kind r}"
+  let ref ← IO.FS.readBinFile (dir / "ref.usepack")
+  let header := String.fromUTF8! (ref.extract 0 (((List.range ref.size).find? (ref[·]! == 10)).getD 0))
+  let want := s!"lake-usepack 2 k={key.size}:{(Lean.ModuleUsage.Digest.ofBytes key).hex} u=1234@{u.hash} " ++
+    s!"v=98765@{v.hash}"
+  check (header == want) s!"ref.usepack header: {header}"
+  check (ref.size == header.utf8ByteSize + 1 + key.size) s!"ref.usepack has {ref.size} bytes"
+  -- the same pack in format 1, which named no part by a digest: invalid for every part
+  IO.FS.writeBinFile (dir / "old.usepack") ("lake-usepack 1".toUTF8 ++ ref.extract 14 ref.size)
+  for ext in ["usekey", "usage", "resolved"] do
+    let r ← readSidecar (dir / s!"old.{ext}")
+    check (kind r == "invalid: not a pack of this format") s!"old.{ext}: {kind r}"
   -- larger than the bound: invalid for every record
   for ext in ["usekey", "usage", "resolved"] do
     let r ← readSidecar (dir / s!"big.{ext}")

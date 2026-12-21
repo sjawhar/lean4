@@ -103,7 +103,7 @@ def checkStamps : IO Unit := do
     for p in records ++ packs do removeFileIfExists p
     if state == "valid pack" || state == "pack and loose" then
       for p in packs do
-        write p (some "key".toUTF8) (some "usage".toUTF8) (some "resolved".toUTF8)
+        write p (some "key".toUTF8) (some (.held "usage".toUTF8)) (some (.held "resolved".toUTF8))
     if state == "invalid pack" then
       for p in packs do IO.FS.writeFile p "not a pack"
     if state == "loose only" || state == "pack and loose" then
