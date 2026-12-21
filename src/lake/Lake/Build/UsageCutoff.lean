@@ -12,7 +12,6 @@ public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Build.UsagePack
-import Lake.Util.JsonObject
 
 /-!
 # Usage cutoff
@@ -230,9 +229,11 @@ a record of a writer that added a kind of read without a new version is never re
 class UsageRecordKeys (α : Type) where
   known : Json → Bool
 
-/-- Whether `j`, if it is an object, holds no key but `keys`; a record that is not an object fails its parse instead. -/
-def onlyKeys (keys : Array String) (j : Json) : Bool :=
-  (JsonObject.fromJson? j).toOption.all (·.keysIn keys)
+/-- Whether a JSON value, if it is an object, holds no key but `keys`; a record that is not one fails its parse
+instead. -/
+def onlyKeys (keys : Array String) : Json → Bool
+  | .obj kvs => kvs.all fun k _ => keys.contains k
+  | _ => true
 
 /-- The keys of a `.usage` (`Lean.ModuleUsage.writeUsage`, `UsageLayout.decode?`), each of which `FromJson UsageSidecar`
 reads, or `parseUsageSidecar` (`version`). -/

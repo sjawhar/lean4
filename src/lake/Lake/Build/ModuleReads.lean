@@ -8,7 +8,6 @@ prelude
 public import Lake.Build.Trace
 public import Std.Data.HashSet
 import Lean.Data.Json
-import Lake.Util.JsonObject
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -82,7 +81,8 @@ a writer this Lake does not know wrote, is not read without that key. -/
 public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let v ← j.getObjValAs? Nat "version"
   unless v == moduleReadsVersion do throw s!"read record of version {v}"
-  unless (← JsonObject.fromJson? j).keysIn moduleReadsKeys do throw "read record with a key this Lake does not read"
+  unless (← j.getObj?).all (fun k _ => moduleReadsKeys.contains k) do
+    throw "read record with a key this Lake does not read"
   let files ← j.getObjValAs? (Array (Array String)) "files"
   let files ← files.mapM fun e =>
     if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"
