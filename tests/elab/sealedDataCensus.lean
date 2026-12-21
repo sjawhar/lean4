@@ -388,6 +388,25 @@ def allowed : List (Name × String) := [
     "records noteTreeKeyed (LINUX-4034); private, Simp/KeyedReads.lean:41-42"),
   (mkPrivateNameCore `Lean.Meta.Tactic.Grind.KeyedReads `Lean.Meta.Grind.Extension.getStateByKey,
     "records noteTreeKeyed (LINUX-4034); private, Grind/KeyedReads.lean:28-29"),
+  -- the tactics that read a keyed index by key (LINUX-4034): each runs its simp or grind call with a state its private
+  -- by-key reader made (noteTreeKeyed) and hands no state on, so its own code is the only reader of that state
+  (`Lean.Elab.Tactic.evalSimp, "runs simp with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
+  (`Lean.Elab.Tactic.evalSimpAll, "runs simp_all with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
+  (`Lean.Elab.Tactic.evalDSimp, "runs dsimp with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
+  (`Lean.Elab.Tactic.evalSimpTrace, "runs simp? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
+  (`Lean.Elab.Tactic.evalSimpAllTrace, "runs simp_all? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
+  (`Lean.Elab.Tactic.Simpa.evalSimpa, "runs simpa through evalSimpaCore, Elab/Tactic/Simpa.lean"),
+  (`Lean.Elab.Tactic.Simpa.evalSimpaUsingBang, "runs simpa! through evalSimpaCore, Elab/Tactic/Simpa.lean"),
+  (`Lean.Elab.Tactic.Conv.evalSimp, "runs conv simp with mkSimpContextByKey's context, Elab/Tactic/Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalSimpTrace, "runs conv simp? with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalDSimp, "runs conv dsimp with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalDSimpTrace, "runs conv dsimp? with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.grind, "runs grind with mkGrindParamsCore's parameters, by key only without a tactic sequence, \
+    Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.evalLia, "runs lia with getLiaExtensionsByKey's states, Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.evalCutsat, "runs cutsat with getLiaExtensionsByKey's states, Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.mkGrindParams, "calls mkGrindParamsCore with byKey false: a whole read of the default grind \
+    attribute (mkDefaultParams), Elab/Tactic/Grind/Main.lean"),
   (`Lean.isClass, "records noteFound, Class.lean:80-81"),
   (`Lean.getOutParamPositions?, "records noteFound, Class.lean:85-86"),
   (`Lean.getOutLevelParamPositions?, "records noteFound, Class.lean:96-97"),
