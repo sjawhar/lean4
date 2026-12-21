@@ -426,8 +426,10 @@ qa_chain() {
 }
 # o_restore NAME: the mappings of the row's `lake build Rx.QB -o $D/outputs.jsonl` serve a fresh tree: a fresh copy
 # of the row's sources in $PW/NAME, and a new Lake cache that holds only the archives of the row's cache, into which
-# `lake cache add` installs the mappings. The fresh tree, with service mode off (the same input hashes) and that cache,
-# restores Rx.QB and its imports with no compile, with the bytes that the row's tree holds
+# `lake cache add` installs the mappings. The fresh tree, in service mode and with that cache, restores Rx.QB and its
+# imports with no compile, with the bytes that the row's tree holds: the service compiled them, so their mappings are
+# under the key of a service compile, which only a tree in service mode looks up (`Module.fetchRemote`); a tree outside
+# service mode never receives the outputs of a compile whose reads were not recorded (digests D20)
 o_restore() {
   local tree=$PWD fresh="$PW/$1" m
   rm -rf "$fresh" "$fresh.cache"; mkdir -p "$fresh" "$fresh.cache"
@@ -436,7 +438,7 @@ o_restore() {
   find "$fresh.cache/artifacts" -type f ! -name '*.ltar' -delete
   test_exp "$(find "$fresh.cache/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
   (
-    cd "$fresh"; unset LAKE_REMOTE_EXEC
+    cd "$fresh"
     export LAKE_CACHE_DIR="$fresh.cache" LAKE_RESTORE_ARTIFACTS=true
     test_run cache add "$D/outputs.jsonl"
     lake_out build Rx.QB
