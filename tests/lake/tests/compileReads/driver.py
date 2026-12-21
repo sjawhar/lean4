@@ -11,9 +11,12 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   spawnpath  runs a program by name, found through the compile's `PATH` (state 1 changes it): in `/usr/local/bin`,
              which the compile's default `PATH` names, when that directory can be written; else in a directory outside
              the workspace that `PATH` names, declared in `LAKE_LEAN_ENV` (the row says which)
-  declared   reads `data/sel.txt`, which the library also declares through `needs` (an `input_file`): keyed once,
-             through `needs`, so `T.N`'s read record (`N.reads.json`) does not name the file, and after the state-1
-             build one more build does not compile `T.N` again (else TWICE)
+  declared   reads `data/sel.txt`, which the library also declares through `needs` (an `input_file`): keyed through
+             `needs` and through `T.N`'s read record (`N.reads.json`) both, redundant and not wrong; after the state-1
+             build, one more build with nothing changed does not compile `T.N` again (else RECOMPILED)
+  caption    reads `data/sel.txt`, and the library `needs` a custom target whose trace has the caption `data/sel.txt`
+             and a hash that does not hold the file's content: a caption is not a typed path, so the read stays in the
+             record (GAP when Lake takes the caption for a declared file and leaves the read out)
   changed    reads `data/sel.txt` (`a`), then waits while the test writes `b` into it (same size), then the next build,
              with nothing else changed, must compile `T.N` again and print `b`: a compile whose read file changed while
              it ran gets no key (GAP if that build replays `a`). Its gate files are under `/tmp`, which no record holds.
@@ -29,7 +32,7 @@ one after the other in one tree. Its result is:
   GAP      the state-1 build in the shared tree exited 0, did not compile `T.N`, and printed another value than the
            fresh state-1 build: a kept or replayed compile whose key missed the read
   NO GAP   that build printed the fresh state-1 value (and, for `declared`, the build after it compiled nothing)
-  TWICE    `declared` only: the build after the state-1 build compiled `T.N` again
+  RECOMPILED `declared` only: the build after the state-1 build, with nothing changed, compiled `T.N` again
   INVALID  a build failed, or the fresh builds agree
 The script exits 0 when every case is NO GAP.
 """
@@ -54,6 +57,7 @@ GATES = Path(tempfile.mkdtemp(prefix="lake-compileReads-", dir="/tmp"))
 READ = {
     "readfile": 'IO.FS.readFile "data/sel.txt"',
     "declared": 'IO.FS.readFile "data/sel.txt"',
+    "caption": 'IO.FS.readFile "data/sel.txt"',
     "readdir": 'pure (if (← System.FilePath.readDir "data").size > 1 then "b" else "a")',
     "pathexists": 'pure (if (← System.FilePath.pathExists "data/flag") then "b" else "a")',
     "spawn": 'IO.Process.run {cmd := "./tool.sh"}',
@@ -90,7 +94,13 @@ def write_state(p, case, way, state):
     if case == "declared":
         libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
                 '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
-    put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
+    if case == "caption":
+        put(p / "lakefile.lean", 'import Lake\nopen Lake DSL\n\npackage layer1\n\n'
+            '/-- A trace whose caption names `data/sel.txt` and whose hash does not hold the file\'s content. -/\n'
+            'target capt : Unit := Job.async do\n  setTrace (.ofHash (Hash.ofString "capt") "data/sel.txt")\n\n'
+            'lean_lib T where\n  needs := #[capt]\n')
+    else:
+        put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
     put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
     put(p / "T/N.lean", module(case))
     shutil.rmtree(p / "data", ignore_errors=True)
@@ -201,11 +211,10 @@ def case(case, way):
         row["program_dir"] = where
     if again:
         row["again_built"] = again["built"]
-    # `declared`: the file is keyed through `needs` only, so `T.N`'s read record (if any) does not name it
+    # `declared`, `caption`: whether `T.N`'s read record names the file (it should: the record keeps every read)
     record = inc / ".lake/build/lib/lean/T/N.reads.json"
-    in_record = case == "declared" and record.exists() and "data/sel.txt" in record.read_text()
-    if case == "declared":
-        row["declared_in_read_record"] = in_record
+    if case in ("declared", "caption"):
+        row["in_read_record"] = record.exists() and "data/sel.txt" in record.read_text()
     if any(x["exit"] or x["value"] is None for x in [b0, b1, s0, s1] + ([again] if again else [])):
         status = "INVALID"
     elif b0["value"] == b1["value"]:
@@ -213,7 +222,7 @@ def case(case, way):
     elif not s1["built"] and s1["value"] != b1["value"]:
         status = "GAP"
     elif s1["value"] == b1["value"]:
-        status = "TWICE" if (again and again["built"]) or in_record else "NO GAP"
+        status = "RECOMPILED" if again and again["built"] else "NO GAP"
     else:
         status = "INVALID"
     row["status"] = status
@@ -222,7 +231,8 @@ def case(case, way):
 
 
 names = sys.argv[1:] or [f"{c}-{w}" for c in
-                         ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared")
+                         ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
+                          "caption")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain"]
 for n in names:
     c, w = n.rsplit("-", 1)
