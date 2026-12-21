@@ -198,6 +198,7 @@ test_cmd "$LAKE" env lean --run "$DROP" key.json key.whole.json
 if cmp -s key.json key.whole.json; then echo "(the rewritten key has the bytes Lake wrote)"; fi
 test_cmd key_set key.whole.json
 lbuild uk uk.whole.log
+awk '/usage cutoff|T\.B/' uk.whole.log | cut -c1-300 || true
 no_match_text "T/B.usekey" uk.whole.log
 decided uk.whole.log T.B upToDate
 replayed uk.whole.log T.B
