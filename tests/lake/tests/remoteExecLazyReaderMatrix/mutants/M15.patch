@@ -11,10 +11,11 @@ diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
        mod.logReaderMessages record exts arts? "the build service could not supply it (see the error above)"
        throw e
 diff --git a/src/lake/Lake/Build/RemoteExec.lean b/src/lake/Lake/Build/RemoteExec.lean
+diff --git a/src/lake/Lake/Build/RemoteExec.lean b/src/lake/Lake/Build/RemoteExec.lean
 --- a/src/lake/Lake/Build/RemoteExec.lean
 +++ b/src/lake/Lake/Build/RemoteExec.lean
-@@ -1819,7 +1819,7 @@
-       return
+@@ -1817,7 +1817,7 @@
+       return false
      let (epoch, answer) : Nat × Except RemoteExec.Error RemoteExec.MaterializeResult ←
        if missing.isEmpty then pure (epoch, answer) else do
 -        if (← getNoBuild) then

@@ -16,6 +16,7 @@ import stat
 import struct
 import sys
 import tarfile
+import tempfile
 
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
@@ -872,18 +873,19 @@ def cmd_mock_only(mappings, module):
             print(f'mock shared cache: removes {p.parent.name}/{p.name} of {t}')
 
 
-def cmd_mapping_read(mappings, module, *pairs):
-    """Whether a window of the mock shared cache's log (the requests of one command or build, `mock_window`) has a `GET`
-    that the mock answered with 200 of MODULE's mapping under the input hash given with the window, or of a mapping of
-    one of MODULE's facets (a precompiled output's), as the target of the mock's copy in MAPPINGS (`shared-mapping`)
-    names. PAIRS: `INPUT_HASH WINDOW` pairs. Prints each window's mapping requests with their targets, then the targets
-    of the mock's mappings and aliases."""
+def mapping_reads(mappings, module, facets, pairs):
+    """Whether the windows of the mock shared cache's log (the requests of one command or build each, `mock_window`)
+    read MODULE's mapping: with FACETS `-`, a `GET` answered 200 of the mapping under the input hash given with its
+    window whose target in the mock (MAPPINGS) is MODULE; else, for each facet of the comma-separated FACETS, a `GET`
+    answered 200 of a mapping whose target is that facet of MODULE (a precompiled output's, under its own key). PAIRS:
+    `INPUT_HASH WINDOW` pairs. Returns that and a line for each window with its mapping requests and their targets."""
     def target(h):
         try:
             return json.loads((Path(mappings) / f'{h}.json').read_text()).get('target')
         except (OSError, ValueError, AttributeError):
             return None
-    found = False
+    wanted = [] if facets == '-' else facets.split(',')
+    found, seen, out = False, set(), []
     for h, window in zip(pairs[::2], pairs[1::2]):
         p = Path(window)
         lines = p.read_text().splitlines() if p.exists() else []
@@ -894,16 +896,61 @@ def cmd_mapping_read(mappings, module, *pairs):
                 continue
             t = target(m.group(1))
             reads.append(f'{m.group(1)} of {t or "no mapping"}: {m.group(2)}')
-            facet = re.fullmatch(rf'(?:[^/]+/\+)?{re.escape(module)}:\S+', str(t))
-            if m.group(2) == '200' and ((m.group(1) == h and t == module) or facet):
+            if m.group(2) != '200':
+                continue
+            if not wanted and h and m.group(1) == h and t == module:
                 found = True
-        print(f'{norm_text(window)} ({module} input hash {h or "none"}): {len(lines)} requests, mapping reads: '
-              f'{"; ".join(reads) or "none"}')
+            f = re.fullmatch(rf'(?:[^/]+/\+)?{re.escape(module)}:(\S+)', str(t))
+            if f and f.group(1) in wanted:
+                seen.add(f.group(1))
+        out.append(f'{norm_text(window)} ({module} input hash {h or "none"}): {len(lines)} requests, mapping reads: '
+                   f'{"; ".join(reads) or "none"}')
+    return (found if not wanted else seen == set(wanted)), out
+
+
+def cmd_mapping_read(mappings, module, facets, *pairs):
+    """(a): the windows read MODULE's mapping from the mock shared cache (`mapping_reads`). Prints each window's mapping
+    requests, then the targets of the mock's mappings and aliases."""
+    ok, lines = mapping_reads(mappings, module, facets, pairs)
+    print('\n'.join(lines))
     held = Counter(f'{p.parent.name}: {t}' for p, t in mock_mappings(mappings))
     print('mock shared cache mappings now: ' + ', '.join(f'{k} x{n}' for k, n in sorted(held.items())))
-    if not found:
-        print(f"(a) no command of the cell or of its reference read {module}'s mapping from the mock shared cache")
+    if not ok:
+        what = 'the mapping under the input hash' if facets == '-' else f'the mappings of {facets}'
+        print(f"(a) no command of the cell or of its reference read {module}'s {what} from the mock shared cache")
         sys.exit(1)
+
+
+def cmd_mapping_read_selftest():
+    """The control of `mapping_reads`: a read of T.A's mapping under the cell's input hash, or of both named facets'
+    mappings, answered 200, counts; a read of another input hash (also one whose mapping is T.A's), of another target,
+    of a facet where none is named, of one named facet but not the other, or one not answered 200, does not."""
+    d = Path(tempfile.mkdtemp(dir=W))
+    for h, t in (('aaaa', 'T.A'), ('bbbb', 'T.A'), ('cccc', 'T.B'), ('dddd', 'cutoff/+T.A:c.o.export'),
+                 ('eeee', 'cutoff/+T.A:dynlib'), ('ffff', 'cutoff/+T.B:dynlib')):
+        (d / f'{h}.json').write_text(json.dumps({'target': t}))
+    get = lambda h, st=200: f'GET /ok/a0/scope/in/{h}.json -> {st} auth=none gen=-'
+    cases = [
+        ('the cell input hash', '-', 'aaaa', [get('aaaa')], True),
+        ('another input hash of T.A', '-', 'aaaa', [get('bbbb')], False),
+        ('another target', '-', 'cccc', [get('cccc')], False),
+        ('the cell input hash, not answered 200', '-', 'aaaa', [get('aaaa', 404)], False),
+        ('no input hash', '-', '', [get('aaaa')], False),
+        ('a facet where none is named', '-', 'aaaa', [get('dddd'), get('eeee')], False),
+        ('both named facets', 'c.o.export,dynlib', 'aaaa', [get('dddd'), get('eeee')], True),
+        ('one named facet', 'c.o.export,dynlib', 'aaaa', [get('dddd')], False),
+        ("another module's facets", 'c.o.export,dynlib', 'aaaa', [get('ffff'), get('dddd')], False),
+        ('the module mapping where facets are named', 'c.o.export,dynlib', 'aaaa', [get('aaaa')], False),
+    ]
+    bad = []
+    for i, (name, facets, h, window, want) in enumerate(cases):
+        w = d / f'w{i}.mock'
+        w.write_text('\n'.join(window) + '\n')
+        got, _ = mapping_reads(str(d), 'T.A', facets, (h, str(w)))
+        print(f'mapping-read control: {name}: {"counts" if got else "does not count"}{"" if got == want else " (wrong)"}')
+        if got != want:
+            bad.append(name)
+    sys.exit(1 if bad else 0)
 
 
 def cmd_restored(entry_file):
@@ -1010,7 +1057,7 @@ COMMANDS = {
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
     'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
-    'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only,
+    'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only, 'mapping-read-selftest': cmd_mapping_read_selftest,
 }
 
 if __name__ == '__main__':

@@ -53,9 +53,10 @@ cell_variants() {
     F2) echo c0 c1; if [ "$cmd" = pack ]; then echo c0:cfile; fi ;;
     F4) echo c0:local c0:fail c1:local c1:fail ;;
     F11) echo c0:up c0:down c1:up c1:down ;;
-    F13 | F14)
+    F13)
       echo c0:missing c1:missing c1:missing.ac c0:stale c1:stale c1:stale.ac c0:nrec c1:nrec c1:nrec.ac \
         c1:usepack c1:usepack.ac c0:native ;;
+    F14) echo c0:absent c1:absent c1:absent.ac c0:native ;;
     F15) for c in $(combos); do echo "c1:lost.$c c1:present.$c"; done ;;
     F16)
       for c in $(combos); do
@@ -331,8 +332,8 @@ fault_setup() {
         usepack) rm -f "$T/$OUT/A.usepack" ;;
         native) remote_build "$L-dynlib" "$T" +T.A:dynlib ;;
       esac
-      # Then only the mock shared cache holds F14's T.A, but in `native`, whose precompiled outputs it supplies: their
-      # keys in the Lake cache do not mix in LAKE_REMOTE_CACHE (`mixNativeService`), which the cell's command sets
+      # F14 `absent`: then only the mock shared cache holds T.A. `native` keeps it there, as the mock supplies its
+      # precompiled outputs: their keys in the Lake cache do not mix in LAKE_REMOTE_CACHE (`mixNativeService`)
       if [ "$fault" = F14 ] && [ "$gvar" != native ]; then mx drop-module "$T" "$d/cache" T.A "$(cat "$d/A.input")"; fi ;;
     F15 | F15u)
       sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$T/T/A.lean"
@@ -725,8 +726,10 @@ assert_command() {
       same_value "$(cat "$C/on/A-shared")" present
     check_py "(a) the reference's first build restores T.A from the mock shared cache" shared-restore \
       "$W/g/$key/$ref-b1.jsonl" T.A
+    local facets=-
+    if [ "$var" = native ]; then facets=c.o.export,dynlib; fi
     check_py "(a) a command of the cell or of its reference reads T.A's mapping from the mock shared cache" \
-      mapping-read "$MAPPINGS" T.A "$(cat "$C/on/A.input")" "$W/$L/on-cmd.mock" "$(cat "$C/off/A.input")" \
+      mapping-read "$MAPPINGS" T.A "$facets" "$(cat "$C/on/A.input")" "$W/$L/on-cmd.mock" "$(cat "$C/off/A.input")" \
       "$W/$L/off-cmd.mock" "$(cat "$G/off/A.input")" "$G/$ref.mock"
   fi
   case $EXP in
