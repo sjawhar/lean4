@@ -88,6 +88,10 @@ Knobs, all through the environment:
   FAKE_EXTRA_OUTPUT_TARGET a target name: its result also names an output that the request did not
                       declare, whose blob is in the CAS
   FAKE_MALFORMED_TARGET a target name: its result's `exitCode` is a string, not a number
+  FAKE_READS_TARGET   `TARGET:missing` or `TARGET:v99`: that target's result leaves out the compile's read record
+                      (the output `reads.json`), or names in its place one of version 99, whose blob is in the CAS,
+                      as a bridge that drops `--reads` or a record of another format; the action cache keeps the
+                      original result
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
@@ -287,6 +291,21 @@ def undeclared():
         os.remove(tmp)
 
 
+def tamper_reads(res, target):
+    """`res` as FAKE_READS_TARGET changes it for `target` (see the top); the action cache keeps the original."""
+    reads_target, _, mode = (os.environ.get("FAKE_READS_TARGET") or "").rpartition(":")
+    if not reads_target or reads_target != target or not res.get("outputs"): return res
+    outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
+    if mode == "v99":
+        fd, tmp = tempfile.mkstemp(prefix="fake-reads-")
+        try:
+            with os.fdopen(fd, "wb") as f: f.write(b'{"version":99,"reads":[]}')
+            outs.append({"rel": "reads.json", "digest": put(tmp), "executable": False})
+        finally:
+            os.remove(tmp)
+    return dict(res, outputs=outs)
+
+
 def wait_at_barrier(kind, mark, release, target):
     var = f"FAKE_{kind.upper()}_BARRIER"
     prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
@@ -473,6 +492,7 @@ def run(p):
             misreport_output_digests(res)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
+        res = tamper_reads(res, target)
         wait_at_barrier("answer", "ran", "answer", target)
         return res
     finally:

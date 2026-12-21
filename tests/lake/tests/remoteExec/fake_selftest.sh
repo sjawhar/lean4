@@ -703,6 +703,29 @@ def workspace_dirs():
           json.dumps(linked))
 
 
+# --- FAKE_READS_TARGET: that target's result leaves out `reads.json`, or names a version-99 one in the CAS; another
+# target's result keeps the real one
+@case
+def reads_tamper():
+    r = sh("printf '{\"version\":4}' > reads.json; printf o > out.olean", outputs=["out.olean", "reads.json"],
+           target="T.R")
+    rels = lambda res: sorted(o["rel"] for o in res["outputs"] or [])
+    b = greeted(FAKE_READS_TARGET="T.R:missing")
+    missing = result(b.call("run", r))
+    other = result(b.call("run", dict(r, target="T.S")))
+    b.close()
+    b = greeted(FAKE_READS_TARGET="T.R:v99")
+    v99 = result(b.call("run", r))
+    b.close()
+    digest = [o["digest"] for o in v99["outputs"] if o["rel"] == "reads.json"]
+    blob = os.path.join(work, "cas", digest[0].split("/")[0]) if digest else ""
+    check("FAKE_READS_TARGET=T:missing leaves out reads.json, and another target keeps it",
+          rels(missing) == ["out.olean"] and rels(other) == ["out.olean", "reads.json"], json.dumps([missing, other]))
+    check("FAKE_READS_TARGET=T:v99 names a version-99 reads.json whose blob is in the CAS",
+          rels(v99) == ["out.olean", "reads.json"] and os.path.exists(blob)
+          and json.load(open(blob)).get("version") == 99, json.dumps(v99))
+
+
 @case
 def wrong_output_digest():
     usage, resolved = "lib/t/T/B.usage", "lib/t/T/B.resolved"
