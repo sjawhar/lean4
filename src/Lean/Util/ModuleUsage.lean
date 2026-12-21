@@ -70,10 +70,12 @@ namespace Lean.ModuleUsage
 @[extern "lean_usage_register_digested"]
 private def registerDigestedTables (names : @& Array Name) : BaseIO Unit := pure ()
 
-/-- Installs only the existing own-digest inventory for precise extension lookups. -/
+/-- Installs only the existing own-digest inventory for precise extension lookups, and seals the toolchain's
+registrations (`sealToolchainCode`) before the compile's imports run their initializers. -/
 def prepareReadRecording : BaseIO Unit :=
   unless Internal.isStage0 () do
     registerDigestedTables (digestedOwnTables.toArray ++ #[`Lean.exportedAxiomsExt])
+    sealToolchainCode
 
 /-- Everything of `c`'s kernel data except its own name and the meaning of the constants it refers to; its mutual
 block (`all`), which the import compares between two copies of a theorem (`subsumesInfo`), tags `c` instead of naming
