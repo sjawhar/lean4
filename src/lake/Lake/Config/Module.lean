@@ -135,10 +135,18 @@ The path of the module's `.resolved` record (`Lake.UsagePack`): the file Lean wr
 
 /--
 The module's read record (`Lake.ModuleReads`): the files its last compile read outside the inputs Lake handed it, with
-their fingerprints. Absent when that compile read none.
+their fingerprints. Every compile writes it, a known empty one included.
 -/
 @[inline] public def readsFile (self : Module) : FilePath :=
   self.leanLibPath "reads.json"
+
+/--
+The read record that the module's compile on the build service wrote there (`lean --reads`, the action's output
+`reads.json`), as the service returned it: Lake reads it into the module's own record (`ModuleReads.ofServiceRecord`)
+and removes it.
+-/
+@[inline] public def serviceReadsFile (self : Module) : FilePath :=
+  self.leanLibPath "service-reads.json"
 
 @[inline] public def oleanServerFile (self : Module) : FilePath :=
   self.leanLibPath "olean.server"

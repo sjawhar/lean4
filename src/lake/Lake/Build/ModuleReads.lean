@@ -43,38 +43,35 @@ namespace Lake
 open Lean System
 
 /-- The format version of a module's read record (`ModuleReads`); Lake reads a record of another version as unknown. -/
-public def moduleReadsVersion : Nat := 1
+public def moduleReadsVersion : Nat := 2
 
 /--
 The files that a module's compile read outside the inputs Lake handed it, each with its fingerprint (`readFingerprint`),
 sorted by path. A path under the module's package directory is relative to it, so that the record holds in another
 checkout of the workspace. A record that is not `known` comes in two kinds. A lost one (Lake could not read it, or a
 built module has none) keys the module with a value no other build has, so that it compiles until a compile writes a
-record Lake can read. The marker of a compile whose reads were not recorded (`notRecorded`: a compile on the build
-service, whose input root holds only the inputs Lake hands it) keys it with a stable value, so that an exact replay
-with every input unchanged stays up to date. Nothing keeps or restores a module with either kind across a changed
-input (`ModulePreSetup.readsKnown`).
+record Lake can read. The record of a compile on the build service that read a file of the action's input root that
+Lake did not hand it (`staged`: a file or directory the service's client staged, which Lake does not model) keys it with a value no
+other build has too: the next build in service mode sends its request again, and the service's action digest decides
+(its action cache answers when nothing changed), while a tree outside service mode compiles it. Nothing keeps or
+restores a module with a record of any of these kinds across a changed input (`ModulePreSetup.readsKnown`).
 -/
 public structure ModuleReads where
   known : Bool := true
-  /-- With `known` false: the explicit marker of a compile whose reads were not recorded, rather than a lost record. -/
-  notRecorded : Bool := false
+  /-- With `known` false: the names in the action's input root of the files that a compile on the build service read
+  and Lake did not hand it, present or missing (`ModuleReads.ofServiceRecord`). -/
+  staged : Array String := #[]
   files : Array (String × String) := #[]
   deriving Inhabited, BEq, Repr
 
 /-- A record Lake lost or could not read. -/
 public def ModuleReads.unknown : ModuleReads := {known := false}
 
-/-- The marker of a compile whose reads were not recorded (`ModuleReads`). -/
-public def ModuleReads.notRecordedMarker : ModuleReads := {known := false, notRecorded := true}
-
-/--
-The record as JSON: `{"version": moduleReadsVersion, "known": …, "recorded": …, "files": [[path, fingerprint], …]}`;
-`recorded` is false only for the marker of a compile whose reads were not recorded.
--/
+/-- The record as JSON: `{"version": moduleReadsVersion, "known": …, "staged": [name, …], "files": [[path, fingerprint],
+…]}`. -/
 public def ModuleReads.toJson (self : ModuleReads) : Json :=
   Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
-    ("recorded", Lean.toJson !self.notRecorded), ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
+    ("staged", Lean.toJson self.staged), ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
 
 public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let v ← j.getObjValAs? Nat "version"
@@ -83,8 +80,8 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let files ← files.mapM fun e =>
     if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"
   let known ← j.getObjValAs? Bool "known"
-  let notRecorded := !known && (j.getObjValAs? Bool "recorded").toOption == some false
-  return {known, notRecorded, files}
+  let staged ← j.getObjValAs? (Array String) "staged"
+  return {known := known && staged.isEmpty, staged, files}
 
 /--
 Reads the module's record at `file`. A record that cannot be read or is of another version is unknown, and so is a
@@ -139,17 +136,16 @@ public def ModuleReads.refresh (self : ModuleReads) (pkgDir : FilePath) : IO Mod
 
 /--
 The trace a record adds to the module's local trace: none for a known record with no files; each file's path and
-fingerprint otherwise; for the marker of a compile whose reads were not recorded, a stable value; for a lost record, a
-value no other build has.
+fingerprint otherwise; for a lost record, and for the record of a service compile that read files Lake did not hand it
+(`staged`), a value no other build has.
 -/
 public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) := do
   unless self.known do
-    if self.notRecorded then
-      return some <| .ofHash (Hash.ofString "read record: not recorded") "reads: not recorded"
     let nonce ← IO.monoNanosNow
     let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
     let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0
-    return some <| .ofHash (Hash.ofString s!"unknown read record {nonce} {salt}") "reads: unknown"
+    let what := if self.staged.isEmpty then "unknown" else "staged"
+    return some <| .ofHash (Hash.ofString s!"{what} read record {nonce} {salt}") s!"reads: {what}"
   if self.files.isEmpty then return none
   return some <| self.files.foldl (init := .nil "reads") fun t (p, f) =>
     t.mix (.ofHash (Hash.ofString s!"{p}\n{f}") s!"read: {p} {f}")
@@ -209,7 +205,7 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
     (dropDirs toolDirs : Array String) (pkgDir : String) : IO (ModuleReads × Bool) := do
   let .ok text ← (IO.FS.readFile file).toBaseIO | return (.unknown, false)
   let .ok j := Json.parse text | return (.unknown, false)
-  unless j.getObjValAs? Nat "version" matches .ok 3 do return (.unknown, false)
+  unless j.getObjValAs? Nat "version" matches .ok 4 do return (.unknown, false)
   let .ok reads := j.getObjValAs? (Array (Array String)) "reads" | return (.unknown, false)
   let .ok (sysroot : String) := j.getObjValAs? String "sysroot" | return (.unknown, false)
   let .ok (libDir : String) := j.getObjValAs? String "libDir" | return (.unknown, false)
@@ -240,5 +236,55 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
     unchanged := unchanged && (← readState p) == state
     files := files.push (rel, fp)
   return ({files := files.qsort (fun a b => compare a.1 b.1 == .lt)}, unchanged)
+
+/--
+The record of a compile on the build service from the file `lean --reads` wrote there (`Lean.ReadRecord`, version 4,
+whose `cwd` is the action's input root), in Lake's terms. A path outside the input root is left out: the runner image's
+files, which the service's pairing binds, and the remote toolchain, keyed by its identity. A path of the input root
+that Lake handed the action (`handed`: each name in the input root with its local path; the outputs are among them) is
+left out too, except a compile-time read of an import's artifact (`imports`) with the usage cutoff on (`cutoff`),
+which is keyed by the local artifact's fingerprint, as `ofLeanRecord` keys it; such a file is relative to the
+package's directory `pkgDir` when it is under it. A directory of the input root's layout (the root, or a directory
+that holds a handed name), when the compile only looked it up, is left out as well. Any other path of the input root,
+present or missing (a file the client staged: a declared file or directory, an import's source; a listing of a
+directory of the layout, which shows the client's files with Lake's), is `staged`: the record is not known, and the
+next build in service mode sends the module's request again instead of keeping it (`ModuleReads.trace?`). A missing or
+unreadable file, or one of another version, is an unknown record.
+-/
+public def ModuleReads.ofServiceRecord (file : FilePath) (handed : Std.HashMap String FilePath)
+    (imports : Std.HashSet String) (cutoff : Bool) (pkgDir : String) : IO ModuleReads := do
+  let .ok text ← (IO.FS.readFile file).toBaseIO | return .unknown
+  let .ok j := Json.parse text | return .unknown
+  unless j.getObjValAs? Nat "version" matches .ok 4 do return .unknown
+  let .ok reads := j.getObjValAs? (Array (Array String)) "reads" | return .unknown
+  let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
+  let root := normalizePath cwd
+  let mut layout : Std.HashSet String := {""}
+  for (name, _) in handed do
+    let parts := name.splitOn "/"
+    for n in [1:parts.length] do
+      layout := layout.insert ("/".intercalate (parts.take n))
+  let mut files : Array (String × String) := #[]
+  let mut staged : Array String := #[]
+  for r in reads do
+    let some (r0 : String) := r[0]? | return .unknown
+    let some (phases : String) := r[2]? | return .unknown
+    let p := normalizePath r0
+    unless isUnder root p do continue
+    let name := match p.dropPrefix? (root ++ "/") with
+      | some rest => rest.toString
+      | none => ""
+    if let some loc := handed[name]? then
+      if imports.contains name && cutoff && phases.contains 'c' then
+        let l := normalizePath loc
+        let rel := match l.dropPrefix? (pkgDir ++ "/") with
+          | some rest => rest.toString
+          | none => l
+        files := files.push (rel, ← readFingerprint loc)
+    else if !(layout.contains name && !phases.contains 'l') then
+      staged := staged.push name
+  if staged.isEmpty then
+    return {files := files.qsort (fun a b => compare a.1 b.1 == .lt)}
+  return {known := false, staged := staged.qsort (fun a b => compare a b == .lt)}
 
 end Lake

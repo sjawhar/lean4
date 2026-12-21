@@ -89,8 +89,8 @@ read through the runtime's file system functions (`IO.FS.Handle.mk` for reading,
 `metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath`, and `CompactedRegion.read`, which reads `.olean`s) and
 the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds them), each made absolute against the
 working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
-modification time, or `absent`) and whether the header's import read it, compile-time code did, or both
-(`Lean.ReadRecord.whileHeader`). Lake hashes the paths into the module's key, so that a file that compile-time code
+modification time, or `absent`), whether the header's import read it, compile-time code did, or both
+(`Lean.ReadRecord.whileHeader`), and whether a read listed it as a directory (`System.FilePath.readDir`). Lake hashes the paths into the module's key, so that a file that compile-time code
 reads (e.g., with `include_str`), or an import artifact the header resolves outside the inputs Lake hands it, is part
 of it, as a C compiler's dependency file (`-MD`) makes a header part of an object's, and compares each state with the
 file's after the compile, to tell whether the file changed while the compile ran. The runtime records nothing until
@@ -103,6 +103,7 @@ struct read_record_entry {
     std::string state;   // the file's state at its first read
     bool header = false; // read by the header's import
     bool code = false;   // read by compile-time code
+    bool listed = false; // listed as a directory (`readDir`), not only looked up
 };
 // Each path read
 static std::unordered_map<std::string, read_record_entry> & read_record() {
@@ -160,7 +161,7 @@ static std::string read_state(std::string const & p) {
 #endif
 }
 
-extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
+static void record_read(char const * path, bool listed) {
     if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
     std::string p(path);
 #ifndef LEAN_WINDOWS
@@ -175,16 +176,23 @@ extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
         auto it = read_record().find(p);
         if (it != read_record().end()) {
             if (header) it->second.header = true; else it->second.code = true;
+            if (listed) it->second.listed = true;
             return;
         }
     }
     read_record_entry e;
     e.state = read_state(p);
     if (header) e.header = true; else e.code = true;
+    e.listed = listed;
     lock_guard<mutex> lock(read_record_mutex());
     auto r = read_record().emplace(std::move(p), e);
-    if (!r.second) { if (header) r.first->second.header = true; else r.first->second.code = true; }
+    if (!r.second) {
+        if (header) r.first->second.header = true; else r.first->second.code = true;
+        if (listed) r.first->second.listed = true;
+    }
 }
+
+extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) { record_read(path, false); }
 
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
     if (!g_read_record_on.load(std::memory_order_acquire)) return;
@@ -224,8 +232,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
 }
 
 /* ReadRecord.take : IO (Array (String × String × String)): each path read so far with its state at its first read and
-   the phases that read it (`h` the header's import, `c` compile-time code, `hc` both), sorted by path; recording goes
-   on */
+   the phases that read it (`h` the header's import, `c` compile-time code, `hc` both), followed by `l` when a read
+   listed it as a directory, sorted by path; recording goes on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
     std::vector<std::pair<std::string, read_record_entry>> entries;
     {
@@ -236,7 +244,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
               [](auto const & a, auto const & b) { return a.first < b.first; });
     object * arr = array_mk_empty();
     for (auto const & e : entries) {
-        std::string kinds = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "");
+        std::string kinds = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "") +
+            (e.second.listed ? "l" : "");
         object * inner = alloc_cnstr(0, 2, 0);
         cnstr_set(inner, 0, mk_string(e.second.state));
         cnstr_set(inner, 1, mk_string(kinds));
@@ -1295,7 +1304,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_dir(b_obj_arg dirname) {
         return mk_embedded_nul_error(dirname);
     }
     object * arr = array_mk_empty();
-    lean_io_record_read(dirname_ptr);
+    record_read(dirname_ptr, true);
     DIR * dp = opendir(dirname_ptr);
     if (!dp) {
         return io_result_mk_error(decode_io_error(errno, dirname));

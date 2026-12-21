@@ -429,8 +429,8 @@ qa_chain() {
 # installs the mappings. The service compiled the modules, so their mappings are under the key of a service compile.
 # NAME-svc, in service mode, finds each one (`Module.fetchRemote`), but an archive keeps no service record, so each
 # module goes to the service, whose action cache answers from the row's runs, and nothing compiles (as lines L5e). NAME,
-# outside service mode, never computes that key: it never receives the outputs of a compile whose reads were not
-# recorded (digests D20), and compiles Rx.QB and its imports. NAME-svc ends with the bytes that the row's tree holds
+# outside service mode, computes that key too, since the service's compiles have known read records (digests D20): it
+# unpacks Rx.QB and its imports, and compiles nothing. Both end with the bytes that the row's tree holds
 o_restore() {
   local tree=$PWD m t
   for t in "$1-svc" "$1"; do
@@ -447,16 +447,13 @@ o_restore() {
       test_run cache add "$D/outputs.jsonl"
       lake_out build Rx.QB
       if [ "$t" = "$1" ]; then
-        for m in QA0 QA W QB; do match_text "Built Rx.$m" produced.out; done
+        for m in QA0 QA W QB; do match_text "Unpacked Rx.$m" produced.out; done
+        no_match_text "Built Rx." produced.out
       else
         match_text "lake: remote: ok; 4 cached (0 from manifest), 0 executed, 0 local;" produced.out
       fi
     )
-    # The service-mode tree holds the service's bytes; a local compile's `.olean` differs from the service's from its
-    # data size on (char 89, after the 88-byte header), so the local tree's are not compared
-    if [ "$t" = "$1-svc" ]; then
-      for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
-    fi
+    for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
   done
 }
 

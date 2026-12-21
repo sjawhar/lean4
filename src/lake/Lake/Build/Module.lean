@@ -2204,8 +2204,29 @@ def Module.remoteOutputFiles (mod : Module) (usage : Bool) : List (String × Str
     (remoteLibPath mod "ir.sig", "ir.sig", mod.irSigFile),
     (remoteLibPath mod "ir", "ir", mod.irFile),
     (remoteIrPath mod "c", "c", mod.cFile),
-    (remoteIrPath mod "bc", "bc", mod.bcFile)]
+    (remoteIrPath mod "bc", "bc", mod.bcFile),
+    (serviceReadsName, "reads", mod.serviceReadsFile)]
   if usage then files ++ mod.remoteUsageFiles else files
+
+/--
+The read record of the module's compile on the build service (`Module.serviceReadsFile`, as the service returned it), in
+Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`). The service's file
+goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
+-/
+def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
+  let cwd ← IO.currentDir
+  let names : Std.HashMap String FilePath :=
+    handed.names.foldl (init := {}) fun m (n, p) => m.insert n (FilePath.mk (normalizePath (cwd / p)))
+  let imports : Std.HashSet String := handed.imports.foldl (init := {}) (·.insert ·)
+  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile names imports (← usageCutoffEnabled)
+    (normalizePath (cwd / mod.pkg.dir))
+  removeFileIfExists mod.serviceReadsFile
+  return reads
+
+/-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not
+known covers nothing another build computes (`ModuleReads.trace?`). -/
+def ModuleOutputArtifacts.cacheIfKnown (arts : ModuleOutputArtifacts) (reads : ModuleReads) : ModuleOutputArtifacts :=
+  if reads.known then arts else {arts with olean := {arts.olean with cacheSkipped := true}}
 
 /-- The import artifacts `old` of a module with the paths of its promoted outputs `arts` (`ModuleService.promoted?`). -/
 def ModuleOutputArtifacts.importArtifacts (arts : ModuleOutputArtifacts) (old : ImportArtifacts) : ImportArtifacts :=
@@ -3484,24 +3505,23 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
   let msg (what : String) := s!"promoting {mod.name}: {what}"
-  -- The service's compile records no reads (the service returns no read record yet): the promoted outputs have the
-  -- marker of a compile whose reads were not recorded (`Lake.ModuleReads`), and their trace and Lake cache entry are
-  -- under the key with that marker, a stable one, so that an exact replay stays up to date, and so does a restore of
-  -- another process's promotion, while nothing keeps or restores the module across a changed input
-  -- (`ModulePreSetup.readsKnown`). The input lock and the request stay those of the module's input before the
-  -- promotion.
-  let promoted := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
+  -- The restore of another process's promotion looks under the key of a compile that read only its handed inputs (a
+  -- known empty record): a promotion whose compile read a file the client staged has no Lake cache entry
+  -- (`ModuleOutputArtifacts.cacheIfKnown`), so its module goes to the service. The input lock and the request stay
+  -- those of the module's input before the promotion.
+  let handedOnly := presetup.withReads {} none
+  let handed ← IO.mkRef ({} : ServiceHanded)
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
-  let localHash? := if usage then some promoted.localTrace.hash else none
+  let localHashOf (p : ModulePreSetup) := if usage then some p.localTrace.hash else none
   let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
     if usage then
-      let .ok trace ← mod.retraceInputs promoted s | return none
-      mod.restorePromoted? trace localHash?
+      let .ok trace ← mod.retraceInputs handedOnly s | return none
+      mod.restorePromoted? trace (localHashOf handedOnly)
     else
-      mod.restorePromoted? (← mod.retrace promoted s) localHash?
+      mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s usage source? incompatibleSetup?) restore?
+    (mod.serviceRequest presetup s usage source? incompatibleSetup? (handed? := some handed)) restore?
     (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
@@ -3518,6 +3538,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let inputs? ← inlineUsageInputs? source?
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let materializeEpoch ← remoteEpoch
+  -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
+  removeFileIfExists mod.serviceReadsFile
   let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
   -- The files can hold other bytes now
   mod.clearOutputHashes
@@ -3530,14 +3552,18 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.usageFile
     removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
-  ModuleReads.notRecordedMarker.save mod.readsFile
+  -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
+  let reads ← mod.serviceReads (← handed.get)
+  reads.save mod.readsFile
+  let promoted := presetup.withReads reads (← reads.trace?)
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   -- the trace written below keeps the log of the trace it replaces
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s record usage inputs?
     (do return (← readTraceFile mod.traceFile).log)
+  let arts := arts.cacheIfKnown reads
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
-      (localHash? := localHash?) (remote? := some record)
+      (localHash? := localHashOf promoted) (remote? := some record)
     mod.cacheRemoteOutputs promoted depTrace.hash arts record usage
   let arts ← mod.notePromoted depTrace hadLtar arts
   return .ok {record, promoted? := some arts}
@@ -3547,10 +3573,10 @@ that it takes by digest with its local path. An import's file whose digest is on
 dynlib of the head that the request takes by digest stays so. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (byPath : Array RemoteExec.Digest) :
+    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? byPath
+  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? (handed? := handed?) byPath
   | .error e => return .error e
 
 /--
@@ -3590,7 +3616,7 @@ package's name can make.
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (byPath : Array RemoteExec.Digest) :
+    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let mut serviceArts := setup.importArts
@@ -3642,7 +3668,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     argv := argv ++ #["-c", cRel]
   if hasLLVM then
     argv := argv ++ #["-b", bcRel]
-  argv := argv ++ #["--setup", "setup.json", "--json"]
+  -- Every compile writes its read record, as a local one does (`Module.buildLean`): at a fixed name in the input root, a
+  -- declared output (`serviceReadsName`)
+  argv := argv ++ #["--setup", "setup.json", "--json", s!"--reads={serviceReadsName}"]
   let mut outs := #[oleanRel, ileanRel]
   if presetup.isModule then
     outs := outs ++ #[remoteLibPath mod "olean.server", remoteLibPath mod "olean.private"]
@@ -3654,6 +3682,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     outs := outs.push bcRel
   if usage then
     outs := outs ++ (mod.remoteUsageFiles.map (·.1)).toArray
+  outs := outs.push serviceReadsName
   outs := outs.qsort (fun a b => compare a b == .lt)
   let inline? : Option InlineModuleSource ← id do
     let some source := source? | return none
@@ -3674,6 +3703,16 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     return .error e
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
+  -- What the request hands the action, by its name in the input root (`Module.serviceReads`): an inline source under
+  -- each of its names too
+  if let some ref := handed? then
+    let srcNames := if inline?.isSome then srcRels.map ((·, presetup.srcFile)) else #[]
+    ref.set {
+      names := inputs.map (fun (path, rel) => (rel, path)) ++ srcNames ++
+        digestInputs.map (fun (path, rel, _) => (rel, path)) ++ #[("setup.json", mod.setupFile)] ++
+        (mod.remoteOutputFiles usage).toArray.map (fun (rel, _, path) => (rel, path))
+      imports := importFiles.map (·.2)
+    }
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
     | some source =>
@@ -3738,7 +3777,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) : JobM RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
-  let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup?)
+  let handed ← IO.mkRef ({} : ServiceHanded)
+  let (runEpoch, r) ← match ← runRetryingLost s
+      (mod.serviceRequest presetup s usage source? setup? (handed? := some handed))
       (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
     | .error e => e.leave s outcome attempt pos
@@ -3761,6 +3802,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
   mod.clearOutputHashes
+  -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
+  removeFileIfExists mod.serviceReadsFile
   -- Replay the compile's output and fail on a bad exit, as a local compile does.
   let out : IO.Process.Output := {
     exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
@@ -3782,17 +3825,19 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   outcome.set (run.asError "source-changed")
   mod.checkSourceUnchanged presetup
   outcome.set (run.asError "materialize")
-  -- The service's compile records no reads (the service returns no read record yet): it has the marker of a compile
-  -- whose reads were not recorded (`Lake.ModuleReads`), and its trace is the key with that marker, a stable one, so
-  -- that an exact replay stays up to date while nothing keeps or restores it across a changed input
-  -- (`ModulePreSetup.readsKnown`)
-  ModuleReads.notRecordedMarker.save mod.readsFile
-  let presetup := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
+  -- The compile's read record in Lake's terms (`Module.serviceReads`): with only handed inputs read, a known record,
+  -- which keys the module as a local compile's does; with a file of the input root that Lake did not hand (one the
+  -- client staged), a record that is not known, whose key no other build computes: the next build in service mode
+  -- sends the request again and the service's action digest decides, a tree outside service mode compiles the module,
+  -- and the outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
+  let reads ← mod.serviceReads (← handed.get)
+  reads.save mod.readsFile
+  let presetup := presetup.withReads reads (← reads.trace?)
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   -- the log that `buildAction` saves in the trace: every entry from the request on
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs?
     (do return (← getLog).takeFrom pos)
-  return {arts, record, outcome := run, depTrace}
+  return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 
 /--
 Whether outputs go to the service, given the record of those that the caller would use and whether they come from an
@@ -3822,11 +3867,13 @@ and after the service's run, of the descriptions of its outputs. Returns `none` 
 (`useService`, `retryWhileUnavailable`): the caller then fetches the module on this machine (`fetchLocal`) and sets
 the module's line. Every other path sets the line (`line`).
 
-A service compile's outputs carry the marker of a compile whose reads were not recorded, and are traced and cached
-under the key with that marker (`Lake.ModuleReads`). A tree that has no record of the module (it never built it) looks
-that key up in the Lake cache too, after its own: a hit is an exact replay of the same service action, whose key covers
-every input the action was given. A tree outside service mode never computes that key, so it never restores the
-outputs of a compile whose reads were not recorded.
+A service compile's outputs carry its read record in Lake's terms (`Module.serviceReads`). With only handed inputs read,
+they are traced and cached under the key of the module's inputs after the request promoted them, with that known
+record; a tree that has no record of the module (it never built it) looks the key with an empty record up in the Lake
+cache too, after its own: a hit is an exact replay of the same service action, whose key covers every input the action
+was given. A compile that read a file of the input root that Lake did not hand it (one the client staged) has a record
+that is not known: its key is one no other build computes, so the next build sends the request again, and its outputs
+get no Lake cache entry, so no other tree restores them without the service deciding.
 -/
 def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
     (savedTrace : SavedTrace)
@@ -3852,15 +3899,15 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if let some arts ← fromCache savedTrace needRecord none then
       line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
       return some arts
-    -- With no record of the module here, the key of a service compile of its inputs, which a Lake cache entry of
-    -- another tree's service build has
+    -- With no record of the module here, the key of a service compile of its inputs that read only what the request
+    -- handed it, which a Lake cache entry of another tree's service build has
     unless (← mod.readsFile.pathExists) do
-      let marker := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
-      let markerTrace ← mod.retrace marker s
+      let handedOnly := presetup.withReads {} none
+      let handedTrace ← mod.retrace handedOnly s
       line.found.set none
-      if let some arts ← fromCache savedTrace needRecord (some (marker, markerTrace.hash)) then
-        setTrace markerTrace
-        serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name markerTrace.hash))
+      if let some arts ← fromCache savedTrace needRecord (some (handedOnly, handedTrace.hash)) then
+        setTrace handedTrace
+        serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name handedTrace.hash))
         line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
         return some arts
     return none
@@ -4190,9 +4237,9 @@ where
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
     -- An entry's key covers every input of its compile, so a hit is an exact replay. Outside service mode (`line?`
-    -- none), a module whose read record is not known restores nothing: such a record is a service compile's marker or a
-    -- lost record, and a tree outside service mode never receives the outputs of a compile whose reads were not
-    -- recorded. In service mode the hit is the same service action (`Module.fetchRemote`).
+    -- none), a module whose read record is not known restores nothing: such a record is lost, or the record of a
+    -- service compile that read files the client staged, which no tree receives without the service deciding. In
+    -- service mode the hit is the same service action (`Module.fetchRemote`).
     unless presetup.readsKnown || line?.isSome do return .incomplete savedTrace none
     -- An archive of this input that this process could not unpack is not tried again.
     if (← rejectedArchives.atomically (return (← get).contains (mod.archiveKey inputHash)) : Bool) then

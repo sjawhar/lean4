@@ -438,8 +438,8 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     shutil.copy(sys.argv[2] + "/artifacts/" + v, sys.argv[3] + "/artifacts/")' \
     "$NW/N15.outputs.jsonl" "$LAKE_CACHE_DIR" "$fresh.cache"
   # The fresh tree is outside service mode: the mappings of service compiles (every module here was promoted or ran on
-  # the service) are under keys it never computes, since it never receives the outputs of a compile whose reads were
-  # not recorded (digests D20). It compiles every Lean module, with the bytes the service gave
+  # the service) are under the keys it computes, since those compiles' read records are known (digests D20). It unpacks
+  # every Lean module and compiles only the C objects, with the service's compiler, so all ends with the service's bytes
   (
     cd "$fresh"; unset LAKE_REMOTE_EXEC
     export LAKE_CACHE_DIR="$fresh.cache" LAKE_RESTORE_ARTIFACTS=true
@@ -448,12 +448,13 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     printf '#!/bin/sh\nexec env -i PATH="$LAKE_REMOTE_EXEC_PATH" "$LAKE_REMOTE_EXEC_CC" "$@"\n' > "$fresh.cc"
     chmod +x "$fresh.cc"
     LEAN_CC="$fresh.cc" lake_out build Use2 Nat0:shared
-    for m in Nat0.Tac Nat0.Use Nat0.Slow Nat0 Use2; do match_text "Built $m " produced.out; done
+    test_cmd "$PYTHON" -c 'import re, sys
+built = re.findall(r"Built (\S+)", open("produced.out").read())
+print(built)
+sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 0)'
   )
-  # The local C compiles take the service's compiler (`$fresh.cc`), so the native artifacts equal the first tree's; a
-  # local Lean compile's `.olean` differs from the service's from its data size on (char 89, after the 88-byte
-  # header), so those are not compared
-  for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export; do
+  for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export .lake/build/lib/lean/Nat0.olean \
+      .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
     test_cmd cmp "$f" "$fresh/$f"
   done
   rm -f "$down" "$log"
