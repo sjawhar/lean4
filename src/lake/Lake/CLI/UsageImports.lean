@@ -13,6 +13,7 @@ import Lake.Util.Sha256
 import Lean.Data.Json
 import Lean.Environment
 import Lean.Util.ModuleUsage
+import Lean.PrivateName
 import Lean.Util.Path
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -585,6 +586,13 @@ structure Analysis where
   rows : Array ReportRow := #[]
   problems : Array Problem := #[]
 
+/-- The extensions whose imported state does not depend on the order of the modules that provide it, so that an edit
+that reorders their providers changes nothing a reader can observe: `namespacesExt` joins its entries commutatively,
+a namespace being public when any provider makes it public (src/Lean/Namespace.lean:41-46). -/
+def orderFreeExtensions : Array Name := #[`Lean.namespacesExt]
+
+def orderFree (ext : Name) : Bool := orderFreeExtensions.contains (privateToUserName ext)
+
 /-- The analysis of the manifest `mj` against the read sets `sets` (`INTERFACE.md`, section The rule). -/
 def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint) :
     IO Analysis := do
@@ -848,6 +856,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut finals : Array (Array Nat) := deps
   let mut rows : Std.HashMap Nat ReportRow := {}
   let mut internal : Array Problem := #[]
+  -- Each reader's discovery order in the original graph, which no round changes
+  let mut beforeOrders : Std.HashMap Nat (Array Name) := {}
   repeat
     props := Array.replicate n none
     origins := Array.replicate n {}
@@ -940,31 +950,44 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           seen := seen + (if v &&& (v - 1) != 0 then 2 else 1)
           if seen ≥ 2 then return true
       return false
-    let mut violations : Array (Nat × String) := #[]
+    let mut violations : Array (Nat × String × Array Nat) := #[]
     for j in [0:n] do
       let some rs := readSets[j]! | continue
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
       let c := clo[j]!
       let keyed : Array (String × Bits) :=
         (rs.classes.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
-        (rs.scopes.filterMap fun (e, ns) =>
+        (rs.scopes.filterMap fun (e, ns) => if orderFree e then none else
           (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
-        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p))
+        (rs.states.filterMap fun e => if orderFree e then none else
+          (provStates[e]?).map fun p => (s!"the state of {e}", p))
       let keyed := keyed.filterMap fun (what, p) =>
         let q := (Bits.zeros n).unionInter p c
         if several q then some (what, q) else none
       if keyed.isEmpty then continue
-      let before ← discovery origStubs nodes[j]!.imports
+      if !beforeOrders.contains j then
+        beforeOrders := beforeOrders.insert j (← discovery origStubs nodes[j]!.imports)
+      let before := beforeOrders[j]!
       let after ← discovery finalStubs (finalImps j)
       for (what, q) in keyed do
         let inQ (m : Name) : Bool := (index[m]?.map q.get).getD false
-        unless before.filter inQ == after.filter inQ do
-          violations := violations.push (j, what)
+        let bf := before.filter inQ
+        let af := after.filter inQ
+        unless bf == af do
+          -- The first two providers whose places differ: only an edited edge that reaches one of them can move them
+          let first := ((List.range (max bf.size af.size)).find? fun k => bf[k]? != af[k]?).getD 0
+          let moved := (#[bf[first]?, af[first]?].filterMap id).filterMap (index[·]?)
+          violations := violations.push (j, what, moved)
           break
     if violations.isEmpty then break
-    for (j, what) in violations do
-      for k in (clo[j]!.set j).toArrayDesc do
-        if changed[k]! && !frozen.contains k then
+    for (j, what, moved) in violations do
+      let inClosure := (clo[j]!.set j).toArrayDesc.filter (changed[·]!)
+      let edits (k : Nat) : Array Nat :=
+        deps[k]!.filter (!finals[k]!.contains ·) ++ finals[k]!.filter (!deps[k]!.contains ·)
+      let culprits := inClosure.filter fun k =>
+        (edits k).any fun x => moved.any fun p => x == p || clo[x]!.get p
+      for k in if culprits.isEmpty then inClosure else culprits do
+        if !frozen.contains k then
           frozen := frozen.insert k s!"its edit would change the order of {what}, which {nodes[j]!.name} reads"
   -- Every need again, in the final graph
   let mut fclo : Array Bits := #[]
