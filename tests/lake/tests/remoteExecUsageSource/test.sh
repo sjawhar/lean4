@@ -244,15 +244,16 @@ PY
   export LAKE_CACHE_DIR="$W/race-promotion.cache" FAKE_CAS="$W/race-promotion.cas" FAKE_DOWN_FILE="$W/race-promotion.down"
   tree="$W/race-promotion"
   make_source_race "$tree"
-  cat > "$tree/T/W.lean" <<'LEAN'
+  # A compile gets none of Lake's environment (only `LEAN_PATH` and the variables `LAKE_LEAN_ENV` names): W holds the
+  # paths of the outage file and of the fake's log
+  cat > "$tree/T/W.lean" <<LEAN
 import T.B
 /-! This local compile brings the fake back after B has compiled. -/
 #eval show IO Unit from do
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | return
-  let down : System.FilePath := down
+  let down : System.FilePath := "$FAKE_DOWN_FILE"
   if !(← down.pathExists) then return
   IO.FS.removeFile down
-  let some log ← IO.getEnv "FAKE_LOG" | throw (IO.userError "missing FAKE_LOG")
+  let log : System.FilePath := "$W/race-promotion.requests"
   for _ in [0:1200] do
     if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
       -- The fake logs its answer just before Lake can process it.

@@ -14,7 +14,7 @@ import sys
 PACKAGE = 'cutoff'
 REMOTE_LIB = f'lib/{PACKAGE}.0/'
 LEGACY = {'u', 'v', 'k'}
-KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'closure', 'extra', 'importer', 'input'}
+KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'closure', 'extra', 'importer', 'input', 'log'}
 
 
 def read_json(path):

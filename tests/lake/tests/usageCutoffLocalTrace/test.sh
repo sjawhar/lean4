@@ -164,7 +164,7 @@ key_set() {
 # The required fields: all that `FromJson UsekeySidecar` and `FromJson UsageImport` read, and the format version.
 # The optional ones are `kept` and `input`. `importer.sealedReads` and `importer.sealedReadsComplete` are the readers
 # past the seal that the importer's decision binds (`UsageImport`, LINUX-2693): a key without either is no key.
-fields=$(echo version local usage olean modsys closure extra importer \
+fields=$(echo version local usage olean modsys closure extra log importer \
   importer.closure importer.extDecls importer.extInsts importer.extMods importer.extScopes importer.headerDigest \
   importer.importedClosures importer.indirect importer.moduleDigest importer.own importer.ownTheorems \
   importer.provides importer.providesDigest importer.sealedReads importer.sealedReadsComplete importer.specKeys)

@@ -5,14 +5,17 @@ source ../remoteExec/usage-cutoff.sh
 
 # A and I finish locally. W brings the service back during its own local compile,
 # so M's service request has to promote A, I and W instead of reusing their local files.
+# A compile gets none of Lake's environment (only `LEAN_PATH` and the variables `LAKE_LEAN_ENV` names, which the service's
+# compile would get too), so the modules hold the paths of the outage file, the snapshot and the fake's log:
+# A's value is 1 while the outage file exists (its local compile) and 2 once W removed it (the service's compile)
 make_promotion() {
   make_pkg "$1"
-  cat > "$1/T/A.lean" <<'LEAN'
+  cat > "$1/T/A.lean" <<LEAN
 import Lean
 /-! A dependency with intentionally different local and service outputs. -/
 elab "promotionValue" : term => do
-  let localBuild ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if localBuild.isSome then 1 else 2)
+  let localBuild ← System.FilePath.pathExists "$W/down"
+  return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
   cat > "$1/T/I.lean" <<'LEAN'
@@ -23,16 +26,16 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
-  cat > "$1/T/W.lean" <<'LEAN'
+  cat > "$1/T/W.lean" <<LEAN
 import T.I
-/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe. -/
+/-! Finish the outage only after \`I\` has compiled locally, then wait for a successful probe. -/
 #eval show IO Unit from do
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | return
-  let down : System.FilePath := down
+  let down : System.FilePath := "$W/down"
   if !(← down.pathExists) then return
-  let some tree ← IO.getEnv "PROMOTION_TREE" | throw (IO.userError "missing PROMOTION_TREE")
-  let some snapshot ← IO.getEnv "PROMOTION_SNAPSHOT" | throw (IO.userError "missing PROMOTION_SNAPSHOT")
-  let some log ← IO.getEnv "FAKE_LOG" | throw (IO.userError "missing FAKE_LOG")
+  -- the package's directory, where the compile runs: the same source in every tree
+  let tree := "."
+  let snapshot := "$W/before"
+  let log : System.FilePath := "$W/promote.requests"
   for (src, dst) in [("A.olean", "T.A.olean"), ("I.olean", "T.I.olean"),
                      ("I.trace", "I.trace"), ("I.usepack", "I.usepack")] do
     let bytes ← IO.FS.readBinFile (System.FilePath.mk tree / ".lake/build/lib/lean/T" / src)
@@ -89,12 +92,13 @@ write_recovery_a() {
     write_a "$2" "$3"
     return
   fi
-  cat > "$2/T/A.lean" <<'LEAN'
+  # the path of the arm's outage file (`check_recovery_keep`), which a compile reads instead of Lake's environment
+  cat > "$2/T/A.lean" <<LEAN
 import Lean
 /-! This import can export a different constant after promotion. -/
 elab "valueAfterRecovery" : term => do
-  let localBuild ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if localBuild.isSome then 1 else 2)
+  let localBuild ← System.FilePath.pathExists "$2/down"
+  return Lean.mkNatLit (if localBuild then 1 else 2)
 LEAN
   printf 'def a : Nat := %s\n' "$3" >> "$2/T/A.lean"
 }

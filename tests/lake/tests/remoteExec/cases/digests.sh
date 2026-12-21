@@ -580,9 +580,9 @@ json.dump(t, open(lib + ".trace", "w"))' "$lib"
 
 # D19: a tree built through the service with the usage cutoff on. Each service compile writes its read record
 # (`lean --reads`), and these read only what their requests hand them, so each module's record is known and empty
-# (`"known":true`, `"staged":[]`). An exact replay builds nothing and sends no request; a change of Rx.A that Rx.B does
-# not use sends Rx.B's request again, since on this branch the usage cutoff keeps no module the service compiled (a
-# guard here, the red test where the cutoff keeps the service's compiles)
+# (`"known":true`, `"staged":[]`). An exact replay builds nothing and sends no request; after a change of Rx.A that
+# Rx.B does not use, the usage cutoff keeps Rx.B, whose known record holds no file Lake did not hand it, so only Rx.A
+# goes to the service (the release integration's service-mode cutoff, which layer 1 alone had no way to keep)
 row_D19() (
   enter D19; export LAKE_USAGE_CUTOFF=1; logs D19
   test_run build Rx
@@ -596,7 +596,9 @@ row_D19() (
   logs D19-change
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   test_run build Rx
-  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
+  test_cmd_eq "LeanModule:Rx.A" run_seq Rx.A Rx.B
+  check_lines "$DW/D19-change.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M --expect 'Rx.A:result=executed' \
+    --expect 'Rx.B:result=kept'
 )
 
 # D20: a tree built through the service (artifact cache on): each module's outputs carry the known empty record of a
