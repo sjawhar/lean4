@@ -4,11 +4,11 @@ open Lean Meta Elab Command Term
 /-!
 The heartbeat probe of LINUX-4034's `c-heartbeats` check: one command per kind of read that usage recording records
 (`hbprobe.kind.<simp|grind|inst|body>`), one per recorded read site (`hbprobe.site.<site rule>.<lookup>`), and for each
-its twin `hbprobe.control.<label>` (for example `hbprobe.control.kind.simp`, the names the harness's `hb_probe_label`
-reads), which runs the same read and counts exactly one heartbeat more, first, when usage recording is on (`bump`).
-`hbprobe.control.base` is LINUX-2693's +1 control alone. Each command calls a recorded lookup alone, not a whole tactic.
-The commands are written with their full names, outside every namespace: `.hbreport`'s name column is the declId as
-written.
+its twin `hbprobe.control.<the probe's full name>` (for example `hbprobe.control.hbprobe.kind.simp`, the names the
+harness's `probe_of` reads), which runs the same read and counts exactly one heartbeat more, first, when usage
+recording is on (`bump`). `hbprobe.control.base` is LINUX-2693's +1 control alone. Each command calls a recorded lookup
+alone, not a whole tactic. The commands are written with their full names, outside every namespace: `.hbreport`'s name
+column is the declId as written.
 
 Before each pair, `hbprobe_warm` makes the same read once (its row is named for its syntax kind, an ordinary command),
 so that what a read's first use forces in the environment counts in neither the probe's row nor its twin's.
@@ -110,22 +110,22 @@ end HbProbe
 hbprobe hbprobe.control.base runs base
 hbprobe_warm kind.simp
 hbprobe hbprobe.kind.simp runs kind.simp
-hbprobe hbprobe.control.kind.simp runs kind.simp
+hbprobe hbprobe.control.hbprobe.kind.simp runs kind.simp
 hbprobe_warm kind.grind
 hbprobe hbprobe.kind.grind runs kind.grind
-hbprobe hbprobe.control.kind.grind runs kind.grind
+hbprobe hbprobe.control.hbprobe.kind.grind runs kind.grind
 hbprobe_warm kind.inst
 hbprobe hbprobe.kind.inst runs kind.inst
-hbprobe hbprobe.control.kind.inst runs kind.inst
+hbprobe hbprobe.control.hbprobe.kind.inst runs kind.inst
 hbprobe_warm kind.body
 hbprobe hbprobe.kind.body runs kind.body
-hbprobe hbprobe.control.kind.body runs kind.body
+hbprobe hbprobe.control.hbprobe.kind.body runs kind.body
 hbprobe_warm site.grind.ematchBySymbol
 hbprobe hbprobe.site.grind.ematchBySymbol runs site.grind.ematchBySymbol
-hbprobe hbprobe.control.site.grind.ematchBySymbol runs site.grind.ematchBySymbol
+hbprobe hbprobe.control.hbprobe.site.grind.ematchBySymbol runs site.grind.ematchBySymbol
 hbprobe_warm site.grind.namesAsked
 hbprobe hbprobe.site.grind.namesAsked runs site.grind.namesAsked
-hbprobe hbprobe.control.site.grind.namesAsked runs site.grind.namesAsked
+hbprobe hbprobe.control.hbprobe.site.grind.namesAsked runs site.grind.namesAsked
 hbprobe_warm site.lia.getStateByKey
 hbprobe hbprobe.site.lia.getStateByKey runs site.lia.getStateByKey
-hbprobe hbprobe.control.site.lia.getStateByKey runs site.lia.getStateByKey
+hbprobe hbprobe.control.hbprobe.site.lia.getStateByKey runs site.lia.getStateByKey
