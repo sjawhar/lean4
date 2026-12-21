@@ -264,7 +264,10 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   for (m, _) in u.used do reads := reads.insert m
   for (m, _, _) in u.found do reads := reads.insert m
   for (_, m, _, _) in u.readDecls do reads := reads.insert m
-  for (_, m, _) in u.readModules do reads := reads.insert m
+  -- The header's deprecation check reads each direct import's own deprecation entry (`checkDeprecatedImports`,
+  -- src/Lean/Elab/Import.lean:86-101) only to warn about that import, which goes with it: no need of the module
+  for (e, m, _) in u.readModules do
+    unless e == `Lean.deprecatedModuleExt do reads := reads.insert m
   for (m, _) in u.readHeaders do reads := reads.insert m
   for m in u.extra do reads := reads.insert m
   for m? in table.modules do
