@@ -2867,11 +2867,10 @@ inductive SkipOrBuildResult (α : Type) where
 `ContentHashes`. -/
 def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (requireRecord : Bool) (line? : Option ModuleLine)
-    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) :
+    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) (hashes : ContentHashes) :
     JobM (SkipOrBuildResult α) := do
   let env ← getLakeEnv
   if env.usageCutoff && !env.usageCutoffKeep then return .continued (← compile none none)
-  let hashes ← ContentHashes.new
   let build decided? : JobM (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
   let indexed := cacheWith? == some true && (← mod.usageIndexApplies presetup)
@@ -2933,17 +2932,24 @@ applies, and what the module's decision read (`ContentHashes`), and handles its 
 `cacheWith? = some useLocalFile`, the outputs a keep returns are in the cache: kept ones were checked while saving
 them (`recacheOutputArtifacts?`), and restored ones come from it.
 
-Then, if usage cutoff can apply to the module, gives the thread's empty memory pages back
+Then, if usage cutoff can apply to the module and the decision read anything (`ContentHashes`: a verdict, a usage-index
+candidate's check, a module-system file's artifact hashes), gives the thread's empty memory pages back
 (`Lean.ModuleUsage.releaseThreadMemory`): a decision makes many short-lived maps and arrays, and the thread that made
-them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait.
+them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait. A
+decision that read nothing (a module with no trace whose usage index offers nothing, which a build from the build
+service's action cache makes for every module) made none, and a collect would cost each such module several
+milliseconds.
 -/
 def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool)
     (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α)
     (requireRecord := false) (line? : Option ModuleLine := none) :
     JobM (SkipOrBuildResult α) := do
-  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile
-  if ← mod.usageIndexApplies presetup then timedStep mod.name "sob.release" ModuleUsage.releaseThreadMemory
+  let hashes ← ContentHashes.new
+  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile hashes
+  let read := !(← hashes.imports.get).isEmpty || !(← hashes.arts.get).isEmpty || !(← hashes.taken.get).isEmpty
+  if read && (← mod.usageIndexApplies presetup) then
+    timedStep mod.name "sob.release" ModuleUsage.releaseThreadMemory
   return result
 
 section RemoteExec
