@@ -4,10 +4,11 @@ source ../common.sh
 ./clean.sh
 mkdir work
 cd work
-# The files that hold and release builds (`waiter`): under /tmp, which no compile's read record holds, so that they are
-# not inputs of the modules that wait on them
+# The file that releases a held build (`waiter`), and `release.waiting`, which a held compile writes: outside the
+# compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their keys
 GATES=$(mktemp -d /tmp/lake-usageCutoffSharedDep-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release"
 
 # Store the Lake cache in the test directory, never the system cache
 export LAKE_CACHE_DIR=
@@ -25,15 +26,8 @@ printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 printf 'import T.Slow\nimport D\ntheorem kept : sharedValue = 1 := rfl\n' > a/T/M.lean
 printf 'import T.E\nimport D\ndef xs : Nat := 5\n' > a/T/X.lean
 
-# Lines of a command that holds the build of the module it is in until the test creates `release`.
-waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the build"'
-}
+# A line that holds the compile of the module it is in until the test creates `release` (it writes `release.waiting`).
+waiter() { hold_eval release; }
 
 # `T.E` reads `D.usekey` when it writes its own `.usekey`. `T.Slow` imports `T.X`, which imports `T.E`,
 # and holds the build until the test creates `release`; `M` is built after it.
@@ -51,16 +45,16 @@ touch "$GATES/release"
 # `$1` to `dep/D.lean` and rebuilds `D` from `b`. Sets `rc` to the status of the build of `a`,
 # whose output is `race.log`.
 race() {
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   round=$((round + 1))
   write_a $round
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   for _ in $(seq 600); do
-    test -f "$GATES/ready" && break
+    test -f "$GATES/release.waiting" && break
     sleep 0.1
   done
-  test_exp -f "$GATES/ready"
+  test_exp -f "$GATES/release.waiting"
   test_cmd usepack_has a/.lake/build/lib/lean/T/E.usepack k
   usepack_alone a/.lake/build/lib/lean/T/E
   printf "$1" > dep/D.lean
@@ -99,20 +93,20 @@ test_exp $rc = 0
 no_match_text "Replayed T.M" race.log
 match_text "Built T.M" race.log
 
-# Waits until the build running in the background holds (it creates `ready`), or fails.
+# Waits until the build running in the background holds (it writes `release.waiting`), or fails.
 await_ready() {
   for _ in $(seq 600); do
-    test -f "$GATES/ready" && break
+    test -f "$GATES/release.waiting" && break
     sleep 0.1
   done
-  test_exp -f "$GATES/ready"
+  test_exp -f "$GATES/release.waiting"
 }
 
 # Builds `T.M` in `a` while `M` itself holds its compile; meanwhile writes `$2` to `dep/$1.lean` and rebuilds
 # `$1` from `b`. `M` is compiled against the old `$1`. Then builds `T.M` in `a` again, setting `rc` to its status,
 # with output `after.log`.
 race_in_compile() {
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   await_ready
@@ -186,7 +180,7 @@ write_s() { { printf 'import T.M\n'; waiter; printf 'def slowv : Nat := %s\n' $1
 # Builds `T.N` in `a` after an edit to `T.S`. While `T.S` holds that build, writes `$1` to `dep/D.lean` and rebuilds
 # `D` from `b`. The build of `a` must succeed; its output is `race.log`.
 race_n() {
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   write_s $2
   (cd a && "$LAKE" build -v T.N) > race.log 2>&1 &
   pid=$!
@@ -259,7 +253,7 @@ touch "$GATES/release"
 (cd b && test_run build U)
 # A hash is kept only for a file whose status-change time lies more than two seconds in the past.
 sleep 3
-rm -f "$GATES/ready" "$GATES/release"
+rm -f "$GATES/release.waiting" "$GATES/release"
 write_a 1
 (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
 pid=$!

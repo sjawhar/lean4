@@ -36,9 +36,10 @@ CLAIM_COMPILES=7
 HANG_SECS=1200
 # Lake's default takeover time (`LAKE_CLAIM_TAKEOVER_SECS`)
 TAKEOVER_SECS=600
-# Gate files (and the per-tree settings of `build.sh`) are under /tmp, which no compile's read record holds, so that
-# they are not inputs of the modules that read them: the trees keep equal input hashes
+# Gate files, and the control directories of `build.sh`'s holds: outside the compiles, which the runtime holds
+# (`hold_eval`), so that the modules that wait keep their keys and the trees keep equal input hashes
 GATES=$(mktemp -d /tmp/lake-remoteCacheClaim-XXXXXX)
+export GATES
 # A gate of `Claim.Slow` that no case opens: a build that compiles `Claim.Slow` with it holds the
 # claim until the build is killed
 CLOSED_GATE="$GATES/closed.gate"
@@ -86,24 +87,44 @@ chmod +x "$WORK_DIR/refuse-claim-curl.sh"
 # It records its process ID in `<log>.pid`, and stops the build after `$HANG_SECS` seconds, so that
 # a build that hangs (for example, waiting for a claim that never goes stale) fails instead.
 # `$LAKE_CMD` is the Lake command (by default `build`), and `$LAKE_PRELOAD` a library that Lake
-# (not this script) runs with as `LD_PRELOAD`. A module's compile gets none of Lake's environment,
-# so the settings that the modules of `claim/` read while they compile (`LAKE_TEST_CLAIM_FAIL`,
-# `LAKE_TEST_CLAIM_SLEEP`, `LAKE_TEST_CLAIM_GATE` and `LAKE_TEST_REBUILD_GATE`) go to files of their
-# names in `/tmp/lake-test-claim-settings/<the tree's path, `/` as `%`>`, which a compile finds from
-# its working directory, the package's. Like the environment, files under /tmp are not part of an
-# input hash (no compile's read record holds them), so one machine can hold the claim of an input
-# while another waits for it. Two builds at once always have trees of their own.
+# (not this script) runs with as `LD_PRELOAD`. The settings that the modules of `claim/` act on while
+# they compile (`LAKE_TEST_CLAIM_FAIL`, `LAKE_TEST_CLAIM_SLEEP`, `LAKE_TEST_CLAIM_GATE` and
+# `LAKE_TEST_REBUILD_GATE`) act from outside the compile: the runtime holds each such module at its
+# hold (`lake-test-hold-<name>`, see `LEAN_TEST_HOLD_AFTER`), and a watcher of this script releases
+# it after the setting's sleep or gate, or kills its `lean` for `LAKE_TEST_CLAIM_FAIL`. A hold is not
+# part of an input hash, so one machine can hold the claim of an input while another waits for it.
 cat > "$WORK_DIR/build.sh" << 'EOF'
 tree=$1; cache=$2; log=$3; shift 3
 echo $$ > "$log.pid"
-settings="/tmp/lake-test-claim-settings/$(cd "$tree" && pwd -P | tr / %)"
-rm -rf "$settings"
-mkdir -p "$settings"
-for v in LAKE_TEST_CLAIM_FAIL LAKE_TEST_CLAIM_SLEEP LAKE_TEST_CLAIM_GATE LAKE_TEST_REBUILD_GATE; do
-  if [ -n "${!v+x}" ]; then printf '%s' "${!v}" > "$settings/$v"; fi
-done
-LAKE_CACHE_DIR="$cache" exec timeout "$HANG_SECS" env LD_PRELOAD="${LAKE_PRELOAD:-}" \
-  "$LAKE" -v --dir "$tree" "${LAKE_CMD:-build}" "$@" > "$log" 2>&1
+build=$$
+ctl=$(mktemp -d "$GATES/ctl-XXXXXX")
+holds=()
+# watch NAME CMD...: once a compile holds at NAME's hold, runs CMD and then opens the hold's gate
+watch() {
+  local name=$1; shift
+  holds+=("lake-test-hold-$name=$ctl/$name")
+  ( while kill -0 "$build" 2> /dev/null; do
+      if [ -e "$ctl/$name.waiting" ]; then "$@"; touch "$ctl/$name"; exit 0; fi
+      sleep 0.05
+    done ) &
+}
+ms_sleep() { sleep "$(awk -v m="$1" 'BEGIN { printf "%.3f", m / 1000 }')"; }
+await_gate() { while [ ! -e "$1" ]; do kill -0 "$build" 2> /dev/null || exit 0; sleep 0.1; done; }
+slow() {
+  if [ -n "${LAKE_TEST_CLAIM_SLEEP:-}" ]; then ms_sleep "$LAKE_TEST_CLAIM_SLEEP"; fi
+  if [ -n "${LAKE_TEST_CLAIM_GATE:-}" ]; then await_gate "$LAKE_TEST_CLAIM_GATE"; fi
+}
+if [ -n "${LAKE_TEST_CLAIM_FAIL+x}" ]; then watch flaky eval 'kill -9 $(cat "$ctl/flaky.waiting")'; fi
+if [ -n "${LAKE_TEST_CLAIM_SLEEP+x}${LAKE_TEST_CLAIM_GATE+x}" ]; then watch slow slow; fi
+if [ -n "${LAKE_TEST_CLAIM_SLEEP+x}" ]; then
+  watch wide-one ms_sleep "$LAKE_TEST_CLAIM_SLEEP"
+  watch wide-two ms_sleep "$((2 * LAKE_TEST_CLAIM_SLEEP))"
+  watch wide-three ms_sleep "$((3 * LAKE_TEST_CLAIM_SLEEP))"
+fi
+if [ -n "${LAKE_TEST_REBUILD_GATE+x}" ]; then holds+=("lake-test-hold-rebuild=$LAKE_TEST_REBUILD_GATE/go"); fi
+hold_after=$(IFS=';'; echo "${holds[*]}")
+LAKE_CACHE_DIR="$cache" LAKE_TEST_HOLD_AFTER="$hold_after" exec timeout "$HANG_SECS" \
+  env LD_PRELOAD="${LAKE_PRELOAD:-}" "$LAKE" -v --dir "$tree" "${LAKE_CMD:-build}" "$@" > "$log" 2>&1
 EOF
 # As `tools/lbq.sh` does: holds a lock on descriptor 9 for the command it runs, and also keeps a
 # descriptor above 9 open, which a shell can only close by number
@@ -156,8 +177,7 @@ kill_machines() {
     done
   done
 }
-trap 'kill_machines; kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -rf "$GATES" \
-  "/tmp/lake-test-claim-settings/$(cd "$WORK_DIR" && pwd -P | tr / %)"*' EXIT
+trap 'kill_machines; kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -rf "$GATES"' EXIT
 # Starts both machines afresh, and removes what earlier cases put in the remote cache. A request
 # that the remote cache received just before the kill may still be writing a claim, so a removal
 # that finds a new entry is tried again.
@@ -324,7 +344,7 @@ case_claim_failed() {
   # its first read of it.
   claim_fresh
   LAKE_TEST_CLAIM_FAIL=1 run_build 1 "$TREE_A" "$CACHE_A" "$LOG_A" Claim.Flaky
-  match_text 'LAKE_TEST_CLAIM_FAIL is set' "$LOG_A"
+  match_text 'Lean exited with code' "$LOG_A"
   FLAKY="$(ls "$CLAIMS")"
   test_cmd claim_check state "$CLAIMS/$FLAKY" failed
   : > "$SERVER_LOG"
@@ -510,7 +530,7 @@ case_claim_fail_fast() {
   put_claim "$COPIED" building
   : > "$SERVER_LOG"
   LAKE_TEST_CLAIM_FAIL=1 run_build 1 "$TREE_B" "$CACHE_B" "$LOG_B" --fail-fast copied Claim.Flaky
-  match_text 'LAKE_TEST_CLAIM_FAIL is set' "$LOG_B"
+  match_text 'Lean exited with code' "$LOG_B"
   no_match_text 'Built claim/copied' "$LOG_B"
   # B never wrote the claim: its create was refused (412), and it did not take the claim over
   test_cmd_eq 0 count "^PUT /bearer/a0/claim/.*/$COPIED -> 200 " "$SERVER_LOG"
@@ -994,7 +1014,7 @@ case_claim_rebuild_counted() {
   PID_A=$!
   test_cmd claim_check wait-text "$LOG_A" 'Built Rebuild.Next' --timeout "$HANG_SECS"
   # `Rebuild.Held`'s compile has started, and still waits for the case
-  test_exp -e "$gate/started"
+  test_exp -e "$gate/go.waiting"
   no_match_text 'Built Rebuild.Held' "$LOG_A"
   next="$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["depHash"])' \
     "$lib/Next.trace")"

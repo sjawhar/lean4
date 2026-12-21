@@ -120,6 +120,12 @@ public structure Artifact extends descr : ArtifactDescr where
   that the cache does not hold.
   -/
   cacheSkipped : Bool := false
+  /--
+  The device and inode of the file whose bytes gave the artifact's hash, taken where Lake took the hash (see
+  `computeArtifact`), or `none` if Lake cannot tell (e.g., the file was replaced meanwhile). A compile's open of an
+  import artifact is keyed only if it reached this object (`Lake.ModuleReads.ofLeanRecord`).
+  -/
+  id? : Option (UInt64 × UInt64) := none
   deriving Inhabited, Repr
 
 namespace Artifact
@@ -128,9 +134,12 @@ namespace Artifact
 @[inline] public def withName (name : String) (self : Artifact) : Artifact :=
   {self with name := name}
 
-/-- Sets the `name` and `path` of the artifact using the file outside the Lake artifact cache. -/
+/--
+Sets the `name` and `path` of the artifact using the file outside the Lake artifact cache. The file's identity is
+unknown (`Artifact.id?`) until the caller sets it.
+-/
 @[inline] public def useLocalFile (path : FilePath) (self : Artifact) : Artifact :=
-  {self with name := path.toString, path}
+  {self with name := path.toString, path, id? := none}
 
 /--The build trace formed from this single artifact. -/
 public def trace (self : Artifact) : BuildTrace :=

@@ -49,6 +49,8 @@ Authors: Leonardo de Moura, Sebastian Ullrich
 #include <atomic>
 #include <vector>
 #include <unordered_map>
+#include <map>
+#include <tuple>
 #include <uv.h>
 #include "util/io.h"
 #include "runtime/alloc.h"
@@ -84,35 +86,58 @@ obj_res io_result_mk_error(std::string const & msg) {
 }
 
 /*
-The read record of a compile (`lean --reads=file`, `IO.startReadRecord`): the paths that code running in this process
-read through the runtime's file system functions (`IO.FS.Handle.mk` for reading, `System.FilePath.readDir`,
-`metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath`, and `CompactedRegion.read`, which reads `.olean`s) and
-the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds them), each made absolute against the
-working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
-modification time, or `absent`), whether the header's import read it, compile-time code did, or both
-(`Lean.ReadRecord.whileHeader`), and whether a read listed it as a directory (`System.FilePath.readDir`). Lake hashes the paths into the module's key, so that a file that compile-time code
-reads (e.g., with `include_str`), or an import artifact the header resolves outside the inputs Lake hands it, is part
-of it, as a C compiler's dependency file (`-MD`) makes a header part of an object's, and compares each state with the
-file's after the compile, to tell whether the file changed while the compile ran. The runtime records nothing until
-`IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), the reads of a program the
-compile runs, past the program's own file, and Lean's search for a module's package on the search path.
+The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 5: each observation that code
+running in this process makes of the file system through the runtime's primitives, one entry per distinct (spelling,
+operation, device, inode), with the phases that made it merged: the path as the primitive got it, made absolute against
+the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
+`mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`); the phases (the header's import, `h`, compile-time
+code, `c`, `Lean.ReadRecord.whileHeader`); the object's state as the operation found it (`absent`, or its kind, size and
+modification time; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
+reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated
+the object (`create` and `mktemp` only: the operation found the name absent and made it). Every primitive that opens,
+reads, stats, lists, loads or creates a path for Lean code records its operation through `lean_io_record_observe`
+after it. Lake decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing
+until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), what a program the compile
+runs does, past the program's own file, and, during the header's import only, Lean's search for a module on the search
+path (`Lean.SearchPath.withoutReadRecord`).
 */
 static std::atomic<bool> g_read_record_on(false);
 static mutex & read_record_mutex() { static mutex m; return m; }
-struct read_record_entry {
-    std::string state;   // the file's state at its first read
-    bool header = false; // read by the header's import
-    bool code = false;   // read by compile-time code
-    bool listed = false; // listed as a directory (`readDir`), not only looked up
+struct read_record_key {
+    std::string spelling, op, dev, ino;
+    bool operator<(read_record_key const & o) const {
+        return std::tie(spelling, op, dev, ino) < std::tie(o.spelling, o.op, o.dev, o.ino);
+    }
 };
-// Each path read
-static std::unordered_map<std::string, read_record_entry> & read_record() {
-    static std::unordered_map<std::string, read_record_entry> m;
+struct read_record_entry {
+    std::string state;    // the object's state as the operation found it
+    bool header = false;  // made by the header's import
+    bool code = false;    // made by compile-time code
+    bool created = false; // the operation allocated the object
+    // The bytes that reads through this open handed back, from the start of the file: `<count>:<FNV-1a 64, hex>`, or
+    // `varied` when two handles of the same object read different bytes, or a handle wrote, rewound or truncated
+    std::string read;
+};
+// FNV-1a 64 over `n` bytes, from `h` (`lean_read_record_digest` computes the same for Lake)
+static uint64_t fnv1a(uint64_t h, unsigned char const * p, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+static constexpr uint64_t fnv1a_offset = 0xcbf29ce484222325ULL;
+// Each open handle for reading whose object the record holds, with the digest of the bytes read through it so far
+struct read_digest { read_record_key key; uint64_t hash = fnv1a_offset; uint64_t count = 0; bool valid = true; };
+static std::unordered_map<FILE *, read_digest> & read_digests() {
+    static std::unordered_map<FILE *, read_digest> m;
     return m;
 }
-// Suspensions of the record on this thread (`Lean.SearchPath.withoutReadRecord`): Lean's own search-path probes
+static std::map<read_record_key, read_record_entry> & read_record() {
+    static std::map<read_record_key, read_record_entry> m;
+    return m;
+}
+// Suspensions of the record on this thread (`Lean.SearchPath.withoutReadRecord`): Lean's own search-path probes. They
+// count only during the header's import, so that compile-time code cannot hide its reads by binding the same extern
 static thread_local unsigned g_read_record_suspended = 0;
-// The header's import runs on this thread (`Lean.ReadRecord.whileHeader`): its reads are tagged as the header's
+// The header's import runs on this thread (`Lean.ReadRecord.whileHeader`): its observations are tagged as the header's
 static thread_local unsigned g_read_record_header = 0;
 
 /* SearchPath.suspendReadRecord : IO Unit */
@@ -139,30 +164,29 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_end(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* The state of the file at `p`, as Lake's `readState` writes it: `absent`, or `<kind>:<size>:<sec>.<nsec>` of its
-   modification time, with the kind `file`, `dir` or `other`. On Windows: `unknown`, which no state after a compile
-   equals. */
-static std::string read_state(std::string const & p) {
-#ifdef LEAN_WINDOWS
-    (void)p;
-    return "unknown";
-#else
-    struct stat st;
-    if (stat(p.c_str(), &st) != 0) return "absent";
-    char const * kind = S_ISDIR(st.st_mode) ? "dir" : S_ISREG(st.st_mode) ? "file" : "other";
+/* The state of an object from its `stat`, as Lake's `readState` writes it: `<kind>:<size>:<sec>.<nsec>` of its
+   modification time, with the kind `file`, `dir`, `link` or `other`; `absent` without one. */
+static std::string read_state(struct stat const * st) {
+    if (!st) return "absent";
+    char const * kind = S_ISDIR(st->st_mode) ? "dir" : S_ISREG(st->st_mode) ? "file" :
+#ifndef LEAN_WINDOWS
+        S_ISLNK(st->st_mode) ? "link" :
+#endif
+        "other";
 #if defined(__APPLE__)
-    long long sec = st.st_mtimespec.tv_sec; long nsec = st.st_mtimespec.tv_nsec;
+    long long sec = st->st_mtimespec.tv_sec; long nsec = st->st_mtimespec.tv_nsec;
+#elif defined(LEAN_WINDOWS)
+    long long sec = st->st_mtime; long nsec = 0;
 #else
-    long long sec = st.st_mtim.tv_sec; long nsec = st.st_mtim.tv_nsec;
+    long long sec = st->st_mtim.tv_sec; long nsec = st->st_mtim.tv_nsec;
 #endif
     char buf[128];
-    snprintf(buf, sizeof(buf), "%s:%lld:%lld.%09ld", kind, (long long)st.st_size, sec, nsec);
+    snprintf(buf, sizeof(buf), "%s:%lld:%lld.%09ld", kind, (long long)st->st_size, sec, nsec);
     return buf;
-#endif
 }
 
-static void record_read(char const * path, bool listed) {
-    if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
+/* The absolute form of `path`, against the working directory. */
+static std::string record_path(char const * path) {
     std::string p(path);
 #ifndef LEAN_WINDOWS
     if (p.empty() || p[0] != '/') {
@@ -170,41 +194,181 @@ static void record_read(char const * path, bool listed) {
         if (getcwd(buffer, sizeof(buffer))) p = std::string(buffer) + "/" + p;
     }
 #endif
-    bool header = g_read_record_header > 0;
-    {
-        lock_guard<mutex> lock(read_record_mutex());
-        auto it = read_record().find(p);
-        if (it != read_record().end()) {
-            if (header) it->second.header = true; else it->second.code = true;
-            if (listed) it->second.listed = true;
-            return;
-        }
-    }
-    read_record_entry e;
-    e.state = read_state(p);
-    if (header) e.header = true; else e.code = true;
-    e.listed = listed;
-    lock_guard<mutex> lock(read_record_mutex());
-    auto r = read_record().emplace(std::move(p), e);
-    if (!r.second) {
-        if (header) r.first->second.header = true; else r.first->second.code = true;
-        if (listed) r.first->second.listed = true;
-    }
+    return p;
 }
 
-extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) { record_read(path, false); }
+static bool read_record_active() {
+    return g_read_record_on.load(std::memory_order_acquire) &&
+        !(g_read_record_suspended > 0 && g_read_record_header > 0);
+}
 
-extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
+/* The test hook `LEAN_TEST_HOLD_AFTER=<spelling>=<gate>[;<spelling>=<gate>…]`: after the record holds an observation
+   whose spelling (absolute, as the record spells it) is `<spelling>` or ends in `/<spelling>`, the thread blocks until
+   the file `<gate>` exists, with plain `stat` calls the record does not see, and first appends its process ID and a
+   newline to the file `<gate>.waiting` the same way, so that a test knows the compile is held (and which process holds
+   it). The hook only waits: it hides no observation, and the observation before it is recorded already. The runtime
+   reads the variable once, at startup, and removes it from its environment, so that no Lean code reads it (Lake passes
+   it to `lean` from its own `LAKE_TEST_HOLD_AFTER`, outside the module's key). */
+static std::vector<std::pair<std::string, std::string>> & read_record_holds() {
+    static std::vector<std::pair<std::string, std::string>> holds = [] {
+        std::vector<std::pair<std::string, std::string>> r;
+#ifndef LEAN_WINDOWS
+        char const * v = getenv("LEAN_TEST_HOLD_AFTER");
+        if (v) {
+            std::string s(v);
+            size_t start = 0;
+            while (start < s.size()) {
+                size_t end = s.find(';', start);
+                if (end == std::string::npos) end = s.size();
+                std::string item = s.substr(start, end - start);
+                size_t eq = item.find('=');
+                if (eq != std::string::npos) r.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+                start = end + 1;
+            }
+            unsetenv("LEAN_TEST_HOLD_AFTER");
+        }
+#endif
+        return r;
+    }();
+    return holds;
+}
+
+static void read_record_hold(std::string const & spelling) {
+#ifndef LEAN_WINDOWS
+    for (auto const & h : read_record_holds()) {
+        std::string const & s = h.first;
+        bool match = spelling == s || (spelling.size() > s.size() && spelling[spelling.size() - s.size() - 1] == '/' &&
+                                       spelling.compare(spelling.size() - s.size(), s.size(), s) == 0);
+        if (!match) continue;
+        std::string marker = h.second + ".waiting";
+        int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd != -1) {
+            std::string line = std::to_string(static_cast<long long>(getpid())) + "\n";
+            ssize_t written = ::write(fd, line.data(), line.size());
+            (void)written;
+            ::close(fd);
+        }
+        struct stat st;
+        while (::stat(h.second.c_str(), &st) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+#else
+    (void)spelling;
+#endif
+}
+
+/* Records operation `op` on `path`: `st` is the `stat` of the object it reached (null if it failed), `created` whether
+   it allocated the object, and `state` (if not null) the state to record in place of `st`'s (a listing's names). */
+extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
+                                                   uint8_t created, char const * state) {
+    if (!read_record_active()) return;
+    read_record_key k;
+    k.spelling = record_path(path);
+    k.op = op;
+    if (st) {
+        k.dev = std::to_string(static_cast<unsigned long long>(st->st_dev));
+        k.ino = std::to_string(static_cast<unsigned long long>(st->st_ino));
+    }
+    bool header = g_read_record_header > 0;
+    std::string s = state ? std::string(state) : read_state(st);
+    std::string spelling = k.spelling;
+    {
+        lock_guard<mutex> lock(read_record_mutex());
+        auto r = read_record().emplace(std::move(k), read_record_entry());
+        read_record_entry & e = r.first->second;
+        if (r.second) e.state = std::move(s);
+        if (header) e.header = true; else e.code = true;
+        if (created) e.created = true;
+    }
+    if (!read_record_holds().empty()) read_record_hold(spelling);
+}
+
+/* Records `op` on `path` with the object `fd` refers to (from `fstat`). */
+extern "C" LEAN_EXPORT void lean_io_record_fd(char const * path, char const * op, int fd, uint8_t created) {
+    if (!read_record_active()) return;
+    struct stat st;
+    lean_io_record_observe(path, op, fstat(fd, &st) == 0 ? &st : nullptr, created, nullptr);
+}
+
+/* Folds the digest of `d`'s handle into its entry: the first one sets it, a different one makes it `varied`. Called
+   with the record's mutex held. */
+static void fold_read_digest(read_digest const & d) {
+    auto it = read_record().find(d.key);
+    if (it == read_record().end() || (d.count == 0 && d.valid)) return;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%llu:%016llx", (unsigned long long)d.count, (unsigned long long)d.hash);
+    std::string r = d.valid ? std::string(buf) : std::string("varied");
+    if (it->second.read.empty()) it->second.read = r;
+    else if (it->second.read != r) it->second.read = "varied";
+}
+
+/* `fp`, opened for reading at `path` (the object of `fd`) by the operation `op`, starts a read digest
+   (`read_record_entry::read`). */
+extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp) {
+    if (!read_record_active()) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return;
+    read_digest d;
+    d.key.spelling = record_path(path);
+    d.key.op = op;
+    d.key.dev = std::to_string(static_cast<unsigned long long>(st.st_dev));
+    d.key.ino = std::to_string(static_cast<unsigned long long>(st.st_ino));
+    lock_guard<mutex> lock(read_record_mutex());
+    read_digests()[fp] = d;
+}
+
+/* `n` bytes at `p` that a read through `fp` handed back. */
+extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n) {
     if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it == read_digests().end()) return;
+    it->second.hash = fnv1a(it->second.hash, static_cast<unsigned char const *>(p), n);
+    it->second.count += n;
+}
+
+/* A write, rewind or truncate through `fp`: the bytes read through it are no longer a prefix of one content. */
+static void record_read_moved(FILE * fp) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it != read_digests().end()) it->second.valid = false;
+}
+
+/* `fp` closes: its digest goes into its entry. */
+extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it == read_digests().end()) return;
+    fold_read_digest(it->second);
+    read_digests().erase(it);
+}
+
+/* ReadRecord.digest : (@& ByteArray) → USize → UInt64: FNV-1a 64 over the first `n` bytes, as the record's `read`. */
+extern "C" LEAN_EXPORT uint64_t lean_read_record_digest(b_obj_arg bytes, size_t n) {
+    size_t m = lean_sarray_size(bytes);
+    return fnv1a(fnv1a_offset, lean_sarray_cptr(bytes), n < m ? n : m);
+}
+
+/* Records `op` on `path` with the object `path` names now (`stat`, following links); as failed if it names none. */
+extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * op) {
+    if (!read_record_active()) return;
+    struct stat st;
+    lean_io_record_observe(path, op, stat(path, &st) == 0 ? &st : nullptr, 0, nullptr);
+}
+
+/* Records the program a spawn runs: a path (relative to the child's working directory `cwd`, if given) as `exec`; a name
+   as each candidate `posix_spawnp` tries on `PATH`, in order: a rejected one as a failed `exists`, the winner as
+   `exec`. */
+extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
+    if (!read_record_active()) return;
     std::string c(cmd);
 #ifndef LEAN_WINDOWS
     if (c.find('/') != std::string::npos) {
-        // a path: relative to the child's working directory, if the spawn gives one
         if (c[0] != '/' && cwd) c = std::string(cwd) + "/" + c;
-        lean_io_record_read(c.c_str());
+        lean_io_record_path(c.c_str(), "exec");
         return;
     }
-    // a name: the first executable of that name on `PATH`, as `posix_spawnp` finds it
     char const * path = getenv("PATH");
     std::string dirs(path ? path : "/usr/local/bin:/usr/bin:/bin");
     size_t start = 0;
@@ -214,14 +378,15 @@ extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * 
         std::string dir = dirs.substr(start, end - start);
         std::string candidate = (dir.empty() ? std::string(".") : dir) + "/" + c;
         if (access(candidate.c_str(), X_OK) == 0) {
-            lean_io_record_read(candidate.c_str());
+            lean_io_record_path(candidate.c_str(), "exec");
             return;
         }
+        lean_io_record_observe(candidate.c_str(), "exists", nullptr, 0, nullptr);
         start = end + 1;
     }
 #else
     (void)cwd;
-    lean_io_record_read(c.c_str());
+    lean_io_record_path(c.c_str(), "exec");
 #endif
 }
 
@@ -231,28 +396,29 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* ReadRecord.take : IO (Array (String × String × String)): each path read so far with its state at its first read and
-   the phases that read it (`h` the header's import, `c` compile-time code, `hc` both), followed by `l` when a read
-   listed it as a directory, sorted by path; recording goes on */
+/* ReadRecord.take : IO (Array (Array String)): each observation so far, sorted, as `#[spelling, op, phases, state, dev,
+   ino, created, read]` (phases `h`, `c` or `hc`; created `1` or `0`; read the digest of the bytes reads through it
+   handed back, or empty); recording goes on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
-    std::vector<std::pair<std::string, read_record_entry>> entries;
+    std::vector<std::pair<read_record_key, read_record_entry>> entries;
     {
         lock_guard<mutex> lock(read_record_mutex());
+        for (auto & d : read_digests()) fold_read_digest(d.second);
         entries.assign(read_record().begin(), read_record().end());
     }
-    std::sort(entries.begin(), entries.end(),
-              [](auto const & a, auto const & b) { return a.first < b.first; });
     object * arr = array_mk_empty();
     for (auto const & e : entries) {
-        std::string kinds = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "") +
-            (e.second.listed ? "l" : "");
-        object * inner = alloc_cnstr(0, 2, 0);
-        cnstr_set(inner, 0, mk_string(e.second.state));
-        cnstr_set(inner, 1, mk_string(kinds));
-        object * pair = alloc_cnstr(0, 2, 0);
-        cnstr_set(pair, 0, mk_string(e.first));
-        cnstr_set(pair, 1, inner);
-        arr = lean_array_push(arr, pair);
+        std::string phases = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "");
+        object * row = array_mk_empty();
+        row = lean_array_push(row, mk_string(e.first.spelling));
+        row = lean_array_push(row, mk_string(e.first.op));
+        row = lean_array_push(row, mk_string(phases));
+        row = lean_array_push(row, mk_string(e.second.state));
+        row = lean_array_push(row, mk_string(e.first.dev));
+        row = lean_array_push(row, mk_string(e.first.ino));
+        row = lean_array_push(row, mk_string(e.second.created ? "1" : "0"));
+        row = lean_array_push(row, mk_string(e.second.read));
+        arr = lean_array_push(arr, row);
     }
     return io_result_mk_ok(arr);
 }
@@ -279,6 +445,7 @@ static void io_handle_finalizer(void * h) {
     // not panic as finalizing a handle that already is in an invalid state
     // (broken pipe etc.) should work and not terminate the process. The same
     // decision was made for `std::fs::File` in the Rust stdlib.
+    lean_io_record_read_closed(static_cast<FILE *>(h));
     fclose(static_cast<FILE *>(h));
 }
 
@@ -601,11 +768,25 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (strlen(fname) != lean_string_size(filename) - 1) {
         return mk_embedded_nul_error(filename);
     }
-    if (mode == 0 || mode == 3) lean_io_record_read(fname);  // read, readWrite
-    int fd = open(fname, flags, 0666);
-    if (fd == -1) {
-        return io_result_mk_error(decode_io_error(errno, filename));
+    int fd;
+    if (mode == 1 || mode == 4) {
+        // write, append: exclusively first, so that the record knows whether this open allocated the file; a write to
+        // a file that exists succeeds as the same open would, and observes nothing of the file
+        fd = open(fname, flags | O_EXCL, 0666);
+        if (fd != -1) lean_io_record_fd(fname, "create", fd, 1);
+        else if (errno == EEXIST) fd = open(fname, flags, 0666);
+    } else {
+        fd = open(fname, flags, 0666);
     }
+    if (fd == -1) {
+        int e = errno;
+        // A failure observes the name: its absence, its kind or its rights
+        if (mode == 2 && e == EEXIST) lean_io_record_path(fname, "create");
+        else lean_io_record_observe(fname, mode == 0 || mode == 3 ? "open" : "create", nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, filename));
+    }
+    if (mode == 0 || mode == 3) lean_io_record_fd(fname, "open", fd, 0);
+    else if (mode == 2) lean_io_record_fd(fname, "create", fd, 1);
     char const * fp_mode;
     switch (mode) {
     case 0: fp_mode = "r"; break;  // read
@@ -618,6 +799,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (!fp) {
         return io_result_mk_error(decode_io_error(errno, filename));
     } else {
+        if (mode == 0 || mode == 3) lean_io_record_read_handle(fname, "open", fd, fp);
         return io_result_mk_ok(io_wrap_handle(fp));
     }
 }
@@ -771,6 +953,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_flush(b_obj_arg h) {
 /* Handle.rewind : (@& Handle) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_rewind(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     if (!std::fseek(fp, 0, SEEK_SET)) {
         return io_result_mk_ok(box(0));
     } else {
@@ -781,6 +964,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_rewind(b_obj_arg h) {
 /* Handle.truncate : (@& Handle) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_truncate(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
 #ifdef LEAN_WINDOWS
     if (!_chsize_s(_fileno(fp), _ftelli64(fp))) {
 #else
@@ -790,6 +974,21 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_truncate(b_obj_arg h) {
     } else {
         return io_result_mk_error(decode_io_error(errno, nullptr));
     }
+}
+
+/* Handle.size : (@& Handle) → IO UInt64: the size of the file `h` reads, from its open descriptor (`fstat`), for
+   `IO.FS.readBinFile`'s allocation. Not recorded apart from the handle's open: the open's key and read digest fix the
+   bytes, so their count. */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_size(b_obj_arg h) {
+    FILE * fp = io_get_handle(h);
+#ifdef LEAN_WINDOWS
+    struct _stat64 st;
+    if (_fstat64(_fileno(fp), &st) != 0) return io_result_mk_error(decode_io_error(errno, nullptr));
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0) return io_result_mk_error(decode_io_error(errno, nullptr));
+#endif
+    return io_result_mk_ok(lean_box_uint64(static_cast<uint64_t>(st.st_size)));
 }
 
 /* Handle.read : (@& Handle) → USize → IO ByteArray */
@@ -804,6 +1003,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbyte
         return io_result_mk_ok(res);
     }
     usize n = std::fread(lean_sarray_cptr(res), 1, nbytes, fp);
+    lean_io_record_read_bytes(fp, lean_sarray_cptr(res), n);
     if (n > 0) {
         lean_sarray_set_size(res, n);
         return io_result_mk_ok(res);
@@ -820,6 +1020,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbyte
 /* Handle.write : (@& Handle) → (@& ByteArray) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_write(b_obj_arg h, b_obj_arg buf) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     usize n = lean_sarray_size(buf);
     usize m = std::fwrite(lean_sarray_cptr(buf), 1, n, fp);
     if (m == n) {
@@ -857,6 +1058,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
         }
     }
     LEAN_IO_UNLOCK_FILE(fp);
+    lean_io_record_read_bytes(fp, result.data(), result.size());
 
     if (std::ferror(fp)) {
         return io_result_mk_error(decode_io_error(errno, nullptr));
@@ -872,6 +1074,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
 /* Handle.putStr : (@& Handle) → (@& String) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_put_str(b_obj_arg h, b_obj_arg s) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     usize n = lean_string_size(s) - 1; // - 1 to ignore the terminal NULL byte.
     usize m = std::fwrite(lean_string_cstr(s), 1, n, fp);
     if (m == n) {
@@ -1242,7 +1445,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_realpath(obj_arg filename) {
         dec_ref(filename);
         return res;
     }
-    lean_io_record_read(fname);
+    lean_io_record_path(fname, "realpath");
 #if defined(LEAN_WINDOWS)
     constexpr unsigned BufferSize = 8192;
     char buffer[BufferSize];
@@ -1304,21 +1507,35 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_dir(b_obj_arg dirname) {
         return mk_embedded_nul_error(dirname);
     }
     object * arr = array_mk_empty();
-    record_read(dirname_ptr, true);
     DIR * dp = opendir(dirname_ptr);
     if (!dp) {
-        return io_result_mk_error(decode_io_error(errno, dirname));
+        int e = errno;
+        lean_io_record_observe(dirname_ptr, "readdir", nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, dirname));
     }
+    // The listing is recorded with the names it returned, sorted
+    std::vector<std::string> names;
     while (dirent * entry = readdir(dp)) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
+        names.emplace_back(entry->d_name);
         object * lentry = alloc_cnstr(0, 2, 0);
         lean_inc(dirname);
         cnstr_set(lentry, 0, dirname);
         cnstr_set(lentry, 1, lean_mk_string(entry->d_name));
         arr = lean_array_push(arr, lentry);
     }
+    std::sort(names.begin(), names.end());
+    std::string listing = "list:";
+    for (size_t i = 0; i < names.size(); i++) listing += (i ? "/" : "") + names[i];
+    struct stat dst;
+#ifdef LEAN_WINDOWS
+    bool have_dst = stat(dirname_ptr, &dst) == 0;
+#else
+    bool have_dst = fstat(dirfd(dp), &dst) == 0;
+#endif
+    lean_io_record_observe(dirname_ptr, "readdir", have_dst ? &dst : nullptr, 0, listing.c_str());
     lean_always_assert(closedir(dp) == 0);
     return io_result_mk_ok(arr);
 }
@@ -1375,13 +1592,15 @@ static obj_res metadata_core(uv_stat_t const & st) {
     return io_result_mk_ok(mdata);
 }
 
-extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
+/* `metadata` of `filename`, recorded as the operation `op`: `metadata`, or `exists` for a caller that asks only whether
+   the object exists and its kind (`System.FilePath.pathExists`, `isDir`) */
+static obj_res metadata_as(b_obj_arg filename, char const * op) {
     const char* fname = string_cstr(filename);
     if (strlen(fname) != lean_string_size(filename) - 1) {
         return mk_embedded_nul_error(filename);
     }
     uv_fs_t req;
-    lean_io_record_read(fname);
+    lean_io_record_path(fname, op);
     int ret = uv_fs_stat(NULL, &req, fname, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
@@ -1393,6 +1612,15 @@ extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
     }
 }
 
+extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
+    return metadata_as(filename, "metadata");
+}
+
+/* System.FilePath.existsMetadata : @& FilePath → IO IO.FS.Metadata: `metadata`, recorded as `exists` */
+extern "C" LEAN_EXPORT obj_res lean_io_exists_metadata(b_obj_arg filename) {
+    return metadata_as(filename, "exists");
+}
+
 extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
 #ifdef LEAN_WINDOWS
     return lean_io_metadata(filename);
@@ -1402,7 +1630,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
         return mk_embedded_nul_error(filename);
     }
     uv_fs_t req;
-    lean_io_record_read(fname);
+    {
+        struct stat lst;
+        lean_io_record_observe(fname, "lstat", lstat(fname, &lst) == 0 ? &lst : nullptr, 0, nullptr);
+    }
     int ret = uv_fs_lstat(NULL, &req, fname, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
@@ -1425,7 +1656,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_is_same_file(b_obj_arg p1, b_obj_arg p2) 
             return mk_embedded_nul_error(ps[i]);
         }
         uv_fs_t req;
-        lean_io_record_read(fname);
+        lean_io_record_path(fname, "samefile");
         int ret = uv_fs_stat(NULL, &req, fname, NULL);
         if (ret < 0) {
             uv_fs_req_cleanup(&req);
@@ -1447,9 +1678,15 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_dir(b_obj_arg p) {
 #else
     if (mkdir(str, 0777) == 0) {
 #endif
+        struct stat st;
+        lean_io_record_observe(str, "create", stat(str, &st) == 0 ? &st : nullptr, 1, nullptr);
         return io_result_mk_ok(box(0));
     } else {
-        return io_result_mk_error(decode_io_error(errno, p));
+        int e = errno;
+        // A failure observes the name: what exists there, or its absence
+        if (e == EEXIST) lean_io_record_path(str, "create");
+        else lean_io_record_observe(str, "create", nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, p));
     }
 }
 
@@ -1555,6 +1792,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
         // If mkstemp throws an error we cannot rely on path to contain a proper file name.
         return io_result_mk_error(decode_uv_error(ret, nullptr));
     } else {
+        // An object at a random name this process allocated: scratch for the compile (`Lake.ModuleReads`)
+        lean_io_record_fd(req.path, "mktemp", static_cast<int>(req.result), 1);
         FILE* handle = fdopen(req.result, "r+");
         object_ref pair = mk_cnstr(0, io_wrap_handle(handle), mk_string(req.path));
         uv_fs_req_cleanup(&req);
@@ -1601,6 +1840,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
         // If mkdtemp throws an error we cannot rely on path to contain a proper file name.
         return io_result_mk_error(decode_uv_error(ret, nullptr));
     } else {
+        {
+            struct stat st;
+            lean_io_record_observe(req.path, "mktemp", stat(req.path, &st) == 0 ? &st : nullptr, 1, nullptr);
+        }
         obj_res res = lean_io_result_mk_ok(mk_string(req.path));
         uv_fs_req_cleanup(&req);
         return res;
@@ -1928,6 +2171,8 @@ extern "C" LEAN_EXPORT obj_res lean_option_get_or_block(obj_arg o_opt) {
 
 void initialize_io() {
     g_io_handle_external_class = lean_register_external_class(io_handle_finalizer, io_handle_foreach);
+    // Read (and removed from the environment) before any Lean code runs
+    read_record_holds();
 #if defined(LEAN_WINDOWS)
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
