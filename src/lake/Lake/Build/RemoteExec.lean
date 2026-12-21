@@ -266,7 +266,8 @@ public def remoteSession? : JobM (Option RemoteSession) := do
   let reader ← getHeldReader
   let client : RemoteExec.ClientConfig := {
     exe := cfg.client, socket? := cfg.socket?, helloParams
-    admit := admitHello cfg.endpoint leanGithash cfg.fallback usageCutoff reader }
+    admit := fun j =>
+      admitHello cfg.endpoint leanGithash cfg.fallback (usageCutoff := usageCutoff) (reader := reader) j }
   return some {cfg, client, sysroot, toolchain, leanGithash}
 
 /-- The verdict of a `hello` call's outcome: a call that failed with `invalid` (the client cannot
@@ -766,6 +767,11 @@ public def awaitServiceAgain (s : RemoteSession) (outcome : IO.Ref RemoteOutcome
   if let .error msg ← awaitService s.client s.cfg.endpoint s.leanGithash (some epoch) then
     failAwait s outcome msg
 
+/-- This process's decision on the build service, made by its first `hello` (`ensureDecision`). A job that needs the
+service applies it through `useService`; a reader's fetch applies it by itself (`Module.fetchHeldForReader`). -/
+public def sessionDecision (s : RemoteSession) : BaseIO SessionDecision :=
+  ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback
+
 /--
 Whether a job that needs the build service (a module's, a C object's or a shared library's) sends
 its request (contract C5.1): says `hello` once per process (`ensureDecision`) and applies
@@ -779,7 +785,7 @@ mismatch falls back only under `local`; `wait` and `fail` fail with exit code 75
 code in `outcome`.
 -/
 public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : JobM Bool := do
-  match ← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback with
+  match ← sessionDecision s with
   | .active => return true
   | .toolchainMismatch msg =>
     if s.cfg.fallback == .compileLocally then
@@ -804,12 +810,7 @@ local output with no service record goes to the service in its own job.
 -/
 public def buildUsesService (s : RemoteSession) : JobM Bool := do
   if (← getNoBuild) then return false
-  return (← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback) matches .active
-
-/-- This process's decision on the build service (`ensureDecision`, as `useService` makes it), for a job that applies
-it by itself, as a reader's fetch does (`Module.fetchHeldForReader`). -/
-public def sessionDecision (s : RemoteSession) : BaseIO SessionDecision :=
-  ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback
+  return (← sessionDecision s) matches .active
 
 /--
 Exit code of a build whose every failure is an unavailable service under `fail`, or a confirmed
@@ -1787,13 +1788,16 @@ end
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
 `replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
 blobs of `files`, which a request for several targets got (`materializeTogether`): the first try takes it as the answer
-of its own request. Returns `false` only when the `local` fallback must supply the files. -/
+of its own request. Without `rerunLost`, a lost blob ends the fetch with `false` and runs no producer, while an outage
+still takes the fallback, as with it. Returns `false` only when the `local` fallback must supply the files, or a blob
+is lost without `rerunLost`. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none)
-    (lost? : Option RemoteExec.Error := none) : JobM Bool := do
+    (lost? : Option RemoteExec.Error := none) (rerunLost := true) : JobM Bool := do
   if files.isEmpty then return true
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let first ← IO.mkRef (lost?.filter fun e => files.any fun (digest, _, _) => isLostBlob e digest)
+  let lostHere ← IO.mkRef false
   let fetched ← retryWhileUnavailable (α := Unit) s outcome fun why => do
     let pos ← getLogPos
     let digests := files.map (·.1)
@@ -1810,6 +1814,9 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
           files.extract 0 1
         else
           files.filter fun (digest, _, _) => isLostBlob e digest
+    if !missing.isEmpty && !rerunLost then
+      lostHere.set true
+      return
     let (epoch, answer) : Nat × Except RemoteExec.Error RemoteExec.MaterializeResult ←
       if missing.isEmpty then pure (epoch, answer) else do
         if (← getNoBuild) then
@@ -1829,7 +1836,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
       if e.code == .unavailable && !digests.any (isLostBlob e) then
         remoteUnavailable s outcome why pos epoch msg
       error msg
-  return fetched.isSome
+  return fetched.isSome && !(← lostHere.get)
 
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
@@ -2202,13 +2209,14 @@ public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build :
 Builds the object file `oFile` of a module from its C file as `Internal.buildLeanO` does (with `srcName?`); in service
 mode on the build service (`CCompile`, `buildNativeArtifact`), with the same trace but for the identity of the local C
 compiler (`addCcTrace`), which Lake does not run in service mode. `facet` is the object's facet, `c.o.export` or
-`c.o.noexport`; `promote` gives the module a service record before the service takes its C file (see
-`NativeInputs.source`).
+`c.o.noexport`; `promote` gives the module a service record before the service takes its C file, at the path that the
+C file job gives (see `NativeInputs.source`).
 -/
 public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob : Job FilePath)
     (weakArgs traceArgs : Array String) (leanIncludeDir? : Option (FilePath × BuildTrace))
     (srcName? : Option FilePath)
-    (promote : RemoteSession → JobM (Except PromotionError (Option Artifact × Option RemoteExec.RecordOutput)))
+    (promote : RemoteSession → FilePath →
+      JobM (Except PromotionError (Option Artifact × Option RemoteExec.RecordOutput)))
     (fetchSource : JobM Unit) : SpawnM (Job FilePath) := do
   if (← getLakeEnv).remoteExec?.isNone then
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
@@ -2223,7 +2231,7 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
       | some s =>
         let act : NativeAction := {
           kind := .cCompile, target := s!"{mod.name}:{facet}", file := oFile, rel := remoteIrPath mod facet
-          inputs := .source cFile (remoteIrPath mod "c") promote, args := weakArgs ++ traceArgs }
+          inputs := .source cFile (remoteIrPath mod "c") (promote · cFile), args := weakArgs ++ traceArgs }
         buildNativeArtifact s act compile
     return art.path
 

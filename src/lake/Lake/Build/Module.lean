@@ -1852,21 +1852,23 @@ def Module.restoreFromCacheEntry (mod : Module) (out : RemoteExec.RecordOutput) 
 /-- The missing files of a selected record. In lazy mode, a build first restores each from its entry in the local Lake
 cache (`restoreFromCacheEntry`). The bridge installs the recorded bytes and executable bit;
 `saveFetchedOutputs` checks them. `lost?` is an answer that named lost blobs of them (`materializeHeldFiles?`). Without
-`rerunLost`, the fetch runs no producer of a lost blob again: a promotion holds its input's lock, under which it may
-wait for no other lock, and the usage cutoff's decision compiles a module whose `.olean` it cannot fetch.
+`rerunLost`, a lost blob fails the fetch and runs no producer again, as the usage cutoff's decision needs: it compiles a
+module whose `.olean` it cannot fetch. `inPromotion` makes one request with neither retry nor rerun: a promotion holds
+its input's lock, under which it may wait for no other lock.
 
-With `rerunLost`, another job's fetch of a missing file with the same digest (`claimHeldFetches`) is waited for rather
-than run again; then whatever is still missing is fetched here, so that job's failure, if any, is not this one's. -/
+Outside a promotion, another job's fetch of a missing file with the same digest (`claimHeldFetches`) is waited for
+rather than run again; then whatever is still missing is fetched here, so that job's failure, if any, is not this
+one's. -/
 partial def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Record) (exts : Array String)
     (descrs? : Option ModuleOutputDescrs := none) (arts? : Option ModuleOutputArtifacts := none)
     (replay? : Option (RemoteSession → BlobReplay) := none) (lost? : Option RemoteExec.Error := none)
-    (rerunLost := true) : JobM Bool := do
+    (rerunLost := true) (inPromotion := false) : JobM Bool := do
   let needed ← mod.missingRecordedOutputs record exts descrs? arts?
   if needed.isEmpty then return true
   let some s ← remoteSession?
     | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
-  let (claimed, others) ← if rerunLost then claimHeldFetches (needed.map fun (o, p, _) => (p, o.digest))
-    else pure (needed.map fun (o, p, _) => (p, o.digest), #[])
+  let (claimed, others) ← if inPromotion then pure (needed.map fun (o, p, _) => (p, o.digest), #[])
+    else claimHeldFetches (needed.map fun (o, p, _) => (p, o.digest))
   let mine := needed.filter fun (o, p, _) => claimed.contains (p, o.digest)
   let mut fetched := true
   unless mine.isEmpty do
@@ -1878,18 +1880,19 @@ partial def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Rec
         else pure mine
       unless mine.isEmpty do
         let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
-        fetched ← if rerunLost then
-            materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost?
-          else
+        fetched ← if inPromotion then
             pure ((← materializeFiles s (← remoteEpoch) files (files.map (·.1))) matches .ok _)
+          else
+            materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost? rerunLost
         if fetched then
           unless (← mod.saveFetchedOutputs mine) do failure
     finally
-      if rerunLost then releaseHeldFetches claimed
+      unless inPromotion do releaseHeldFetches claimed
   unless fetched do return false
   if others.isEmpty then return true
   for task in others do discard <| IO.wait task
   mod.fetchRecordedOutputs? record exts descrs? arts? replay? (if mine.isEmpty then lost? else none) rerunLost
+    inPromotion
 
 def Module.fetchSelectedOutputs (mod : Module) (arts : ModuleOutputArtifacts) (exts : Array String) : JobM Unit := do
   let some record := arts.remote? | return
@@ -2155,8 +2158,8 @@ structure ModuleBuildState where
   modules : Std.Mutex (NameMap (Option Module))
   /-- Each import's rewritten request row (`importRowFor`). -/
   importRows : Std.Mutex (NameMap ImportRowEntry)
-  /-- Whether each import output file that a lazy request names by a record's output exists with other bytes or another
-  executable bit than that output's (`importOutputDiffers`). -/
+  /-- Whether each file that a lazy request names by a record's output, an import output or a module's C source, exists
+  with other bytes or another executable bit than that output's (`importOutputDiffers`). -/
   importChecks : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) (IO.Promise Bool))
   /-- The service record action of each import whose blob producers a request registered
   (`Module.registerServiceReplay`). -/
@@ -2186,8 +2189,9 @@ def buildFindModule? (n : Name) : JobM (Option Module) := do
   build.modules.atomically (m := BaseIO) (modify (·.insert n m?))
   return m?
 
-/-- Whether the import output `file` exists with other bytes or another executable bit than `out` gives.
-Each file is read at most once per build, by the first request that names it. -/
+/-- Whether `file`, an import output or a module's C source that a request would name by `out`, exists with other bytes
+or another executable bit than `out` gives. Each file is read at most once per build, by the first request that names
+it. -/
 def importOutputDiffers (file : FilePath) (out : RemoteExec.RecordOutput) : JobM Bool := do
   let key := (file, out.digest)
   let (promise, owner) ← (← moduleBuildState).importChecks.atomically (m := BaseIO) do
@@ -3287,8 +3291,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   let remote? ← if requireRecord then mod.usableRecord? savedTrace else pure none
   unless (← mod.usageCutoffApplies presetup remote?) do return ← noVerdict "its outputs are missing"
   if let some record := remote? then
-    -- No replay: one of a lost blob runs today's action, which can retire the record and fail the build, where the old
-    -- Lake, which needs the outputs on disk, compiles the module
+    -- No replay: replaying a lost blob runs today's action, which can retire the record and fail the build; a module
+    -- whose `.olean` cannot be fetched compiles instead
     unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs? (rerunLost := false)) do
       return ← noVerdict "its outputs are missing"
   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
@@ -3409,7 +3413,7 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
     let stuck ← (arts.expectedFiles (← rejected.get)).filterM fun (file, _) => entryExists file
     unless stuck.isEmpty do
       failOutputIntegrity mod.name.toString stuck "Lake could not take them out of the build directory"
-    let refetch := mod.fetchRecordedOutputs? record failed (some arts.descrs) (some arts) (rerunLost := !inPromotion)
+    let refetch := mod.fetchRecordedOutputs? record failed (some arts.descrs) (some arts) (inPromotion := inPromotion)
     let fetched ← try refetch catch _ => pure false
     unless fetched do
       discardUncheckedOutputs mod.pkg mod.name.toString ((arts.expectedFiles failed).map (·.1))
@@ -4018,8 +4022,9 @@ a rerun of a lost blob's producer or a restore from a cache. It first takes this
 these files (`materializeTogether`), which the first try takes as its own. Another job's fetch of a file with the same
 digest is waited for (`claimHeldFetches`). Each fetched file is checked as a build checks it (`saveFetchedOutputs`),
 whose failure keeps its own error. `none` once every file is here, else why one is not. An outage under `fail`, and a
-refused or mismatched service under any fallback, fail the fetch without a retry; the outage and, unless the fallback
-is `local`, the mismatch count for exit code 75, as `failUnavailable` and `failMismatch` count them.
+refused or mismatched service under any fallback (also one that a probe under `wait` finds), fail the fetch without a
+retry; the outage and, unless the fallback is `local`, the mismatch count for exit code 75, as `failUnavailable` and
+`failMismatch` count them.
 -/
 partial def Module.fetchHeldForReader (mod : Module) (record : RemoteExec.Record) (exts : Array String)
     (descrs : ModuleOutputDescrs) (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) :
@@ -4028,16 +4033,20 @@ partial def Module.fetchHeldForReader (mod : Module) (record : RemoteExec.Record
   if needed.isEmpty then return none
   let some s ← remoteSession?
     | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
-  match ← sessionDecision s with
-  | .refused msg => return some (.refused msg)
-  | .toolchainMismatch msg =>
-    if s.cfg.fallback != .compileLocally then recordUnavailableFailure
-    return some (.mismatch msg)
-  | .unreachable _ =>
-    if s.cfg.fallback != .wait then
-      if s.cfg.fallback == .fail then recordUnavailableFailure
-      return some .noAnswer
-  | .active => pure ()
+  -- A refused service, or one that runs another Lean, fails the fetch with that cause. The mismatch counts for exit
+  -- code 75 unless the fallback is `local`, once (`failMismatch` has counted it when `counted`).
+  let refusal? (d : SessionDecision) (counted : Bool) : JobM (Option ReaderFetchFailure) := do
+    match d with
+    | .refused msg => return some (.refused msg)
+    | .toolchainMismatch msg =>
+      unless counted || s.cfg.fallback == .compileLocally do recordUnavailableFailure
+      return some (.mismatch msg)
+    | _ => return none
+  let decision ← sessionDecision s
+  if let some f ← refusal? decision false then return some f
+  if (decision matches .unreachable _) && s.cfg.fallback != .wait then
+    if s.cfg.fallback == .fail then recordUnavailableFailure
+    return some .noAnswer
   let (claimed, others) ← claimHeldFetches (needed.map fun (o, p, _) => (p, o.digest))
   let mine := needed.filter fun (o, p, _) => claimed.contains (p, o.digest)
   let mut failure? : Option ReaderFetchFailure := none
@@ -4047,28 +4056,31 @@ partial def Module.fetchHeldForReader (mod : Module) (record : RemoteExec.Record
       let digests := files.map (·.1)
       let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
       let first ← IO.mkRef (lost?.filter fun e => digests.any (isLostBlob e))
-      let answer? ← retryWhileUnavailable s outcome fun why => do
-        let pos ← getLogPos
-        let epoch ← remoteEpoch
-        let answer ← match ← first.swap none with
-          | some e => pure (.error e)
-          | none => materializeFiles s epoch files digests
-        let .error e := answer | return none
-        -- As in `materializeHeldFiles?`, a `NOT_FOUND` that names no blob counts as a lost one
-        if (e.code == .notFound && e.missing.isEmpty) || digests.any (isLostBlob e) then
-          return some .lost
-        unless e.code == .unavailable do return some (.failed e)
-        match ← remoteDecision? with
-        | some (.refused msg) => return some (.refused msg)
-        | some (.toolchainMismatch msg) =>
-          if s.cfg.fallback != .compileLocally then recordUnavailableFailure
-          return some (.mismatch msg)
-        | _ =>
-          if s.cfg.fallback == .fail then
-            recordUnavailableFailure
-            return some .noAnswer
-        remoteUnavailable s outcome why pos epoch
-          s!"materializing {mod.name} from the build service failed: {e.message}"
+      let answer? ← try
+          retryWhileUnavailable s outcome fun why => do
+            let pos ← getLogPos
+            let epoch ← remoteEpoch
+            let answer ← match ← first.swap none with
+              | some e => pure (.error e)
+              | none => materializeFiles s epoch files digests
+            let .error e := answer | return none
+            -- As in `materializeHeldFiles?`, a `NOT_FOUND` that names no blob counts as a lost one
+            if (e.code == .notFound && e.missing.isEmpty) || digests.any (isLostBlob e) then
+              return some .lost
+            unless e.code == .unavailable do return some (.failed e)
+            if let some d ← remoteDecision? then
+              if let some f ← refusal? d false then return some f
+            if s.cfg.fallback == .fail then
+              recordUnavailableFailure
+              return some .noAnswer
+            remoteUnavailable s outcome why pos epoch
+              s!"materializing {mod.name} from the build service failed: {e.message}"
+        catch pos =>
+          -- Under `wait`, a probe that finds the service refused or running another Lean fails the job (`failAwait`)
+          let some d ← remoteDecision? | throw pos
+          let some f ← refusal? d true | throw pos
+          dropLogFrom pos
+          pure (some (some f))
       failure? := answer?.getD (some .noAnswer)
       if failure?.isNone then
         unless (← mod.saveFetchedOutputs mine) do failure
@@ -4118,7 +4130,8 @@ public def Module.restoreRecordedOutput (mod : Module) (arts : ModuleOutputArtif
   let some art := arts.find? ext | return
   let file := out.localFile mod
   if art.path == file || (← file.pathExists) then return
-  mod.fetchOutputs #[ext] (arts? := some (arts.useLocalFile ext file))
+  let (inBuildDir, _) := mod.outputArtifacts arts.descrs (fun _ => 0) arts.remote?
+  mod.fetchOutputs #[ext] (arts? := some {inBuildDir with keptFrom? := arts.keptFrom?, untraced := arts.untraced})
 
 def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
   withRegisterJob s!"{self.name}:ltar" <| withCurrPackage self.pkg do
@@ -4367,40 +4380,41 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs? cacheWith? remote?
       else pure none
       if !cacheFirst || arts?.isSome then
+        let lazyArts? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
+          | none, true, some record, some descrs => do
+            let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
+            -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
+            let mut hashes : Std.TreeMap String Hash := {}
+            for (descr, file) in files do
+              unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
+            let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
+              (hashes := hashes)
+            -- A present output with other bytes than its descriptor is not the record's: as with the setting off, the
+            -- module fetches the record's missing outputs and takes its files with no record, so a service action that
+            -- imports it promotes it first.
+            let otherBytes := files.any fun (d, _) =>
+              record.outputs.contains d.ext && (arts.find? d.ext).any (·.descr.hash != d.hash)
+            if otherBytes then
+              unless (← mod.fetchRecordedOutputs? record exts (some descrs)
+                  (replay? := some fun _ => replay record)) do return none
+              some <$> computeLocalArtifacts
+            else
+              -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
+              pure <| some {arts with
+                usepack? := saved.usepack?, usage? := saved.usage?
+                resolved? := saved.resolved?, usekey? := saved.usekey?
+                keptFrom? := savedTrace.keptFrom?}
+          | _, _, _, _ => pure none
         if ← savedTrace.replayCachedIfUpToDate inputHash then
-          let arts : ModuleOutputArtifacts ← match arts? with
-            | some arts => do
+          let arts : ModuleOutputArtifacts ← match arts?, lazyArts? with
+            | some arts, _ => do
               unless (← getNoBuild) || arts.cacheSkipped do
                 (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
                   (log := savedTrace.log) (remote? := remote? <|> savedTrace.remote?)
                   (fromArchive := savedTrace.fromArchive)
               pure arts
-            | none =>
-              match s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
-              | true, some record, some descrs =>
-                let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
-                -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
-                let mut hashes : Std.TreeMap String Hash := {}
-                for (descr, file) in files do
-                  unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
-                let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
-                  (hashes := hashes)
-                -- A present output with other bytes than its descriptor is not the record's. The module then starts as
-                -- with the setting off: it fetches the record's missing outputs and takes the files with no record, so a
-                -- service action that imports it promotes it first.
-                let otherBytes := files.any fun (d, _) =>
-                  record.outputs.contains d.ext && (arts.find? d.ext).any (·.descr.hash != d.hash)
-                if otherBytes then
-                  unless (← mod.fetchRecordedOutputs? record exts (some descrs)
-                      (replay? := some fun _ => replay record)) do return none
-                  computeLocalArtifacts
-                else
-                  -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
-                  pure {arts with
-                    usepack? := saved.usepack?, usage? := saved.usage?
-                    resolved? := saved.resolved?, usekey? := saved.usekey?
-                    keptFrom? := savedTrace.keptFrom?}
-              | _, _, _ => computeLocalArtifacts
+            | none, some arts => pure arts
+            | none, none => computeLocalArtifacts
           if let some record := remote? then
             mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
           if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
@@ -5589,10 +5603,10 @@ public def Module.bcFacetConfig : ModuleFacetConfig bcFacet :=
         error "failed to fetch trace of the Lean include directory"
   else return none
 
-/-- Gives the module a service record before the service takes its C file (`Module.serviceFor`), and returns its C
-file after a promotion of this build and, with lazy outputs, the record's output for a request that takes the file by
-digest: none when the file that the request takes is on disk with other bytes (`importOutputDiffers`). -/
-def Module.serviceC? (mod : Module) (s : RemoteSession) :
+/-- Gives the module a service record before the service takes its C file `file` (`Module.serviceFor`), and returns its
+C file after a promotion of this build and, with lazy outputs, the record's output for a request that takes the file by
+digest: none when `file` is on disk with other bytes (`importOutputDiffers`). -/
+def Module.serviceC? (mod : Module) (s : RemoteSession) (file : FilePath) :
     JobM (Except PromotionError (Option Artifact × Option RemoteExec.RecordOutput)) := do
   let service ← match ← mod.serviceFor s with
     | .ok service => pure service
@@ -5602,7 +5616,6 @@ def Module.serviceC? (mod : Module) (s : RemoteSession) :
     -- A promotion of this build wrote the record's bytes there
     | true, some _, some out => pure (some out)
     | true, none, some out => do
-      let file := (← (← mod.c.fetch).wait?).getD mod.cFile
       if ← importOutputDiffers file out then pure none else pure (some out)
     | _, _, _ => pure none
   if c?.isSome && output?.isSome then
@@ -5826,6 +5839,16 @@ public def Module.hasMissingImportFiles (mod : Module) : LogIO Bool :=
 public def Module.fetchImportFiles (mod : Module) (arts? : Option ModuleOutputArtifacts := none) : JobM Unit :=
   mod.fetchOutputs importFileExts arts?
 
+/-- A module of `fetchModuleOutputs` with recorded outputs to fetch: its selected artifacts, record, descriptors, the
+outputs of the request that the record holds, and its missing files. -/
+structure HeldOutputs where
+  mod : Module
+  arts? : Option ModuleOutputArtifacts
+  record : RemoteExec.Record
+  descrs : ModuleOutputDescrs
+  exts : Array String
+  files : Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)
+
 /--
 `Module.fetchOutputs` of each of `modules` (a module, the outputs to fetch and its selected artifacts). With lazy
 outputs, the files that they all miss are materialized together first (`materializeTogether`), and each file that is
@@ -5840,39 +5863,36 @@ public def fetchModuleOutputs (modules : Array (Module × Array String × Option
   unless (← getLakeEnv).remoteExec?.any (·.lazy) do
     for (mod, exts, arts?) in modules do mod.fetchOutputs exts arts?
     return
-  let mut held : Array ((Module × Option ModuleOutputArtifacts) ×
-    (RemoteExec.Record × ModuleOutputDescrs × Array String) ×
-    Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) := #[]
+  let mut held : Array HeldOutputs := #[]
   for (mod, exts, arts?) in modules do
     let some (record, descrs, exts) ← mod.recordedOutputs? exts arts? | continue
-    let needed ← mod.missingRecordedOutputs record exts (some descrs) arts?
-    unless needed.isEmpty do held := held.push ((mod, arts?), (record, descrs, exts), needed)
+    let files ← mod.missingRecordedOutputs record exts (some descrs) arts?
+    unless files.isEmpty do held := held.push {mod, arts?, record, descrs, exts, files}
   let reader ← getHeldReader
   let session? ← if held.size > 1 then remoteSession? else pure none
   let lost : Array (Option RemoteExec.Error) ← match session? with
     | none => pure (held.map fun _ => none)
-    | some s =>
-      materializeTogether s (held.map fun (_, _, files) => files.map fun (o, file, _) => (o.digest, file, o.executable))
+    | some s => materializeTogether s (held.map (·.files.map fun (o, file, _) => (o.digest, file, o.executable)))
   if session?.isSome then
     let mut matched := true
-    for ((mod, _), _, files) in held do
-      let present ← files.filterM fun (_, file, _) => file.pathExists
-      unless present.isEmpty do matched := (← mod.saveFetchedOutputs present) && matched
+    for h in held do
+      let present ← h.files.filterM fun (_, file, _) => file.pathExists
+      unless present.isEmpty do matched := (← h.mod.saveFetchedOutputs present) && matched
     unless matched do
       if reader then
-        for ((mod, arts?), (record, _, exts), _) in held do
-          mod.logReaderMessages record exts arts? "not fetched after the failure above"
+        for h in held do
+          h.mod.logReaderMessages h.record h.exts h.arts? "not fetched after the failure above"
       failure
   let mut failed? : Option Log.Pos := none
-  for (((mod, arts?), (record, descrs, exts), files), lost?) in held.zip lost do
-    let missing ← files.anyM fun (_, file, _) => do return !(← file.pathExists)
+  for (h, lost?) in held.zip lost do
+    let missing ← h.files.anyM fun (_, file, _) => do return !(← file.pathExists)
     unless missing do continue
     if failed?.isSome then
-      mod.logReaderMessages record exts arts? "not fetched after the failure above"
+      h.mod.logReaderMessages h.record h.exts h.arts? "not fetched after the failure above"
     else if reader then
-      try mod.fetchHeldOutputs record descrs exts arts? lost? catch pos => failed? := some pos
+      try h.mod.fetchHeldOutputs h.record h.descrs h.exts h.arts? lost? catch pos => failed? := some pos
     else
-      mod.fetchHeldOutputs record descrs exts arts? lost?
+      h.mod.fetchHeldOutputs h.record h.descrs h.exts h.arts? lost?
   if let some pos := failed? then throw pos
 
 /-- Fetches the parts of `modules` that Lean can load when importing them, with their selected artifacts when given. -/
