@@ -1,9 +1,14 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 12, 2026-12-21.
+Revision 13, 2026-12-21.
 
 Changes:
 
+- Revision 13: a reorder the order check refuses freezes only the analyzed modules whose edit moves the providers that
+  changed places, not every edited module of the reader's closure; the scoped and whole-state reads of
+  `namespacesExt` are exempt, as its imported state does not depend on the order of its providers. On F0, Revision 12's
+  rule left 3 findings in 8702 analyzed modules, 5590 of them frozen by the order check (Job
+  `usage-imports-f0imports-9xkkk`).
 - Revision 12 (the review's round 2, review-usage-imports-r2.md): a module whose record is incomplete may have
   observed any header and any order in its closure, so it and every analyzed module of its closure are `unchanged`
   (R2-1; it replaces Revision 10's reading of the whole closure, and `why` `incomplete` is gone). A header
@@ -301,16 +306,21 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
    change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
 5. The order check. For every module `N` of the manifest whose closure the plan changes, and every instance, scoped-
-   entry and whole-state read of `N` (`classes`, `scopes`, `states`), the order in which Lean discovers the providers
-   of that key is computed before and after the plan with Lean's import discovery over the described headers
-   (`Lean.importModulesDescribed`: `importModulesCore`'s discovery, beside it, with a header reader in place of the files, and
-   `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in
-   name order. Where an order differs, every analyzed module in `N`'s closure, and `N`, whose imports the plan changes
-   becomes `unchanged`, and the plan is made again from step 1.
+   entry and whole-state read of `N` (`classes`, `scopes`, `states`) with two providers or more in `N`'s closure, the
+   order in which Lean discovers the providers of that key is computed before and after the plan with Lean's import
+   discovery over the described headers (`Lean.importModulesDescribed`: `importModulesCore`'s discovery, beside it,
+   with a header reader in place of the files, and `ImportState.discoveryOrder`): an added import goes after the
+   module's remaining imports, in name order. Reads of `namespacesExt` are not checked: its imported state joins its
+   providers' entries commutatively, a namespace being public when any provider makes it public
+   (src/Lean/Namespace.lean:41-46). Where an order differs, take the first two providers whose places differ; every
+   analyzed module of `N`'s closure, and `N`, whose plan adds or removes an import that reaches one of them becomes
+   `unchanged` (every one whose imports the plan changes, if none does), and the plan is made again from step 1.
 
 One plan visits each module once: `Prop` flows only from importers to their imports, so a module's `Req` is complete
 when it is visited, and no decision is revisited. The order check repeats the plan only after freezing at least one
-more module, so the rounds end. Every module's `Need` holds in the final graph: by induction from consumers to
+more module (an order of `N` can change only if the plan changes a module of `N`'s closure, or `N`), so the rounds
+end; every round checks every reader again, so a freeze too narrow for one round is widened by the next. Every
+module's `Need` holds in the final graph: by induction from consumers to
 imports, each member of `Req` is an import or is in the `Req` of the import that carries it. A removal is therefore
 never judged on its own: two imports that each carry a needed module are not both dropped without the module staying
 in reach. Before it reports, `analyze` checks every `Need` again in the final graph.
