@@ -429,8 +429,8 @@ qa_chain() {
 # installs the mappings. The service compiled the modules, so their mappings are under the key of a service compile.
 # NAME-svc, in service mode, finds each one (`Module.fetchRemote`), but an archive keeps no service record, so each
 # module goes to the service, whose action cache answers from the row's runs, and nothing compiles (as lines L5e). NAME,
-# outside service mode, never computes that key: it never receives the outputs of a compile whose reads were not
-# recorded (digests D20), and compiles Rx.QB and its imports. NAME-svc ends with the bytes that the row's tree holds
+# outside service mode, never computes that key (it holds the service's timeout, digests D20), and compiles Rx.QB and
+# its imports. NAME-svc ends with the bytes that the row's tree holds
 o_restore() {
   local tree=$PWD m t
   for t in "$1-svc" "$1"; do

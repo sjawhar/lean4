@@ -415,8 +415,8 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     shutil.copy(sys.argv[2] + "/artifacts/" + v, sys.argv[3] + "/artifacts/")' \
     "$NW/N15.outputs.jsonl" "$LAKE_CACHE_DIR" "$fresh.cache"
   # The fresh tree is outside service mode: the mappings of service compiles (every module here was promoted or ran on
-  # the service) are under keys it never computes, since it never receives the outputs of a compile whose reads were
-  # not recorded (digests D20). It compiles every Lean module, with the bytes the service gave
+  # the service) are under keys it never computes, since the key of a service compile holds the service's timeout
+  # (digests D20). It compiles every Lean module, with the bytes the service gave
   (
     cd "$fresh"; unset LAKE_REMOTE_EXEC
     export LAKE_CACHE_DIR="$fresh.cache" LAKE_RESTORE_ARTIFACTS=true

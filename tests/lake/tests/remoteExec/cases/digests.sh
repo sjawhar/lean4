@@ -576,17 +576,18 @@ json.dump(t, open(lib + ".trace", "w"))' "$lib"
   check_lines "$DW/D18.jsonl" --modules Ext0,UseExt --expect 'UseExt:result=error,code=request'
 )
 
-# D19: a tree built through the service with the usage cutoff on. The service records no reads of its compiles, so
-# each module's read record is the marker of a compile whose reads were not recorded (`"recorded":false`), never a known
-# empty record. An exact replay builds nothing and sends no request (its key, with the marker, is stable); a change of
-# Rx.A that Rx.B does not use sends Rx.B's request again, since nothing keeps a module whose read record is not known
-# (`ModulePreSetup.readsKnown`). On this branch the usage cutoff keeps no module the service compiled, so the last check
-# is a guard here; it is the red test where the cutoff keeps the service's compiles
+# D19: a tree built through the service with the usage cutoff on. Each service compile writes its read record
+# (`lean --reads`), and these read only what their requests hand them, so each module's record is known and empty
+# (`"known":true`, `"staged":[]`). An exact replay builds nothing and sends no request; a change of Rx.A that Rx.B does
+# not use sends Rx.B's request again, since on this branch the usage cutoff keeps no module the service compiled (a
+# guard here, the red test where the cutoff keeps the service's compiles)
 row_D19() (
   enter D19; export LAKE_USAGE_CUTOFF=1; logs D19
   test_run build Rx
-  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/A.reads.json
-  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/B.reads.json
+  for m in A B; do
+    test_cmd grep -q '"known":true' ".lake/build/lib/lean/Rx/$m.reads.json"
+    test_cmd grep -q '"staged":\[\]' ".lake/build/lib/lean/Rx/$m.reads.json"
+  done
   logs D19-replay
   test_run build Rx
   test_cmd_eq 0 count_method run
@@ -596,13 +597,14 @@ row_D19() (
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
 )
 
-# D20: a tree built through the service (artifact cache on): each module's outputs carry the marker of a compile whose
-# reads were not recorded, and are cached under the key with that marker. A fresh tree in service mode on that cache,
-# which has no record of the modules, looks that key up after its own (`Module.fetchRemote`): it restores Rx.A and
-# Rx.B, with their markers, and sends no request (an exact replay of the same service actions). After a change of
-# Rx.A, Rx.B's import, nothing restores Rx.B (no entry has its new inputs, and nothing keeps a module whose read
-# record is not known): its request goes to the service. A fresh tree outside service mode on the same cache never
-# computes the key of a service compile: it compiles both modules, and their records are known
+# D20: a tree built through the service (artifact cache on): each module's outputs carry the known empty record of a
+# compile that read only what its request handed it, and are cached under the key of the module's inputs after the
+# request promoted them. A fresh tree in service mode on that cache, which has no record of the modules, looks up the
+# key with an empty record after its own (`Module.fetchRemote`): it restores Rx.A and Rx.B, with their records, and
+# sends no request (an exact replay of the same service actions). After a change of Rx.A, Rx.B's import, nothing
+# restores Rx.B (no entry has its new inputs): its request goes to the service. A fresh tree outside service mode on
+# the same cache never computes the key of a service compile (the service's timeout is in it): it compiles both
+# modules, and their records are known
 row_D20() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D20-first; logs D20-first
@@ -612,7 +614,7 @@ row_D20() (
   test_run build Rx.B
   test_cmd_eq "" run_seq
   check_lines "$DW/D20.jsonl" --modules Rx.A,Rx.B --expect '*:result=local-cache,action=digest,outputs=digests'
-  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/B.reads.json
+  test_cmd grep -q '"known":true' .lake/build/lib/lean/Rx/B.reads.json
   logs D20-change
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   test_run build Rx.B
