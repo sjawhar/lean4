@@ -1,9 +1,11 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 8, 2026-12-21.
+Revision 9, 2026-12-21.
 
 Changes:
 
+- Revision 9: every name of a read-sets file is an index into its `names` table, and a name there can be `[]`, the
+  root namespace. F0's read sets were 1.4 GB with the names spelled out, and a root-namespace scope did not parse.
 - Revision 8: a manifest entry's `exports` names imports that must stay in the module's reach (an umbrella's
   re-exports) without pinning their direct edges; a kept row's `why` can be `exported`.
 - Revision 7: strict `analyze` (exit 1) also prints each finding on standard error, one per line.
@@ -121,21 +123,20 @@ the records of its compile, and the read set itself. `analyze` takes the binding
 
 ```json
 {"version": 1,
- "names": [["Batteries", "Data", "List"], ["MachCSL", "Bar"], ["MachCSL", "Baz"]],
+ "names": [[], ["Batteries", "Data", "List"], ["Inhabited"], ["Lean", "Meta", "simpExtension"],
+           ["Lean", "Parser", "parserExtension"], ["MachCSL"], ["MachCSL", "Bar"], ["MachCSL", "Baz"]],
  "modules": [
   {"name": ["MachCSL", "Foo"],
    "usageDigest": "<sha256>:<size>", "resolvedDigest": "<sha256>:<size>",
    "moduleDigest": "0123456789abcdef0123456789abcdef",
-   "complete": true, "incomplete": null,
-   "imports": [["MachCSL", "Bar"]],
-   "closure": [0, 1, 2],
-   "verdict": null,
-   "reads": [["MachCSL", "Bar"], ["Batteries", "Data", "List"]],
-   "readAll": false,
-   "states": [["Lean", "Parser", "parserExtension"]],
-   "scopes": [[["Lean", "Meta", "simpExtension"], ["MachCSL"]]],
-   "classes": [["Inhabited"]],
-   "provides": {"states": [], "scopes": [], "classes": []}}],
+   "complete": true, "incomplete": null, "verdict": null, "readAll": false,
+   "imports": [6],
+   "closure": [1, 6, 7],
+   "reads": [1, 6],
+   "states": [4],
+   "scopes": [[3, 5]],
+   "classes": [2],
+   "provides": {"states": [], "scopes": [[3, 0]], "classes": []}}],
  "errors": []}
 ```
 
@@ -144,9 +145,11 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `sealedReadsComplete` false, or a `sealedReads` entry (reads past the seal, which no record covers).
 - `imports`: the direct imports whose `.olean` carried digests and that are not `module` files, as the compile saw
   them (the `.usage`'s `importedClosures`).
-- `names`: every module name that a `closure` of the file lists, once each, sorted.
-- `closure`: the recorded closure, by name: the indices in `names` of the imported modules whose `.olean` carried
-  digests when the module compiled (the `.usage`'s `digested`), ascending.
+- `names`: every name that the file's read sets hold, once each, sorted; each component array of a module, an
+  extension, a namespace or a class. `[]` is the root namespace (a namespace-keyed entry of a declaration outside any
+  namespace). Every name-valued field below holds indices into `names`, ascending, and `scopes` pairs of them.
+- `closure`: the recorded closure: the imported modules whose `.olean` carried digests when the module compiled (the
+  `.usage`'s `digested`).
 - `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
   and every module of the `.resolved` groups (names whose defining module the compile looked up). Two `readModules`
