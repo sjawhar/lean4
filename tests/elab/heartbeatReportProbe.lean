@@ -1,0 +1,131 @@
+import Lean
+open Lean Meta Elab Command Term
+
+/-!
+The heartbeat probe of LINUX-4034's `c-heartbeats` check: one command per kind of read that usage recording records
+(`hbprobe.kind.<simp|grind|inst|body>`), one per recorded read site (`hbprobe.site.<site rule>.<lookup>`), and for each
+its twin `hbprobe.control.<label>` (for example `hbprobe.control.kind.simp`, the names the harness's `hb_probe_label`
+reads), which runs the same read and counts exactly one heartbeat more, first, when usage recording is on (`bump`).
+`hbprobe.control.base` is LINUX-2693's +1 control alone. Each command calls a recorded lookup alone, not a whole tactic.
+The commands are written with their full names, outside every namespace: `.hbreport`'s name column is the declId as
+written.
+
+Before each pair, `hbprobe_warm` makes the same read once (its row is named for its syntax kind, an ordinary command),
+so that what a read's first use forces in the environment counts in neither the probe's row nor its twin's.
+
+Compiled with `LEAN_HEARTBEAT_REPORT=1` and `-DElab.async=false`, once with recording on and once off, every command's
+`.hbreport` row must be the same, and each twin's `used` must be its probe's plus 1 with recording on
+(`heartbeatReportProbeCheck.lean` compiles this file both ways and checks both).
+
+Each probe and twin ends, after its read, with a heartbeat check against a budget of 1 (`finalCheck`), so that check is
+the command's largest used/budget, the one its `.hbreport` row keeps, and it counts everything the command allocated
+since its counted scope began, the twin's +1 included. The check throws, which the command catches, in every compile
+alike.
+
+Grind's three read sites (its E-match lookup by symbol, the names it asks about and lia's state) are probed here before
+any key records them: each reads its extension whole until a key reads it by key.
+-/
+
+namespace HbProbe
+
+/-- Whether `a` is at address 0, which it never is: a use of `a` that the compiler cannot drop. -/
+@[noinline] unsafe def atZeroImpl {α : Type} (a : α) : Bool := ptrAddrUnsafe a == 0
+
+@[implemented_by atZeroImpl] opaque atZero {α : Type} (a : α) : Bool
+
+/-- Keeps the value `a` a probe computed. -/
+def keep {α : Type} (a : α) : MetaM Unit := do
+  if atZero a then throwError "hbprobe: a value at address 0"
+
+/-- Before its read, every command makes these calls; a twin (`twin`) with usage recording on adds one heartbeat, as
+LINUX-4034's control `tests/elab/heartbeatReportControl.lean` does. Probe and twin make the same calls and differ only
+in the value set, so nothing else they count differs. -/
+@[noinline] def bump (twin : Bool) : MetaM Unit := do
+  let on ← (usageRecordingEnabled : BaseIO Bool)
+  let n ← IO.getNumHeartbeats
+  IO.setNumHeartbeats (n + if twin && on then 1 else 0)
+
+/-- The command's tightest heartbeat check: the budget is 1, so the check throws a heartbeat exception, a runtime one,
+which the command catches (`tryCatchRuntimeEx`). -/
+def finalCheck : CoreM Unit :=
+  tryCatchRuntimeEx (Core.checkMaxHeartbeatsCore "hbprobe" `hbprobe 1) fun _ => pure ()
+
+/-- The read that the probe `action` makes: a recorded lookup alone, in this command's `TermElabM` context. -/
+def runAction (action : Name) : TermElabM Unit := do
+  match action with
+  | `base => pure ()
+  -- the simp set, as simp's rewriting queries it: the post tree, for `1 + 0`
+  | `kind.simp =>
+    let s ← getSimpTheorems
+    keep (← s.post.getMatchWithExtra (mkNatAdd (mkNatLit 1) (mkNatLit 0)))
+  -- grind's theorem set, as its E-matching looks up the theorems of a symbol it found
+  | `kind.grind =>
+    let s ← Grind.grindExt.getEMatchTheorems
+    keep (s.retrieve? ``Nat.succ)
+  -- the instance table, as instance synthesis reads it; with no budget of its own, so that `finalCheck` is the
+  -- command's largest used/budget (a check with budget 0 is skipped)
+  | `kind.inst =>
+    withOptions (synthInstance.maxHeartbeats.set · 0) do
+      keep (← synthInstance (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
+  -- a core definition's body, as the kernel unfolds it to check a declaration
+  | `kind.body => withoutModifyingEnv do
+    let len ← mkAppM ``List.length #[← mkListLit (mkConst ``Nat) [mkNatLit 1, mkNatLit 2]]
+    let type ← mkEq len (mkNatLit 2)
+    addDecl (.thmDecl { name := `_hbprobe_body, levelParams := [], type, value := ← mkEqRefl (mkNatLit 2) })
+  -- grind's E-match lookup by symbol
+  | `site.grind.ematchBySymbol =>
+    let s ← Grind.grindExt.getEMatchTheorems
+    keep (s.retrieve? ``HAdd.hAdd)
+  -- the names grind asks about: whether a theorem is in the set, and whether it is erased
+  | `site.grind.namesAsked =>
+    let s ← Grind.grindExt.getEMatchTheorems
+    keep (s.contains (.decl ``Nat.add_comm))
+    keep (s.isErased (.decl ``Nat.add_comm))
+  -- lia's state
+  | `site.lia.getStateByKey => keep (Grind.liaExt.getState (← getEnv))
+  | _ => throwError "hbprobe: no probe {action}"
+
+syntax (name := hbprobeCmd) "hbprobe " declId " runs " ident : command
+
+/-- A probe command `hbprobe NAME runs ACTION`: a twin when `NAME` is under `hbprobe.control`; probe and twin alike call
+`bump` before the read. The counted scope starts right before `bump` (`withCurrHeartbeats`), so that what the command
+does before it, which can depend on the command's syntax and so on its name, counts in no row. -/
+@[command_elab hbprobeCmd] def elabProbe : CommandElab := fun stx => do
+  let twin := (`hbprobe.control).isPrefixOf stx[1][0].getId
+  let action := stx[3].getId
+  liftTermElabM <| withCurrHeartbeats do
+    bump twin
+    runAction action
+    finalCheck
+
+syntax (name := hbprobeWarmCmd) "hbprobe_warm " ident : command
+
+/-- `hbprobe_warm ACTION`: makes the read of `ACTION` once, before its probe and twin, so that a first use forces what
+it forces here. -/
+@[command_elab hbprobeWarmCmd] def elabWarm : CommandElab := fun stx =>
+  liftTermElabM (runAction stx[1].getId)
+
+end HbProbe
+
+hbprobe hbprobe.control.base runs base
+hbprobe_warm kind.simp
+hbprobe hbprobe.kind.simp runs kind.simp
+hbprobe hbprobe.control.kind.simp runs kind.simp
+hbprobe_warm kind.grind
+hbprobe hbprobe.kind.grind runs kind.grind
+hbprobe hbprobe.control.kind.grind runs kind.grind
+hbprobe_warm kind.inst
+hbprobe hbprobe.kind.inst runs kind.inst
+hbprobe hbprobe.control.kind.inst runs kind.inst
+hbprobe_warm kind.body
+hbprobe hbprobe.kind.body runs kind.body
+hbprobe hbprobe.control.kind.body runs kind.body
+hbprobe_warm site.grind.ematchBySymbol
+hbprobe hbprobe.site.grind.ematchBySymbol runs site.grind.ematchBySymbol
+hbprobe hbprobe.control.site.grind.ematchBySymbol runs site.grind.ematchBySymbol
+hbprobe_warm site.grind.namesAsked
+hbprobe hbprobe.site.grind.namesAsked runs site.grind.namesAsked
+hbprobe hbprobe.control.site.grind.namesAsked runs site.grind.namesAsked
+hbprobe_warm site.lia.getStateByKey
+hbprobe hbprobe.site.lia.getStateByKey runs site.lia.getStateByKey
+hbprobe hbprobe.control.site.lia.getStateByKey runs site.lia.getStateByKey
