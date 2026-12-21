@@ -82,8 +82,9 @@ LAKE_CACHE_DIR="$W/reference-cache" build_at reference "$W/reference" T.M:elabAr
 check_record_tree reference "$W/reference" "$W/reference-cache" index - "${inventory[@]}"
 compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 
-# B was compiled on the service, then kept locally against A's rebuilt output.
-# Recover only after that keep and check B against the A that M would get.
+# B was compiled on the service, then compiled here against A's rebuilt output: during the outage B's records, which
+# stay with the service (`doc/dev/usepack.md`), cannot be fetched, so the cutoff cannot keep B. Recover only after that
+# compile, promote B with A, and check B against the A that M would get.
 write_recovery_a() {
   if [ "$1" = unchanged ]; then
     write_a "$2" "$3"
@@ -150,7 +151,7 @@ LEAN
   if [ "$arm" = changed ]; then
     test_cmd_fails remote_build "$arm" "$tree" afterRecovery
     test_cmd_eq $'T.A\nT.B' run_targets "$arm"
-    test_cmd_eq $'error T.M\nkept T.B\nlocal T.A' remote_results "$arm"
+    test_cmd_eq $'error T.M\nlocal T.A\nlocal T.B' remote_results "$arm"
     match_text "promoting T.B: the build service's run exited with code 1" "$W/$arm.out"
     cat > "$tree/Check.lean" <<'LEAN'
 import T.A
@@ -160,8 +161,8 @@ LEAN
     test_cmd "$LAKE" -d "$tree" env lean "$tree/Check.lean"
   else
     remote_build "$arm" "$tree" afterRecovery
-    test_cmd_eq $'T.A\nT.M' run_targets "$arm"
-    test_cmd_eq $'executed T.M\nkept T.B\nlocal T.A' remote_results "$arm"
+    test_cmd_eq $'T.A\nT.B\nT.M' run_targets "$arm"
+    test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.B' remote_results "$arm"
   fi
 )
 
