@@ -13,7 +13,8 @@ import Init.System.Platform
 # Packed usage-cutoff sidecars
 
 With usage cutoff, a module has three records beside its `.olean`: the `.usage` and the `.resolved` that Lean writes
-(`Lean.ModuleUsage.writeUsage`) and the `.usekey` that Lake writes from them (`Lake.Module.writeUsekey`). Lake keeps
+(`Lean.ModuleUsage.writeUsage`) and the `.usekey` that Lake makes from the part of it Lean writes
+(`Lake.Module.acceptUsekey`). Lake keeps
 the three in one file, the module's pack `X.usepack` (`packOf`), so that a build with the cutoff on writes, restores
 and links one file per module more than a build with it off, and no `.hash` file for it.
 

@@ -2046,10 +2046,16 @@ def Module.serviceRecordOf? (mod : Module) (arts : ModuleOutputArtifacts) : JobM
     same ds.irSig? traced.irSig? && same ds.ir? traced.ir? && same ds.c? traced.c? && same ds.bc? traced.bc?
   return if describes then some record else none
 
-/-- The two cutoff records declared as outputs of a module's service action. -/
+/-- The path in a module's service action's input root at which its compile writes its part of the `.usekey`
+(`--usekey`, `UsekeyPart`): a fixed name, so that every module's action names it the same way. -/
+def remoteUsekeyPartName : String := "usekey.part"
+
+/-- The cutoff records declared as outputs of a module's service action: the `.usage`, the `.resolved`, and the part of
+the `.usekey` the compile writes (`--usekey`, `UsekeyPart`), at a fixed name in the input root. -/
 def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath) := [
   (remoteLibPath mod "usage", "usage", mod.usageFile),
-  (remoteLibPath mod "resolved", "resolved", mod.resolvedFile)]
+  (remoteLibPath mod "resolved", "resolved", mod.resolvedFile),
+  (remoteUsekeyPartName, remoteUsekeyPartName, mod.usekeyPartFile)]
 
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
@@ -2529,7 +2535,7 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
 
 /--
 Packs the usage-cutoff records of the module's compile into its `.usepack` (`Lake.UsagePack`): the `.usage` and the
-`.resolved` that Lean just wrote beside the `.olean`, and `usekey?`, the `.usekey` that `Module.writeUsekey` made of
+`.resolved` that Lean just wrote beside the `.olean`, and `usekey?`, the `.usekey` that `Module.acceptUsekey` made of
 them (none if it made none). A service compile supplies the bytes it read in `records?`. Removes the loose records
 after packing. Writes nothing if there is no record at all.
 -/
@@ -2552,11 +2558,11 @@ where
 /--
 Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
 (`Module.skipOrBuild`); otherwise it is computed here. Only with usage cutoff enabled does Lean
-record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`) and Lake make the `.usekey`; Lake
-then packs the three into the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the
-key compares with the closure's after the compile is taken from `hashes?`, the module's decision before the compile
-(`Module.skipOrBuild`), if given: the files it hashed were read before the compile, which makes the comparison
-stricter (`usekeyBefore`).
+record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`) and write its part of the
+`.usekey` (`--usekey`), from which Lake makes the `.usekey` (`Module.acceptUsekey`); Lake then packs the three into
+the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the key's part must equal is taken from `hashes?`,
+the module's decision before the compile (`Module.skipOrBuild`), if given: the files it hashed were read before the
+compile, which makes the comparison stricter (`usekeyBefore`).
 -/
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
@@ -2566,27 +2572,26 @@ def Module.buildLean
   buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
   let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
-  let args := if usage then args.push s!"--usage={mod.usageFile}" else args
+  let args := if usage then args ++ #[s!"--usage={mod.usageFile}", s!"--usekey={mod.usekeyPartFile}"] else args
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
+  removeFileIfExists mod.usekeyPartFile
   let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? (roots? := memoRoots? presetup)
     else pure none
   withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
     (← getLeanPath) (← getLean) (takeSlot := false)
   mod.checkSourceUnchanged presetup
-  -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
-  -- outputs record are the bytes the key binds.
-  let olean? ← if usage then some <$> IO.FS.readBinFile mod.oleanFile else pure none
-  let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
+  let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile
   if let some (modsysBefore, untrustedBefore?) := before? then
-    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
+    -- the compact record is kept for the usage index only where `Module.indexUsage` takes it after the build
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
-    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
-      (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
-      (keepParsed := indexed) (roots? := memoRoots? presetup)
+    let part? := (← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO).toOption
+    let key? ← mod.acceptUsekey presetup setup.importArts part? (some modsysBefore) untrustedBefore?
+      (inputHash? := some depTrace.hash) (keep := indexed) (roots? := memoRoots? presetup)
+    removeFileIfExists mod.usekeyPartFile
     mod.packUsageRecords key?
   return arts
 
@@ -2998,7 +3003,6 @@ through which the build's memo may check that closure (`memoRoots?`; `none` when
 artifacts, which the memo does not describe). -/
 structure RemoteUsageInputs where
   importArts : NameMap ImportArtifacts
-  modsys : ModuleUsage.Digest
   untrusted? : Option Name
   roots? : Option (Array Module)
 
@@ -3045,23 +3049,17 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
     if let .error e ← (clearFileHash file).toBaseIO then
       logWarning s!"{file}: could not remove stale usage hash: {e}"
 
-/-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the bytes that
-give the `.olean` artifact hash and the bytes parsed for the usage key must match the same run's record. -/
+/-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the `.usekey` is made
+from the part of it the action wrote (`Module.acceptUsekey`), whose bytes must be those the run's record names. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs) :
     JobM (ModuleOutputArtifacts × BuildTrace) := do
+  let arts ← timedStep mod.name "fin.arts" <| withBuildSlot do
+    timedStep mod.name "fin.arts.inSlot" <| mod.computeArtifacts presetup.isModule presetup.postponeCompile
   if !usage then
-    let arts ← timedStep mod.name "fin.arts" <| withBuildSlot do
-      timedStep mod.name "fin.arts.inSlot" <| mod.computeArtifacts presetup.isModule presetup.postponeCompile
     return (arts, ← timedStep mod.name "fin.retrace" <| mod.retrace presetup s)
   let matchesDigest (ext : String) (bytes : ByteArray) :=
     (record.outputs.get? ext).any fun o => bytes.size == o.digest.size && (sha256Bytes bytes).hex == o.digest.hash
-  let (arts, oleanDigest?) ← timedStep mod.name "fin.arts" <| withBuildSlot <| timedStep mod.name "fin.arts.inSlot" do
-    let olean ← IO.FS.readBinFile mod.oleanFile
-    let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (some (Hash.ofByteArray olean))
-    let oleanDigest? := if inputs?.isSome && matchesDigest "olean" olean then
-      some (ModuleUsage.fileDigestOfBytes olean) else none
-    return (arts, oleanDigest?)
   let (depTrace, traced) ← match ← timedStep mod.name "fin.retrace" <| mod.retraceInputs presetup s with
     | .ok trace => pure (trace, true)
     | .error why => do
@@ -3075,15 +3073,15 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let key? : Option ByteArray ← id do
     unless traced do return none
     let some inputs := inputs? | return none
-    let some oleanDigest := oleanDigest? | return none
-    unless ← timedStep mod.name "fin.usageDigest" (do return matchesDigest "usage" usageBytes) do return none
-    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`)
+    let .ok part ← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO | return none
+    unless ← timedStep mod.name "fin.partDigest" (do return matchesDigest remoteUsekeyPartName part) do return none
+    -- the compact record is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`)
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
-    timedStep mod.name "fin.writeUsekey" <|
-    mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
-      (inputHash? := some depTrace.hash) (keepParsed := indexed) (usageBytes? := some usageBytes)
-      (roots? := inputs.roots?)
+    timedStep mod.name "fin.acceptUsekey" <|
+    mod.acceptUsekey presetup inputs.importArts (some part) none inputs.untrusted?
+      (inputHash? := some depTrace.hash) (keep := indexed) (roots? := inputs.roots?)
+  removeFileIfExists mod.usekeyPartFile
   timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
@@ -3293,7 +3291,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let postpone := presetup.isModule && presetup.postponeCompile
   let mut argv := #[s!"{head.sysroot}/bin/lean"]
   argv := argv ++ mod.weakLeanArgs ++ mod.leanArgs
-  if usage then argv := argv.push s!"--usage={remoteLibPath mod "usage"}"
+  if usage then argv := argv ++ #[s!"--usage={remoteLibPath mod "usage"}", s!"--usekey={remoteUsekeyPartName}"]
   argv := argv.push srcRel
   argv := argv ++ #["-o", oleanRel, "-i", ileanRel]
   unless postpone do
@@ -3355,10 +3353,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let params := mkParams inputsJson files
   if let some source := inline? then
     let roots? := if replaced then none else memoRoots? presetup
-    let (modsys, untrusted?) ← timedStep mod.name "req.usekeyBefore" <|
-      usekeyBefore serviceArts (who := mod.name) (roots? := roots?)
+    let untrusted? ← timedStep mod.name "req.untrustedBefore" <|
+      untrustedBefore serviceArts (who := mod.name) (roots? := roots?)
     let srcByPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?, roots?}, srcByPath)))
+    source.state.set (.inline (some ({importArts := serviceArts, untrusted?, roots?}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end
