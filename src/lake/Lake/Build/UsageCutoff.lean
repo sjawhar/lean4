@@ -361,7 +361,7 @@ def nullableDigest? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.Diges
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
-valid UTF-8 and JSON, and `parseUsageSidecar.parse` returns the same value: it reads the same fields, each under the
+valid UTF-8 and JSON, and `parseSidecarJson` returns the same value: it reads the same fields, each under the
 rule of its `FromJson` instance, and each string as `Json.parse` does one without an escape.
 -/
 def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
@@ -471,14 +471,49 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   sealedReadsComplete : Bool
   deriving TypeName
 
+/-- The fields of an importer view (`UsageImport`) as its text holds them, before `UsageImport.ofRaw` shares their
+names (`intern`). -/
+structure UsageImportRaw where
+  extensions : ModuleUsage.OwnReadDigests
+  moduleDigest : ModuleUsage.Digest
+  closure : ModuleUsage.Digest
+  importedClosures : Array (Name × ModuleUsage.Digest)
+  own : Array (Name × ModuleUsage.Digest)
+  providesDigest : ModuleUsage.Digest
+  provides : Array Name × Array Name
+  indirect : Array Name
+  specKeys : Array (ModuleUsage.Digest × Name)
+  sealedReads : Array Name
+  sealedReadsComplete : Bool
+
+/-- The importer view of `r`. Its names share their prefixes (`intern`): the build keeps the parse
+(`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
+def UsageImport.ofRaw (r : UsageImportRaw) : UsageImport :=
+  let interned : NameIntern _ := do
+    let extensions ← internReadDigests r.extensions
+    let kernel ← r.provides.1.mapM intern
+    let exported ← r.provides.2.mapM intern
+    let own ← r.own.foldlM (init := ({} : NameMap ModuleUsage.Digest)) fun m (n, d) =>
+      return m.insert (← intern n) d
+    let indirect ← r.indirect.mapM intern
+    let specKeys ← r.specKeys.mapM fun (d, n) => return (d, ← intern n)
+    let importedClosures ← r.importedClosures.mapM fun (n, d) => return (← intern n, d)
+    return ((kernel, exported), own, indirect, specKeys, importedClosures, extensions)
+  let (provides, own, indirect, specKeys, importedClosures, extensions) := interned.run' {}
+  { toOwnReadDigests := extensions
+    moduleDigest := r.moduleDigest, closure := r.closure, importedClosures, own, providesDigest := r.providesDigest
+    provides, indirect, specKeys, sealedReads := r.sealedReads, sealedReadsComplete := r.sealedReadsComplete
+    providedIds := .mk fun _ => ModuleUsage.providedIds provides
+    indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
+    kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32) }
+
 /-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
-holds them under the same names and in the same form. Its names share their prefixes (`intern`): the build keeps the
-parse (`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
+holds them under the same names and in the same form (`UsageImport.ofRaw`). -/
 instance : FromJson UsageImport where
   fromJson? j := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
-    let (kernel, exported) ← providesOfJson (← j.getObjVal? "provides")
+    let provides ← providesOfJson (← j.getObjVal? "provides")
     let extensions ← readDigestsOfJson j
     let indirect ← namesOfJson (← j.getObjVal? "indirect")
     let moduleDigest ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
@@ -487,25 +522,11 @@ instance : FromJson UsageImport where
     let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
     let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
     let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
-    let interned : NameIntern _ := do
-      let extensions ← internReadDigests extensions
-      let kernel ← kernel.mapM intern
-      let exported ← exported.mapM intern
-      let own ← own.foldlM (init := ({} : NameMap ModuleUsage.Digest)) fun m (n, d) =>
-        return m.insert (← intern n.name) d
-      let indirect ← indirect.mapM intern
-      let specKeys ← specKeys.mapM fun (d, n) => return (d, ← intern n.name)
-      let importedClosures ← importedClosures.mapM fun (n, d) => return (← intern n.name, d)
-      return ((kernel, exported), own, indirect, specKeys, importedClosures, extensions)
-    let (provides, own, indirect, specKeys, importedClosures, extensions) := interned.run' {}
-    return {
-      toOwnReadDigests := extensions
-      moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
-      sealedReadsComplete
-      providedIds := .mk fun _ => ModuleUsage.providedIds provides
-      indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
-      kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
-    }
+    return .ofRaw {
+      extensions, moduleDigest, closure, providesDigest, provides, indirect, sealedReads, sealedReadsComplete
+      importedClosures := importedClosures.map fun (n, d) => (n.name, d)
+      own := own.map fun (n, d) => (n.name, d)
+      specKeys := specKeys.map fun (d, n) => (d, n.name) }
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 24 has the fields
 of 17, over `.usage` version 21, which adds `sealedReads` and `sealedReadsComplete`, and its importer view (the
@@ -615,37 +636,269 @@ def stampedSidecar? (path : FilePath) :
   let some (some recorded, digest, value) ← shard.atomically (return (← get).find? path) | return none
   return if recorded == stamp then some (digest, value, stamp) else none
 
+/--
+The file that `LAKE_STEP_TIMES` names, opened for appending when the process starts; `none` when the variable is not
+set or the file cannot be opened. `timedStep` appends a line to it for each step of a module's job that it times, for
+measurements of what each step costs (the usage cutoff's steps among them).
+-/
+builtin_initialize stepTimesHandle : Option IO.FS.Handle ← do
+  let some path := (← IO.getEnv "LAKE_STEP_TIMES").filter (!·.isEmpty) | return none
+  try return some (← IO.FS.Handle.mk path .append) catch _ => return none
+
+builtin_initialize stepTimesLock : Std.Mutex Unit ← Std.Mutex.new ()
+
+/-- Whether `LAKE_STEP_TIMES` is on (`stepTimesHandle`). -/
+public def stepTimesOn : Bool := stepTimesHandle.isSome
+
+/-- The clock `timedStep` reads (`IO.monoNanosNow`) with `LAKE_STEP_TIMES` set, else `0` without reading it: the start
+of a step that `noteStepSince` times. -/
+public def stepClock : BaseIO Nat := if stepTimesHandle.isSome then IO.monoNanosNow else pure 0
+
+/-- Appends `line` to the `LAKE_STEP_TIMES` file, if there is one, as one write under `stepTimesLock`. -/
+def writeStepLine (line : String) : BaseIO Unit := do
+  let some h := stepTimesHandle | return
+  discard <| (stepTimesLock.atomically (m := IO) do h.putStr line; h.flush).toBaseIO
+
+/--
+Runs `x`, the step `step` of module `mod`'s job. With `LAKE_STEP_TIMES` set (`stepTimesHandle`), appends the line
+`MODULE STEP START_NS WALL_NS CPU_NS`: when the step started (`IO.monoNanosNow`), how long it took, and the CPU time of
+the thread that ran it (`IO.threadCpuNanosNow`), which leaves out the tasks it waited for. A step that throws writes no
+line.
+-/
+public def timedStep (mod : Name) (step : String) (x : JobM α) : JobM α := do
+  unless stepTimesHandle.isSome do return ← x
+  let w0 ← IO.monoNanosNow
+  let c0 ← IO.threadCpuNanosNow
+  let a ← x
+  let w1 ← IO.monoNanosNow
+  let c1 ← IO.threadCpuNanosNow
+  writeStepLine s!"{mod} {step} {w0} {w1 - w0} {c1 - c0}\n"
+  return a
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `MODULE STEP = N` (`timedStep`): a count that goes with module `mod`'s
+steps, such as the size of its closure. `n` is computed only then. -/
+public def noteStepCount (mod : Name) (step : String) (n : Unit → Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"{mod} {step} = {n ()}\n"
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `timedStep` writes for the step `step` of module `mod`'s job that
+started at `start` (`stepClock`) and ends now, with no CPU time: for a step that is not one action, such as a loop. -/
+public def noteStepSince (mod : Name) (step : String) (start : Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"{mod} {step} {start} {(← IO.monoNanosNow) - start} 0\n"
+
+/-- With `LAKE_STEP_TIMES` set, appends the line `- STEP START_NS WALL_NS 0 COUNT...` (`timedStep`) of a step of no one
+module's job that started at `start` (`stepClock`) and ends now, with counts of what it did. -/
+public def noteStepCounts (step : String) (start : Nat) (counts : List Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"- {step} {start} {(← IO.monoNanosNow) - start} 0 {" ".intercalate (counts.map toString)}\n"
+
+/-- The value of the usage-cutoff sidecar whose bytes are `bytes`, read from their JSON (`FromJson`): `none` if it has
+another format version than `version`, an error if they are not valid. -/
+def parseSidecarJson (α : Type) [FromJson α] (version : Nat) (bytes : ByteArray) : Except String (Option α) := do
+  let some contents := String.fromUTF8? bytes | throw "not UTF-8"
+  let j ← Json.parse contents
+  let v ← j.getObjValAs? Nat "version"
+  if v != version then return none
+  some <$> fromJson? (α := α) j
+
+namespace UsageLayout
+
+/-- A Lake hash at `i` (`"`, 16 lowercase hex digits, `"`: `Hash.toJson`) and the position after it. -/
+@[inline] def hash? (b : ByteArray) (i : Nat) : Option (Hash × Nat) := do
+  guard (byteAt b i == 34 && byteAt b (i + 17) == 34)
+  return (⟨← hex16 b (i + 1)⟩, i + 18)
+
+/-- A name with two digests, as a key writes each of its `extra` modules (`nameDigestPairs`). -/
+def nameTwoDigests? (b : ByteArray) (i : Nat) :
+    Option ((Name × ModuleUsage.Digest × ModuleUsage.Digest) × Nat) := do
+  guard (byteAt b i == 91)
+  let (n, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (x, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (y, i) ← digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((n, x, y), i + 1)
+
+/-- The importer view at `i` in the layout of `UsageSidecar.importerJson` (`doc/dev/usekey-part.md`: its fields in
+their order, each as the `.usage` prints it), as `FromJson UsageImport` reads it before it shares names, and the
+position after it. -/
+def importerRaw? (b : ByteArray) (i : Nat) : Option (UsageImportRaw × Nat) := do
+  let i ← lit? b i "{\"closure\":".toUTF8
+  let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"extDecls\":".toUTF8
+  let (extDecls, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extInsts\":".toUTF8
+  let (extInsts, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extMods\":".toUTF8
+  let (extMods, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extScopes\":".toUTF8
+  let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"headerDigest\":".toUTF8
+  let (headerDigest, i) ← digest? b i
+  let i ← lit? b i ",\"importedClosures\":".toUTF8
+  let (importedClosures, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"indirect\":".toUTF8
+  let (indirect, i) ← arr? name? b i
+  let i ← lit? b i ",\"moduleDigest\":".toUTF8
+  let (moduleDigest, i) ← digest? b i
+  let i ← lit? b i ",\"own\":".toUTF8
+  let (own, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"ownTheorems\":".toUTF8
+  let (ownTheorems, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"provides\":".toUTF8
+  let (provides, i) ← pair? (arr? name?) (arr? name?) b i
+  let i ← lit? b i ",\"providesDigest\":".toUTF8
+  let (providesDigest, i) ← digest? b i
+  let i ← lit? b i ",\"sealedReads\":".toUTF8
+  let (sealedReads, i) ← arr? name? b i
+  let i ← lit? b i ",\"sealedReadsComplete\":".toUTF8
+  let (sealedReadsComplete, i) ← bool? b i
+  let i ← lit? b i ",\"specKeys\":".toUTF8
+  let (specKeys, i) ← arr? (pair? digest? name?) b i
+  guard (byteAt b i == 125)
+  return ({
+    extensions := { extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest }
+    moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
+    sealedReadsComplete }, i + 1)
+
+/--
+The `.usekey` of `b` if `b` is in the layout `Module.acceptUsekey` writes (`usekeyBytes`, `doc/dev/usekey-part.md`: the
+key's members in their order, no whitespace, its importer view as `importerRaw?` reads it), `some none` if it is but
+has another format version than `usekeyVersion`, and `none` if it is not. Where it returns `some`, `b` is valid UTF-8
+and JSON, and `parseSidecarJson UsekeySidecar usekeyVersion b` returns the same value: it reads the same fields, each
+under the rule of its `FromJson` instance (`checkUsekeyLayout` compares the two).
+-/
+def usekey? (b : ByteArray) : Option (Option UsekeySidecar) := do
+  let i ← lit? b 0 "{\"closure\":".toUTF8
+  let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"extra\":".toUTF8
+  let (extra, i) ← arr? nameTwoDigests? b i
+  let i ← lit? b i ",\"importer\":".toUTF8
+  let (importer, i) ← importerRaw? b i
+  let (input?, i) ← match lit? b i ",\"input\":".toUTF8 with
+    | some j => (fun (h, j) => (some h, j)) <$> hash? b j
+    | none => some (none, i)
+  let i ← lit? b i ",\"local\":".toUTF8
+  let (localHash, i) ← hash? b i
+  let i ← lit? b i ",\"modsys\":".toUTF8
+  let (modsys, i) ← digest? b i
+  let i ← lit? b i ",\"olean\":".toUTF8
+  let (olean, i) ← digest? b i
+  let i ← lit? b i ",\"usage\":".toUTF8
+  let (usage, i) ← digest? b i
+  let i ← lit? b i ",\"version\":".toUTF8
+  let (version, i) ← nat? b i
+  guard (byteAt b i == 125 && i + 1 == b.size)
+  if version != usekeyVersion then return none
+  return some {
+    localHash, usage, olean, modsys, closure, input?
+    extra := extra.foldl (init := {}) fun m (n, x, y) => m.insert n (x, y)
+    importer := .ofRaw importer }
+
+end UsageLayout
+
+/-- `LAKE_USEKEY_LAYOUT_CHECK=1`: each `.usekey` read in its layout (`UsageLayout.usekey?`) is also read from its JSON
+(`parseSidecarJson`). The step times count (`noteStepCounts`, step `usekey.layout`) the keys whose two reads agree, the
+keys whose reads differ, and, as the check's control, the keys with an `own` row and those among them that the check
+tells from the same key without its first `own` row; step `usekey.json` counts each key read from its JSON because it
+is not in the layout. -/
+builtin_initialize checkUsekeyLayout : Bool ← return (← IO.getEnv "LAKE_USEKEY_LAYOUT_CHECK") == some "1"
+
+/-- Whether `a` and `b` have the same fields (`checkUsekeyLayout`); the importer views' derived lists, which their
+fields determine, are not compared. -/
+def UsekeySidecar.same (a b : UsekeySidecar) : Bool :=
+  let i := a.importer
+  let j := b.importer
+  a.localHash == b.localHash && a.usage == b.usage && a.olean == b.olean && a.modsys == b.modsys &&
+  a.closure == b.closure && a.extra.toList == b.extra.toList && a.input? == b.input? &&
+  i.toOwnReadDigests == j.toOwnReadDigests && i.moduleDigest == j.moduleDigest && i.closure == j.closure &&
+  i.importedClosures == j.importedClosures && i.own.toList == j.own.toList && i.providesDigest == j.providesDigest &&
+  i.provides == j.provides && i.indirect == j.indirect && i.specKeys == j.specKeys &&
+  i.sealedReads == j.sealedReads && i.sealedReadsComplete == j.sealedReadsComplete
+
+/-- How a usage-cutoff sidecar of type `α` is read from its bytes before its JSON is (`parseUsageSidecar`): in a layout
+that Lake reads without the JSON tree, where the bytes are in it (`UsekeySidecar`); `none` if they are not. -/
+class SidecarLayout (α : Type) where
+  read? : ByteArray → BaseIO (Option (Option α))
+
+instance (priority := low) {α : Type} : SidecarLayout α := ⟨fun _ => pure none⟩
+
+instance : SidecarLayout UsekeySidecar where
+  read? b := do
+    let r? := UsageLayout.usekey? b
+    if checkUsekeyLayout then
+      if let some r := r? then
+        match parseSidecarJson UsekeySidecar usekeyVersion b, r with
+        | .ok (some j), some r =>
+          let same := r.same j
+          let own := j.importer.own
+          let caught := match own.toList with
+            | (k, _) :: _ => !r.same {j with importer := {j.importer with own := own.erase k}}
+            | [] => false
+          noteStepCounts "usekey.layout" (← stepClock)
+            [if same then 1 else 0, if same then 0 else 1, if own.isEmpty then 0 else 1, if caught then 1 else 0]
+        | .ok none, none => noteStepCounts "usekey.layout" (← stepClock) [1, 0, 0, 0]
+        | _, _ => noteStepCounts "usekey.layout" (← stepClock) [0, 1, 0, 0]
+      else
+        noteStepCounts "usekey.json" (← stepClock) [1]
+    return r?
+
+/-- The `.usekey` whose bytes are `bytes`, read in its layout where they are in it (`SidecarLayout`), else from its
+JSON: `none` if it has another format version or is not valid. -/
+def UsekeySidecar.ofBytes? (bytes : ByteArray) : BaseIO (Option UsekeySidecar) := do
+  if let some r ← SidecarLayout.read? (α := UsekeySidecar) bytes then return r
+  return (parseSidecarJson UsekeySidecar usekeyVersion bytes).toOption.join
+
 /-- Parses the bytes of the usage-cutoff sidecar at `path`: `none` if it has another format version than `version`
 (`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it), or,
-with a warning, if it is not valid, so that the module builds normally. -/
-def parseUsageSidecar (α : Type) [FromJson α] (version : Nat) (path : FilePath) (bytes : ByteArray) :
-    JobM (Option α) := do
-  match parse with
+with a warning, if it is not valid, so that the module builds normally. A sidecar in a layout Lake reads directly is
+read in it (`SidecarLayout`). -/
+def parseUsageSidecar (α : Type) [FromJson α] [SidecarLayout α] (version : Nat) (path : FilePath)
+    (bytes : ByteArray) : JobM (Option α) := do
+  let t0 ← stepClock
+  if let some value ← SidecarLayout.read? (α := α) bytes then
+    if stepTimesOn then noteStepCounts "parse.layout" t0 [(← IO.monoNanosNow) - t0, bytes.size]
+    return value
+  match ← if stepTimesOn then timedParse else pure parse with
   | .ok value => return value
   | .error e =>
     logWarning s!"{path}: {e}"
     return none
 where
-  parse : Except String (Option α) := do
+  json : Except String Json := do
     let some contents := String.fromUTF8? bytes | throw "not UTF-8"
-    let j ← Json.parse contents
+    Json.parse contents
+  read (j : Json) : Except String (Option α) := do
     let v ← j.getObjValAs? Nat "version"
     if v != version then return none
     some <$> fromJson? (α := α) j
+  parse : Except String (Option α) := parseSidecarJson α version bytes
+  -- `parse`, with the times of its JSON parse and of its read of the tree in the step times (`noteStepCounts`, step
+  -- `parse.vVERSION`: the two times and the size of the bytes)
+  timedParse : JobM (Except String (Option α)) := do
+    let t0 ← IO.monoNanosNow
+    let j ← IO.lazyPure fun _ => json
+    let t1 ← IO.monoNanosNow
+    let r ← IO.lazyPure fun _ => j >>= read
+    let t2 ← IO.monoNanosNow
+    noteStepCounts s!"parse.v{version}" t0 [t1 - t0, t2 - t1, bytes.size]
+    return r
 
-/-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
+/-- What `parseSidecarJson` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
 in the layout `Lean.ModuleUsage.writeUsage` writes (`UsageLayout.decode?`). -/
 def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar) :=
   match UsageLayout.decode? bytes with
   | some r => .ok r
-  | none => parseUsageSidecar.parse UsageSidecar ModuleUsage.usageVersion bytes
+  | none => parseSidecarJson UsageSidecar ModuleUsage.usageVersion bytes
 
 /--
 Reads a usage-cutoff sidecar, as `readUsageSidecar` does, with the stamp of the file its value stands for: the file's
 current stamp when the build's parse is reused, else the stamp of the read if it stands for the bytes
 (`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand.
 -/
-def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [SidecarLayout α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α × Option ModuleUsage.FileStamp) := do
   if let some (digest, cached, stamp) ← stampedSidecar? path then
     if expected?.any (· != digest) then return (none, none)
@@ -670,7 +923,7 @@ from). If it exists but is not valid, logs a warning and returns `none`, so the 
 the build's parse of the same contents (`BuildContext.sidecarCache`), without reading the file while its stamp is the
 one recorded with that parse.
 -/
-def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecar (α : Type) [FromJson α] [TypeName α] [SidecarLayout α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
 
@@ -982,63 +1235,6 @@ cancelled job's run.
   let inFlight := (← getBuildContext).usageCutoffInFlight
   inFlight.modify (· + 1)
   try x finally inFlight.modify (· - 1)
-
-/--
-The file that `LAKE_STEP_TIMES` names, opened for appending when the process starts; `none` when the variable is not
-set or the file cannot be opened. `timedStep` appends a line to it for each step of a module's job that it times, for
-measurements of what each step costs (the usage cutoff's steps among them).
--/
-builtin_initialize stepTimesHandle : Option IO.FS.Handle ← do
-  let some path := (← IO.getEnv "LAKE_STEP_TIMES").filter (!·.isEmpty) | return none
-  try return some (← IO.FS.Handle.mk path .append) catch _ => return none
-
-builtin_initialize stepTimesLock : Std.Mutex Unit ← Std.Mutex.new ()
-
-/-- Whether `LAKE_STEP_TIMES` is on (`stepTimesHandle`). -/
-public def stepTimesOn : Bool := stepTimesHandle.isSome
-
-/-- The clock `timedStep` reads (`IO.monoNanosNow`) with `LAKE_STEP_TIMES` set, else `0` without reading it: the start
-of a step that `noteStepSince` times. -/
-public def stepClock : BaseIO Nat := if stepTimesHandle.isSome then IO.monoNanosNow else pure 0
-
-/-- Appends `line` to the `LAKE_STEP_TIMES` file, if there is one, as one write under `stepTimesLock`. -/
-def writeStepLine (line : String) : BaseIO Unit := do
-  let some h := stepTimesHandle | return
-  discard <| (stepTimesLock.atomically (m := IO) do h.putStr line; h.flush).toBaseIO
-
-/--
-Runs `x`, the step `step` of module `mod`'s job. With `LAKE_STEP_TIMES` set (`stepTimesHandle`), appends the line
-`MODULE STEP START_NS WALL_NS CPU_NS`: when the step started (`IO.monoNanosNow`), how long it took, and the CPU time of
-the thread that ran it (`IO.threadCpuNanosNow`), which leaves out the tasks it waited for. A step that throws writes no
-line.
--/
-public def timedStep (mod : Name) (step : String) (x : JobM α) : JobM α := do
-  unless stepTimesHandle.isSome do return ← x
-  let w0 ← IO.monoNanosNow
-  let c0 ← IO.threadCpuNanosNow
-  let a ← x
-  let w1 ← IO.monoNanosNow
-  let c1 ← IO.threadCpuNanosNow
-  writeStepLine s!"{mod} {step} {w0} {w1 - w0} {c1 - c0}\n"
-  return a
-
-/-- With `LAKE_STEP_TIMES` set, appends the line `MODULE STEP = N` (`timedStep`): a count that goes with module `mod`'s
-steps, such as the size of its closure. `n` is computed only then. -/
-public def noteStepCount (mod : Name) (step : String) (n : Unit → Nat) : BaseIO Unit := do
-  unless stepTimesHandle.isSome do return
-  writeStepLine s!"{mod} {step} = {n ()}\n"
-
-/-- With `LAKE_STEP_TIMES` set, appends the line `timedStep` writes for the step `step` of module `mod`'s job that
-started at `start` (`stepClock`) and ends now, with no CPU time: for a step that is not one action, such as a loop. -/
-public def noteStepSince (mod : Name) (step : String) (start : Nat) : BaseIO Unit := do
-  unless stepTimesHandle.isSome do return
-  writeStepLine s!"{mod} {step} {start} {(← IO.monoNanosNow) - start} 0\n"
-
-/-- With `LAKE_STEP_TIMES` set, appends the line `- STEP START_NS WALL_NS 0 COUNT...` (`timedStep`) of a step of no one
-module's job that started at `start` (`stepClock`) and ends now, with counts of what it did. -/
-public def noteStepCounts (step : String) (start : Nat) (counts : List Nat) : BaseIO Unit := do
-  unless stepTimesHandle.isSome do return
-  writeStepLine s!"- {step} {start} {(← IO.monoNanosNow) - start} 0 {" ".intercalate (counts.map toString)}\n"
 
 /--
 How many tasks one usage-cutoff check, key write or closure read before a compile may spawn for its reads:
@@ -2970,7 +3166,7 @@ insert under one mutex the question would otherwise add to each of them.
 public def hasCompactUsage (compactFile usekeyFile : FilePath) : BaseIO Bool := do
   unless (← compactFile.pathExists) do return false
   let .ok (some bytes) ← (UsagePack.readSidecarBytes? usekeyFile).toBaseIO | return false
-  let .ok (some key) := parseUsageSidecar.parse UsekeySidecar usekeyVersion bytes | return false
+  let some key ← UsekeySidecar.ofBytes? bytes | return false
   return (← readCompactUsage? compactFile key.usage (current := true)).isSome
 
 /--
