@@ -1476,7 +1476,7 @@ private def optDigestJsonInto (acc : String) : Option Digest → String
 each name once, with the digest of its last row. Lake reads such rows of a `.usage` into a `NameMap`. -/
 private def nameMapRows (rows : Array (Name × Digest)) : Array (Name × Digest) :=
   let m : NameMap Digest := rows.foldl (fun m (n, d) => m.insert n d) {}
-  m.foldl (init := Array.mkEmpty m.size) fun a n d => a.push (n, d)
+  m.foldl (init := Array.emptyWithCapacity m.size) fun a n d => a.push (n, d)
 
 /-- Where `writeUsage` writes the module's part of its usage key (`writeUsekeyPart`, `lean --usekey`), and what it
 reads of the compile besides the usage data: the closure's artifacts as the setup gives them (`ModuleSetup.importArts`)
@@ -1562,14 +1562,12 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   let covered := req.importArts.foldl (init := true) fun ok m _ => ok && (digested.binSearch m Name.quickLt).isSome
   let importedDigests : NameMap Digest := d.importedDigests.foldl (fun m (n, x) => m.insert n x) {}
   let mut oleans : NameMap (Option Digest) := {}
-  let mut extra : Array (Name × Option Digest × Option Digest) := Array.mkEmpty d.extra.size
+  let mut extra : Array (Name × Option Digest × Option Digest) := Array.emptyWithCapacity d.extra.size
   for m in d.extra do
     let olean? ← match oleans.find? m with
       | some o => pure o
-      | none => do
-        let o ← ((req.importArts.find? m).bind (·.olean?)).mapM fileDigest
-        oleans := oleans.insert m o
-        pure o
+      | none => ((req.importArts.find? m).bind (·.olean?)).mapM fileDigest
+    oleans := oleans.insert m olean?
     extra := extra.push (m, olean?, importedDigests.find? m)
   let modsys ← modsysDigest req.importArts
   let olean ← fileDigest req.olean
