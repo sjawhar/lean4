@@ -333,6 +333,21 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
   if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
   IO.FS.writeFile path out
 
+/-- Measurement only: with `LAKE_STEP_TIMES` set (Lake's step timing), runs `act` and appends the line
+`MODULE STEP START_NS WALL_NS CPU_NS` to that file, in the format of Lake's `timedStep`; else runs `act`. -/
+private def leanStep (mod : Name) (step : String) (act : Unit → IO α) : IO α := do
+  let some path ← IO.getEnv "LAKE_STEP_TIMES" | act ()
+  let w0 ← IO.monoNanosNow
+  let c0 ← IO.threadCpuNanosNow
+  let a ← act ()
+  let w1 ← IO.monoNanosNow
+  let c1 ← IO.threadCpuNanosNow
+  try
+    let h ← IO.FS.Handle.mk path .append
+    h.putStr s!"{mod} {step} {w0} {w1 - w0} {c1 - c0}\n"
+  catch _ => pure ()
+  return a
+
 @[noinline]
 def runFrontend
     (input : String)
@@ -471,7 +486,7 @@ def runFrontend
       let recorded ← recordedDeclConsts
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if usageFileName?.isSome then storeExportedAxioms env else env
-      let usage? := usageFileName?.map fun usageFileName =>
+      let usage? ← leanStep mainModuleName "lean.usageNodes" fun _ => return usageFileName?.map fun usageFileName =>
         let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
         let own := ModuleUsage.localDigestsOf stored nodes
         let provides := ModuleUsage.ownProvides stored
@@ -482,9 +497,10 @@ def runFrontend
         let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
         let written ← match usage? with
           | some (_, _, own, provides, indirect) =>
-            ModuleUsage.setLocalDigests linted own provides indirect
+            leanStep mainModuleName "lean.setLocalDigests" fun _ => ModuleUsage.setLocalDigests linted own provides indirect
           | none => pure linted
-        writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) written oleanFileName
+        leanStep mainModuleName "lean.writeModule" fun _ =>
+          writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) written oleanFileName
         return written
       pure (written, usage?)
   env := written
@@ -518,11 +534,13 @@ def runFrontend
 
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
-    let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
+    let used ← leanStep mainModuleName "lean.usedFromInfoTrees" fun _ => do
+      ModuleUsage.usedFromInfoTrees trees (← usedNames)
     profileitIO "usage data" finalOpts do
       -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
       let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
-      ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
+      let specKeys ← lookedUpSpecKeys
+      leanStep mainModuleName "lean.writeUsage" fun _ => ModuleUsage.writeUsage env nodes own provides indirect used specKeys
         (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts (workspace := workspace)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
