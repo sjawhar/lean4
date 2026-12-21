@@ -89,7 +89,7 @@ def checkDeprecatedImports
     else
     match env.getModuleIdx? imp.module with
     | some idx =>
-      match env.getDeprecatedModuleByIdx? idx with
+      match env.getDeprecatedModuleByIdxForImport? idx with
       | some entry =>
         let pos := importPositions.find? imp.module |>.getD startPos
         messages.add {

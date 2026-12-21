@@ -1372,7 +1372,7 @@ def emitInitFn (mod : LLVM.Module llvmctx) (builder : LLVM.Builder llvmctx) : M 
     let world ← callLeanIOMkWorld builder
     let some idx := env.getModuleIdx? import_.module
       | throw "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdx? idx
+    let pkg? := env.getModulePackageByIdxForImport? idx
     let res ← callModInitFn builder import_.module pkg? builtin world ("res_" ++ import_.module.mangle)
     let err? ← callLeanIOResultIsError builder res ("res_is_error_"  ++ import_.module.mangle)
     buildIfThen_ builder ("IsError" ++ import_.module.mangle) err?
