@@ -57,25 +57,30 @@ def check_requests(log, tree, enabled, inventory):
         target = req['target']
         kind = inventory[target]
         rel = module_path(target)
-        source = f'src/{rel}.lean'
+        # The source under both of its names (`remoteClientSrcPath`): the client's first, then its path in the
+        # package, which `lean` reads
+        source, pkg_source = f'src/{rel}.lean', f'{rel}.lean'
         out = REMOTE_LIB + rel
         argv, outputs = req['argv'], req['outputs']
         usage = [arg for arg in argv if arg.startswith('--usage')]
         records = {name for name in outputs if name.endswith(('.usage', '.resolved'))}
-        files = [file for file in req['files'] if file['rel'] == source]
-        inputs = [item for item in req['inputs'] if item['rel'] == source]
+        files = [file for file in req['files'] if file['rel'] in (source, pkg_source)]
+        inputs = [item for item in req['inputs'] if item['rel'] in (source, pkg_source)]
         source_bytes = (tree / f'{rel}.lean').read_bytes()
         if enabled:
             assert usage == [f'--usage={out}.usage'], (target, 'missing --usage', argv)
             assert records == {out + '.usage', out + '.resolved'}, (target, outputs)
             assert [{k: v for k, v in file.items() if k != 'path'} for file in files] == \
-                [{'rel': source, 'contents': source_bytes.decode('utf-8')}], (target, files)
+                [{'rel': r, 'contents': source_bytes.decode('utf-8')} for r in (source, pkg_source)], (target, files)
             assert os.path.samefile(files[0]['path'], tree / f'{rel}.lean'), (target, files)
+            assert 'path' not in files[1], (target, files)
             assert not inputs, (target, inputs)
         else:
             assert not usage and not records and not files, (target, req)
-            item, = inputs
-            assert item['path'], item
+            assert [item['rel'] for item in inputs] == [source, pkg_source], (target, inputs)
+            assert req['inputs'][:2] == inputs, (target, req['inputs'][:2])
+            for item in inputs:
+                assert os.path.samefile(item['path'], tree / f'{rel}.lean'), item
 
         _, action = module_action(entries, target)
         assert action['argv'] == argv and action['outputs'] == outputs, (target, action, req)

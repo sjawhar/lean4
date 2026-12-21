@@ -55,9 +55,11 @@ check_lines() {
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" "$@"
 }
 
-# source_form LABEL TREE TARGET: how each run request of TARGET sent its source: `inline` for its bytes with its
-# local path as `path`, `executable: true` exactly when the file has an executable bit, and no path input; `path`
-# for the first input by path and no inline entry.
+# source_form LABEL TREE TARGET: how each run request of TARGET sent its source, under both of its names in the input
+# root, the client's `src/<Module/Path>.lean` first and its path in the package, which `lean` reads
+# (`remoteClientSrcPath`): `inline` for two inline entries with its bytes, the first with its local path as `path`,
+# each with `executable: true` exactly when the file has an executable bit, and no path input; `path` for the first two
+# inputs by path and no inline entry.
 source_form() {
   "$PYTHON" - "$W/$1.requests" "$2" "$3" <<'PY'
 import json, os, sys
@@ -65,21 +67,24 @@ from pathlib import Path
 
 log, tree, target = sys.argv[1:]
 source = Path(tree) / (target.replace('.', '/') + '.lean')
-src = 'src/' + target.replace('.', '/') + '.lean'
+pkg = target.replace('.', '/') + '.lean'
+src = 'src/' + pkg
 for row in map(json.loads, Path(log).read_text().splitlines()):
     if row.get('method') != 'run' or row['params']['target'] != target:
         continue
     inputs = row['params']['inputs']
     rels = [item['rel'] for item in inputs]
-    files = [item for item in row['params']['files'] if item['rel'] == src]
-    if len(files) == 1 and src not in rels:
-        entry, = files
-        assert entry['contents'].encode('utf-8') == source.read_bytes(), (target, 'inline bytes')
-        assert os.path.isabs(entry['path']) and os.path.samefile(entry['path'], source), (target, entry['path'])
+    files = [item for item in row['params']['files'] if item['rel'] in (src, pkg)]
+    if [f['rel'] for f in files] == [src, pkg] and src not in rels and pkg not in rels:
         executable = os.stat(source).st_mode & 0o111 != 0
-        assert entry.get('executable', False) is executable, (target, 'executable', entry.get('executable'))
+        for entry in files:
+            assert entry['contents'].encode('utf-8') == source.read_bytes(), (target, 'inline bytes', entry['rel'])
+            assert entry.get('executable', False) is executable, (target, 'executable', entry)
+        assert os.path.isabs(files[0]['path']) and os.path.samefile(files[0]['path'], source), (target, files[0])
+        assert 'path' not in files[1], (target, files[1])
         print('inline')
-    elif not files and rels[:1] == [src] and rels.count(src) == 1 and os.path.samefile(inputs[0]['path'], source):
+    elif not files and rels[:2] == [src, pkg] and rels.count(src) == 1 and rels.count(pkg) == 1 and \
+            all(os.path.samefile(i['path'], source) for i in inputs[:2]):
         print('path')
     else:
         raise AssertionError((target, rels, files))
@@ -102,10 +107,12 @@ def identity(rel):
 acts = [json.loads(line) for line in log.read_text().splitlines()]
 assert str(tree) not in json.dumps(acts), 'the action log names a local path'
 for module, declared, memory in (('T/D', 'data/input.txt', 'large'), ('T/S', 'T/A.lean', 'std')):
-    mine = [act for act in acts if f'src/{module}.lean' in act['argv']]
+    # `lean` reads the source by its path in the package; the input root holds it under the client's name too
+    mine = [act for act in acts if f'{module}.lean' in act['argv']]
     assert len(mine) == 1, (module, mine)
     inputs = {rel: [digest, executable] for rel, digest, executable in mine[0]['inputs']}
-    assert inputs.get(f'src/{module}.lean') == identity(f'{module}.lean'), (module, 'source', inputs)
+    for rel in (f'src/{module}.lean', f'{module}.lean'):
+        assert inputs.get(rel) == identity(f'{module}.lean'), (module, 'source', rel, inputs)
     for rel in (declared, 'src/' + declared):
         assert inputs.get(rel) == identity(declared) and not inputs[rel][1], (module, rel, inputs)
     assert mine[0]['platform']['memory'] == memory, (module, mine[0]['platform'])

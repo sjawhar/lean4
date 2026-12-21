@@ -27,8 +27,10 @@ barrier_race() (
   trap - EXIT
 )
 
-# Report the source form of each run of the target, including requests the fake refused. An inline source carries
-# its local path as `path`, and `executable: true` exactly when the file has an executable bit.
+# Report the source form of each run of the target, including requests the fake refused. The source is under both of
+# its names in the input root, the client's `src/<Module/Path>.lean` first and its path in the package, which `lean`
+# reads (`remoteClientSrcPath`). Its first inline entry carries its local path as `path`, and each `executable: true`
+# exactly when the file has an executable bit.
 source_forms() {
   "$PYTHON" - "$W/$1.requests" "$2" "$3" <<'PY'
 import json, os, sys
@@ -42,14 +44,17 @@ for row in map(json.loads, Path(log).read_text().splitlines()):
         continue
     inputs = row['params']['inputs']
     rels = [item['rel'] for item in inputs]
-    files = [item for item in row['params']['files'] if item['rel'] == src]
-    if len(files) == 1 and src not in rels:
-        assert files[0]['contents'].encode('utf-8') == (Path(tree) / source).read_bytes(), (target, 'inline bytes')
-        assert os.path.samefile(files[0]['path'], Path(tree) / source), (target, files[0].get('path'))
+    files = [item for item in row['params']['files'] if item['rel'] in (src, source)]
+    if [f['rel'] for f in files] == [src, source] and src not in rels and source not in rels:
         executable = os.stat(Path(tree) / source).st_mode & 0o111 != 0
-        assert files[0].get('executable', False) is executable, (target, 'executable', files[0].get('executable'))
+        for entry in files:
+            assert entry['contents'].encode('utf-8') == (Path(tree) / source).read_bytes(), (target, 'inline bytes')
+            assert entry.get('executable', False) is executable, (target, 'executable', entry.get('executable'))
+        assert os.path.samefile(files[0]['path'], Path(tree) / source), (target, files[0].get('path'))
+        assert 'path' not in files[1], (target, files[1])
         print('inline')
-    elif not files and rels[:1] == [src] and rels.count(src) == 1 and inputs[0].get('path'):
+    elif not files and rels[:2] == [src, source] and rels.count(src) == 1 and rels.count(source) == 1 and \
+            all(i.get('path') for i in inputs[:2]):
         print('path')
     else:
         raise AssertionError((target, rels, len(files)))
@@ -67,10 +72,13 @@ log, target, tree = sys.argv[1:]
 source = target.replace('.', '/') + '.lean'
 data = (Path(tree) / source).read_bytes()
 for act in map(json.loads, Path(log).read_text().splitlines()):
-    if 'src/' + source not in act['argv']:
+    if source not in act['argv']:
         continue
-    found = [item for item in act['inputs'] if item[0] == 'src/' + source]
-    assert [item[1] for item in found] == [f'{hashlib.sha256(data).hexdigest()}/{len(data)}'], (target, found)
+    # The source under both of its names (`remoteClientSrcPath`), with one digest and executable bit
+    found = [item for item in act['inputs'] if item[0] in ('src/' + source, source)]
+    assert sorted(item[0] for item in found) == sorted(['src/' + source, source]), (target, found)
+    assert {item[1] for item in found} == {f'{hashlib.sha256(data).hexdigest()}/{len(data)}'}, (target, found)
+    assert len({item[2] for item in found}) == 1, (target, found)
     print(str(found[0][2]).lower())
 PY
 }

@@ -3580,7 +3580,10 @@ lost, `remakeLost`). The names in the input root, and so the action, are the sam
 (`usage`), the compile writes `.usage` and `.resolved` (`--usage`), which are declared outputs. The source goes inline,
 with its local path as `path` and, when it has one, its executable bit as `executable: true`, only while `source?` is
 inline and the client reads that `path` (`remoteInlineSourcePath`); otherwise `source?` turns by-path, so that the
-compile writes no usage key. An inline request also saves its by-path form in the source state, using the same
+compile writes no usage key. The source is in the input root under two names when they differ, by path or inline
+alike: first `src/<Module/Path>.lean` (`remoteClientSrcPath`), by which the client finds the module's root and its
+declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed, so that
+`Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
 promoted inputs. Returns the request and the inputs that it takes by digest, each with its local path. It fails when
 one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a
 package's name can make.
@@ -3620,6 +3623,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     plugins := head.plugins.map fun p => Lean.Plugin.ofFilePath (FilePath.mk p)}
   let setupJson := (toJson newSetup).compress
   let srcRel := remoteSrcPath mod presetup.srcFile
+  -- The client's name of the source, which it requires first (`remoteClientSrcPath`); a second entry when it differs
+  let clientRel := remoteClientSrcPath mod
+  let srcRels := if clientRel == srcRel then #[srcRel] else #[clientRel, srcRel]
   let oleanRel := remoteLibPath mod "olean"
   let ileanRel := remoteLibPath mod "ilean"
   let cRel := remoteIrPath mod "c"
@@ -3658,11 +3664,11 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       return none
     return some source
   let inputs := if inline?.isSome then importPaths ++ head.inputFiles else
-    #[(presetup.srcFile, srcRel)] ++ importPaths ++ head.inputFiles
+    srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles
   let digestInputs := importDigests ++ head.digestInputs
   -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
   let names := inputs.map (·.2)
-  let names := if inline?.isSome then names.push srcRel else names
+  let names := if inline?.isSome then names ++ srcRels else names
   let names := names ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
   if let .error e := checkInputRootNames mod.name.toString names then
     return .error e
@@ -3671,10 +3677,12 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
     | some source =>
-      -- The client reads `path` only to find the module's root; it is not part of the action
-      let entry : List (String × Json) :=
-        [("rel", srcRel), ("contents", source.text), ("path", presetup.srcFile.toString)]
-      setupFiles.push (Json.mkObj (if source.executable then entry ++ [("executable", (true : Json))] else entry))
+      -- The client reads `path` only to find the module's root, from the entry with its name; it is not part of the
+      -- action
+      srcRels.foldl (init := setupFiles) fun files rel =>
+        let entry : List (String × Json) := [("rel", rel), ("contents", source.text)] ++
+          (if rel == clientRel then [("path", toJson presetup.srcFile.toString)] else [])
+        files.push (Json.mkObj (if source.executable then entry ++ [("executable", (true : Json))] else entry))
     | none => setupFiles
   let fields : List (String × Json) := [
     ("argv", (toJson argv : Json)),
@@ -3693,7 +3701,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let params := mkParams inputsJson files
   if let some source := inline? then
     let (modsys, untrusted?) ← usekeyBefore serviceArts
-    let srcByPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
+    let srcByPath := mkParams (srcRels.map (remoteInputByPath · presetup.srcFile) ++ inputsJson) setupFiles
     source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 

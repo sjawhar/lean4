@@ -924,6 +924,16 @@ public def remoteSrcPath (mod : Module) (srcFile : FilePath) : String :=
   mkRelPathString (relPathFrom mod.pkg.dir srcFile)
 
 /--
+`src/<Module/Path>.lean` in the action's input root: the name by which the build service's client finds the module's
+source, and from its local path the module's root and that root's `lean-remote.json` and `build-remote.json`
+declarations (build-remote's `leanSourceStem`, which requires it as the first input or, with `inlineSourcePath`, as an
+inline file with a `path`; `fake_lean_remote.py` does the same). The request holds the source under this name too when
+it differs from `remoteSrcPath` (`Module.remoteRunRequest`), with the same digest; `lean` reads the other.
+-/
+public def remoteClientSrcPath (mod : Module) : String :=
+  (Lean.modToFilePath "src" mod.name "lean").toString
+
+/--
 The rest of `p` below the directory `dir`, in canonical form: its components without the empty ones and `.`, joined
 by `/`. `none` when `p` is not below `dir`, when no component is left, or when a component is `..`, since then `p`
 may leave `dir`.
