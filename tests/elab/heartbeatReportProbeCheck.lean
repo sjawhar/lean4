@@ -4,8 +4,9 @@ open Lean
 /-!
 The exactness of LINUX-4034's heartbeat probe (`heartbeatReportProbe.lean`): compiled with `LEAN_HEARTBEAT_REPORT=1` and
 `-DElab.async=false` once with usage recording off and once on (`--usage`), every probe's `.hbreport` row is the same
-both ways; each twin `hbprobe.control.<label>` is the same as its probe with recording off and exactly 1 heartbeat
-above it with recording on, and `hbprobe.control.base` (the +1 control alone) is exactly 1 higher with recording on.
+both ways; each twin `hbprobe.control.<the probe's full name>` (`hbprobe.control.hbprobe.kind.simp`) is the same as its
+probe with recording off and exactly 1 heartbeat above it with recording on, and `hbprobe.control.base` (the +1 control
+alone) is exactly 1 higher with recording on.
 Every kind of read (`kinds`) and every recorded read site (`sites`) has a probe and a twin; a site rule without a probe
 fails the test.
 -/
@@ -17,8 +18,9 @@ def kinds : List String := ["simp", "grind", "inst", "body"]
 by key. -/
 def sites : List String := ["grind.ematchBySymbol", "grind.namesAsked", "lia.getStateByKey"]
 
-/-- The twin of probe `hbprobe.<label>`: `hbprobe.control.<label>`. -/
-def twinOf (label : String) : String := s!"hbprobe.control.{label}"
+/-- The twin of probe `hbprobe.<label>`: `hbprobe.control.hbprobe.<label>`, the probe's full name under
+`hbprobe.control`. -/
+def twinOf (label : String) : String := s!"hbprobe.control.hbprobe.{label}"
 
 /-- The `.hbreport` rows of the probe, by command name: used, budget and thrown, with recording `on` or off. -/
 def rows (on : Bool) : IO (Std.HashMap String (Nat × Nat × Nat)) := IO.FS.withTempDir fun dir => do
