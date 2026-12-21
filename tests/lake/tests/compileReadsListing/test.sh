@@ -7,8 +7,8 @@
 # artifact cache on and one `LAKE_CACHE_DIR`:
 #   kept      a second build of tree `a` with nothing changed keeps `T.N` (KEPT), else COMPILED
 #   restore   tree `b`, the same sources with no `.lake`, restores `T.N` (RESTORED), else COMPILED
-#   added     a file the filter leaves out (`pairs/c.dat`) is added: `T.N` compiles again and prints the new listing
-#             (NO GAP), else GAP (kept with the old listing)
+#   added     an empty subdirectory (`pairs/sub`), which a filtered file list does not see, is added: `T.N` compiles
+#             again and prints the new listing (NO GAP), else GAP (kept with the old listing)
 #   other     `T.U` gives no key: its second build compiles it again and warns (NO KEY), else KEPT
 source ../common.sh
 ./clean.sh
@@ -64,9 +64,9 @@ build work/b b1 T.N
 if grep -q 'Built T.N' work/b1.out; then results+=("restore: COMPILED")
 elif [ "$(value b1)" != "$(value a1)" ]; then results+=("restore: INVALID")
 else results+=("restore: RESTORED"); fi
-printf 'c\n' > work/a/pairs/c.dat
+mkdir work/a/pairs/sub
 build work/a a3 T.N
-if grep -q 'Built T.N' work/a3.out && value a3 | grep -q 'c.dat'; then results+=("added: NO GAP")
+if grep -q 'Built T.N' work/a3.out && value a3 | grep -q 'sub'; then results+=("added: NO GAP")
 elif ! grep -q 'Built T.N' work/a3.out; then results+=("added: GAP")
 else results+=("added: INVALID ('$(value a3)')"); fi
 build work/a u1 T.U
