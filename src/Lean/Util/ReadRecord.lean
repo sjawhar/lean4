@@ -117,11 +117,15 @@ Lake keys by the toolchain's identity, given that the record names the toolchain
 refuses a record that names another): an operation of `toolchainKeyedOps` that allocated nothing, of a path whose
 spelling, lexically normalized, is under one of `roots`, the record's own `sysroot` and `libDir`, normalized, and
 whose real path (that of the spelling as the compile gave it) is under one of `realRoots`, their real paths. A spelling
-that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is unknown.
+that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is unknown,
+and one of an object the compile did not reach (no device), which has no real path: the filter does not look it up,
+so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only objects that
+exist.
 -/
 def keyedByToolchain (roots realRoots : Array String) (dirs : IO.Ref (Std.HashMap String (Option String)))
     (entry : Array String) : IO Bool := do
   unless entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do return false
+  if (entry[4]?.getD "").isEmpty then return false
   let spelling := entry[0]?.getD ""
   let some p := normalizePath spelling | return false
   unless roots.any (isUnder · p) do return false
