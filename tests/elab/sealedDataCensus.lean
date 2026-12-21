@@ -16,7 +16,10 @@ read code makes of an import): those whose type or value mentions `SealedData` (
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
 `ModuleData`, `EnvironmentHeader`), and the unrecorded readers of import-derived state (`unrecordedSeeds`), closed under
 "a private declaration of any shipped module whose value mentions a member of S, or whose `implemented_by` target is
-one, and a private native whose extern name is the export name of a member of S" (an alias of the member's code). Only definitions and opaques, which have code that runs, are members: a constructor builds a value and reads
+one, and a private native whose extern name is the export name of a member of S" (an alias of the member's code).
+The private implementation of a public reader (its `implemented_by` target) leaves S only when the census proves it
+records the read of each environment it reads before it reads (`recordsBeforeRead`): a compile that calls the public
+reader names the implementation, and reads with a record (`EnvExtension.getStateUnsafe`; LINUX-2693). Only definitions and opaques, which have code that runs, are members: a constructor builds a value and reads
 none, and a theorem, a recursor, an axiom or a type has no code, so naming one reads nothing (a projection of the
 environment's header finds the header's private constructor by name). The toolchain ships S as `Lean.sealedDataReaders` and its C symbols as `Lean.sealedDataSymbols`: a compile that
 names a member (or binds one of the symbols with `@[extern]`) writes it in its usage record (`sealedReads`), and Lake
@@ -87,6 +90,18 @@ private opaque plantedAlias : Lean.Environment → Option Lean.ModuleIdx → Arr
 
 /-- A private unsealing declaration whose type mentions no sealed type. -/
 private def plantedRawNat (n : Nat) : Nat := plantedRaw (Lean.SealedData.mk n)
+
+/-- A private implementation of a public declaration (`plantedRecordPublic`) that records the read of the environment
+it reads before it reads (`noteUsageState`), and reads only through the environment the recorder returns: it leaves S
+(`recordsBeforeRead`), as `EnvExtension.getStateUnsafe` does. `plantedRawNat`, the implementation of `plantedOpaque`,
+which reads without a record, stays in S: check 1 reports it. -/
+private unsafe def plantedRecordImpl (env : Lean.Environment) : Nat :=
+  let env := Lean.noteUsageState 0 `plantedExt Lean.usageStateWrapper env
+  plantedRaw (Lean.SealedData.mk env.header.moduleNames.size)
+
+/-- The public reader that `plantedRecordImpl` implements. -/
+@[implemented_by plantedRecordImpl]
+opaque plantedRecordPublic : Lean.Environment → Nat
 
 /-- A public declaration linked to an unsealing one by its `implemented_by` edge alone (check 2's planted failure). -/
 @[implemented_by plantedRawNat]
@@ -418,8 +433,45 @@ def stateExplained : List (Name × Name × String) := [
     made (Environment.lean:1178, 3513), filled only by realizeValue's callback (:3734-3774), whose reads of imports \
     are recorded as it runs")]
 
-/-- S: the private declarations that unseal (see the module docstring). -/
-def unsealing (env : Environment) : NameSet := Id.run do
+/-- The recorders of a read of an environment: a call to one records the read and returns its argument
+(`noteUsageState`, `Lean/Util/UsedByChecks.lean`). -/
+def stateRecorders : Array Name := #[`Lean.noteUsageState, `Lean.noteUsageStateNative]
+
+/-- The private `implemented_by` targets of public declarations: a call of the public declaration compiles to a call of
+its target, so a compile that calls only the public reader names the target in its code. -/
+def publicImplTargets (env : Environment) : NameSet :=
+  env.constants.fold (init := {}) fun acc n _ =>
+    if isPrivateName n then acc else match Compiler.getImplementedBy? env n with
+      | some t => if isPrivateName t then acc.insert t else acc
+      | none => acc
+
+/--
+Whether a value records the read of each environment it reads before it reads (LINUX-2693): under its binders it is
+`let e := r; b`, where `r` calls a recorder (`stateRecorders`) on a binder of type `Environment` and names no member of
+`s`, and `b` names no binder of type `Environment`, so every read in `b` goes through `e`, the environment the recorder
+returned. This is the census's only way out of S, for the private implementation of a public reader
+(`publicImplTargets`): `EnvExtension.getStateUnsafe` passes it; a later edit that drops its record makes the census
+fail.
+-/
+def recordsBeforeRead (s : NameSet) (v : Expr) : Bool :=
+  go v #[]
+where
+  go (e : Expr) (envB : Array Bool) : Bool :=
+    match e with
+    | .lam _ ty b _ => go b (envB.push (ty.consumeMData.isConstOf ``Lean.Environment))
+    | .mdata _ b => go b envB
+    | .letE _ _ r b _ =>
+      let n := envB.size
+      let used := r.getUsedConstants
+      -- binder `i` (outermost 0) is `bvar (n - 1 - i)` in `r` and `bvar (n - i)` in `b`
+      used.any stateRecorders.contains && !(used.any s.contains) &&
+        (List.range n).any (fun i => envB[i]! && r.hasLooseBVar (n - 1 - i)) &&
+        !((List.range n).any fun i => envB[i]! && b.hasLooseBVar (n - i))
+    | _ => false
+
+/-- S, and the private implementations of public readers that left it because they record before they read
+(`recordsBeforeRead`). -/
+def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
   let consts := env.constants.fold (init := #[]) fun acc n ci =>
     if isPrivateName n && hasCode ci then acc.push (n, ci) else acc
   let seed (c : Name) := let u := (privateToUserName? c).getD c
@@ -437,6 +489,17 @@ def unsealing (env : Environment) : NameSet := Id.run do
       | .standard _ f => acc.push f
       | _ => acc
     | none => #[]
+  let impls := publicImplTargets env
+  -- a candidate that is the implementation of a public reader and records before it reads stays out of S
+  let leaves (s : NameSet) (n : Name) (ci : ConstantInfo) : Bool :=
+    impls.contains n && (valueOf? ci).any (recordsBeforeRead s)
+  let mut out : NameSet := {}
+  let mut ss : NameSet := {}
+  for n in s do
+    match env.find? n with
+    | some ci => if leaves s n ci then out := out.insert n else ss := ss.insert n
+    | none => ss := ss.insert n
+  s := ss
   let mut changed := true
   while changed do
     changed := false
@@ -446,13 +509,23 @@ def unsealing (env : Environment) : NameSet := Id.run do
       | some e => acc.insert e.toString
       | none => acc
     for (n, ci) in consts do
-      if s.contains n then continue
+      if s.contains n || out.contains n then continue
       if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
           (Compiler.getImplementedBy? env n).any s.contains ||
           (isNative env n && (externs n).any exports.contains) then
-        s := s.insert n
+        if leaves s n ci then out := out.insert n else s := s.insert n
         changed := true
-  return s
+    -- an implementation that left S while S was smaller must still pass the check against the larger S
+    for n in out do
+      if let some ci := env.find? n then
+        unless leaves s n ci do
+          out := out.erase n
+          s := s.insert n
+          changed := true
+  return (s, out)
+
+/-- S: the private declarations that unseal (see the module docstring). -/
+def unsealing (env : Environment) : NameSet := (unsealingWith env).1
 
 /-- Check 1: the members of `s` that lie outside the modules of `list`, with their modules. -/
 def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name × Name) := Id.run do
@@ -561,7 +634,15 @@ def stateInventory (env : Environment) (mods : Array Name) : Array String :=
 /-- The census lines of the environment `env`: one per finding of checks 1, 2 and 4 (and of check 1 without
 `Lean.Util.ModuleUsage` in the list), one per loaded module and one per `import all` edge of a loaded module's header. -/
 def report (env : Environment) : IO Unit := do
-  let s := unsealing env
+  let (s, out) := unsealingWith env
+  -- the implementations of public readers: those that left S because they record before they read, and those in S
+  let impls := publicImplTargets env
+  for n in out do
+    unless modOf env n == env.mainModule do
+      IO.println s!"IMPLOUT {modOf env n} {(privateToUserName? n).getD n}"
+  for n in s do
+    if impls.contains n && modOf env n != env.mainModule then
+      IO.println s!"IMPLIN {modOf env n} {(privateToUserName? n).getD n}"
   for x in fmt (check1 env s sealedDataModules) do IO.println s!"C1 {x}"
   for x in fmt (check1 env s (sealedDataModules.filter (· != `Lean.Util.ModuleUsage))) do IO.println s!"C1W {x}"
   for x in fmt (check2 env s) do IO.println s!"C2 {x}"
@@ -678,9 +759,14 @@ run_cmd do
   let planted1 := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRaw n
   let planted1n := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedPrivateNative n
   let planted1a := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedAlias n
+  let planted1i := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRawNat n
+  let planted1r := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRecordImpl n
   IO.println s!"check 1 (the list is complete): planted plantedRaw reported: {planted1}; planted native \
-    plantedPrivateNative reported: {planted1n}; planted alias plantedAlias reported: {planted1a}; other modules: \
-    {(o.get "C1").toList}"
+    plantedPrivateNative reported: {planted1n}; planted alias plantedAlias reported: {planted1a}; planted \
+    implementation without a record plantedRawNat reported: {planted1i}; planted implementation that records first \
+    plantedRecordImpl reported: {planted1r}; other modules: {(o.get "C1").toList}"
+  IO.println s!"implementations of public readers that leave S (record before they read): \
+    {(dedup (o.get "IMPLOUT")).toList}; that stay: {(dedup (o.get "IMPLIN")).toList}"
   IO.println s!"check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: \
     {(o.get "C1W").any (·.endsWith "(Lean.Util.ModuleUsage)")}"
   let v2 := check2 env s
