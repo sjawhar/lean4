@@ -248,7 +248,7 @@ private def mkGrindParamsCore (byKey : Bool)
     params := { params with config.clean := false }
   return params
 
-def mkGrindParams
+@[noinline] def mkGrindParams
     (config : Grind.Config) (only : Bool) (ps : TSyntaxArray ``Parser.Tactic.grindParam) (mvarId : MVarId)
     (extensions? : Option Grind.ExtensionStateArray := none) :
     TermElabM Grind.Params :=
@@ -262,7 +262,7 @@ def checkTerminalAsSorry (mvarId : MVarId) : TacticM Bool := do
   else
     return false
 
-def grind
+@[noinline] def grind
     (mvarId : MVarId) (config : Grind.Config)
     (only : Bool)
     (ps   :  TSyntaxArray ``Parser.Tactic.grindParam)
@@ -455,13 +455,13 @@ def evalGrindTraceCore (stx : Syntax) (trace := true) (verbose := true) (useSorr
   else
     Tactic.TryThis.addSuggestions stx <| tacs.map fun tac => { suggestion := .tsyntax tac }
 
-@[builtin_tactic Lean.Parser.Tactic.lia] def evalLia : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.lia, noinline] def evalLia : Tactic := fun stx => do
   let `(tactic| lia $config:optConfig $[ [$params:grindParam,*] ]?) := stx | throwUnsupportedSyntax
   let config ← elabCutsatConfig config
   let extensions ← Grind.getLiaExtensionsByKey
   evalGrindCore stx { config with } none params none (extensions? := some extensions)
 
-@[builtin_tactic Lean.Parser.Tactic.cutsat] def evalCutsat : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.cutsat, noinline] def evalCutsat : Tactic := fun stx => do
   let `(tactic| cutsat $config:optConfig) := stx | throwUnsupportedSyntax
   -- Emit deprecation warning
   logWarning "`cutsat` has been deprecated, use `lia` instead"
