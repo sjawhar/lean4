@@ -311,7 +311,7 @@ foreach(T ${LEANLAKETESTS})
     )
     # Each slice takes 8-11 min idle, so ctest's default 1500 s cuts it off on a loaded machine; usageCutoffFacts, one
     # script of many builds and layout checks, took 1279 s in one loaded run of the full suite and over 1500 s in another.
-    if(T_PATH MATCHES "^tests/lake/tests/(usageCutoff(Modules)?(Compiled|Reads|Refusals)|usageCutoffFacts)/")
+    if(T_PATH MATCHES "^tests/lake/tests/(usageCutoff(Modules)?(Compiled|Reads|Refusals|TreeKeys)|usageCutoffFacts)/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
     # It takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.
