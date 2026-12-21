@@ -419,6 +419,10 @@ structure Simprocs where
   post         : SimprocTree   := DiscrTree.empty
   simprocNames : PHashSet Name := {}
   erased       : PHashSet Name := {}
+  /-- The hash of the name of the simproc extension whose state this is (`Lean.usageTreeId`), set in its initial
+  state and kept by every update; `0` for a set built here (`simp only [...]`). The usage data records each query of
+  `pre` and `post` with its tree (LINUX-4034). A scalar, so it adds no allocation. -/
+  usageTree    : UInt64 := 0
   deriving Inhabited
 
 structure Methods where
