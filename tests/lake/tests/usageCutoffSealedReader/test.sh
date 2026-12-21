@@ -47,6 +47,9 @@
 #                          (K is precompiled, in library TK, so that the interpreter can call it)
 #   recordingkept  KEPT    control: N reads an unrelated constant through the recording `Environment.find?`, which
 #                          the edit does not change, so the cutoff keeps it
+#   ownenvstate    KEPT    (machcsl's MachCSLMeta.SymSimp) K registers an `EnvExtension` of its own and reads it with
+#                          `getState`, which the compiler compiles to its private implementation `getStateUnsafe`; N
+#                          runs K's reader: the read is recorded (`usageStateWrapper`), so the cutoff keeps N
 #   mangled        RESOLVES  the real private name of `ModuleData.entriesRaw` (`mkPrivateNameCore`) elaborates in a
 #                          `module` file that `import all`s Lean.Environment (the control), and in a plain file too
 #                          (shown with the inaccessible mark): name privacy is no seal, which is why the usage record
@@ -71,14 +74,14 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
   case "$1" in
-    unrelated|recordingkept) echo KEPT ;;
+    unrelated|recordingkept|ownenvstate) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
     genericreader|headerproj) echo UNMARKED ;;
@@ -249,6 +252,16 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
       imports='import TK.K'; count='if (T.rawFind env.constants.map₁ `T.m2).isSome then 1 else 0' ;;
     recordingkept)
       imports=''; count='if (env.find? ``Nat.add).isSome then 1 else 0' ;;
+    ownenvstate)
+      printf 'import Lean
+open Lean
+/-- A cache of K'"'"'s own, as MachCSLMeta.SymSimp keeps. -/
+initialize T.cachesExt : EnvExtension Nat ← registerEnvExtension (pure 7) (asyncMode := .local)
+/-- K'"'"'s reader of its cache. -/
+def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
+' \
+        > "$1/T/K.lean"
+      imports='import T.K'; count='T.getCaches env' ;;
     headerproj)
       imports=''; count='env.header.moduleNames.size' ;;
     customext)
