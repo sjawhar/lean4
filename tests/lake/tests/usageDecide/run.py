@@ -5,17 +5,22 @@ build, the caller (a) of the design (dispatch://LINUX-2693/artifact/usage-decide
 `Facts Id` that hold, at once, the answers its facts gave, and logs `usage decide replay: M: same` or an error with both
 decisions; with LAKE_USAGE_DECIDE_EAGER, Lake also decides through `decidePure` on facts read eagerly from the same
 files, as the gate reads them (`usage decide eager: M: same`), which catches a lazy reader that drifts from the files.
-Each expected module's decisions must replay the same, and decide the same eagerly. Three controls run a row with one
+Each expected module's decisions must replay the same, and decide the same eagerly. Five controls run a row with one
 side damaged, and its expected module must log a disagreement, which shows that one is seen: on `keep_unused_change`,
-`control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), and `control_eager_perturb`
-feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb); on
-`compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's edges
-(LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must then
-not refuse at the seal (`seal-breach`). The `buck_*` cases run rows with the eager reader on the gate's input as it is
-today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only, every `import all` flag unknown. A row whose
-closure has an edge to a sealed module, `import all` or not, must then refuse at the seal with a reason that names the
-unknown flag; a row without one must decide as Lake does. The merge-queue gate's `parity.py` runs the same rows
-through `usage_verdict`.
+`control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), `control_eager_perturb`
+feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb), and
+`control_eager_poison` replaces the build's cached parse of the module's own `.usekey` with a key that records another
+`.olean`, leaving the file as it is (LAKE_USAGE_DECIDE_EAGER=poison-cache): the lazy decision reads the poisoned parse,
+so an eager reader that reads the bytes must disagree; on `compile_direct_key`, `control_replay_unrecorded` drops the
+recorded answer of the closure shortcut from the replay (LAKE_USAGE_DECIDE_REPLAY=drop-closure-fast), where the real
+answer (true: the direct import has no key) equals the replay's stand-in, so only a report of the unrecorded question
+can show it; on `compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's
+edges (LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must
+then not refuse at the seal (`seal-breach`). The `buck_*` cases run rows with the eager reader on the gate's input as
+it is today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only, every `import all` flag unknown. A
+row whose closure has an edge to a sealed module, `import all` or not, must then refuse at the seal with a reason that
+names the unknown flag; a row without one must decide as Lake does. The merge-queue gate's `parity.py` runs the same
+rows through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
@@ -24,8 +29,9 @@ A row is an object with exactly these fields:
   expect       [{module, class: keep|compile, reason: prefix|null}], the decisions after the last edit;
   mustCompile  [module], the modules Lake must compile beside the edited ones, so a row cannot pass vacuously;
   damage       null or an id: binding, modsys_pin, extra_olean (each applied to the first expected module's records
-               after the last edit's files are written, before its build), or one of the gate's input damages, which
-               this runner marks n/a;
+               after the last edit's files are written, before its build), direct_key (the key of the module the first
+               expected module's source imports first is removed, its other records and outputs left as they are), or
+               one of the gate's input damages, which this runner marks n/a;
   modules      [path], the files that are written as `module` files (the text says so too; the gate uses the list).
 
 The package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails the
@@ -35,7 +41,7 @@ selects rows by name (and the controls by theirs).
 import hashlib, json, os, re, shutil, subprocess, sys
 
 FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules"}
-LAKE_DAMAGES = {"binding", "modsys_pin", "extra_olean"}
+LAKE_DAMAGES = {"binding", "modsys_pin", "extra_olean", "direct_key"}
 GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line", "ifc_digest", "toolchain_index"}
 LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
 DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
@@ -47,6 +53,9 @@ CONTROLS = {
     "control_eager_perturb": ("LAKE_USAGE_DECIDE_EAGER", "perturb", "eager", "keep_unused_change", None),
     "control_drop_import_all": ("LAKE_USAGE_DECIDE_EAGER", "drop-import-all", "eager", "compile_seal_breach",
                                 "seal-breach"),
+    "control_eager_poison": ("LAKE_USAGE_DECIDE_EAGER", "poison-cache", "eager", "keep_unused_change", None),
+    "control_replay_unrecorded": ("LAKE_USAGE_DECIDE_REPLAY", "drop-closure-fast", "replay", "compile_direct_key",
+                                  None),
 }
 # The gate's input today (LAKE_USAGE_DECIDE_EAGER=buck): each case's row, and whether the eager decision must equal
 # Lake's (`same`) or refuse at the seal because a flag is unknown (`unknown-flag`)
@@ -136,7 +145,19 @@ def flip_digest(d):
     return d[:-1] + ("0" if d[-1] != "0" else "1")
 
 
+def first_import(module):
+    """The module that `module`'s source imports first."""
+    src = os.path.join(*module.split(".")) + ".lean"
+    for line in open(src):
+        m = re.match(r"\s*import\s+(\S+)", line)
+        if m:
+            return m.group(1)
+    raise ValueError(f"{module} imports nothing")
+
+
 def damage(kind, module):
+    if kind == "direct_key":
+        kind, module = "binding", first_import(module)
     path = pack_path(module)
     parts = read_pack(path)
     if kind == "binding":

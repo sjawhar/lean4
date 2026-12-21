@@ -421,5 +421,56 @@
     "modules": [
       "Fix/K.lean"
     ]
+  },
+  {
+    "name": "keep_direct_unused",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\nimport Fix.S\ndef Fix.n : Nat := Fix.x + Fix.s\n"
+    },
+    "edits": [
+      {
+        "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.S"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "compile_direct_key",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\nimport Fix.S\ndef Fix.n : Nat := Fix.x + Fix.s\n"
+    },
+    "edits": [
+      {
+        "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "its import closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.S",
+      "Fix.N"
+    ],
+    "damage": "direct_key",
+    "modules": []
   }
 ]
