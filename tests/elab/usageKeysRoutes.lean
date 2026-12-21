@@ -18,7 +18,7 @@ def plantedRoute : CoreM Meta.SimpTheorems := Meta.getSimpTheorems
 def keyedTypes : List Name := [
   ``Meta.SimpTheorems, ``Meta.SimpTheoremsArray, ``Meta.Simp.Simprocs, ``Meta.Simp.SimprocsArray, ``Meta.Simp.Context,
   ``Elab.Tactic.MkSimpContextResult, ``Meta.Grind.ExtensionState, ``Meta.Grind.ExtensionStateArray,
-  ``Meta.Grind.Params, ``Meta.Grind.Theorems]
+  ``Meta.Grind.Params, ``Meta.Grind.Theorems, ``Meta.Instances, ``Meta.InstanceEntry]
 
 def mentionsKeyed (e : Expr) : Bool := e.getUsedConstants.any keyedTypes.contains
 
@@ -53,8 +53,11 @@ def listed : IO (Array (Name × String)) := do
   let routes ← listed
   let listedNames := routes.map (·.1)
   let unlisted := found.filter fun n => !listedNames.contains n && n != `plantedRoute
-  let missing := listedNames.filter fun n => !found.contains n
-  let badKind := routes.filter fun (_, k) => k != "whole" && k != "empty"
+  -- a `named` route's result type names no keyed type (found by reading its code), so the census cannot find it; it must
+  -- still be a declaration
+  let missing := routes.filterMap fun (n, k) =>
+    if (k == "named" && env.contains n) || found.contains n then none else some n
+  let badKind := routes.filter fun (_, k) => k != "whole" && k != "empty" && k != "named"
   IO.println s!"planted plantedRoute reported: {found.contains `plantedRoute}"
   IO.println s!"unlisted routes: {unlisted.toList}"
   IO.println s!"listed names that are no route: {missing.toList}"
