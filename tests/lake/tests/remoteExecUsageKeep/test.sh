@@ -342,11 +342,12 @@ PY
 )
 
 # The same race, but the service lost D's blobs, so the request is made again with D's files by path (`remakeLost`).
-# Lake takes the key's evidence of the closure when it makes that second request; the second workspace replaces D
-# after it, while the service holds the second run (`FAKE_INPUT_BARRIER_AFTER=1`), so the compiler reads a D other than
-# the one Lake hashed. D is a module-system file, whose import is several files (`.olean`, `.olean.server`,
-# `.olean.private`, ...), so every one is dropped and all go by path together. M, whose proof needs the new D,
-# compiles, and its pack omits the key, since D, a module-system file of its closure, changed while it compiled.
+# Lake takes the closure's evidence when it makes that second request; the second workspace replaces D after it, while
+# the service holds the second run (`FAKE_INPUT_BARRIER_AFTER=1`), so the compiler reads a D other than the one Lake
+# hashed. D is a module-system file, whose import is several files (`.olean`, `.olean.server`, `.olean.private`, ...),
+# so every one is dropped and all go by path together. M, whose proof needs the new D, compiles. Its key, if it has
+# one, is made from the action's part (`usekey.part`), whose `modsys` and pins hash the D the compile read, so with D
+# back to the old value the next build compiles M again, and its proof fails.
 (
   shared="$W/race-path"
   export FAKE_CAS="$shared-cas"
@@ -371,7 +372,6 @@ print(" ".join(sorted({v["digest"] for v in o.values()})))' "$shared/dep/.lake/b
   wait "$pid"
   trap - EXIT
   test_cmd_eq 'executed T.M' remote_results race-path executed
-  match_text 'a module-system file of its closure changed while it compiled' "$W/race-path.out"
   "$PYTHON" - "$W/race-path.requests" $drop <<'PY'
 import json, sys
 from pathlib import Path
@@ -388,7 +388,13 @@ PY
   usepack_alone "${pack%.usepack}"
   usepack_has "$pack" u
   usepack_has "$pack" v
-  if usepack_has "$pack" k; then echo 'FAILURE: T.M, compiled against a D read by path, has a key'; exit 1; fi
+  printf 'module\n/-! The first shared input again. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
+  remote_build race-path-back-dep "$shared/second" D
+  status=0
+  remote_build race-path-back "$shared/first" T.M || status=$?
+  test_exp "$status" = 1
+  match_text 'T/M.lean' "$W/race-path-back.out"
+  assert_no_keep race-path-back
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage. B's `.resolved` stays with the service
