@@ -7,6 +7,8 @@ prelude
 public import Lean.Expr
 public import Lean.Data.Json.FromToJson
 public import Lean.Compiler.ExternAttr
+public import Std.Data.HashMap.Basic
+public import Std.Data.HashSet.Basic
 import Lean.Compiler.BorrowedAnnotation
 public section
 
@@ -34,12 +36,146 @@ def Digest.absent : Digest := ⟨0, 0⟩
 def Digest.vouchedEq (a b : Digest) : Bool :=
   a != unvouchedDigest && b != unvouchedDigest && a == b
 
+set_option genSizeOf false in
+/-- How a reader's queries select the entries of an indexed extension (LINUX-2693 Key 2): simp sets, simprocs,
+grind theorems and instances are indexes that a reader asks for the entries a term may use.
+
+The new types of the index keys (`TreeKind`, `TreeEntry`, `TreeExport`, `TreeQueries`, `TreeQueryIndex`,
+`TreeEntryKeys`, `IndexedExtension`) add nothing to the global instance table or the simp set: no generated `SizeOf`
+instance or injectivity theorem, and their `Inhabited` and `BEq` instances are scoped to `Lean.ModuleUsage`. An
+instance lookup with an unknown class argument (`Inhabited ?α`, as in `default`) therefore sees the base toolchain's
+candidates and counts its heartbeats. -/
+inductive TreeKind where
+  /-- A discrimination tree read by strict matching (`DiscrTree.getMatch`, `getMatchWithExtra`, `getMatchLiberal`):
+  simp sets and simprocs. -/
+  | strict
+  /-- A discrimination tree read by unification (`DiscrTree.getUnify`): instances. -/
+  | unify
+  /-- Grind's symbol buckets: a theorem is activated only once each of its symbols was found. -/
+  | symbols
+
+def TreeKind.toNat : TreeKind → Nat
+  | .strict => 0 | .unify => 1 | .symbols => 2
+
+def TreeKind.ofNat? : Nat → Option TreeKind
+  | 0 => some .strict | 1 => some .unify | 2 => some .symbols | _ => none
+
+set_option genSizeOf false in
+/-- The finer usage keys (LINUX-4034), each of which records some reads by key beside the whole form the release before
+it recorded. A key named in Lake's `LAKE_USAGE_KEYS_OFF` (`UsageKey.parseList`), and in the gate's equivalent, is decided
+by that whole form alone, as before the key. -/
+inductive UsageKey where
+  /-- Simp sets and simprocs read by the queries of each trie (Key 2). -/
+  | simp
+  /-- Grind theorems read by the symbols found (Key 2). -/
+  | grind
+  /-- Instances read by the unification queries (Key 2). -/
+  | inst
+  /-- One module's constant names (`open private`, Key 1). -/
+  | modnames
+  /-- A module's importers. -/
+  | importers
+  /-- A namespace's constants. -/
+  | nsconsts
+  /-- An extra module used for one declaration's data. -/
+  | extradecl
+  /-- Definition bodies (Key 4). -/
+  | bodies
+  /-- Closure and table digests by key. -/
+  | tables
+
+/-- Every finer usage key, in order. -/
+def UsageKey.all : Array UsageKey :=
+  #[.simp, .grind, .inst, .modnames, .importers, .nsconsts, .extradecl, .bodies, .tables]
+
+/-- The name of a key, as `LAKE_USAGE_KEYS_OFF` and a `.usage`'s `uncovered` rows write it. -/
+def UsageKey.name : UsageKey → String
+  | .simp => "simp" | .grind => "grind" | .inst => "inst" | .modnames => "modnames" | .importers => "importers"
+  | .nsconsts => "nsconsts" | .extradecl => "extradecl" | .bodies => "bodies" | .tables => "tables"
+
+scoped instance : BEq UsageKey := ⟨fun a b => a.name == b.name⟩
+
+/-- The key named `n`, if any. -/
+def UsageKey.ofName? (n : String) : Option UsageKey :=
+  UsageKey.all.find? (·.name == n)
+
+/-- The keys a comma-separated list names (spaces around a name ignored; the empty list names none), each once, or the
+error that names the first name it does not know. The one parser of `LAKE_USAGE_KEYS_OFF`, for Lake and the gate. -/
+def UsageKey.parseList (s : String) : Except String (Array UsageKey) := do
+  -- per name: its characters, and whether whitespace followed them (kept only if more characters come, so that
+  -- whitespace around a name is dropped and whitespace inside one makes it unknown)
+  let (parts, last, _) := s.foldl (init := ((#[] : Array String), "", false)) fun (ps, cur, ws) c =>
+    if c == ',' then (ps.push cur, "", false)
+    else if c.isWhitespace then (ps, cur, !cur.isEmpty)
+    else (ps, (if ws then cur.push ' ' else cur).push c, false)
+  (parts.push last).foldlM (init := #[]) fun ks n =>
+    if n.isEmpty then .ok ks else
+    match UsageKey.ofName? n with
+    | some k => .ok (if ks.contains k then ks else ks.push k)
+    | none => .error s!"unknown usage key '{n}' (known: {", ".intercalate (UsageKey.all.map (·.name)).toList})"
+
+/-- The finer usage key an indexed extension of this kind belongs to: simp sets and simprocs `simp`, instances `inst`,
+grind `grind`. -/
+def TreeKind.key : TreeKind → UsageKey
+  | .strict => .simp | .unify => .inst | .symbols => .grind
+
+/-- The keys a release reads whole by default, beside those `LAKE_USAGE_KEYS_OFF` names: empty unless a key whose code
+landed is dropped, so that it does not run by default. Lake's decision reads whole the union of the two. -/
+def UsageKey.releaseDefaultOff : Array UsageKey := #[]
+
+scoped instance : Inhabited TreeKind := ⟨.strict⟩
+scoped instance : BEq TreeKind := ⟨fun a b => a.toNat == b.toNat⟩
+
+/-- The code of the discrimination-tree key `*` (`Lean.Meta.DiscrTree.Key.usageCode`). Codes carry the key's arity in
+their low byte (`treeArity`). -/
+def treeStar : UInt64 := 0
+/-- A query position whose key the retrieval did not compute: it may hold any key, and has no recorded children. -/
+def treeUnknown : UInt64 := 0xffffffffffffffff
+/-- The end of a truncated query: every position from it on may hold anything. -/
+def treeTruncated : UInt64 := 0xfffffffffffffffe
+/-- The bucket of an entry outside every bucket (a simp `toUnfold` entry): only its names select it. -/
+def treeNoBucket : UInt64 := 0xfffffffffffffffd
+
+/-- The arity a key code carries in its low byte: `0xff` means 255 or more, which the matching treats as unknown. -/
+@[inline] def treeArity (c : UInt64) : UInt64 := c &&& 0xff
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- One exported entry of an indexed extension, as the usage data records it: its bucket (the code of its root key, or
+grind's first symbol, or `treeNoBucket`), its key path in preorder (key codes; grind: the hashes of its constant
+symbols), the hashes (`Name.hash`) of the names a reader can ask about it by (its origin declaration, the declaration
+it unfolds, ...), the digest of the exported entry (`objDigest`), and which of the extension's tries holds it (`tree`:
+a simp set's or simproc set's `post` trie is `1`, its `pre` trie `0`), since a retrieval walks one trie. -/
+structure TreeEntry where
+  bucket : UInt64
+  path : Array UInt64
+  names : Array UInt64
+  digest : Digest
+  tree : UInt64 := 0
+
+scoped instance : Inhabited TreeEntry := ⟨{ bucket := 0, path := #[], names := #[], digest := default }⟩
+scoped instance : BEq TreeEntry := ⟨fun a b =>
+  a.bucket == b.bucket && a.path == b.path && a.names == b.names && a.digest == b.digest && a.tree == b.tree⟩
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- One module's exported global entries of one indexed extension, in export order. -/
+structure TreeExport where
+  ext : Name
+  kind : TreeKind
+  entries : Array TreeEntry
+
+scoped instance : Inhabited TreeExport := ⟨{ ext := .anonymous, kind := .strict, entries := #[] }⟩
+scoped instance : BEq TreeExport := ⟨fun a b => a.ext == b.ext && a.kind == b.kind && a.entries == b.entries⟩
+
 /-- Per-module observations persisted in the private olean, separate from semantic declaration,
 provides and cross-table closure digests. -/
 structure ImportReadDigests where
   extMods : Array (Name × Digest) := #[]
   extScopes : Array (Name × Name × Digest) := #[]
   extInsts : Array (Name × Digest) := #[]
+  /-- The module's exported global entries of each indexed extension (`TreeExport`), sorted by extension name. -/
+  extTrees : Array TreeExport := #[]
   /-- Each own declaration's exact digest for by-name observation: a theorem's whole kernel data, with the
   declaration's own-table entries (`digestedOwnTables`, but not its compiled code: `compiledCodeTables`) when it has
   any, exactly as importers load them. Named for its first use. -/
@@ -551,11 +687,78 @@ def treeWholeOfJson? (j : Json) : Except String (Name × WholeCause) := do
   let some cause := WholeCause.ofName? (← c.getStr?) | throw s!"unknown whole-read cause {c.compress}"
   return (← nameOfJson? e, cause)
 
+/-! ## Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys)
+
+A reader of an indexed extension records the queries it made instead of a read of the whole index (`TreeQueries`): the
+key codes the retrieval itself computed, in preorder (`src/library/usage_digest.cpp`, `lean_usage_tree_root`), each
+with the tree it ran on, an extension's trie. Each exported entry carries the codes of its key path and its trie
+(`TreeEntry`). `treeSelected` decides with the index's own matching whether a recorded query of the entry's own tree
+could have returned it, and the usage writer and Lake both digest the entries it selects (`treeSelectionDigest`): an
+entry change outside that set cannot change any answer the reader got. A query that stopped at a node, the root
+included, shows no key past it, so it selects every entry of its tree below that node, and none of another tree. -/
+
 set_option genSizeOf false in
 set_option genInjectivity false in
-/-- A miss of the usage writer's self-check (`.usage` field `uncovered`): a retrieval returned an entry of `module`, on
-trie `trie` of `ext`, that the rule of the key `rule` does not select for the recorded queries. The writer records
-`ext` whole. Empty until a key records queries. -/
+/-- The queries a reader made of one trie of an indexed extension, as its `.usage` records them, each array sorted and
+without repeats. -/
+structure TreeQuerySet where
+  ext : Name
+  /-- The trie (`TreeEntry.tree`): a simp set's or simproc set's `pre` trie is `0`, its `post` trie `1`; the instance
+  table is `0`. -/
+  trie : UInt64
+  /-- Strict queries (`DiscrTree.getMatch` and every prefix `getMatchWithExtra` tries): the key codes in preorder,
+  root first; `treeUnknown` for a position the retrieval never reached, as it stopped before it, `treeTruncated` for
+  the rest of a query cut at the recorder's bounds. -/
+  strict : Array (Array UInt64) := #[]
+  /-- Unification queries (`DiscrTree.getUnify`), coded as `strict`; a query `*` matches any entry subtree. -/
+  unify : Array (Array UInt64) := #[]
+  /-- Root buckets read whole: `getMatchLiberal` (simp with `index := false`) and `getMatchWithExtra`'s look-ups of
+  the roots of shorter applications. -/
+  buckets : Array UInt64 := #[]
+
+scoped instance : Inhabited TreeQuerySet := ⟨{ ext := .anonymous, trie := 0 }⟩
+scoped instance : BEq TreeQuerySet := ⟨fun a b =>
+  a.ext == b.ext && a.trie == b.trie && a.strict == b.strict && a.unify == b.unify && a.buckets == b.buckets⟩
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- The queries a reader made of the indexed extensions it read by key, as its `.usage` records them. -/
+structure TreeQueries where
+  /-- Per trie of an extension read by key, sorted by extension (`Name.quickLt`), then trie. -/
+  trees : Array TreeQuerySet := #[]
+  /-- The hashes of the names a reader asked an index about, closed over the entries that share them. -/
+  names : Array UInt64 := #[]
+  /-- The hashes of the grind symbols a reader found. -/
+  symbols : Array UInt64 := #[]
+
+scoped instance : Inhabited TreeQueries := ⟨{}⟩
+scoped instance : BEq TreeQueries := ⟨fun a b => a.trees == b.trees && a.names == b.names && a.symbols == b.symbols⟩
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- A reader's record of one trie of an indexed extension it read by key (`.usage` field `readTrees`): the digest a whole
+read of the extension records (`readStates`' digest of the closure's rows), which Lake compares when the extension's
+key is switched off or the whole state is unchanged, the digest of the trie's entries its queries select
+(`treeSelectionDigest`), and the visited nodes the toolchain's own entries fix (`treeCoreFixed`), which that digest
+leaves out. -/
+structure TreeRead where
+  ext : Name
+  kind : TreeKind
+  trie : UInt64
+  whole : Digest
+  selection : Digest
+  fixed : Array UInt64
+
+scoped instance : Inhabited TreeRead :=
+  ⟨{ ext := .anonymous, kind := .strict, trie := 0, whole := default, selection := default, fixed := #[] }⟩
+scoped instance : BEq TreeRead := ⟨fun a b => a.ext == b.ext && a.kind == b.kind && a.trie == b.trie &&
+  a.whole == b.whole && a.selection == b.selection && a.fixed == b.fixed⟩
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- A miss of the usage writer's self-check (`treeUncovered`, `.usage` field `uncovered`): a retrieval returned an entry
+of `module`, on trie `trie` of `ext`, that the rule of the key `rule` (`TreeKind.key`) does not select for the recorded
+queries. The writer records `ext` whole. -/
 structure TreeUncovered where
   rule : String
   module : Name
@@ -565,6 +768,378 @@ structure TreeUncovered where
 scoped instance : Inhabited TreeUncovered := ⟨{ rule := "", module := .anonymous, ext := .anonymous, trie := 0 }⟩
 scoped instance : BEq TreeUncovered :=
   ⟨fun a b => a.rule == b.rule && a.module == b.module && a.ext == b.ext && a.trie == b.trie⟩
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- The queries of one trie, indexed by root. -/
+structure TrieQueryIndex where
+  strictByRoot : Std.HashMap UInt64 (Array (Array UInt64)) := {}
+  unifyByRoot : Std.HashMap UInt64 (Array (Array UInt64)) := {}
+  /-- Whether a unification query had root `*`, which returns every entry of the trie. -/
+  unifyAll : Bool := false
+  buckets : Std.HashSet UInt64 := {}
+  /-- Whether any query or root-bucket read was made of the trie: each returns the trie's entries whose path is `*`. -/
+  any : Bool := false
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- The queries of one extension read by key, per trie, with the names and symbols. -/
+structure TreeQueryIndex where
+  tries : Std.HashMap UInt64 TrieQueryIndex := {}
+  names : Std.HashSet UInt64 := {}
+  symbols : Std.HashSet UInt64 := {}
+
+/-- Queries indexed by their root code. -/
+def treeByRoot (qs : Array (Array UInt64)) : Std.HashMap UInt64 (Array (Array UInt64)) :=
+  qs.foldl (init := {}) fun m p =>
+    if h : 0 < p.size then m.alter p[0] fun o => some ((o.getD #[]).push p) else m
+
+/-- The index of the queries of one trie. -/
+def TrieQueryIndex.ofSet (s : TreeQuerySet) : TrieQueryIndex := Id.run do
+  let mut unifyByRoot : Std.HashMap UInt64 (Array (Array UInt64)) := {}
+  let mut unifyAll := false
+  for p in s.unify do
+    if h : 0 < p.size then
+      if p[0] == treeStar then unifyAll := true
+      else unifyByRoot := unifyByRoot.alter p[0] fun o => some ((o.getD #[]).push p)
+  return {
+    strictByRoot := treeByRoot s.strict, unifyByRoot, unifyAll
+    buckets := s.buckets.foldl (·.insert ·) {}
+    any := !s.strict.isEmpty || !s.unify.isEmpty || !s.buckets.isEmpty }
+
+/-- The index of the queries `q` made of the tries of extension `ext`, with the names and symbols. -/
+def TreeQueries.indexFor (q : TreeQueries) (ext : Name) : TreeQueryIndex :=
+  { tries := q.trees.foldl (init := {}) fun m s => if s.ext == ext then m.insert s.trie (TrieQueryIndex.ofSet s) else m
+    names := q.names.foldl (·.insert ·) {}
+    symbols := q.symbols.foldl (·.insert ·) {} }
+
+/-- The position after the subtree that starts at `j` of the preorder codes `p`, or `none` if `p` does not show where
+it ends: an arity of 255 or more, a truncation, or the end of `p`. An unknown position is one node. -/
+def treeSkip (p : Array UInt64) (j : Nat) : Option Nat :=
+  go j 1 (p.size + 1)
+where
+  go (j need : Nat) : Nat → Option Nat
+    | 0 => none
+    | fuel + 1 =>
+      if need == 0 then some j else
+      match p[j]? with
+      | none => none
+      | some c =>
+        if c == treeTruncated then none
+        else if c == treeUnknown then go (j + 1) (need - 1) fuel
+        else
+          let a := treeArity c
+          if a == 0xff then none else go (j + 1) (need - 1 + a.toNat) fuel
+
+/-- How far retrieval of the query `q` walks into an entry whose key path is `p`, both in preorder with equal roots: the
+number of positions of `p` whose trie nodes it visits, `p.size` when it would return the entry. As `getMatchLoop`
+walks (`unify := false`): an entry `*` skips one query subtree; any other entry key must equal the query's key there (a
+query `.other` is not a wildcard, and a query `*` only meets entry `*`). As `getUnify` walks (`unify := true`): also, a
+query `*` (a metavariable) skips one entry subtree, visiting all of it. A position the query does not show (unknown,
+truncated, or a shape the codes cannot place) counts as visited to the end, which only selects more. -/
+def treeVisited (unify : Bool) (p q : Array UInt64) : Nat :=
+  go 1 1 (p.size + q.size + 1)
+where
+  go (i j : Nat) : Nat → Nat
+    | 0 => p.size
+    | fuel + 1 =>
+      match p[i]? with
+      | none => p.size
+      | some k =>
+        if k == treeStar then
+          match treeSkip q j with
+          | some j' => go (i + 1) j' fuel
+          | none => p.size
+        else match q[j]? with
+          | none => p.size
+          | some c =>
+            if c == treeUnknown || c == treeTruncated then p.size
+            else if unify && c == treeStar then
+              match treeSkip p i with
+              | some i' => go i' (j + 1) fuel
+              | none => p.size
+            else if k == c then go (i + 1) (j + 1) fuel
+            else i
+
+/-- Whether strict retrieval (`DiscrTree.getMatch`) of the query `q` can return an entry whose key path is `p`
+(`treeVisited`). -/
+def treeMatchStrict (p q : Array UInt64) : Bool := treeVisited false p q == p.size
+
+/-- Whether unification retrieval (`DiscrTree.getUnify`) of the query `q` can return an entry whose key path is `p`
+(`treeVisited`). -/
+def treeMatchUnify (p q : Array UInt64) : Bool := treeVisited true p q == p.size
+
+/-- Whether a recorded query of the reader could have returned entry `e` of an extension of kind `kind`. A tree entry is
+tested only against the queries of its own trie (`TreeEntry.tree`), each under its retrieval's matching: a query ran on
+one trie of one extension, and saw no other's entries. -/
+def treeSelectedByQueries (idx : TreeQueryIndex) (kind : TreeKind) (e : TreeEntry) : Bool :=
+  if e.bucket == treeNoBucket then false else
+  match kind with
+  | .strict | .unify =>
+    match idx.tries[e.tree]? with
+    | none => false
+    | some t =>
+      (e.bucket == treeStar && t.any) || t.unifyAll || t.buckets.contains e.bucket ||
+        (t.strictByRoot.getD e.bucket #[]).any (treeMatchStrict e.path ·) ||
+        (t.unifyByRoot.getD e.bucket #[]).any (treeMatchUnify e.path ·)
+  -- Grind processes every theorem filed under a symbol it found (`activateTheoremsCore`: it checks, copies and
+  -- reinserts the ones with symbols left), so a theorem is selected once its first symbol, its bucket, was found.
+  | .symbols => idx.symbols.contains e.bucket
+
+/-- Whether entry `e` is in the reader's selection: a recorded query could have returned it, or the reader asked about
+one of its names. -/
+def treeSelected (idx : TreeQueryIndex) (kind : TreeKind) (e : TreeEntry) : Bool :=
+  e.names.any idx.names.contains || treeSelectedByQueries idx kind e
+
+/-- Whether entry `e` belongs to the row of trie `trie` (`readTrees`): grind's theorems all belong to trie `0`, which has
+no other. -/
+@[inline] def treeEntryIn (kind : TreeKind) (trie : UInt64) (e : TreeEntry) : Bool :=
+  match kind with
+  | .symbols => trie == 0
+  | .strict | .unify => e.tree == trie
+
+/-- The digest of the selected entries of trie `trie` of one module's `entries`, in their order, or `none` if none is
+selected: `unvouchedDigest` if one of them is unvouched. -/
+def treeModuleSelection (idx : TreeQueryIndex) (kind : TreeKind) (trie : UInt64) (entries : Array TreeEntry) :
+    Option Digest :=
+  let ds := entries.filterMap fun e =>
+    if treeEntryIn kind trie e && treeSelected idx kind e then some e.digest else none
+  if ds.isEmpty then none
+  else if ds.contains unvouchedDigest then some unvouchedDigest
+  else some (({} : Enc).array ds Enc.digest).finish
+
+/-- The lexicographic order of key-code arrays, which sorts `TreeQuerySet.strict` and `unify`. -/
+def treeQueryLt (a b : Array UInt64) : Bool := Id.run do
+  for i in [0:min a.size b.size] do
+    if a[i]! != b[i]! then return a[i]! < b[i]!
+  return a.size < b.size
+
+/-- One step of the hash `treeVisitedNodes` names a key path's prefix by. -/
+@[inline] private def treePrefixMix (h k : UInt64) : UInt64 :=
+  let h := (h ^^^ k) * 0x100000001b3
+  h ^^^ (h >>> 29)
+
+/-- The recorded queries of its own trie with its root that entry `e` is walked against, with their row kind: `0`
+strict, `1` unification. -/
+def TreeQueryIndex.queriesFor (idx : TreeQueryIndex) (e : TreeEntry) : Array (UInt8 × Array (Array UInt64)) :=
+  match idx.tries[e.tree]? with
+  | none => #[]
+  | some t => #[(0, t.strictByRoot.getD e.bucket #[]), (1, t.unifyByRoot.getD e.bucket #[])]
+
+/-- The trie nodes the reader's queries of trie `trie` visit, which decide the work each retrieval does and so the
+heartbeats it counts. Per query, each visited node: a prefix of a closure entry's path under the query's root that the
+walk reaches (`treeVisited`), named by a hash of the trie and the prefix, with its children: `(0, 0)` for a leaf,
+`(1, k)` for a node whose only child key in the closure is `k`, `(2, 0)` for one with more. Retrieval does the same work
+at each node it visits whatever the keys of children it does not visit, as long as the node keeps its shape (a `.chain`
+with one child, a `.node` with none or more), and a module's own entries can only add children: so a node with one
+imported child keeps its shape exactly when that child's key stays, and one with more keeps it as long as it has more.
+A node in `fixed`, whose shape the toolchain's own entries fix (`treeCoreFixed`), is left out. Two closures with equal
+selections and equal visited nodes give every recorded query the same walk and the same allocations. Sorted by query,
+then by node. -/
+def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (modules : Array (Name × ImportReadDigests))
+    (fixed : Std.HashSet UInt64) : Array (UInt8 × Array UInt64 × Array (UInt64 × UInt8 × UInt64)) := Id.run do
+  -- per query and visited node: the first child key seen, and whether another one was seen
+  let mut seen : Std.HashMap (UInt8 × Array UInt64) (Std.HashMap UInt64 (Option UInt64 × Bool)) := {}
+  for (_, d) in modules do
+    let some x := d.extTrees.find? (·.ext == ext) | continue
+    for e in x.entries do
+      if e.tree != trie || e.bucket == treeNoBucket || e.bucket == treeStar then continue
+      for (kind, qs) in idx.queriesFor e do
+        for q in qs do
+          let n := treeVisited (kind == 1) e.path q
+          let mut nodes := seen.getD (kind, q) {}
+          let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
+          for len in [1:n + 1] do
+            h := treePrefixMix h e.path[len - 1]!
+            if fixed.contains h then continue
+            let child := e.path[len]?
+            nodes := nodes.alter h fun
+              | none => some (child, false)
+              | some (c, more) => some (c, more || c != child)
+          seen := seen.insert (kind, q) nodes
+  -- A query whose visited nodes are all fixed has no row: the first project entry under a root the toolchain fills
+  -- changes nothing.
+  let rows := seen.toArray.filterMap fun ((kind, q), nodes) =>
+    if nodes.isEmpty then none else
+    let ns := nodes.toArray.map fun (h, (c, more)) =>
+      match c, more with
+      | none, _ => (h, (0 : UInt8), (0 : UInt64))
+      | some _, true => (h, 2, 0)
+      | some k, false => (h, 1, k)
+    some (kind, q, ns.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2))))
+  return rows.qsort fun (k₁, q₁, _) (k₂, q₂, _) => k₁ < k₂ || (k₁ == k₂ && treeQueryLt q₁ q₂)
+
+/-- The nodes the reader's queries of trie `trie` visit whose shape the toolchain's own entries `entries` fix: nodes
+with two child keys or more, or with a child and an entry that ends there, among the toolchain's entries alone. The
+toolchain is the same for as long as a module can be kept, and an import can only add children and entries to such a
+node, so it stays a `.node` with children, and a retrieval does the same work there whatever an import adds or removes
+(a child it then visits is a node of its own, which counts unless fixed too). Named as `treeVisitedNodes` names them;
+sorted. -/
+def treeCoreFixed (idx : TreeQueryIndex) (trie : UInt64) (entries : Array TreeEntry) : Array UInt64 := Id.run do
+  -- per visited node: up to two distinct child keys seen, and whether an entry ends there
+  let mut nodes : Std.HashMap UInt64 (Array UInt64 × Bool) := {}
+  for e in entries do
+    if e.tree != trie || e.bucket == treeNoBucket || e.bucket == treeStar then continue
+    for (kind, qs) in idx.queriesFor e do
+      for q in qs do
+        let n := treeVisited (kind == 1) e.path q
+        let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
+        for len in [1:n + 1] do
+          h := treePrefixMix h e.path[len - 1]!
+          let (cs, ends) := nodes.getD h (#[], false)
+          nodes := nodes.insert h <| match e.path[len]? with
+            | none => (cs, true)
+            | some k => (if cs.contains k || cs.size ≥ 2 then cs else cs.push k, ends)
+  return (nodes.toArray.filterMap fun (h, (cs, ends)) =>
+    if cs.size ≥ 2 || (cs.size ≥ 1 && ends) then some h else none).qsort (· < ·)
+
+/-- What a reader records of trie `trie` of the indexed extension `ext`, of kind `kind`, which it read by key
+(`readTrees`), and Lake computes again: over the closure's modules in import order (`modules`, each with its usage
+digests), each module with a selected entry of that trie and the digest of its selected entries
+(`readClosureDigest`), followed, for tree kinds, by the nodes its queries of the trie visit outside `fixed`
+(`treeVisitedNodes`). A module with entries of `ext` (`extMods`) but no keys for them (`extTrees`: an extension
+registered twice, or a writer that did not key it) is selected whole, with its `extMods` digest. -/
+def treeSelectionDigest (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (trie : UInt64)
+    (modules : Array (Name × ImportReadDigests)) (fixed : Array UInt64) : Digest :=
+  let sel := readClosureDigest <| modules.filterMap fun (m, d) =>
+    match d.extTrees.find? (·.ext == ext) with
+    | some x => (m, ·) <$> treeModuleSelection idx kind trie x.entries
+    | none => d.extMods.find? (·.1 == ext) |>.map fun (_, md) =>
+      (m, if md == unvouchedDigest then md else (({} : Enc).u8 0xff |>.digest md).finish)
+  match kind with
+  | .symbols => sel
+  | .strict | .unify =>
+    if sel == unvouchedDigest then sel else
+    let words (e : Enc) (ws : Array UInt64) : Enc := e.array ws Enc.u64
+    let rows := treeVisitedNodes idx ext trie modules (fixed.foldl (·.insert ·) {})
+    (({} : Enc).digest sel |>.array rows fun e (k, q, ns) =>
+      words (e.u8 k) q |>.array ns fun e (h, c, k) => e.u64 h |>.u8 c |>.u64 k).finish
+
+/-- The usage writer's self-check of the rule (`treeSelectedByQueries`) against what retrieval returned: the modules of
+`modules`, the closure's, that hold an entry of trie `trie` of `ext` named by a hash in `returned`
+(`Lean.noteTreeReturned`), for each such name of which the recorded queries select no closure entry of the trie. A
+returned entry the rule does not select means the record missed a query: the writer then records the extension whole
+and lists the miss (`uncovered`). Sorted, each module once. -/
+def treeUncovered (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (trie : UInt64)
+    (modules : Array (Name × ImportReadDigests)) (returned : Array UInt64) : Array Name := Id.run do
+  if returned.isEmpty then return #[]
+  let want : Std.HashSet UInt64 := returned.foldl (·.insert ·) {}
+  -- per returned name: the modules whose entries of the trie have it, and whether one such entry is selected
+  let mut seen : Std.HashMap UInt64 (Array Name × Bool) := {}
+  for (m, d) in modules do
+    let some x := d.extTrees.find? (·.ext == ext) | continue
+    for e in x.entries do
+      unless treeEntryIn kind trie e do continue
+      for n in e.names do
+        if want.contains n then
+          let sel := treeSelectedByQueries idx kind e
+          seen := seen.alter n fun o =>
+            let (ms, s) := o.getD (#[], false)
+            some (if ms.contains m then ms else ms.push m, s || sel)
+  let ms := seen.fold (init := #[]) fun acc _ (ms, sel) => if sel then acc else acc ++ ms
+  return ms.qsort Name.quickLt |>.eraseReps
+
+/-- `acc` followed by the JSON string of `ws`, each word as 16 lowercase hex digits, most significant first. -/
+def hexWordsJsonInto (acc : String) (ws : Array UInt64) : String :=
+  (ws.foldl (init := acc.push '"') hex16).push '"'
+
+/-- The words of `s`, 16 lowercase hex digits each (`hexWordsJsonInto`), or `none`. -/
+def hexWords? (s : String) : Option (Array UInt64) := do
+  let bs := s.toUTF8
+  guard (bs.size % 16 == 0)
+  let digit (b : UInt8) : Option UInt64 :=
+    if '0'.toUInt8 ≤ b && b ≤ '9'.toUInt8 then some (b - '0'.toUInt8).toUInt64
+    else if 'a'.toUInt8 ≤ b && b ≤ 'f'.toUInt8 then some (b - 'a'.toUInt8 + 10).toUInt64
+    else none
+  let word (start : Nat) : Option UInt64 :=
+    bs.foldlM (start := start) (stop := start + 16) (init := 0) fun v b => (v <<< 4 ||| ·) <$> digit b
+  (Array.range (bs.size / 16)).mapM fun k => word (16 * k)
+
+/-- An entry as the usage data writes it: `[[bucket, tree], path, names, digest]`, the first three as hex words. -/
+def treeEntryJsonInto (acc : String) (e : TreeEntry) : String :=
+  let acc := hexWordsJsonInto (acc.push '[') #[e.bucket, e.tree]
+  let acc := hexWordsJsonInto (acc.push ',') e.path
+  let acc := hexWordsJsonInto (acc.push ',') e.names
+  (digestJsonInto (acc.push ',') e.digest).push ']'
+
+/-- A module's entries of one extension: `[extension, kind, entries]`. -/
+def treeExportJsonInto (acc : String) (x : TreeExport) : String :=
+  let acc := (nameJsonInto (acc.push '[') x.ext).push ','
+  let acc := (acc ++ toString x.kind.toNat).push ','
+  (arrayJsonInto acc x.entries treeEntryJsonInto).push ']'
+
+/-- Reads `treeEntryJsonInto`'s output. -/
+def TreeEntry.ofJson? (j : Json) : Except String TreeEntry := do
+  let #[b, p, n, d] ← j.getArr? | throw s!"expected an index entry, got {j.compress}"
+  let words (v : Json) : Except String (Array UInt64) := do
+    match hexWords? (← v.getStr?) with
+    | some ws => return ws
+    | none => throw s!"expected hex words, got {v.compress}"
+  let #[bucket, tree] ← words b | throw s!"expected a bucket and a trie, got {b.compress}"
+  return { bucket, tree, path := ← words p, names := ← words n, digest := ← fromJson? d }
+
+/-- `treeEntryJsonInto` as a JSON value. -/
+def TreeEntry.toJson (e : TreeEntry) : Json :=
+  let words (ws : Array UInt64) : Json := .str (ws.foldl (init := "") hex16)
+  .arr #[words #[e.bucket, e.tree], words e.path, words e.names, Lean.toJson e.digest]
+
+/-- The queries as the `.usage` records them: a table of the key codes the queries hold (`keys`, sorted, as hex
+words), the names and symbols as hex words, and per trie `[extension, trie, strict, unify, buckets]`, each query and
+bucket as the indices of its codes in `keys`. -/
+def treeQueriesJsonInto (acc : String) (q : TreeQueries) : String :=
+  let codes : Std.HashSet UInt64 := q.trees.foldl (init := {}) fun s t =>
+    let s := t.buckets.foldl (·.insert ·) s
+    (t.strict ++ t.unify).foldl (fun s p => p.foldl (·.insert ·) s) s
+  let keys := codes.toArray.qsort (· < ·)
+  let index : Std.HashMap UInt64 Nat := keys.zipIdx.foldl (fun m (k, i) => m.insert k i) {}
+  let code (acc : String) (c : UInt64) : String := acc ++ toString (index.getD c 0)
+  let path (acc : String) (p : Array UInt64) : String := arrayJsonInto acc p code
+  let acc := hexWordsJsonInto (acc ++ "{\"keys\":") keys
+  let acc := hexWordsJsonInto (acc ++ ",\"names\":") q.names
+  let acc := hexWordsJsonInto (acc ++ ",\"symbols\":") q.symbols
+  (arrayJsonInto (acc ++ ",\"trees\":") q.trees fun acc t =>
+    let acc := (nameJsonInto (acc.push '[') t.ext).push ','
+    let acc := (acc ++ toString t.trie).push ','
+    let acc := (arrayJsonInto acc t.strict path).push ','
+    let acc := (arrayJsonInto acc t.unify path).push ','
+    (arrayJsonInto acc t.buckets code).push ']').push '}'
+
+/-- Reads `treeQueriesJsonInto`'s output. -/
+def TreeQueries.ofJson? (j : Json) : Except String TreeQueries := do
+  let words (field : String) : Except String (Array UInt64) := do
+    match hexWords? (← j.getObjValAs? String field) with
+    | some ws => return ws
+    | none => throw s!"expected hex words in {field}"
+  let keys ← words "keys"
+  let code (v : Json) : Except String UInt64 := do
+    match keys[← v.getNat?]? with
+    | some c => return c
+    | none => throw s!"key index out of range: {v.compress}"
+  let path (v : Json) : Except String (Array UInt64) := do (← v.getArr?).mapM code
+  return {
+    names := ← words "names"
+    symbols := ← words "symbols"
+    trees := ← (← j.getObjValAs? (Array Json) "trees").mapM fun t => do
+      let #[e, k, s, u, b] ← t.getArr? | throw s!"expected a trie's queries, got {t.compress}"
+      return { ext := ← nameOfJson? e, trie := (← k.getNat?).toUInt64, strict := ← (← s.getArr?).mapM path
+               unify := ← (← u.getArr?).mapM path, buckets := ← (← b.getArr?).mapM code } }
+
+/-- A `readTrees` row as the `.usage` records it: `[extension, kind, trie, whole, selection, fixed]`. -/
+def treeReadJsonInto (acc : String) (r : TreeRead) : String :=
+  let acc := (nameJsonInto (acc.push '[') r.ext).push ','
+  let acc := (acc ++ toString r.kind.toNat).push ','
+  let acc := (acc ++ toString r.trie).push ','
+  let acc := (digestJsonInto acc r.whole).push ','
+  let acc := (digestJsonInto acc r.selection).push ','
+  (hexWordsJsonInto acc r.fixed).push ']'
+
+/-- Reads `treeReadJsonInto`'s output. -/
+def TreeRead.ofJson? (j : Json) : Except String TreeRead := do
+  let #[e, k, t, w, s, f] ← j.getArr? | throw s!"expected an index read, got {j.compress}"
+  let some kind := TreeKind.ofNat? (← k.getNat?) | throw s!"unknown index kind {k.compress}"
+  let some fixed := hexWords? (← f.getStr?) | throw s!"expected hex words, got {f.compress}"
+  return { ext := ← nameOfJson? e, kind, trie := (← t.getNat?).toUInt64, whole := ← fromJson? w
+           selection := ← fromJson? s, fixed }
 
 /-- An `uncovered` row as the `.usage` records it: `[rule, module, extension, trie]`. -/
 def treeUncoveredJsonInto (acc : String) (u : TreeUncovered) : String :=
