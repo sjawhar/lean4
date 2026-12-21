@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -25,7 +26,7 @@ type cachePolicyCase struct {
 	probeUnavailable                   atomic.Bool
 }
 
-func startCachePolicyCase(t *testing.T) *cachePolicyCase {
+func startCachePolicyCase(t *testing.T, options ...grpc.ServerOption) *cachePolicyCase {
 	t.Helper()
 	c := &cachePolicyCase{
 		lake: os.Getenv("LAKE_BIN"), lean: os.Getenv("LEAN_BIN"), tools: os.Getenv("RECLIENT_BIN"),
@@ -37,7 +38,7 @@ func startCachePolicyCase(t *testing.T) *cachePolicyCase {
 	}
 	c.launcher = filepath.Join(fixture, "w", "tools", "lean_messages.py")
 	worker := t.TempDir()
-	c.fake = startRecorder(t, "lean")
+	c.fake = startRecorder(t, "lean", options...)
 	c.fake.handler = func(req *repb.ExecuteRequest) (*repb.ExecuteResponse, error) {
 		a := new(repb.Action)
 		if err := c.fake.object(req.ActionDigest, a); err != nil {

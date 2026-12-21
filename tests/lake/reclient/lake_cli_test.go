@@ -1,13 +1,17 @@
 package fixtureloopback
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,11 +24,33 @@ import (
 
 type compileFixture struct {
 	Platform map[string]string `json:"platform"`
+	Usage    bool              `json:"usage"`
 	Actions  map[string]struct {
 		Argv    []string          `json:"argv"`
 		Outputs []string          `json:"output_paths"`
 		Digests map[string]string `json:"digests"`
 	} `json:"actions"`
+}
+
+func copyFixtureTree(source, destination string) error {
+	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(destination, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(dst, 0755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0644)
+	})
 }
 
 // Accept the exact stock action on the loopback server, but return compiler outputs built separately.
@@ -37,7 +63,45 @@ func TestPlainLakeFixture(t *testing.T) {
 	if fixture == "" || lean == "" || lake == "" || tools == "" {
 		t.Fatal("set FIXTURE, LEAN_BIN, LAKE_BIN and RECLIENT_BIN")
 	}
+	lake, err := exec.LookPath(lake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lake, err = filepath.Abs(lake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lake, err = filepath.EvalSymlinks(lake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.Open(lake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	_, err = io.Copy(hash, binary)
+	closeErr := binary.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	receipt, err := json.Marshal(struct {
+		Path   string `json:"path"`
+		SHA256 string `json:"sha256"`
+	}{lake, fmt.Sprintf("%x", hash.Sum(nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("LAKE_FIXTURE_EXECUTABLE %s\n", receipt)
 	prefix := filepath.Dir(filepath.Dir(lean))
+	_, markerErr := os.Stat(filepath.Join(prefix, "lib/lean/Lean/Util/ReadRecord.olean"))
+	if markerErr != nil && !os.IsNotExist(markerErr) {
+		t.Fatal(markerErr)
+	}
+	readsCapable := markerErr == nil
 	version, err := exec.Command(lean, "--githash").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -55,27 +119,43 @@ func TestPlainLakeFixture(t *testing.T) {
 			if len(profile.Actions) != 2 {
 				t.Fatalf("need two fixture compiles, got %d", len(profile.Actions))
 			}
+			if profile.Usage != readsCapable {
+				t.Fatalf("fixture usage=%t does not match the paired compiler's expected usage setting %t", profile.Usage, readsCapable)
+			}
+			sourceDir := "src"
+			if readsCapable {
+				sourceDir = "pkg-src"
+			}
+			remoteSysroot := ""
+			for name, action := range profile.Actions {
+				if len(action.Argv) < 6 || !strings.HasSuffix(action.Argv[4], "/bin/lean") {
+					t.Fatalf("%s fixture lacks the worker's Lean path: %v", name, action.Argv)
+				}
+				sysroot := strings.TrimSuffix(action.Argv[4], "/bin/lean")
+				if remoteSysroot != "" && sysroot != remoteSysroot {
+					t.Fatalf("%s fixture selects a different worker sysroot: %s", name, sysroot)
+				}
+				remoteSysroot = sysroot
+				if slices.Contains(action.Outputs, "reads.json") != readsCapable {
+					t.Fatalf("%s fixture read-record output does not match the paired compiler", name)
+				}
+				if len(action.Digests) != 3 {
+					t.Fatalf("%s fixture must name exactly three digests", name)
+				}
+				for _, key := range []string{"action", "command", "input_root"} {
+					if _, err := digest.NewFromString(action.Digests[key]); err != nil {
+						t.Fatalf("%s fixture has no valid %s digest: %v", name, key, err)
+					}
+				}
+			}
+			metadataOnly := func(path string) bool {
+				return (sourceDir == "pkg-src" && path == "reads.json") ||
+					(profile.Usage && (strings.HasSuffix(path, ".usage") || strings.HasSuffix(path, ".resolved")))
+			}
 			work := t.TempDir()
 			oracle := filepath.Join(work, "oracle")
 			src := filepath.Join(fixture, "w")
-			if err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				relative, err := filepath.Rel(src, path)
-				if err != nil {
-					return err
-				}
-				dst := filepath.Join(oracle, relative)
-				if d.IsDir() {
-					return os.MkdirAll(dst, 0755)
-				}
-				data, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				return os.WriteFile(dst, data, 0644)
-			}); err != nil {
+			if err := copyFixtureTree(src, oracle); err != nil {
 				t.Fatal(err)
 			}
 			fake := startRecorder(t, "lean")
@@ -86,6 +166,9 @@ func TestPlainLakeFixture(t *testing.T) {
 			}
 			sort.Sort(sort.Reverse(sort.StringSlice(names))) // Leaf before Importer.
 			for _, name := range names {
+				if err := os.Remove(filepath.Join(oracle, "reads.json")); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
 				a := profile.Actions[name]
 				for _, path := range a.Outputs {
 					if err := os.MkdirAll(filepath.Join(oracle, filepath.Dir(path)), 0755); err != nil {
@@ -122,6 +205,9 @@ def main (args : List String) : IO Unit := do
 				sum := 0
 				for _, group := range outputs {
 					for _, o := range group {
+						if metadataOnly(o.Path) {
+							continue
+						}
 						sum += fake.CAS.BlobReads(digest.NewFromProtoUnvalidated(o.Digest))
 					}
 				}
@@ -161,8 +247,22 @@ def main (args : List String) : IO Unit := do
 				}
 				for name, f := range profile.Actions {
 					for _, arg := range c.GetArguments() {
-						if arg != "src/"+strings.ReplaceAll(name, ".", "/")+".lean" {
+						modulePath := strings.ReplaceAll(name, ".", "/")
+						if arg != sourceDir+"/"+modulePath+".lean" {
 							continue
+						}
+						usage := "lib/neutral/" + modulePath + ".usage"
+						resolved := "lib/neutral/" + modulePath + ".resolved"
+						usageIndex := slices.Index(c.GetArguments(), "--usage="+usage)
+						if profile.Usage != (usageIndex >= 0) ||
+							profile.Usage != (slices.Contains(c.GetOutputPaths(), usage) && slices.Contains(c.GetOutputPaths(), resolved)) ||
+							(profile.Usage && usageIndex >= slices.Index(c.GetArguments(), arg)) {
+							t.Errorf("%s usage does not match the manifest setting: %v; outputs %v", name, c.GetArguments(), c.GetOutputPaths())
+						}
+						if sourceDir == "pkg-src" && (c.GetArguments()[len(c.GetArguments())-1] != "--reads=reads.json" ||
+							!slices.Contains(c.GetOutputPaths(), "reads.json") ||
+							slices.ContainsFunc(c.GetArguments(), func(arg string) bool { return strings.HasPrefix(arg, "--usekey") })) {
+							t.Errorf("%s did not declare the final reads record without --usekey: %v; outputs %v", name, c.GetArguments(), c.GetOutputPaths())
 						}
 						actual := map[string]string{"action": d.String(), "command": cmdDigest.String(), "input_root": digest.NewFromProtoUnvalidated(a.GetInputRootDigest()).String()}
 						for k, want := range f.Digests {
@@ -176,14 +276,15 @@ def main (args : List String) : IO Unit := do
 				}
 				return nil, fmt.Errorf("unrecognized Lake action: %v", c.GetArguments())
 			}
-			config := "name = \"neutral\"\nsrcDir = \"src\"\n"
+			config := "name = \"neutral\"\nsrcDir = " + strconv.Quote(sourceDir) + "\n"
 			if manifest == "legacy-actions.json" {
 				config += "\n[[lean_lib]]\nname = \"Neutral\"\n"
 			} else {
 				config += "\n[[lean_lib]]\nname = \"Leaf\"\n\n[[lean_lib]]\nname = \"Importer\"\n"
 			}
-			env := append(os.Environ(), "LEAN_SYSROOT="+prefix, "LAKE_USAGE_CUTOFF=0", "LAKE_REMOTE_EXEC_LAZY=1",
-				"LAKE_REMOTE_EXEC=grpc://"+fake.address, "LAKE_REMOTE_EXEC_SYSROOT=/theorem/lean4-release-507b0038b9",
+			env := append(os.Environ(), "LEAN_SYSROOT="+prefix, "LAKE_USAGE_CUTOFF="+strconv.FormatBool(profile.Usage),
+				"LAKE_USAGE_CUTOFF_KEEP=false", "LAKE_REMOTE_EXEC_LAZY=1",
+				"LAKE_REMOTE_EXEC=grpc://"+fake.address, "LAKE_REMOTE_EXEC_SYSROOT="+remoteSysroot,
 				"LAKE_REMOTE_EXEC_FALLBACK=fail", "LAKE_REMOTE_EXEC_TOOLCHAIN="+profile.Platform["toolchain"],
 				"LAKE_REMOTE_EXEC_RECLIENT_DIR="+tools, "LAKE_REMOTE_EXEC_LAUNCHER="+filepath.Join(src, "tools", "lean_messages.py"),
 				"GOMAXPROCS=4", "LEAN_NUM_THREADS=4", "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+filepath.Join(work, "logs"),
@@ -207,11 +308,11 @@ def main (args : List String) : IO Unit := do
 				trees[i] = tree
 				for _, name := range names {
 					p := strings.ReplaceAll(name, ".", "/") + ".lean"
-					file := filepath.Join(tree, "src", p)
+					file := filepath.Join(tree, sourceDir, p)
 					if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 						t.Fatal(err)
 					}
-					data, err := os.ReadFile(filepath.Join(src, "src", p))
+					data, err := os.ReadFile(filepath.Join(src, sourceDir, p))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -247,7 +348,7 @@ def main (args : List String) : IO Unit := do
 				t.Fatalf("build sent %d blob reads before a local reader", reads())
 			}
 			leanPlain := func(tree string) error {
-				cmd := exec.CommandContext(t.Context(), lean, filepath.Join("src", importer))
+				cmd := exec.CommandContext(t.Context(), lean, filepath.Join(sourceDir, importer))
 				cmd.Dir = tree
 				cmd.Env = append(os.Environ(), "LEAN_PATH="+filepath.Join(tree, ".lake", "build", "lib", "lean"))
 				out, err := cmd.CombinedOutput()
@@ -263,7 +364,7 @@ def main (args : List String) : IO Unit := do
 			for _, tree := range trees[8:] {
 				group.Go(func() {
 					<-cold
-					if err := run(tree, "fetch-imports", filepath.Join("src", importer)); err != nil {
+					if err := run(tree, "fetch-imports", filepath.Join(sourceDir, importer)); err != nil {
 						t.Error(err)
 						return
 					}
@@ -275,6 +376,9 @@ def main (args : List String) : IO Unit := do
 			close(cold)
 			group.Wait()
 			for _, out := range outputs[names[0]] {
+				if metadataOnly(out.Path) {
+					continue
+				}
 				d := digest.NewFromProtoUnvalidated(out.Digest)
 				if n := fake.CAS.BlobReads(d); n > 1 {
 					t.Errorf("concurrent cold readers fetched %q %d times", out.Path, n)
@@ -290,7 +394,7 @@ def main (args : List String) : IO Unit := do
 			}
 			for _, tree := range trees[:8] {
 				group.Go(func() {
-					if err := run(tree, "fetch-imports", filepath.Join("src", importer)); err != nil {
+					if err := run(tree, "fetch-imports", filepath.Join(sourceDir, importer)); err != nil {
 						t.Error(err)
 						return
 					}
@@ -308,9 +412,9 @@ def main (args : List String) : IO Unit := do
 				t.Errorf("concurrent cold checkouts lack a shared inode: %v", err)
 			}
 			for i, args := range [][]string{
-				{"env", "lean", filepath.Join("src", importer)},
-				{"lean", filepath.Join("src", importer)},
-				{"setup-file", filepath.Join("src", importer)},
+				{"env", "lean", filepath.Join(sourceDir, importer)},
+				{"lean", filepath.Join(sourceDir, importer)},
+				{"setup-file", filepath.Join(sourceDir, importer)},
 			} {
 				file := missingFile(trees[i])
 				if err := os.Remove(file); err != nil {
@@ -379,7 +483,7 @@ def main (args : List String) : IO Unit := do
 			if err := os.Remove(private); err != nil {
 				t.Fatal(err)
 			}
-			if err := run(trees[0], "fetch-imports", filepath.Join("src", importer)); err != nil {
+			if err := run(trees[0], "fetch-imports", filepath.Join(sourceDir, importer)); err != nil {
 				t.Fatal(err)
 			}
 			if verified, err := os.ReadFile(private); err != nil || digest.NewFromBlob(verified) != digest.NewFromBlob(bytes) {

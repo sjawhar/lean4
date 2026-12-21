@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,8 @@ func TestStockFixture(t *testing.T) {
 	}
 	var fixture struct {
 		Actions map[string]struct {
+			Argv    []string          `json:"argv"`
+			Outputs []string          `json:"output_paths"`
 			Digests map[string]string `json:"digests"`
 			Inputs  map[string]string `json:"input_digests"`
 		} `json:"actions"`
@@ -38,14 +41,28 @@ func TestStockFixture(t *testing.T) {
 	fake := startRecorder(t, "lean")
 	tmp := t.TempDir()
 	t.Logf("logs: %s", tmp)
-	leaf := filepath.Join(tmp, "Leaf.olean")
-	compile := exec.Command(lean, "src/Leaf.lean", "-o", leaf, "--setup", "setup/Leaf.json")
-	compile.Dir = filepath.Join(fixtureDir, "w")
-	compile.Env = append(os.Environ(), "LEAN_PATH=")
+	oracle := filepath.Join(tmp, "oracle")
+	if err := copyFixtureTree(filepath.Join(fixtureDir, "w"), oracle); err != nil {
+		t.Fatal(err)
+	}
+	entry := fixture.Actions["Leaf"]
+	if len(entry.Argv) < 6 || !strings.HasSuffix(entry.Argv[4], "/bin/lean") {
+		t.Fatalf("invalid Leaf command: %v", entry.Argv)
+	}
+	for _, output := range entry.Outputs {
+		if err := os.MkdirAll(filepath.Join(oracle, filepath.Dir(output)), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	argv := append([]string(nil), entry.Argv[1:]...)
+	argv[3] = lean
+	compile := exec.CommandContext(t.Context(), entry.Argv[0], argv...)
+	compile.Dir = oracle
+	compile.Env = append(os.Environ(), "LEAN_PATH=lib/neutral")
 	if out, err := compile.CombinedOutput(); err != nil {
 		t.Fatalf("compile fixture Leaf bytes: %s: %s", err, out)
 	}
-	bytes, err := os.ReadFile(leaf)
+	bytes, err := os.ReadFile(filepath.Join(oracle, "lib/neutral/Leaf.olean"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,12 +132,33 @@ func TestStockFixture(t *testing.T) {
 		}
 		return &repb.ExecuteResponse{Result: &repb.ActionResult{OutputFiles: outputs}}, nil
 	}
-	cmd := exec.CommandContext(t.Context(), driver, "grpc://"+fake.address, tools, fixtureDir, tmp, mutant.String())
+	const pinKey = "RECLIENT_REPROXY_SHA256="
+	for _, tc := range []struct{ name, pin, diagnostic string }{
+		{"missing", "", "set RECLIENT_REPROXY_SHA256"},
+		{"invalid", "untrusted", "must contain 64 lowercase hexadecimal digits"},
+		{"mismatch", strings.Repeat("0", 64), "unexpected running reproxy"},
+	} {
+		t.Run("proxy-pin-"+tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), driver, "grpc://"+fake.address, tools, fixtureDir, t.TempDir(), mutant.String(), other.String())
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, pinKey) })
+			if tc.pin != "" {
+				cmd.Env = append(cmd.Env, pinKey+tc.pin)
+			}
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.diagnostic) || fake.executeCount.Load() != 0 {
+				t.Fatalf("proxy pin guard did not reject before an action: %v\n%s", err, out)
+			}
+		})
+	}
+	cmd := exec.CommandContext(t.Context(), driver, "grpc://"+fake.address, tools, fixtureDir, tmp, mutant.String(), other.String())
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=4")
 	out, err := cmd.CombinedOutput()
 	t.Logf("%s", out)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "planted input alias refused before launching rewrapper: src/Leaf.lean") {
+		t.Fatal("missing the staging alias collision verdict")
 	}
 	if !checkedLarge.Load() {
 		t.Fatal("the large action did not reach Execute")

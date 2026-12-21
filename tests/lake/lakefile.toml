@@ -62,3 +62,10 @@ name = "checkReclientLog"
 root = "CheckReclientLog"
 srcDir = "../../tests/lake/reclient"
 needs = ["Lake"]
+
+[[lean_exe]]
+name = "cacheSiblingChecks"
+root = "CacheSiblingChecks"
+srcDir = "../../tests/lake/reclient"
+needs = ["Lake"]
+supportInterpreter = true

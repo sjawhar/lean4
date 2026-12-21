@@ -117,3 +117,77 @@ func TestServicePartialCacheInsertion(t *testing.T) {
 		}
 	})
 }
+
+func TestCacheRestoreTreatsVanishedEntryAsMiss(t *testing.T) {
+	preload := filepath.Join(t.TempDir(), "disappearing-cache-entry.so")
+	cc := exec.CommandContext(t.Context(), "cc", "-shared", "-fPIC", "-o", preload, "../tests/cacheInsertPartial/NoHardLink.c")
+	if out, err := cc.CombinedOutput(); err != nil {
+		t.Fatalf("build the restore race control: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		name             string
+		service, corrupt bool
+	}{
+		{"service-module", true, false},
+		{"ordinary-artifact", false, false},
+		{"service-other-error", true, true},
+		{"artifact-other-error", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			var newTree func() string
+			target, rel := "+P", filepath.Join(integrityBuildDir, integrityOlean.file)
+			if tc.service {
+				newTree = func() string { return integrityTree(t) }
+			} else {
+				target, rel = "out", filepath.Join(integrityBuildDir, "out.txt")
+				newTree = func() string {
+					root := t.TempDir()
+					integrityOK(t, os.WriteFile(filepath.Join(root, "lakefile.lean"),
+						integrityRead(t, "../tests/cacheInsertPartial/lakefile.lean"), 0644))
+					integrityOK(t, os.WriteFile(filepath.Join(root, "input.txt"), []byte("cache restore race\n"), 0644))
+					return root
+				}
+			}
+			seed := newTree()
+			if out, err := c.run(t, seed, tc.service, nil, "build", target); err != nil {
+				t.Fatalf("seed the cache: %v\n%s", err, out)
+			}
+			seedFile := filepath.Join(seed, rel)
+			want := integrityRead(t, seedFile)
+			entry := filepath.Join(c.cache, "artifacts", strings.TrimSpace(string(integrityRead(t, seedFile+".hash"))))
+			if tc.service {
+				entry += ".olean"
+			} else {
+				entry += ".art"
+			}
+			integrityEqual(t, entry, want)
+			reader := newTree()
+			dest := filepath.Join(reader, rel)
+			integrityAbsent(t, dest)
+			log := filepath.Join(t.TempDir(), "restore-link.log")
+			args := []string{"LD_PRELOAD=" + preload, "LAKE_TEST_RESTORE_SOURCE=" + entry,
+				"LAKE_TEST_RESTORE_DEST=" + dest, "LAKE_TEST_LINK_LOG=" + log, "LAKE_REMOTE_EXEC_SKIP_CACHE=1"}
+			if tc.corrupt {
+				args = append(args, "LAKE_TEST_RESTORE_AS_DIR=1")
+			}
+			out, err := c.run(t, reader, tc.service, args, "build", "-v", target)
+			integrityEqual(t, log, []byte(entry+"\n"))
+			if tc.corrupt {
+				if err == nil || !strings.Contains(out, "illegal operation on a directory") {
+					t.Fatalf("expected the directory read error to fail the build: %v\n%s", err, out)
+				}
+				integrityAbsent(t, dest)
+				return
+			}
+			if err != nil {
+				t.Fatalf("a cache entry that vanished during the restore failed the build: %v\n%s", err, out)
+			}
+			if tc.service && c.compiles.Load() != 2 {
+				t.Fatalf("the missing local entry did not return to the service: compiles=%d\n%s", c.compiles.Load(), out)
+			}
+			integrityEqual(t, dest, want)
+			integrityEqual(t, entry, want)
+		})
+	}
+}

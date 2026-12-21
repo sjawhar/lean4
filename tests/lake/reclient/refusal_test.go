@@ -118,7 +118,7 @@ func TestLakeRefusesService(t *testing.T) {
 					code = "UNAVAILABLE"
 				}
 				if rows["Leaf"].Code != code {
-					t.Errorf("%s wrote code %q, want %q", which, rows["Leaf"].Code, code)
+					t.Errorf("%s wrote code %q, want %q\n%s", which, rows["Leaf"].Code, code, out)
 				}
 			}
 		})

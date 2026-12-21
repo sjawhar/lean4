@@ -176,6 +176,13 @@ func TestLakeStartsAndStopsOneReproxyPerBuild(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	integrityOK(t, os.WriteFile(blocked, []byte("leave unchanged"), 0600))
+	goma, err := os.MkdirTemp("/tmp", "lake-goma-")
+	integrityOK(t, err)
+	t.Cleanup(func() { integrityOK(t, os.RemoveAll(goma)) })
+	gomaDirs := []string{goma, blocked}
+	actionKeys := make(map[string]string)
 	for build := 1; build <= 2; build++ {
 		c := startCachePolicyCase(t)
 		var proxySocket atomic.Pointer[string]
@@ -201,6 +208,14 @@ func TestLakeStartsAndStopsOneReproxyPerBuild(t *testing.T) {
 			if socket == "" {
 				return nil, status.Error(codes.FailedPrecondition, "could not find the running reproxy socket")
 			}
+			dir := filepath.Dir(socket)
+			if root, err := os.Stat(dir); err != nil || root.Mode().Perm() != 0700 {
+				return nil, status.Errorf(codes.FailedPrecondition, "proxy root %s is not a private directory", dir)
+			}
+			scanner := filepath.Join(dir, "ds_"+filepath.Base(socket))
+			if info, err := os.Stat(scanner); err != nil || info.Mode()&os.ModeSocket == 0 {
+				return nil, status.Errorf(codes.FailedPrecondition, "no live scanner socket at %s: %v", scanner, err)
+			}
 			proxySocket.CompareAndSwap(nil, &socket)
 			if *proxySocket.Load() != socket {
 				return nil, status.Error(codes.FailedPrecondition, "reproxy socket changed during the build")
@@ -211,11 +226,20 @@ func TestLakeStartsAndStopsOneReproxyPerBuild(t *testing.T) {
 			"P/A.lean": "def a : Nat := 1\n",
 			"P.lean":   "import P.A\ndef p : Nat := a\n",
 		})
-		out, err := runSessionBuild(t, c, root, logs, "fail", []string{"TMPDIR=" + tmp}, "+P")
+		t.Logf("scanner: build %d with inherited GOMA_TMP_DIR %s", build, gomaDirs[build-1])
+		out, err := runSessionBuild(t, c, root, logs, "fail", []string{"TMPDIR=" + tmp, "GOMA_TMP_DIR=" + gomaDirs[build-1]}, "+P")
 		requireSessionExit(t, out, err, 0, 0)
 		for _, target := range []string{sessionProbe, "P.A", "P"} {
-			if got := len(traffic.requests(target)); got != 1 {
+			requests := traffic.requests(target)
+			if got := len(requests); got != 1 {
 				t.Fatalf("build %d: service saw %d requests for %s, want one\n%s", build, got, target, out)
+			}
+			if target != sessionProbe {
+				if build == 1 {
+					actionKeys[target] = requests[0].digest
+				} else if requests[0].digest != actionKeys[target] {
+					t.Fatalf("inherited scanner directory changed Action for %s: %s vs %s", target, requests[0].digest, actionKeys[target])
+				}
 			}
 		}
 		requireSessionOutput(t, root, "P", true)
@@ -231,6 +255,7 @@ func TestLakeStartsAndStopsOneReproxyPerBuild(t *testing.T) {
 			t.Fatalf("after build %d, Lake left reproxy state: %v (%v)\n%s", build, entries, err, out)
 		}
 	}
+	integrityEqual(t, blocked, []byte("leave unchanged"))
 }
 
 func TestLakeRecoversFromInterruptedExecuteRPCs(t *testing.T) {

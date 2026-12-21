@@ -13,16 +13,19 @@ func TestPromotionRetraceUsesNewServiceInputs(t *testing.T) {
 	root := writeCacheTestTree(t, "retrace", map[string]string{
 		"P/A.lean": `import Lean
 elab "seedValue" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "RETRACE_LOCAL").isSome then 1 else 2)
+  let enabled := (← Lean.getOptions).getBool (Lean.Name.mkStr (Lean.Name.mkSimple "pp") "universes")
+  return Lean.mkNatLit (if enabled then 1 else 2)
 def a : Nat := seedValue
 `,
 		"P/B.lean": "import P.A\ndef b := a\n",
 		"P/C.lean": "import P.A\ndef c := a + 1\n",
 		"P/D.lean": "import P.B\nimport P.C\ndef d := b + c\n",
 	})
-	if out, err := c.run(t, root, false, []string{"RETRACE_LOCAL=1"}, "build", "P.D"); err != nil {
-		t.Fatalf("local control: %v\n%s", err, out)
-	}
+	withR25PromotionSeedOption(t, root, func() {
+		if out, err := c.run(t, root, false, nil, "build", "P.D"); err != nil {
+			t.Fatalf("local control: %v\n%s", err, out)
+		}
+	})
 	original, err := os.ReadFile(filepath.Join(root, ".lake", "build", "lib", "lean", "P", "A.olean"))
 	if err != nil {
 		t.Fatal(err)
