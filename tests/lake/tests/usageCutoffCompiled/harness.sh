@@ -1859,7 +1859,7 @@ td_files() {
       '    let hq := match env.getModuleIdxFor? `T.hQ with' \
       '      | some j => toString env.header.moduleNames[j.toNat]!' \
       '      | none => "none"' \
-      '    IO.println s!"{m} holds={holds} equal={importedTableDigest env i digestOf == fresh} fresh={fresh.hex} hq={hq}"' \
+      '    IO.println s!"{m} holds={holds} equal={importedTableDigest env i digestOf == fresh} fresh={(tablesDigest fresh).hex} hq={hq}"' \
       > TableIn$m.lean
   done
 }
