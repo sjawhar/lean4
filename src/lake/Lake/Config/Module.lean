@@ -141,8 +141,9 @@ their fingerprints. Every compile writes it, a known empty one included.
   self.leanLibPath "reads.json"
 
 /--
-The read record that the module's last compile on the build service wrote there (`lean --reads`, the action's output
-`reads.json`), as the service returned it: Lake reads it into the module's own record (`ModuleReads.ofServiceRecord`).
+The read record that the module's compile on the build service wrote there (`lean --reads`, the action's output
+`reads.json`), as the service returned it: Lake reads it into the module's own record (`ModuleReads.ofServiceRecord`)
+and removes it.
 -/
 @[inline] public def serviceReadsFile (self : Module) : FilePath :=
   self.leanLibPath "service-reads.json"

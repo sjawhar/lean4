@@ -136,18 +136,15 @@ serviced() {
     --expect 'Nat0.Tac:dynlib:kind=shared,result=executed|cached'
 }
 # service_files TREE TARGET: each output of TARGET's action, as the fake stored it, has the same bytes in the tree TREE
-# (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`, the compile's read record `reads.json`
-# as the module's `<Module>.service-reads.json`), and there is one at least
+# (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`), and there is one at least. The
+# compile's read record, the output `reads.json`, is not kept: Lake reads it into the module's own record
 service_files() {
   "$PYTHON" -c "$FAKE_PY"'
 log, tree, t = sys.argv[1:4]
-outs = (result(log, t) or {}).get("outputs") or []
+outs = [o for o in (result(log, t) or {}).get("outputs") or [] if o["rel"] != "reads.json"]
 def same(o):
-    if o["rel"] == "reads.json":
-        local = os.path.join(tree, ".lake", "build", "lib", "lean", *t.split(".")) + ".service-reads.json"
-    else:
-        top, _, rest = o["rel"].split("/", 2)
-        local = os.path.join(tree, ".lake", "build", "lib/lean" if top == "lib" else "ir", rest)
+    top, _, rest = o["rel"].split("/", 2)
+    local = os.path.join(tree, ".lake", "build", "lib/lean" if top == "lib" else "ir", rest)
     blob = os.path.join(os.environ["FAKE_CAS"], o["digest"].split("/")[0])
     return os.path.exists(local) and open(local, "rb").read() == open(blob, "rb").read()
 other = [o["rel"] for o in outs if not same(o)]

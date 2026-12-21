@@ -1877,15 +1877,18 @@ def Module.remoteOutputFiles (mod : Module) : List (String × String × FilePath
 
 /--
 The read record of the module's compile on the build service (`Module.serviceReadsFile`, as the service returned it), in
-Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`).
+Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`). The service's file
+goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
 -/
 def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
   let cwd ← IO.currentDir
   let names : Std.HashMap String FilePath :=
     handed.names.foldl (init := {}) fun m (n, p) => m.insert n (FilePath.mk (normalizePath (cwd / p)))
   let imports : Std.HashSet String := handed.imports.foldl (init := {}) (·.insert ·)
-  ModuleReads.ofServiceRecord mod.serviceReadsFile names imports (← usageCutoffEnabled)
+  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile names imports (← usageCutoffEnabled)
     (normalizePath (cwd / mod.pkg.dir))
+  removeFileIfExists mod.serviceReadsFile
+  return reads
 
 /-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not
 known covers nothing another build computes (`ModuleReads.trace?`). -/
