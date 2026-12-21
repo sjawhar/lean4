@@ -136,14 +136,18 @@ serviced() {
     --expect 'Nat0.Tac:dynlib:kind=shared,result=executed|cached'
 }
 # service_files TREE TARGET: each output of TARGET's action, as the fake stored it, has the same bytes in the tree TREE
-# (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`), and there is one at least
+# (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`, the compile's read record `reads.json`
+# as the module's `<Module>.service-reads.json`), and there is one at least
 service_files() {
   "$PYTHON" -c "$FAKE_PY"'
 log, tree, t = sys.argv[1:4]
 outs = (result(log, t) or {}).get("outputs") or []
 def same(o):
-    top, _, rest = o["rel"].split("/", 2)
-    local = os.path.join(tree, ".lake", "build", "lib/lean" if top == "lib" else "ir", rest)
+    if o["rel"] == "reads.json":
+        local = os.path.join(tree, ".lake", "build", "lib", "lean", *t.split(".")) + ".service-reads.json"
+    else:
+        top, _, rest = o["rel"].split("/", 2)
+        local = os.path.join(tree, ".lake", "build", "lib/lean" if top == "lib" else "ir", rest)
     blob = os.path.join(os.environ["FAKE_CAS"], o["digest"].split("/")[0])
     return os.path.exists(local) and open(local, "rb").read() == open(blob, "rb").read()
 other = [o["rel"] for o in outs if not same(o)]
@@ -603,8 +607,8 @@ row_D19() (
 # key with an empty record after its own (`Module.fetchRemote`): it restores Rx.A and Rx.B, with their records, and
 # sends no request (an exact replay of the same service actions). After a change of Rx.A, Rx.B's import, nothing
 # restores Rx.B (no entry has its new inputs): its request goes to the service. A fresh tree outside service mode on
-# the same cache never computes the key of a service compile (the service's timeout is in it): it compiles both
-# modules, and their records are known
+# the same cache computes the same keys, since the service's compiles have known records and the default timeout: it
+# restores both modules with no compile and no request, and their records are known
 row_D20() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D20-first; logs D20-first
@@ -622,8 +626,9 @@ row_D20() (
   enter D20-local; export LAKE_CACHE_DIR="$DW/D20-first.cache"; logs D20-local
   (
     unset LAKE_REMOTE_EXEC
-    test_out "Built Rx.A" -v build Rx.B
-    match_text "Built Rx.B" produced.out
+    lake_out -v build Rx.B
+    no_match_text "Built Rx.A" produced.out
+    no_match_text "Built Rx.B" produced.out
   )
   test_cmd_eq 0 count_method run
   test_cmd grep -q '"known":true' .lake/build/lib/lean/Rx/A.reads.json
