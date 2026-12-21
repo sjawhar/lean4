@@ -70,16 +70,17 @@ def whileHeader (act : IO α) : IO α := do
   try act finally endHeader
 
 /--
-Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …,
-"reads": [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the build service, the
+Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "reads":
+[[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the build service, the
 action's input root) and the toolchain directory and library directory this `lean` runs from (`getBuildDir`,
-`getLibDir`).
+`getLibDir`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the real path
+of `lean`'s directory) are not among them.
 -/
 def write (file : System.FilePath) : IO Unit := do
+  let reads ← take
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
   let cwd ← IO.currentDir
-  let reads ← take
   IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version), ("cwd", toJson cwd.toString),
     ("sysroot", toJson sysroot.toString), ("libDir", toJson libDir.toString), ("reads", toJson reads)]
 
