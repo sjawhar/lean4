@@ -83,6 +83,12 @@ def specCacheEntries (env : Environment) (i? : Option ModuleIdx) : Array (Expr Ã
   | some i => (specCacheExt.getModuleEntriesRaw env i).map fun e => (e.key, e.declName)
   | none => (specCacheExt.getEntries env).toArray.reverse.map fun e => (e.key, e.declName)
 
+/-- The specialization-cache entries the current module exports at the exported level, which an importer that loads a
+`module` file's `.olean` alone reads as `specCacheEntries env (some i)`. Private and exported as `specCacheEntries`. -/
+@[export lean_spec_cache_exported_entries]
+def specCacheExportedEntries (env : Environment) : Array (Expr Ã— Name) :=
+  (specCacheExt.exportedEntriesForOutput env).exported.map fun e => (e.key, e.declName)
+
 structure Context where
   /--
   Set of free variables in scope. The "collector" uses this information when collecting

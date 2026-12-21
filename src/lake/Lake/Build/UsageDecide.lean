@@ -92,12 +92,16 @@ public inductive ModuleKind where
 /-- A module of the decided module's import closure, as the build's setup gives it. -/
 public structure ClosureModule where
   name : Name
-  /-- A module-system file: its bytes are the caller's `modsys` check, and it has no usage key. -/
+  /-- A module-system file: the parts of it that the key pins are the caller's `modsys` check (`UsekeySidecar.pins`), and
+  its other records are its key's views (`ClosureModule.level`, `Facts.view`, `Facts.viewE`). -/
   isModuleFile : Bool
   /-- A module the build compiles (Lake: `findModule?`). -/
   workspace : Bool
   /-- For a workspace module, its header's imports, in header order (`sealBreach?` walks them); none for another. -/
   imports : Array Edge := #[]
+  /-- The level at which the decided module loads it (`ImportView.of` its artifacts): a non-module file's, a module-system
+  file's exported level, or its private part too (`import all`, or a non-module importer). -/
+  level : ImportView := .plain
   deriving Inhabited, Repr
 
 /-- A refusal of one of the caller's own checks, with its site and reason. -/
@@ -114,6 +118,8 @@ public structure Facts (m : Type → Type) where
   /-- The modules of the import closure, sorted by `Name.quickLt`, each once, each workspace module with its header's
   imports (`ClosureModule.imports`). -/
   closure : Array ClosureModule
+  /-- Whether the decided module is a module-system file (`flatClosure`). -/
+  isModule : Bool := false
   /-- The caller's check that the last compile's records are this module's, under this build's inputs, and bind the
   outputs a keep would take. -/
   binding : m (Except Refusal Unit)
@@ -124,11 +130,17 @@ public structure Facts (m : Type → Type) where
   closureChangedFast : m Bool
   /-- The fold of the direct imports' closures as the last compile imported them (Lake: the `.usekey`'s `closure`). -/
   recordedClosure : m ModuleUsage.Digest
+  /-- Whether the last compile's closure was checked row by row (`flatClosure`; Lake: the `.usekey`'s `flat`). -/
+  recordedFlat : m Bool
   /-- The last compile's `.usage`, the one the binding names, or the caller's refusal. -/
   usage : m (Except Refusal UsageSidecar)
   /-- The current record of a module of the closure, bound to its current outputs (Lake: `importUsage?`), or `none`
   if there is none that binds. -/
   view : Name → m (Option UsageImport)
+  /-- The current exported view of a module-system file of the closure, bound to its current `.olean` (Lake:
+  `importUsageE?`), or `none`: what a compile that loaded it with `import all` read in its public scope
+  (`UsageSidecar.usedE` and the other reads of that view). -/
+  viewE : Name → m (Option UsageImport)
   /-- What a name that a record mentions is (`ModuleKind`). -/
   kind : Name → m ModuleKind
   /-- The `moduleDigest` of a workspace `extra` module as the last compile's records bind it (Lake: the `.usekey`'s
@@ -144,9 +156,10 @@ public structure Facts (m : Type → Type) where
   /-- The `.resolved` table whose bytes have the `.usage`'s `resolvedDigest`, or `none`. -/
   resolved : m (Option ModuleUsage.ResolvedTable)
   /-- The kernel constants, as `Name.hash`, of each module-system file of `mods` (modules of the closure), in the order
-  of `mods`: those of the private part of its `.olean`, or `none` for one whose constants cannot be read (Lake: it has
-  no private part, a part cannot be read or no longer has the bytes the decision hashed, or Lake's Lean is not the
-  toolchain's, whose data layout the read assumes; `Lake.modsysKernels`). -/
+  of `mods`: those of the parts of its `.olean` that the decided module loads (its `.olean` alone at the exported level,
+  every part at the private level), or `none` for one whose constants cannot be read (Lake: a part cannot be read or no
+  longer has the bytes the decision hashed, or Lake's Lean is not the toolchain's, whose data layout the read assumes;
+  `Lake.modsysKernels`). -/
   modsysKernel : Array Name → m (Array (Option (Array UInt64)))
   /-- Each toolchain module that a fresh compile of the module imports, with its kernel constants as `Name.hash` and the
   modules its `.olean` imports: the modules its direct imports and the workspace modules of its closure name outside
@@ -259,12 +272,9 @@ public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run d
     if let some (some (s, known)) := memo.find? x then return some (x, s, known)
   return none
 
-/-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
-public def usageEligible (module : Name) (isModule shouldPrecompile : Bool) : Except Refusal Unit :=
-  if isModule then
-    .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "module-system file"},
-      "it is a module-system file, which the usage cutoff does not keep")
-  else if shouldPrecompile then
+/-- Whether a module may be kept by the usage cutoff at all: not precompiled. -/
+public def usageEligible (module : Name) (shouldPrecompile : Bool) : Except Refusal Unit :=
+  if shouldPrecompile then
     .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "precompiled"},
       "it is precompiled, which the usage cutoff does not keep")
   else .ok ()
@@ -289,16 +299,34 @@ public def sealedReadsReason? (imp? : Option UsageImport) : Option String :=
     else if !imp.sealedReadsComplete then some s!"has a usage record that may miss a read, {unshown}"
     else none
 
-/-- Whether every workspace module of the closure carried digests when Lean compiled the module
-(`UsageSidecar.digested`, sorted as `closure` is by `Name.quickLt`). -/
-public def coversClosure (usage : UsageSidecar) (closure : Array ClosureModule) : Bool := Id.run do
+/-- Whether the closure is checked row by row (the `.usage`'s `closureFlat`) instead of composed from the direct
+imports' recorded closures (`currentClosure`, `edgesCurrent`): for a module-system file, when its closure holds one;
+for another module, when a direct import is one (Lake's `flatClosure`). -/
+public def flatClosure (f : Facts m) : Bool :=
+  if f.isModule then f.closure.any (·.isModuleFile)
+  else
+    let files : NameSet := f.closure.foldl (fun s c => if c.isModuleFile then s.insert c.name else s) {}
+    f.directImports.any fun e => files.contains e.module
+
+/-- The modules of the closure the compile loaded with data, from the `.usage`'s `closureFlat` rows, for a closure
+checked row by row (`flat`) with rows; `none` otherwise (every module counts). One loaded for its IR only is pinned
+whole (`UsageSidecar.pins`), and one without a row was not loaded. -/
+public def loadedWithData? (usage : UsageSidecar) (flat : Bool) : Option NameSet :=
+  if flat then usage.loadedWithData? else none
+
+/-- The first module of the closure that the compile loaded with data (`loadedWithData?`) but that carried no digests
+when Lean compiled the module (`UsageSidecar.digested`, sorted as `closure` is by `Name.quickLt`), or `none`. -/
+public def uncoveredModule? (usage : UsageSidecar) (closure : Array ClosureModule) (flat : Bool) : Option Name := Id.run do
   let ds := usage.digested
+  let loaded? := loadedWithData? usage flat
   let mut i := 0
   for cm in closure do
+    if let some loaded := loaded? then
+      unless loaded.contains cm.name do continue
     while h : i < ds.size do
       if Name.quickLt ds[i].1 cm.name then i := i + 1 else break
-    unless ds[i]?.any (·.1 == cm.name) do return false
-  return true
+    unless ds[i]?.any (·.1 == cm.name) do return some cm.name
+  return none
 
 /-- The reason for a closure that is not the one the last compile imported: a direct import's closure changed, or a
 direct import has no record that shows its closure (`decide`'s one closure site, `closure-changed`). -/
@@ -318,13 +346,12 @@ public def currentClosure (f : Facts m) : m (Option ModuleUsage.Digest) := do
     e := e.name mm |>.digest imp.closure
   return some e.finish
 
-/-- Whether every edge of the closure is current: for every module `x` of the closure that is not a module-system file
-and every direct import `y` of `x` that `x`'s record lists with a closure, `y` is a module of the closure whose current
-`closure` is the one `x`'s compile imported. -/
+/-- Whether every edge of the closure is current: for every module `x` of the closure and every direct import `y` of `x`
+that `x`'s record lists with a closure, `y` is a module of the closure whose current `closure` is the one `x`'s compile
+imported. Only a closure that is composed (not `flatClosure`) is checked this way. -/
 public def edgesCurrent (f : Facts m) : m Bool := do
   let names : NameSet := f.closure.foldl (·.insert ·.name) {}
   for cm in f.closure do
-    if cm.isModuleFile then continue
     let some imp ← f.view cm.name | return false
     for (y, recorded) in imp.importedClosures do
       unless names.contains y do continue
@@ -332,18 +359,51 @@ public def edgesCurrent (f : Facts m) : m Bool := do
       unless cur.closure == recorded do return false
   return true
 
+/--
+The first way, as a compile reason, in which the closure the compile loaded (the `.usage`'s `closureFlat` rows) is not
+the one a compile now loads with the same compiler tables (`none` if it is that one): each workspace module the compile
+loaded with data is still in the closure, at the level it loaded it (`ClosureModule.level`), with a current record
+(`Facts.view`) whose header imports (`UsageImport.imports`) and compiler-table digest (`UsageImport.table`) are those the
+compile recorded. A row without data (a module loaded for its IR only) is pinned whole (`UsageSidecar.pins`), and a
+record with no row at all describes nothing and fails. With `moduleFilesOnly`, for a composed closure: only the rows of
+the closure's current module-system files, and no rows is no failure (Lake's `UsageSidecar.flatClosureMismatch?`).
+-/
+public def flatMismatch? (f : Facts m) (usage : UsageSidecar) (moduleFilesOnly : Bool) : m (Option String) := do
+  if usage.closureFlat.isEmpty then
+    return if moduleFilesOnly then none else some "its record has no closure rows"
+  let entries : NameMap ClosureModule := f.closure.foldl (init := {}) fun s cm => s.insert cm.name cm
+  for row in usage.closureFlat do
+    let some cm := entries.find? row.module
+      | if (← f.kind row.module) == .otherWorkspace then return some s!"{row.module} left the closure" else continue
+    if moduleFilesOnly && !cm.isModuleFile then continue
+    unless row.hasData do continue
+    match cm.level with
+    | .plain => pure ()
+    | .exported => if row.importAll then return some s!"{row.module} is loaded at its exported level now"
+    | .private => unless row.importAll do return some s!"{row.module} is loaded with its private part now"
+    unless cm.workspace do continue
+    let some imp ← f.view row.module | return some s!"{row.module} has no usage key that binds its records"
+    unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
+    unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
+  return none
+
 /-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
 workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
-that its changes touch no name the compile resolved. Returns the modules whose provides changed, with their records
-(their kernel constants are `kernelDuplicate?`'s), or `none` if a name may resolve elsewhere. -/
-public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) : m (Option (Array (Name × UsageImport))) := do
+that its changes touch no name the compile resolved. A module-system file's provides are those of the view the decided
+module loads (`Facts.view`), which its key binds; for a closure checked row by row (`flat`) with rows, only the modules
+the compile loaded with data are asked (`loadedWithData?`). Returns the modules whose provides changed, with their
+records (their kernel constants are `kernelDuplicate?`'s), or `none` if a name may resolve elsewhere. -/
+public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) (flat : Bool) :
+    m (Option (Array (Name × UsageImport))) := do
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
   let ds := usage.digested
+  let loaded? := loadedWithData? usage flat
   let mut i := 0
   for cm in f.closure do
-    if cm.isModuleFile then continue
     unless cm.workspace do continue
+    if let some loaded := loaded? then
+      unless loaded.contains cm.name do continue
     let mm := cm.name
     while h : i < ds.size do
       if Name.quickLt ds[i].1 mm then i := i + 1 else break
@@ -430,22 +490,27 @@ public def kernelDuplicate? (f : Facts m) (usage : UsageSidecar) (changed : Arra
   return none
 
 /-- Whether every specialization-cache key the module looked up has the same providers in its closure as when Lean
-compiled it (`Lean.ModuleUsage.specProviders` over the closure's non-module-system modules' keys). -/
-public def specProvidersUnchanged (f : Facts m) (usage : UsageSidecar) : m Bool := do
+compiled it (`Lean.ModuleUsage.specProviders` over the closure's modules' keys, each from the view the decided module
+loads; for a closure checked row by row with rows, only the modules the compile loaded with data, `loadedWithData?`). -/
+public def specProvidersUnchanged (f : Facts m) (usage : UsageSidecar) (flat : Bool) : m Bool := do
   if usage.specLookups.isEmpty then return true
+  let loaded? := loadedWithData? usage flat
   let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
   for cm in f.closure do
-    if cm.isModuleFile then continue
+    if let some loaded := loaded? then
+      unless loaded.contains cm.name do continue
     let some imp ← f.view cm.name | return false
     modules := modules.push (cm.name, imp.specKeys)
   return ModuleUsage.specProviders (usage.specLookups.map (·.1)) modules == usage.specLookups
 
-/-- The first workspace module of the closure that is not a module-system file and has no current record that binds
-it. -/
-public def untrustedModule? (f : Facts m) : m (Option Name) := do
+/-- The first workspace module of the closure that has no current record that binds it, among those the compile read:
+for a closure checked row by row with rows, those it loaded with data (`loadedWithData?`). -/
+public def untrustedModule? (f : Facts m) (usage : UsageSidecar) (flat : Bool) : m (Option Name) := do
+  let loaded? := loadedWithData? usage flat
   for cm in f.closure do
-    if cm.isModuleFile then continue
     unless cm.workspace do continue
+    if let some loaded := loaded? then
+      unless loaded.contains cm.name do continue
     if (← f.view cm.name).isNone then return some cm.name
   return none
 
@@ -468,6 +533,23 @@ def rowView (f : Facts m) (mm : Name) (what : String) : m (Except Decision (Opti
     let site : RefusalSite := {rule := "unknown-module", module? := mm}
     return .error (.compile site s!"{mm}, {what}, is neither in its import closure nor in the toolchain")
 
+/-- As `rowView`, for a row of the exported view (`Facts.viewE`) of a module the compile loaded with `import all`. -/
+def rowViewE (f : Facts m) (mm : Name) (what : String) : m (Except Decision (Option UsageImport)) := do
+  match ← f.kind mm with
+  | .toolchain => return .ok none
+  | .closure =>
+    match ← f.viewE mm with
+    | some imp => return .ok (some imp)
+    | none =>
+      let site : RefusalSite := {rule := "no-exported-view", module? := mm, artifact? := ".usekey"}
+      return .error (.compile site s!"{mm}, {what}, has no current exported view")
+  | .otherWorkspace =>
+    let site : RefusalSite := {rule := "left-closure", module? := mm}
+    return .error (.compile site s!"{mm}, {what}, is no longer in its import closure")
+  | .unknown =>
+    let site : RefusalSite := {rule := "unknown-module", module? := mm}
+    return .error (.compile site s!"{mm}, {what}, is neither in its import closure nor in the toolchain")
+
 /--
 Decides a stale module from its facts: `keep` if nothing the module used changed meaning since Lean wrote its `.usage`,
 and `compile` with the site and reason of the first refusal otherwise. The checks, in order:
@@ -475,18 +557,21 @@ and `compile` with the site and reason of the first refusal otherwise. The check
 - the module is eligible (`Facts.eligible`), and no module of its closure reaches a sealed module through `import all`
   (`sealBreach?`, over the edges the caller gives);
 - the caller's `binding` and `modsys` checks;
-- its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`);
+- its closure is checked the way the last compile's was (`flatClosure` against `Facts.recordedFlat`), and for a
+  composed one its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`);
 - its `.usage` (the caller's `usage`) is complete (`noskip`), its compile named no reader past the seal, and it covers
-  the closure (`coversClosure`);
+  the closure (`uncoveredModule?`);
 - every workspace `extra` module is recorded, current, and unchanged (`Facts.extraOlean`, `moduleDigest`);
-- every edge of the closure is current (`edgesCurrent`), and every name it resolved resolves as before
+- for a closure checked row by row, every row is current (`flatMismatch?`); for a composed one, every edge of the
+  closure is current (`edgesCurrent`) and so is every row of a module-system file; every name it resolved resolves as before
   (`resolvedChanges?`), and no module whose provides changed declares a kernel constant that another declarer of the
   compile declares (`kernelDuplicate?`, over `Facts.modsysKernel` and `Facts.toolchainKernel`);
 - no workspace module of the closure read imported data past the seal (`sealedReadsReason?`);
 - every by-name read, header read, entry read by declaration and by module, and every read over the closure in import
   order (all constants, states, scopes, instances) agrees with the current records;
-- every constant it used has the same digest, every specialization-cache key the same providers, and every workspace
-  module of the closure has a current record that binds it (`untrustedModule?`).
+- every constant it used has the same digest, and so does every read of a module it loaded with `import all` in that
+  module's exported view (`Facts.viewE`); every specialization-cache key has the same providers, and every workspace
+  module of the closure the compile read has a current record that binds it (`untrustedModule?`).
 
 A name a row mentions that is a workspace module outside the closure refuses with `left-closure`, not as a missing
 record (`rowView`).
@@ -499,13 +584,20 @@ public def decide (f : Facts m) : m Decision := do
         (if known then "`import all`)" else "an import whose `import all` flag is unknown)")
   if let .error (site, why) ← f.binding then return .compile site why
   if let .error (site, why) ← f.modsys then return .compile site why
-  -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
-  -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
-  -- does not take the shortcut must decide the same
-  if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
-  f.prefetch f.directModules
-  let some closure ← currentClosure f | return .compile {rule := "closure-changed"} closureChanged
-  unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
+  -- the way the closure is checked follows from the kinds of the module and its direct imports, which can change while
+  -- the module's own inputs do not (an import turns into a module-system file, or back)
+  let flat ← f.recordedFlat
+  unless flat == flatClosure f do
+    return .compile {rule := "flat-changed"}
+      "an import changed between a `module` file and a plain one, so its closure is checked another way"
+  unless flat do
+    -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
+    -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
+    -- does not take the shortcut must decide the same
+    if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
+    f.prefetch f.directModules
+    let some closure ← currentClosure f | return .compile {rule := "closure-changed"} closureChanged
+    unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
   let usage ← match ← f.usage with
     | .ok usage => pure usage
     | .error (site, why) => return .compile site why
@@ -514,8 +606,9 @@ public def decide (f : Facts m) : m Decision := do
   unless usage.sealedReads.isEmpty do
     return .compile {rule := "sealed-reads"} <|
       s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"
-  unless coversClosure usage f.closure do
-    return .compile {rule := "uncovered-closure"} "a module of its closure had no usage digests when it was compiled"
+  if let some mm := uncoveredModule? usage f.closure flat then
+    return .compile {rule := "uncovered-closure", module? := mm} <|
+      s!"a module of its closure had no usage digests when it was compiled ({mm})"
   for mm in usage.extra do
     let kind ← f.kind mm
     if kind == .toolchain then continue
@@ -532,13 +625,18 @@ public def decide (f : Facts m) : m Decision := do
           (if olean then {rule := "extra-changed", module? := mm}
            else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean"})
           s!"{mm}, whose machinery it used, changed"
-  let keyed := f.closure.filter (!·.isModuleFile) |>.map (·.name)
-  let modsys := f.closure.filter (·.isModuleFile) |>.map (·.name)
-  f.prefetch keyed
-  f.prefetch modsys
-  unless ← edgesCurrent f do
-    return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
-  let some changed ← resolvedChanges? f usage
+  f.prefetch (f.closure.map (·.name))
+  if flat then
+    if let some why ← flatMismatch? f usage false then
+      return .compile {rule := "closure-changed", check? := "flat"} <|
+        s!"its import closure changed, so a name it looked up, used or referred to may resolve elsewhere ({why})"
+  else
+    unless ← edgesCurrent f do
+      return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
+    if let some why ← flatMismatch? f usage true then
+      return .compile {rule := "closure-edge", check? := "flat"} <|
+        s!"a `module` file of its closure changed after a module of its closure was compiled ({why})"
+  let some changed ← resolvedChanges? f usage flat
     | return .compile {rule := "resolved-changed"}
         "a name it looked up, used or referred to may now resolve to another module"
   if let some (site, reason) ← kernelDuplicate? f usage changed then return .compile site reason
@@ -627,9 +725,66 @@ public def decide (f : Facts m) : m Decision := do
       for (c, d) in consts do
         unless imp.own.find? c == some d do
           return .compile {rule := "used-constant", module? := mm} s!"a constant it used, {c}, changed meaning"
-  unless ← specProvidersUnchanged f usage do
+  -- A module it loaded with `import all` it also saw at its exported level, in its public scope: those reads are checked
+  -- against that module's exported view (`Facts.viewE`).
+  for (mm, consts) in usage.usedE do
+    match ← rowViewE f mm "whose exported constants it used" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      for (c, d) in consts do
+        unless imp.own.find? c == some d do
+          return .compile {rule := "used-constant", check? := "exported", module? := mm} <|
+            s!"a constant it used, {c}, changed meaning"
+  for (mm, n, recorded) in usage.foundE do
+    match ← rowViewE f mm s!"whose declaration {n} it read by name" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
+      -- a name the exported view did not have when the compile looked it up is recorded absent
+      let current := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact) |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        return .compile {rule := "read-by-name", check? := "exported", module? := mm} <|
+          s!"a declaration it read by name, {n}, changed"
+  for (ext, mm, n, recorded) in usage.readDeclsE do
+    match ← rowViewE f mm s!"whose {ext} entry of {n} it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
+        |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        return .compile {rule := "read-decl-entry", check? := "exported", module? := mm} <|
+          s!"the {ext} entry of {n} that it read changed"
+  for (ext, mm, recorded) in usage.readModulesE do
+    match ← rowViewE f mm s!"whose {ext} entries it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
+      unless current.vouchedEq recorded do
+        return .compile {rule := "read-module-entries", check? := "exported", module? := mm} <|
+          s!"the {ext} entries of {mm} that it read changed"
+  for (mm, recorded) in usage.readHeadersE do
+    match ← rowViewE f mm "whose header it read" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      unless imp.headerDigest.vouchedEq recorded do
+        return .compile {rule := "read-header", check? := "exported", module? := mm} <|
+          s!"the ordered header of {mm} that it read changed"
+  for (mm, recorded) in usage.digestedE do
+    match ← rowViewE f mm "whose exported names it saw" with
+    | .error d => return d
+    | .ok none => continue
+    | .ok (some imp) =>
+      unless imp.providesDigest == recorded do
+        return .compile {rule := "exported-names", module? := mm} <|
+          s!"the exported names of {mm}, which it loaded with import all, changed"
+  unless ← specProvidersUnchanged f usage flat do
     return .compile {rule := "spec-providers"} "a specialization-cache key it looked up has other providers"
-  if let some mm ← untrustedModule? f then
+  if let some mm ← untrustedModule? f usage flat then
     return .compile {rule := "untrusted-closure-module", module? := mm, artifact? := ".usekey"} <|
       s!"{mm}, of its closure, has no usage key that binds its records to its .olean"
   return .keep
@@ -642,9 +797,11 @@ and each module whose record (`Facts.view`) or `extra` `.olean` (`Facts.extraOle
 read: a fact `decide` did not ask for stays `notRead`. `kernelDisjoint` is the kernel facts (`Facts.modsysKernel` and
 `Facts.toolchainKernel`): `error` once one could not be read, else `ok` once one was. -/
 public structure FactReads where
-  scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "usage",
-    "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
+  scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "recordedFlat",
+    "usage", "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
   views : NameMap Bool := {}
+  /-- Each module whose exported view (`Facts.viewE`) the decision asked for, and whether it had one. -/
+  viewsE : NameMap Bool := {}
   extraOleans : NameMap Bool := {}
   deriving Inhabited
 
@@ -657,13 +814,16 @@ public def FactReads.setKernel (r : FactReads) (ok : Bool) : FactReads :=
   {r with scalars := r.scalars.map fun (k, v) =>
     if k == "kernelDisjoint" && v != "error" then (k, if ok then "ok" else "error") else (k, v)}
 
-/-- The reads as JSON: each scalar fact's status, `views` as the count of records read and the modules without one,
-and `extraOlean` as the modules whose `.olean` was and was not the one the compile read. Names are component arrays. -/
+/-- The reads as JSON: each scalar fact's status, `views` and `viewsE` as the count of records read and the modules
+without one, and `extraOlean` as the modules whose `.olean` was and was not the one the compile read. Names are
+component arrays. -/
 public def FactReads.toJson (r : FactReads) : Json :=
   let names (ns : List Name) : Json := .arr (ns.toArray.map ModuleUsage.nameToJson)
-  let viewsAbsent := r.views.toList.filterMap fun (n, ok) => if ok then none else some n
+  let viewsJson (vs : NameMap Bool) : Json :=
+    let absent := vs.toList.filterMap fun (n, ok) => if ok then none else some n
+    Json.mkObj [("ok", Lean.toJson (vs.size - absent.length)), ("absent", names absent)]
   Json.mkObj <| r.scalars.toList.map (fun (k, v) => (k, Lean.toJson v)) ++ [
-    ("views", Json.mkObj [("ok", Lean.toJson (r.views.size - viewsAbsent.length)), ("absent", names viewsAbsent)]),
+    ("views", viewsJson r.views), ("viewsE", viewsJson r.viewsE),
     ("extraOlean", Json.mkObj [
       ("ok", names (r.extraOleans.toList.filterMap fun (n, ok) => if ok then some n else none)),
       ("error", names (r.extraOleans.toList.filterMap fun (n, ok) => if ok then none else some n))])]
@@ -682,6 +842,7 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
     modsys := do let r ← f.modsys; note (·.set "modsys" (status r)); return r
     closureChangedFast := do let r ← f.closureChangedFast; note (·.set "closureChangedFast" "ok"); return r
     recordedClosure := do let r ← f.recordedClosure; note (·.set "recordedClosure" "ok"); return r
+    recordedFlat := do let r ← f.recordedFlat; note (·.set "recordedFlat" "ok"); return r
     usage := do let r ← f.usage; note (·.set "usage" (status r)); return r
     resolved := do
       let r ← f.resolved
@@ -699,6 +860,10 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
     view := fun mm => do
       let r ← f.view mm
       note fun reads => {reads with views := reads.views.insert mm r.isSome}
+      return r
+    viewE := fun mm => do
+      let r ← f.viewE mm
+      note fun reads => {reads with viewsE := reads.viewsE.insert mm r.isSome}
       return r
     extraOlean := fun mm => do
       let r ← f.extraOlean mm
@@ -729,8 +894,8 @@ public def Module.usageFiles (mod : Module) : UsageFiles :=
   {usekey := mod.usekeyFile, usage := mod.usageFile, olean := mod.oleanFile, resolved? := some mod.resolvedFile}
 
 /-- Whether the usage cutoff may keep `mod` at all (`UsageDecide.usageEligible`). -/
-public def Module.usageEligible (mod : Module) (presetup : ModulePreSetup) : Except UsageDecide.Refusal Unit :=
-  UsageDecide.usageEligible mod.name presetup.isModule mod.shouldPrecompile
+public def Module.usageEligible (mod : Module) : Except UsageDecide.Refusal Unit :=
+  UsageDecide.usageEligible mod.name mod.shouldPrecompile
 
 /-- The refusal of Lake's binding check at `artifact` (`Module.usageFacts`, `Module.eagerFacts`). -/
 def bindingRefusal (mod : Name) (artifact reason : String) : UsageDecide.Refusal :=
@@ -741,9 +906,10 @@ compile whose messages a keep would replay (`UsekeySidecar.log`). -/
 def logRefusalText : String :=
   "its usage record is not from the compile whose messages its trace replays"
 
-/-- The refusal of Lake's `modsys` check (`Module.usageFacts`, `Module.eagerFacts`). -/
+/-- The refusal of Lake's `modsys` check (`Module.usageFacts`, `Module.eagerFacts`): a part of a module-system file of
+the closure that the key pins (`UsekeySidecar.pins`, `pinsHash`) changed. -/
 def modsysRefusal (mod : Name) : UsageDecide.Refusal :=
-  ({rule := "modsys", check? := "modsys", module? := mod}, "a module-system file of its closure changed")
+  ({rule := "modsys", check? := "modsys", module? := mod}, "a part of a `module` file of its closure that its key pins changed")
 
 /-- The refusal of Lake's `usage` check (`Module.usageFacts`, `Module.eagerFacts`). -/
 def usageRefusal (mod : Name) : UsageDecide.Refusal :=
@@ -784,13 +950,15 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   for (m, arts) in importArts do
     let workspace ← closureFindable snap m
     let imports ← if workspace then closureEdges snap store m else pure #[]
-    closure := closure.push { name := m, isModuleFile := arts.isModuleSystem, workspace, imports }
+    closure := closure.push
+      { name := m, isModuleFile := arts.isModuleSystem, workspace, imports, level := ImportView.of arts }
   let ctx ← getBuildContext
   let f : UsageDecide.Facts JobM := {
     module := mod.name
-    eligible := mod.usageEligible presetup
+    eligible := mod.usageEligible
     directImports := presetup.directImports.map .ofModuleImport
     closure
+    isModule := presetup.isModule
     binding := do
       let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
         | return .error (bindingRefusal mod.name ".usekey" "it has no usage key")
@@ -803,7 +971,8 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
         return .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
       return .ok ()
     modsys := do
-      unless (← modsysHash hashes importArts) == (← getKey).modsys do
+      let key ← getKey
+      unless (← pinsHash hashes importArts key.pins) == key.modsys do
         return .error (modsysRefusal mod.name)
       return .ok ()
     closureChangedFast := do
@@ -812,12 +981,14 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
         return true
       return false
     recordedClosure := return (← getKey).closure
+    recordedFlat := return (← getKey).flat
     usage := do
       let some (usage, _) ← readOwnUsage files.usage (expected? := (← getKey).usage)
         | return .error (usageRefusal mod.name)
       usageRef.set usage
       return .ok usage
     view := fun m => return (← importUsage? hashes importArts m).map (·.2)
+    viewE := fun m => importUsageE? hashes importArts m
     kind := fun m => do
       if importArts.contains m then
         return if ← closureFindable snap m then .closure else .toolchain
@@ -870,11 +1041,12 @@ inductive EagerMode where
 `Facts Id` for a decision of `mod` read eagerly from `files` and the closure's files (`importArts`), as the merge-queue
 gate reads its facts: every fact `decide` can ask, read before it decides, from the files' bytes, with no record,
 parse or hash that the build's caches or the lazy decision (`Module.usageFacts`) hold. The module's key and the
-closure's records are read and parsed from their bytes (`readUsageSidecarFresh`, `readImportSidecarsFresh?`), not
-from the build's parse cache; the binding and the `modsys` pin hash the files' bytes (`ModuleUsage.fileDigest`); each
-closure module's record is bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and `.olean`s
-read, for every module the `.usage` names; a module-system file's kernel constants are read from its `.olean` parts,
-which must still have the bytes the pin hashed after the read. The toolchain modules'
+closure's records are read and parsed from their bytes (`readUsageSidecarFresh`), not from the build's parse cache; the
+binding and the `modsys` pin (`UsekeySidecar.pins`) hash the files' bytes (`ModuleUsage.fileDigest`); each closure
+module's record is its key's view at the level the decided module loads it (`keyView`), bound to the bytes of the
+outputs the key records for that view, and a module-system file's exported view is bound to its `.olean`'s bytes; the
+kinds are found, and the `extra` records and `.olean`s read, for every module the `.usage` names; a module-system file's
+kernel constants are read from its `.olean` parts, which must have the same bytes before and after the read. The toolchain modules'
 kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
 order from the build's module graph; the edges come from each module's header (`Module.input`). The shortcut
 `closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The controls of the
@@ -902,20 +1074,23 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       else if oleanDigest != key.olean then
         .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
       else .ok ()
-  -- the pin of the closure's module-system files, as `modsysHash` encodes it, from their bytes, and each file's digest
-  let mut pin : ModuleUsage.Enc := {}
-  let mut pinned : Std.HashMap FilePath ModuleUsage.Digest := {}
-  for (m, arts) in importArts do
-    if arts.isModuleSystem then
-      let paths := arts.toArrays.flatten
-      pin := pin.name m |>.nat paths.size
-      for path in paths do
-        let d ← ModuleUsage.fileDigest path
-        pinned := pinned.insert path d
-        pin := pin.digest d
-  let modsys : Except UsageDecide.Refusal Unit := match key? with
-    | none => .error (unread "modsys")
-    | some key => if pin.finish == key.modsys then .ok () else .error (modsysRefusal mod.name)
+  -- the pin of the parts of the closure's module-system files that the key pins, as `pinsHash` encodes it, from their
+  -- bytes
+  let modsys : Except UsageDecide.Refusal Unit ← match key? with
+    | none => pure (.error (unread "modsys"))
+    | some key => do
+      let mut pin := ({} : ModuleUsage.Enc).nat key.pins.size
+      for (m, whole) in key.pins do
+        pin := pin.name m |>.bool whole
+        match importArts.find? m with
+        | none => pin := pin.u8 0
+        | some arts =>
+          let parts := arts.toArrays
+          let paths := if whole then parts.flatten else parts[1]?.getD #[]
+          pin := pin.u8 1 |>.nat paths.size
+          for path in paths do
+            pin := pin.digest (← ModuleUsage.fileDigest path)
+      pure (if pin.finish == key.modsys then .ok () else .error (modsysRefusal mod.name))
   let usage? ← match key? with
     | some key => do
       let r ← readOwnUsage files.usage (expected? := key.usage)
@@ -935,15 +1110,21 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     let imports ← match mod? with
       | some mod => do pure ((← (← fetchFrom store mod.input).await).imports.map edge)
       | none => pure #[]
-    closure := closure.push { name := m, isModuleFile := arts.isModuleSystem, workspace := mod?.isSome, imports }
-  -- each closure module's record, bound to its `.olean`'s bytes
+    closure := closure.push
+      { name := m, isModuleFile := arts.isModuleSystem, workspace := mod?.isSome, imports, level := ImportView.of arts }
+  -- each closure module's record at the level the decided module loads it, bound to the bytes of the outputs its key
+  -- records for that view; and each module-system file's exported view, bound to its `.olean`'s bytes
   let mut views : NameMap UsageImport := {}
+  let mut viewsE : NameMap UsageImport := {}
   for (m, arts) in importArts do
     let some olean := arts.olean? | continue
-    let some (keyOlean?, imp) ← readImportSidecarsFresh? olean arts.isModuleSystem | continue
-    if let some keyOlean := keyOlean? then
-      unless (← ModuleUsage.fileDigest olean) == keyOlean do continue
-    views := views.insert m imp
+    let some key ← readUsageSidecarFresh UsekeySidecar usekeyVersion (olean.withExtension "usekey") | continue
+    let oleanNow ← ModuleUsage.fileDigest olean
+    if let some (binding, imp) := keyView arts olean key then
+      if ← binding.allM fun (p, d) => return (← ModuleUsage.fileDigest p) == d then
+        views := views.insert m imp
+    if let some imp := key.importerE? then
+      if oleanNow == key.olean then viewsE := viewsE.insert m imp
   -- the kind of every module the closure holds or the `.usage` names, and its `extra` modules' `.olean`s
   let mut names : NameSet := importArts.foldl (fun s m _ => s.insert m) {}
   let mut extraOleans : NameMap Bool := {}
@@ -953,6 +1134,13 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     for (_, mm, _, _) in u.readDecls do names := names.insert mm
     for (_, mm, _) in u.readModules do names := names.insert mm
     for (mm, _) in u.used do names := names.insert mm
+    for (mm, _) in u.usedE do names := names.insert mm
+    for (mm, _, _) in u.foundE do names := names.insert mm
+    for (_, mm, _, _) in u.readDeclsE do names := names.insert mm
+    for (_, mm, _) in u.readModulesE do names := names.insert mm
+    for (mm, _) in u.readHeadersE do names := names.insert mm
+    for (mm, _) in u.digestedE do names := names.insert mm
+    for r in u.closureFlat do names := names.insert r.module
     for mm in u.extra do
       names := names.insert mm
       let ok ← match key?.bind (·.extra.find? mm), (importArts.find? mm).bind (·.olean?) with
@@ -978,26 +1166,30 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let githashOk := (← getLeanInstall).githash == Lean.githash
   let kernels ← moduleFiles.mapM fun mm => do
     let some arts := importArts.find? mm | return none
-    unless githashOk && arts.oleanPrivate?.isSome do return none
+    unless githashOk do return none
     let parts := arts.oleanParts false
+    if parts.isEmpty then return none
+    let before ← (parts.mapM ModuleUsage.fileDigest : IO _)
     let some (hs, _) ← readKernelProvides (readModuleDataParts parts) | return none
-    -- the parts must still have the bytes the pin hashed: another writer may have replaced them since
-    for p in parts do
-      unless pinned[p]? == some (← ModuleUsage.fileDigest p) do return none
+    -- the parts must still have the bytes they had before the read: another writer may have replaced them meanwhile
+    let after ← (parts.mapM ModuleUsage.fileDigest : IO _)
+    unless after == before do return none
     return some hs
   let reached ← toolchainKernel presetup (← ContentHashes.new) importArts
   return {
-    module := mod.name, eligible := mod.usageEligible presetup, closure
+    module := mod.name, eligible := mod.usageEligible, closure, isModule := presetup.isModule
     directImports := presetup.directImports.map edge
     binding := pure binding
     modsys := pure modsys
     closureChangedFast := pure false
     recordedClosure := pure (key?.elim default (·.closure))
+    recordedFlat := pure (key?.elim false (·.flat))
     usage := pure (match key?, usage? with
       | none, _ => .error (unread "usage")
       | some _, none => .error (usageRefusal mod.name)
       | some _, some u => .ok u)
     view := fun mm => pure (views.find? mm)
+    viewE := fun mm => pure (viewsE.find? mm)
     kind := fun mm => pure ((kinds.find? mm).getD .unknown)
     extraRecorded := fun mm => pure ((key?.bind (·.extra.find? mm)).map (·.2))
     extraOlean := fun mm => pure ((extraOleans.find? mm).getD false)
@@ -1041,8 +1233,10 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     modsys := scalar "modsys" f.modsys
     closureChangedFast := scalar "closureChangedFast" f.closureChangedFast
     recordedClosure := scalar "recordedClosure" f.recordedClosure
+    recordedFlat := scalar "recordedFlat" f.recordedFlat
     usage := scalar "usage" f.usage
     view := fun mm => guard "views" (some mm) (fun r => {r with views := r.views.insert mm false}) (f.view mm)
+    viewE := fun mm => guard "viewsE" (some mm) (fun r => {r with viewsE := r.viewsE.insert mm false}) (f.viewE mm)
     kind := fun mm => guard "kind" (some mm) id (f.kind mm)
     extraRecorded := fun mm => guard "extraRecorded" (some mm) id (f.extraRecorded mm)
     extraOlean := fun mm =>
@@ -1060,8 +1254,10 @@ structure FactMemo where
   modsys? : Option (Except UsageDecide.Refusal Unit) := none
   closureChangedFast? : Option Bool := none
   recordedClosure? : Option ModuleUsage.Digest := none
+  recordedFlat? : Option Bool := none
   usage? : Option (Except UsageDecide.Refusal UsageSidecar) := none
   views : NameMap (Option UsageImport) := {}
+  viewsE : NameMap (Option UsageImport) := {}
   kinds : NameMap UsageDecide.ModuleKind := {}
   extraRecorded : NameMap (Option ModuleUsage.Digest) := {}
   extraOleans : NameMap Bool := {}
@@ -1082,8 +1278,10 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     modsys := noting f.modsys fun m r => {m with modsys? := some r}
     closureChangedFast := noting f.closureChangedFast fun m r => {m with closureChangedFast? := some r}
     recordedClosure := noting f.recordedClosure fun m r => {m with recordedClosure? := some r}
+    recordedFlat := noting f.recordedFlat fun m r => {m with recordedFlat? := some r}
     usage := noting f.usage fun m r => {m with usage? := some r}
     view := fun mm => noting (f.view mm) fun m r => {m with views := m.views.insert mm r}
+    viewE := fun mm => noting (f.viewE mm) fun m r => {m with viewsE := m.viewsE.insert mm r}
     kind := fun mm => noting (f.kind mm) fun m r => {m with kinds := m.kinds.insert mm r}
     extraRecorded := fun mm => noting (f.extraRecorded mm) fun m r =>
       {m with extraRecorded := m.extraRecorded.insert mm r}
@@ -1118,14 +1316,16 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     match answer? with
     | some a => pure a
     | none => do missing question; pure standIn
-  { module := f.module, eligible := f.eligible, closure := f.closure
+  { module := f.module, eligible := f.eligible, closure := f.closure, isModule := f.isModule
     directImports := f.directImports, toolchainIndex? := f.toolchainIndex?, sealReach? := f.sealReach?
     binding := ask "binding" memo.binding? (.error (unread "binding"))
     modsys := ask "modsys" memo.modsys? (.error (unread "modsys"))
     closureChangedFast := ask "closureChangedFast" memo.closureChangedFast? true
     recordedClosure := ask "recordedClosure" memo.recordedClosure? default
+    recordedFlat := ask "recordedFlat" memo.recordedFlat? false
     usage := ask "usage" memo.usage? (.error (unread "usage"))
     view := fun mm => if mode == .dropViews then pure none else ask s!"view {mm}" (memo.views.find? mm) none
+    viewE := fun mm => if mode == .dropViews then pure none else ask s!"viewE {mm}" (memo.viewsE.find? mm) none
     kind := fun mm => ask s!"kind {mm}" (memo.kinds.find? mm) .unknown
     extraRecorded := fun mm => ask s!"extraRecorded {mm}" (memo.extraRecorded.find? mm) none
     extraOlean := fun mm => ask s!"extraOlean {mm}" (memo.extraOleans.find? mm) false
@@ -1198,8 +1398,9 @@ public structure DecisionRecord where
   json : Json
 
 /-- The format version of the decision records. Any change to a record's fields bumps it: a reader refuses a record of a
-version it does not know, and a record with none (`DecisionRecord.ofJson?`). -/
-public def DecisionRecord.formatVersion : Nat := 1
+version it does not know, and a record with none (`DecisionRecord.ofJson?`). Version 2 adds the facts `recordedFlat` and
+`viewsE` of a module-file decision (`FactReads`). -/
+public def DecisionRecord.formatVersion : Nat := 2
 
 /-- The kinds of decision record. -/
 public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]

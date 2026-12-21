@@ -2915,11 +2915,11 @@ def Module.buildLean
       -- The compile's read record (`Lake.ModuleReads`), a known empty one included: an output like the others, cached
       -- and restored with them, which the next build's key covers
       outputs := outputs.push (mod.readsFile, "reads.json", ← computeFileHash (staged mod.readsFile))
-      if let some (modsysBefore, untrustedBefore?) := before?.filter (fun _ => keyed) then
-        let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore? (staged mod.usageFile)
+      if let some (modsysBefore, untrustedBefore) := before?.filter (fun _ => keyed) then
+        let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
           (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
-          (inputHash? := some (← final.get).1.hash)
+          (inputHash? := some (← final.get).1.hash) (outputFile := staged)
         packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
@@ -2983,10 +2983,10 @@ downloaded), pre-filtered (`usagePrefilter`), and decided by the cutoff's own ch
 cache files, which reads them in `hashes`, the module's decision. A candidate that passes goes to `accept`, with its
 name (`usageIndexName`), its outputs in the cache, the log of its compile and its service record, if any; the first
 one `accept` takes ends the lookup. With `requireRecord` (a decision in service mode), a candidate with no service
-record is skipped. A candidate that cannot be read or resolved, that is a module-system file's (`m`), or that names no
-`.usage` or `.usekey` is skipped, and so is one whose cached files cannot be read during its check (e.g., another
-process removed an entry after the resolve). A candidate whose check found its `.olean` is not the one its key records
-has that cache entry checked (`checkUsageIndexEntry`).
+record is skipped. A candidate that cannot be read or resolved, or that names no `.usage` or `.usekey` is skipped, and
+so is one whose cached files cannot be read during its check (e.g., another process removed an entry after the
+resolve). A candidate whose check found its `.olean` is not the one its key records has that cache entry checked
+(`checkUsageIndexEntry`).
 
 Before it reads a candidate's entry, the lookup compares its record's header with what the pre-filter found current
 for earlier candidates since the last check (`headerRejects`, `UsageMemo`), and rejects there a candidate whose header
@@ -3017,7 +3017,6 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
   let importee? (m : Name) : JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
     if let some read := (← hashes.imports.get)[m]? then
       let .ok (some (olean, imp)) := read.2 | return none
-      if (importArts.find? m).any (·.isModuleSystem) then return some (none, imp)
       return some (← hashes.find? olean, imp)
     let start ← IO.monoNanosNow
     let cpuStart ← IO.threadCpuNanosNow
@@ -3037,7 +3036,6 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
       return (none, true)
     let some (descrs, log, remote?) ← readUsageIndexEntry? file | return (none, false)
     if requireRecord && remote?.isNone then return (none, false)
-    if descrs.isModule then return (none, false)
     let arts? : Option ModuleOutputArtifacts ← id do
       try
         return some (← descrs.resolve none none)
@@ -3161,19 +3159,19 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
     return some (arts, remote?)
 
 /--
-Whether usage cutoff can apply to the module: cutoff is enabled, and the module is neither a module-system file nor
-part of a `precompileModules` library. Such a module's compiles are recorded in the usage index
-(`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
+Whether usage cutoff can apply to the module: cutoff is enabled, and the module is not part of a `precompileModules`
+library. Such a module's compiles are recorded in the usage index (`Module.indexUsage`), and a build that misses the
+cache by input hash looks them up.
 -/
-def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  unless (mod.usageEligible presetup) matches .ok _ do return false
+def Module.usageIndexApplies (mod : Module) : JobM Bool := do
+  unless mod.usageEligible matches .ok _ do return false
   usageCutoffEnabled
 
 /--
 Whether usage cutoff applies to the module: it can (`Module.usageIndexApplies`), and its artifacts exist.
 -/
 def Module.usageCutoffApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  unless (← mod.usageIndexApplies presetup) do return false
+  unless (← mod.usageIndexApplies) do return false
   mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
 
 /--
@@ -3211,7 +3209,7 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
       pure (Hash.ofByteArray bytes)
     | none, some key => pure key.hash
     | none, none => return
-  unless (← mod.usageIndexApplies presetup) do return
+  unless (← mod.usageIndexApplies) do return
   let cache ← getLakeCache
   let name ← usageIndexName usekey keyHash
   let compact := Cache.usageIndexCompactFile <|
@@ -3245,7 +3243,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   let build decided? : JobM (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
   -- The usage index restores a compile across a changed input: only for a module whose read record is known
-  let indexed := cacheWith? == some true && presetup.readsKnown && (← mod.usageIndexApplies presetup)
+  let indexed := cacheWith? == some true && presetup.readsKnown && (← mod.usageIndexApplies)
   let lookupOrBuild (decided : UsageVerdict × ModuleSetup) : JobM (SkipOrBuildResult α) := do
     if indexed then
       if let some (arts, remote?) ←
@@ -3275,8 +3273,6 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     logVerbose s!"usage cutoff: decision {mod.name}"
     let imports := (← hashes.facts.get).toArray.map (·.1)
     unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
-    let arts := (← hashes.arts.get).toArray.map (·.1)
-    unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   -- Under the publication lock no compile publishes: the trace the decision read must still be there unchanged, so
   -- the outputs and records it decided on are still those of one compile, until the new trace is written. A compile
@@ -3333,7 +3329,7 @@ def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
     (requireRecord := false) (line? : Option ModuleLine := none) :
     JobM (SkipOrBuildResult α) := do
   let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile
-  if ← mod.usageIndexApplies presetup then ModuleUsage.releaseThreadMemory
+  if ← mod.usageIndexApplies then ModuleUsage.releaseThreadMemory
   return result
 
 section RemoteExec
@@ -3380,7 +3376,9 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
 structure RemoteUsageInputs where
   importArts : NameMap ImportArtifacts
   modsys : ModuleUsage.Digest
-  untrusted? : Option Name
+  /-- The closure's untrusted workspace modules (`usekeyBefore`), of which `Module.writeUsekey` keeps those the
+  compile read (`UsageSidecar.untrustedRead?`). -/
+  untrusted : Array Name
 
 inductive RemoteSourceState where
   /-- The prepared request's usage evidence and by-path retry parameters. -/
@@ -3455,7 +3453,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
-    mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? mod.usageFile log
+    mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted mod.usageFile log
       (oleanDigest? := some oleanDigest) (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash))
       (usageBytes? := some usageBytes)
   packUsageRecords key? mod.usageFile mod.resolvedFile mod.usepackFile (records? := some (usageBytes, resolvedBytes))
@@ -3757,9 +3755,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     Json.mkObj (("inputs", Json.arr inputs) :: ("files", Json.arr files) :: fields)
   let params := mkParams inputsJson files
   if let some source := inline? then
-    let (modsys, untrusted?) ← usekeyBefore serviceArts
+    let (modsys, untrusted) ← usekeyBefore serviceArts
     let srcByPath := mkParams (srcRels.map (remoteInputByPath · presetup.srcFile) ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?}, srcByPath)))
+    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end
@@ -4397,7 +4395,7 @@ where
     let skip := return (savedTrace, ltar?, none)
     if (← getLakeEnv).remoteCache?.isNone || (← getNoBuild) || (← getIsOldMode) || !restore then
       return ← skip
-    unless (← mod.usageIndexApplies presetup) do return ← skip
+    unless (← mod.usageIndexApplies) do return ← skip
     unless (← getLakeEnv).usageCutoffKeep do return ← skip
     if savedTrace matches .ok _ then
       if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then return ← skip
@@ -4439,7 +4437,7 @@ where
   -/
   queueKeptAlias (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (inputHash : Hash) : JobM Unit := do
     unless (← getLakeEnv).remoteCacheAliases do return
-    unless (← mod.usageIndexApplies presetup) do return
+    unless (← mod.usageIndexApplies) do return
     let some usekey := arts.usekeyPath? | return
     let some compiledFor ← usekeyInputHash? usekey | return
     if compiledFor == inputHash then return
