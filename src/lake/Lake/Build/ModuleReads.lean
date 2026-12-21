@@ -219,8 +219,9 @@ the compile (`ReadInputs`). Each observation is, in this order:
   `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
   the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
   artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device and
-  inode, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile; a raw file's,
-  only if it reached the object at that name after the compile, whose bytes the caller compares (`ReadVerdict.check`).
+  inode, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile; a raw
+  file's, only if it reached the object at that name after the compile, whose bytes the caller compares
+  (`ReadVerdict.check`).
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation.
@@ -234,7 +235,12 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
-  let underRoot (p : String) : Bool := inp.roots.any (isUnder · p)
+  -- The toolchain's directories also as the `lean` that ran sees them (its `sysroot` and `libDir`, by real paths),
+  -- which differ from Lake's when Lake's toolchain is a directory of links: the key holds the toolchain by its identity
+  let ranFrom := #["sysroot", "libDir"].filterMap fun k =>
+    (j.getObjValAs? String k).toOption.bind (normalizePath ∘ FilePath.mk)
+  let roots := inp.roots ++ ranFrom
+  let underRoot (p : String) : Bool := roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
   let mut scratchIds : Std.HashSet (String × String) := ({} : Std.HashSet _).insert inp.stageId
@@ -295,6 +301,7 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
     | none => {}
-  return {reads, changed?, rehash := rehash.qsort (fun a b => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt))}
+  let byFile := fun (a b : String × String) => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt)
+  return {reads, changed?, rehash := rehash.qsort byFile}
 
 end Lake

@@ -1023,8 +1023,8 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- swaps it). These are all the compile is given (`Module.buildLean`): its arguments, weak ones included (a weak
     -- option is read through `getOptions` like any other), the path of its source as it is handed to `lean`
     -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
-    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; the raw bytes of each `input_file` the library `needs`
-    -- that Lake hashes as text (whose trace leaves line endings out), so that a compile that reads one as bytes is keyed
+    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; the raw bytes of each file of the library's `needs` that
+    -- Lake hashes as text (whose trace leaves line endings out), so that a compile that reads one as bytes is keyed
     -- (`Lake.ModuleReads`); and whether its last compile observed only what its key determines.
     -- A module never built in this tree (no trace) and with no record has the record of a compile that observed only
     -- that, the key under which a cache entry of such a compile is found; a built one with no record is unknown
@@ -2321,7 +2321,13 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if hasLLVM then
     outs := outs.push bcRel
   outs := outs.qsort (fun a b => compare a b == .lt)
-  let inputs := #[(presetup.srcFile, srcRel)] ++ importPaths ++ head.inputFiles
+  -- The files of the library's `needs` under the package's directory that compile-time code may read
+  -- (`LeanLib.neededInputFiles`), at their paths relative to that directory, as the source is: a read of one by the
+  -- name a local compile uses (`lean` runs in the package's directory) finds it in the input root
+  let needed := (← mod.lib.neededInputFiles).filterMap fun (p, _) =>
+    let rel := remoteSrcPath mod p
+    if (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel)
+  let inputs := #[(presetup.srcFile, srcRel)] ++ importPaths ++ head.inputFiles ++ needed
   let digestInputs := importDigests ++ head.digestInputs
   -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
   let names := inputs.map (·.2) ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
@@ -2844,7 +2850,8 @@ def Module.buildLean
     let usage ← usageCutoffEnabled
     let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
     -- New and empty for this compile: `createDir` fails on a name that exists, so that nothing in the stage existed
-    -- before the compile but what Lake puts there, and the stage is scratch for the compile (`ModuleReads.ofLeanRecord`)
+    -- before the compile but what Lake puts there, and the stage is scratch for the compile
+    -- (`ModuleReads.ofLeanRecord`)
     IO.FS.createDirAll mod.pkg.stageDir
     IO.FS.createDir stage
     let stageMeta ← stage.metadata

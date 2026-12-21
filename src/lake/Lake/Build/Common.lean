@@ -745,8 +745,8 @@ public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
   | .error _ => return none
 
 /--
-The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two agree,
-so that the hash is of that object; else `none`.
+The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two
+agree, so that the hash is of that object; else `none`.
 -/
 @[specialize] public def withFileId [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
     m (α × Option (UInt64 × UInt64)) := do
