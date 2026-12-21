@@ -531,7 +531,7 @@ for k in $plast $pfirst; do
 done
 unset LAKE_USAGE_CUTOFF_READ_TASKS
 # a constant that a changed workspace module newly declares and a toolchain module of the importer's closure declares
-# too, found through the build's index of the toolchain modules' constants (`KernelProviders.toolchainIndex`): DN
+# too, found among the kernel constants of the toolchain modules it imports (`Lake.toolchainKernel`): DN
 # imports DP and `Std.Data.HashMap`. An unrelated edit to DP replays DN; DP declaring `Std.HashMap.insertMany` makes DN
 # fail at the import, as from scratch
 printf 'def dp : Nat := 0\n' > Test/DP.lean

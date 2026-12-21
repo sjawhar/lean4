@@ -2400,7 +2400,7 @@ rf_stale_check() {
     ! grep -qE '^A\.(usepack|usekey): state 0 ([0-9a-f]+), state 1 \2,' "$e" &&
     ! grep -qE 'Built T\.A( |$)' "$(rd_log 1)"
 }
-rf_stale_reason='its import closure changed, so a name it looked up, used or referred to may resolve elsewhere'
+rf_stale_reason='its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, used or referred to may resolve elsewhere'
 rf_stale_iface_s0() { rf_files; }
 rf_stale_iface_s1() { rf_stale $'def f : Nat := 2\n' old; }
 rf_stale_iface_c_check() { rf_show; rf_failed_b && rf_decision "$rf_stale_reason" && rf_stale_check old; }

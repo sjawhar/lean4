@@ -1,0 +1,476 @@
+[
+  {
+    "name": "keep_unused_change",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\ndef Fix.n : Nat := Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "compile_used_change",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\ndef Fix.n : Nat := Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 5\ndef Fix.y : Nat := 2\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a constant it used, Fix.x, changed meaning"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "damage_binding",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\ndef Fix.n : Nat := Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "it has no usage key"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": "binding",
+    "modules": []
+  },
+  {
+    "name": "damage_modsys_pin",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\ndef Fix.n : Nat := Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a module-system file of its closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": "modsys_pin",
+    "modules": []
+  },
+  {
+    "name": "damage_extra_olean",
+    "base": {
+      "Fix/Mac.lean": "macro \"mkone\" : term => `(1)\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.Mac\nimport Fix.M\ndef Fix.n : Nat := mkone + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.Mac, whose machinery it used, changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": "extra_olean",
+    "modules": []
+  },
+  {
+    "name": "keep_extra_unchanged",
+    "base": {
+      "Fix/Mac.lean": "macro \"mkone\" : term => `(1)\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.Mac\nimport Fix.M\ndef Fix.n : Nat := mkone + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "left_closure_closure_check",
+    "base": {
+      "Fix/P.lean": "def Fix.p : Nat := 1\n",
+      "Fix/P2.lean": "def Fix.p : Nat := 1\n",
+      "Fix/A.lean": "import Fix.P\ndef Fix.a : Nat := 2\n",
+      "Fix/R.lean": "import Fix.A\ndef Fix.r : Nat := Fix.p\n"
+    },
+    "edits": [
+      {
+        "Fix/A.lean": "import Fix.P2\ndef Fix.a : Nat := 2\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.R",
+        "class": "compile",
+        "reason": "its import closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.A",
+      "Fix.R"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "module_pin_equal",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.mx + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
+  },
+  {
+    "name": "module_pin_public_change",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.mx + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\npublic def Fix.my : Nat := 2\ndef Fix.secret : Nat := 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a module-system file of its closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.MM",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
+  },
+  {
+    "name": "module_pin_private_change",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.mx + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 2\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a module-system file of its closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.MM",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
+  },
+  {
+    "name": "module_pin_ir_change",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\npublic def Fix.mlist : List Nat := [1, 2, 3]\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.mx + Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\nset_option compiler.extract_closed false in\npublic def Fix.mlist : List Nat := [1, 2, 3]\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a module-system file of its closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.MM",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
+  },
+  {
+    "name": "compile_kernel_duplicate",
+    "base": {
+      "Fix/A.lean": "theorem Fix.t : True := trivial\n",
+      "Fix/C.lean": "def Fix.c : Nat := 1\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.C\ndef Fix.n : Nat := Fix.c\n"
+    },
+    "edits": [
+      {
+        "Fix/C.lean": "def Fix.c : Nat := 1\ntheorem Fix.t : True := trivial\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.C, whose provides changed, declares a kernel constant that Fix.A declares"
+      }
+    ],
+    "mustCompile": [
+      "Fix.C",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "keep_kernel_names_differ",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\ndef Fix.secret : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/N.lean": "import Fix.MM\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.mx\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.z : Nat := 4\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ]
+  },
+  {
+    "name": "compile_seal_breach",
+    "base": {
+      "Fix/K.lean": "module\nimport all Lean.Environment\npublic def Fix.k : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.K\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.K, of its closure, can read imported data past the seal (Fix.K reaches Lean.Environment through `import all`)"
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/K.lean"
+    ]
+  },
+  {
+    "name": "keep_import_all_unsealed",
+    "base": {
+      "Fix/K.lean": "module\nimport all Lean.Data.Json\npublic def Fix.k : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.K\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/K.lean"
+    ]
+  },
+  {
+    "name": "keep_plain_import_sealed",
+    "base": {
+      "Fix/K.lean": "module\nimport Lean.Environment\npublic def Fix.k : Nat := 1\n",
+      "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 2\n",
+      "Fix/N.lean": "import Fix.K\nimport Fix.M\ndef Fix.n : Nat := Fix.x + Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "def Fix.x : Nat := 1\ndef Fix.y : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/K.lean"
+    ]
+  },
+  {
+    "name": "keep_direct_unused",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\nimport Fix.S\ndef Fix.n : Nat := Fix.x + Fix.s\n"
+    },
+    "edits": [
+      {
+        "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.S"
+    ],
+    "damage": null,
+    "modules": []
+  },
+  {
+    "name": "compile_direct_key",
+    "base": {
+      "Fix/M.lean": "def Fix.x : Nat := 1\n",
+      "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 2\n",
+      "Fix/N.lean": "import Fix.M\nimport Fix.S\ndef Fix.n : Nat := Fix.x + Fix.s\n"
+    },
+    "edits": [
+      {
+        "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "its import closure changed"
+      }
+    ],
+    "mustCompile": [
+      "Fix.S",
+      "Fix.N"
+    ],
+    "damage": "direct_key",
+    "modules": []
+  }
+]

@@ -27,7 +27,7 @@ open System Lean
 namespace Lake
 
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
-structure UsageSidecar extends ModuleUsage.OwnReadDigests where
+public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   noskip : Bool
   moduleDigest : ModuleUsage.Digest
   /-- A digest of the module's import closure (`Lean.ModuleUsage.closureDigest`), which only the `.usage` records: no
@@ -51,7 +51,7 @@ structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- Whether the compile read the resolver's whole map (`Lean.allResolved`). -/
   resolvedAll : Bool
   /-- The readers past the seal that the compile named (`Lean.ModuleUsage.sealedReadsOf`): a module with any is never
-  kept, nor is any importer of it (`Module.usageVerdictCore`). -/
+  kept, nor is any importer of it (`UsageDecide.decide`). -/
   sealedReads : Array Name
   /-- Whether `sealedReads` is complete: false if the compile reused commands of an `--incr-load` snapshot or recorded
   no imported reads, so that the raw sets may miss a read. An importer of such a module is compiled. -/
@@ -169,8 +169,8 @@ def twoNameDigestJson (rows : Array (Name × Name × ModuleUsage.Digest)) : Json
 def nameDigestJson (rows : Array (Name × ModuleUsage.Digest)) : Json :=
   .arr <| rows.map fun (n, d) => .arr #[ModuleUsage.nameToJson n, toJson d]
 
-instance : FromJson UsageSidecar where
-  fromJson? j := do
+/-- Parses the fields of a `.usage` that Lake checks from its JSON tree (`UsageSidecar.parse?` reads the bytes). -/
+public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
     let used ← j.getObjValAs? (Array (SidecarName × Array (SidecarName × ModuleUsage.Digest))) "used"
     let extra ← j.getObjValAs? (Array (SidecarName × Bool)) "extra"
@@ -206,6 +206,8 @@ instance : FromJson UsageSidecar where
       specKeys := specKeys.map fun (d, n) => (d, n.name)
       specLookups := ← j.getObjValAs? (Array (ModuleUsage.Digest × ModuleUsage.Digest)) "specLookups"
     }
+
+public instance : FromJson UsageSidecar := ⟨UsageSidecar.ofJson?⟩
 
 /-!
 A reader of the bytes `Lean.ModuleUsage.writeUsage` writes: the JSON text of the fields in its order (keys sorted), with
@@ -458,17 +460,17 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   providesDigest : ModuleUsage.Digest
   provides : Array Name × Array Name
   indirect : Array Name
-  /-- `Lean.ModuleUsage.providedIds provides`, computed when a dependent's `UsageSidecar.resolvedUnchanged` first
+  /-- `Lean.ModuleUsage.providedIds provides`, computed when a dependent's `UsageDecide.resolvedChanges?` first
   asks about the module, at most once per parse: every importer shares the parse the build's sidecar cache keeps. -/
   providedIds : Thunk (Array (ModuleUsage.Digest × UInt8))
   /-- `Lean.ModuleUsage.resolvedId` of each name of `indirect`, computed once per parse as `providedIds` is. -/
   indirectIds : Thunk (Array ModuleUsage.Digest)
   /-- The low 32 bits of the `Name.hash` of each kernel constant of `provides`, in its order, computed once per parse as
-  `providedIds` is: scalars, so that `UsageSidecar.kernelDisjoint` scans them without following a pointer each. -/
+  `providedIds` is: scalars, so that `UsageDecide.kernelDuplicate?` scans them without following a pointer each. -/
   kernelLows : Thunk (Array UInt32)
   specKeys : Array (ModuleUsage.Digest × Name)
   /-- The readers past the seal that the module's compile named (`UsageSidecar.sealedReads`): an importer of a module
-  with any compiles (`Module.usageVerdictCore`). -/
+  with any compiles (`UsageDecide.decide`). -/
   sealedReads : Array Name
   /-- Whether `sealedReads` lists every read (`UsageSidecar.sealedReadsComplete`). -/
   sealedReadsComplete : Bool
@@ -477,8 +479,7 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
 /-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
 holds them under the same names and in the same form. Its names share their prefixes (`intern`): the build keeps the
 parse (`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
-instance : FromJson UsageImport where
-  fromJson? j := do
+public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
     let (kernel, exported) ← providesOfJson (← j.getObjVal? "provides")
@@ -510,9 +511,11 @@ instance : FromJson UsageImport where
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
     }
 
+public instance : FromJson UsageImport := ⟨UsageImport.ofJson?⟩
+
 /-- The `importer` object of the module's `.usekey` (`UsekeySidecar.importer`): `u`'s fields that `UsageImport`
 reads, in the form the `.usage` holds them. -/
-def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
+public def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
   let names (ns : Array Name) := Json.arr (ns.map ModuleUsage.nameToJson)
   Json.mkObj [
     ("closure", toJson u.closure),
@@ -647,7 +650,7 @@ where
 
 /-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
 in the layout `Lean.ModuleUsage.writeUsage` writes (`UsageLayout.decode?`). -/
-def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar) :=
+public def UsageSidecar.parse? (bytes : ByteArray) : Except String (Option UsageSidecar) :=
   match UsageLayout.decode? bytes with
   | some r => .ok r
   | none => parseUsageSidecar.parse UsageSidecar ModuleUsage.usageVersion bytes
@@ -675,6 +678,15 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : N
     modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk value))
     return (some value, stamp?)
 
+/-- Reads and parses the usage-cutoff sidecar at `path` from its bytes, as `readUsageSidecar` does but without the
+build's parse cache (`BuildContext.sidecarCache`): for a reader whose facts must not share the lazy decision's parses
+(`Module.eagerFacts`). The bytes, their digest check (`expected?`) and the pack's validation are those of
+`readSidecarBytes?`. -/
+def readUsageSidecarFresh (α : Type) [FromJson α] (version : Nat) (path : FilePath)
+    (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) := do
+  let some (bytes, _, _) ← readSidecarBytes? path expected? | return none
+  parseUsageSidecar α version path bytes
+
 /--
 Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version
 (`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
@@ -685,6 +697,16 @@ one recorded with that parse.
 def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
+
+/-- For the eager run's control `poison-cache` (`Lake.EagerMode.poisonCache`): replaces the build's parse of the
+`.usekey` at `path` with the same key recording another `.olean` digest, leaving the file and the stamp recorded with
+the parse as they are, so that a reader that reuses the build's parse reads a key the file does not hold. -/
+def poisonUsekeyParse (path : FilePath) : JobM Unit := do
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion path | return
+  let other : ModuleUsage.Digest := if key.olean == ⟨1, 1⟩ then ⟨2, 2⟩ else ⟨1, 1⟩
+  (← getBuildContext).sidecarCache.get (hash path) |>.atomically do
+    if let some (stamp?, digest, _) := (← getThe (PHashMap FilePath SidecarEntry)).find? path then
+      modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk {key with olean := other}))
 
 /--
 The input hash of the compile that wrote the `.usekey` at `path` (its `input`, which `Module.writeUsekey` records), if
@@ -791,13 +813,30 @@ public structure ArtsFact where
   observed : ModuleUsage.ObservedAt
   deriving TypeName
 
+/-- One import of a module's header, in header order, as the usage cutoff's seal walk reads it
+(`UsageDecide.sealBreach?`). -/
+public structure UsageDecide.Edge where
+  module : Name
+  /-- `import all` (`some true`): the seal walk follows these edges. `none` if the caller does not know the flag, as the
+  gate's input today gives none; the walk then follows the edge too, so it fails closed, and its reason says so. -/
+  importAll : Option Bool
+  /-- A module the build compiles (Lake: `findModule?`). -/
+  workspace : Bool
+  deriving Inhabited, BEq, Repr
+
+/-- The edge of a header import as Lake reads it. -/
+public def UsageDecide.Edge.ofModuleImport (i : ModuleImport) : UsageDecide.Edge :=
+  {module := i.module, importAll := some i.importAll, workspace := i.module?.isSome}
+
 /-- What a module's import data gives its importers, constant for the build (`BuildContext.usageFacts`): its
 artifacts at the private level (`ModuleMetaExportInfo.allArts`), its imports that are workspace modules, the names of
-the others, and whether its name is a workspace module (`findModule?`). -/
+the others, its header's imports as edges (`UsageDecide.Edge`), and whether its name is a workspace module
+(`findModule?`). -/
 public structure ModuleCell where
   allArts : ImportArtifacts
   children : Array Module
   outside : Array Name
+  edges : Array UsageDecide.Edge
   findable : Bool
   deriving TypeName
 
@@ -1225,6 +1264,14 @@ def readImportSidecarsStamped? (olean : FilePath) (modsys : Bool) :
 def readImportSidecars? (olean : FilePath) (modsys : Bool) :
     JobM (Option (Option ModuleUsage.Digest × UsageImport)) :=
   return (← readImportSidecarsStamped? olean modsys).1
+
+/-- `readImportSidecars?` from the sidecars' bytes, without the build's parse cache (`readUsageSidecarFresh`). -/
+def readImportSidecarsFresh? (olean : FilePath) (modsys : Bool) :
+    JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
+  if modsys then
+    return (← readUsageSidecarFresh UsageImport ModuleUsage.usageVersion (olean.withExtension "usage")).map (none, ·)
+  let some key ← readUsageSidecarFresh UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
+  return some (some key.olean, key.importer)
 
 /--
 What a build first read of an imported module's sidecars (`readImportSidecars?`), kept in `BuildContext.usageViews`
@@ -1748,7 +1795,7 @@ where
     let imports := (parts[0]?.elim #[] (·.1.imports)).foldl (·.push <| copyName ·.module) #[]
     freeRegionsThen (parts.map (·.2)) (hashes, imports)
 
-/-- A filter of the hashes of `claims` (`UsageSidecar.kernelDisjoint`): the bit `h &&& mask` of its bytes is set for
+/-- A filter of the hashes of `claims` (`UsageDecide.kernelDuplicate?`): the bit `h &&& mask` of its bytes is set for
 each claimed hash `h`, at least 32 bits per claim and at most `2 ^ 32` bits, so that most constants that are not claimed
 are told apart by one bit instead of a lookup, and the low 32 bits of a hash (`UsageImport.kernelLows`) select the same
 bit as the whole hash. -/
@@ -1767,9 +1814,9 @@ def claimFilter (claims : Std.HashMap UInt64 (Array Name)) : ByteArray × UInt64
 @[inline] def claimFilterMayHave (f : ByteArray × UInt64) (h : UInt64) : Bool :=
   f.1.get! ((h &&& f.2) >>> 3).toNat &&& ((1 : UInt8) <<< (h &&& 7).toUInt8) != 0
 
-/-- Whether module `k`, bound to `imp`, declares a kernel constant that another module claims (`kernelDisjoint`'s
-`clash`): the claim filter (`claimFilter`) tests the low bits of each constant's hash (`UsageImport.kernelLows`), and
-only a constant it may hold is looked up. -/
+/-- Whether module `k`, bound to `imp`, declares a kernel constant that another module claims
+(`UsageDecide.kernelDuplicate?`): the claim filter (`claimFilter`) tests the low bits of each constant's hash
+(`UsageImport.kernelLows`), and only a constant it may hold is looked up. -/
 def declaresClaimed (filter : ByteArray × UInt64) (claims : Std.HashMap UInt64 (Array Name)) (k : Name)
     (imp : UsageImport) : Bool := Id.run do
   let lows := imp.kernelLows.get
@@ -1779,156 +1826,80 @@ def declaresClaimed (filter : ByteArray × UInt64) (claims : Std.HashMap UInt64 
         if claims[n.hash]?.any (·.any (· != k)) then return true
   return false
 
-/-- Whether toolchain module `t`'s walk is complete in `p` (`KernelProviders.complete`): it was read without a failure
-and each of its imports is no workspace module (`findable`) and complete; `memo` holds the answers so far. -/
-partial def toolchainCompleteIn (p : KernelProviders) (findable : NameSet) (memo : Std.HashMap Name Bool)
-    (t : Name) : Bool × Std.HashMap Name Bool :=
-  if p.complete.contains t then (true, memo) else
-  match memo[t]? with
-  | some b => (b, memo)
-  | none =>
-    match p.toolchain.find? t with
-    | some (some (_, imports)) =>
-      let (b, memo) := imports.foldl (init := (true, memo.insert t false)) fun (b, memo) i =>
-        if !b then (b, memo)
-        else if findable.contains i then (false, memo)
-        else toolchainCompleteIn p findable memo i
-      (b, memo.insert t b)
-    | _ => (false, memo.insert t false)
-
-/-- Marks complete (`KernelProviders.complete`) each module of `seen`, the toolchain modules a walk of
-`UsageSidecar.kernelDisjoint` read without a failure, whose walk is complete (`toolchainCompleteIn`). -/
-def markToolchainComplete (seen : NameSet) : JobM Unit := do
-  let kp := (← getBuildContext).kernelProviders
-  let p ← kp.atomically get
-  let mut todo : Array Name := #[]
-  for t in seen do
-    unless p.complete.contains t do todo := todo.push t
-  if todo.isEmpty then return
-  let mut findable : NameSet := {}
-  for t in todo do
-    let some (some (_, imports)) := p.toolchain.find? t | continue
-    for i in imports do
-      if (← findModule? i).isSome then findable := findable.insert i
-  let memo := todo.foldl (init := ({} : Std.HashMap Name Bool)) fun memo t =>
-    (toolchainCompleteIn p findable memo t).2
-  let done := todo.filter (memo[·]? == some true)
-  unless done.isEmpty do
-    kp.atomically (modify fun s => { s with complete := done.foldl (init := s.complete) (·.insert · ()) })
-
 /--
-Whether no closure module whose provides changed (`changed`, each with its `provides` as `importUsage?` binds them)
-declares a kernel constant that another module of the compile declares too, unless the compile depended on that
-module's copy (`used` lists the name under it, as `Lean.ModuleUsage.moduleUsed` lists every declarer of each duplicate
-the import saw). For such a name a fresh compile fails at the import (`throwAlreadyImported`) or at the module's own
-declaration, or keeps a copy the compile did not depend on (`subsumesInfo`). The other declarers are every other
-workspace module of the closure (`importArts`), the compiled module itself (`UsageSidecar.provides`) and every
-toolchain module a fresh compile imports: those its direct imports and the workspace modules' (their
-`ModuleInput.imports`) name outside the workspace, and their imports (`ModuleData.imports`), transitively, as a
-non-`module` file imports every module its imports reach. Lean finds such a module's `.olean` in the workspace's
-library directories (`getLeanPath`, which Lake passes as `LEAN_PATH`) and then its own (`Lean.initSearchPath`), and
-reads its parts as an import does (`Lean.readModuleDataPartsOfFile`). A non-`module` file's kernel constants come from
-its `provides`, which its `.usekey` holds and binds to its `.olean` (`importUsage?`); a `module` file's and a
-toolchain module's from
-the private part of their `.olean`, pinned by `modsysHash` and by the Lean githash. A module that starts to declare a
-name has changed provides unless it is a toolchain module, a `module` file or the compiled module, so every new
-duplicate has a declarer this checks.
-
-Names are compared by `Name.hash`, so a hash collision only rebuilds. The `.olean` reads assume the data layout of
-the Lean that Lake was built with, so with another Lean, or if a read fails, the check fails. A `module` file's kernel
-constants are kept per build and module state, a toolchain module's per build (`BuildContext.kernelProviders`), so a
-later check does not read them again. The check reads those maps once, takes their mutex again for each module they
-lack, and, when no other duplicate decided it, once more at the end, to read the build's index of the toolchain
-modules' kernel constants by hash (`KernelProviders.toolchainIndex`), in which it looks up each claimed constant: every
-check of the build takes the mutex, and a module's entry only ever holds what some read of it gave. A closure module's
-outside imports come from its cell (`ModuleCell.outside`) when the build has one. The walk is skipped when every
-toolchain module it starts from is complete (`KernelProviders.complete`, `markToolchainComplete`): such a walk reads
-nothing, logs nothing and fails nowhere, so it can decide only through a claimed constant in the index, and the walk
-runs if one is there. The workspace modules' reads' logs and errors are replayed in closure order before any duplicate
-decides the check, as a serial check meets them.
+The kernel constants, as name hashes, of each `module` file of `mods`, modules of the closure (`importArts`), in the
+order of `mods` (`UsageDecide.Facts.modsysKernel`): those of the private part of its `.olean` (`readKernelProvides`),
+or `none` for one without a private part, or whose parts cannot be read or no longer have the bytes the decision hashed
+(`hashes`), and for every one with a Lean other than the one Lake was built with, whose data layout the reads assume.
+They are kept per build and module state (`BuildContext.kernelProviders`), so that a later check does not read them
+again; the modules no check of the build read yet are read in parallel, and their logs replayed in the order of `mods`.
 -/
-def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetup) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) (changed : Array (Name × UsageImport)) :
-    JobM Bool := do
-  unless (← getLeanInstall).githash == Lean.githash do return false
-  -- each kernel constant a changed module declares whose other copies the compile did not depend on, as its hash,
-  -- with the changed modules that declare it, and whether the compiled module declares one of them itself
-  let mut claims : Std.HashMap UInt64 (Array Name) := {}
-  let mut clashes := false
-  for (m, imp) in changed do
-    let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2)
-    for n in imp.provides.1 do
-      if (declared.binSearch (n, default) (Name.quickLt ·.1 ·.1)).isSome then continue
-      if usage.provides.1.binSearchContains n Name.quickLt then clashes := true
-      claims := claims.alter n.hash fun ms? => some ((ms?.getD #[]).push m)
-  -- whether module `k` declaring the constant with hash `h` duplicates a claimed constant: most constants of the
-  -- closure and the toolchain are claimed by none, which the filter tells without a lookup
-  let filter := claimFilter claims
-  let clash (k : Name) (h : UInt64) : Bool := claimFilterMayHave filter h && claims[h]?.any (·.any (· != k))
-  let outside (r : Array Name) (i : ModuleImport) := if i.module?.isNone then r.push i.module else r
+def modsysKernels (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (mods : Array Name) :
+    JobM (Array (Option (Array UInt64))) := do
+  unless (← getLeanInstall).githash == Lean.githash do return mods.map fun _ => none
   let kp := (← getBuildContext).kernelProviders
   let providers ← kp.atomically get
-  let (view, known) ← boundKeyed hashes importArts
-  let snap ← getBuildStoreSnapshot
   -- the digest of a `module` file's state, from its `.olean` parts' hashes
   let partsDigest (hash : FilePath → JobM ModuleUsage.Digest) (parts : Array FilePath) : JobM ModuleUsage.Digest := do
     let mut e : ModuleUsage.Enc := {}
     for p in parts do
       e := e.digest (← hash p)
     return e.finish
-  -- whether a `module` file's kernel constants duplicate a claimed one, or `none` if they cannot be read or the parts no
-  -- longer have the bytes the check hashed
-  let modsysClash (x : Name × ModuleUsage.Digest × Array FilePath) : JobM (Option Bool) := do
-    let (m, d, parts) := x
-    let cached ← match providers.modsys.find? (m, d) with
-      | some hs => pure (some hs)
-      | none => kp.atomically (return (← get).modsys.find? (m, d))
-    let hs ← match cached with
-      | some hs => pure hs
-      | none =>
-        let some (hs, _) ← readKernelProvides (readModuleDataParts parts) | return none
-        -- the read opens the parts again: another workspace's build may have replaced them since the check hashed them
-        unless (← partsDigest stampedDigest parts) == d do return none
-        kp.atomically (modify fun s => { s with modsys := s.modsys.insert (m, d) hs })
-        pure hs
-    return some (hs.any (clash m))
-  -- Each workspace module of the closure, in order: the toolchain modules it imports, from its cell if the build has
-  -- one; whether its kernel constants duplicate a claimed one, or, for a `module` file, the digest of its state and its
-  -- `.olean` parts, whose constants are read next. A module without a binding, or a `module` file without its
-  -- private part, fails the check.
-  let mut toolchain := presetup.directImports.foldl outside #[]
-  let mut modsys := #[]
+  let read (x : Option (Name × ModuleUsage.Digest × Array FilePath)) : JobM (Option (Array UInt64)) := do
+    let some (m, d, parts) := x | return none
+    if let some hs := providers.modsys.find? (m, d) then return some hs
+    if let some hs ← kp.atomically (return (← get).modsys.find? (m, d)) then return some hs
+    let some (hs, _) ← readKernelProvides (readModuleDataParts parts) | return none
+    -- the read opens the parts again: another workspace's build may have replaced them since the check hashed them
+    unless (← partsDigest stampedDigest parts) == d do return none
+    kp.atomically (modify fun s => { s with modsys := s.modsys.insert (m, d) hs })
+    return some hs
+  let mut todo := Array.mkEmpty mods.size
+  for m in mods do
+    match importArts.find? m with
+    | some arts =>
+      if arts.oleanPrivate?.isSome then
+        let parts := arts.oleanParts false
+        todo := todo.push (some (m, ← partsDigest (contentHash hashes) parts, parts))
+      else
+        todo := todo.push none
+    | none => todo := todo.push none
+  (← parallelRuns todo read).mapM replayRun
+
+/--
+Each toolchain module that a fresh compile of the module imports, with its kernel constants as name hashes and the
+modules its `.olean` imports (`UsageDecide.Facts.toolchainKernel`): those that its direct imports (`presetup`) and the
+workspace modules of its closure (their `ModuleInput.imports`, from the module's cell when the build has one) name
+outside the workspace, and
+their imports (`ModuleData.imports`), transitively, as a non-`module` file imports every module its imports reach. Lean
+finds such a module's `.olean` in the workspace's library directories (`getLeanPath`, which Lake passes as
+`LEAN_PATH`) and then its own (`Lean.initSearchPath`), and reads its parts as an import does
+(`Lean.readModuleDataPartsOfFile`). `none` if one cannot be found or read, or with a Lean other than the one Lake was
+built with, whose data layout the reads assume. A toolchain module's constants and imports are kept per build
+(`BuildContext.kernelProviders`), so a walk over modules a check of the build read before reads and logs nothing.
+-/
+def toolchainKernel (presetup : ModulePreSetup) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
+    JobM (Option (Array (Name × Array UInt64 × Array Name))) := do
+  unless (← getLeanInstall).githash == Lean.githash do return none
+  let outside (r : Array Name) (i : ModuleImport) := if i.module?.isNone then r.push i.module else r
+  let (view, _) ← boundKeyed hashes importArts
+  let snap ← getBuildStoreSnapshot
+  let mut todo := presetup.directImports.foldl outside #[]
   for e in view.entries do
     let imports? ← match e.cell? with
       | some c => pure (if c.findable then some c.outside else none)
       | none => do
         let some mod ← findModule? e.name | pure none
         pure (some ((← (← fetchFrom snap mod.input).await).imports.foldl outside #[]))
-    let some imports := imports? | continue
-    match e.keyed? with
-    | none =>
-      if e.arts.oleanPrivate?.isNone then return false
-      let parts := e.arts.oleanParts false
-      modsys := modsys.push (e.name, ← partsDigest (contentHash hashes) parts, parts)
-    | some _ =>
-      let some (_, imp) ← replayRun (← known.now hashes e) | return false
-      clashes := clashes || declaresClaimed filter claims e.name imp
-    toolchain := toolchain ++ imports
-  for r in ← parallelRuns modsys modsysClash do
-    let some c ← replayRun r | return false
-    clashes := clashes || c
-  -- A walk from toolchain modules that are all `complete` reads nothing, logs nothing and fails nowhere, and its modules
-  -- are all in the index: it decides only through the index, and only if a claimed constant is there.
-  if toolchain.all providers.complete.contains then
-    if clashes then return false
-    let index := (← kp.atomically get).toolchainIndex
-    unless claims.toArray.any fun (h, _) => (index.find? h).any (!·.isEmpty) do return true
+    if let some imports := imports? then todo := todo ++ imports
+  let kp := (← getBuildContext).kernelProviders
+  let mut providers ← kp.atomically get
   let searchPath := (← getLeanPath) ++ [← getLeanLibDir]
   let mut seen : NameSet := {}
-  let mut providers := providers
-  while h : 0 < toolchain.size do
-    let m := toolchain.back
-    toolchain := toolchain.pop
+  let mut reached := #[]
+  while h : 0 < todo.size do
+    let m := todo.back
+    todo := todo.pop
     if seen.contains m || importArts.contains m then continue
     seen := seen.insert m
     let mut cached := providers.toolchain.find? m
@@ -1941,23 +1912,12 @@ def UsageSidecar.kernelDisjoint (usage : UsageSidecar) (presetup : ModulePreSetu
         let read? ← match ← Lean.SearchPath.findWithExt searchPath "olean" m with
           | some olean => readKernelProvides (readModuleDataPartsOfFile olean)
           | none => pure none
-        kp.atomically (modify fun s => { s with
-          toolchain := s.toolchain.insert m read?
-          toolchainIndex := (read?.elim #[] (·.1)).foldl (init := s.toolchainIndex) fun ix h =>
-            ix.insert h (((ix.find? h).getD #[]).push m) })
+        kp.atomically (modify fun s => { s with toolchain := s.toolchain.insert m read? })
         pure read?
-    let some (_, imports) := read? | return false
-    toolchain := toolchain ++ imports
-  markToolchainComplete seen
-  -- A toolchain module the walk read declares a claimed constant: every claimer is a module of the closure, which the
-  -- walk skips, so any such declarer clashes. The walk's modules are all in the index, with their kernel constants.
-  unless clashes do
-    let index := (← kp.atomically get).toolchainIndex
-    for (h, _) in claims do
-      if (index.find? h).any (·.any seen.contains) then
-        clashes := true
-        break
-  return !clashes
+    let some (hs, imports) := read? | return none
+    reached := reached.push (m, hs, imports)
+    todo := todo ++ imports
+  return some reached
 
 /--
 The module's `.resolved` record at the sidecar path `file` (Lean writes it next to its `.usage`,
@@ -1965,7 +1925,7 @@ The module's `.resolved` record at the sidecar path `file` (Lean writes it next 
 its bytes have the digest the `.usage` records (`UsageSidecar.resolvedDigest`, `Lean.ModuleUsage.Digest.ofBytes`) and
 decode (`Lean.ModuleUsage.ResolvedTable.decode?`): `none` if it is missing, has other bytes, does not decode or is in a
 pack that cannot be read as one. Fails if a file exists but cannot be read. Only a check that needs the recorded names
-reads it (`UsageSidecar.resolvedUnchanged`).
+reads it (`UsageDecide.resolvedChanges?`).
 -/
 def readResolvedSidecar (usage : UsageSidecar) (file : FilePath) : IO (Option ModuleUsage.ResolvedTable) := do
   match (← UsagePack.readSidecar file) with
@@ -1973,65 +1933,6 @@ def readResolvedSidecar (usage : UsageSidecar) (file : FilePath) : IO (Option Mo
     if digest != usage.resolvedDigest then return none
     return (ModuleUsage.ResolvedTable.decode? bytes).toOption
   | _ => return none
-
-/--
-Whether every name whose defining module the compile looked up, used or referred to (the module's `.resolved` sidecar
-at `resolvedFile?`, `readResolvedSidecar`; a check that needs it fails without one) still resolves to the same module,
-with the same kinds, as when Lean compiled it, no closure module gained a kernel constant another declares
-(`UsageSidecar.kernelDisjoint`), and no closure module that changed gives one of those names a non-local attribute.
-Each workspace module of the closure whose provides digest (`UsageImport.providesDigest`, which `importUsage?` binds
-to its current `.olean`) differs from the one the compile imported (`UsageSidecar.digested`) must still provide each
-name the resolver
-mapped to it with the recorded kinds, and none of the other names (`Lean.ModuleUsage.ResolvedTable.providerUnchanged`),
-and none of those names may be in its `indirect`: a fresh compile that records an extra module use of such a name
-(`Lean.recordExtraModUseFromDecl`, which looks the name up first) also records that module. A module the compile
-recorded as an extra use is not asked: its `.olean` is pinned (`UsekeySidecar.extra`), so its provides digest is
-unchanged. A module whose provides digest is unchanged is not asked about any name, and the sidecar is read only once
-one is not. If the compile read the resolver's whole map (`UsageSidecar.resolvedAll`), no such module may exist.
-
-This decides without restating how the resolver ranks providers (`Environment.getModuleIdxFor?`), which differs
-between toolchains. It relies on one property, which every such resolver has: for a resolver that picks a winner
-among a name's providers (each a module with a kind, kernel constant or compiled name) by a fixed priority of the
-provider alone, here import order (pinned by `closureHash`) and kind, dropping a non-winner cannot change the winner.
-The resolvers: first provider in import order, kernel constants of a module before its compiled names (this
-branch's `getModuleIdxFor?`, whose `const2ModIdx` `finalizeImport` fills first provider first); compiled names first
-for code-generator-shaped names, then import order (`isCodegenName` and `getModuleIdxFor?` at 434ce3c398); and the
-lowest module index among kernel and compiled providers (`getModuleIdxFor?` at 4693098fec). A gained provider, a lost
-winner or a winner that changed kinds fails the check. A non-winner may still provide a name as a kernel constant
-alone if the compile depended on its copy (`used` lists the name under it, as `moduleUsed` lists each kernel
-declarer, and `Module.usageVerdict` checks that copy's digest): the module provided the name then as a kernel
-constant, possibly also as a compiled name, and keeping or dropping a non-winner's provider cannot change the winner.
-A module-system module's provides are pinned by `modsysHash`, a toolchain module's by the Lean githash.
--/
-def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreSetup)
-    (resolvedFile? : Option FilePath) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
-  let (view, bound) ← boundKeyed hashes importArts
-  let mut changed := #[]
-  let mut table? : Option ModuleUsage.ResolvedTable := none
-  -- `digested` is in `Name.quickLt` order, as the closure is: one walk of it
-  let ds := usage.digested
-  let mut i := 0
-  for e in view.entries do
-    if e.keyed?.isNone then continue
-    unless e.findable do continue
-    let m := e.name
-    while h : i < ds.size do
-      if Name.quickLt ds[i].1 m then i := i + 1 else break
-    let some (_, recorded) := ds[i]?.filter (·.1 == m) | return false
-    let some (_, imp) ← bound.usage? hashes importArts e | return false
-    if imp.providesDigest == recorded then continue
-    if usage.resolvedAll then return false
-    if table?.isNone then
-      table? ← match resolvedFile? with
-        | some resolvedFile => readResolvedSidecar usage resolvedFile
-        | none => pure none
-    let some table := table? | return false
-    let declared := (usage.used.binSearch (m, #[]) (Name.quickLt ·.1 ·.1)).elim #[] (·.2.map (·.1))
-    unless table.providerUnchanged m imp.providedIds.get declared do return false
-    if imp.indirectIds.get.any table.entries.contains then return false
-    changed := changed.push (m, imp)
-  if changed.isEmpty then return true
-  usage.kernelDisjoint presetup hashes importArts changed
 
 /--
 The `.usage` files this process's compiles wrote a key for, as `Module.writeUsekey` parsed them, with the digest of
@@ -2142,245 +2043,6 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     parsedUsages.atomically <| modify fun m =>
       (if m.size ≥ maxParsedUsages then {} else m).insert art (usage, usageDigest)
   return some key.compress.toUTF8
-
-/-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
-public inductive UsageVerdict
-  /-- Nothing the module used changed meaning, and every module of its closure has a trusted usage record: its
-  compile is skipped. -/
-  | upToDate
-  /--
-  Something the module used changed meaning, or its records cannot say that nothing did: it compiles.
-  -/
-  | compile (reason : String)
-
-/-- The files a usage verdict (`Module.usageVerdict`) reads: a module's own, or a cached compile's. -/
-public structure UsageFiles where
-  usekey : FilePath
-  usage : FilePath
-  olean : FilePath
-  resolved? : Option FilePath
-
-/-- The module's own `.usekey`, `.usage`, `.resolved`, and `.olean`, in its build directory. -/
-public def Module.usageFiles (mod : Module) : UsageFiles :=
-  {usekey := mod.usekeyFile, usage := mod.usageFile, olean := mod.oleanFile, resolved? := some mod.resolvedFile}
-
-/-- At most three of `names`, for a reason. -/
-def sealedReadsText (names : Array Name) : String :=
-  ", ".intercalate (names.extract 0 3 |>.map toString).toList ++ (if names.size > 3 then ", ..." else "")
-
-/--
-Why an importer of a workspace module may run code that read imported data past the seal, from `imp?`, the record of
-that module which the importer's decision binds (`importUsage?`, which binds it to the module's selected `.olean`): the
-record names a reader past the seal (`UsageImport.sealedReads`), does not list every read (`sealedReadsComplete`
-false), or there is none (`importUsage?` accepts no record of the module: none, an unreadable one, one of another format
-version, or one bound to another `.olean`), so nothing shows that it read none, and the importer fails closed. The answer
-therefore has the binding's precision. A record marked `noskip` for a heartbeat exhaustion, or for digests it could not
-compute, still lists every name the compile read. A pure function of its input, so that the decision's inputs stay
-explicit.
--/
-def sealedReadsReason? (imp? : Option UsageImport) : Option String :=
-  let unshown := "so nothing shows that it read no imported data past the seal"
-  match imp? with
-  | none => some s!"has no current usage record, {unshown}"
-  | some imp =>
-    if !imp.sealedReads.isEmpty then some s!"read imported data past the seal ({sealedReadsText imp.sealedReads})"
-    else if !imp.sealedReadsComplete then some s!"has a usage record that may miss a read, {unshown}"
-    else none
-
-/--
-Decides a stale module from its usage records. `upToDate` if nothing the module used changed meaning since Lean
-wrote its `.usage`: its `.usekey` (read first) was written from its current `.usage` (`UsekeySidecar.usage`) and
-`.olean`, its `.usage` covers its closure (`importArts`, `UsageSidecar.coversClosure`), its local inputs are
-unchanged, no module-system module in its closure changed (`modsysHash`), its closure is unchanged (`closureHash`,
-with every edge of it current: `closureEdgesCurrent`), every constant it used from a workspace module has the same
-digest in that module's `own` (which its key binds to its current `.olean`, `importUsage?`), every workspace `extra`
-module has the same `.olean` hash and `moduleDigest`, every name whose defining module it looked up, used or
-referred to resolves as before (`UsageSidecar.resolvedUnchanged`), every specialization-cache key it looked up has
-the same providers (`UsageSidecar.specProvidersUnchanged`), and every workspace module of its closure has a usage key
-that binds its records to its `.olean` (`untrustedClosureModule?`). Every `.olean` hash is of the file's bytes
-(`contentHash`), never read from a `.hash`
-file.
-
-Recorded reads of kernel data and extension entries must also agree: by declaration, by module,
-by namespace, over an extension's closure, or by instance class. Missing v15/v17 fields or unavailable provider
-records cannot keep a module.
-By-name observations and all-constant observations also compare the provider's exact, non-Merkle `ownTheorems`
-rows beside semantic own: a theorem's kernel data with proof binder names, infos and metadata, and each declaration's
-own-table entries but its compiled code, as importers load them. A by-name observation of a name the module's `used`
-digests cover holds its exact row alone (`ModuleUsage.exactReadDigest`), which this check accepts beside the whole
-row; the two never agree.
-A header observation compares ordered direct imports and flags and the constant/extra-name array
-order, independently of ordinary constant folds. A selected unvouched provider (including a
-reference-bearing entry) cannot justify a cutoff keep; ordinary unchanged-trace/cache reuse remains.
-
-Otherwise the module compiles, with the first reason found: the machinery it used while elaborating changed (an
-`extra` module: its tactics, macros, elaborators, simp lemmas or instances), its closure changed, a name whose
-defining module it looked up, used or referred to may resolve to another module now, a constant it used changed
-meaning, the providers of a specialization-cache key it looked up changed, a module of its closure has no trusted
-usage record, or its records cannot show these unchanged. The cheaper checks come first; `resolvedUnchanged` can tell
-only for an unchanged closure.
-
-The records are `files`: by default the module's own, in its build directory; the usage index's lookup
-(`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. `log` is the log that a keep
-would replay (the module's trace's, or the cache entry's): the key must be of the compile that logged it
-(`UsekeySidecar.log`), and the `.olean` of the compile that wrote the key, so that a crash or another build that
-wrote some of the files never pairs one compile's records with another's messages or outputs. Every file is read in
-`hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
--/
-def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (log : Log)
-    (files : UsageFiles := mod.usageFiles) :
-    JobM UsageVerdict := countedInFlight do
-  -- Code of the closure can read imported data past the seal, which no usage record covers (`Module.sealBreach?`)
-  if let some (m, s) := presetup.sealBreach? then
-    return .compile
-      s!"{m}, of its closure, can read imported data past the seal ({m} reaches {s} through `import all`)"
-  let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
-    | return .compile "it has no usage key"
-  -- The checks that need only the key come first: they all lead to `compile`, and a module whose closure changed (a
-  -- library's root, which imports every module) then never parses its `.usage`.
-  if key.localHash != presetup.localTrace.hash then return .compile "its local inputs changed"
-  unless key.log == logDigest log do
-    return .compile "its usage record is not from the compile whose messages its trace replays"
-  unless (← contentHash hashes files.olean) == key.olean do
-    return .compile "its usage record describes another .olean"
-  unless (← modsysHash hashes importArts) == key.modsys do
-    return .compile "a module-system file of its closure changed"
-  if let some changed ← changedDirectImport? hashes presetup importArts key files.usekey then
-    hashes.changedImport.set (some changed)
-    return .compile "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
-  let some closure ← closureHash hashes presetup importArts
-    | return .compile "a direct import has no usage record that shows its closure"
-  unless closure == key.closure do
-    return .compile "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
-  let some (usage, _) ← readOwnUsage files.usage (expected? := key.usage)
-    | return .compile "its usage record is missing or is not the one its key was written from"
-  if usage.noskip then return .compile "its usage record may be incomplete"
-  -- A compile that named a reader past the seal cannot be kept, nor any importer of it (`sealedReadsReason?`)
-  unless usage.sealedReads.isEmpty do
-    return .compile s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"
-  unless usage.coversClosure importArts do
-    return .compile "a module of its closure had no usage digests when it was compiled"
-  for m in usage.extra do
-    if (← findModule? m).isNone then continue
-    let some (oleanHash, digest) := key.extra.find? m
-      | return .compile s!"its usage key does not record {m}, whose machinery it used"
-    let some (olean, imp) ← importUsage? hashes importArts m
-      | return .compile s!"{m}, whose machinery it used, has no current usage record"
-    unless (← contentHash hashes olean) == oleanHash && imp.moduleDigest == digest do
-      return .compile s!"{m}, whose machinery it used, changed"
-  unless (← closureEdgesCurrent hashes importArts) do
-    return .compile "an import's closure changed after a module of its closure was compiled"
-  unless (← usage.resolvedUnchanged presetup files.resolved? hashes importArts) do
-    return .compile "a name it looked up, used or referred to may now resolve to another module"
-  -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
-  let ws ← getWorkspace
-  let snap ← usageFactsSnapshot
-  -- a module of the closure is a workspace module as its cell says; any other is one if the workspace finds it
-  let inWorkspace (m : Name) : JobM Bool :=
-    if importArts.contains m then closureFindable snap m else return (ws.findModule? m).isSome
-  let readUsage? (m : Name) := importUsage? hashes importArts m
-  -- the closure's workspace modules, each through the record this decision binds for it
-  for (m, _) in importArts do
-    unless ← inWorkspace m do continue
-    if let some why := sealedReadsReason? ((← readUsage? m).map (·.2)) then
-      return .compile s!"{m}, of its closure, {why}"
-  for (m, n, recorded) in usage.found do
-    unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose declaration {n} it read by name, has no current usage record"
-    let exact := (imp.ownTheorems.binSearch (n, ⟨0, 0⟩) ModuleUsage.nameDigestLt).map (·.2)
-    let whole := (imp.own.find? n).map (ModuleUsage.kernelReadDigest · exact)
-    unless (whole.any (·.vouchedEq recorded)) || (exact.map ModuleUsage.exactReadDigest).any (·.vouchedEq recorded) do
-      return .compile s!"a declaration it read by name, {n}, changed"
-  for (m, recorded) in usage.readHeaders do
-    unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose header it read, has no current usage record"
-    unless imp.headerDigest.vouchedEq recorded do
-      return .compile s!"the ordered header of {m} that it read changed"
-  for (ext, m, n, recorded) in usage.readDecls do
-    unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose {ext} entry of {n} it read, has no current usage record"
-    let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
-      |>.getD ModuleUsage.absentEntryDigest
-    unless current.vouchedEq recorded do
-      return .compile s!"the {ext} entry of {n} that it read changed"
-  for (ext, m, recorded) in usage.readModules do
-    unless ← inWorkspace m do continue
-    let some (_, imp) ← readUsage? m
-      | return .compile s!"{m}, whose {ext} entries it read, has no current usage record"
-    let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
-    unless current.vouchedEq recorded do
-      return .compile s!"the {ext} entries of {m} that it read changed"
-  if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
-      !usage.readInstances.isEmpty then
-    -- This facet is the same first-discovery, dependencies-before-importer order as Lean's
-    -- importModulesCore, restricted to workspace modules. NameMap order is not import order.
-    let ordered ← (← mod.transImports.fetch).await
-    let mut current : Array (Name × UsageImport) := #[]
-    let mut seen : NameSet := {}
-    for dep in ordered do
-      unless importArts.contains dep.name do continue
-      unless ← inWorkspace dep.name do continue
-      let some (_, imp) ← readUsage? dep.name
-        | return .compile s!"{dep.name}, whose imported data it read, has no current usage record"
-      current := current.push (dep.name, imp)
-      seen := seen.insert dep.name
-    for (m, _) in importArts do
-      if (← inWorkspace m) && !seen.contains m then
-        return .compile s!"the import order of {m}, whose imported data it read, is unavailable"
-    let digest := ModuleUsage.readClosureDigest
-    if let some recorded := usage.foundAll then
-      unless (digest (current.map fun (m, imp) =>
-          (m, ModuleUsage.kernelModuleReadDigest imp.moduleDigest imp.ownTheorems))).vouchedEq recorded do
-        return .compile "it read every imported declaration, and a module of its closure changed"
-    let stateRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
-      usage.readStates.foldl (fun rows (ext, _) => rows.insert ext #[]) {}
-    for (ext, recorded) in usage.readStates do
-      let now := digest (stateRows.getD ext #[])
-      unless now.vouchedEq recorded do
-        return .compile s!"the {ext} entries of its closure changed"
-    let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
-      usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
-    for (ext, ns, recorded) in usage.readScopes do
-      unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
-        return .compile s!"the {ext} entries of namespace {ns} in its closure changed"
-    let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
-      usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
-    for (cls, recorded) in usage.readInstances do
-      let now := digest (instRows.getD cls #[])
-      unless now.vouchedEq recorded do
-        return .compile s!"the instances of {cls} in its closure changed"
-  readImports hashes importArts <| ← usage.used.filterMapM fun (m, _) => do
-    return if ← inWorkspace m then some m else none
-  for (m, consts) in usage.used do
-    unless ← inWorkspace m do continue
-    let some (_, imp) ← importUsage? hashes importArts m
-      | return .compile s!"{m}, whose constants it used, has no current usage record"
-    for (c, d) in consts do
-      unless imp.own.find? c == some d do return .compile s!"a constant it used, {c}, changed meaning"
-  unless (← usage.specProvidersUnchanged hashes importArts) do
-    return .compile "a specialization-cache key it looked up has other providers"
-  if let some m ← untrustedClosureModule? hashes importArts then
-    return .compile s!"{m}, of its closure, has no usage key that binds its records to its .olean"
-  return .upToDate
-
-/-- Checks all recorded imported reads and logs the verdict, including every compile reason,
-under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
-public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (log : Log)
-    (files : UsageFiles := mod.usageFiles) :
-    JobM UsageVerdict := do
-  let verdict ← mod.usageVerdictCore presetup importArts hashes log files
-  if ← logsUsageCutoffRecords then
-    let result := match verdict with
-      | .compile reason => s!"compile: {reason}"
-      | .upToDate => "upToDate"
-    logVerbose s!"usage cutoff: decision {mod.name}: {result}"
-  return verdict
 
 /--
 What the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: `noskip`, the names of

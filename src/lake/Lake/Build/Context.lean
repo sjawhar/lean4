@@ -122,11 +122,30 @@ bits. -/
   s.shards[Shards.index n h]
 
 /--
+Memoization of the usage cutoff's toolchain rule (`Lake.UsageDecide.kernelDuplicate?`) across decisions, built only
+by `Lake.UsageDecide.ToolchainIndex.add` from the answers of `Facts.toolchainKernel`: the modules read that are no
+workspace module, each with the modules its `.olean` imports (`imports`), their kernel constants as name hashes by the
+modules that declare each (`declarers`), and the modules whose every import, transitively, is in it (`complete`). A
+complete module reaches only modules of the index whatever closure a decision has, so a decision with it is the
+decision without it.
+Its maps are persistent, as the checks of concurrent jobs share it.
+-/
+public structure UsageDecide.ToolchainIndex where
+  imports : Lean.PHashMap Lean.Name (Array Lean.Name) := {}
+  declarers : Lean.PHashMap UInt64 (Array Lean.Name) := {}
+  complete : Lean.NameSet := {}
+
+/-- Memoization of the usage cutoff's seal walk (`Lake.UsageDecide.sealBreach?`) across decisions: for each module a walk
+visited, the sealed module it reaches through `import all` alone and whether every edge of the path had its flag. Valid
+while the headers are, as in one build. Built only by `Lake.UsageDecide.sealReachOf`. -/
+public abbrev UsageDecide.SealReach := Lean.NameMap (Option (Lean.Name × Bool))
+
+/--
 The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from `.olean` files
-(`Lake.UsageSidecar.kernelDisjoint`): those of `module` files, each keyed by the digest of the state it was read in, so
-that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent jobs share
-it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be copied
-whole.
+(`Lake.modsysKernels`, `Lake.toolchainKernel`): those of `module` files, each keyed by the digest of the state it was
+read in, so that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent
+jobs share it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be
+copied whole.
 -/
 public structure KernelProviders where
   /-- The kernel constants of each `module` file read, with the digest of the state it was read in. -/
@@ -134,12 +153,8 @@ public structure KernelProviders where
   /-- The kernel constants and direct imports of each toolchain module read, or `none` if its `.olean` could not be
   read. -/
   toolchain : Lean.PHashMap Lean.Name (Option (Array UInt64 × Array Lean.Name)) := {}
-  /-- For the hash of each kernel constant of a toolchain module in `toolchain`, the modules that declare it. -/
-  toolchainIndex : Lean.PHashMap UInt64 (Array Lean.Name) := {}
-  /-- The toolchain modules whose walk is complete: the module and every module its `.olean` imports, transitively,
-  were read without a failure and are no workspace module, so a walk from them reads and logs nothing
-  (`Lake.UsageSidecar.kernelDisjoint`). -/
-  complete : Lean.PHashMap Lean.Name Unit := {}
+  /-- The build's toolchain index (`Lake.UsageDecide.ToolchainIndex`), from every walk of the usage-cutoff checks. -/
+  index : UsageDecide.ToolchainIndex := {}
 
 /--
 What usage-cutoff checks of this build read of their closures and may take again instead of reading it again: by
@@ -270,6 +285,30 @@ public structure DigestLogState where
   handle : Std.Mutex (Option (Option IO.FS.Handle))
 
 
+/-- A module's terminal result in the usage-cutoff decision records (`DecisionSink`). -/
+public structure DecisionTerminal where
+  /-- One of `traceReuse`, `inputHashRestore`, `archiveUnpack`, `serviceHit`, `indexRestore`, `kept`, `compiled`,
+  `compileFailed`, `otherFailure` and `blocked`. -/
+  kind : String
+  /-- The candidate whose outputs it took: `trace` (the module's own outputs), or the usage index entry. -/
+  candidate? : Option String := none
+  deriving Inhabited
+
+/-- What the usage-cutoff decision records note of a module's job while it runs (`DecisionSink.progress`). -/
+public structure DecisionProgress where
+  /-- A compile of the module began, locally (`Lake.Module.buildLean`) or on the build service, where it failed if the
+  job failed (`Lake.Module.buildRemote`). -/
+  compiling : Bool := false
+  /-- The last result the job noted, which its end writes as its terminal record. -/
+  terminal? : Option DecisionTerminal := none
+  deriving Inhabited
+
+/-- Where a build writes its usage-cutoff decision records (`LAKE_USAGE_DECISIONS`), one JSON object per line, with
+what each module job noted toward its terminal record. -/
+public structure DecisionSink where
+  handle : Std.Mutex IO.FS.Handle
+  progress : Std.Mutex (Lean.NameMap DecisionProgress)
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
@@ -332,6 +371,8 @@ public structure BuildContext extends BuildConfig, Context where
   digestLog : DigestLogState
   /-- The kernel constants usage-cutoff checks read from `.olean` files in this build. -/
   kernelProviders : Std.Mutex KernelProviders
+  /-- The build's seal reach map (`Lake.UsageDecide.SealReach`), from every seal walk of the usage-cutoff checks. -/
+  sealReach : Std.Mutex UsageDecide.SealReach
   /--
   What this build first read of each imported module's usage-cutoff sidecars, keyed by the module's `.usage`, as a
   `Lake.UsageView` (`Lake.freezeUsageView`): an entry is added once and never replaced, so a view can be older
@@ -351,12 +392,9 @@ public structure BuildContext extends BuildConfig, Context where
   with no mutex, and a build makes two per counted run.
   -/
   usageCutoffInFlight : IO.Ref Nat
-  /--
-  Of each workspace module whose seal this build looked at (`Lake.Module.sealBreach?`): the sealed module it reaches
-  through `import all` (first map), and the first module of its import closure, itself included, that reaches one,
-  with that sealed module (second map). Headers are fixed for the build, so an entry is final.
-  -/
-  sealMemo : IO.Ref (Lean.PHashMap Lean.Name (Option Lean.Name) × Lean.PHashMap Lean.Name (Option (Lean.Name × Lean.Name)))
+  /-- The sink of the usage-cutoff decision records, if `LAKE_USAGE_DECISIONS` names a file
+  (`Lake.Module.recordDecision`). -/
+  decisionSink? : Option DecisionSink
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

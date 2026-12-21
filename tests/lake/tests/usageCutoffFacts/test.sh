@@ -374,7 +374,8 @@ no_match_text "Built C.TCB" t10.log
 no_match_text "Replayed C.TCEarly" t10.log
 no_match_text "Replayed C.TCB" t10.log
 
-# A toolchain module's walk is skipped when all it starts from were walked in full (`KernelProviders.complete`): `C.DP`
+# A walk over toolchain modules that an earlier check of the build read reads them from the build's cache
+# (`KernelProviders.toolchain`, `Lake.toolchainKernel`): `C.DP`
 # gains a constant that `Std.Data.HashMap` declares too. `C.DN` reaches `Std.Data.HashMap` through `C.DA` and fails at
 # the import, as from scratch; `C.DO` does not reach it, is checked after `C.DA` and `C.DN` walked the toolchain (it
 # waits for `C.Late`, which sleeps) and is replayed.

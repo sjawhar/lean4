@@ -17,6 +17,11 @@ IMPORT_FAILED='result=import-failed,rest=null'
 log_to() { export LAKE_REMOTE_EXEC_LOG="$LW/$1.jsonl"; }
 # lines NAME ARGS...: lines_check.py's checks of $LW/NAME.jsonl
 lines() { check_lines "$LW/$1.jsonl" "${@:2}"; }
+# decisions NAME ARGS...: usageDecideRecords' check.py's checks of the usage-cutoff decision records that the build wrote
+# to $LW/NAME.decisions.jsonl (LAKE_USAGE_DECISIONS)
+decisions() { test_cmd "$PYTHON" "$TEST_DIR/../usageDecideRecords/check.py" "$LW/$1.decisions.jsonl" "${@:2}"; }
+# The modules of the tree, as check.py names them
+DMODS=Rx,Rx/A,Rx/B,Rx/C,Rx/M
 # fail_b ROW: Rx.B no longer compiles, and imports nothing; the error names ROW, so that no other row's action
 # is the same
 fail_b() { printf '/-! A module that does not compile. -/\n\ndef b : Nat := undefinedIdent%s\n' "$1" > Rx/B.lean; }
@@ -395,13 +400,16 @@ for root, ext in ((sys.argv[1], ".trace"), (sys.argv[2], ".json")):
 )
 
 # L10: Rx.B fails to compile on the service: `executed` with exit code 1 and the digest of Lean's `--json`
-# messages on stdout, none of stderr; a fresh tree gets the stored failure, `cached` with the same digests
+# messages on stdout, none of stderr; a fresh tree gets the stored failure, `cached` with the same digests. Either way,
+# the decision records give Rx.B's job the terminal result of a compile that failed, `compileFailed`, and its
+# importers, whose import failed, `blocked`
 row_L10() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
   for log in L10 L10-fresh; do
     enter "$log"; log_to "$log"
     fail_b L10
-    test_err undefinedIdentL10 build Rx
+    LAKE_USAGE_DECISIONS="$LW/$log.decisions.jsonl" test_err undefinedIdentL10 build Rx
+    decisions "$log" "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked Rx:terminal=blocked
   done
   lines L10 --modules "$MODS" \
     --expect 'Rx.B:result=executed,action=digest,exitCode=1,stdoutDigest=digest,stderrDigest=null' \
@@ -446,10 +454,13 @@ row_L13() (
 )
 
 # L14: the same with the new fields: `limits.oomKills` makes the result `oom`; the line gives the digest of the
-# action's stdout, none of its empty stderr
+# action's stdout, none of its empty stderr. The compile began on the service and did not finish: the decision records
+# give Rx.B's job `compileFailed`
 row_L14() (
   enter L14; log_to L14
-  FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 test_fails build Rx
+  FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_USAGE_DECISIONS="$LW/L14.decisions.jsonl" \
+    test_fails build Rx
+  decisions L14 "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked
   lines L14 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
     --expect 'Rx.B:result=oom,limits.oomKills>=1,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
 )

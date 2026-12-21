@@ -11,6 +11,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Build.Infos
 import Lean.Elab.ParseImportsFast
 import Lake.Build.UsageCutoff
+import Lake.Build.UsageDecide
 import Lake.Build.UsagePack
 import Lake.Util.BuildSlots
 import Lake.Util.Proc
@@ -663,6 +664,7 @@ def cellFor (snap : BuildStore) (facts : UsageFacts) (fresh : Std.HashMap Name M
     allArts := info.allArts
     children := input.imports.filterMap (·.module?)
     outside := input.imports.filterMap fun i => if i.module?.isNone then some i.module else none
+    edges := input.imports.map .ofModuleImport
     findable := (← findModule? mod.name).isSome
   }
   return (c, fresh.insert mod.name c)
@@ -1126,50 +1128,6 @@ def ModulePreSetup.localHashWithCutoff (self : ModulePreSetup) (enabled : Bool) 
   let inputs := self.localTrace.inputs.pop.push (usageCutoffTrace enabled)
   (inputs.foldl (·.mix ·) (BuildTrace.nil "local") : BuildTrace).hash
 
-/--
-The sealed toolchain module (`Lean.sealedDataModules`) that workspace module `mod` reaches through `import all` alone:
-its header `import all`s one, or `import all`s a workspace module that reaches one. Such a module's private part can read
-imported data past the seal without a record, and so can the code it exposes to its importers. Computed from Lake's
-headers, not from what an importer's compile loads: code inlined from a module it never loads runs all the same.
--/
-partial def Module.unsealedBy? (mod : Module) : FetchM (Option Name) := do
-  let memo := (← getBuildContext).sealMemo
-  if let some r := (← memo.get).1.find? mod.name then return r
-  let input ← (← mod.input.fetch).await
-  let mut r := none
-  for imp in input.imports do
-    unless imp.importAll do continue
-    if Lean.sealedDataModules.contains imp.module then
-      r := some imp.module
-      break
-    if let some m := imp.module? then
-      if let some s ← m.unsealedBy? then
-        r := some s
-        break
-  memo.modify fun (u, b) => (u.insert mod.name r, b)
-  return r
-
-/--
-The first module of `mod`'s import closure, `mod` itself included, that reaches a sealed module through `import all`
-(`Module.unsealedBy?`), with that sealed module. The closure is every workspace module reached by any import (plain,
-`public`, `meta`, `import all`), since code of a module reached only privately can still run inlined in an importer.
-The usage cutoff never keeps a module that has one (`Module.usageVerdictCore`): code of the closure can read imported
-data that no usage record of the module covers.
--/
-partial def Module.sealBreach? (mod : Module) : FetchM (Option (Name × Name)) := do
-  let memo := (← getBuildContext).sealMemo
-  if let some r := (← memo.get).2.find? mod.name then return r
-  let mut r := (← mod.unsealedBy?).map (mod.name, ·)
-  if r.isNone then
-    let input ← (← mod.input.fetch).await
-    for imp in input.imports do
-      if let some m := imp.module? then
-        if let some b ← m.sealBreach? then
-          r := some b
-          break
-  memo.modify fun (u, b) => (u, b.insert mod.name r)
-  return r
-
 /-- The job of the module's imports whose shared libraries it loads (`Module.fetchLibJobs`): its transitive imports
 when it precompiles its imports, else its precompiled imports. -/
 def Module.fetchPrecompileImports (mod : Module) : FetchM (Job (Array Module)) :=
@@ -1232,7 +1190,6 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   -/
   let precompileImports ← (← mod.fetchPrecompileImports).await
   -- The seal walk reads only headers (the closure's `input` jobs), so it runs before the jobs bound below
-  let sealBreach? ← if ← usageCutoffEnabled then mod.sealBreach? else pure none
   let libJobs ← mod.fetchLibJobs precompileImports
   let collect (group : String × Array (Job Dynlib)) := Job.collectArray group.2 group.1
   let impLibsJob := collect libJobs.importLibs
@@ -1301,7 +1258,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, sealBreach?, reads, traceNoReads, localNoReads, cutoffTrace
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
@@ -2044,6 +2001,14 @@ def ModuleLine.checkKeptSource (line? : Option ModuleLine) (mod : Module)
   else
     mod.checkSourceUnchanged presetup
 
+/-- `ModuleLine.checkKeptSource`, which writes a `keepRejected` decision record of the candidate (`entry?`: the
+module's own outputs, or the usage index entry) when the module's source changed during the build. -/
+def Module.checkKeptSourceRecorded (mod : Module) (line? : Option ModuleLine) (presetup : ModulePreSetup)
+    (entry? : Option String) : JobM Unit := do
+  try ModuleLine.checkKeptSource line? mod presetup catch e =>
+    mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson entry?), ("by", toJson "sourceChanged")]
+    throw e
+
 /-- Writes the job's line `o`, unless the job wrote its line already. -/
 def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
   let some log := line.log? | return
@@ -2053,58 +2018,104 @@ def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO
     | none => RemoteLogStart.now
   appendRemoteLog log "lean" mod.name.toString start o
 
+/-- Why a module's job that failed failed, from what has finished (`Module.jobFailure`). -/
+inductive JobFailure where
+  /-- A job of one of the module's direct imports that its presetup waits on failed. -/
+  | importFailed
+  /-- The build's cancellation token cut the job short (`--fail-fast`, after another job failed). -/
+  | canceled
+  /-- The job failed on its own: its presetup (a header it cannot read, an import it cannot find) or its work. -/
+  | own
+  deriving BEq
+
+/--
+Why `mod`'s job failed, with its final state `s`: `importFailed` when a job of one of the module's direct imports that
+the presetup waits on failed (an import that was only canceled did not, as the presetup's import fold takes it): its
+`elabArts`, its presetup, or, while the build's cancellation token is unset, its `metaExportInfo` (`fetchImportInfo`),
+which also waits on its `irArts`. Else `canceled` for a canceled job, else `own`. It reads only jobs that have
+finished, and waits for none: an import's job whose failure failed the presetup has finished, or the import's presetup
+has (then that job fails too).
+-/
+def Module.jobFailure (mod : Module) (store : IO.Ref BuildStore) (ctx : BuildContext) (s : JobState) :
+    BaseIO JobFailure := do
+  let snap ← store.get
+  let canceling ← match ctx.cancelTk? with
+    | some tk => tk.isSet
+    | none => pure false
+  -- The result of a job that the build started, if it has finished (read with no wait)
+  let finished? {α : Type} (job? : Option (Job α)) : BaseIO (Option (JobResult α)) := do
+    let some job := job? | return none
+    if ← IO.hasFinished job.task then return some job.task.get else return none
+  -- A failed job, but one that was only canceled (as the presetup's import fold takes it)
+  let failed {α : Type} (job? : Option (Job α)) : BaseIO Bool := do
+    return match ← finished? job? with
+      | some (.error _ si) => !si.canceled || si.log.maxLv ≥ .error
+      | _ => false
+  -- The direct imports, from the module's header if it was read: for each import, every package's
+  -- module of its name, as `fetchImportInfo` waits on each
+  let imports : Array Module := match (← finished? (snap.getInfo? mod.input)) with
+    | some (.ok input _) =>
+      -- Not a self-import: the module's own presetup, which it fails, would make it `importFailed`, not `own`
+      input.imports.filter (·.module != mod.name) |>.flatMap (ctx.workspace.findModules ·.module)
+    | _ => #[]
+  -- Once the cancellation token is set, an import's `metaExportInfo` also fails when the token canceled a
+  -- continuation it waits on (its `irArts`, after its `elabArts` succeeded), which the renewed state of a
+  -- registered job no longer says: so it counts only while the token is unset
+  let importFailed ← imports.anyM fun imp =>
+    failed (snap.getInfo? imp.elabArts) <||> failed (snap.getInfo? imp.presetup) <||>
+      (if canceling then pure false else failed (snap.getInfo? imp.metaExportInfo))
+  if importFailed then return .importFailed
+  -- A job that failed with no error of its own logged once the build was canceled was canceled
+  -- too, as a fetch is (`isCanceledFetch`)
+  if s.canceled || (canceling && !(s.log.hasEntries && s.log.maxLv ≥ .error)) then return .canceled
+  return .own
+
+/--
+Writes the terminal decision record of a module's job when the job ends, if the build writes decision records
+(`LAKE_USAGE_DECISIONS`). For a job that succeeded, it is the last result the job noted (`Module.noteTerminal`): a job
+that noted none writes `unrecorded`, which no test accepts. For a job that failed (`Module.jobFailure`):
+- `blocked` if a direct import's job failed, or if the build's cancellation token cut it short: it stopped because
+  another job failed;
+- else `compileFailed` if a compile of the module began, locally (`Module.buildLean`) or on the service, and did not
+  finish (`DecisionProgress.compiling`);
+- else `otherFailure`: its own presetup failed (a header it cannot read, an import it cannot find), or its work failed
+  outside a compile.
+A module's job runs once per build, so it writes one terminal record.
+-/
+def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts) :
+    SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ store ctx _ => do
+  let some sink := ctx.decisionSink? | return job
+  job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
+    let p ← sink.progress.atomically (return ((← get).find? mod.name).getD {})
+    let t : DecisionTerminal ← match r with
+      | .ok .. => pure (p.terminal?.getD {kind := "unrecorded"})
+      | .error _ s => do
+        let failure ← mod.jobFailure store ctx s
+        if failure != .own then pure {kind := "blocked"}
+        else if p.compiling && !(p.terminal?.any (["compiled", "serviceHit"].contains ·.kind)) then
+          pure {kind := "compileFailed"}
+        else pure {kind := "otherFailure"}
+    sink.write <| DecisionRecord.render mod.name "terminal"
+      [("result", toJson t.kind), ("candidate", toJson t.candidate?)]
+    return r
+
 /--
 Writes the line of a module job that ended before `fetchCore` wrote one: its presetup failed, so
 `Job.bindM` never ran the job's work, or `--fail-fast` canceled the job before or between its runs. The
-line is `import-failed` when a job of one of the module's direct imports that the presetup waits on
-failed (an import that was only canceled did not, as the presetup's import fold takes it): its
-`elabArts`, its presetup, or, while the build's cancellation token is unset, its `metaExportInfo`
-(`fetchImportInfo`), which also waits on its `irArts`. Else the line is `error` with code `canceled` for
-a canceled job, else `error` with code `setup`. It reads only jobs that have finished, and waits for
-none: an import's job whose failure failed the presetup has finished, or the import's presetup has (then
-that job fails too). The line is written before any reader sees the job's result. A module whose import
-failed is no failure of its own (`failedOnlyForService`), so the job logs no error; a line it cannot
-append is a warning in its log.
+line is `import-failed` when a job of one of the module's direct imports failed, `error` with code `canceled` for a
+canceled job, and else `error` with code `setup` (`Module.jobFailure`). The line is written before any reader sees the
+job's result. A module whose import failed is no failure of its own (`failedOnlyForService`), so the job logs no
+error; a line it cannot append is a warning in its log.
 -/
 def Module.writeUnwrittenLine (mod : Module) (line : ModuleLine) (job : Job ModuleOutputArtifacts) :
     SpawnM (Job ModuleOutputArtifacts) := .ofFn fun _ _ _ store ctx _ =>
   job.bindTask fun task => BaseIO.mapTask (t := task) (sync := true) fun r => do
     let .error e s := r | return r
     if ← line.written.get then return r
-    let snap ← store.get
-    let canceling ← match ctx.cancelTk? with
-      | some tk => tk.isSet
-      | none => pure false
-    -- The result of a job that the build started, if it has finished (read with no wait)
-    let finished? {α : Type} (job? : Option (Job α)) : BaseIO (Option (JobResult α)) := do
-      let some job := job? | return none
-      if ← IO.hasFinished job.task then return some job.task.get else return none
-    -- A failed job, but one that was only canceled (as the presetup's import fold takes it)
-    let failed {α : Type} (job? : Option (Job α)) : BaseIO Bool := do
-      return match ← finished? job? with
-        | some (.error _ si) => !si.canceled || si.log.maxLv ≥ .error
-        | _ => false
-    -- The direct imports, from the module's header if it was read: for each import, every package's
-    -- module of its name, as `fetchImportInfo` waits on each
-    let imports : Array Module := match (← finished? (snap.getInfo? mod.input)) with
-      | some (.ok input _) =>
-        -- Not a self-import: the module's own presetup, which it fails, would make the line
-        -- `import-failed`, not `error` with code `setup`
-        input.imports.filter (·.module != mod.name) |>.flatMap (ctx.workspace.findModules ·.module)
-      | _ => #[]
-    -- Once the cancellation token is set, an import's `metaExportInfo` also fails when the token canceled a
-    -- continuation it waits on (its `irArts`, after its `elabArts` succeeded), which the renewed state of a
-    -- registered job no longer says: so it counts only while the token is unset
-    let importFailed ← imports.anyM fun imp =>
-      failed (snap.getInfo? imp.elabArts) <||> failed (snap.getInfo? imp.presetup) <||>
-        (if canceling then pure false else failed (snap.getInfo? imp.metaExportInfo))
-    -- A job that failed with no error of its own logged once the build was canceled was canceled
-    -- too, as a fetch is (`isCanceledFetch`)
-    let canceled := s.canceled || (canceling && !(s.log.hasEntries && s.log.maxLv ≥ .error))
-    let o : RemoteOutcome :=
-      if importFailed then {result := "import-failed"}
-      else if canceled then .error "canceled"
-      else .error "setup"
+    let o : RemoteOutcome := match ← mod.jobFailure store ctx s with
+      | .importFailed => {result := "import-failed"}
+      | .canceled => .error "canceled"
+      | .own => .error "setup"
     let .error err ← (line.write mod o).toBaseIO | return r
     return .error e <| s.logEntry <| .warning (remoteLineAppendFailure mod.name.toString err)
 
@@ -2798,6 +2809,7 @@ def Module.buildLean
   (hashes? : Option ContentHashes := none)
 : JobM ModuleOutputArtifacts := do
   let depTrace ← getTrace
+  mod.noteDecisionProgress ({· with compiling := true})
   -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
   let lock ← IO.mkRef (none : Option IO.FS.Handle)
   -- The trace and local hash that a compile whose read record extends its key saves (`buildAction`'s `finalize`)
@@ -2929,6 +2941,7 @@ def Module.buildLean
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
       -- Outputs whose key does not cover the compile's reads get no cache entry (`ModuleOutputArtifacts.cacheSkipped`)
       let oleanArt := if keyed then oleanArt else {oleanArt with cacheSkipped := true}
+      mod.noteTerminal "compiled"
       return {
         isModule, olean := oleanArt, ilean := ileanArt
         oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
@@ -3074,7 +3087,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
     let checkCpuStart ← IO.threadCpuNanosNow
     let verdict ← id do
       try
-        mod.usageVerdict presetup importArts hashes log files
+        mod.usageVerdict presetup importArts hashes log files (entry? := some (file.fileStem.getD file.toString))
       catch e =>
         let log ← takeLogFrom e
         logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}")
@@ -3140,10 +3153,11 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
       mod.clearOutputArtifacts
       mod.clearOutputHashes
       return none
-    ModuleLine.checkKeptSource line? mod presetup
+    mod.checkKeptSourceRecorded line? presetup (some name)
     writeFetchTrace mod.traceFile depTrace.hash
       (toJson {arts.descrs.withoutRecords with ltar? := none}) log
       (some presetup.localTrace.hash) (remote? := remote?)
+    mod.noteTerminal "indexRestore" (some name)
     return some (arts, remote?)
 
 /--
@@ -3152,7 +3166,7 @@ part of a `precompileModules` library. Such a module's compiles are recorded in 
 (`Module.indexUsage`), and a build that misses the cache by input hash looks them up.
 -/
 def Module.usageIndexApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  if presetup.isModule || mod.shouldPrecompile then return false
+  unless (mod.usageEligible presetup) matches .ok _ do return false
   usageCutoffEnabled
 
 /--
@@ -3224,7 +3238,9 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) :
     JobM (SkipOrBuildResult α) := do
   let env ← getLakeEnv
-  if env.usageCutoff && !env.usageCutoffKeep then return .continued (← compile none none)
+  if env.usageCutoff && !env.usageCutoffKeep then
+    mod.recordDecision "mode" [("mode", toJson "recordOnly")]
+    return .continued (← compile none none)
   let hashes ← ContentHashes.new
   let build decided? : JobM (SkipOrBuildResult α) :=
     SkipOrBuildResult.continued <$> compile decided? (some hashes)
@@ -3238,6 +3254,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     build (some decided)
   -- Without a verdict of its own, the lookup's setup still goes to the compile
   let noVerdict (reason : String) : JobM (SkipOrBuildResult α) := do
+    mod.recordDecision "noVerdict" [("reason", toJson reason)]
     if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
   let .ok data := savedTrace | noVerdict "it has no trace"
   unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
@@ -3269,11 +3286,14 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
       | .ok d => (toJson d).compress == (toJson data).compress
       | _ => false
     unless unchanged do
+      mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson none), ("by", toJson "publication")]
       return .error "another build published its outputs while it was decided"
     let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs?
         cacheWith?
-      | return .error "its outputs are not what its trace describes"
-    ModuleLine.checkKeptSource line? mod presetup
+      | do
+        mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson none), ("by", toJson "keepOutputs")]
+        return .error "its outputs are not what its trace describes"
+    mod.checkKeptSourceRecorded line? presetup none
     updateAction .replay
     data.log.replay
     unless (← getNoBuild) do
@@ -3282,7 +3302,9 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
       removeFileIfExists (mod.traceFile.addExtension "nobuild")
     return .ok arts
   match kept? with
-  | .ok arts => return .kept arts data.remote?
+  | .ok arts =>
+    mod.noteTerminal "kept" (some "trace")
+    return .kept arts data.remote?
   | .error reason => lookupOrBuild (.compile reason, setup)
 
 /--
@@ -3782,8 +3804,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let result ← match r with
     | .ok r => pure r
     | .error e =>
-      if usage && (e.code == .oom || e.code == .timeout || e.code == .diskLimit) then
-        mod.discardFailedUsage
+      -- The service ran the compile and it failed there (contract C5.1): its terminal record is `compileFailed`
+      if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
+        mod.noteDecisionProgress ({· with compiling := true})
+        if usage then mod.discardFailedUsage
       leaveRunError s outcome attempt pos runEpoch mod.name.toString recordRemoteModule e
   let locMap := mod.remoteOutputFiles usage
   let found ← result.outputs.mapM fun o =>
@@ -3809,6 +3833,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   catch e =>
     recordRemoteModule result.cached
     outcome.set run
+    -- The service's compile failed (or the service answered with the result of one that did, `result.cached`): its
+    -- terminal record is `compileFailed`, as a local compile's is
+    if result.exitCode != 0 then mod.noteDecisionProgress ({· with compiling := true})
     throw e
   -- From here on, a failure is the module's with the run's fields
   outcome.set (run.asError "materialize")
@@ -3929,6 +3956,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             | none => mod.computeArtifacts presetup.isModule presetup.postponeCompile
           if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
           line.outcome.set (.ofRecord "local-cache" remote?)
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           return some arts
     unless cacheFirst do
       if let some arts ← restore then return some arts
@@ -3951,6 +3979,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         if usage then modify fun st => {st with action := prevAction}
         return none
     line.outcome.set b.outcome
+    mod.noteTerminal "serviceHit"
     if b.arts.untraced then
       untracedServiceRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
       return some b.arts
@@ -4222,6 +4251,7 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
             mt.record {name := mod.name, ms, imports}
         return .done (← adjustMTime arts mod.traceFile)
       | .wait wait => return .wait wait
+  let job ← mod.writeDecisionTerminal job
   if let some line := line?.filter (·.log?.isSome) then mod.writeUnwrittenLine line job else return job
 where
   /- Restores the module's outputs from the Lake cache, unless `needRecord` (`Module.fetchRemote`'s rule) answers
@@ -4282,6 +4312,7 @@ where
         discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
         return .incomplete .missing none
       discard <| (removeFileIfExists (witness?.getD "")).toBaseIO
+      if inputHash?.isNone then mod.noteTerminal "archiveUnpack"
       -- An archive of `lake build -o` ships no usage-cutoff records, so the entry's go to the build directory, from
       -- which the entry below is rewritten. (An archive that `lake cache push` packed holds them itself, its pack or,
       -- before packs, its three files, and its entry names none.)
@@ -4338,6 +4369,7 @@ where
           (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
           (fromArchive := hit.fromArchive)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
+      if inputHash?.isNone then mod.noteTerminal "inputHashRestore"
       let arts ←
         if restoreAll then
           mod.restoreAllArtifacts arts
@@ -4469,6 +4501,7 @@ where
       line.outcome.set (.error "materialize")
       if let some arts ← stampedOutputs? presetup s savedTrace then
         line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
+        mod.noteTerminal "traceReuse" (keepArchive := true)
         return .done arts
     if let some arts ← mod.fetchRemote presetup s line savedTrace
         (fun t needRecord other? => fromLocalCache presetup line t needRecord other?)
@@ -4518,6 +4551,7 @@ where
       if restore then
         if let some arts ← mod.unchangedOutputs? savedTrace depTrace.hash then
           ModuleLine.noteReplay line? savedTrace.remote?
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           return .done arts
       match (← fetchFromCache? presetup savedTrace restore line?) with
       | .complete arts =>
@@ -4612,6 +4646,7 @@ where
           let exist ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
           if exist then
             ModuleLine.noteReplay line? savedTrace.remote?
+            mod.noteTerminal "traceReuse" (keepArchive := true)
             let kept? ← withClaim none do
               unless status.isCacheable do return some (← uncacheable ltar?)
               let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
@@ -4641,6 +4676,7 @@ where
       if status.isUpToDate then
         if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then
           ModuleLine.noteReplay line? savedTrace.remote?
+          mod.noteTerminal "traceReuse" (keepArchive := true)
           let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
           return arts
         -- As above: restore on a hash match and rebuild on a mtime match.
@@ -4658,6 +4694,7 @@ where
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
               ModuleLine.noteReplay line? savedTrace.remote?
+              mod.noteTerminal "traceReuse" (keepArchive := true)
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
               return {arts with ltar? := arts.ltar? <|> ltar?}
             else
@@ -4709,6 +4746,7 @@ where
       mod.clearOutputHashes
       removeFileIfExists mod.traceFile
       throw e
+    mod.noteTerminal "archiveUnpack"
     return true
 
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/

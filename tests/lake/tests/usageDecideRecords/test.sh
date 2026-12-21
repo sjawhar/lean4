@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Lake's usage-cutoff decision records (LAKE_USAGE_DECISIONS, LINUX-2693): each module job writes exactly one terminal
+# record with the result of the outer build path, and each decision writes an attempt record with its candidate, its
+# decision, the site of a refusal and the facts it read. check.py reads the records; every step below names the result
+# it expects for each module. Prints one `CASE <step>: PASS|FAIL` line per step and exits 1 if any fails.
+set -u
+cd "$(dirname "$0")"
+./clean.sh
+mkdir -p work && cd work
+export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$PWD/cache"
+unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+LAKE=${LAKE:-lake}
+# module names for check.py: components separated by `/`, compared as component tuples
+MODS=T/A,T/B,T/C
+OUT=.lake/build/lib/lean/T
+mkdir -p T
+printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+seta() { printf 'def a := %s\ndef unused := %s\n' "$1" "$2" > T/A.lean; }
+seta 1 0
+printf 'import T.A\ndef b := a + 1\n' > T/B.lean
+printf 'import T.B\ndef c := b\n' > T/C.lean
+
+failed=()
+# step NAME EXPECT... -- builds with records into NAME.jsonl and checks them (and that the build wrote them); STEP_ENV
+# holds extra `VAR=value` settings of the build, and STEP_ARGS its extra arguments
+STEP_ENV= STEP_ARGS=
+step() {
+  local name=$1; shift
+  rm -f "$name.jsonl"
+  # shellcheck disable=SC2086 # the settings and arguments are words
+  env $STEP_ENV LAKE_USAGE_DECISIONS="$PWD/$name.jsonl" "$LAKE" build -v $STEP_ARGS > "$name.out" 2>&1
+  echo "--- $name: build exit $?"
+  if python3 ../check.py "$name.jsonl" "$MODS" "$@"; then echo "CASE $name: PASS"; else echo "CASE $name: FAIL"; failed+=("$name"); fi
+}
+
+# 1. A cold build compiles every module, and each module's decision has no trace to decide from
+step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:noVerdict T/B:noattempt
+
+# The checker's controls: it fails on a module with two terminal records, and on one with none
+cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
+grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
+# ... and on a record of format version 2, and on one without a version (each record's last key is `version`, as Lean
+# writes a JSON object's keys sorted)
+sed 's/"version":1}$/"version":2}/' cold.jsonl > v2.jsonl
+sed 's/,"version":1}$/}/' cold.jsonl > noversion.jsonl
+for c in twice none v2 noversion; do
+  if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
+    echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
+  else
+    echo "CASE control_$c: PASS"
+  fi
+done
+
+# 2. Nothing changed: every module reuses its trace
+step noop T/A:terminal=traceReuse T/B:terminal=traceReuse T/C:terminal=traceReuse
+
+# 3. An unused edit of A: A compiles, and B is kept on its own outputs after a decision that read its facts
+seta 1 1
+step unused T/A:terminal=compiled T/B:terminal=kept@trace T/B:attempt=keep@trace T/B:envelope=trace T/B:facts.binding=ok \
+  T/B:facts.usage=ok T/B:facts.modsys=ok T/C:terminal!=compiled
+
+# 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
+seta 2 1
+step used T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.module=T/A \
+  T/B:terminal=compiled
+
+# The envelope check's controls: it fails on B's refused attempt of step 4, on step 3's keep with its module written
+# as a dotted string, and on step 3's records with B's name as the one component "T.B", another module than ("T","B")
+# for the gate's reader, which compares component tuples (a collision of names joined with ".")
+sed 's/"module":\["T","B"\]/"module":"T.B"/' unused.jsonl > dotted.jsonl
+sed 's/"module":\["T","B"\]/"module":["T.B"]/' unused.jsonl > onecomp.jsonl
+for c in used:used dotted:dotted onecomp:onecomp; do
+  f=${c%%:*}
+  if python3 ../check.py "$f.jsonl" "$MODS" T/B:envelope=trace > "env-$f.check" 2>&1; then
+    echo "CASE control_envelope_$f: FAIL (the checker accepted it)"; failed+=("control_envelope_$f")
+  else
+    echo "CASE control_envelope_$f: PASS"
+  fi
+done
+
+# The schema controls: the checker fails on a planted extra key and on a missing key, at the top of a terminal record
+# and of an attempt, and inside an attempt's facts and their views
+doctor() { # IN OUT KIND MODULE PYEXPR: applies PYEXPR to `r` in each record of KIND and MODULE
+  python3 - "$@" <<'PY'
+import json, sys
+src, dst, kind, mod, expr = sys.argv[1:6]
+with open(src) as f, open(dst, "w") as o:
+    for line in f:
+        r = json.loads(line)
+        if r["kind"] == kind and "/".join(str(c) for c in r["module"]) == mod:
+            exec(expr)
+        o.write(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n")
+PY
+}
+doctor cold.jsonl term-extra.jsonl terminal T/B 'r["extra"] = 1'
+doctor cold.jsonl term-missing.jsonl terminal T/B 'del r["candidate"]'
+doctor unused.jsonl att-extra.jsonl attempt T/B 'r["extra"] = None'
+doctor unused.jsonl att-missing.jsonl attempt T/B 'del r["reason"]'
+doctor unused.jsonl facts-extra.jsonl attempt T/B 'r["facts"]["extra"] = "ok"'
+doctor unused.jsonl facts-missing.jsonl attempt T/B 'del r["facts"]["resolved"]'
+doctor unused.jsonl views-missing.jsonl attempt T/B 'del r["facts"]["views"]["absent"]'
+doctor unused.jsonl same.jsonl attempt T/B 'pass'
+for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing; do
+  if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
+    echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
+  else
+    echo "CASE control_schema_$c: PASS"
+  fi
+done
+# and the same rewrite with no change passes (the controls fail for the planted change alone)
+if python3 ../check.py same.jsonl "$MODS" > schema-same.check 2>&1; then echo "CASE control_schema_same: PASS"
+else echo "CASE control_schema_same: FAIL"; cat schema-same.check; failed+=(control_schema_same); fi
+
+# 5. A fails to compile: A's compile failed, and B and C, whose import failed, are blocked
+printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
+step broken T/A:terminal=compileFailed T/B:terminal=blocked T/C:terminal=blocked
+
+# 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash. B and
+# C still have the traces step 4 left, for the same inputs: with a writable cache that restores artifacts, Lake takes the
+# cache's entry for that input (`fetchFromCache?`, which replays the current trace) unless the outputs' stamp shows them
+# unchanged (`unchangedOutputs?`), so their outputs come from the trace or the cache's entry, never a compile or a keep
+seta 2 1
+step restored T/A:terminal=inputHashRestore T/B:terminal='traceReuse|inputHashRestore' \
+  T/C:terminal='traceReuse|inputHashRestore' 
+
+# 7. An unrelated edit of A no tree has seen, and B.ilean replaced behind Lake's back: B's decision keeps it, the keep
+# is rejected (its outputs are not what its trace describes), and the usage index's candidate (step 4's compile of B)
+# passes and is restored: one terminal indexRestore, and no compile of B
+seta 2 7
+cat $OUT/B.ilean > good.tmp
+{ cat good.tmp; printf '\n'; } > B.tmp
+mv -f B.tmp $OUT/B.ilean
+step rejected T/A:terminal=compiled T/B:attempt=keep@trace T/B:keepRejected=keepOutputs T/B:attempt=keep@index \
+  T/B:terminal=indexRestore@index T/B:order=attempt,keepRejected,attempt,terminal
+if grep -q "Built T.B" rejected.out; then echo "CASE rejected_no_compile: FAIL"; failed+=(rejected_no_compile)
+else echo "CASE rejected_no_compile: PASS"; fi
+
+# 8. An unused edit of A, and B's records cannot be read (the file the binding reads B's key from is a directory, an IO
+# error even for root): B's decision fails at the read of its first fact. Its attempt is still written, a compile at a
+# `read-error` site with the fact that failed, and the job fails as before, outside a compile
+seta 2 8
+keyfile=$OUT/B.usepack; [ -e "$keyfile" ] || keyfile=$OUT/B.usekey
+mv "$keyfile" key.saved && mkdir "$keyfile"
+step readerror T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-error T/B:site.check=binding \
+  T/B:site.module=T/B T/B:facts.binding=error T/B:facts.usage=notRead T/B:terminal=otherFailure T/C:terminal=blocked
+rmdir "$keyfile" && mv key.saved "$keyfile"
+
+# 9. The module's own archive: B's `.ltar` is packed, then B's `.olean` is removed while its trace stays current. With
+# the artifact cache off, there is no other restore, so the build unpacks B's archive: one terminal archiveUnpack, and
+# `--no-build` shows that nothing compiles
+"$LAKE" build > settle.out 2>&1 || { echo "--- settle: build failed"; cat settle.out; }
+"$LAKE" build +T.B:ltar > ltar.out 2>&1 || { echo "--- ltar: build failed"; cat ltar.out; }
+rm -f $OUT/B.olean
+STEP_ENV=LAKE_ARTIFACT_CACHE=false STEP_ARGS=--no-build step unpack T/A:terminal=traceReuse T/B:terminal=archiveUnpack \
+  T/C:terminal=traceReuse
+if grep -q leantar unpack.out; then echo "CASE unpack_ran: PASS"; else echo "CASE unpack_ran: FAIL"; failed+=(unpack_ran); fi
+
+# 10. A's header cannot be read: A's own presetup fails, which is no dependency's failure (otherFailure), and B and C,
+# whose import failed, are blocked
+printf 'import 1\n' > T/A.lean
+step badheader T/A:terminal=otherFailure T/B:terminal=blocked T/C:terminal=blocked
+seta 2 9
+
+# 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
+# whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped
+# because another job failed", as a job whose import failed is
+cp -r ../failfast ff
+(
+  cd ff
+  rm -f ../failfast.jsonl
+  LAKE_USAGE_DECISIONS="$PWD/../failfast.jsonl" "$LAKE" build -v --fail-fast > ../failfast.out 2>&1
+  echo "--- failfast: build exit $?"
+)
+if python3 ../check.py failfast.jsonl Fail,Importer Fail:terminal=compileFailed Importer:terminal=blocked; then
+  echo "CASE failfast: PASS"
+else echo "CASE failfast: FAIL"; failed+=(failfast); fi
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "FAILURE: cases failed: ${failed[*]}"
+  exit 1
+fi
