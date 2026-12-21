@@ -407,7 +407,7 @@ func (b *archivePromotionBuild) wait(t *testing.T) (string, error) {
 	}
 }
 
-func (b *archivePromotionBuild) arrivals(t *testing.T, arrived <-chan string, count int) []string {
+func (b *archivePromotionBuild) arrivals(t *testing.T, arrived <-chan string, count int, traffic *archivePromotionTraffic) []string {
 	t.Helper()
 	deadline := time.NewTimer(archivePromotionWait)
 	defer deadline.Stop()
@@ -424,6 +424,21 @@ func (b *archivePromotionBuild) arrivals(t *testing.T, arrived <-chan string, co
 		case <-b.done:
 			t.Fatalf("Lake exited with only %d/%d promotion answers held: %v\n%s", len(stems), count, b.err, archivePromotionRead(t, b.log))
 		case <-deadline.C:
+			traffic.mu.Lock()
+			started := make(map[string]int, len(traffic.byModule))
+			for stem, requests := range traffic.byModule {
+				started[stem] = len(requests)
+			}
+			active, peak := traffic.active, traffic.peak
+			traffic.mu.Unlock()
+			t.Logf("worker Execute: started=%v, active=%d, peak=%d", started, active, peak)
+			launches, err := filepath.Glob(filepath.Join(filepath.Dir(b.log), "*", "*.launch"))
+			if err != nil || len(launches) == 0 {
+				t.Logf("no wrapper launch files available: %v", err)
+			}
+			for _, launch := range launches {
+				t.Logf("%s", archivePromotionRead(t, launch))
+			}
 			t.Fatalf("only %d/%d promotion answers reached the barrier: %v\n%s", len(stems), count, stems, archivePromotionRead(t, b.log))
 		}
 	}
@@ -516,7 +531,7 @@ func TestArchivePromotionOverlapsAndReplays(t *testing.T) {
 		}
 	}()
 	build := startArchivePromotionBuild(t, f, nil, "build", archivePromotionTarget)
-	held := build.arrivals(t, arrived, archivePromotionLimit)
+	held := build.arrivals(t, arrived, archivePromotionLimit, traffic)
 	select {
 	case extra := <-arrived:
 		t.Fatalf("P.%s reached Execute while all %d promotion slots were held", extra, archivePromotionLimit)
@@ -649,7 +664,66 @@ func TestArchivePromotionExportsDuringPromotion(t *testing.T) {
 	requireArchivePromotionExport(t, f, mappings, stems)
 }
 
-func requireArchivePromotionExport(t *testing.T, f archivePromotionFixture, mappings string, stems []string) {
+func TestServiceCutoffArchiveExportsRestoreInOrdinaryMode(t *testing.T) {
+	for _, mode := range []string{"cold-service", "promoted-local"} {
+		t.Run(mode, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			files := map[string]string{
+				"P/A.lean":    "def a : Nat := 1\n",
+				"P/B.lean":    "import P.A\ndef b : Nat := a\n",
+				"P/W.lean":    "def w : Nat := 2\n",
+				"P/Root.lean": "import P.B\nimport P.W\ndef root : Nat := b + w\n",
+			}
+			root := writeCacheTestTree(t, archivePromotionPackage, files)
+			f := archivePromotionFixture{c: c, root: root}
+			stems := []string{"A", "B", "W", "Root"}
+			flags := []string{"LAKE_USAGE_CUTOFF=1"}
+			if mode == "promoted-local" {
+				archivePromotionRun(t, c, root, false, flags, "build", "+P.B", "+P.W")
+				for _, stem := range stems[:3] {
+					if archivePromotionRecord(t, root, stem) != "" {
+						t.Fatalf("ordinary seed P.%s already has a service record", stem)
+					}
+				}
+			}
+			mappings := filepath.Join(t.TempDir(), "outputs.jsonl")
+			archivePromotionRun(t, c, root, true, flags, "build", "+P.Root", "-o", mappings)
+			if got := c.compiles.Load(); got != int64(len(stems)) {
+				t.Fatalf("want one service compile for each of the four modules, got %d", got)
+			}
+			for _, stem := range stems {
+				if archivePromotionRecord(t, root, stem) == "" {
+					t.Errorf("P.%s is missing its service record after export", stem)
+				}
+			}
+			stage := requireArchivePromotionExport(t, f, mappings, stems)
+
+			archiveOnly := filepath.Join(t.TempDir(), "cache")
+			artifacts := filepath.Join(archiveOnly, "artifacts")
+			integrityOK(t, os.MkdirAll(artifacts, 0755))
+			staged, err := filepath.Glob(filepath.Join(stage, "*.ltar"))
+			integrityOK(t, err)
+			if len(staged) != len(stems) {
+				t.Fatalf("want exactly four exported archives, got %v", staged)
+			}
+			for _, file := range staged {
+				integrityOK(t, os.Link(file, filepath.Join(artifacts, filepath.Base(file))))
+			}
+			c.cache = archiveOnly
+			fresh := writeCacheTestTree(t, archivePromotionPackage, files)
+			archivePromotionRun(t, c, fresh, false, flags, "cache", "add", mappings)
+			out, err := c.run(t, fresh, false, flags, "build", "-v", "+P.Root")
+			if err != nil || strings.Contains(out, "Built P.") {
+				t.Fatalf("ordinary build did not restore the archive-only export: %v\n%s", err, out)
+			}
+			for _, stem := range stems {
+				integrityEqual(t, archivePromotionOutput(fresh, stem, "olean"), archivePromotionRead(t, archivePromotionOutput(root, stem, "olean")))
+			}
+		})
+	}
+}
+
+func requireArchivePromotionExport(t *testing.T, f archivePromotionFixture, mappings string, stems []string) string {
 	t.Helper()
 	stage := t.TempDir()
 	archivePromotionRun(t, f.c, f.root, false, nil, "cache", "stage", mappings, stage)
@@ -677,6 +751,7 @@ func requireArchivePromotionExport(t *testing.T, f archivePromotionFixture, mapp
 			t.Errorf("P.%s export does not name the archive in its build directory", stem)
 		}
 	}
+	return stage
 }
 
 func TestArchivePromotionFailureDoesNotPublish(t *testing.T) {
@@ -715,13 +790,13 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 			goFile := filepath.Join(f.root, "cancel.go")
 			cancelled := filepath.Join(f.root, "cancelled")
 			args := []string{"build", archivePromotionTarget}
-			var env []string
+			env := []string{"LAKE_NO_BUILD_LOCK=0"}
 			if mode != "signal" {
 				args = []string{"-f", "cancel.lean", "--fail-fast", "build", archivePromotionTarget, "cancelPromotion"}
-				env = []string{"PROMOTION_CANCEL_GO=" + goFile, "PROMOTION_CANCELLED=" + cancelled}
+				env = append(env, "PROMOTION_CANCEL_GO="+goFile, "PROMOTION_CANCELLED="+cancelled)
 			}
 			build := startArchivePromotionBuild(t, f, env, args...)
-			held := build.arrivals(t, arrived, workers)
+			held := build.arrivals(t, arrived, workers, traffic)
 			assertUnpublished := func() {
 				t.Helper()
 				for _, stem := range append(append([]string(nil), f.leaves...), "Root") {
@@ -735,9 +810,11 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 			}
 			assertUnpublished()
 			if mode == "signal" {
-				if socket, _ := archivePromotionProxySocket(t, filepath.Dir(build.log)); socket == "" {
+				socket, _ := archivePromotionProxySocket(t, filepath.Dir(build.log))
+				if socket == "" {
 					t.Fatal("no live reproxy socket recorded for the build about to receive SIGTERM")
 				}
+				requireServiceWorkspaceLock(t, f.root, true)
 				if err := build.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)
 				}
@@ -752,9 +829,13 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 				}
 				out, err := build.wait(t)
 				var exit *exec.ExitError
-				if !errors.As(err, &exit) || exit.ExitCode() == 0 {
-					t.Fatalf("Lake did not fail after SIGTERM: %v\n%s", err, out)
+				if !errors.As(err, &exit) || exit.ExitCode() != 128+int(syscall.SIGTERM) {
+					t.Fatalf("Lake did not return the SIGTERM exit status: %v\n%s", err, out)
 				}
+				if _, err := os.Stat(socket + ".pid"); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("Lake exited without stopping its reproxy at %s: %v", socket, err)
+				}
+				requireServiceWorkspaceLock(t, f.root, false)
 				assertUnpublished()
 				return
 			}

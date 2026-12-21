@@ -605,6 +605,14 @@ Set `LAKE_REMOTE_EXEC` to send Lean module compiles to a Remote Execution API se
 with no local fallback, and stops the proxy when the command ends. It verifies the worker's Lean
 revision before accepting its outputs.
 
+The dependency scanner uses the proxy's private temporary directory, even if the calling shell
+sets `GOMA_TMP_DIR`. The directory is local to the client and does not affect the action key.
+The reclient subprocesses do not hold the workspace build lock: only Lake publishes the outputs
+they return, so an interrupted command does not leave its checkout locked by a service subprocess.
+
+Lake selects the worker pool before the compile, using the project's list of large-memory modules
+if configured.
+
 | Variable | Value |
 | --- | --- |
 | `LAKE_REMOTE_EXEC` | The service endpoint, `grpc://host:port` or `grpcs://host:port`. It turns service mode on. |
@@ -620,19 +628,20 @@ revision before accepting its outputs.
 | `LAKE_REMOTE_EXEC_LAUNCHER` | Shared `lean_messages.py` file. Defaults to that file in the reclient directory. |
 | `LAKE_REMOTE_EXEC_LARGE_MODULES` | Optional project file with one module name per line. Listed modules request the large-memory pool; all others request the standard pool. |
 | `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1` skips the service's action-cache lookup. |
-| `LAKE_REMOTE_EXEC_LAZY` | Unset or `1` leaves outputs on the service until a local step needs them. `0` fetches all outputs. |
+| `LAKE_REMOTE_EXEC_LAZY` | `1` leaves outputs on the service until a local step needs them. Unset or `0` fetches all outputs. |
 | `LAKE_REMOTE_EXEC_FALLBACK` | `fail` (default) or `wait` for an unavailable service. Neither runs a local compile. |
 | `LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR` | Directory for each build's reclient logs. When set, Lake also logs the wrapper path and SHA-256 for each launch and the size of each fetched file. |
 | `LEAN_REMOTE_CLIENT_LABEL` | Optional per-action caller label in Remote Execution request metadata. It does not affect action keys. |
 | `LAKE_REMOTE_EXEC_LOG` | A file. Lake appends one JSON line to it for each module of the build, and for each C object and shared library of a native action (see [Native Code on the Service](#native-code-on-the-service)). A shared library that stays on this machine, and a C object or shared library whose input failed, write no line (see [The Log](#the-log)). |
 
-Service mode reads `LAKE_REMOTE_CACHE` where described below but does not queue writes to it.
+Set `LAKE_REMOTE_CACHE` to opt in to shared artifact bucket reads, with or without service mode.
+Service mode does not queue writes to that bucket.
 
 Lake runs at most as many commands at once as Lean's task pool has workers (`LEAN_NUM_THREADS`): each command takes a build slot. Once a build sends a request to the service or reads a remote cache, a job that waits for a slot lends its worker to the task pool, so that the pool can start other jobs meanwhile. `LAKE_MAX_LENT_SLOT_WAITS` sets how many jobs can wait that way at once: a whole number, 1024 by default. A job beyond them waits holding its worker. A value that is not a whole number gives the default.
 
 ### Outputs the Service Holds
 
-Lake passes `--download_outputs=false` to `rewrapper` and records output digests from the reclient action log. By default, it uses `remotetool` to download a held file only when a local step needs it and checks the file against the recorded digest. Eager mode (`LAKE_REMOTE_EXEC_LAZY=0`) fetches the outputs without changing trace hashes or action keys.
+Lake passes `--download_outputs=false` to `rewrapper` and records output digests from the reclient action log. It uses `remotetool` to fetch each output and checks it against the recorded digest. With `LAKE_REMOTE_EXEC_LAZY=1`, it fetches a held file only when a local step needs it. This setting does not change trace hashes or action keys.
 
 When Lake has no saved hashes for a module's held outputs, it asks the service to hash them (`<module>:hashes`). If that action is unavailable or times out, Lake can fetch and verify the outputs and hash them locally without running the compiler locally.
 
@@ -760,10 +769,19 @@ A verified compiler revision mismatch fails targets that need the service with `
 
 Lake appends a JSON line to `LAKE_REMOTE_EXEC_LOG` for each module and for C objects and shared libraries of native actions. The line includes `target`, `result`, `action`, `outputs` and `exitCode`. The separate reclient action log records execution and download details.
 
-To test this route locally, run `tests/lake/reclient/run.sh COMPILE_FIXTURE RECLIENT_BIN` from
-the repository root. Use the `build-service/conformance/testdata/compile` fixture directory
-for the paired compiler. The tests use the real reclient binaries against a local recorder
-and do not need service credentials.
+To test this route, set `RECLIENT_REPROXY_SHA256` to the release's expected reproxy SHA-256
+and run `tests/lake/reclient/run.sh COMPILE_FIXTURE RECLIENT_BIN` from the repository root.
+Use the paired compiler's `build-service/conformance/testdata/compile` fixture. The tests use real
+reclient binaries against a local recorder and check the running proxy against the release pin.
+They do not need service credentials.
+
+To test the Lake executable from a toolchain archive, put that toolchain's `bin` on `PATH`, set
+`LEAN_BIN` to its paired Lean executable, and set `LAKE_RECLIENT_TEST_LAKE` to the absolute path
+of its executable `lake` file. The runner builds a helper-only project and links its test
+drivers against the packaged Lake and Lean libraries. It does not build another Lake or use the
+source-build `LAKE_HOME`. `LAKE_RECLIENT_TEST_BIN_DIR` instead supplies already-built helpers.
+For an independently linked local Lake, `LAKE_HOME` points to its source build directory
+holding `.lake/build/lib`; the runner defaults it to `tests/lake`.
 
 | Result | Meaning |
 | --- | --- |

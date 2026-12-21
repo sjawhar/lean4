@@ -35,7 +35,13 @@ public def main (args : List String) : IO UInt32 := do
   let tree ← IO.FS.realPath tree
   let (elan?, lean?, lake?) ← findInstall?
   let some lean := lean? | throw <| IO.userError "Lean installation not found"
-  let some lake := lake? | throw <| IO.userError "Lake installation not found"
+  let lake ← match lake? with
+    | some lake => pure lake
+    | none => do
+      let lake := LakeInstall.ofLean lean
+      unless ← lake.sharedLib.pathExists do
+        throw <| IO.userError s!"Lake shared library not found: {lake.sharedLib}"
+      pure lake
   let lakeEnv ← Env.compute lake lean elan? |>.toIO IO.userError
   let some ws ← (loadWorkspace {lakeEnv, wsDir := tree, updateToolchain := false}).toBaseIO
     | throw <| IO.userError "could not load the generation workspace"

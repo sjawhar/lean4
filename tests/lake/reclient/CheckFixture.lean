@@ -10,7 +10,8 @@ open Lake Lake.RemoteExec Lean System
 def fixtureObject (o : JsonObject) (key : String) : IO JsonObject :=
   IO.ofExcept <| o.get key
 
-def checkEager (r : Reclient) (fixtureDir : FilePath) (entry : JsonObject) (platform : String) : IO Unit :=
+def checkEager (r : Reclient) (fixtureDir : FilePath) (entry : JsonObject) (platform : String)
+    (oleanDigest ileanDigest : Digest) : IO Unit :=
   IO.FS.withTempDir fun root => do
     let cwd := root / "w"
     let files ← IO.ofExcept <| entry.getAs (Array String) "files"
@@ -35,13 +36,18 @@ def checkEager (r : Reclient) (fixtureDir : FilePath) (entry : JsonObject) (plat
     unless result.exitCode == 0 do throw (IO.userError s!"eager control failed: {result.stderr}")
     let olean ← (cwd / "lib/neutral/Leaf.olean").metadata
     let ilean ← (cwd / "lib/neutral/Leaf.ilean").metadata
+    unless olean.byteSize == oleanDigest.size.toUInt64 &&
+        (← sha256File (cwd / "lib/neutral/Leaf.olean")).hex == oleanDigest.hash &&
+        ilean.byteSize == ileanDigest.size.toUInt64 &&
+        (← sha256File (cwd / "lib/neutral/Leaf.ilean")).hex == ileanDigest.hash do
+      throw (IO.userError "eager downloads differ from the expected output blobs")
     let bytes := olean.byteSize + ilean.byteSize
     let actionLog ← IO.FS.readFile log
     let field := "real_bytes_downloaded:"
     let byteCounts := actionLog.splitOn "\n" |>.filterMap fun raw =>
       let line := raw.trimAscii.copy
       if line.startsWith field then (line.drop field.length).trimAscii.toNat? else none
-    unless bytes == 3446 && byteCounts == [bytes.toNat] do
+    unless byteCounts == [bytes.toNat] do
       throw (IO.userError s!"eager download: outputs={bytes}; log counts={byteCounts}")
     IO.println s!"eager control downloaded both outputs: {bytes} bytes"
 
@@ -58,9 +64,14 @@ def checkLarge (r : Reclient) (d : Digest) (platform : String) : IO Unit := do
   IO.println s!"sent {count} virtual inputs"
 
 public def main (args : List String) : IO Unit := do
-  let [endpoint, binDir, fixtureDir, scratch, mutantDigestText] := args
-    | throw (IO.userError "expected endpoint, binary, fixture and scratch directories, and a mutant digest")
+  let [endpoint, binDir, fixtureDir, scratch, mutantDigestText, ileanDigestText] := args
+    | throw (IO.userError "expected endpoint, binary, fixture and scratch directories, and two fixture digests")
   let some mutantDigest := Digest.ofString? mutantDigestText | throw (IO.userError "invalid mutant digest")
+  let some ileanDigest := Digest.ofString? ileanDigestText | throw (IO.userError "invalid .ilean digest")
+  let some proxyHash ← IO.getEnv "RECLIENT_REPROXY_SHA256"
+    | throw (IO.userError "set RECLIENT_REPROXY_SHA256 to the pinned reproxy SHA-256")
+  unless proxyHash.length == 64 && proxyHash.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do
+    throw (IO.userError "RECLIENT_REPROXY_SHA256 must contain 64 lowercase hexadecimal digits")
   let fixtureDir := FilePath.mk fixtureDir
   let scratch := FilePath.mk scratch
   let json ← IO.ofExcept <| Json.parse (← IO.FS.readFile (fixtureDir / "actions.json"))
@@ -77,9 +88,21 @@ public def main (args : List String) : IO Unit := do
   try
     let pid := (← IO.FS.readFile (r.root / "r.pid")).trimAscii.copy
     let proxySha ← sha256File (FilePath.mk s!"/proc/{pid}/exe")
-    unless proxySha.hex == "46927bff0b3c3ef8a2f9b90821a6f74b4ab2351dce9542319811d30594055b4a" do
-      throw (IO.userError s!"unexpected running reproxy {pid} SHA-256: {proxySha.hex}")
+    unless proxySha.hex == proxyHash do
+      throw (IO.userError s!"unexpected running reproxy {pid} SHA-256: {proxySha.hex}; expected {proxyHash}")
     IO.println s!"reproxy pid={pid} sha256={proxySha.hex}"
+    let duplicate := "src/Leaf.lean"
+    let rejected ← (r.run {
+      argv := #["/bin/true"], env := #[], platform, timeoutSecs
+      inputs := #[{rel := duplicate, body := .text "def leaf := 9385\n".toUTF8 false}]
+      inputAliases := #[(duplicate, duplicate)], inputDirs := #[], outputs := #[]
+      target := "planted input alias collision"
+    }).toBaseIO
+    match rejected with
+    | .error e =>
+      unless e.toString.contains s!"duplicate reclient input path: {duplicate}" do throw e
+    | .ok _ => throw (IO.userError "staging accepted the planted input alias collision")
+    IO.println s!"planted input alias refused before launching rewrapper: {duplicate}"
     let fetched := scratch / "requested"
     let mut leafOutput : Option Digest := none
     for (name, variant) in #[("Leaf", ""), ("Leaf", "source"), ("Importer", "digest"),
@@ -94,7 +117,7 @@ public def main (args : List String) : IO Unit := do
       let mut inputs := #[]
       for file in files do
         let rel := (file.drop 2).toString
-        let path ← if rel == "src/Leaf.lean" then do
+        let path ← if rel == "src/Leaf.lean" || rel == "pkg-src/Leaf.lean" then do
             let path := scratch / "Leaf.lean"
             let bytes ← IO.FS.readFile (fixtureDir / file)
             IO.FS.writeFile path (if variant == "source" then bytes.replace "9385" "9386" else bytes)
@@ -149,7 +172,7 @@ public def main (args : List String) : IO Unit := do
     let actual ← sha256File (fetched / "Leaf.olean")
     unless actual.hex == digest.hash do throw (IO.userError "fetched output digest differs")
     IO.println s!"downloaded one requested output: {digest}"
-    checkEager r fixtureDir (← fixtureObject entries "Leaf") platform
+    checkEager r fixtureDir (← fixtureObject entries "Leaf") platform digest ileanDigest
     checkLarge r digest platform
   finally
     r.stop

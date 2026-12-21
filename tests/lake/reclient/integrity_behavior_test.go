@@ -758,14 +758,18 @@ func TestServiceStampRequiresCurrentRecord(t *testing.T) {
 				cutoff = "0"
 			}
 			if strings.HasPrefix(name, "no-record-") {
-				c.probeUnavailable.Store(true)
-				fallback := []string{"LAKE_REMOTE_EXEC_FALLBACK=local"}
-				fill := integrityStampBuild(t, c, root, cutoff, fallback)
-				if fill["P.A"].Result != "local" || fill["P.B"].Result != "local" {
-					t.Fatalf("control did not locally compile both modules: %v", fill)
+				out, err := c.run(t, root, false, []string{"LAKE_USAGE_CUTOFF=" + cutoff}, "build", "-v", "+P.B")
+				if err != nil {
+					t.Fatalf("ordinary local seed: %v\n%s", err, out)
 				}
-				integrityStampBuild(t, c, root, cutoff, fallback)
-				c.probeUnavailable.Store(false)
+				for _, module := range []string{"A", "B"} {
+					var trace struct{ Remote json.RawMessage }
+					path := filepath.Join(root, integrityBuildDir, "lib/lean/P", module+".trace")
+					integrityOK(t, json.Unmarshal(integrityRead(t, path), &trace))
+					if !strings.Contains(out, "Built P."+module) || len(trace.Remote) != 0 {
+						t.Fatalf("%s was not built locally without a service record:\n%s", module, out)
+					}
+				}
 			} else {
 				integrityStampBuild(t, c, root, cutoff, nil)
 				settled := integrityStampBuild(t, c, root, cutoff, nil)
@@ -780,11 +784,15 @@ func TestServiceStampRequiresCurrentRecord(t *testing.T) {
 				integrityOK(t, os.WriteFile(file, data, 0644))
 			case "rejected-record":
 				trace := filepath.Join(root, integrityBuildDir, "lib/lean/P/A.trace")
-				var saved struct{ Remote json.RawMessage }
+				var saved struct{ Remote map[string]any }
 				integrityOK(t, json.Unmarshal(integrityRead(t, trace), &saved))
-				var compact bytes.Buffer
-				integrityOK(t, json.Compact(&compact, saved.Remote))
-				marker := fmt.Sprintf("%s.remote-rejected-%x", trace, sha256.Sum256(compact.Bytes()))
+				if len(saved.Remote) == 0 {
+					t.Fatal("the rejected-record control has no record to retire")
+				}
+				// Lake hashes the sorted compact record, not the pretty trace's key order.
+				canonical, err := json.Marshal(saved.Remote)
+				integrityOK(t, err)
+				marker := fmt.Sprintf("%s.remote-rejected-%x", trace, sha256.Sum256(canonical))
 				integrityOK(t, os.WriteFile(marker, nil, 0644))
 			}
 			rows := integrityStampBuild(t, c, root, cutoff, nil)
@@ -878,14 +886,22 @@ func TestArchiveReplayDoesNotBypassServiceWithStamp(t *testing.T) {
 	}
 	integrityOK(t, os.RemoveAll(filepath.Join(root, integrityBuildDir)))
 	c.probeUnavailable.Store(true)
-	fallback := []string{"LAKE_REMOTE_EXEC_FALLBACK=local"}
-	fill := integrityStampBuild(t, c, root, "0", fallback)
+	fill := integrityStampBuild(t, c, root, "0", nil)
 	for _, module := range []string{"P.A", "P.B"} {
 		if fill[module].Result != "local-cache" {
 			t.Fatalf("%s was not restored from its local archive: %v", module, fill)
 		}
+		var trace struct {
+			FromArchive bool
+			Remote      json.RawMessage
+		}
+		path := filepath.Join(root, integrityBuildDir, "lib/lean", strings.ReplaceAll(module, ".", "/")+".trace")
+		integrityOK(t, json.Unmarshal(integrityRead(t, path), &trace))
+		if !trace.FromArchive || len(trace.Remote) != 0 {
+			t.Fatalf("%s was not marked as an archive restore without a service record", module)
+		}
 	}
-	integrityStampBuild(t, c, root, "0", fallback)
+	integrityStampBuild(t, c, root, "0", nil)
 	c.probeUnavailable.Store(false)
 	rows := integrityStampBuild(t, c, root, "0", nil)
 	for _, module := range []string{"P.A", "P.B"} {

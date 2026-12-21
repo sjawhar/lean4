@@ -4,8 +4,102 @@
 
 source ../common.sh
 ./clean.sh
-source ../remoteExec/usage-cutoff.sh
-source ../remoteExec/usage-source.sh
+W="$PWD/work"
+OUT=.lake/build/lib/lean/T
+PYTHON=${PYTHON:-python3}
+mkdir -p "$W/tmp"
+export TMPDIR="$W/tmp" LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
+unset LAKE_REMOTE_EXEC LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES
+unset LAKE_USAGE_CUTOFF_KEEP LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_USAGE_CUTOFF_TRACE
+
+build_at() {
+  local label=$1 tree=$2 status=0
+  shift 2
+  "$LAKE" -d "$tree" build "$@" > "$W/$label.out" 2>&1 || status=$?
+  cat "$W/$label.out"
+  return "$status"
+}
+
+source_stamp() {
+  "$PYTHON" -c 'import os, sys
+s = os.stat(sys.argv[1])
+print(f"{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}")' "$1"
+}
+
+make_source_race() {
+  local tree=$1
+  mkdir -p "$tree/T"
+  printf 'name = "cutoff"\n[[lean_lib]]\nname = "T"\n' > "$tree/lakefile.toml"
+  printf '/-! The input to the cutoff fixture. -/\ndef a : Nat := 1\n' > "$tree/T/A.lean"
+  cat > "$tree/T/B.lean" <<'LEAN'
+import T.A
+/-! A user of `a` that emits a message during compilation. -/
+def b : Nat := a + 1
+#eval s!"B-eval-marker a={a}"
+LEAN
+  # Keep the mtime change observable on filesystems with coarse timestamps.
+  touch -t 200001010000 "$tree/T/B.lean"
+  cp -p "$tree/T/B.lean" "$tree/B.first"
+  source_stamp "$tree/T/B.lean" > "$tree/B.stamp"
+  cat > "$tree/B.rewritten" <<'LEAN'
+import T.A
+/-! The replacement for B has a different value and reports when it is compiled. -/
+def b : Nat := a + 2
+#eval IO.println "compiled rewritten B"
+LEAN
+}
+
+# A compiles after Lake parsed B's imports. B's replacement restores the first source before Lean exits.
+make_import_race() {
+  local tree=$1 cp_cmd restore_args
+  make_source_race "$tree"
+  cp_cmd=$(command -v cp)
+  restore_args="r#\"$tree/B.first\"#, r#\"$tree/T/B.lean\"#"
+  if [ "${2:-}" = -p ]; then restore_args="\"-p\", $restore_args"; fi
+  cat >> "$tree/B.rewritten" <<LEAN
+#eval show IO Unit from do
+  let out ← IO.Process.output {cmd := r#"$cp_cmd"#, args := #[$restore_args]}
+  unless out.exitCode == 0 do throw (IO.userError out.stderr)
+LEAN
+  cat >> "$tree/T/A.lean" <<LEAN
+#eval show IO Unit from do
+  let armed : System.FilePath := r#"$tree/armed"#
+  if ← armed.pathExists then
+    IO.FS.removeFile armed
+    IO.FS.writeFile r#"$tree/T/B.lean"# (← IO.FS.readFile r#"$tree/B.rewritten"#)
+LEAN
+  touch "$tree/armed"
+}
+
+check_preserved_source() {
+  local tree=$1 before after
+  test_cmd cmp "$tree/B.first" "$tree/T/B.lean"
+  before=$(cat "$tree/B.stamp")
+  after=$(source_stamp "$tree/T/B.lean")
+  test_exp "${before%:*}" = "${after%:*}"
+  test_exp "${before##*:}" != "${after##*:}"
+}
+
+assert_no_source_key() {
+  local stem=$1
+  test_exp ! -e "$stem.usekey"
+  if usepack_has "$stem.usepack" k; then
+    echo "FAILURE: $stem.usepack contains a usage key for the raced source" >&2
+    return 1
+  fi
+}
+
+unused_edit() {
+  printf '\ndef unused : Nat := 0\n' >> "$1/T/A.lean"
+}
+
+copy_source_reference() {
+  local tree=$1 reference=$2
+  mkdir -p "$reference/T"
+  cp "$tree/lakefile.toml" "$reference/"
+  cp "$tree/T/A.lean" "$reference/T/"
+  cp "$tree/B.first" "$reference/T/B.lean"
+}
 
 # A plain copy restores the bytes but changes the modification time.
 (

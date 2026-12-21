@@ -30,7 +30,6 @@ public structure ReclientLog where
   stdoutDigest? : Option Digest := none
   stderrDigest? : Option Digest := none
   outputs : Array LoggedOutput := #[]
-  auxiliary : Std.TreeMap String String := {}
 
 private def quoted (line : String) : Except String String :=
   (Json.parse line) >>= Json.getStr?
@@ -52,7 +51,7 @@ private def streamDigest (value : String) : Except String (Option Digest) := do
   return some digest
 
 private inductive LogMap
-  | digest | executable | auxiliary
+  | digest | executable
 
 /-- Read the fields Lake uses from `rewrapper --action_log`'s indented protobuf text. -/
 public def parseReclientLog (text : String) : Except String ReclientLog := do
@@ -86,8 +85,6 @@ public def parseReclientLog (text : String) : Except String ReclientLog := do
         outputField := some .digest
       else if line.startsWith "\toutput_file_is_executable:" then
         outputField := some .executable
-      else if line.startsWith "\tauxiliary_metadata:" then
-        outputField := some .auxiliary
       else if line == "\t}" then
         unless key?.isNone do throw "missing action log output value"
         outputField := none
@@ -104,8 +101,6 @@ public def parseReclientLog (text : String) : Except String ReclientLog := do
           | .executable =>
             unless value == "true" || value == "false" do throw "invalid action log executable bit"
             executable := executable.insert key (value == "true")
-          | .auxiliary =>
-            result := {result with auxiliary := result.auxiliary.insert key (← quoted value)}
   unless outputField.isNone && key?.isNone do throw "unterminated action log output record"
   unless #["STATUS_CACHE_HIT", "STATUS_REMOTE_EXECUTION", "STATUS_REMOTE_FAILURE",
       "STATUS_NON_ZERO_EXIT", "STATUS_TIMEOUT", "STATUS_INTERRUPTED"].contains completion do

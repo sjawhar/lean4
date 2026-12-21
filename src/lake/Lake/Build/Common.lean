@@ -464,6 +464,11 @@ If so, replays the log of the trace if available.
   (oldTrace := depTrace.mtime)
 : JobM Bool := (·.isUpToDate) <$> savedTrace.replayIfUpToDate' info depTrace oldTrace
 
+@[inline] public def SavedTrace.hasInputHash (self : SavedTrace) (inputHash : Hash) : Bool :=
+  match self with
+  | .ok data => data.depHash == inputHash
+  | _ => false
+
 /--
 Returns `true` if the saved trace exists and its hash matches `inputHash`.
 
@@ -1462,22 +1467,21 @@ it is moved into the cache's quarantine directory, with a warning; if the link f
 stays as it is, and if its rename fails, `file` stays with the entry's mode); if it does not, it
 was changed after it was produced, and it is replaced by the cache entry, with a warning.
 
-To restore `file`, the function attempts to create it as hard link to the artifact. If this fails
-(e.g., because the artifact and path are on differets drives and/or file systems), falls back to
-copying the artifact to the new path.
+Try a hard link first, then copy when the files cannot be linked. A cache entry removed before
+either can read it is a miss, not a restore error.
 
 With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.saveArtifact`).
 
 **For internal use.**
 -/
-public def restoreArtifact
+public def restoreArtifact?
   (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
-: JobM Artifact := do
-  if art.held?.isSome then return art.useLocalFile file
+: JobM (Option Artifact) := do
+  if art.held?.isSome then return some (art.useLocalFile file)
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
-    return art.useLocalFile file
+    return some (art.useLocalFile file)
   if art.path != file && (← file.pathExists) then
     if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
       -- Link it to the entry, so that later builds take the identity path above, but only to an
@@ -1510,7 +1514,7 @@ public def restoreArtifact
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
       if writeHash then writeFileHash file art.hash
-      return art.useLocalFile file
+      return some (art.useLocalFile file)
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
@@ -1519,7 +1523,11 @@ public def restoreArtifact
   createParentDirs file
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    copyFile art.path file
+    match ← (copyFile art.path file).toBaseIO with
+    | .ok _ => pure ()
+    | .error e@(.noFileOrDirectory path ..) =>
+      if path == art.path.toString then return none else error e.toString
+    | .error e => error e.toString
     -- make the local file unwritable where possible to discourage users from
     -- writing to such paths as this can corrupt the cache if the file was hard linked instead
     let r := {read := true, write := false, execution := exe}
@@ -1531,7 +1539,15 @@ public def restoreArtifact
     setAccessRightsIfChanged file ⟨r, r, r⟩
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
-  return art.useLocalFile file
+  return some (art.useLocalFile file)
+
+/-- Restore an artifact for a caller that has no build with which to replace a missing entry. -/
+public def restoreArtifact
+  (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
+: JobM Artifact := do
+  let some restored ← restoreArtifact? file art exe text writeHash
+    | error s!"cache entry disappeared while restoring {file}: {art.path}"
+  return restored
 
 /-- **For internal use only.** -/
 @[inline] public def Internal.getOutputsRef? [Functor m] [MonadBuild m] (pkg : Package) : m (Option CacheRef) :=
@@ -1594,13 +1610,12 @@ public def buildArtifactUnlessUpToDate
           getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
       let art := hit.arts
+      unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+      let some restored ← if restore then restoreArtifact? file art exe text else pure (some art)
+        | return none
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-        removeFileIfExists file
         writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := hit.remote?)
-      if restore then
-        some <$> restoreArtifact file art exe text
-      else
-        return some art
+      return some restored
     let art ← id do
       if (← pkg.isArtifactCacheWritable) then
         let restore := restore || (← pkg.restoreAllArtifacts)
@@ -1747,10 +1762,11 @@ public def restoreServiceArtifact?
       getArtifacts? inputHash savedTrace pkg target none (remoteRead := false)
     | return none
   let some record := hit.remote? | return none
+  unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+  let some art ← restoreArtifact? file hit.arts (record.executable recordExt) | return none
   unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-    removeFileIfExists file
-    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (remote? := record)
-  return some (← restoreArtifact file hit.arts (record.executable recordExt), record)
+    writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := record)
+  return some (art, record)
 
 /--
 **For internal use only.**
@@ -1800,7 +1816,8 @@ public def replayServiceArtifact
   unless (← pkg.isArtifactCacheWritable) do
     return some (← computeArtifact file ext, record?)
   if let some (art : XArtifact exe) ← getArtifactsUsingTrace? inputHash savedTrace pkg then
-    return some (← restoreArtifact file art exe, record?)
+    if let some restored ← restoreArtifact? file art exe then
+      return some (restored, record?)
   let some descr := savedTrace.artifactDescr? | return none
   let some art ← recacheArtifact? (some target) file descr.hash ext (exe := exe) (useLocalFile := true) (pin := .link)
     | return none

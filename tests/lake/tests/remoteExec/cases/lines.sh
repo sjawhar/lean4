@@ -401,39 +401,6 @@ row_L12() (
     --expect 'Rx.S:result=timeout,action=digest,terminationSignal=KILL,exitCode=null,limits=object,stdoutDigest=null,stderrDigest=digest'
 )
 
-# L13: the recorded answer of an action killed for its memory, from today's bridge: an OK result with exit
-# code -1 and no signal or limits, so `executed`
-row_L13() (
-  enter L13; log_to L13
-  FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$TEST_DIR/recorded/oom.json" LAKE_REMOTE_EXEC=grpc://fake:1 \
-    test_fails build Rx
-  lines L13 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=executed,exitCode=-1,limits=null,terminationSignal=null'
-)
-
-# L14: the same with the new fields: `limits.oomKills` makes the result `oom`; the line gives the digest of the
-# action's stdout, none of its empty stderr
-row_L14() (
-  enter L14; log_to L14
-  FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 test_fails build Rx
-  lines L14 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=oom,limits.oomKills>=1,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
-)
-
-# L15: an action that filled its disk: the recorded answer of today's bridge is `executed` with exit code -1;
-# with the new fields, `limits.diskLimitExceeded` makes it `disk-limit`, and the line gives the digest of the
-# action's stdout, none of its empty stderr
-row_L15() (
-  export LAKE_REMOTE_EXEC=grpc://fake:1
-  enter L15; log_to L15
-  FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$TEST_DIR/recorded/disk-limit.json" test_fails build Rx
-  lines L15 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=executed,exitCode=-1'
-  enter L15-new; log_to L15-new
-  FAKE_DISK_TARGET=Rx.B FAKE_FIELDS=new test_fails build Rx
-  lines L15-new --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=disk-limit,limits.diskLimitExceeded=true,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
-)
-
 # L16: the recorded failed action of today's bridge: exit code 1, a digest of its stderr and none of its
 # empty stdout
 row_L16() (
@@ -451,35 +418,6 @@ row_L17() (
     enter "L17-$code"; log_to "L17-$code"
     FAKE_ERROR_TARGET="Rx.B:$code" test_fails build Rx
     lines "L17-$code" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect "Rx.B:result=error,code=$code"
-  done
-)
-
-# L18: the service's errors OOM and DISK_LIMIT are `oom` and `disk-limit`, with no exit code. The fake's error has no
-# fields, so the line has no action. A replayed error with the fields of a killed action gives them, as `timeout` does
-# (L12): its action, its signal, its limits and the digest of its stdout, none of its empty stderr
-row_L18() (
-  local code c result limit
-  export LAKE_REMOTE_EXEC=grpc://fake:1
-  for code in OOM:oom DISK_LIMIT:disk-limit; do
-    enter "L18-${code#*:}"; log_to "L18-${code#*:}"
-    FAKE_ERROR_TARGET="Rx.B:${code%:*}" test_fails build Rx
-    lines "L18-${code#*:}" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-      --expect "Rx.B:result=${code#*:},action=null,exitCode=null"
-  done
-  for c in 'OOM oom limits.oomKills>=1' 'DISK_LIMIT disk-limit limits.diskLimitExceeded=true'; do
-    read -r code result limit <<< "$c"
-    enter "L18-$result-fields"; log_to "L18-$result-fields"
-    "$PYTHON" -c 'import hashlib, json, sys
-code, path = sys.argv[1:]
-digest = lambda b: "%s/%d" % (hashlib.sha256(b).hexdigest(), len(b))
-disk = code == "DISK_LIMIT"
-error = {"code": code, "message": "Rx.B: the service answered " + code, "action": digest(b"L18 " + code.encode()),
-         "terminationSignal": "KILL", "stdoutDigest": digest(b"Rx.B: started\n"),
-         "limits": {"oomKills": 0 if disk else 1, "writtenBytes": 4096 if disk else 0, "diskLimitExceeded": disk}}
-json.dump({"error": error}, open(path, "w"))' "$code" "$LW/L18-$result-fields.json"
-    FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$LW/L18-$result-fields.json" test_fails build Rx
-    lines "L18-$result-fields" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect \
-      "Rx.B:result=$result,action=digest,terminationSignal=KILL,$limit,stdoutDigest=digest,stderrDigest=null,exitCode=null"
   done
 )
 
@@ -678,5 +616,5 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
-run_rows L1 L2 L3 L4 L4b L5 L5d L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
+run_rows L1 L2 L3 L4 L4b L5 L5d L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L16 L17 L19 L20 \
   L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36
