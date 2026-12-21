@@ -20,7 +20,8 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
-    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete
+    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete &&
+    a.importBookkeeping == b.importBookkeeping
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -125,6 +126,8 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
+  out := arrayJsonInto (out ++ ",\"importBookkeeping\":") (um.zip extra) fun acc (e, m) =>
+    (nameJsonInto ((nameJsonInto (acc.push '[') e).push ',') m).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
