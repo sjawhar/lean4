@@ -1,0 +1,40 @@
+# The tests of the finer usage keys (LINUX-4034), per key: `KEY SUITE CASE KIND [VAR=VALUE...]`. SUITE is a directory
+# under tests/lake/tests (its cases run in every slice sN/ of it), CASE a case of the suite's harness, KIND one of
+#   control    a planted control: a change the key must rerun B for, or keep B across
+#   pair       a covered/uncovered pair: B kept with the key on, compiled on the base (TREEKEYS_BASE=1)
+#   off        the key switched off (LAKE_USAGE_KEYS_OFF): B compiles, the reason names `key-off`
+#   whole      a whole read the key keeps on purpose (a public getter, a library callback): B compiles
+#   generated  cases a generator makes: its trailing VAR=VALUE words give a small case count and a fixed seed, which
+#              a fast run sets (the full run leaves them unset)
+# A run of one case sets `CASES=CASE` in SUITE's slice that holds it. The named-test Job and the pull request body read
+# this list.
+simp usageCutoffTreeKeys tk_root_hit control
+simp usageCutoffTreeKeys tk_root_hit_pre control
+simp usageCutoffTreeKeys tk_root_simponly pair
+simp usageCutoffTreeKeys tk_root_simproc pair
+simp usageCutoffTreeKeys tk_off_simp off
+simp usageCutoffTreeKeys tk_simp_hit control
+simp usageCutoffTreeKeys tk_simp_other pair
+simp usageCutoffTreeKeys tk_struct_other pair
+simp usageCutoffTreeKeys tk_simp_insert_other pair
+simp usageCutoffTreeKeys tk_scope_inactive pair
+simp usageCutoffTreeKeys tk_simp_lit control
+simp usageCutoffTreeKeys tk_simp_noindex control
+simp usageCutoffTreeKeys tk_simp_prio control
+simp usageCutoffTreeKeys tk_simp_rev control
+simp usageCutoffTreeKeys tk_simp_unrev control
+simp usageCutoffTreeKeys tk_simp_deep control
+simp usageCutoffTreeKeys tk_simp_alias control
+simp usageCutoffTreeKeys tk_simp_eta control
+simp usageCutoffTreeKeys tk_simp_proj control
+simp usageCutoffTreeKeys tk_simp_prefix control
+simp usageCutoffTreeKeys tk_scope_active control
+simp usageCutoffTreeKeys tk_simp_unfold control
+simp usageCutoffTreeKeys tk_simp_rfl control
+simp usageCutoffTreeKeys tk_simproc_code control
+simp usageCutoffTreeKeys tk_simp_direct control
+simp usageCutoffTreeKeys tk_simp_local_erase control
+simp usageCutoffTreeKeys tk_scope_marker control
+simp usageCutoffTreeKeys tk_simp_shape control
+simp usageCutoffTreeKeys tk_simp_insert_hit control
+simp usageCutoffTreeKeys tk_simp_listed whole
