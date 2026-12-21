@@ -174,6 +174,16 @@ def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
 def noteUsageModule {α : Type u} (ext mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageModuleNative ext mod x
 
+@[never_extract, extern "lean_usage_note_module_bookkeeping"]
+def noteUsageImportBookkeepingNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
+
+/-- Records a per-module extension read that an import itself makes, apart from the compile's own reads: the header's
+deprecation check and the C emitter's per-import initializer names. The usage writer counts it as a read of the
+module as any other, and lists it apart as `importBookkeeping` when nothing else read the same pair. -/
+@[inline, never_extract]
+def noteUsageImportBookkeeping {α : Type u} (ext mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageImportBookkeepingNative ext mod x
+
 @[never_extract, extern "lean_usage_note_headers"]
 def noteUsageHeadersNative {α : Type u} (modules : @& Array Name) (x : α) : α := x
 
@@ -225,6 +235,10 @@ private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
 private def usageReadModulesNative : BaseIO (Array (Name × Name)) := pure #[]
 @[inline] def usageReadModules : BaseIO (Array (Name × Name)) :=
   if Internal.isStage0 () then pure #[] else usageReadModulesNative
+@[extern "lean_usage_read_bookkeeping"]
+private def usageReadBookkeepingNative : BaseIO (Array (Name × Name)) := pure #[]
+@[inline] def usageReadBookkeeping : BaseIO (Array (Name × Name)) :=
+  if Internal.isStage0 () then pure #[] else usageReadBookkeepingNative
 @[extern "lean_usage_read_states"]
 private def usageReadStatesNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadStates : BaseIO (Array Name) :=
