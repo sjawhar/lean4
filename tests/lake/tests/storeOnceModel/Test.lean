@@ -28,6 +28,13 @@ key does not decode to the fields that `BEq State` compares.
 `STORE_ONCE_MODEL_SYSTEMS=a,b` searches only the named fixed systems and their controls, and fails unless
 each name is exactly one fixed system.
 `STORE_ONCE_MODEL_RANK_CHECK=1` stops at a move that does not raise `State.rank`.
+`STORE_ONCE_MODEL_SET_ASIDE=2:26752,2:26816` sets sweep systems aside by key count and index in the sweep's order;
+every Job of a sweep gives the same list, and its strided shards (`STORE_ONCE_MODEL_SHARD`) skip them.
+`STORE_ONCE_MODEL_RUN=2:26752` makes a named Job: after the fixed phase it searches only these set-aside systems, one
+after another, each across all tasks on the parallel search (`exploreParallel`); it takes no `STORE_ONCE_MODEL_SHARD`
+and runs no `fullOnly` system. The named Jobs of a sweep run each set-aside system once. A malformed, out-of-universe
+or repeated name, or a run name that is not set aside, stops the run, and every run checks that its strided shards and
+the set-aside list hold each sweep system once (`checkSetAside`).
 `STORE_ONCE_MODEL_SEARCH=layered` searches in rank order and holds only the ranks still open
 (`exploreLayered`): it checks what the depth-first search checks, prints each rank's size, and traces a
 violation from per-rank fingerprint files under `$TMPDIR`. `STORE_ONCE_MODEL_SEARCH=parallel` searches a shard's
@@ -2668,6 +2675,84 @@ def universeSize (keys bound : Nat) : Nat :=
 
 def shardSize (total i n : Nat) : Nat := (total + n - i) / n
 
+/--
+Whether strided shard `shardI` of `shardN` searches sweep system `index` of the `keys`-key universe: every `shardN`-th
+system, but none that `STORE_ONCE_MODEL_SET_ASIDE` sets aside for a named Job.
+-/
+def stridedHas (setAside : Std.HashSet (Nat × Nat)) (shardI shardN keys index : Nat) : Bool :=
+  index % shardN == shardI - 1 && !setAside.contains (keys, index)
+
+/-- How many systems of a `keys`-key universe of `size` systems strided shard `shardI` of `shardN` searches. -/
+def stridedCount (setAside : Std.HashSet (Nat × Nat)) (shardI shardN keys size : Nat) : Nat :=
+  shardSize size shardI shardN -
+    setAside.fold (fun n (k, i) => if k == keys && i < size && i % shardN == shardI - 1 then n + 1 else n) 0
+
+/--
+The sweep systems that `text` names as `keys:index`, comma-separated, where `sizes keys` is the size of the
+`keys`-key universe that this run searches; the error names a malformed, unsearched or repeated name.
+-/
+def parseSweepNames (setting text : String) (sizes : Nat → Option Nat) : Except String (Array (Nat × Nat)) := do
+  let mut names : Array (Nat × Nat) := #[]
+  for part in (text.splitOn ",").filter (· != "") do
+    let fields := part.splitOn ":"
+    let some keys := (if fields.length == 2 then fields[0]? else none).bind String.toNat?
+      | throw s!"{setting}: {part} is not keys:index"
+    let some index := fields[1]?.bind String.toNat?
+      | throw s!"{setting}: {part} is not keys:index"
+    let some size := sizes keys
+      | throw s!"{setting}: {part} names a {keys}-key system, and this run searches no {keys}-key universe"
+    unless index < size do
+      throw s!"{setting}: {part} is outside the {keys}-key universe of {size} systems"
+    if names.contains (keys, index) then
+      throw s!"{setting}: {part} is named twice"
+    names := names.push (keys, index)
+  return names
+
+/-- A named Job runs only set-aside systems, since a strided shard searches every other one. -/
+def checkRun (setAside run : Array (Nat × Nat)) : Except String Unit := do
+  for (keys, index) in run do
+    unless setAside.contains (keys, index) do
+      throw s!"STORE_ONCE_MODEL_RUN: {keys}:{index} is not in STORE_ONCE_MODEL_SET_ASIDE, so a strided shard searches it too"
+
+/--
+For `shardN` strided shards: no shard searches a set-aside system, every other sweep system is in exactly one shard,
+and each shard holds as many as `stridedCount` counts. With each set-aside system in one named Job, the shards and the
+named Jobs then search each system of `sweeps` (key count and universe size) once.
+-/
+def checkSetAside (setAside : Std.HashSet (Nat × Nat)) (shardN : Nat) (sweeps : List (Nat × Nat)) :
+    Except String Unit := do
+  for (keys, size) in sweeps do
+    let mut counts := Array.replicate shardN 0
+    for index in [0:size] do
+      let shard := index % shardN + 1
+      let strided := stridedHas setAside shard shardN keys index
+      let aside := setAside.contains (keys, index)
+      if strided && aside then
+        throw s!"sweep system {keys}:{index} is set aside, and strided shard {shard}/{shardN} searches it too"
+      if !strided && !aside then
+        throw s!"sweep system {keys}:{index} is in no strided shard of {shardN} and is not set aside"
+      if strided then counts := counts.modify (shard - 1) (· + 1)
+    for shard in [1:shardN + 1] do
+      let counted := stridedCount setAside shard shardN keys size
+      unless counts[shard - 1]! == counted do
+        throw s!"strided shard {shard}/{shardN} searches {counts[shard - 1]!} {keys}-key systems and counts {counted}"
+
+/-- The sweep-name settings refuse malformed, unsearched, out-of-universe and repeated names, and run names not set aside. -/
+def checkSweepNames : IO Unit := do
+  let sizes := fun (keys : Nat) => if keys == 2 then some 454 else none
+  for text in ["2", "2:x", "2:1:3", "x:1", "3:0", "2:454", "2:1,2:1", "2:1,2:01"] do
+    if let .ok _ := parseSweepNames "STORE_ONCE_MODEL_SET_ASIDE" text sizes then
+      throw <| IO.userError s!"STORE_ONCE_MODEL_SET_ASIDE took {text}"
+  match parseSweepNames "STORE_ONCE_MODEL_SET_ASIDE" "2:0,,2:453" sizes with
+  | .ok names =>
+    unless names == #[(2, 0), (2, 453)] do
+      throw <| IO.userError s!"STORE_ONCE_MODEL_SET_ASIDE read 2:0,,2:453 as {names}"
+  | .error message => throw <| IO.userError message
+  if let .ok _ := checkRun #[(2, 0)] #[(2, 1)] then
+    throw <| IO.userError "STORE_ONCE_MODEL_RUN took a name that is not set aside"
+  if let .error message := checkSetAside (({} : Std.HashSet (Nat × Nat)).insert (2, 0) |>.insert (2, 7)) 3 [(2, 454)] then
+    throw <| IO.userError message
+
 def permutations (keys : Nat) : Array (Array Nat) :=
   if keys == 2 then #[#[0, 1], #[1, 0]]
   else #[#[0, 1, 2], #[0, 2, 1], #[1, 0, 2], #[1, 2, 0], #[2, 0, 1], #[2, 1, 0]]
@@ -3437,10 +3522,10 @@ def defaultStepBound : Nat := 3
 def stepBoundEstimates : List (Nat × Nat × Nat) := [(3, 63429, 65126), (4, 83513, 85210)]
 
 /--
-Dynamic claim across workers keeps straggler systems from idling the rest of the pool. With pulses in `parallel`, one
-worker searches each system across those tasks.
+Searches the sweep systems that `selects` (key count, index) picks. Dynamic claim across workers keeps straggler
+systems from idling the rest of the pool. With pulses in `parallel`, one worker searches each system across those tasks.
 -/
-def runSweep (full : Bool) (twoBound bound shardI shardN worker : Nat) (traceSystems : Bool)
+def runSweep (full : Bool) (twoBound bound : Nat) (selects : Nat → Nat → Bool) (worker : Nat) (traceSystems : Bool)
     (claim : IO.Ref Nat) (progress : IO.Ref Totals) (pulse : IO.Ref Stats) (parallel : Array (IO.Ref Stats) := #[]) :
     IO Unit := do
   let buckets := fun keys =>
@@ -3472,7 +3557,7 @@ def runSweep (full : Bool) (twoBound bound shardI shardN worker : Nat) (traceSys
                   if !canonical sys then continue
                   let index := indices[keys]!
                   indices := indices.set! keys (index + 1)
-                  if index % shardN != shardI - 1 then continue
+                  if !selects keys index then continue
                   let mine := shardIndex
                   shardIndex := shardIndex + 1
                   if mine < nextClaim then continue
@@ -3770,6 +3855,7 @@ def main : IO Unit := do
   checkSnapshotLinks
   checkKeptLinks
   checkHeldKeys
+  checkSweepNames
   let holdWrites ← checkHoldSequences
   let full := (← IO.getEnv "STORE_ONCE_MODEL_FULL") == some "1"
   let twoBoundEnv ← IO.getEnv "STORE_ONCE_MODEL_TWO_BOUND"
@@ -3790,14 +3876,29 @@ def main : IO Unit := do
   for name in selection?.getD (fullOnly ++ namedOnly) do
     unless (fixed.filter (·.name == name)).size == 1 do
       throw <| IO.userError s!"{name} names no single fixed system"
-  let outlier := fun (sys : System) => selection?.isNone && full && fullOnlyHere shardI shardN sys.name
+  let universeOf := fun (keys : Nat) =>
+    if keys == 2 then some (universeSize 2 twoBound) else if keys == 3 && full then some (universeSize 3 (min 9 bound)) else none
+  let setAside ← IO.ofExcept <|
+    parseSweepNames "STORE_ONCE_MODEL_SET_ASIDE" ((← IO.getEnv "STORE_ONCE_MODEL_SET_ASIDE").getD "") universeOf
+  let run ← IO.ofExcept <| parseSweepNames "STORE_ONCE_MODEL_RUN" ((← IO.getEnv "STORE_ONCE_MODEL_RUN").getD "") universeOf
+  IO.ofExcept <| checkRun setAside run
+  unless run.isEmpty do
+    if (← IO.getEnv "STORE_ONCE_MODEL_SHARD").isSome || selection?.isSome then
+      throw <| IO.userError "STORE_ONCE_MODEL_RUN takes neither STORE_ONCE_MODEL_SHARD nor STORE_ONCE_MODEL_SYSTEMS: a named Job runs only its named sweep systems after the fixed phase"
+  let asideSet := setAside.foldl (·.insert ·) ({} : Std.HashSet (Nat × Nat))
+  IO.ofExcept <| checkSetAside asideSet shardN
+    ((if full then [(3, universeSize 3 (min 9 bound))] else []) ++ [(2, universeSize 2 twoBound)])
+  let outlier := fun (sys : System) => selection?.isNone && run.isEmpty && full && fullOnlyHere shardI shardN sys.name
   let searched := fun (sys : System) => match selection? with
     | some names => names.contains sys.name
     | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name
   let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
   let initialFixedCount := (fixed.filter searched).size
-  let sweepSystems := shardSize (universeSize 2 twoBound) shardI shardN +
-    (if full then shardSize (universeSize 3 (min 9 bound)) shardI shardN else 0)
+  let sweepSystems := if !run.isEmpty then run.size else
+    stridedCount asideSet shardI shardN 2 (universeSize 2 twoBound) +
+      (if full then stridedCount asideSet shardI shardN 3 (universeSize 3 (min 9 bound)) else 0)
+  let selects : Nat → Nat → Bool :=
+    if run.isEmpty then stridedHas asideSet shardI shardN else fun keys index => run.contains (keys, index)
   let expected := if selection?.isSome then fixedCount else fixedCount + sweepSystems
   IO.println s!"universe-counts two-key-by-size={universeCounts 2} two-key=64800 three-key-by-size={universeCounts 3} selected-systems={expected}"
   IO.println s!"tasks={tasks} source={source} full={full} two-key-bound={twoBound} step-bound={bound} shard={shardI}/{shardN} jobs-limit=8 deadline-limit=84600"
@@ -3828,14 +3929,15 @@ def main : IO Unit := do
       let claim ← IO.mkRef 0
       let outliers := fixedItems outlier
       next.set 0
-      -- Several systems keep the tasks busier one to a task than one at a time across all of them.
-      if parallelSearch && outliers.isEmpty && sweepSystems == 1 then
+      -- Several systems keep the tasks busier one to a task than one at a time across all of them; the named
+      -- systems are set aside because one task is too slow for each of them.
+      if !run.isEmpty || (parallelSearch && outliers.isEmpty && sweepSystems == 1) then
         if let some (worker, progress, pulse) := inputs[0]? then
-          runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse pulses
+          runSweep full twoBound bound selects worker traceSystems claim progress pulse pulses
       else
         let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
           fixedWorker outliers next progress pulse failures
-          runSweep full twoBound bound shardI shardN worker traceSystems claim progress pulse
+          runSweep full twoBound bound selects worker traceSystems claim progress pulse
         for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
     let failed ← failures.get
     unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
