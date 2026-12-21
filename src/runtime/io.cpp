@@ -114,7 +114,22 @@ struct read_record_entry {
     bool header = false;  // made by the header's import
     bool code = false;    // made by compile-time code
     bool created = false; // the operation allocated the object
+    // The bytes that reads through this open handed back, from the start of the file: `<count>:<FNV-1a 64, hex>`, or
+    // `varied` when two handles of the same object read different bytes, or a handle wrote, rewound or truncated
+    std::string read;
 };
+// FNV-1a 64 over `n` bytes, from `h` (`lean_read_record_digest` computes the same for Lake)
+static uint64_t fnv1a(uint64_t h, unsigned char const * p, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+static constexpr uint64_t fnv1a_offset = 0xcbf29ce484222325ULL;
+// Each open handle for reading whose object the record holds, with the digest of the bytes read through it so far
+struct read_digest { read_record_key key; uint64_t hash = fnv1a_offset; uint64_t count = 0; bool valid = true; };
+static std::unordered_map<FILE *, read_digest> & read_digests() {
+    static std::unordered_map<FILE *, read_digest> m;
+    return m;
+}
 static std::map<read_record_key, read_record_entry> & read_record() {
     static std::map<read_record_key, read_record_entry> m;
     return m;
@@ -216,6 +231,67 @@ extern "C" LEAN_EXPORT void lean_io_record_fd(char const * path, char const * op
     lean_io_record_observe(path, op, fstat(fd, &st) == 0 ? &st : nullptr, created, nullptr);
 }
 
+/* Folds the digest of `d`'s handle into its entry: the first one sets it, a different one makes it `varied`. Called
+   with the record's mutex held. */
+static void fold_read_digest(read_digest const & d) {
+    auto it = read_record().find(d.key);
+    if (it == read_record().end() || (d.count == 0 && d.valid)) return;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%llu:%016llx", (unsigned long long)d.count, (unsigned long long)d.hash);
+    std::string r = d.valid ? std::string(buf) : std::string("varied");
+    if (it->second.read.empty()) it->second.read = r;
+    else if (it->second.read != r) it->second.read = "varied";
+}
+
+/* `fp`, opened for reading at `path` (the object of `fd`) by the operation `op`, starts a read digest
+   (`read_record_entry::read`). */
+extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp) {
+    if (!read_record_active()) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return;
+    read_digest d;
+    d.key.spelling = record_path(path);
+    d.key.op = op;
+    d.key.dev = std::to_string(static_cast<unsigned long long>(st.st_dev));
+    d.key.ino = std::to_string(static_cast<unsigned long long>(st.st_ino));
+    lock_guard<mutex> lock(read_record_mutex());
+    read_digests()[fp] = d;
+}
+
+/* `n` bytes at `p` that a read through `fp` handed back. */
+extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it == read_digests().end()) return;
+    it->second.hash = fnv1a(it->second.hash, static_cast<unsigned char const *>(p), n);
+    it->second.count += n;
+}
+
+/* A write, rewind or truncate through `fp`: the bytes read through it are no longer a prefix of one content. */
+static void record_read_moved(FILE * fp) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it != read_digests().end()) it->second.valid = false;
+}
+
+/* `fp` closes: its digest goes into its entry. */
+extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp) {
+    if (!g_read_record_on.load(std::memory_order_acquire)) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_digests().find(fp);
+    if (it == read_digests().end()) return;
+    fold_read_digest(it->second);
+    read_digests().erase(it);
+}
+
+/* ReadRecord.digest : (@& ByteArray) → USize → UInt64: FNV-1a 64 over the first `n` bytes, as the record's `read`. */
+extern "C" LEAN_EXPORT uint64_t lean_read_record_digest(b_obj_arg bytes, size_t n) {
+    size_t m = lean_sarray_size(bytes);
+    return fnv1a(fnv1a_offset, lean_sarray_cptr(bytes), n < m ? n : m);
+}
+
 /* Records `op` on `path` with the object `path` names now (`stat`, following links); as failed if it names none. */
 extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * op) {
     if (!read_record_active()) return;
@@ -263,11 +339,13 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
 }
 
 /* ReadRecord.take : IO (Array (Array String)): each observation so far, sorted, as `#[spelling, op, phases, state, dev,
-   ino, created]` (phases `h`, `c` or `hc`; created `1` or `0`); recording goes on */
+   ino, created, read]` (phases `h`, `c` or `hc`; created `1` or `0`; read the digest of the bytes reads through it
+   handed back, or empty); recording goes on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
     std::vector<std::pair<read_record_key, read_record_entry>> entries;
     {
         lock_guard<mutex> lock(read_record_mutex());
+        for (auto & d : read_digests()) fold_read_digest(d.second);
         entries.assign(read_record().begin(), read_record().end());
     }
     object * arr = array_mk_empty();
@@ -281,6 +359,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
         row = lean_array_push(row, mk_string(e.first.dev));
         row = lean_array_push(row, mk_string(e.first.ino));
         row = lean_array_push(row, mk_string(e.second.created ? "1" : "0"));
+        row = lean_array_push(row, mk_string(e.second.read));
         arr = lean_array_push(arr, row);
     }
     return io_result_mk_ok(arr);
@@ -308,6 +387,7 @@ static void io_handle_finalizer(void * h) {
     // not panic as finalizing a handle that already is in an invalid state
     // (broken pipe etc.) should work and not terminate the process. The same
     // decision was made for `std::fs::File` in the Rust stdlib.
+    lean_io_record_read_closed(static_cast<FILE *>(h));
     fclose(static_cast<FILE *>(h));
 }
 
@@ -661,6 +741,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (!fp) {
         return io_result_mk_error(decode_io_error(errno, filename));
     } else {
+        if (mode == 0 || mode == 3) lean_io_record_read_handle(fname, "open", fd, fp);
         return io_result_mk_ok(io_wrap_handle(fp));
     }
 }
@@ -814,6 +895,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_flush(b_obj_arg h) {
 /* Handle.rewind : (@& Handle) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_rewind(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     if (!std::fseek(fp, 0, SEEK_SET)) {
         return io_result_mk_ok(box(0));
     } else {
@@ -824,6 +906,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_rewind(b_obj_arg h) {
 /* Handle.truncate : (@& Handle) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_truncate(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
 #ifdef LEAN_WINDOWS
     if (!_chsize_s(_fileno(fp), _ftelli64(fp))) {
 #else
@@ -847,6 +930,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbyte
         return io_result_mk_ok(res);
     }
     usize n = std::fread(lean_sarray_cptr(res), 1, nbytes, fp);
+    lean_io_record_read_bytes(fp, lean_sarray_cptr(res), n);
     if (n > 0) {
         lean_sarray_set_size(res, n);
         return io_result_mk_ok(res);
@@ -863,6 +947,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbyte
 /* Handle.write : (@& Handle) → (@& ByteArray) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_write(b_obj_arg h, b_obj_arg buf) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     usize n = lean_sarray_size(buf);
     usize m = std::fwrite(lean_sarray_cptr(buf), 1, n, fp);
     if (m == n) {
@@ -900,6 +985,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
         }
     }
     LEAN_IO_UNLOCK_FILE(fp);
+    lean_io_record_read_bytes(fp, result.data(), result.size());
 
     if (std::ferror(fp)) {
         return io_result_mk_error(decode_io_error(errno, nullptr));
@@ -915,6 +1001,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
 /* Handle.putStr : (@& Handle) → (@& String) → IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_put_str(b_obj_arg h, b_obj_arg s) {
     FILE * fp = io_get_handle(h);
+    record_read_moved(fp);
     usize n = lean_string_size(s) - 1; // - 1 to ignore the terminal NULL byte.
     usize m = std::fwrite(lean_string_cstr(s), 1, n, fp);
     if (m == n) {

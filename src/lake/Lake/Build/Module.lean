@@ -1008,7 +1008,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let reads ← ModuleReads.load mod.readsFile fresh
     let readsTrace? ← reads.trace?
     let neededRaw ← (← mod.lib.neededInputFiles).filterMapM fun (p, text) => do
-      if text then return some ((← computeTrace p).withCaption s!"raw: {p}") else return none
+      if text then
+        let t : BuildTrace ← computeTrace p
+        return some (t.withCaption s!"raw: {p}")
+      else return none
     let baseInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
@@ -2855,7 +2858,9 @@ def Module.buildLean
       let needed ← mod.lib.neededInputFiles
       let rawFiles := #[abs mod.setupFile] ++ setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) ++
         needed.map (abs ·.1)
-      let rawBefore ← rawFiles.mapM fun p => return (p, (← computeBinFileHash p |>.toBaseIO).toOption)
+      let rawBefore ← rawFiles.mapM fun (p : String) =>
+        return (p, (← computeBinFileHash (FilePath.mk p) |>.toBaseIO).toOption)
+      let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
       let mut imports : Std.HashSet String := {}
       for (_, a) in setup.importArts do
         for part in a.toArrays do
@@ -2872,10 +2877,7 @@ def Module.buildLean
       -- a keyed object other than the one at its name, or a keyed file whose bytes changed while it ran, gets no key:
       -- a trace no build matches, no usage key, and no cache entry (`cacheOutputs` checks the record)
       let verdict ← ModuleReads.ofLeanRecord leanReads inputs
-      let mut unchanged := verdict.unchanged
-      for p in verdict.rehash do
-        let before := (rawBefore.find? (·.1 == p)).bind (·.2)
-        unless before.isSome && before == (← computeBinFileHash p |>.toBaseIO).toOption do unchanged := false
+      let unchanged := verdict.unchanged && (← verdict.check hashBefore)
       let reads := verdict.reads
       let keyed := reads.known && unchanged
       unless keyed do

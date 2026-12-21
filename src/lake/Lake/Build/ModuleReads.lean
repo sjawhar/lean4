@@ -9,6 +9,7 @@ public import Lake.Build.Trace
 public import Std.Data.HashSet
 public import Std.Data.HashMap
 import Lean.Data.Json
+import Lean.Util.ReadRecord
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -178,13 +179,31 @@ public structure ReadInputs where
 /--
 The verdict on a compile's record: its record (`ModuleReads`); whether every keyed object it reached is the one at
 its name after the compile (else the compile gets no key, as for a file that changed while it ran); and the keyed
-files whose bytes it read (the files of `ReadInputs.raw`), which the caller hashes again to compare with their hashes
-before the compile.
+files whose bytes it read (the files of `ReadInputs.raw`), each with the digest of the bytes its reads handed back
+(the entry's `read`, empty for a `dlopen` or an `exec`), which the caller checks against the file's bytes after the
+compile and their hash before it (`ReadVerdict.check`).
 -/
 public structure ReadVerdict where
   reads : ModuleReads
   unchanged : Bool
-  rehash : Array String
+  rehash : Array (String × String)
+
+/--
+Whether each keyed file of `v.rehash` holds, after the compile, the bytes it held before (`before`, its hash then)
+and, where its reads handed back bytes, began with exactly those bytes (the entry's `read`): a file rewritten during
+the compile and back again, which a hash after the compile alone misses, gives a digest that differs.
+-/
+public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash) : BaseIO Bool := do
+  for (p, read) in v.rehash do
+    let .ok bytes ← (IO.FS.readBinFile p).toBaseIO | return false
+    unless before p == some (Hash.ofByteArray bytes) do return false
+    if read.isEmpty then continue
+    let [count, hex] := read.splitOn ":" | return false
+    let some n := count.toNat? | return false
+    if n > bytes.size then return false
+    let d := Lean.ReadRecord.digest bytes n.toUSize
+    unless hex == String.ofList ((Nat.toDigits 16 d.toNat).leftpad 16 '0') do return false
+  return true
 
 /--
 The verdict on the record that `lean --reads` wrote at `file` (`Lean.ReadRecord`, version 5), given what Lake handed
@@ -210,7 +229,7 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   let .ok j := Json.parse text | return unknown
   unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
-  unless reads.all (·.size == 7) do return unknown
+  unless reads.all (·.size == 8) do return unknown
   let underRoot (p : String) : Bool := inp.roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
@@ -227,9 +246,10 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
       createdIn := createdIn.insert (parentOf p) ((createdIn.getD (parentOf p) #[]).push name)
   let mut first? : Option (String × String) := none
   let mut unchanged := true
-  let mut rehash : Array String := #[]
+  let mut rehash : Array (String × String) := #[]
   for r in reads do
-    let (spelling, op, phases, state, dev, ino, created) := (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!)
+    let (spelling, op, phases, state, dev, ino, created, read) :=
+      (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!)
     let p? := normalizePath spelling
     let id := (dev, ino)
     -- Scratch
@@ -249,10 +269,14 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
       | some p, "open" | some p, "mmap" | some p, "digest" | some p, "dlopen" | some p, "exec" =>
         if dev == "" then pure (underRoot p)
         else if underRoot p then pure true
+        else if read == "varied" then
+          -- Reads that handed back no prefix of one content (a write, rewind or truncate through the handle, or two
+          -- handles that read different bytes): the key determines no bytes they saw
+          pure false
         else if inp.raw.contains p || (inp.imports.contains p && !(inp.cutoff && phases.contains 'c')) then do
           -- The object it reached is the one at that name now, and a raw file's bytes are compared after the compile
           unless (← identityOf p) == id do unchanged := false
-          if inp.raw.contains p then rehash := rehash.push p
+          if inp.raw.contains p then rehash := rehash.push (p, read)
           pure true
         else pure false
       | _, _ => pure false
@@ -261,6 +285,6 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
     | none => {}
-  return {reads, unchanged, rehash := rehash.qsort (fun a b => compare a b == .lt)}
+  return {reads, unchanged, rehash := rehash.qsort (fun a b => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt))}
 
 end Lake

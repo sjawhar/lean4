@@ -80,7 +80,10 @@ with no warning (KEPT), else NO KEY:
   nokey-listing   lists `data/`
   nokey-create    creates `data/made.txt` with `.writeNew` (a fixed name in a directory that existed before: its success
                   observed the name's absence) and removes it
-  keyed-control   reads `data/sel.txt`, declared: KEPT (the control: the no-key rows lose their key for the observation)
+  nokey-rewind    reads one byte of `data/sel.txt`, declared, rewinds the handle (the only move a handle has besides
+                  reading on) and reads it all: its reads handed back no prefix of one content, so no key
+  keyed-control   reads `data/sel.txt`, declared, sequentially: KEPT (the control: the no-key rows lose their key for
+                  the observation)
   scratch-keep    writes and reads a file of `IO.FS.withTempFile`: KEPT
   scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
                   directories: KEPT
@@ -427,6 +430,8 @@ RULE = {
     "nokey-listing": ('pure (toString (← System.FilePath.readDir "data").size)', False),
     "nokey-create": ('do\n    let h ← IO.FS.Handle.mk "data/made.txt" .writeNew\n    h.putStr "x"\n    h.flush\n'
                      '    IO.FS.removeFile "data/made.txt"\n    pure "made"', False),
+    "nokey-rewind": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    discard <| h.read 1\n    h.rewind\n'
+                     '    return String.fromUTF8! (← h.read 64)', True),
     "keyed-control": ('IO.FS.readFile "data/sel.txt"', True),
     "scratch-keep": ('IO.FS.withTempFile fun h t => do\n    h.putStr "a"\n    h.flush\n    IO.FS.readFile t', False),
     "scratchdir-keep": ('IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'

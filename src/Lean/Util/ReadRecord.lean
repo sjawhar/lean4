@@ -27,8 +27,10 @@ open, `IO.FS.createDir`) or `mktemp` (an allocation at a random name: `IO.FS.cre
 phases: the header's import (`h`, `whileHeader`), compile-time code (`c`), or both; the object's state as the operation
 found it (`absent`, or its kind, size and modification time; for `readdir`, `list:` and the names it returned, sorted,
 joined by `/`); the device and inode of the object it reached, from the descriptor where it opened one, empty if it
-failed; and whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was absent and
-the allocation succeeded).
+failed; whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was absent and the
+allocation succeeded); and, for an `open` or a `digest`, the bytes that reads through its handle handed back, from the
+start of the file, as `<count>:<FNV-1a 64, 16 hex digits>` (`digest`), `varied` if two handles of the same object read
+different bytes or one wrote, rewound or truncated, and empty otherwise.
 
 Not recorded: a raw system call (e.g., in a precompiled extern), which is code written to evade the record, what a
 program the compile runs does, past the program's own file, and, during the header's import only, Lean's search for a
@@ -45,11 +47,15 @@ def version : Nat := 5
 opaque start : IO Unit
 
 /--
-Each observation so far, sorted, as `#[spelling, op, phases, state, dev, ino, created]` (see the module doc);
+Each observation so far, sorted, as `#[spelling, op, phases, state, dev, ino, created, read]` (see the module doc);
 recording goes on.
 -/
 @[extern "lean_io_take_read_record"]
 opaque take : IO (Array (Array String))
+
+/-- FNV-1a 64 over the first `n` bytes of `bytes`: the hash in an entry's `read` (`<count>:<hash, 16 hex digits>`). -/
+@[extern "lean_read_record_digest"]
+opaque digest (bytes : @& ByteArray) (n : USize) : UInt64
 
 @[extern "lean_io_read_record_header_begin"] private opaque beginHeader : IO Unit
 @[extern "lean_io_read_record_header_end"] private opaque endHeader : IO Unit
@@ -65,7 +71,7 @@ def whileHeader (act : IO α) : IO α := do
 
 /--
 Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …,
-"reads": [[spelling, op, phases, state, dev, ino, created], …]}`, with the working directory (on the build service, the
+"reads": [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the build service, the
 action's input root) and the toolchain directory and library directory this `lean` runs from (`getBuildDir`,
 `getLibDir`).
 -/

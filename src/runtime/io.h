@@ -34,6 +34,11 @@ extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const
 extern "C" LEAN_EXPORT void lean_io_record_fd(char const * path, char const * op, int fd, uint8_t created);
 extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * op);
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd);
+/* A handle `fp` opened for reading at `path` (`fd`) by `op` digests the bytes reads through it hand back
+   (`lean_io_record_read_bytes`), into its entry when it closes (`lean_io_record_read_closed`). */
+extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp);
+extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n);
+extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp);
 void initialize_io();
 void finalize_io();
 }
