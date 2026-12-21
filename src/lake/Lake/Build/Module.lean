@@ -2063,6 +2063,10 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleRea
   let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile inputs handed.imports handed.outputs handed.sysroot
     handed.cutoff
   removeFileIfExists mod.serviceReadsFile
+  -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
+  if let some (p, op) := reads.first? then
+    logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets no key \
+      and compiles on every build; to key a file it reads, declare it in the library's `needs`"
   return reads
 
 /-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not

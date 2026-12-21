@@ -72,8 +72,9 @@ keeps it. Sub-cases, by how it reads:
              else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
              (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
 Rule rows (`rule_case`, c-seal's layer-1 cases), each one tree built twice, in both ways, with only the path the row
-observes changed between the builds (`RULE_CHANGE`): a no-key row's second build must compile `T.N` again, warn that
-the key does not determine the observation, naming the path, and print the value a fresh build prints (NO KEY), else
+observes changed between the builds (`rule_change`): a no-key row's second build must compile `T.N` again, warn that
+the key does not determine the observation, naming the path, and print the value a fresh build prints, with no usage key
+for `T.N` and nothing of its outputs in the row's own Lake cache (NO KEY; KEYED OR PUBLISHED if it wrote either), else
 KEPT (stale); a keyed row's second build, after an edit that changes nothing it reads, must keep `T.N` with no warning
 (KEPT), else NO KEY:
   nokey-read      reads `data/other.txt`, which nothing declares; it changes
@@ -458,6 +459,25 @@ RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadat
              "nokey-rewind": "data/sel.txt"}
 
 
+def no_usekey(t):
+    """Whether `T.N` has no usage key: no `.usekey` and no part `k` in its pack (`Lake.UsagePack`'s header line)."""
+    lib = t / ".lake/build/lib/lean/T"
+    if (lib / "N.usekey").exists():
+        return False
+    pack = lib / "N.usepack"
+    if not pack.exists():
+        return True
+    header = pack.read_bytes().split(b"\n", 1)[0].decode()
+    return "k=-" in header.split()
+
+
+def published_nothing(t, cache):
+    """Whether Lake's cache `cache` holds no file with the bytes of `T.N`'s `.olean` or `.ilean`."""
+    lib = t / ".lake/build/lib/lean/T"
+    outs = {f.read_bytes() for f in (lib / "N.olean", lib / "N.ilean") if f.exists()}
+    return not any(f.is_file() and f.read_bytes() in outs for f in cache.rglob("*")) if cache.exists() else True
+
+
 def names_path(label, part):
     """Whether the build's warning that the key does not determine an observation names `part` of its path."""
     return any(WARNING in l and part in l for l in (ROOT / (label + ".log")).read_text().splitlines())
@@ -507,9 +527,12 @@ def rule_case(name, way):
     tmpfile.write_text("a\n")
     rule_tree(t, body.replace("@TMPFILE@", str(tmpfile)), declared)
     (t / "data/link").symlink_to("sel.txt")
-    r0 = run(t, f"{name}-{way}-0", cutoff)
+    # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
+    cache = ROOT / f"{name}-{way}-cache"
+    cached = {} if name in KEYED_RULES else {"LAKE_CACHE_DIR": str(cache), "LAKE_ARTIFACT_CACHE": "true"}
+    r0 = run(t, f"{name}-{way}-0", cutoff, cached)
     rule_change(name, t)
-    r1 = run(t, f"{name}-{way}-1", cutoff)
+    r1 = run(t, f"{name}-{way}-1", cutoff, cached)
     # The fresh value after the change: a tree of the second state built from scratch
     fresh_t = ROOT / f"{name}-{way}-fresh"
     shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
@@ -521,7 +544,7 @@ def rule_case(name, way):
     elif keyed:
         status = "KEPT" if not r1["built"] and not warned(label) else "NO KEY"
     elif r1["built"] and warned(label) and r1["value"] == fresh["value"] and names_path(label, RULE_PATH[name]):
-        status = "NO KEY"
+        status = "NO KEY" if no_usekey(t) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
@@ -590,7 +613,9 @@ def renamed_case(way):
             entry.rename(made[0] / "entry.txt")
             print("RENAMED: an entry into", made[0], flush=True)
     # The compile's temporary directory is under `TMPDIR`, which the compile gets as a declared variable
-    extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir)}
+    cache = ROOT / f"renamed-{way}-cache"
+    extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir), "LAKE_CACHE_DIR": str(cache),
+             "LAKE_ARTIFACT_CACHE": "true"}
     r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
     r1 = run(t, f"renamed-{way}-1", cutoff, extra)
     # The first build's compile listed the renamed entry: no key, which it names; the second build compiles again
@@ -598,7 +623,7 @@ def renamed_case(way):
     if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
         status = "INVALID"
     elif r1["built"] and names_path(label, str(tmpdir)):
-        status = "NO KEY"
+        status = "NO KEY" if no_usekey(t) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
