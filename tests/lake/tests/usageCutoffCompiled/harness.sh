@@ -4,6 +4,14 @@
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
+# With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
+# writes a state's files, the cases `module-exceptions.txt` lists are skipped, and those `module-xfail.txt` lists are
+# expected to fail.
+fixtures_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+modulize() { if [ "${MODULE_FIXTURES:-}" = 1 ]; then python3 "$fixtures_dir/modulize.py"; fi; }
+# reads.sh finds the refusals' digest script in the current directory, which a module driver is not.
+if [ "${MODULE_FIXTURES:-}" = 1 ]; then rf_digest=$fixtures_dir/../usageCutoffRefusals/usagedigest.lean; fi
 
 rm -rf work
 mkdir -p work/cut work/fresh
@@ -49,8 +57,9 @@ observe() {
   done
 }
 
-# The `.olean`, `.ilean` and `.ir` files below build directory `$1`.
-build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' \)); }
+# The `.olean` (with a `module` file's `.olean.server` and `.olean.private`), `.ilean`, `.ir` and `.ir.sig` files below
+# build directory `$1`.
+build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' \)); }
 
 # Builds case `$1` both ways and compares. With `$2 = cache`, both cutoff-on builds use an artifact cache
 # shared with a second state-1 tree (`work/cut/CASE_cache.shared`), which is built from it and compared too;
@@ -69,7 +78,7 @@ run_case() {
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
   fi
-  if ! (cd "$cut" && "${c}_s0" && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
+  if ! (cd "$cut" && "${c}_s0" && modulize && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
     cat "cut/$n.0.log"
     echo "FAILURE: $n: state 0 does not build"
     return 2
@@ -81,7 +90,7 @@ run_case() {
       return 1
     fi
   fi
-  (cd "$cut" && "${c}_s1")
+  (cd "$cut" && "${c}_s1" && modulize)
   rc=0
   (cd "$cut" && env "${env[@]}" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
@@ -92,13 +101,13 @@ run_case() {
     cutrc=$((cutrc + rc))
     (cd "$cut" && observe $rc ../$n.2.log) > cut/$n.obs2
     mkdir -p "cut/$n.shared"
-    (cd "cut/$n.shared" && "${c}_s0" && "${c}_s1")
+    (cd "cut/$n.shared" && "${c}_s0" && modulize && "${c}_s1" && modulize)
     rcs=0
     (cd "cut/$n.shared" && env "${env[@]}" "$LAKE" build -v > ../$n.shared.log 2>&1) || rcs=$?
     (cd "cut/$n.shared" && observe $rcs ../$n.shared.log) > cut/$n.shared.obs
   fi
   rc=0
-  (cd "$fresh" && "${c}_s0" && "${c}_s1" && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
+  (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
   for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
@@ -116,9 +125,24 @@ run_case() {
       fi
     done
   done
-  if declare -F "${c}_c_check" > /dev/null && ! (cd "$cut" && "${c}_c_check"); then
+  # In module form a case may check what the module system makes of it instead (`NAME_module_c_check`), and a case
+  # `module-pinned.txt` lists checks that its observer compiled for the IR pin (its importer loads the IR of a module
+  # whose code it runs, so any change of that IR compiles it) in place of its keep.
+  local check="${c}_c_check"
+  local pinned=
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
+    if declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
+    pinned=$(awk -v c="$c" '$1 == c { print $2; exit }' "$fixtures_dir/module-pinned.txt")
+  fi
+  if [ -n "$pinned" ]; then
+    if ! grep -qF "usage cutoff: decision T.$pinned: compile: a part of a \`module\` file of its closure that its key pins changed" \
+        "cut/$n.1.log"; then
+      ok=0
+      echo "FAILURE: $n: T.$pinned did not compile for its key's pins (module-pinned.txt)"
+    fi
+  elif declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
     ok=0
-    echo "FAILURE: $n: ${c}_c_check failed in $cut"
+    echo "FAILURE: $n: $check failed in $cut"
   fi
   # The cutoff's promise is that what it keeps is what a clean build produces. For the cutoff tree, and in cache
   # mode for the tree restored from the shared cache, the clean build has the cutoff on (a build without it
@@ -158,7 +182,12 @@ run_case() {
   done
   if [ $ok = 0 ]; then
     echo "-- the cutoff build of state 1 (cut/$n.1.log):"
-    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined' "cut/$n.1.log" | grep -v 'c\.o' || true
+    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|usage cutoff: decision [^ ]+: ' "cut/$n.1.log" |
+      grep -v 'c\.o' || true
+    # a module without a key compiles: why each module of every state got none (`usage cutoff: key M: none`)
+    for log in cut/$n.*.log; do
+      grep -H 'usage cutoff: key [^ ]*: none: ' "$log" || true
+    done
     return 1
   fi
 }
@@ -1399,6 +1428,11 @@ collide_drop_loser_s0() {
 }
 collide_drop_loser_s1() { printf 'import Lean\ndef zdummy : Nat := 1\n' > T/Z.lean; }
 collide_drop_loser_c_check() { grep -qE 'Replayed T\.C( |$)' ../collide_drop_loser.1.log; }
+# In module form `Z` gets `meta import Lean` in state 0 only (its `run_cmd` runs code; `modulize.py`), so `Z`'s header
+# imports change, and `C`, whose closure holds `module` files, compiles for its flat closure check.
+collide_drop_loser_module_c_check() {
+  grep -qF 'decision T.C: compile: its import closure changed' ../collide_drop_loser.1.log
+}
 
 # `K` defines the kernel constant `foo.$1`, which `C` calls, and `Z` registers an IR declaration of that name in
 # state 1. `collide_shape`: `K` before `Z`, with `_cstage2`, a shape for which a resolver may rank compiled names first
@@ -1878,7 +1912,7 @@ td_check() {
     out=$("$LAKE" env lean TableIn$m.lean 2>&1) || { echo "$out"; return 1; }
     echo "$m: $out"
     want=true
-    if [ "$1" = hq ] && ! echo "$out" | grep -q ' hq=T\.K$'; then want=false; fi
+    if [ "$1" = none ] || { [ "$1" = hq ] && ! echo "$out" | grep -q ' hq=T\.K$'; }; then want=false; fi
     echo "$out" | grep -q "^T.A holds=$want equal=true fresh=" || return 1
   done
 }
@@ -1902,6 +1936,10 @@ td_hint_c_check() {
   p=$(td_fresh P) q=$(td_fresh Q)
   [ -n "$p" ] && [ "$p" != "$q" ]
 }
+# In module form `A` imports `K` at its exported level, so its record answers `T.hQ` with `K`'s exported digest, while
+# each `TableIn` script, a non-`module` file, loads `K`'s private part: the record holds in none of them, and each
+# computes the digest itself.
+td_hint_module_c_check() { td_check none; }
 
 # A control for the comparison of failing builds: `scoped_inst` with a module `N` that fails in state 1, so the
 # build fails while `M` and `W` are kept; the outputs both builds produced must still agree.
@@ -1935,6 +1973,9 @@ hard_recording_s1() {
   nonbuiltin_y "$(hard_try 'run_meta Lean.usageRecordingRef.set false')" 'def y : List Nat := myMap k [0]'
 }
 hard_recording_c_check() { hard_rejected hard_recording && grep -qE 'Built T\.M( |$)' ../hard_recording.1.log; }
+# In module form `Y`'s specialization-cache entry is not exported (the cache exports nothing at the exported level), so
+# `M`, which loads `Y`'s `.olean` alone, never sees it: a fresh `M` compiles as before, and the cutoff keeps it.
+hard_recording_module_c_check() { hard_rejected hard_recording && grep -qE 'Replayed T\.M( |$)' ../hard_recording.1.log; }
 
 hard_usedbychecks_a() { printf 'def hardval : Nat := %s\n' "$1" > T/A.lean; }
 hard_usedbychecks_s0() {
@@ -2245,6 +2286,8 @@ perkey_unrelated_spec_c_check() { grep -qE 'Replayed T\.M( |$)' ../perkey_unrela
 perkey_provider_s0() { perkey_files ''; }
 perkey_provider_s1() { perkey_provider_folder_s1; }
 perkey_provider_c_check() { grep -qE 'Built T\.M( |$)' ../perkey_provider.1.log; }
+# In module form `Y`'s new specialization-cache entry is not exported, as in `hard_recording`: `M` is kept.
+perkey_provider_module_c_check() { grep -qE 'Replayed T\.M( |$)' ../perkey_provider.1.log; }
 
 # Two entries of one provider, or two spellings of one key, decide which specialization a fresh `M` reuses; a
 # kept `M` must match the fresh build. `Y` provides entries for the key `M` looks up (`myMap k`): two for the same
@@ -2556,11 +2599,28 @@ if [ -z "$cases" ]; then
 fi
 failed=()
 # `NAME:cache` runs a case with the artifact cache (see `run_case`).
+# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`;
+# a case that fails for a named defect or a missing member outside the usage cutoff (`module-xfail.txt` with
+# `MODULE_FIXTURES=1`, or a variable `NAME_xfail` naming it) ends with `CASE NAME: XFAIL` when it fails and
+# `CASE NAME: XPASS` once that is fixed, and neither fails the test.
 for c in $cases; do
+  xfail_var="${c%:cache}_xfail"
+  xfail=${!xfail_var:-}
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
+    skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
+    if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
+    if [ -z "$xfail" ]; then
+      xfail=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
+    fi
+  fi
+  rc=0
   case $c in
-    *:cache) run_case "${c%:cache}" cache || failed+=("$c") ;;
-    *) run_case $c || failed+=($c) ;;
+    *:cache) run_case "${c%:cache}" cache || rc=$? ;;
+    *) run_case $c || rc=$? ;;
   esac
+  if [ -n "$xfail" ]; then
+    if [ $rc = 0 ]; then echo "CASE $c: XPASS $xfail"; else echo "CASE $c: XFAIL $xfail"; fi
+  elif [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
 done
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases differing from a fresh build: ${failed[*]}"

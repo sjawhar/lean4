@@ -14,7 +14,9 @@ import sys
 PACKAGE = 'cutoff'
 REMOTE_LIB = f'lib/{PACKAGE}.0/'
 LEGACY = {'u', 'v', 'k'}
-KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'closure', 'extra', 'importer', 'input', 'log'}
+KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'pins', 'flat', 'closure', 'extra', 'importer', 'input', 'log'}
+# A `module` file's key also binds its `.olean.server` and `.olean.private` and its importers' exported view (LINUX-2693).
+MODULE_KEY_FIELDS = KEY_FIELDS | {'server', 'private', 'importerE'}
 
 
 def read_json(path):
@@ -132,7 +134,8 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
         assert trace['localHash'] and trace['depHash'], (target, trace)
         if key_path.exists() or mode in ('index', 'promotion'):
             key = read_json(key_path)
-            assert set(key) == KEY_FIELDS, (target, key)
+            want = MODULE_KEY_FIELDS if kind in ('module', 'postponed') else KEY_FIELDS
+            assert set(key) == want, (target, key)
             assert key['local'] == trace['localHash'], (target, key, trace)
             assert key['input'] == trace['depHash'], (target, key, trace)
         assert not LEGACY.intersection(trace['outputs']), (target, trace)
@@ -157,7 +160,8 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
         }, (target, trace, entry)
         index_dir = index / trace['localHash']
         candidates = list(index_dir.glob('*.json'))
-        applies = kind not in ('module', 'postponed', 'precompiled')
+        # the usage cutoff applies to `module` files too (LINUX-2693); not to a `precompileModules` library's
+        applies = kind != 'precompiled'
         if applies and mode in ('index', 'promotion'):
             indexed.add(index_dir)
             if mode == 'index':

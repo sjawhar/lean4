@@ -14,14 +14,16 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
       "Fix.M"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "compile_used_change",
@@ -38,7 +40,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "a constant it used, Fix.x, changed meaning"
+        "reason": "a constant it used, Fix.x, changed meaning",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -46,7 +49,8 @@
       "Fix.N"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "damage_binding",
@@ -63,7 +67,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "it has no usage key"
+        "reason": "it has no usage key",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -71,7 +76,8 @@
       "Fix.N"
     ],
     "damage": "binding",
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "damage_modsys_pin",
@@ -88,7 +94,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "a module-system file of its closure changed"
+        "reason": "a part of a `module` file of its closure that its key pins changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -96,7 +103,8 @@
       "Fix.N"
     ],
     "damage": "modsys_pin",
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "damage_extra_olean",
@@ -114,7 +122,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "Fix.Mac, whose machinery it used, changed"
+        "reason": "Fix.Mac, whose machinery it used, changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -122,7 +131,8 @@
       "Fix.N"
     ],
     "damage": "extra_olean",
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "keep_extra_unchanged",
@@ -140,14 +150,16 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
       "Fix.M"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "left_closure_closure_check",
@@ -166,7 +178,8 @@
       {
         "module": "Fix.R",
         "class": "compile",
-        "reason": "its import closure changed"
+        "reason": "its import closure changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -174,7 +187,8 @@
       "Fix.R"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "module_pin_equal",
@@ -192,7 +206,8 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
@@ -201,7 +216,8 @@
     "damage": null,
     "modules": [
       "Fix/MM.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "module_pin_public_change",
@@ -219,7 +235,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "a module-system file of its closure changed"
+        "reason": "a part of a `module` file of its closure that its key pins changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -229,7 +246,8 @@
     "damage": null,
     "modules": [
       "Fix/MM.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "module_pin_private_change",
@@ -247,7 +265,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "a module-system file of its closure changed"
+        "reason": "a part of a `module` file of its closure that its key pins changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -257,7 +276,8 @@
     "damage": null,
     "modules": [
       "Fix/MM.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "module_pin_ir_change",
@@ -275,7 +295,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "a module-system file of its closure changed"
+        "reason": "a part of a `module` file of its closure that its key pins changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -285,7 +306,8 @@
     "damage": null,
     "modules": [
       "Fix/MM.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "compile_kernel_duplicate",
@@ -303,7 +325,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "Fix.C, whose provides changed, declares a kernel constant that Fix.A declares"
+        "reason": "Fix.C, whose provides changed, declares a kernel constant that Fix.A declares",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -311,7 +334,8 @@
       "Fix.N"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "keep_kernel_names_differ",
@@ -329,7 +353,8 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
@@ -338,7 +363,8 @@
     "damage": null,
     "modules": [
       "Fix/MM.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "compile_seal_breach",
@@ -356,7 +382,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "Fix.K, of its closure, can read imported data past the seal (Fix.K reaches Lean.Environment through `import all`)"
+        "reason": "Fix.K, of its closure, can read imported data past the seal (Fix.K reaches Lean.Environment through `import all`)",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -366,7 +393,8 @@
     "damage": null,
     "modules": [
       "Fix/K.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "keep_import_all_unsealed",
@@ -384,7 +412,8 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
@@ -393,7 +422,8 @@
     "damage": null,
     "modules": [
       "Fix/K.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "keep_plain_import_sealed",
@@ -411,7 +441,8 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
@@ -420,7 +451,8 @@
     "damage": null,
     "modules": [
       "Fix/K.lean"
-    ]
+    ],
+    "dependency": null
   },
   {
     "name": "keep_direct_unused",
@@ -438,14 +470,16 @@
       {
         "module": "Fix.N",
         "class": "keep",
-        "reason": null
+        "reason": null,
+        "site": null
       }
     ],
     "mustCompile": [
       "Fix.S"
     ],
     "damage": null,
-    "modules": []
+    "modules": [],
+    "dependency": null
   },
   {
     "name": "compile_direct_key",
@@ -463,7 +497,8 @@
       {
         "module": "Fix.N",
         "class": "compile",
-        "reason": "its import closure changed"
+        "reason": "its import closure changed",
+        "site": null
       }
     ],
     "mustCompile": [
@@ -471,6 +506,591 @@
       "Fix.N"
     ],
     "damage": "direct_key",
-    "modules": []
+    "modules": [],
+    "dependency": null
+  },
+  {
+    "name": "modfile_flat_keep",
+    "base": {
+      "Fix/M.lean": "module\npublic theorem Fix.t1 : 1 = 1 := rfl\npublic noncomputable def Fix.u : Nat := 5\n",
+      "Fix/N.lean": "module\npublic import Fix.M\npublic noncomputable def Fix.n := Fix.u\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic theorem Fix.t1 : 2 = 2 := rfl\npublic noncomputable def Fix.u : Nat := 5\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_exported_used",
+    "base": {
+      "Fix/M.lean": "module\npublic theorem Fix.t1 : 1 = 1 := rfl\npublic noncomputable def Fix.u : Nat := 5\n",
+      "Fix/N.lean": "module\npublic import Fix.M\npublic noncomputable def Fix.n := Fix.u\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic theorem Fix.t1 : 1 = 1 := rfl\npublic noncomputable def Fix.u : Int := 5\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a declaration it read by name, Fix.u, changed",
+        "site": {
+          "rule": "read-by-name",
+          "check": null,
+          "module": "Fix.M",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_flat_changed",
+    "base": {
+      "Fix/M.lean": "prelude\n",
+      "Fix/N.lean": "import Fix.M\ndef Fix.n : Nat := 0\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\nprelude\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "an import changed between a `module` file and a plain one, so its closure is checked another way",
+        "site": {
+          "rule": "flat-changed",
+          "check": null,
+          "module": null,
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_rows_keep",
+    "base": {
+      "Fix/M.lean": "module\npublic def m : Nat := 1\n",
+      "Fix/K.lean": "module\nimport Fix.M\npublic def Fix.k : Nat := 1\n",
+      "Fix/L.lean": "module\npublic def Fix.l : Nat := 0\n",
+      "Fix/P.lean": "module\npublic import Fix.K\npublic meta import Fix.K\npublic import Fix.L\npublic def Fix.p : Nat := Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/K.lean": "module\nimport Fix.M\npublic def Fix.k : Nat := 1\npublic theorem k2 : True := trivial\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.P",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.K"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/K.lean",
+      "Fix/L.lean",
+      "Fix/P.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_rows_changed",
+    "base": {
+      "Fix/M.lean": "module\npublic def m : Nat := 1\n",
+      "Fix/K.lean": "module\nimport Fix.M\npublic def Fix.k : Nat := 1\n",
+      "Fix/L.lean": "module\npublic def Fix.l : Nat := 0\n",
+      "Fix/P.lean": "module\npublic import Fix.K\npublic meta import Fix.K\npublic import Fix.L\npublic def Fix.p : Nat := Fix.k\n"
+    },
+    "edits": [
+      {
+        "Fix/L.lean": "module\npublic import Fix.M\npublic def Fix.l : Nat := 0\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.P",
+        "class": "compile",
+        "reason": "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere (the header imports of Fix.L changed)",
+        "site": {
+          "rule": "closure-changed",
+          "check": "flat",
+          "module": null,
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.L",
+      "Fix.P"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/K.lean",
+      "Fix/L.lean",
+      "Fix/P.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_private_read_keep",
+    "base": {
+      "Fix/M.lean": "module\nnoncomputable def Fix.h : Nat := 3\ntheorem Fix.pt : 1 = 1 := rfl\npublic def Fix.x : Nat := 0\n",
+      "Fix/N.lean": "module\nimport all Fix.M\nnoncomputable def Fix.nh : Nat := Fix.h\npublic def Fix.nx : Nat := 0\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\nnoncomputable def Fix.h : Nat := 3\ntheorem Fix.pt : 1 = 1 := Eq.refl 1\npublic def Fix.x : Nat := 0\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_private_read",
+    "base": {
+      "Fix/M.lean": "module\nnoncomputable def Fix.h : Nat := 3\ntheorem Fix.pt : 1 = 1 := rfl\npublic def Fix.x : Nat := 0\n",
+      "Fix/N.lean": "module\nimport all Fix.M\nnoncomputable def Fix.nh : Nat := Fix.h\npublic def Fix.nx : Nat := 0\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\nnoncomputable def Fix.h : Nat := 4\ntheorem Fix.pt : 1 = 1 := rfl\npublic def Fix.x : Nat := 0\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a declaration it read by name, _private.Fix.M.0.Fix.h, changed",
+        "site": {
+          "rule": "read-by-name",
+          "check": null,
+          "module": "Fix.M",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_exported_view_keep",
+    "base": {
+      "Fix/M.lean": "module\nprivate def d : Nat := 1\npublic def Fix.m0 : Nat := 0\npublic theorem Fix.mt : 1 = 1 := rfl\n",
+      "Fix/N.lean": "module\npublic import Fix.M\nimport all Fix.M\nimport Lean\nmeta import Lean\nopen Lean in\nrun_meta logInfo m!\"exported d: {(← getEnv).setExporting true |>.contains (mkPrivateNameCore `Fix.M `d)}\"\npublic def Fix.nz : Nat := 0\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\nprivate def d : Nat := 1\npublic def Fix.m0 : Nat := 0\npublic theorem Fix.mt : 2 = 2 := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_exported_view",
+    "base": {
+      "Fix/M.lean": "module\nprivate def d : Nat := 1\npublic def Fix.m0 : Nat := 0\npublic theorem Fix.mt : 1 = 1 := rfl\n",
+      "Fix/N.lean": "module\npublic import Fix.M\nimport all Fix.M\nimport Lean\nmeta import Lean\nopen Lean in\nrun_meta logInfo m!\"exported d: {(← getEnv).setExporting true |>.contains (mkPrivateNameCore `Fix.M `d)}\"\npublic def Fix.nz : Nat := 0\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\nset_option backward.privateInPublic true\nprivate def d : Nat := 1\npublic def Fix.m0 : Nat := 0\npublic theorem Fix.mt : 1 = 1 := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "the exported names of Fix.M, which it loaded with import all, changed",
+        "site": {
+          "rule": "exported-names",
+          "check": null,
+          "module": "Fix.M",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_seal_chain",
+    "base": {
+      "Fix/M.lean": "module\npublic def Fix.x : Nat := 0\ntheorem Fix.pt : 1 = 1 := rfl\n",
+      "Fix/W.lean": "module\npublic import Lean\nimport all Lean.Environment\npublic def Fix.w : Nat := 0\n",
+      "Fix/N.lean": "module\nimport all Fix.W\nimport all Fix.M\npublic def Fix.nx : Nat := Fix.x + Fix.w\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic def Fix.x : Nat := 0\ntheorem Fix.pt : 1 = 1 := Eq.refl 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.N, of its closure, can read imported data past the seal (Fix.N reaches Lean.Environment through `import all`)",
+        "site": {
+          "rule": "seal-breach",
+          "check": null,
+          "module": "Fix.N",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/W.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_import_all_unsealed",
+    "base": {
+      "Fix/M.lean": "module\npublic def Fix.x : Nat := 0\ntheorem Fix.pt : 1 = 1 := rfl\n",
+      "Fix/N.lean": "module\nimport all Init.Data.String.Defs\nimport all Fix.M\npublic def Fix.nx : Nat := Fix.x\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic def Fix.x : Nat := 0\ntheorem Fix.pt : 1 = 1 := Eq.refl 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_plain_reader_keep",
+    "base": {
+      "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\npublic theorem Fix.mt : 1 = 1 := rfl\n",
+      "Fix/N.lean": "import Fix.MM\ndef Fix.n : Nat := Fix.mx\n"
+    },
+    "edits": [
+      {
+        "Fix/MM.lean": "module\npublic def Fix.mx : Nat := 1\npublic theorem Fix.mt : 2 = 2 := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.MM"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/MM.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_dep_keep",
+    "base": {
+      "dep/Dep/D.lean": "module\npublic theorem Dep.dt : 1 = 1 := rfl\npublic noncomputable def Dep.d : Nat := 1\n",
+      "Fix/N.lean": "module\npublic import Dep.D\npublic noncomputable def Fix.n := Dep.d\n"
+    },
+    "edits": [
+      {
+        "dep/Dep/D.lean": "module\npublic theorem Dep.dt : 2 = 2 := rfl\npublic noncomputable def Dep.d : Nat := 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Dep.D"
+    ],
+    "damage": null,
+    "modules": [
+      "dep/Dep/D.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": {
+      "name": "dep",
+      "lib": "Dep"
+    }
+  },
+  {
+    "name": "modfile_dep_used",
+    "base": {
+      "dep/Dep/D.lean": "module\npublic theorem Dep.dt : 1 = 1 := rfl\npublic noncomputable def Dep.d : Nat := 1\n",
+      "Fix/N.lean": "module\npublic import Dep.D\npublic noncomputable def Fix.n := Dep.d\n"
+    },
+    "edits": [
+      {
+        "dep/Dep/D.lean": "module\npublic theorem Dep.dt : 1 = 1 := rfl\npublic noncomputable def Dep.d : Int := 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a declaration it read by name, Dep.d, changed",
+        "site": {
+          "rule": "read-by-name",
+          "check": null,
+          "module": "Dep.D",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Dep.D",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "dep/Dep/D.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": {
+      "name": "dep",
+      "lib": "Dep"
+    }
+  },
+  {
+    "name": "modfile_sealed_reads",
+    "base": {
+      "Fix/M.lean": "module\npublic theorem m1 : True := trivial\n",
+      "Fix/R.lean": "module\npublic import Lean\nimport Fix.M\n/-- The toolchain's raw, unrecorded lookup of an imported constant, bound to an opaque of this module. -/\n@[extern \"lean_imported_consts_find_entry_cached_raw\"]\nopaque Fix.rawFind : @& Lean.ImportedConsts Lean.ConstantInfo → @& Lean.Name → Option (Lean.ConstantInfo × Nat)\npublic def Fix.r : Nat := 1\n",
+      "Fix/N.lean": "module\npublic import Fix.R\nimport Fix.M\npublic def Fix.n : Nat := Fix.r\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic theorem m1 : True := trivial\npublic theorem m2 : True := trivial\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.R",
+        "class": "compile",
+        "reason": "its compile read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)",
+        "site": {
+          "rule": "sealed-reads",
+          "check": null,
+          "module": null,
+          "artifact": null
+        }
+      },
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "Fix.R, of its closure, read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)",
+        "site": {
+          "rule": "sealed-reads-closure",
+          "check": null,
+          "module": "Fix.R",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.R",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/R.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_sealed_reads_ctl",
+    "base": {
+      "Fix/M.lean": "module\npublic theorem m1 : True := trivial\n",
+      "Fix/R.lean": "module\nmeta import Lean\n\nimport Fix.M\nopen Lean\n#eval show CoreM Unit from do\n  let env ← getEnv\n  let some i := env.getModuleIdx? `Fix.M | throwError \"no Fix.M\"\n  IO.println s!\"m2 in Fix.M: {(env.header.moduleData[i.toNat]!).constNames.contains `m2}\"\npublic def Fix.r : Nat := 1\n",
+      "Fix/N.lean": "module\npublic import Fix.R\nimport Fix.M\npublic def Fix.n : Nat := Fix.r\n"
+    },
+    "edits": [
+      {
+        "Fix/M.lean": "module\npublic theorem m1 : True := trivial\npublic theorem m2 : True := trivial\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.R",
+        "class": "compile",
+        "reason": "the ordered header of Fix.M that it read changed",
+        "site": {
+          "rule": "read-header",
+          "check": null,
+          "module": "Fix.M",
+          "artifact": null
+        }
+      },
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.M",
+      "Fix.R"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/M.lean",
+      "Fix/R.lean",
+      "Fix/N.lean"
+    ],
+    "dependency": null
+  },
+  {
+    "name": "modfile_composed_deep_keep",
+    "base": {
+      "Fix/Z.lean": "module\npublic def Fix.z : Nat := 0\n",
+      "Fix/K.lean": "import Fix.Z\ndef Fix.k : Nat := Fix.z\n",
+      "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 2\n",
+      "Fix/P.lean": "import Fix.K\nimport Fix.S\ndef Fix.p : Nat := Fix.k + Fix.s\n"
+    },
+    "edits": [
+      {
+        "Fix/S.lean": "def Fix.s : Nat := 1\ndef Fix.t : Nat := 3\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.P",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.S"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/Z.lean"
+    ],
+    "dependency": null
   }
 ]

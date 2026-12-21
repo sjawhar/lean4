@@ -15,7 +15,7 @@ def impA : UsageImport := {
   moduleDigest := d 1, closure := d 2, importedClosures := #[], own := ({} : NameMap _).insert `Fix.a (d 5),
   providesDigest := d 3, provides := (#[`Fix.a], #[]), indirect := #[],
   providedIds := .mk fun _ => #[], indirectIds := .mk fun _ => #[], kernelLows := .mk fun _ => #[],
-  specKeys := #[], sealedReads := #[], sealedReadsComplete := true }
+  specKeys := #[], sealedReads := #[], sealedReadsComplete := true, imports := d 20, table := d 21 }
 
 /-- `Fix.R`'s last compile: it used `used`, and `Fix.A` provided what it provides now. -/
 def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageSidecar := {
@@ -23,7 +23,9 @@ def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageS
   importedDigests := {}, own := {}, used, extra := #[], resolvedDigest := d 12, resolvedAll := false,
   sealedReads := #[], sealedReadsComplete := true, providesDigest := d 13, provides := (#[], #[]), indirect := #[],
   specKeys := #[], specLookups := #[], found := #[], foundAll := none, readDecls := #[], readModules := #[],
-  readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[] }
+  readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[], imports := d 14, table := d 15,
+  closureFlat := #[], exported? := none, usedE := #[], foundE := #[], readDeclsE := #[], readModulesE := #[],
+  readHeadersE := #[], digestedE := #[] }
 
 /-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
 def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=
@@ -32,8 +34,10 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
     closure := #[{name := `Fix.A, isModuleFile := false, workspace := true}]
     directImports := #[{module := `Fix.A, importAll := some false, workspace := true}]
     binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+    recordedFlat := false
     usage := .ok (usageOf used)
     view := fun m => if m == `Fix.A then some impA else none
+    viewE := fun _ => none
     kind := fun m => if m == `Fix.A then .closure else if m == `Fix.P then kindP else .toolchain
     extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
     importOrder := #[`Fix.A], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
@@ -83,8 +87,10 @@ def factsB (ix? : Option ToolchainIndex) : Facts Id := {
   directImports := #[{module := `Fix.T, importAll := some false, workspace := false},
     {module := `Fix.C, importAll := some false, workspace := true}]
   binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+  recordedFlat := false
   usage := .ok (usageOf #[])
   view := fun m => if m == `Fix.C then some impC else none
+  viewE := fun _ => none
   kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
   importOrder := #[`Fix.T, `Fix.C], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
   toolchainKernel := some walkB
@@ -110,7 +116,8 @@ def impX : UsageImport := {impA with provides := (#[`Fix.x], #[]), providesDiges
 def counting (f : Facts Id) : Facts (StateM Nat) := {
   module := f.module, eligible := f.eligible, closure := f.closure, directImports := f.directImports
   binding := pure f.binding, modsys := pure f.modsys, closureChangedFast := pure f.closureChangedFast
-  recordedClosure := pure f.recordedClosure, usage := pure f.usage, view := fun m => pure (f.view m)
+  recordedClosure := pure f.recordedClosure, recordedFlat := pure f.recordedFlat, usage := pure f.usage
+  view := fun m => pure (f.view m), viewE := fun m => pure (f.viewE m)
   kind := fun m => pure (f.kind m), extraRecorded := fun m => pure (f.extraRecorded m)
   extraOlean := fun m => pure (f.extraOlean m), prefetch := fun _ => pure (), importOrder := pure f.importOrder
   resolved := pure f.resolved, modsysKernel := fun ms => pure (f.modsysKernel ms)
@@ -124,8 +131,9 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
 def rec (fields : List (String × Json)) : Json :=
   Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
 #guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
-#guard DecisionRecord.formatVersion == 1
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .error _
+#guard DecisionRecord.formatVersion == 2
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .error _
 #guard (DecisionRecord.ofJson? (rec [])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .ok _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .ok _
 

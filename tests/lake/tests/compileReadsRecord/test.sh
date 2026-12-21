@@ -10,7 +10,10 @@
 #   restored  tree `a` builds `T.N` with the artifact cache on; tree `b`, the same sources on the same cache, restores
 #             `T.N` without compiling it and has its record, and its next build keeps `T.N` (RESTORED); a record left
 #             out of the cache would make `b` compile `T.N` (COMPILED) or leave no record (ABSENT).
-# The script exits 0 when the results are COMPILED, KEPT and RESTORED.
+#   unknown   `T.N`'s record of this format version with a key this Lake does not read (a newer writer's, without a
+#             new version) is unknown: the next build compiles `T.N` (COMPILED). Control: the record rewritten with no
+#             extra key keeps it. Before this contract the key was dropped and the record read as known (KEPT).
+# The script exits 0 when the results are COMPILED, KEPT, RESTORED and COMPILED.
 source ../common.sh
 
 ./clean.sh
@@ -83,5 +86,25 @@ else
   result restored RESTORED "tree b restored T.N and its record, and its next build kept T.N"
 fi
 
+# unknown
+mk unknown
+rewrite() {  # rewrite EXTRA: T.N's record with EXTRA after its `{`, replaced (not written through a link)
+  sed -e "s/^{/{$1/" "unknown/$REC" > unknown.rec && mv unknown.rec "unknown/$REC"
+}
+r1=$(build unknown unknown-1.out)
+rewrite ''
+r2=$(build unknown unknown-2.out)
+rewrite '"readFutureKind":[],'
+extra=$(grep -c '"readFutureKind":\[\]' "unknown/$REC" || true)
+r3=$(build unknown unknown-3.out)
+cat unknown-2.out unknown-3.out
+if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || [ "$r3" -ne 0 ] || [ "$extra" != 1 ] || compiled unknown-2.out; then
+  result unknown INVALID "exits $r1 $r2 $r3; extra key written: $extra; control compiled T.N: $(compiled unknown-2.out && echo yes || echo no)"
+elif compiled unknown-3.out; then
+  result unknown COMPILED "the build after the record gained a key this Lake does not read compiled T.N"
+else
+  result unknown KEPT "the build after the record gained a key this Lake does not read kept T.N"
+fi
+
 echo "LAYER1-SUMMARY: [$(IFS=,; echo "${results[*]}" | sed 's/\]\[/], [/g')]"
-[ "${results[*]}" = '["deleted", "COMPILED"] ["empty", "KEPT"] ["restored", "RESTORED"]' ]
+[ "${results[*]}" = '["deleted", "COMPILED"] ["empty", "KEPT"] ["restored", "RESTORED"] ["unknown", "COMPILED"]' ]

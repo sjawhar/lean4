@@ -26,6 +26,40 @@ open System Lean
 
 namespace Lake
 
+/-- A module of a compile's import closure as the compile loaded it, from its `.usage` (`closureFlat`,
+`Lean.ModuleUsage.writeUsage`): its effective import (`Lean.EffectiveImport`), the digest of its header's imports
+(`Lean.ModuleUsage.importsDigest`) and the digest of its compiler tables as the compile computed it, `none` where it
+had none. -/
+public structure FlatRow where
+  module : Name
+  isExported : Bool
+  importAll : Bool
+  hasData : Bool
+  irPhases : Nat
+  hasIR : Bool
+  imports? : Option ModuleUsage.Digest
+  table? : Option ModuleUsage.Digest
+
+/-- The fields of a module's `.usage` its importers read at one level: the private level (the `.usage`'s own fields)
+or, for a `module` file, the exported level (its `exported` object). -/
+public structure ImporterView extends ModuleUsage.OwnReadDigests where
+  moduleDigest : ModuleUsage.Digest
+  closure : ModuleUsage.Digest
+  /-- The digest of the module's header imports (`Lean.ModuleUsage.importsDigest`). -/
+  imports : ModuleUsage.Digest
+  own : NameMap ModuleUsage.Digest
+  providesDigest : ModuleUsage.Digest
+  provides : Array Name × Array Name
+  indirect : Array Name
+  specKeys : Array (ModuleUsage.Digest × Name)
+  /-- The digest of the module's compiler-table record at this level (`Lean.ModuleUsage.TableRecord.digest`). -/
+  table : ModuleUsage.Digest
+  /-- The readers past the seal that the module's compile named (`UsageSidecar.sealedReads`), and whether its record lists
+  every read (`UsageSidecar.sealedReadsComplete`): facts of the compile, the same at every level. A view made without
+  them names none and is incomplete, so an importer fails closed (`sealedReadsReason?`). -/
+  sealedReads : Array Name := #[]
+  sealedReadsComplete : Bool := false
+
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
 public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   noskip : Bool
@@ -77,6 +111,24 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   readStates : Array (Name × ModuleUsage.Digest)
   readInstances : Array (Name × ModuleUsage.Digest)
   readHeaders : Array (Name × ModuleUsage.Digest)
+  /-- The digest of the module's header imports (`Lean.ModuleUsage.importsDigest`). -/
+  imports : ModuleUsage.Digest
+  /-- The digest of the module's compiler-table record at the private level. -/
+  table : ModuleUsage.Digest
+  /-- Each module the compile loaded, in load order (`FlatRow`). -/
+  closureFlat : Array FlatRow
+  /-- A `module` file's view for importers that load its exported level only. -/
+  exported? : Option ImporterView
+  /-- The reads of the `module` files the compile loaded with `import all`, again against their exported view
+  (`Lean.ModuleUsage.exportedReads`): used constants, by-name reads, declaration-keyed, module and header reads. -/
+  usedE : Array (Name × Array (Name × ModuleUsage.Digest))
+  foundE : Array (Name × Name × ModuleUsage.Digest)
+  readDeclsE : Array (Name × Name × Name × ModuleUsage.Digest)
+  readModulesE : Array (Name × Name × ModuleUsage.Digest)
+  readHeadersE : Array (Name × ModuleUsage.Digest)
+  /-- Each `module` file the compile loaded with `import all`, with the provides digest of its exported view then
+  (`Lean.ModuleUsage.exportedReads`): a presence query in its public scope depends on its exported names. -/
+  digestedE : Array (Name × ModuleUsage.Digest)
 
 /--
 A name in a usage sidecar, as `Lean.ModuleUsage.nameToJson` writes it: the JSON array of its
@@ -169,10 +221,75 @@ def twoNameDigestJson (rows : Array (Name × Name × ModuleUsage.Digest)) : Json
 def nameDigestJson (rows : Array (Name × ModuleUsage.Digest)) : Json :=
   .arr <| rows.map fun (n, d) => .arr #[ModuleUsage.nameToJson n, toJson d]
 
+/--
+A kind of usage-cutoff record that `parseUsageSidecar` reads: whether a record of it holds no key but those this Lake
+reads, in its nested objects too. A record with another key is unknown, as one of another format version is, so that
+a record of a writer that added a kind of read without a new version is never read without that read.
+-/
+class UsageRecordKeys (α : Type) where
+  known : Json → Bool
+
+/-- Whether a JSON value, if it is an object, holds no key but `keys`; a record that is not one fails its parse
+instead. -/
+def onlyKeys (keys : Array String) : Json → Bool
+  | .obj kvs => kvs.all fun k _ => keys.contains k
+  | _ => true
+
+/-- The keys of a `.usage` (`Lean.ModuleUsage.writeUsage`, `UsageLayout.decode?`), each of which `FromJson UsageSidecar`
+reads, or `parseUsageSidecar` (`version`). -/
+def usageKeys : Array String := #["closure", "closureFlat", "digested", "digestedE", "exported", "extDecls", "extInsts",
+  "extMods", "extScopes", "extra", "found", "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests",
+  "imports", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls",
+  "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes",
+  "readStates", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups",
+  "table", "used", "usedE", "version"]
+
+/-- The keys of a `module` file's `exported` object in its `.usage` (`Lean.ModuleUsage.writeUsage`): those
+`importerViewOfJson` reads, and `importedClosures`, which the writer leaves empty there. -/
+def exportedKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
+  "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
+  "specKeys", "table"]
+
+/-- Reads a `.usage`'s `closureFlat`: rows `[name, isExported, importAll, hasData, irPhases, hasIR, imports, table]`,
+the two digests `null` where the compile had none. -/
+def flatRowsOfJson (j : Json) : Except String (Array FlatRow) := do
+  (← j.getArr?).mapM fun row => do
+    let #[m, e, a, d, p, r, i, t] ← row.getArr? | throw s!"expected a closure row, got {row.compress}"
+    return {
+      module := (← fromJson? (α := SidecarName) m).name
+      isExported := ← fromJson? e, importAll := ← fromJson? a, hasData := ← fromJson? d
+      irPhases := ← fromJson? p, hasIR := ← fromJson? r
+      imports? := ← fromJson? i, table? := ← fromJson? t }
+
+/-- The digest of a `.usage`'s compiler-table record (`{"digest": D, "digests": [...]}`). -/
+def tableDigestOfJson (j : Json) : Except String ModuleUsage.Digest :=
+  j.getObjValAs? ModuleUsage.Digest "digest"
+
+/-- Reads an `ImporterView` from the fields of a `.usage` (the private view) or of its `exported` object. -/
+def importerViewOfJson (j : Json) : Except String ImporterView := do
+  let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
+  let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
+  return {
+    toOwnReadDigests := ← readDigestsOfJson j
+    moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
+    closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
+    imports := ← j.getObjValAs? ModuleUsage.Digest "imports"
+    own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
+    providesDigest := ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
+    provides := ← providesOfJson (← j.getObjVal? "provides")
+    indirect := ← namesOfJson (← j.getObjVal? "indirect")
+    specKeys := specKeys.map fun (d, n) => (d, n.name)
+    table := ← tableDigestOfJson (← j.getObjVal? "table")
+  }
+
+/-- Reads rows `[module, [[constant, digest], ...]]`, as `used` and `usedE`. -/
+def usedRowsOfJson (j : Json) : Except String (Array (Name × Array (Name × ModuleUsage.Digest))) := do
+  let rows ← fromJson? (α := Array (SidecarName × Array (SidecarName × ModuleUsage.Digest))) j
+  return rows.map fun (m, cs) => (m.name, cs.map fun (c, d) => (c.name, d))
+
 /-- Parses the fields of a `.usage` that Lake checks from its JSON tree (`UsageSidecar.parse?` reads the bytes). -/
 public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
-    let used ← j.getObjValAs? (Array (SidecarName × Array (SidecarName × ModuleUsage.Digest))) "used"
     let extra ← j.getObjValAs? (Array (SidecarName × Bool)) "extra"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
     return {
@@ -189,12 +306,13 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       digested := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digested").map fun (n, d) => (n.name, d)
+      digestedE := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digestedE").map fun (n, d) => (n.name, d)
       importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
         (init := {}) fun m (n, d) => m.insert n.name d
       importedDigests := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedDigests").foldl
         (init := {}) fun m (n, d) => m.insert n.name d
       own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
-      used := used.map fun (m, cs) => (m.name, cs.map fun (c, d) => (c.name, d))
+      used := ← usedRowsOfJson (← j.getObjVal? "used")
       extra := extra.map (·.1.name)
       resolvedDigest := ← j.getObjValAs? ModuleUsage.Digest "resolvedDigest"
       resolvedAll := ← j.getObjValAs? Bool "resolvedAll"
@@ -205,9 +323,28 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       indirect := ← namesOfJson (← j.getObjVal? "indirect")
       specKeys := specKeys.map fun (d, n) => (d, n.name)
       specLookups := ← j.getObjValAs? (Array (ModuleUsage.Digest × ModuleUsage.Digest)) "specLookups"
+      imports := ← j.getObjValAs? ModuleUsage.Digest "imports"
+      table := ← tableDigestOfJson (← j.getObjVal? "table")
+      closureFlat := ← flatRowsOfJson (← j.getObjVal? "closureFlat")
+      -- the compile's readers past the seal, which the `exported` object does not repeat
+      exported? := ← match j.getObjVal? "exported" with
+        | .ok e => do
+          let v ← importerViewOfJson e
+          let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
+          let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
+          pure (some {v with sealedReads, sealedReadsComplete})
+        | .error _ => pure none
+      usedE := ← usedRowsOfJson (← j.getObjVal? "usedE")
+      foundE := ← twoNameDigestRows (← j.getObjVal? "foundE")
+      readDeclsE := ← threeNameDigestRows (← j.getObjVal? "readDeclsE")
+      readModulesE := ← twoNameDigestRows (← j.getObjVal? "readModulesE")
+      readHeadersE := ← nameDigestRows (← j.getObjVal? "readHeadersE")
     }
 
 public instance : FromJson UsageSidecar := ⟨UsageSidecar.ofJson?⟩
+
+instance : UsageRecordKeys UsageSidecar where
+  known j := onlyKeys usageKeys j && (j.getObjVal? "exported").toOption.all (onlyKeys exportedKeys)
 
 /-!
 A reader of the bytes `Lean.ModuleUsage.writeUsage` writes: the JSON text of the fields in its order (keys sorted), with
@@ -363,6 +500,76 @@ def nullableDigest? (b : ByteArray) (i : Nat) : Option (Option ModuleUsage.Diges
   | some i => some (none, i)
   | none => (fun (d, i) => (some d, i)) <$> digest? b i
 
+/-- A row of `closureFlat` (`FlatRow`) at `i` and the position after it. -/
+def flatRow? (b : ByteArray) (i : Nat) : Option (FlatRow × Nat) := do
+  guard (byteAt b i == 91)
+  let (module, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (isExported, i) ← bool? b (i + 1)
+  guard (byteAt b i == 44)
+  let (importAll, i) ← bool? b (i + 1)
+  guard (byteAt b i == 44)
+  let (hasData, i) ← bool? b (i + 1)
+  guard (byteAt b i == 44)
+  let (irPhases, i) ← nat? b (i + 1)
+  guard (byteAt b i == 44)
+  let (hasIR, i) ← bool? b (i + 1)
+  guard (byteAt b i == 44)
+  let (imports?, i) ← nullableDigest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (table?, i) ← nullableDigest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ module := module, isExported, importAll, hasData, irPhases, hasIR, imports?, table? }, i + 1)
+
+/-- A compiler-table record at `i` (`{"digest":D,"digests":[[name, D or null], ...]}`): its digest, and the position
+after it. -/
+def table? (b : ByteArray) (i : Nat) : Option (ModuleUsage.Digest × Nat) := do
+  let i ← lit? b i "{\"digest\":".toUTF8
+  let (digest, i) ← digest? b i
+  let i ← lit? b i ",\"digests\":".toUTF8
+  let (_, i) ← arr? (pair? name? nullableDigest?) b i
+  guard (byteAt b i == 125)
+  return (digest, i + 1)
+
+/-- A `module` file's `exported` object at `i` (`ImporterView`) and the position after it. -/
+def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
+  let i ← lit? b i "{\"closure\":".toUTF8
+  let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"extDecls\":".toUTF8
+  let (extDecls, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extInsts\":".toUTF8
+  let (extInsts, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extMods\":".toUTF8
+  let (extMods, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extScopes\":".toUTF8
+  let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"headerDigest\":".toUTF8
+  let (headerDigest, i) ← digest? b i
+  let i ← lit? b i ",\"importedClosures\":[]".toUTF8
+  let i ← lit? b i ",\"imports\":".toUTF8
+  let (imports, i) ← digest? b i
+  let i ← lit? b i ",\"indirect\":".toUTF8
+  let (indirect, i) ← arr? name? b i
+  let i ← lit? b i ",\"moduleDigest\":".toUTF8
+  let (moduleDigest, i) ← digest? b i
+  let i ← lit? b i ",\"own\":".toUTF8
+  let (own, i) ← nameMap? b i
+  let i ← lit? b i ",\"ownTheorems\":".toUTF8
+  let (ownTheorems, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"provides\":".toUTF8
+  let (provides, i) ← pair? (arr? name?) (arr? name?) b i
+  let i ← lit? b i ",\"providesDigest\":".toUTF8
+  let (providesDigest, i) ← digest? b i
+  let i ← lit? b i ",\"specKeys\":".toUTF8
+  let (specKeys, i) ← arr? (pair? digest? name?) b i
+  let i ← lit? b i ",\"table\":".toUTF8
+  let (table, i) ← table? b i
+  guard (byteAt b i == 125)
+  let view : ImporterView := {
+    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect, moduleDigest, own
+    provides, providesDigest, specKeys, table }
+  return (view, i + 1)
+
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
@@ -372,8 +579,15 @@ rule of its `FromJson` instance, and each string as `Json.parse` does one withou
 def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let i ← lit? b 0 "{\"closure\":".toUTF8
   let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"closureFlat\":".toUTF8
+  let (closureFlat, i) ← arr? flatRow? b i
   let i ← lit? b i ",\"digested\":".toUTF8
   let (digested, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"digestedE\":".toUTF8
+  let (digestedE, i) ← arr? nameDigest? b i
+  let (exported?, i) ← match lit? b i ",\"exported\":".toUTF8 with
+    | some i => (fun (v, i) => (some v, i)) <$> exportedView? b i
+    | none => some (none, i)
   let i ← lit? b i ",\"extDecls\":".toUTF8
   let (extDecls, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"extInsts\":".toUTF8
@@ -388,12 +602,16 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (found, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"foundAll\":".toUTF8
   let (foundAll, i) ← nullableDigest? b i
+  let i ← lit? b i ",\"foundE\":".toUTF8
+  let (foundE, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"headerDigest\":".toUTF8
   let (headerDigest, i) ← digest? b i
   let i ← lit? b i ",\"importedClosures\":".toUTF8
   let (importedClosures, i) ← nameMap? b i
   let i ← lit? b i ",\"importedDigests\":".toUTF8
   let (importedDigests, i) ← nameMap? b i
+  let i ← lit? b i ",\"imports\":".toUTF8
+  let (imports, i) ← digest? b i
   let i ← lit? b i ",\"indirect\":".toUTF8
   let (indirect, i) ← arr? name? b i
   let i ← lit? b i ",\"moduleDigest\":".toUTF8
@@ -410,12 +628,18 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (providesDigest, i) ← digest? b i
   let i ← lit? b i ",\"readDecls\":".toUTF8
   let (readDecls, i) ← arr? threeNameDigest? b i
+  let i ← lit? b i ",\"readDeclsE\":".toUTF8
+  let (readDeclsE, i) ← arr? threeNameDigest? b i
   let i ← lit? b i ",\"readHeaders\":".toUTF8
   let (readHeaders, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"readHeadersE\":".toUTF8
+  let (readHeadersE, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"readInstances\":".toUTF8
   let (readInstances, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"readModules\":".toUTF8
   let (readModules, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"readModulesE\":".toUTF8
+  let (readModulesE, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"readScopes\":".toUTF8
   let (readScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"readStates\":".toUTF8
@@ -432,8 +656,12 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (specKeys, i) ← arr? (pair? digest? name?) b i
   let i ← lit? b i ",\"specLookups\":".toUTF8
   let (specLookups, i) ← arr? (pair? digest? digest?) b i
+  let i ← lit? b i ",\"table\":".toUTF8
+  let (table, i) ← table? b i
   let i ← lit? b i ",\"used\":".toUTF8
   let (used, i) ← arr? (pair? name? (arr? nameDigest?)) b i
+  let i ← lit? b i ",\"usedE\":".toUTF8
+  let (usedE, i) ← arr? (pair? name? (arr? nameDigest?)) b i
   let i ← lit? b i ",\"version\":".toUTF8
   let (version, i) ← nat? b i
   guard (byteAt b i == 125 && i + 1 == b.size)
@@ -444,6 +672,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
+    imports, table, closureFlat, exported? := exported?.map fun v => {v with sealedReads, sealedReadsComplete}
+    usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
   }
 
 end UsageLayout
@@ -454,7 +684,7 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   moduleDigest : ModuleUsage.Digest
   closure : ModuleUsage.Digest
   /-- Each direct import's `closure` as the module's compile computed it (`UsageSidecar.importedClosures`):
-  `closureEdgesCurrent` compares them with the imports' current ones. -/
+  `UsageDecide.edgesCurrent` compares them with the imports' current ones. -/
   importedClosures : Array (Name × ModuleUsage.Digest)
   own : NameMap ModuleUsage.Digest
   providesDigest : ModuleUsage.Digest
@@ -474,10 +704,13 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   sealedReads : Array Name
   /-- Whether `sealedReads` lists every read (`UsageSidecar.sealedReadsComplete`). -/
   sealedReadsComplete : Bool
+  /-- The digest of the module's header imports (`ImporterView.imports`). -/
+  imports : ModuleUsage.Digest
+  /-- The digest of the module's compiler-table record at this level (`ImporterView.table`). -/
+  table : ModuleUsage.Digest
   deriving TypeName
 
-/-- Reads the fields an importer checks, from a `.usekey`'s `importer` or from a module-system file's `.usage`, which
-holds them under the same names and in the same form. Its names share their prefixes (`intern`): the build keeps the
+/-- Reads the fields an importer checks from a view in a `.usekey` (`UsekeySidecar.importer`, `importerE?`). Its names share their prefixes (`intern`): the build keeps the
 parse (`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
 public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
@@ -491,6 +724,8 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
     let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
     let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
+    let imports ← j.getObjValAs? ModuleUsage.Digest "imports"
+    let table ← j.getObjValAs? ModuleUsage.Digest "table"
     let interned : NameIntern _ := do
       let extensions ← internReadDigests extensions
       let kernel ← kernel.mapM intern
@@ -505,7 +740,7 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     return {
       toOwnReadDigests := extensions
       moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
-      sealedReadsComplete
+      sealedReadsComplete, imports, table
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
@@ -513,34 +748,61 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
 
 public instance : FromJson UsageImport := ⟨UsageImport.ofJson?⟩
 
-/-- The `importer` object of the module's `.usekey` (`UsekeySidecar.importer`): `u`'s fields that `UsageImport`
-reads, in the form the `.usage` holds them. -/
-public def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
+/-- The `.usage`'s own fields that its importers read at the private level. -/
+public def UsageSidecar.privateView (u : UsageSidecar) : ImporterView where
+  toOwnReadDigests := u.toOwnReadDigests
+  moduleDigest := u.moduleDigest
+  closure := u.closure
+  imports := u.imports
+  own := u.own
+  providesDigest := u.providesDigest
+  provides := u.provides
+  indirect := u.indirect
+  specKeys := u.specKeys
+  table := u.table
+  sealedReads := u.sealedReads
+  sealedReadsComplete := u.sealedReadsComplete
+
+/-- A view of the module's `.usekey` (`UsekeySidecar.importer`, `importerE?`): `v`'s fields that `UsageImport` reads,
+with `importedClosures`, the module's direct imports' closures as its compile computed them (empty for the exported
+view). -/
+public def ImporterView.importerJson (v : ImporterView) (importedClosures : NameMap ModuleUsage.Digest) : Json :=
   let names (ns : Array Name) := Json.arr (ns.map ModuleUsage.nameToJson)
   Json.mkObj [
-    ("closure", toJson u.closure),
-    ("extDecls", twoNameDigestJson u.extDecls),
-    ("extInsts", nameDigestJson u.extInsts),
-    ("extMods", nameDigestJson u.extMods),
-    ("extScopes", twoNameDigestJson u.extScopes),
-    ("headerDigest", toJson u.headerDigest),
-    ("importedClosures", Json.arr <| u.importedClosures.foldl (init := #[]) fun (a : Array Json) n d =>
+    ("closure", toJson v.closure),
+    ("extDecls", twoNameDigestJson v.extDecls),
+    ("extInsts", nameDigestJson v.extInsts),
+    ("extMods", nameDigestJson v.extMods),
+    ("extScopes", twoNameDigestJson v.extScopes),
+    ("headerDigest", toJson v.headerDigest),
+    ("importedClosures", Json.arr <| importedClosures.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
-    ("indirect", names u.indirect),
-    ("moduleDigest", toJson u.moduleDigest),
-    ("own", Json.arr <| u.own.foldl (init := #[]) fun (a : Array Json) n d =>
+    ("imports", toJson v.imports),
+    ("indirect", names v.indirect),
+    ("moduleDigest", toJson v.moduleDigest),
+    ("own", Json.arr <| v.own.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
-    ("ownTheorems", nameDigestJson u.ownTheorems),
-    ("provides", Json.arr #[names u.provides.1, names u.provides.2]),
-    ("providesDigest", toJson u.providesDigest),
-    ("sealedReads", names u.sealedReads),
-    ("sealedReadsComplete", toJson u.sealedReadsComplete),
-    ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
+    ("ownTheorems", nameDigestJson v.ownTheorems),
+    ("provides", Json.arr #[names v.provides.1, names v.provides.2]),
+    ("providesDigest", toJson v.providesDigest),
+    ("sealedReads", names v.sealedReads),
+    ("sealedReadsComplete", toJson v.sealedReadsComplete),
+    ("specKeys", Json.arr (v.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n])),
+    ("table", toJson v.table)]
 
-/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 25 has the fields
-of 24 (over `.usage` version 21, with `sealedReads` and `sealedReadsComplete` in the importer view,
-`UsageSidecar.importerJson`) and layer 1's `log` (`UsekeySidecar.log`). No other toolchain writes 25. -/
-def usekeyVersion : Nat := 25
+/-- The keys of a view of a `.usekey` (`ImporterView.importerJson`: the `importer` object, and a `module` file's
+`importerE`), each of which `UsageImport.ofJson?` reads. -/
+def importerKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
+  "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
+  "sealedReads", "sealedReadsComplete", "specKeys", "table"]
+
+/-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 27 joins the
+module-file branch's 26 (round 2's 24, whose importer view (`ImporterView.importerJson`) carries `sealedReads` and
+`sealedReadsComplete` over `.usage` 21, with a `module` file's fields: the pins and their hash, the closure strategy
+`flat`, the importer's exported view; it reads `.usage` 23) and layer 1's `log` (`UsekeySidecar.log`), which the
+release integration's 25 added to 24. It is above every number the fork's branches and the release integration
+write. -/
+def usekeyVersion : Nat := 27
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
@@ -560,16 +822,26 @@ structure UsekeySidecar where
   usage : ModuleUsage.Digest
   /-- The `contentHash` of the module's own `.olean` when the key was written. -/
   olean : ModuleUsage.Digest
-  /-- `modsysHash` of the module's import closure. -/
+  /-- `pinsHash` of `pins` over the module's import closure. -/
   modsys : ModuleUsage.Digest
+  /-- The modules of the closure whose bytes the key pins (`UsageSidecar.pins`): every part, or only the IR. -/
+  pins : Array (Name × Bool)
+  /-- Whether the closure is checked row by row (`flatClosure` when the key was written): its check is then
+  `UsageSidecar.flatClosureMismatch?`, not `closureHash` with `UsageDecide.edgesCurrent`. -/
+  flat : Bool
   /-- `closureHash` of the module's direct imports. -/
   closure : ModuleUsage.Digest
   /-- For each workspace `extra` module of the `.usage`: the `contentHash` of its `.olean` and its
   `moduleDigest`. -/
   extra : NameMap (ModuleUsage.Digest × ModuleUsage.Digest)
-  /-- What importers read of the `.usage` the key was written from (`UsageSidecar.importerJson`), so that an importer
-  reads the key alone: `olean` binds these fields to the module's `.olean` as `usage` binds the `.usage`. -/
+  /-- What importers that load the module's private level read of the `.usage` the key was written from
+  (`ImporterView.importerJson`), so that an importer reads the key alone: `olean` (and, for a `module` file, `parts?`)
+  binds these fields to the module's outputs as `usage` binds the `.usage`. -/
   importer : UsageImport
+  /-- A `module` file's view for importers that load its exported level only, bound by `olean` alone. -/
+  importerE? : Option UsageImport := none
+  /-- A `module` file's `.olean.server` and `.olean.private` hashes when the key was written. -/
+  parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest) := none
   /-- The input hash of the compile that wrote the key (`input`), if it records one (`Module.writeUsekey`). -/
   input? : Option Hash := none
   /-- `logDigest` of the log of the compile that wrote the key (`log`): the messages its trace replays. -/
@@ -578,17 +850,33 @@ structure UsekeySidecar where
 
 instance : FromJson UsekeySidecar where
   fromJson? j := do
+    let server? := (j.getObjValAs? ModuleUsage.Digest "server").toOption
+    let private? := (j.getObjValAs? ModuleUsage.Digest "private").toOption
+    let pins ← j.getObjValAs? (Array (SidecarName × Bool)) "pins"
     return {
       localHash := ← j.getObjValAs? Hash "local"
       usage := ← j.getObjValAs? ModuleUsage.Digest "usage"
       olean := ← j.getObjValAs? ModuleUsage.Digest "olean"
       modsys := ← j.getObjValAs? ModuleUsage.Digest "modsys"
+      pins := pins.map fun (n, all) => (n.name, all)
+      flat := ← j.getObjValAs? Bool "flat"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       extra := ← nameDigestPairs (← j.getObjVal? "extra")
       importer := ← j.getObjValAs? UsageImport "importer"
+      importerE? := (j.getObjValAs? UsageImport "importerE").toOption
+      parts? := do return (← server?, ← private?)
       input? := (j.getObjValAs? Hash "input").toOption
       log := ← j.getObjValAs? ModuleUsage.Digest "log"
     }
+
+/-- The keys of a `.usekey` (`Module.writeUsekey`), each of which `FromJson UsekeySidecar` reads, or
+`parseUsageSidecar` (`version`). -/
+def usekeyKeys : Array String := #["closure", "extra", "flat", "importer", "importerE", "input", "local", "log",
+  "modsys", "olean", "pins", "private", "server", "usage", "version"]
+
+instance : UsageRecordKeys UsekeySidecar where
+  known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importerKeys) &&
+    (j.getObjVal? "importerE").toOption.all (onlyKeys importerKeys)
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
 `Name.quickLt` as Lean writes it). -/
@@ -631,10 +919,11 @@ def stampedSidecar? (path : FilePath) :
   return if recorded == stamp then some (digest, value, stamp) else none
 
 /-- Parses the bytes of the usage-cutoff sidecar at `path`: `none` if it has another format version than `version`
-(`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it), or,
-with a warning, if it is not valid, so that the module builds normally. -/
-def parseUsageSidecar (α : Type) [FromJson α] (version : Nat) (path : FilePath) (bytes : ByteArray) :
-    JobM (Option α) := do
+(`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it) or a key
+this Lake does not read (`UsageRecordKeys`), or, with a warning, if it is not valid, so that the module builds
+normally. -/
+def parseUsageSidecar (α : Type) [FromJson α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
+    (bytes : ByteArray) : JobM (Option α) := do
   match parse with
   | .ok value => return value
   | .error e =>
@@ -646,6 +935,7 @@ where
     let j ← Json.parse contents
     let v ← j.getObjValAs? Nat "version"
     if v != version then return none
+    unless UsageRecordKeys.known (α := α) j do return none
     some <$> fromJson? (α := α) j
 
 /-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
@@ -660,7 +950,7 @@ Reads a usage-cutoff sidecar, as `readUsageSidecar` does, with the stamp of the 
 current stamp when the build's parse is reused, else the stamp of the read if it stands for the bytes
 (`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand.
 -/
-def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α × Option ModuleUsage.FileStamp) := do
   if let some (digest, cached, stamp) ← stampedSidecar? path then
     if expected?.any (· != digest) then return (none, none)
@@ -682,19 +972,19 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : N
 build's parse cache (`BuildContext.sidecarCache`): for a reader whose facts must not share the lazy decision's parses
 (`Module.eagerFacts`). The bytes, their digest check (`expected?`) and the pack's validation are those of
 `readSidecarBytes?`. -/
-def readUsageSidecarFresh (α : Type) [FromJson α] (version : Nat) (path : FilePath)
+def readUsageSidecarFresh (α : Type) [FromJson α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) := do
   let some (bytes, _, _) ← readSidecarBytes? path expected? | return none
   parseUsageSidecar α version path bytes
 
 /--
-Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version
-(`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
+Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version or a key this Lake does
+not read (`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
 from). If it exists but is not valid, logs a warning and returns `none`, so the module builds normally. Reuses
 the build's parse of the same contents (`BuildContext.sidecarCache`), without reading the file while its stamp is the
 one recorded with that parse.
 -/
-def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecar (α : Type) [FromJson α] [TypeName α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
 
@@ -757,9 +1047,28 @@ def replayRun (r : LoggedRun β) : JobM β := do
 /-- A read of an importee that binds it (`readImportUsage?`), with what it logged. -/
 public abbrev ImportRead := LoggedRun (Option (FilePath × UsageImport))
 
+/-- The level at which an importer loads an importee, from the importee's artifacts in the importer's `importArts`:
+a non-`module` file's (`plain`), a `module` file's `.olean` alone (`exported`), or all its parts (`private`, for
+`import all` and for a non-`module` importer). Each level has its own view in the importee's `.usekey`. A `module`
+file's entry is told by its IR row (`ImportArtifacts.isModuleSystem`), not by its `.olean.server`: a build hands an
+exported-level import its `.olean` alone (class 1, `ImportArtsFor`), and a `.server`-level one its `.olean.server` too,
+which reads the exported view. -/
+public inductive ImportView where
+  | plain
+  | exported
+  | «private»
+  deriving BEq, Inhabited, Repr
+
+public def ImportView.of (arts : ImportArtifacts) : ImportView :=
+  if !arts.isModuleSystem then .plain else if arts.oleanPrivate?.isSome then .private else .exported
+
+/-- The files of an importee's outputs whose hashes its key records for the view a read takes, with those hashes: its
+`.olean`, and for the private view of a `module` file also its `.olean.server` and `.olean.private`. -/
+public abbrev KeyBinding := Array (FilePath × ModuleUsage.Digest)
+
 /-- A read of an importee's sidecars (`readImportSidecars?`) with its `.olean`, and what it logged: the binding of the
 importee (`readImportUsage?`) takes it, so that a decision reads each importee's sidecars once. -/
-public abbrev SidecarRead := LoggedRun (Option (FilePath × Option (Option ModuleUsage.Digest × UsageImport)))
+public abbrev SidecarRead := LoggedRun (Option (FilePath × Option (KeyBinding × UsageImport)))
 
 /-- A file with its recorded stamp and its pack, kept for the build's stamp sweeps (`observedSince`). -/
 public structure ObservedFile where
@@ -776,30 +1085,35 @@ public def ObservedFile.ofPath (path : FilePath) (stamp : ModuleUsage.FileStamp)
 
 /--
 What a decision's read of an importee found (`readImports`), kept for the build's later decisions
-(`BuildContext.usageFacts`): the importer-side sidecar read (`readImportSidecars?`) of the importee whose `.olean` is
-`olean` (a `module` file if `modsys`), from the bytes of `sidecar` (its `.usekey`, or a `module` file's `.usage`) under
-`stamp`, and, if that read went on to hash the `.olean` (`readImportUsage?`), the `.olean`'s stamp and hash. Made only
-from reads that logged nothing, threw nothing and stood for their bytes (settled stamps), so a later read of the same
-files under the same stamps computes the same values and logs nothing. A decision takes it only if each of its files
-has its stamp now (`bindFacts`). What every decision that takes it derives from these fields is computed once, when the
-record is made (`ImportFact.make`): its files with their stamps and their packs, its binding and its `.usage` path.
+(`BuildContext.usageFacts`, under `ImportFact.key`): the importer-side sidecar read (`readImportSidecars?`) at `view`
+of the importee whose `.olean` is `olean`, from the bytes of `sidecar` (its `.usekey`) under `stamp`, and the files of
+its binding that read went on to hash (`readImportUsage?`), each with its stamp and hash. Made only from reads that
+logged nothing, threw nothing and stood for their bytes (settled stamps), so a later read of the same files under the
+same stamps computes the same values and logs nothing. A decision takes it only if each of its files has its stamp now
+(`bindFacts`). What every decision that takes it derives from these fields is computed once, when the record is made
+(`ImportFact.make`): its files with their stamps and their packs, its binding and its `.usage` path.
 -/
 public structure ImportFact where
   olean : FilePath
-  modsys : Bool
+  view : ImportView
   sidecar : FilePath
   stamp : ModuleUsage.FileStamp
-  read? : Option (Option ModuleUsage.Digest × UsageImport)
-  olean? : Option (ModuleUsage.FileStamp × ModuleUsage.Digest)
+  read? : Option (KeyBinding × UsageImport)
+  hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)
   /-- When a check of this build last saw every file of the record with the recorded stamp (`observedSince`). -/
   observed : ModuleUsage.ObservedAt
-  /-- The files of the record with the stamps it was read under: `sidecar`, and the `.olean` if `olean?` is some. -/
+  /-- The files of the record with the stamps it was read under: `sidecar`, and those of `hashed`. -/
   files : Array ObservedFile
   /-- The binding that `readImportUsage?` computes from `read?` (`ImportFact.bindingOf`). -/
   binding : Option (Option (FilePath × UsageImport))
   /-- The importee's `.usage` (`olean` with the extension `usage`), whose view a binding freezes. -/
   usageFile : FilePath
   deriving TypeName
+
+/-- The name `BuildContext.usageFacts` keeps the record of module `m`'s read at `view` under: `m` itself, or for the
+private view `m` with a number component, which no module name has (`modToFilePath`). -/
+@[inline] public def ImportFact.key (m : Name) (view : ImportView) : Name :=
+  if view == .private then .num m 1 else m
 
 /-- The hashes of a `module` file's artifacts (`paths`, its `ImportArtifacts.toArrays` flattened, its `.olean` first)
 that a decision's `modsysHash` read, each with the stamp it was read under and its pack (`files`), kept for the
@@ -842,23 +1156,20 @@ public structure ModuleCell where
 
 /-- A module of a decision's closure (`importArts`), as every closure-wide check of the decision walks it
 (`ClosureView`): its artifacts, its cell (`ModuleCell`) if the build had one when the view was made, whether it is a
-workspace module (`findModule?`: its cell's answer, else `findModule?`'s), and, if it is not a `module` file, its
-position among those (`ClosureView.keyed`). -/
+workspace module (`findModule?`: its cell's answer, else `findModule?`'s), and its position in the closure. -/
 public structure ClosureEntry where
   name : Name
   arts : ImportArtifacts
   cell? : Option ModuleCell
   findable : Bool
-  keyed? : Option Nat
+  index : Nat
 
 /-- A decision's closure (`importArts`) in its order, as every closure-wide check of the decision walks it: its
-modules (`entries`), the names of those that are not `module` files (`keyed`: `importUsage?` reads their fields from
-their `.usekey`) and the names of the others (`modsys`). The closure, the build's cells and `findModule?` do not
-change during a build, so a decision makes it once (`ContentHashes.view`). -/
+modules (`entries`) and their names (`keyed`: `importUsage?` reads their fields from their `.usekey`). The closure, the
+build's cells and `findModule?` do not change during a build, so a decision makes it once (`ContentHashes.view`). -/
 public structure ClosureView where
   entries : Array ClosureEntry
   keyed : Array Name
-  modsys : Array Name
 
 /-- A decision's bindings (`ContentHashes.imports`) of the keyed modules of its view (`ClosureView.keyed`), in order
 (`boundKeyed`): a check reads them only through `KeyedBindings.usage?` and `KeyedBindings.now`. -/
@@ -1207,12 +1518,12 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : J
   return took.size
 
 /--
-A hash of every artifact of every module-system module in an import closure, with its name.
-Module-system files carry no meaning digests (Lean writes them at the private level only), so a
-non-module importer's digest chain cannot see through one; its skip requires these bytes unchanged
-(`contentHash`). A module's hashes come from one earlier read of the build whose files all have their stamps now
-(`bindArts`), or else from `contentHash` of each file; such a read, if each of its stamps stood for its bytes, is
-published for later decisions (`publishFacts`).
+A hash of every artifact of every `module` file in an import closure, with its name: what `Module.writeUsekey` compares
+with the hash taken as the compile started (`usekeyBefore`), so that a key is written only for a compile whose
+closure's `module` files did not change while it ran (`pinsHash` then describes what the compile read). A module's
+hashes come from one earlier read of the build whose files all have their stamps now (`bindArts`), or else from
+`contentHash` of each file; such a read, if each of its stamps stood for its bytes, is published for later decisions
+(`publishFacts`).
 -/
 public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
     JobM ModuleUsage.Digest := do
@@ -1246,145 +1557,202 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
   return e.finish
 
 /--
-Reads the sidecars of the importee whose `.olean` is `olean` as `importUsage?` does, without hashing the `.olean`:
-for a module-system file (`modsys`), its `.usage`; otherwise its `.usekey` alone, whose `importer` holds the fields an
-importer reads (`UsekeySidecar.importer`), with the `olean` hash the key records. `none` if there is no such sidecar of
-this format version. With the stamp of the sidecar the value stands for (`readUsageSidecarStamped`).
+The modules of a closure (`importArts`) whose bytes a skip requires unchanged, from the compile's `.usage`: each
+`module` file it loaded without data, for its IR only (a `closureFlat` row without `hasData`), with every part (`true`); and each
+other `module` file whose IR the compile loaded (`FlatRow.hasIR`), with its `.ir.sig` and `.ir` alone (`false`): the
+interpreter runs that code, and the runtime initializers it lists run, whatever the `.olean` digests say. A
+non-`module` file's IR is in its `.olean`, which its binding covers. The rows list every workspace module the compile
+loaded, so a `module` file without a row was not loaded at all (it is reached only through private imports) and is
+not pinned: the rows' header digests keep it unloaded (design R5.4).
 -/
-def readImportSidecarsStamped? (olean : FilePath) (modsys : Bool) :
-    JobM (Option (Option ModuleUsage.Digest × UsageImport) × Option ModuleUsage.FileStamp) := do
-  if modsys then
-    let (usage?, stamp?) ← readUsageSidecarStamped UsageImport ModuleUsage.usageVersion (olean.withExtension "usage")
-    return (usage?.map (none, ·), stamp?)
-  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey")
-  let some key := key? | return (none, stamp?)
-  return (some (some key.olean, key.importer), stamp?)
+def UsageSidecar.pins (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) := Id.run do
+  if usage.closureFlat.isEmpty then
+    -- no `module` file had digests: each one of the closure is pinned whole
+    return importArts.foldl (init := #[]) fun ps m arts => if arts.isModuleSystem then ps.push (m, true) else ps
+  let rows : NameMap FlatRow := usage.closureFlat.foldl (init := {}) fun rs r => rs.insert r.module r
+  let mut pins := #[]
+  for (m, arts) in importArts do
+    unless arts.isModuleSystem do continue
+    match rows.find? m with
+    | none => if usage.closureFlat.isEmpty then pins := pins.push (m, true)
+    | some r =>
+      if !r.hasData then pins := pins.push (m, true)
+      else if r.hasIR then pins := pins.push (m, false)
+  return pins
 
-@[inherit_doc readImportSidecarsStamped?]
-def readImportSidecars? (olean : FilePath) (modsys : Bool) :
-    JobM (Option (Option ModuleUsage.Digest × UsageImport)) :=
-  return (← readImportSidecarsStamped? olean modsys).1
+/-- A hash of the pinned artifacts (`UsageSidecar.pins`) of the closure `importArts`, with their names: every part of a
+module pinned whole, the IR parts of one pinned for its IR. A pinned module no longer in the closure hashes as such. -/
+public def pinsHash (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (pins : Array (Name × Bool)) :
+    JobM ModuleUsage.Digest := do
+  let mut e := ({} : ModuleUsage.Enc).nat pins.size
+  for (m, whole) in pins do
+    e := e.name m |>.bool whole
+    match importArts.find? m with
+    | none => e := e.u8 0
+    | some arts =>
+      let parts := arts.toArrays
+      let paths := if whole then parts.flatten else parts[1]?.getD #[]
+      e := e.u8 1 |>.nat paths.size
+      for p in paths do
+        e := e.digest (← contentHash hashes p)
+  return e.finish
 
-/-- `readImportSidecars?` from the sidecars' bytes, without the build's parse cache (`readUsageSidecarFresh`). -/
-def readImportSidecarsFresh? (olean : FilePath) (modsys : Bool) :
-    JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
-  if modsys then
-    return (← readUsageSidecarFresh UsageImport ModuleUsage.usageVersion (olean.withExtension "usage")).map (none, ·)
-  let some key ← readUsageSidecarFresh UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
-  return some (some key.olean, key.importer)
+/-- The view of `key`, the `.usekey` of the importee whose artifacts are `arts` and `.olean` is `olean`, for the level the
+importer loads it at (`ImportView.of`), with the files of the importee's outputs the key binds that view to and their
+hashes the key records (`KeyBinding`); `none` if the key has no view for that level. -/
+def keyView (arts : ImportArtifacts) (olean : FilePath) (key : UsekeySidecar) : Option (KeyBinding × UsageImport) :=
+  match ImportView.of arts with
+  | .plain => some (#[(olean, key.olean)], key.importer)
+  | .exported => key.importerE?.map (#[(olean, key.olean)], ·)
+  | .private => do
+    let (server, priv) ← key.parts?
+    return (#[(olean, key.olean), (← arts.oleanServer?, server), (← arts.oleanPrivate?, priv)], key.importer)
 
 /--
-What a build first read of an imported module's sidecars (`readImportSidecars?`), kept in `BuildContext.usageViews`
-under the module's `.usage`. Every importer-side read fills it, if it is empty: `importUsage?`, in any
-module's check or `Module.writeUsekey`, and the usage index's pre-filter (`usagePrefilter`). A module's reads of its
-own sidecars do not. In a build no other process writes to, an importee's view is what every check of the build reads
-of it, since a module is checked after its whole closure is done, and built at most once per build.
+Reads the `.usekey` of the importee whose artifacts are `arts` as `importUsage?` does, without hashing its outputs:
+the view of the key for the level the importer loads it at (`ImportView.of`), with the files of the importee's outputs
+the key binds that view to and their hashes the key records (`KeyBinding`). `none` if there is no key of this format
+version, or it has no view for that level. With the stamp of the sidecar the value stands for
+(`readUsageSidecarStamped`).
+-/
+def readImportSidecarsStamped? (arts : ImportArtifacts) (olean : FilePath) :
+    JobM (Option (KeyBinding × UsageImport) × Option ModuleUsage.FileStamp) := do
+  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey")
+  let some key := key? | return (none, stamp?)
+  return (keyView arts olean key, stamp?)
+
+@[inherit_doc readImportSidecarsStamped?]
+def readImportSidecars? (arts : ImportArtifacts) (olean : FilePath) : JobM (Option (KeyBinding × UsageImport)) :=
+  return (← readImportSidecarsStamped? arts olean).1
+
+/--
+What a build first read of an imported module's sidecars at one level (`readImportSidecars?`), with the `.olean` hash
+its key records, kept in `BuildContext.usageViews` under `UsageView.key`. Every importer-side read fills it, if it is
+empty: `importUsage?`, in any module's check or `Module.writeUsekey`, and the usage index's pre-filter
+(`usagePrefilter`). A module's reads of its own sidecars do not. In a build no other process writes to, an importee's
+view is what every check of the build reads of it, since a module is checked after its whole closure is done, and
+built at most once per build.
 -/
 structure UsageView where
   read? : Option (Option ModuleUsage.Digest × UsageImport)
   deriving TypeName
 
+/-- The path `BuildContext.usageViews` keeps the view at `view` of the importee whose `.olean` is `olean` under: its
+`.usage`, or for the private view of a `module` file a path beside it that no file has. -/
+def UsageView.key (olean : FilePath) (view : ImportView) : FilePath :=
+  olean.withExtension (if view == .private then "usage.private" else "usage")
+
+/-- A read's view (`UsageView.read?`): its `UsageImport` with the `.olean` hash its binding names. -/
+def UsageView.ofRead (olean : FilePath) (read? : Option (KeyBinding × UsageImport)) :
+    Option (Option ModuleUsage.Digest × UsageImport) :=
+  read?.map fun (binds, imp) => ((binds.find? (·.1 == olean)).map (·.2), imp)
+
 /--
-The build's view of the importee whose `.usage` is `usageFile` (`UsageView`), made `read?` if it has none: returns
-it, and whether it was made now. A view is never replaced.
+The build's view under `viewFile` (`UsageView`), made `read?` if it has none: returns it, and whether it was made now.
+A view is never replaced.
 -/
-def freezeUsageView (usageFile : FilePath) (read? : Option (Option ModuleUsage.Digest × UsageImport)) :
+def freezeUsageView (viewFile : FilePath) (read? : Option (Option ModuleUsage.Digest × UsageImport)) :
     JobM (Option (Option ModuleUsage.Digest × UsageImport) × Bool) := do
-  ((← getBuildContext).usageViews.get (hash usageFile)).atomically do
-    if let some view := (← getThe (Lean.PHashMap FilePath Dynamic)).find? usageFile then
-      let some view := view.get? UsageView | error s!"{usageFile}: cached usage view has the wrong type"
+  ((← getBuildContext).usageViews.get (hash viewFile)).atomically do
+    if let some view := (← getThe (Lean.PHashMap FilePath Dynamic)).find? viewFile then
+      let some view := view.get? UsageView | error s!"{viewFile}: cached usage view has the wrong type"
       return (view.read?, false)
-    modifyThe (Lean.PHashMap FilePath Dynamic) (·.insert usageFile (Dynamic.mk (UsageView.mk read?)))
+    modifyThe (Lean.PHashMap FilePath Dynamic) (·.insert viewFile (Dynamic.mk (UsageView.mk read?)))
     return (read?, true)
 
 /--
-The build's view of importee `m` (`UsageView`), read now if the build has none, and whether it was read now. `none`
-if `m` has no `.olean` in `importArts`.
+The build's view of importee `m` (`UsageView`) at the level `importArts` gives it, read now if the build has none, and
+whether it was read now. `none` if `m` has no `.olean` in `importArts`.
 -/
 public def usageView? (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option (Option ModuleUsage.Digest × UsageImport) × Bool) := do
   let some arts := importArts.find? m | return (none, false)
   let some olean := arts.olean? | return (none, false)
-  let usageFile := olean.withExtension "usage"
-  let frozen? ← ((← getBuildContext).usageViews.get (hash usageFile)).atomically do
-    return (← getThe (Lean.PHashMap FilePath Dynamic)).find? usageFile
+  let viewFile := UsageView.key olean (ImportView.of arts)
+  let frozen? ← ((← getBuildContext).usageViews.get (hash viewFile)).atomically do
+    return (← getThe (Lean.PHashMap FilePath Dynamic)).find? viewFile
   if let some view := frozen? then
-    let some view := view.get? UsageView | error s!"{usageFile}: cached usage view has the wrong type"
+    let some view := view.get? UsageView | error s!"{viewFile}: cached usage view has the wrong type"
     return (view.read?, false)
-  freezeUsageView usageFile (← readImportSidecars? olean arts.isModuleSystem)
+  freezeUsageView viewFile (UsageView.ofRead olean (← readImportSidecars? arts olean))
 
 /-- The `.olean` of importee `m` in `importArts` and what a read of its sidecars found (`readImportSidecars?`), or
 `none` if `importArts` has no `.olean` for it: what the binding of `m` takes (`readImportUsage?`). With the stamp of
 the sidecar the read stands for. -/
 def readImportSidecarsOf? (importArts : NameMap ImportArtifacts) (m : Name) :
-    JobM (Option (FilePath × Option (Option ModuleUsage.Digest × UsageImport)) ×
-      Option ModuleUsage.FileStamp) := do
+    JobM (Option (FilePath × Option (KeyBinding × UsageImport)) × Option ModuleUsage.FileStamp) := do
   let some arts := importArts.find? m | return (none, none)
   let some olean := arts.olean? | return (none, none)
-  let (read?, stamp?) ← readImportSidecarsStamped? olean arts.isModuleSystem
+  let (read?, stamp?) ← readImportSidecarsStamped? arts olean
   return (some (olean, read?), stamp?)
 
 /--
-The `.olean` of an importee and what its importers read of its `.usage` (`UsageImport`), from `read`, the decision's
-read of its sidecars (`readImportSidecarsOf?`, whose log this replays), or `none` if nothing shows that those fields
-describe that `.olean`. Unless the importee is a module-system file, they come from its `.usekey` alone
-(`UsekeySidecar.importer`, copied from the `.usage` the key was written from), and only if the key records the
-`.olean`'s current bytes (`UsekeySidecar.olean`, `contentHash`). The key is one file, read once per decision, so the
-check sees one state of the module or none even while another workspace rebuilds it. An `.olean`
+The `.olean` of an importee and what its importers read of its `.usage` (`UsageImport`) at the level the importer
+loads it at, from `read`, the decision's read of its sidecars (`readImportSidecarsOf?`, whose log this replays), or
+`none` if nothing shows that those fields describe the importee's outputs. They come from its `.usekey` alone (the
+view `UsekeySidecar.importer` or `importerE?` holds, copied from the `.usage` the key was written from), and only if
+the key records the current bytes of each output that view describes (`KeyBinding`, `contentHash`): the `.olean`, and
+for the private view of a `module` file its `.olean.server` and `.olean.private` too. The key is one file, read once
+per decision, so the check sees one state of the module or none even while another workspace rebuilds it. An output
 rewritten behind Lake's back (e.g., by `lean -o` of other contents, which leaves the old sidecars and `.hash`) is not
 checked against the old key either, and a `.usage` beside the key is never read: one from another compile changes
-nothing. A module-system file's `.usage` is read instead, its bytes pinned by `modsysHash`. The build's view of the
-importee (`UsageView`) is what this binding takes, if the build had none.
+nothing. The build's view of the importee (`UsageView`) is what this binding takes, if the build had none.
 
-With the `.olean`'s hash and stamp, if the binding hashed it and the stamp stood for the bytes.
+With each file of the binding the read hashed, with its stamp and hash, or `none` if the stamp of one did not stand for
+its bytes.
 -/
-def readImportUsage? (hashes : ContentHashes) (read : SidecarRead) :
-    JobM (Option (FilePath × UsageImport) × Option (ModuleUsage.FileStamp × ModuleUsage.Digest)) := do
-  let some (olean, read?) ← replayRun read | return (none, none)
-  discard <| freezeUsageView (olean.withExtension "usage") read?
-  let some (keyOlean?, imp) := read? | return (none, none)
-  if let some keyOlean := keyOlean? then
-    let (hash, stamp?) ← contentHashStamped hashes olean
-    let olean? := stamp?.map (·, hash)
-    unless keyOlean == hash do return (none, olean?)
-    return (some (olean, imp), olean?)
-  return (some (olean, imp), none)
+def readImportUsage? (hashes : ContentHashes) (read : SidecarRead) (view : ImportView) :
+    JobM (Option (FilePath × UsageImport) ×
+      Option (Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest))) := do
+  let some (olean, read?) ← replayRun read | return (none, some #[])
+  discard <| freezeUsageView (UsageView.key olean view) (UsageView.ofRead olean read?)
+  let some (binds, imp) := read? | return (none, some #[])
+  let mut hashed := #[]
+  let mut stood := true
+  for (file, recorded) in binds do
+    let (hash, stamp?) ← contentHashStamped hashes file
+    match stamp? with
+    | some s => hashed := hashed.push (file, s, hash)
+    | none => stood := false
+    unless recorded == hash do return (none, if stood then some hashed else none)
+  return (some (olean, imp), if stood then some hashed else none)
 
 /-- The binding that `readImportUsage?` computes from the read `read?` of the importee whose `.olean` is `olean`, with
-the `.olean`'s stamp and hash `olean?` if that read hashed it, or `none` if the binding needs that hash and `olean?`
-does not hold it. -/
-def ImportFact.bindingOf (olean : FilePath) (read? : Option (Option ModuleUsage.Digest × UsageImport))
-    (olean? : Option (ModuleUsage.FileStamp × ModuleUsage.Digest)) : Option (Option (FilePath × UsageImport)) :=
+the files `hashed` that read hashed, each with its stamp and hash, or `none` if the binding needs a hash `hashed` does
+not hold. -/
+def ImportFact.bindingOf (olean : FilePath) (read? : Option (KeyBinding × UsageImport))
+    (hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)) :
+    Option (Option (FilePath × UsageImport)) :=
   match read? with
   | none => some none
-  | some (none, imp) => some (some (olean, imp))
-  | some (some keyOlean, imp) => olean?.map fun (_, d) => if keyOlean == d then some (olean, imp) else none
+  | some (binds, imp) => Id.run do
+    for (file, recorded) in binds do
+      let some (_, _, d) := hashed.find? (·.1 == file) | return none
+      unless d == recorded do return some none
+    return some (some (olean, imp))
 
-/-- A new record (`ImportFact`) of the read `read?` of the importee whose `.olean` is `olean` from the bytes of
-`sidecar` under `stamp`, with what every decision that takes it derives from those (`ImportFact.bindingOf`, the files
-with their stamps and their packs, the `.usage` path), and an observation reading of 0
-(`observedSince`). -/
-public def ImportFact.make (olean : FilePath) (modsys : Bool) (sidecar : FilePath) (stamp : ModuleUsage.FileStamp)
-    (read? : Option (Option ModuleUsage.Digest × UsageImport))
-    (olean? : Option (ModuleUsage.FileStamp × ModuleUsage.Digest)) : BaseIO ImportFact :=
+/-- A new record (`ImportFact`) of the read `read?` at `view` of the importee whose `.olean` is `olean` from the bytes
+of `sidecar` under `stamp`, with what every decision that takes it derives from those (`ImportFact.bindingOf`, the
+files with their stamps and their packs, the `.usage` path), and an observation reading of 0 (`observedSince`). -/
+public def ImportFact.make (olean : FilePath) (view : ImportView) (sidecar : FilePath) (stamp : ModuleUsage.FileStamp)
+    (read? : Option (KeyBinding × UsageImport))
+    (hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)) : BaseIO ImportFact :=
   return {
-    olean, modsys, sidecar, stamp, read?, olean?
+    olean, view, sidecar, stamp, read?, hashed
     observed := ← ModuleUsage.ObservedAt.new
-    files := match olean? with
-      | some (s, _) => #[.ofPath sidecar stamp, .ofPath olean s]
-      | none => #[.ofPath sidecar stamp]
-    binding := ImportFact.bindingOf olean read? olean?
-    usageFile := olean.withExtension "usage"
+    files := #[.ofPath sidecar stamp] ++ hashed.map fun (f, s, _) => .ofPath f s
+    binding := ImportFact.bindingOf olean read? hashed
+    usageFile := UsageView.key olean view
   }
 
 /--
 Takes from the build's earlier reads (`BuildContext.usageFacts`) the record (`ImportFact`) of each module of `mods`,
-which the decision has not read: one of the importee's `.olean` and kind in `importArts`, each of whose files was seen
-with the recorded stamp after the decision started (`observedSince`: in a stat of this pass, or of another check of the
-build that came after the decision's start), and whose `.olean` the decision has not hashed. A taken record serves the
-binding of its module in the decision (`ContentHashes.facts`), and its `.olean` hash every `contentHash` of that file
-(`ContentHashes.taken`). The stamps are read in parallel (`parallelMap`). Returns the snapshot it looked in and how
-many records it took.
+which the decision has not read: one of the importee's `.olean` and view (`ImportView.of`) in `importArts`, each of
+whose files was seen with the recorded stamp after the decision started (`observedSince`: in a stat of this pass, or
+of another check of the build that came after the decision's start), and none of whose hashed files the decision has
+hashed. A taken record serves the binding of its module in the decision (`ContentHashes.facts`), and its hashes every
+`contentHash` of those files (`ContentHashes.taken`). The stamps are read in parallel (`parallelMap`). Returns the
+snapshot it looked in and how many records it took.
 -/
 def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (mods : Array Name) :
     JobM (UsageFacts × Nat) := do
@@ -1393,10 +1761,10 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
   for m in mods do
     let some arts := importArts.find? m | continue
     let some olean := arts.olean? | continue
-    let some f := snap.importFact? m | continue
-    unless f.olean == olean && f.modsys == arts.isModuleSystem do continue
-    if f.olean?.isSome then
-      if (← hashes.findStamped? olean).isSome then continue
+    let view := ImportView.of arts
+    let some f := snap.importFact? (ImportFact.key m view) | continue
+    unless f.olean == olean && f.view == view do continue
+    if ← f.hashed.anyM fun (p, _, _) => return (← hashes.findStamped? p).isSome then continue
     cands := cands.push (m, f)
   if cands.isEmpty then return (snap, 0)
   -- before the first stat of the pass
@@ -1407,7 +1775,7 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
   for c in cands, b in ok do
     if b then
       took := took.push c
-      if let some (_, d) := c.2.olean? then taken := taken.push (c.2.olean, d)
+      for (p, _, d) in c.2.hashed do taken := taken.push (p, d)
   unless took.isEmpty do
     if ← logsUsageCutoffRecords then
       for (m, _) in took do logVerbose s!"usage cutoff: fact import taken {m}"
@@ -1445,7 +1813,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
       fast := fast.push (m, (#[], .ok b))
       continue
     let r ← loggedRun do
-      discard <| freezeUsageView usageFile f.read?
+      discard <| freezeUsageView usageFile (UsageView.ofRead f.olean f.read?)
       return b
     if r.1.isEmpty && r.2 matches .ok _ then frozen := frozen.push usageFile
     fast := fast.push (m, r)
@@ -1454,6 +1822,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   if slow.isEmpty then
     publishFacts { frozen, taken }
     return
+  let viewOf (m : Name) : ImportView := (importArts.find? m).elim .plain ImportView.of
   let runs ← parallelRuns slow fun m => do
     let (read, stamp?, fresh) ← match sidecars[m]? with
       | some (read, stamp?) => pure (read, stamp?, false)
@@ -1462,8 +1831,8 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
         | none => do
           let r ← loggedRun (readImportSidecarsOf? importArts m)
           pure ((r.1, r.2.map (·.1)), r.2.toOption.bind (·.2), true)
-    let (b, olean?) ← readImportUsage? hashes read
-    return (if fresh then some (read, stamp?) else none, b, olean?, read, stamp?)
+    let (b, hashed?) ← readImportUsage? hashes read (viewOf m)
+    return (if fresh then some (read, stamp?) else none, b, hashed?, read, stamp?)
   reads.modify fun reads => Id.run do
     let mut reads := reads
     for m in slow, r in runs do
@@ -1479,10 +1848,10 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   for m in slow, r in runs do
     if r.2 matches .ok (some _, _) then read := read + 1
     unless r.1.isEmpty do continue
-    let .ok (_, _, olean?, (#[], .ok (some (olean, read?))), some stamp) := r.2 | continue
-    let modsys := (importArts.find? m).any (·.isModuleSystem)
-    let sidecar := olean.withExtension (if modsys then "usage" else "usekey")
-    imports := imports.push (m, ← ImportFact.make olean modsys sidecar stamp read? olean?)
+    let .ok (_, _, some hashed, (#[], .ok (some (olean, read?))), some stamp) := r.2 | continue
+    let view := viewOf m
+    imports := imports.push
+      (ImportFact.key m view, ← ImportFact.make olean view (olean.withExtension "usekey") stamp read? hashed)
   publishFacts { imports, frozen, taken, read }
 
 /--
@@ -1512,17 +1881,15 @@ def ContentHashes.closureView (hashes : ContentHashes) (importArts : NameMap Imp
     if sameClosure c.importArts importArts then return c.view
   let snap ← usageFactsSnapshot
   let mut entries := Array.emptyWithCapacity importArts.size
-  let mut keyed := #[]
-  let mut modsys := #[]
+  let mut keyed := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
     let cell? := snap.cell? m
     let findable ← match cell? with
       | some c => pure c.findable
       | none => do pure (← findModule? m).isSome
-    let keyed? := if arts.isModuleSystem then none else some keyed.size
-    entries := entries.push { name := m, arts, cell?, findable, keyed? }
-    if !arts.isModuleSystem then keyed := keyed.push m else modsys := modsys.push m
-  let view := { entries, keyed, modsys }
+    entries := entries.push { name := m, arts, cell?, findable, index := keyed.size }
+    keyed := keyed.push m
+  let view := { entries, keyed }
   hashes.view.set (some { importArts, view })
   return view
 
@@ -1544,11 +1911,9 @@ def boundKeyed (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
   hashes.view.modify (·.map fun c => { c with bound? := some b })
   return (view, b)
 
-/-- The binding of the view's entry `e` in `b` (`none` for a `module` file, which `b` does not hold). -/
+/-- The binding of the view's entry `e` in `b`. -/
 @[inline] def KeyedBindings.get? (b : KeyedBindings) (e : ClosureEntry) : Option ImportRead :=
-  match e.keyed? with
-  | some k => b.bound[k]?.join
-  | none => none
+  b.bound[e.index]?.join
 
 /-- `importUsage?` of the view's entry `e`, from its binding in `b` when that binding logged nothing
 and threw nothing: `importUsage?` then only returns it, and an entry with no log is never replaced. Otherwise
@@ -1569,38 +1934,25 @@ def KeyedBindings.now (b : KeyedBindings) (hashes : ContentHashes) (e : ClosureE
 
 /--
 `Lean.ModuleUsage.specProviders` of the specialization-cache keys a module looked up (`lookups`, the first components
-of `UsageSidecar.specLookups`) over the keys (`UsageImport.specKeys`) of its closure's non-module workspace modules,
-which `specKeys? m` gives, or `none` if it gives none for one.
+of `UsageSidecar.specLookups`) over the keys (`UsageImport.specKeys`) of its closure's workspace modules, which
+`specKeys? m` gives, or `none` if it gives none for one.
 -/
 def specProvidersIn (lookups : Array ModuleUsage.Digest) (importArts : NameMap ImportArtifacts)
     (specKeys? : Name → JobM (Option (Array (ModuleUsage.Digest × Name)))) :
     JobM (Option (Array (ModuleUsage.Digest × ModuleUsage.Digest))) := do
   let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
-  for (m, arts) in importArts do
-    if arts.isModuleSystem then continue
+  for (m, _) in importArts do
     let some keys ← specKeys? m | return none
     modules := modules.push (m, keys)
   return some (ModuleUsage.specProviders lookups modules)
 
-/--
-Whether every key the module looked up in the specialization cache (`UsageSidecar.specLookups`) has the same
-providers in its closure as when Lean compiled it: the closure's non-module workspace modules that map the key, each
-with the specialization it maps the key to, digested by the function Lean used (`Lean.ModuleUsage.specProviders`).
-Each closure module's keys come from its binding (`boundKeyed`, `importUsage?`), which binds them to
-the module's current `.olean` in this check's `hashes`. An import that starts providing a key the module missed, stops
-providing one it hit, or maps it elsewhere changes which specialization a fresh compile uses, so the module rebuilds. A
-module-system module's keys are pinned by `modsysHash`, a toolchain module's by the Lean githash.
--/
-def UsageSidecar.specProvidersUnchanged (usage : UsageSidecar) (hashes : ContentHashes)
-    (importArts : NameMap ImportArtifacts) : JobM Bool := do
-  if usage.specLookups.isEmpty then return true
-  let (view, bound) ← boundKeyed hashes importArts
-  let mut modules : Array (Name × Array (ModuleUsage.Digest × Name)) := #[]
-  for e in view.entries do
-    if e.keyed?.isNone then continue
-    let some (_, imp) ← bound.usage? hashes importArts e | return false
-    modules := modules.push (e.name, imp.specKeys)
-  return ModuleUsage.specProviders (usage.specLookups.map (·.1)) modules == usage.specLookups
+/-- The workspace modules a compile loaded with data, from its `closureFlat` rows, for a closure checked row by row
+(`flatClosure`; `none` for a record without rows): a workspace module of Lake's closure without a row was not loaded at all
+(design R5.4), and one with a row without `hasData` was loaded for its IR only and is pinned whole
+(`UsageSidecar.pins`). -/
+def UsageSidecar.loadedWithData? (usage : UsageSidecar) : Option NameSet :=
+  if usage.closureFlat.isEmpty then none else
+  some <| usage.closureFlat.foldl (init := {}) fun s r => if r.hasData then s.insert r.module else s
 
 /-- The direct workspace imports of the module, sorted by `Name.quickLt`, each once. -/
 def directModules (presetup : ModulePreSetup) : Array Name :=
@@ -1624,7 +1976,7 @@ A digest of the recorded `closure` digest of each direct workspace import, with 
 if `importUsage?` accepts nothing for one, or, given `importedClosures?` (`UsageSidecar.importedClosures`), if one's
 `closure` is not the one the compile imported. A module's closure is its direct imports plus their closures; a direct
 toolchain import is pinned by the source text and the Lean githash (local trace). A module is replayed only if this
-digest is unchanged and every edge of its closure is current (`closureEdgesCurrent`), so every workspace module's
+digest is unchanged and every edge of its closure is current (`UsageDecide.edgesCurrent`), so every workspace module's
 recorded closure digest is its current closure, and this digest covers the importer's whole closure. Without
 `importedClosures?` it is computed once per decision (`ContentHashes.closure`). The direct imports are read in
 parallel (`readImports`).
@@ -1639,10 +1991,8 @@ def closureHash (hashes : ContentHashes) (presetup : ModulePreSetup)
   readImports hashes importArts (directModules presetup)
   let closure ← foldClosureHash presetup fun m => do
     let some (_, imp) ← importUsage? hashes importArts m | return none
-    -- Lean records no closure for a `module` file it imports, whose bytes `modsysHash` pins (`modsysBefore`)
     if let some imported := importedClosures? then
-      unless (importArts.find? m).any (·.isModuleSystem) do
-        unless imported.find? m == some imp.closure do return none
+      unless imported.find? m == some imp.closure do return none
     return some imp.closure
   if let some memo := memo? then memo.set (some closure)
   return closure
@@ -1663,8 +2013,6 @@ def changedDirectImport? (hashes : ContentHashes) (presetup : ModulePreSetup) (i
   let mods := directModules presetup
   let runs ← parallelRuns mods fun m => do
     let some arts := importArts.find? m | return false
-    -- a `module` file has no `.usekey`, and the compile records no closure for it (`closureHash`)
-    if arts.isModuleSystem then return false
     let some olean := arts.olean? | return false
     let some s ← UsagePack.usekeyStamp (olean.withExtension "usekey") | return true
     return s.mtimeSec > own.mtimeSec || (s.mtimeSec == own.mtimeSec && s.mtimeNsec > own.mtimeNsec)
@@ -1683,84 +2031,130 @@ def closureFindable (snap : UsageFacts) (m : Name) : JobM Bool := do
   return (← findModule? m).isSome
 
 /--
-The first workspace module of the closure (`importArts`; module-system files aside, which `modsysHash` pins) whose
-`.usage` importers do not trust (`importUsage?`): one without a usage key that binds its `.usage` to its current
-`.olean`. The closure's modules are read in parallel and walked from the decision's view (`boundKeyed`).
+The workspace modules of the closure (`importArts`) whose `.usage` importers do not trust (`importUsage?`), in walk
+order: those without a usage key that binds the view their importer reads to their current outputs. The closure's
+modules are read in parallel and walked from the decision's view (`boundKeyed`).
 -/
-def untrustedClosureModule? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
-    JobM (Option Name) := do
+def untrustedClosureModules (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
+    JobM (Array Name) := do
   let (view, bound) ← boundKeyed hashes importArts
+  let mut out := #[]
   for e in view.entries do
-    if e.keyed?.isNone then continue
     unless e.findable do continue
-    if (← bound.usage? hashes importArts e).isNone then return some e.name
-  return none
+    if (← bound.usage? hashes importArts e).isNone then out := out.push e.name
+  return out
+
+/-- The first module of `untrustedClosureModules` whose records the compile read: for a closure checked row by row
+(`flat`, `flatClosure`) with rows, one it loaded with data (`UsageSidecar.loadedWithData?`); otherwise any. -/
+def UsageSidecar.untrustedRead? (usage : UsageSidecar) (flat : Bool) (untrusted : Array Name) : Option Name :=
+  match (if flat then usage.loadedWithData? else none) with
+  | some loaded => untrusted.find? loaded.contains
+  | none => untrusted[0]?
 
 /--
 The closure state `Module.writeUsekey` must find unchanged after the compile: the `modsysHash` of the closure
-(`modsysBefore`), and whether any workspace module of the closure is untrusted — without a key binding its
-`.usage` to its `.olean` (`untrustedClosureModule?`). A compile reads these at its start; `writeUsekey` writes a key
-only when they still hold, because another workspace can change a shared dependency while the module compiles. With
-`decision?`, the module's decision before the compile (`Module.skipOrBuild`), the `modsysHash` is taken from the
-files it read, which were read earlier, so the comparison is stricter. The untrusted module is read now: a dependency's
-key can change between the decision and the compile. Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
+(`modsysBefore`), and the workspace modules of the closure that are untrusted — without a key binding their `.usage`
+to their `.olean` (`untrustedClosureModules`); `writeUsekey` keeps of them those the compile read
+(`UsageSidecar.untrustedRead?`). A compile reads these at its start; `writeUsekey` writes a key only when they still
+hold, because another workspace can change a shared dependency while the module compiles. With `decision?`, the
+module's decision before the compile (`Module.skipOrBuild`), the `modsysHash` is taken from the files it read, which
+were read earlier, so the comparison is stricter. The untrusted modules are read now: a dependency's key can change
+between the decision and the compile. Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def usekeyBefore (importArts : NameMap ImportArtifacts) (decision? : Option ContentHashes := none) :
-    JobM (ModuleUsage.Digest × Option Name) := countedInFlight do
+    JobM (ModuleUsage.Digest × Array Name) := countedInFlight do
   let hashes ← ContentHashes.new
-  return (← modsysHash (decision?.getD hashes) importArts, ← untrustedClosureModule? hashes importArts)
+  return (← modsysHash (decision?.getD hashes) importArts, ← untrustedClosureModules hashes importArts)
 
 /--
-Whether every edge of the closure is current: for every module `x` of the closure that is not a module-system file
-(`ClosureView.keyed`) and every direct import `y` of `x` recorded with a closure (`UsageImport.importedClosures`),
-`y`'s current `closure`, read through `importUsage?`, is the one `x`'s compile imported. `closureHash`
-reads only the direct imports' records of their closures, and such a record names the closures its compile read:
-another workspace can rewrite a shared dependency after this build compiled an intermediate module, which then
-still records the dependency's old closure. With every edge current, every recorded closure describes the current
-files. A module-system file imports only module-system files, whose bytes `modsysHash` pins, so no edge into a keyed
-module starts at one. An `x` whose `y` is a toolchain module or a module-system file, or has no digests, records no
-closure for it, or one pinned as above: only `y`s of the closure are compared, and one `importUsage?` accepts nothing
-for fails the check. The closure's modules are bound in two passes, its keyed modules
-(`boundKeyed`) and then its module-system files (`readImports`), each in parallel; a binding's log is replayed when
-the walk first meets the module, as before.
+The first workspace module of the closure (`importArts`) that the compile loaded with data but that carried no digests
+when Lean compiled the module (`UsageSidecar.digested`), or `none`. A `.usage` records only imported constants that
+have digests: without this, a module compiled against an `.olean` without digests (built with the cutoff off, or
+rewritten by `lean -o` without `--usage`, which leaves the old sidecars beside it) would be replayed without checking
+what it uses from that module. A toolchain module is pinned by the Lean githash in the local trace instead. For a
+closure checked row by row (`flat`, `flatClosure`) with rows, only the modules the compile loaded with data
+(`UsageSidecar.loadedWithData?`) need digests: a `module` file's compile loads some modules for their IR only, which
+are pinned whole, and does not load others of Lake's closure at all (design R5.2).
 -/
-def closureEdgesCurrent (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Bool := do
+def UsageSidecar.uncoveredModule? (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) (flat : Bool := false) :
+    Option Name := Id.run do
+  -- both in `Name.quickLt` order: one walk of `digested`
+  let ds := usage.digested
+  let loaded? := if flat then usage.loadedWithData? else none
+  let mut i := 0
+  for (m, _) in importArts do
+    if let some loaded := loaded? then
+      unless loaded.contains m do continue
+    while h : i < ds.size do
+      if Name.quickLt ds[i].1 m then i := i + 1 else break
+    unless ds[i]?.any (·.1 == m) do return some m
+  return none
+
+/-- `UsageSidecar.uncoveredModule?` found none. -/
+def UsageSidecar.coversClosure (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) (flat : Bool := false) :
+    Bool :=
+  (usage.uncoveredModule? importArts flat).isNone
+
+/--
+The first way, as a compile reason, in which the closure a module's compile loaded (`UsageSidecar.closureFlat`) is not
+the one a compile now loads with the same compiler tables, for a closure checked row by row (`flatClosure`; `none` if
+it is that one): there, the closure does not compose from the direct imports' recorded closures (a `module` file's own
+record is of its own level, which is not what an importer loads under it, and a `module` importer's import flags vary),
+so the recursive check (`closureHash`, `UsageDecide.edgesCurrent`) does not apply. Each workspace module the compile loaded with digests
+must still be in the closure (`importArts`), at the level the compile loaded it (`ImportView.of`), with a binding
+(`boundKeyed`) whose header imports (`UsageImport.imports`) and compiler-table digest (`UsageImport.table`) are those
+the compile recorded. With every header the same, the loader computes the same closure in the same order with the same
+levels, IR loads and data loads; each table digest the compile recorded is the stored one when that record held under
+its resolver (`Lean.ModuleUsage.importedTableDigest`), and its module's own check keeps that record current, since the
+record's names are among the ones it used. A row without data (a module loaded for its IR only) is pinned whole
+(`UsageSidecar.pins`), which covers its header. A record with no row at all describes nothing, and fails. A row's header
+digest covers the module's kind (`Lean.ModuleUsage.importsDigest`), so a module that changed between a `module` file
+and a plain one fails its row.
+
+With `moduleFilesOnly`, for a composed closure (not `flatClosure`): only the rows of the closure's current `module`
+files, and no rows is no failure. Such a closure is composed from its direct imports' recorded closures, which another
+workspace's rebuild of a `module` file below a row-checked plain intermediate can leave stale after that intermediate
+was checked: the intermediate records no closure edge to a `module` file (`importClosures` leaves them out), so
+`UsageDecide.edgesCurrent` cannot see it, and the importer's own rows of the `module` files are what still pin their headers
+and tables. Plain rows stay with the composed check, which covers the load order of plain files (design R5.7).
+-/
+def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHashes)
+    (importArts : NameMap ImportArtifacts) (moduleFilesOnly : Bool := false) : JobM (Option String) := do
+  if usage.closureFlat.isEmpty then
+    return if moduleFilesOnly then none else some "its record has no closure rows"
   let (view, bound) ← boundKeyed hashes importArts
-  readImports hashes importArts view.modsys
-  let reads ← hashes.imports.get
-  for e in view.entries do
-    if e.keyed?.isNone then continue
-    let some (_, imp) ← bound.usage? hashes importArts e | return false
-    for (y, recorded) in imp.importedClosures do
-      -- an importee bound to an `.olean` is one of the closure
-      if let some (log, .ok (some (_, cur))) := reads[y]? then
-        if log.isEmpty then
-          unless cur.closure == recorded do return false
-          continue
-      unless importArts.contains y do continue
-      let some (_, cur) ← importUsage? hashes importArts y | return false
-      unless cur.closure == recorded do return false
-  return true
+  let entries : NameMap ClosureEntry := view.entries.foldl (init := {}) fun m e => m.insert e.name e
+  let snap ← usageFactsSnapshot
+  for row in usage.closureFlat do
+    let some e := entries.find? row.module
+      | if ← closureFindable snap row.module then return some s!"{row.module} left the closure" else continue
+    if moduleFilesOnly && !e.arts.isModuleSystem then continue
+    unless row.hasData do continue
+    match ImportView.of e.arts with
+    | .plain => pure ()
+    | .exported => if row.importAll then return some s!"{row.module} is loaded at its exported level now"
+    | .private => unless row.importAll do return some s!"{row.module} is loaded with its private part now"
+    unless e.findable do continue
+    let some (_, imp) ← bound.usage? hashes importArts e
+      | return some s!"{row.module} has no usage key that binds its records"
+    unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
+    unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
+  return none
 
 /--
-Whether every workspace module of the closure (`importArts`) carried digests when Lean compiled the
-module (`UsageSidecar.digested`). A `.usage` records only imported constants that have digests:
-without this, a module compiled against an `.olean` without digests (built with the cutoff off, or
-rewritten by `lean -o` without `--usage`, which leaves the old sidecars beside it) would be replayed
-without checking what it uses from that module. A toolchain module is pinned by the Lean githash in
-the local trace instead.
+The exported view (`UsekeySidecar.importerE?`) of importee `m`, a `module` file the closure (`importArts`) loads with
+its private part, if its `.usekey` has one and records its `.olean`'s current bytes: what a compile that loaded it with
+`import all` read in its public scope (`UsageSidecar.usedE` and the other reads of that view). The key is parsed once
+per build state (`readUsageSidecar`), and the `.olean` hashed once per decision (`contentHash`).
 -/
-def UsageSidecar.coversClosure (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) : Bool :=
-  Id.run do
-    -- both in `Name.quickLt` order: one walk of `digested`
-    let ds := usage.digested
-    let mut i := 0
-    for (m, _) in importArts do
-      while h : i < ds.size do
-        if Name.quickLt ds[i].1 m then i := i + 1 else break
-      unless ds[i]?.any (·.1 == m) do return false
-    return true
+def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
+    JobM (Option UsageImport) := do
+  let some arts := importArts.find? m | return none
+  let some olean := arts.olean? | return none
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
+  let some imp := key.importerE? | return none
+  unless (← contentHash hashes olean) == key.olean do return none
+  return some imp
 
 /-- A copy of the module name `n` that shares no object with it, for a name read from a compacted region that is freed
 later. A module name has only string components (`modToFilePath`). -/
@@ -1828,8 +2222,9 @@ def declaresClaimed (filter : ByteArray × UInt64) (claims : Std.HashMap UInt64 
 
 /--
 The kernel constants, as name hashes, of each `module` file of `mods`, modules of the closure (`importArts`), in the
-order of `mods` (`UsageDecide.Facts.modsysKernel`): those of the private part of its `.olean` (`readKernelProvides`),
-or `none` for one without a private part, or whose parts cannot be read or no longer have the bytes the decision hashed
+order of `mods` (`UsageDecide.Facts.modsysKernel`): those of the parts of its `.olean` that the decided module loads
+(`ImportArtifacts.oleanParts`: the `.olean` alone at the exported level, every part at the private level;
+`readKernelProvides`), or `none` for one whose parts cannot be read or no longer have the bytes the decision hashed
 (`hashes`), and for every one with a Lean other than the one Lake was built with, whose data layout the reads assume.
 They are kept per build and module state (`BuildContext.kernelProviders`), so that a later check does not read them
 again; the modules no check of the build read yet are read in parallel, and their logs replayed in the order of `mods`.
@@ -1858,11 +2253,11 @@ def modsysKernels (hashes : ContentHashes) (importArts : NameMap ImportArtifacts
   for m in mods do
     match importArts.find? m with
     | some arts =>
-      if arts.oleanPrivate?.isSome then
-        let parts := arts.oleanParts false
-        todo := todo.push (some (m, ← partsDigest (contentHash hashes) parts, parts))
-      else
+      let parts := arts.oleanParts false
+      if parts.isEmpty then
         todo := todo.push none
+      else
+        todo := todo.push (some (m, ← partsDigest (contentHash hashes) parts, parts))
     | none => todo := todo.push none
   (← parallelRuns todo read).mapM replayRun
 
@@ -1954,41 +2349,62 @@ def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
   return none
 
 /--
+Whether a module's closure is checked row by row (`UsageSidecar.flatClosureMismatch?`, the `closureFlat` rows) instead of
+composed from its direct imports' recorded closures (`closureHash`, `UsageDecide.edgesCurrent`): for a `module` file, when
+its closure holds a `module` file (its artifacts have an `.olean.server`), since its import flags vary; for a
+non-`module` file, when a direct import is a `module` file. A non-`module` file loads at the private level, where every
+module it reaches loads with data and `importAll`, so its load order is its direct imports' load orders merged, which
+their recorded closures (`closureDigest`) give; a `module` file's own record is of its own level, which is not what an
+importer loads under it (design R5.7). A closure without a `module` file composes in either case.
+-/
+def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) : Bool :=
+  if presetup.isModule then importArts.any fun _ arts => arts.isModuleSystem
+  else presetup.directImports.any fun i => (importArts.find? i.module).any (·.isModuleSystem)
+
+/--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
 `.usage` and the `.resolved` (`Lake.UsagePack`, `Module.packUsageRecords`): the digest of the `.usage` bytes, the
-module's local trace hash, the hash of its `.olean`, the `modsysHash` of its closure, the `closureHash` of its direct
-imports, for each workspace `extra` module, the hash of its `.olean` and its current `moduleDigest`, and the `.usage`
-fields its importers read (`UsageSidecar.importerJson`). Each `.olean` hash is of its bytes (`contentHash`).
+module's local trace hash, the hashes of its `.olean` (and, for a `module` file, of its `.olean.server` and
+`.olean.private`), the pinned modules of its closure with the `pinsHash` of their bytes (`UsageSidecar.pins`), whether
+its closure is checked row by row (`flat`, `flatClosure`), the `closureHash` of its direct imports, for each workspace
+`extra` module,
+the hash of its `.olean` and its current `moduleDigest`, and the views of the `.usage` its importers read
+(`ImporterView.importerJson`): the private view, and for a `module` file the exported one. Each hash is of the file's
+bytes (`contentHash`).
 
 The key must describe what the compile read, and another workspace can rebuild a shared dependency while the module
-compiles. So every direct import's `closure` and every `extra` module's `moduleDigest`, read now through
-`importUsage?`, must be what the compile imported (`UsageSidecar.importedClosures`, which Lean computed from the
-`.olean` files it loaded, and `importedDigests`, which it read from them), and the closure's module-system files must
-have the bytes they had before the compile (`modsysBefore`).
-Makes no key (`none`) if not, or if the `.usage` does not cover the closure (`UsageSidecar.coversClosure`) or is missing,
-or if `importUsage?` accepts nothing for a direct import or a workspace `extra` module, so the module is never
-skipped. A module compiled while a workspace module of its closure is untrusted — without a key binding its fields
-to its `.olean` (`untrustedClosureModule?`, which covers the direct imports and the `extra` modules) — gets no key,
-and it compiles the next time it is stale: the untrusted module's `.usage` need not describe the `.olean` the compile
-read. That check is read twice: `untrustedBefore?` is its result as the compile started, and it is run again here.
-Another workspace can rebuild that dependency while this module compiles, so a module untrusted when the compile read
-it can have an ordinary key by the time the compile ends; the key is made only when neither the state the compile read
-nor the state now has an untrusted closure module. The key also records `inputHash?`, the input hash of the compile,
-so that a build that later keeps these outputs for another input can name the compile that made them
-(`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
-index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
-The `.usage` is read at `usageFile`, where the compile wrote it (`Module.buildLean`: in the compile's own directory,
-before its outputs are published); `usageBytes?` supplies instead the exact bytes already checked against the
-service's digest. The key requires matching source stamps from before the source was hashed and after the compile
-(`sourceKeyMetadata?`), even if the old bytes were restored. The key records `logDigest` of `log`, the compile's log as
-its trace will record it, read last, after anything this function logs (`UsekeySidecar.log`).
+compiles. So every direct import's `closure` (for a closure that is composed) or every closure module's header
+and tables (`UsageSidecar.flatClosureMismatch?`, for one checked row by row), and every `extra` module's `moduleDigest`, read now
+through `importUsage?`, must be what the compile imported (`UsageSidecar.importedClosures`, `closureFlat`, which Lean
+computed from the `.olean` files it loaded, and `importedDigests`, which it read from them), and the closure's
+`module` files must have the bytes they had before the compile (`modsysBefore`, `modsysHash`), so the pins describe the
+bytes the compile read. Makes no key (`none`) if not, or if the `.usage` does not cover the closure
+(`UsageSidecar.uncoveredModule?`) or is missing, or if `importUsage?` accepts nothing for a direct import or a workspace
+`extra` module, so the module is never skipped. A module compiled while a workspace module of its closure that it read
+is untrusted — without a key binding its fields to its outputs (`untrustedClosureModules`, of which
+`UsageSidecar.untrustedRead?` keeps those the compile loaded with data) — gets no key, and it compiles the next time it
+is stale: the untrusted module's `.usage` need not describe the outputs the compile read. That check is read twice:
+`untrustedBefore` is its result as the compile started, and it is run again here. Another workspace can rebuild that
+dependency while this module compiles, so a
+module untrusted when the compile read it can have an ordinary key by the time the compile ends; the key is made only
+when neither the state the compile read nor the state now has an untrusted closure module. The key also records
+`inputHash?`, the input hash of the compile, so that a build that later keeps these outputs for another input can name
+the compile that made them (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the
+`.usage` it read for the usage index when it makes the key (`parsedUsages`), so that the index does not parse it again
+(`Module.indexUsage`). The `.usage` is read at `usageFile`, where the compile wrote it, and each output the key hashes
+at `outputFile` of its path (`Module.buildLean`: in the compile's own directory, before its outputs are published);
+`usageBytes?` supplies instead the exact bytes already checked against the service's digest. The key requires matching
+source stamps from before the source was hashed and after the compile (`sourceKeyMetadata?`), even if the old bytes were
+restored. The key records `logDigest` of `log`, the compile's log as its trace will record it, read last, after anything
+this function logs (`UsekeySidecar.log`).
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
+    (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore : Array Name)
     (usageFile : FilePath) (log : JobM Log)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none)
+    (outputFile : FilePath → FilePath := id) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2001,20 +2417,23 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     | none => readOwnUsage usageFile
   let some (usage, usageDigest) ← read
     | refuseUsekey mod "its .usage cannot be read"
-  unless usage.coversClosure importArts do
-    return ← refuseUsekey mod "a workspace module of its closure had no digests when it compiled"
+  let flat := flatClosure presetup importArts
+  if let some m := usage.uncoveredModule? importArts flat then
+    return ← refuseUsekey mod s!"{m}, of its closure, had no digests when it compiled"
   let hashes ← ContentHashes.new
-  let modsys ← modsysHash hashes importArts
-  unless modsys == modsysBefore do
+  unless (← modsysHash hashes importArts) == modsysBefore do
     return ← refuseUsekey mod "a module-system file of its closure changed while it compiled"
-  -- No key if the compile read an untrusted closure module (without a key binding its fields to its `.olean`):
-  -- `untrustedBefore?` is that check as the compile started, rechecked here, since another workspace can give that
-  -- dependency an ordinary key while this module compiles.
-  if let some m := untrustedBefore? then
+  -- No key if the compile read an untrusted closure module (without a key binding its fields to its outputs):
+  -- `untrustedBefore` is that check as the compile started, rechecked here, since another workspace can give that
+  -- dependency an ordinary key while this module compiles. A module the compile did not load with data is not read.
+  if let some m := usage.untrustedRead? flat untrustedBefore then
     return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
-  if let some m ← untrustedClosureModule? hashes importArts then
+  if let some m := usage.untrustedRead? flat (← untrustedClosureModules hashes importArts) then
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
-  let some closure ← closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
+  if let some why ← usage.flatClosureMismatch? hashes importArts (moduleFilesOnly := !flat) then
+    return ← refuseUsekey mod s!"flat closure check: {why}"
+  let some closure ← if flat then closureHash hashes presetup importArts
+      else closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | refuseUsekey mod "a direct import's closure is not the one it compiled against"
   let mut extra := #[]
   for m in usage.extra do
@@ -2025,17 +2444,25 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
       return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, changed while it compiled"
     extra := extra.push <|
       Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean), toJson imp.moduleDigest]
+  let pins := usage.pins importArts
   let fields : List (String × Json) := [
     ("version", usekeyVersion),
     ("usage", toJson usageDigest),
     ("local", toJson presetup.localTrace.hash.hex),
-    ("olean", toJson (← oleanDigest?.getDM (contentHash hashes mod.oleanFile))),
-    ("modsys", toJson modsys),
+    ("olean", toJson (← oleanDigest?.getDM (contentHash hashes (outputFile mod.oleanFile)))),
+    ("modsys", toJson (← pinsHash hashes importArts pins)),
+    ("pins", Json.arr (pins.map fun (m, whole) => Json.arr #[ModuleUsage.nameToJson m, toJson whole])),
+    ("flat", toJson flat),
     ("closure", toJson closure),
     ("extra", Json.arr extra),
-    ("importer", usage.importerJson)
+    ("importer", usage.privateView.importerJson usage.importedClosures)
   ]
-  let fields := fields ++ [("log", toJson (logDigest (← log)))]
+  let parts ← if presetup.isModule then
+      pure [("server", toJson (← contentHash hashes (outputFile mod.oleanServerFile))),
+        ("private", toJson (← contentHash hashes (outputFile mod.oleanPrivateFile)))]
+    else pure []
+  let exported := (usage.exported?.map fun v => ("importerE", v.importerJson {})).toList
+  let fields := fields ++ parts ++ exported ++ [("log", toJson (logDigest (← log)))]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
   if let some art := usageArt? then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
@@ -2423,7 +2850,9 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
   unless closure == some key.closure do return .key
   let some usage ← readCandidateUsage? compactFile usageFile key.usage | return .usage
   if usage.noskip then return .usage
-  unless usage.coversClosure importArts do
+  -- A closure checked row by row (`flatClosure`) needs digests only of the modules its compile loaded with data, which the
+  -- compact record does not keep: the check decides (`UsageSidecar.uncoveredModule?`), and the pre-filter only rejects.
+  unless key.flat || usage.coversClosure importArts do
     memo.modify fun s => { s with uncovered := s.uncovered.insert (PrefilterUsage.digestedHash usage.digested) }
     return .usage
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
@@ -2444,5 +2873,5 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     let providers ← specProvidersIn (usage.specLookups.map (·.1)) importArts
       fun m => return (← importee? m).map (·.2.specKeys)
     unless providers == some usage.specLookups do return .usage
-  unless (← modsysHash hashes importArts) == key.modsys do return .usage
+  unless (← pinsHash hashes importArts key.pins) == key.modsys do return .usage
   return .passed key.olean
