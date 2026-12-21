@@ -204,12 +204,6 @@ cp umb.json badexport.json
 test_cmd $FIX export badexport.json T.Umb T.Y
 test_status 2 usage-imports analyze --manifest badexport.json --readsets rs4.json --out badexport-report.json
 test_cmd $FIX errors badexport-report.json T.Umb 'exports'
-# A namespace can be the root one, the name `[]` (a namespace-keyed entry of a declaration outside any namespace, as
-# F0's records hold): its read set is read as any other, and the analysis is the same
-cp rs4.json rs4-root.json
-test_cmd $FIX rootscope rs4-root.json T.UmbMid
-test_status 1 usage-imports analyze --manifest umb.json --readsets rs4-root.json --out umb-root-report.json
-test_cmd cmp umb-report.json umb-root-report.json
 # The dotted modules: the root namespace is read in the namespace position of a scope, and the analysis goes on
 DOT="T.Cls T.Y T.«Notation.only» T.UseDotNota T.«Inst.only» T.UseDotInst"
 test_cmd $FIX chunk chunk5.json $DOT
@@ -226,6 +220,12 @@ cp rs5.json rs5-rootread.json
 test_cmd $FIX rootread rs5-rootread.json T.UseDotNota
 test_status 2 usage-imports analyze --manifest dot.json --readsets rs5-rootread.json --out dot-rootread-report.json
 test_cmd $FIX errors dot-rootread-report.json T.UseDotNota 'root namespace'
+# A provided scope can be of the root namespace too (a namespacesExt entry keyed by its namespace,
+# src/Lean/Util/ModuleUsage.lean:796-797): its read set is read as any other, and the analysis is the same
+cp rs4.json rs4-root.json
+test_cmd $FIX rootscope rs4-root.json T.UmbMid
+test_status 1 usage-imports analyze --manifest umb.json --readsets rs4-root.json --out umb-root-report.json
+test_cmd cmp umb-report.json umb-root-report.json
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \
