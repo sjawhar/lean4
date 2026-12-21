@@ -1,9 +1,10 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 2, 2026-12-21.
+Revision 3, 2026-12-21.
 
 Changes:
 
+- Revision 3: `analyze --report-only`, which exits 0 for findings as for clean, and writes the same report.
 - Revision 2: `project` binds each module to its compile's `DIGESTS` file (`digests`, a path), or to the two digest
   strings; `moduleDigest` is optional. The read-sets file is the compact per-chunk bindings file, and the analysis
   manifest carries no digests. The manifest's `imports` are the effective imports of `lean --deps-json`, `Init`
@@ -21,7 +22,8 @@ replace them, from the `.usage` and `.resolved` records that Lean writes when th
   into a read-sets file: per module, the compact set of what it read and the digests that bind it to its compile. Its
   output depends only on that chunk's records and manifest, so a build caches it per chunk.
 - `lake usage-imports analyze --manifest <manifest.json> --readsets <readsets.json> [--readsets <file> ...]
-  [--out <report.json>]` runs one analysis over all read sets and the header graph, and writes the report.
+  [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
+  report.
 
 Without `--out`, the output goes to standard output.
 
@@ -35,8 +37,12 @@ string. Every path is used as given (relative paths resolve against the working 
 |---|---|---|---|
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or an addition | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
+| `analyze --report-only` | clean, or findings | (never) | as `analyze` |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
+`--report-only` changes only the exit status: it is the same analysis, and it writes the same report, byte for byte,
+whose `status` says clean, findings or invalid. A build that discards the outputs of an action that exits 1 runs it to
+keep the proposed edits; enforcement runs `analyze` without it.
 
 ## `project`
 
