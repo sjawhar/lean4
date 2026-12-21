@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lean.Util.ModuleUsage.Basic
+public import Lake.Util.RemoteRecord
 import Std.Time.DateTime.Timestamp
 import Init.System.Platform
 
@@ -17,20 +18,28 @@ With usage cutoff, a module has three records beside its `.olean`: the `.usage` 
 the three in one file, the module's pack `X.usepack` (`packOf`), so that a build with the cutoff on writes, restores
 and links one file per module more than a build with it off, and no `.hash` file for it.
 
-The pack is a header line, then the parts in this order: the `.usekey`, the `.usage`, the `.resolved`. The header is
-ASCII: `lake-usepack 1 k=<size>:<digest> u=<size>:<digest> v=<size>:<digest>` and a newline, where `k`, `u` and `v`
-name the `.usekey`, the `.usage` and the `.resolved`, `<size>` is the part's length in bytes, `<digest>` the 32 hex
-digits of `Lean.ModuleUsage.Digest.ofBytes` of its bytes, and a part the pack does not hold is written `k=-` (and so
-on). The `.usekey` comes first, so that an importer, which reads only the keys of its imports, reads only the start
-of each pack (`readPrefixStamped`).
+The pack is a header line, then the parts it holds in this order: the `.usekey`, the `.usage`, the `.resolved`. The
+header is ASCII: `lake-usepack 2 k=<entry> u=<entry> v=<entry>` and a newline, where `k`, `u` and `v` name the
+`.usekey`, the `.usage` and the `.resolved`. An entry is one of:
+
+* `<size>:<digest>`: the pack holds the part. `<size>` is its length in bytes, `<digest>` the 32 hex digits of
+  `Lean.ModuleUsage.Digest.ofBytes` of its bytes (the first 128 bits of their SHA-256).
+* `<size>@<sha256>` (`u` and `v` only): the pack does not hold the part. It is the build service's blob with the 64 hex
+  digits `<sha256>` as its SHA-256 and `<size>` as its length (`Lake.RemoteExec.Digest`), which a reader fetches by that
+  digest when it reads the record; its digest is the first 32 of those hex digits.
+* `-`: the module has no such record.
+
+The `.usekey` comes first, so that an importer, which reads only the keys of its imports, reads only the start of each
+pack (`readPrefixStamped`). The specification is `doc/dev/usepack.md`.
 
 The rest of Lake names a record by the path it had as a file of its own (`X.usekey`, `X.usage`, `X.resolved`): the
 sidecar path, from which `packOf` finds the pack and `Part.ofSidecar?` the part. `readSidecar` reads a part from the
 pack if the pack exists, and otherwise the file at the sidecar path itself, the layout Lake wrote before packs, so that
-a tree built then is read as it was. A pack that is not one of this format, whose size is not the one its header
-records, whose part does not have the digest its header records, or which is larger than Lake reads of a record file
-(`maxWhole`), is read as `invalid`, whichever record is asked for: the module's records are then absent, so the
-cutoff never skips the module on them and its importers take it to have no usage record.
+a tree built then is read as it was. A pack that is not one of this format and version, whose size is not the one its
+header records, whose part does not have the digest its header records, or which is larger than Lake reads of a record
+file (`maxWhole`), is read as `invalid`, whichever record is asked for: the module's records are then absent, so the
+cutoff never skips the module on them and its importers take it to have no usage record. A part the pack does not hold
+is read as `remote`: the caller fetches it (`Lake.readSidecarBytes?`), and a part it cannot fetch is absent.
 -/
 
 open System Lean
@@ -43,10 +52,12 @@ public def ext : String := "usepack"
 /-- The first word of a pack's header. -/
 def magic : String := "lake-usepack"
 
-/-- The pack format version, the second word of the header; a pack of another version is `invalid`. -/
-def version : Nat := 1
+/-- The pack format version, the second word of the header; a pack of another version is `invalid`. Version 1 held
+every part it named. -/
+def version : Nat := 2
 
-/-- No header is longer: the two words and three parts of at most 20 size digits and a 32-digit digest each. -/
+/-- No header is longer: the two words, a held `.usekey` and two parts the pack does not hold, each of at most 20 size
+digits (247 bytes with its newline). -/
 def maxHeader : Nat := 256
 
 /-- A part of a pack: the record a module once kept in the file of that extension. -/
@@ -88,10 +99,16 @@ public def packOf (sidecar : FilePath) : FilePath :=
   | some pack => ⟨pack⟩
   | none => sidecar.withExtension ext
 
-/-- The size and the digest (32 hex digits) of a part, as a header records them. -/
+/-- A part as a header records it: its size, its digest (32 hex digits), and, for a part the pack does not hold, the
+SHA-256 (64 hex digits) of the build service's blob of its bytes. -/
 structure Entry where
   size : Nat
   digest : String
+  remote? : Option String := none
+
+/-- The size a part takes in the pack: none for a part it does not hold. -/
+def Entry.held (e : Entry) : Nat :=
+  if e.remote?.isSome then 0 else e.size
 
 /-- A pack's header. -/
 structure Header where
@@ -101,18 +118,29 @@ structure Header where
   usage? : Option Entry
   resolved? : Option Entry
 
-/-- The bytes of a pack of the given parts. -/
-public def encode (usekey? usage? resolved? : Option ByteArray) : ByteArray :=
-  let field (tag : String) (bytes? : Option ByteArray) : String :=
-    match bytes? with
+/-- A record that a pack keeps: its bytes, held in the pack, or the build service's blob of its bytes. -/
+public inductive PartData where
+  | held (bytes : ByteArray)
+  | remote (digest : RemoteExec.Digest)
+
+/-- The bytes of a pack of the given parts. A `.usekey` is always held. -/
+public def encode (usekey? : Option ByteArray) (usage? resolved? : Option PartData) : ByteArray :=
+  let field (tag : String) (part? : Option PartData) : String :=
+    match part? with
     | none => s!" {tag}=-"
-    | some b => s!" {tag}={b.size}:{(ModuleUsage.Digest.ofBytes b).hex}"
+    | some (.held b) => s!" {tag}={b.size}:{(ModuleUsage.Digest.ofBytes b).hex}"
+    | some (.remote d) => s!" {tag}={d.size}@{d.hash}"
+  let bytes (part? : Option PartData) : ByteArray :=
+    match part? with
+    | some (.held b) => b
+    | _ => .empty
+  let usekey? := usekey?.map PartData.held
   let line := s!"{magic} {version}" ++ field "k" usekey? ++ field "u" usage? ++ field "v" resolved? ++ "\n"
-  line.toUTF8 ++ usekey?.getD .empty ++ usage?.getD .empty ++ resolved?.getD .empty
+  line.toUTF8 ++ bytes usekey? ++ bytes usage? ++ bytes resolved?
 
 /-- Writes the pack `pack` of the given parts as a new file renamed over it (`ModuleUsage.writeFileReplacing`), never
 through the file at `pack`, which can be a read-only link to a cache entry. -/
-public def write (pack : FilePath) (usekey? usage? resolved? : Option ByteArray) : IO Unit :=
+public def write (pack : FilePath) (usekey? : Option ByteArray) (usage? resolved? : Option PartData) : IO Unit :=
   ModuleUsage.writeFileReplacing pack (encode usekey? usage? resolved?)
 
 /-- The pieces of `bytes` between the bytes `sep`, in order (empty pieces included). -/
@@ -128,15 +156,26 @@ def decimal? (ds : List UInt8) : Option Nat := do
     guard ('0'.toUInt8 ≤ d && d ≤ '9'.toUInt8)
     return 10 * n + (d - '0'.toUInt8).toNat
 
-/-- The entry `<tag>=<size>:<digest>` or `<tag>=-` (`none`), or nothing if `w` is neither. -/
-def parseEntry? (tag : UInt8) (w : List UInt8) : Option (Option Entry) := do
+/-- Whether `d` is `n` lowercase hex digits. -/
+def lowerHex (d : List UInt8) (n : Nat) : Bool :=
+  d.length == n && d.all fun b => ('0'.toUInt8 ≤ b && b ≤ '9'.toUInt8) || ('a'.toUInt8 ≤ b && b ≤ 'f'.toUInt8)
+
+/-- The entry `<tag>=<size>:<digest>`, `<tag>=<size>@<sha256>` (with `remote`) or `<tag>=-` (`none`), or nothing if
+`w` is none of these. -/
+def parseEntry? (tag : UInt8) (w : List UInt8) (remote : Bool) : Option (Option Entry) := do
   let t :: e :: rest := w | none
   guard (t == tag && e == '='.toUInt8)
   if rest == ['-'.toUInt8] then return none
-  let [n, d] := splitBytes rest ':'.toUInt8 | none
+  if let [n, d] := splitBytes rest ':'.toUInt8 then
+    let size ← decimal? n
+    guard (lowerHex d 32)
+    return some {size, digest := ← String.fromUTF8? ⟨d.toArray⟩}
+  guard remote
+  let [n, d] := splitBytes rest '@'.toUInt8 | none
   let size ← decimal? n
-  guard (d.length == 32 && d.all fun b => ('0'.toUInt8 ≤ b && b ≤ '9'.toUInt8) || ('a'.toUInt8 ≤ b && b ≤ 'f'.toUInt8))
-  return some {size, digest := ← String.fromUTF8? ⟨d.toArray⟩}
+  guard (lowerHex d 64)
+  let sha ← String.fromUTF8? ⟨d.toArray⟩
+  return some {size, digest := (sha.take 32).copy, remote? := some sha}
 
 /-- The header at the start of `bytes`, if they begin with a whole header line of this format and version. -/
 def Header.parse? (bytes : ByteArray) : Option Header := do
@@ -144,19 +183,20 @@ def Header.parse? (bytes : ByteArray) : Option Header := do
   let nl ← (List.range limit).find? (bytes[·]! == 10)
   let [m, v, k, u, r] := splitBytes (bytes.extract 0 nl).data.toList ' '.toUInt8 | none
   guard (m == magic.toUTF8.data.toList && v == (toString version).toUTF8.data.toList)
-  let usekey? ← parseEntry? 'k'.toUInt8 k
-  let usage? ← parseEntry? 'u'.toUInt8 u
-  let resolved? ← parseEntry? 'v'.toUInt8 r
+  let usekey? ← parseEntry? 'k'.toUInt8 k (remote := false)
+  let usage? ← parseEntry? 'u'.toUInt8 u (remote := true)
+  let resolved? ← parseEntry? 'v'.toUInt8 r (remote := true)
   return {length := nl + 1, usekey?, usage?, resolved?}
 
 /-- The size of the pack the header describes. -/
 def Header.total (h : Header) : Nat :=
-  h.length + (h.usekey?.map (·.size)).getD 0 + (h.usage?.map (·.size)).getD 0 + (h.resolved?.map (·.size)).getD 0
+  h.length + (h.usekey?.map (·.held)).getD 0 + (h.usage?.map (·.held)).getD 0 + (h.resolved?.map (·.held)).getD 0
 
-/-- Where part `p` starts in the pack, with its entry, if the pack holds it. -/
+/-- Where part `p` starts in the pack (where it would start, for a part the pack does not hold), with its entry, if the
+header names it. -/
 def Header.span? (h : Header) (p : Part) : Option (Nat × Entry) :=
-  let k := (h.usekey?.map (·.size)).getD 0
-  let u := (h.usage?.map (·.size)).getD 0
+  let k := (h.usekey?.map (·.held)).getD 0
+  let u := (h.usage?.map (·.held)).getD 0
   match p with
   | .usekey => h.usekey?.map (h.length, ·)
   | .usage => h.usage?.map (h.length + k, ·)
@@ -167,6 +207,9 @@ public inductive Read
   /-- The record's bytes, their digest (`Lean.ModuleUsage.Digest.ofBytes`), and the stamp of the file they were read
   from if it stands for them. -/
   | found (bytes : ByteArray) (digest : ModuleUsage.Digest) (stamp? : Option ModuleUsage.FileStamp)
+  /-- The pack does not hold the record: it is the build service's blob `digest`, which the caller fetches to read it.
+  The stamp is the pack's, if it stands for the pack's bytes, which name the blob. -/
+  | remote (digest : RemoteExec.Digest) (stamp? : Option ModuleUsage.FileStamp)
   /-- Neither a pack nor a file of the record's own exists, or the pack does not hold the record. -/
   | absent
   /-- The pack exists and is not one this Lake can read, for the reason given. -/
@@ -196,9 +239,10 @@ def refusedAsTooLarge : IO.Error → Bool
 
 /--
 Part `p` of the pack whose first bytes are `bytes`, if they reach that far, for a pack of `size` bytes: `absent` if
-the pack does not hold `p`, `invalid` if the pack is larger than `maxWhole`, if the bytes are not a pack of this
-format and size, or if the part does not have the digest the header records. The stamp `stamp?` goes with the part's
-bytes. Every read of a pack decides through this function, whether it read the start of the pack or all of it.
+the header names no `p`, `remote` if the pack does not hold it, `invalid` if the pack is larger than `maxWhole`, if the
+bytes are not a pack of this format and size, or if the part does not have the digest the header records. The stamp
+`stamp?` goes with the part's bytes, or with the digest that names them. Every read of a pack decides through this
+function, whether it read the start of the pack or all of it.
 -/
 public def partOf (pack : FilePath) (bytes : ByteArray) (size : Nat) (p : Part)
     (stamp? : Option ModuleUsage.FileStamp) : Read := Id.run do
@@ -206,6 +250,7 @@ public def partOf (pack : FilePath) (bytes : ByteArray) (size : Nat) (p : Part)
   let some h := Header.parse? bytes | return .invalid pack "not a pack of this format"
   unless h.total == size do return .invalid pack s!"its header records {h.total} bytes, the file has {size}"
   let some (start, e) := h.span? p | return .absent
+  if let some sha := e.remote? then return .remote {hash := sha, size := e.size} stamp?
   unless start + e.size ≤ bytes.size do return .invalid pack "it ends before its part"
   let part := bytes.extract start (start + e.size)
   let digest := ModuleUsage.Digest.ofBytes part
@@ -281,7 +326,8 @@ where
     | .error (.noFileOrDirectory ..) => return .absent
     | .error e => throw e
 
-/-- The bytes of the record `sidecar` names (`readSidecar`), or `none` if it is absent or its pack is invalid. -/
+/-- The bytes of the record `sidecar` names (`readSidecar`), or `none` if it is absent, its pack is invalid, or its pack
+does not hold it (`Read.remote`: a reader in a job fetches it, `Lake.readSidecarBytes?`). -/
 public def readSidecarBytes? (sidecar : FilePath) : IO (Option ByteArray) := do
   match (← readSidecar sidecar) with
   | .found bytes .. => return some bytes
