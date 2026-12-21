@@ -118,7 +118,8 @@ builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry In
       else ⟨none, none, some e⟩
     trackGen := true
   }
-  ModuleUsage.registerIndexedExtension { name := ext.ext.name, kind := .unify, keys := instanceEntryKeys }
+  ModuleUsage.registerIndexedExtension
+    { name := ext.ext.name, kind := .unify, keys := instanceEntryKeys, classReads := true }
   return ext
 
 private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do
