@@ -18,6 +18,12 @@ usepack_alone "$stem"
 test_cmd_eq "$compiled" key_input "$stem"
 cp "$stem.olean" "$W/original.olean"
 unused_edit "$tree"
+# The writer builds here, without the service, so it keeps B only with B's records at hand: the service compile left
+# B's `.resolved` with the service (`doc/dev/usepack.md`), and a record that cannot be fetched is missing. Put the
+# records into B's pack, as a tool that copies packs off the service does.
+test_cmd usepack_ref "$stem.usepack" v
+usepack_hold "$stem.usepack"
+test_cmd_fails usepack_ref "$stem.usepack" v
 export LAKE_REMOTE_CACHE=ok LAKE_REMOTE_CACHE_QUEUE=true LAKE_REMOTE_CACHE_ALIASES=true LAKE_REMOTE_CACHE_CLAIMS=false
 build_at writer "$tree" -v T.B
 match_text 'Replayed T.B' "$W/writer.out"

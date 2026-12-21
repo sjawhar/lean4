@@ -17,8 +17,9 @@ source ../remoteExec/usage-cutoff.sh
 #      hold by the digests of its trace's service record, and holds the others.
 #   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, as when its records were in its pack; T.B's
 #      `.resolved` is fetched, since T.A's provides changed, and T.C's records are not.
-#   c  the same edit after the service lost T.B's `.resolved`, and the same edit while the service is down (fallback
-#      `local`): T.B compiles rather than being kept, and the build succeeds.
+#   c  the same edit after the service lost T.B's `.resolved`, the same edit while the service is down (fallback
+#      `local`), and the same edit in a build with no service: T.B compiles rather than being kept, and the build
+#      succeeds.
 #   d  a fresh tree that `cached`'s Lake cache restores (packs with digests, through the cache) decides as in b; a pack
 #      of format 1 is refused, with a warning, so its module compiles.
 : "${CASES=a b c d}"
@@ -139,7 +140,21 @@ if want c; then
     remote_build down "$W/down-tree" -v "${targets[@]}"
     test_cmd_eq $'local T.A\nlocal T.B' remote_results down local
     assert_no_keep down
-    match_text 'B.resolved: not fetched from the build service' "$W/down.out"
+    # the decision reads the `.usage` first when it stayed with the service (the key part), else the `.resolved`
+    match_pat 'B\.(usage|resolved): not fetched from the build service' "$W/down.out"
+  )
+  # No service at all: a local build of a tree the service built
+  (
+    export FAKE_CAS="$W/none-cas" LAKE_CACHE_DIR="$W/none-cache"
+    cp -r "$W/cas" "$FAKE_CAS"
+    make_lazy "$W/none"
+    remote_build none-cached "$W/none" "${targets[@]}"
+    unused_edit "$W/none"
+    build_at none "$W/none" -v "${targets[@]}"
+    match_text 'Built T.B' "$W/none.out"
+    no_match_text 'Replayed T.B' "$W/none.out"
+    match_pat 'B\.(usage|resolved): not fetched from the build service \(this build uses no build service\)' \
+      "$W/none.out"
   )
 fi
 

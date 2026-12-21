@@ -185,7 +185,8 @@ for ext in olean ilean usepack; do
   test_cmd cmp "$W/untouched.$ext" "$path"
 done
 remote_build touched "$W/touched" T.B
-hello_only touched
+# B's decision fetches the records its pack names by the service's digests (`doc/dev/usepack.md`); no action runs
+fetch_only touched
 test_cmd_eq $'kept T.B\nlocal-cache T.A' remote_results touched
 
 make_shared() {
@@ -390,16 +391,18 @@ PY
   if usepack_has "$pack" k; then echo 'FAILURE: T.M, compiled against a D read by path, has a key'; exit 1; fi
 )
 
-# Down at startup, unavailable only for B, and wait until a probe sees the outage.
+# Down at startup, unavailable only for B, and wait until a probe sees the outage. B's `.resolved` stays with the service
+# (`doc/dev/usepack.md`), which does not answer: a record that cannot be fetched is missing, so B compiles here.
 make_chain "$W/unreachable"
 remote_build unreachable-seed "$W/unreachable" T.B
 unused_edit "$W/unreachable"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 LAKE_USAGE_CUTOFF_TRACE=1 \
   remote_build unreachable "$W/unreachable" -v T.B
 hello_only unreachable
-test_cmd_eq $'kept T.B\nlocal T.A' remote_results unreachable
+test_cmd_eq $'local T.A\nlocal T.B' remote_results unreachable
 test_cmd_eq 1 grep -cE 'usage cutoff: decision T\.B$' "$W/unreachable.out"
-match_text 'lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 1 local;' "$W/unreachable.out"
+match_pat 'B\.(usage|resolved): not fetched from the build service' "$W/unreachable.out"
+match_text 'lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 2 local;' "$W/unreachable.out"
 
 make_chain "$W/fallback"
 remote_build fallback-seed "$W/fallback" T.B
@@ -434,17 +437,22 @@ for part in k u v; do usepack_has "$W/fallback/$OUT/B.usepack" "$part"; done
   test_cmd_eq 1 grep -cE 'usage cutoff: decision T\.B$' "$W/wait.out"
 )
 
-# A stale B can keep under fail even when startup already knows the service is down.
+# A stale B cannot keep under fail when startup already knows the service is down: its `.resolved` stays with the
+# service (`doc/dev/usepack.md`), a record that cannot be fetched is missing, so B must compile, and under fail the
+# unavailable service fails it (exit 75, every failure an unavailable service). A, up to date, still replays.
 make_chain "$W/fail-down"
 remote_build fail-down-seed "$W/fail-down" T.B
 unused_edit "$W/fail-down"
 remote_build fail-down-a "$W/fail-down" T.A
-FAKE_UNREACHABLE=1 remote_status 0 fail-down "$W/fail-down" T.B
+FAKE_UNREACHABLE=1 remote_status 75 fail-down "$W/fail-down" T.B
 hello_only fail-down
-test_cmd_eq $'kept T.B\nlocal-cache T.A' remote_results fail-down
+test_cmd_eq $'error T.B\nlocal-cache T.A' remote_results fail-down
+assert_no_keep fail-down
 
-# Build A to completion before each arm. --no-build neither sends B nor
-# commits a new trace, mapping or index entry, including on a successful replay.
+# Build A to completion before each arm. --no-build neither sends B nor commits a new trace, mapping or index entry,
+# including on a successful replay: with the service answering, B's keep fetches its records (`fetch_only`). With the
+# service down, B's records cannot be fetched, so B needs a compile, which --no-build refuses (exit 3), after either
+# edit.
 for policy in local fail; do (
   export LAKE_CACHE_DIR="$W/nobuild-$policy-cache" FAKE_CAS="$W/nobuild-$policy-cas"
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -459,18 +467,20 @@ for policy in local fail; do (
     test_cmd_eq T.A run_targets "$label-dep"
     cp "$tree/$OUT/B.trace" "$W/$label.trace"
     for dir in outputs usage-index; do cp -r "$LAKE_CACHE_DIR/$dir/cutoff" "$W/$label-$dir"; done
-    if [ "$edit" = unused ]; then want=0; else want=3; fi
-    FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK="$policy" remote_status "$want" "$label" "$tree" -v --no-build T.B
+    if [ "$edit" = unused ]; then
+      LAKE_REMOTE_EXEC_FALLBACK="$policy" remote_status 0 "$label-up" "$tree" -v --no-build T.B
+      fetch_only "$label-up"
+      test_cmd cmp "$W/$label.trace" "$tree/$OUT/B.trace"
+      for dir in outputs usage-index; do test_cmd diff -r "$W/$label-$dir" "$LAKE_CACHE_DIR/$dir/cutoff"; done
+      match_text 'Replayed T.B' "$W/$label-up.out"
+      test_cmd_eq 'kept T.B' remote_results "$label-up" kept
+    fi
+    FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK="$policy" remote_status 3 "$label" "$tree" -v --no-build T.B
     hello_only "$label"
     test_cmd cmp "$W/$label.trace" "$tree/$OUT/B.trace"
     for dir in outputs usage-index; do test_cmd diff -r "$W/$label-$dir" "$LAKE_CACHE_DIR/$dir/cutoff"; done
-    if [ "$edit" = unused ]; then
-      match_text 'Replayed T.B' "$W/$label.out"
-      test_cmd_eq 'kept T.B' remote_results "$label" kept
-    else
-      test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
-        --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=stamp'
-    fi
+    test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
+      --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=stamp'
   done
 ); done
 
@@ -499,7 +509,8 @@ else (
 ); fi
 
 # A service compile in the usage index restores, with its record and pack, in a fresh tree whose `a` has the same
-# value, both in a local build and in service mode.
+# value, in service mode. A local build cannot: the candidate's pack names its records by the service's digests
+# (`doc/dev/usepack.md`), which a build with no service cannot fetch, so it compiles B instead.
 (
   tree="$W/checked"
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/checked-cache"
@@ -515,11 +526,13 @@ else (
   remote_build checked-remote "$W/checked-remote" -v T.B
   test_cmd_eq T.A run_targets checked-remote
   test_cmd_eq 'kept T.B' remote_results checked-remote kept
-  for mode in local remote; do
-    match_text 'usage index: restored' "$W/checked-$mode.out"
-    assert_record "$W/checked-seed.trace" "$W/checked-$mode/$OUT/B.trace"
-    test_cmd cmp "$tree/$OUT/B.usepack" "$W/checked-$mode/$OUT/B.usepack"
-  done
+  match_text 'Built T.B' "$W/checked-local.out"
+  no_match_text 'usage index: restored' "$W/checked-local.out"
+  match_pat '\.(usage|resolved): not fetched from the build service \(this build uses no build service\)' \
+    "$W/checked-local.out"
+  match_text 'usage index: restored' "$W/checked-remote.out"
+  assert_record "$W/checked-seed.trace" "$W/checked-remote/$OUT/B.trace"
+  test_cmd cmp "$tree/$OUT/B.usepack" "$W/checked-remote/$OUT/B.usepack"
 )
 
 # A recordless B cannot keep its own outputs: stale sends it when no indexed service compile passes,
@@ -593,24 +606,35 @@ keys() {
   test_cmd_eq "$(remote_results norestore-service-a kept)" local_keeps norestore-local "$W/norestore-local"
 )
 
-# A usage keep during a service outage keeps B's record for replay and importing.
+# A service outage costs B one compile, not its cutoff. During the outage B's records, which stay with the service
+# (`doc/dev/usepack.md`), cannot be fetched, so B compiles here and gets no service record. Once the service is back,
+# the next build sends A and B, which have no service record, to it (as any module the fallback built), and the build
+# after an unused edit keeps B again, its records fetched by digest, with no request of B's action.
 make_chain "$W/accept-fallback"
 remote_build accept-seed "$W/accept-fallback" T.B
-cp "$W/accept-fallback/$OUT/B.trace" "$W/accept-seed.trace"
 unused_edit "$W/accept-fallback"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 remote_build accept "$W/accept-fallback" -v T.B
 hello_only accept
-match_text 'Replayed T.B' "$W/accept.out"
-test_cmd_eq $'kept T.B\nlocal T.A' remote_results accept
-assert_record "$W/accept-seed.trace" "$W/accept-fallback/$OUT/B.trace" "$W/accept.jsonl"
+match_text 'Built T.B' "$W/accept.out"
+test_cmd_eq $'local T.A\nlocal T.B' remote_results accept
 remote_build accept-replay "$W/accept-fallback" T.B
-no_match_pat '^T\.B$' <(run_targets accept-replay)
-match_text 'local-cache T.B' <(remote_results accept-replay local-cache)
-assert_record "$W/accept-seed.trace" "$W/accept-fallback/$OUT/B.trace" "$W/accept-replay.jsonl"
+test_cmd_eq $'T.A\nT.B' run_targets accept-replay
+# The service runs A and B, or finds them in its action cache: earlier cases of this test share its store
+remote_results accept-replay > "$W/accept-replay.results"
+match_pat '^(executed|cached) T\.A$' "$W/accept-replay.results"
+match_pat '^(executed|cached) T\.B$' "$W/accept-replay.results"
+test_cmd_eq 2 grep -c . "$W/accept-replay.results"
+printf '\ndef unusedAgain : Nat := 0\n' >> "$W/accept-fallback/T/A.lean"
+remote_build accept-keep "$W/accept-fallback" -v T.B
+test_cmd_eq T.A run_targets accept-keep
+test_cmd_eq $'executed T.A\nkept T.B' remote_results accept-keep
+"$PYTHON" "$RECORD_CHECK" fetches "$W/accept-keep.requests" "$W/accept-fallback" T.B > "$W/accept-keep.fetches"
+match_pat '^T\.B resolved eager=0 fetched=[1-9][0-9]*$' "$W/accept-keep.fetches"
 remote_build accept-importer "$W/accept-fallback" T.C
 test_cmd_eq T.C run_targets accept-importer
 
-# An unverified service cannot run C, but is not needed to keep B.
+# An unverified service cannot run C, nor supply B's records, which stay with the service (`doc/dev/usepack.md`): Lake
+# uses no service it refused, so B's records are missing and B needs a compile that the refused service cannot run.
 make_chain "$W/refused"
 remote_build refused-seed "$W/refused" T.C
 unused_edit "$W/refused"
@@ -619,12 +643,15 @@ printf '\ndef cEdit : Nat := c + 1\n' >> "$W/refused/T/C.lean"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNVERIFIED=1 remote_status 1 refused "$W/refused" -v T.C
 hello_only refused
 match_text 'did not verify its toolchain' "$W/refused.out"
-test_cmd_eq $'error T.C\nkept T.B\nlocal-cache T.A' remote_results refused
+assert_no_keep refused
 "$PYTHON" - "$W/refused.jsonl" <<'PY'
 import json, sys
 
-row, = (r for r in map(json.loads, open(sys.argv[1])) if r['target'] == 'T.C')
-assert row['code'] == 'toolchain-unverified' and row['exitCode'] is None, row
+rows = {r['target']: r for r in map(json.loads, open(sys.argv[1])) if r['kind'] == 'lean'}
+assert rows['T.A']['result'] == 'local-cache', rows
+assert rows['T.B']['result'] == 'error' and rows['T.B']['code'] == 'toolchain-unverified', rows
+assert rows['T.B']['exitCode'] is None, rows
+assert rows['T.C']['result'] == 'import-failed', rows
 PY
 
 # A stale B whose own records give `recheck` is looked up in the usage index before it is sent. B's first
