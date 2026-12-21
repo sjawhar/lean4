@@ -1122,6 +1122,145 @@ public def usageFactsSnapshot [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] : m
 @[inline] public def UsageFacts.cell? (s : UsageFacts) (m : Name) : Option ModuleCell :=
   (s.cells.find? m).bind (·.get? ModuleCell)
 
+/--
+A closure module's binding as this build's first read of it gave it (`BuildContext.usageMemo`): the `.olean` it binds
+and whether the module is a `module` file, the read of its sidecars (`readImportSidecars?`), the `.olean`'s hash if
+the binding hashed it, and the binding (`readImportUsage?`). Made only from a read that logged nothing and threw
+nothing, so that a check that takes it logs what the read logged: nothing.
+-/
+public structure MemoBinding where
+  olean : FilePath
+  modsys : Bool
+  read? : Option (Option ModuleUsage.Digest × UsageImport)
+  oleanHash? : Option ModuleUsage.Digest
+  binding : Option (FilePath × UsageImport)
+  deriving TypeName
+
+/--
+The verdict on the closure of a module (its imports, transitively; `BuildContext.usageMemo`) that this build made in
+its memo's generation `generation`, from bindings the memo held: whether a module of it inside the root package's
+directory (`memoInWorkspace?`) that is not a `module` file has no binding (`untrusted`, `untrustedClosureModule?`),
+and the modules of it outside that directory (`outside`), which each check binds itself.
+-/
+public structure ClosureVerdict where
+  generation : Nat
+  untrusted : Bool
+  outside : Array Name
+  deriving TypeName
+
+/-- `LAKE_USAGE_CUTOFF_MEMO=0` turns the build's memo of closure modules inside the workspace off
+(`BuildContext.usageMemo`): each check then reads every closure module as before the memo. -/
+builtin_initialize usageMemoOff : Bool ← return (← IO.getEnv "LAKE_USAGE_CUTOFF_MEMO") == some "0"
+
+/-- Whether the build's memo of closure modules inside the workspace is on (`usageMemoOff`). -/
+@[inline] def usageMemoOn : Bool := !usageMemoOff
+
+/--
+A planted defect for the test of the memo's boundary (`tests/lake/tests/usageCutoffMemo`), never set in a real build:
+with `LAKE_USAGE_MEMO_PLANT` naming a directory, the first binding of a module that the memo keeps (`keepMemoBinding`)
+also keeps a copy of the `.olean` and the records beside it (`DIR/<module>/`), and every read of that module, in this
+build and in every later one with the same setting, reads the copies in place of the module's files
+(`plantedArts`): a memo kept across builds. The test's check of the next build must fail on this Lake.
+-/
+builtin_initialize usageMemoPlant : Option FilePath ←
+  return ((← IO.getEnv "LAKE_USAGE_MEMO_PLANT").filter (!·.isEmpty)).map FilePath.mk
+
+/-- The files beside a module's `.olean` that a binding of it reads (`readImportSidecarsOf?`). -/
+def plantedRecordExts : Array String := #["usepack", "usekey", "usage", "resolved"]
+
+/-- Under the planted defect (`usageMemoPlant`), `importArts` with the `.olean` of each module of `mods` that has a
+copy replaced by the copy. -/
+def plantedArts (importArts : NameMap ImportArtifacts) (mods : Array Name) : BaseIO (NameMap ImportArtifacts) := do
+  let some dir := usageMemoPlant | return importArts
+  let mut arts := importArts
+  for m in mods do
+    let some a := arts.find? m | continue
+    let some olean := a.olean? | continue
+    let copy := dir / m.toString / olean.fileName.getD "olean"
+    unless ← copy.pathExists do continue
+    arts := arts.insert m (.ofArrays (a.toArrays.modify 0 (·.set! 0 copy)))
+  return arts
+
+/-- Under the planted defect (`usageMemoPlant`), copies module `m`'s `.olean` and the records beside it into
+`DIR/<module>/`, unless a copy is there. -/
+def plantCopy (m : Name) (olean : FilePath) : IO Unit := do
+  let some dir := usageMemoPlant | return
+  let into := dir / m.toString
+  if ← into.pathExists then return
+  IO.FS.createDirAll into
+  for ext in #["olean"] ++ plantedRecordExts do
+    let file := olean.withExtension ext
+    if ← file.pathExists then
+      IO.FS.writeBinFile (into / (file.fileName.getD ext)) (← IO.FS.readBinFile file)
+
+/-- The build's memo (`BuildContext.usageMemo`) as it is now. -/
+def usageMemoSnapshot : JobM UsageBindingMemo := do
+  (← getBuildContext).usageMemo.atomically get
+
+/--
+Whether workspace module `m` is of a package whose directory and whose `.olean` directory (`Package.leanLibDir`) lie
+under the root package's directory (`BuildContext.usageMemo`); `.lake/packages` is under it. `false` for a name that is
+no workspace module, and for a package elsewhere, such as a path dependency outside the root: each check binds its
+modules itself. Each package is judged once per build, from the real paths of the directories.
+-/
+def memoInWorkspace? (m : Name) : JobM Bool := do
+  let some mod ← findModule? m | return false
+  let key := mod.pkg.keyName
+  let ctx ← getBuildContext
+  if let some inside := (← ctx.usageMemo.atomically get).packages.find? key then return inside
+  let ws ← getWorkspace
+  let under (root dir : FilePath) : BaseIO (Option Bool) := do
+    let .ok root ← (IO.FS.realPath root).toBaseIO | return none
+    let .ok dir ← (IO.FS.realPath dir).toBaseIO | return none
+    let root := root.toString
+    let dir := dir.toString
+    return some (dir == root || dir.startsWith (root.push System.FilePath.pathSeparator))
+  -- a directory that cannot be resolved yet is judged again at the next binding
+  let some pkgInside ← under ws.root.dir mod.pkg.dir | return false
+  let some libInside ← under ws.root.dir mod.pkg.leanLibDir | return false
+  let inside := pkgInside && libInside
+  ctx.usageMemo.atomically (modify fun s => {s with packages := s.packages.insert key inside})
+  return inside
+
+/--
+Drops module `m`'s entries from the build's memo (`BuildContext.usageMemo`), and every closure verdict if it had any:
+called around each write of the module's outputs or records by this Lake (its own job: a compile, the build
+service's outputs, a kept accept, a restore from the cache or an archive; a promotion), so that no check of the rest
+of the build takes what was read before. A read that began before the drop is not kept (`UsageBindingMemo.writes`).
+-/
+public def dropUsageMemo (m : Name) : JobM Unit := do
+  unless usageMemoOn do return
+  let dropped ← (← getBuildContext).usageMemo.atomically do
+    let s ← get
+    let had := s.bindings.contains m
+    set {s with
+      writes := s.writes.insert m (s.writes.findD m 0 + 1)
+      bindings := s.bindings.erase m
+      verdicts := if had then {} else s.verdicts
+      generation := if had then s.generation + 1 else s.generation}
+    return had
+  if dropped && (← logsUsageCutoffRecords) then logVerbose s!"usage cutoff: memo drop {m}"
+
+/-- Runs `x`, which writes module `m`'s outputs or records, with `m`'s entries dropped from the build's memo before
+and after it, also when it throws (`dropUsageMemo`). -/
+public def withUsageMemoDropped (m : Name) (x : JobM α) : JobM α := do
+  dropUsageMemo m
+  tryFinally x (dropUsageMemo m)
+
+/-- Keeps `b` as module `m`'s binding for the rest of the build (`BuildContext.usageMemo`), if `m` is inside the
+root package's directory (`memoInWorkspace?`) and this Lake wrote none of its outputs or records since `before`, the
+memo as it was when the read began. -/
+def keepMemoBinding (before : UsageBindingMemo) (m : Name) (b : MemoBinding) : JobM Unit := do
+  unless ← memoInWorkspace? m do return
+  let kept ← (← getBuildContext).usageMemo.atomically do
+    let s ← get
+    unless s.writes.findD m 0 == before.writes.findD m 0 do return false
+    set {s with bindings := s.bindings.insert m (Dynamic.mk b)}
+    return true
+  unless kept do return
+  discard <| (plantCopy m b.olean).toBaseIO
+  if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: memo bind {m}"
+
 /-- What a pass read that the build's later passes may take (`publishFacts`), and how many records it took from
 earlier reads or read again. -/
 public structure FactBatch where
@@ -1421,13 +1560,17 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
 
 /--
 Binds (`readImportUsage?`) each module of `mods` that the decision has not bound so yet (`ContentHashes.imports`), each
-with its log and error, which the step that binds the module replays (`importUsage?`). A module is bound from one of
-two sources: the build's earlier read of it whose files all have their stamps now (`bindFacts`), whose binding is what
-`readImportUsage?` computes from the same bytes, with no log; or a read of its sidecars once per decision
+with its log and error, which the step that binds the module replays (`importUsage?`). A module inside the workspace
+that this build read already, since this Lake last wrote its outputs or records, is bound as that read bound it
+(`BuildContext.usageMemo`), with no log, and its `.olean` hash is the one that read took (`ContentHashes.taken`), so
+that a key or index entry the decision writes names exactly the bindings it checked. Any other module is bound from
+one of two sources: the build's earlier read of it whose files all have their stamps now (`bindFacts`), whose binding
+is what `readImportUsage?` computes from the same bytes, with no log; or a read of its sidecars once per decision
 (`readImportSidecarsOf?`, `ContentHashes.sidecarReads`), many in parallel (`parallelRuns`). A read of the second kind
 that logged nothing, threw nothing and stood for its bytes is published for later decisions (`ImportFact`,
-`publishFacts`). A binding freezes the importee's view (`freezeUsageView`) as `readImportUsage?` does, unless the
-build's snapshot shows the view exists.
+`publishFacts`). A binding of either kind that logged nothing and threw nothing, of a module inside the workspace, is
+kept in the memo (`keepMemoBinding`). A binding freezes the importee's view (`freezeUsageView`) as
+`readImportUsage?` does, unless the build's snapshot shows the view exists.
 -/
 def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (mods : Array Name) : JobM Unit := do
   let start ← stepClock
@@ -1435,6 +1578,32 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   let known ← reads.get
   let mods := mods.filter (!known.contains ·)
   if mods.isEmpty then return
+  -- the planted defect of the memo's test reads kept copies of some modules (`usageMemoPlant`)
+  let importArts ← plantedArts importArts mods
+  -- the memo as it is before this pass reads anything: a read is kept only if no write came after this
+  let memo ← if usageMemoOn then usageMemoSnapshot else pure {}
+  let mut memoed : Array (Name × MemoBinding) := #[]
+  let mut unmemoed : Array Name := #[]
+  for m in mods do
+    if let some b := (memo.bindings.find? m).bind (·.get? MemoBinding) then
+      if (importArts.find? m).any fun a => a.olean? == some b.olean && a.oleanServer?.isSome == b.modsys then
+        -- as for a fact (`bindFacts`): a decision that hashed the `.olean` itself keeps that hash
+        unless b.oleanHash?.isSome && (← hashes.findStamped? b.olean).isSome do
+          memoed := memoed.push (m, b)
+          continue
+    unmemoed := unmemoed.push m
+  unless memoed.isEmpty do
+    reads.modify fun all => memoed.foldl (fun a (m, b) => a.insert m (#[], .ok b.binding)) all
+    hashes.taken.modify fun all => memoed.foldl (init := all) fun a (_, b) =>
+      match b.oleanHash? with
+      | some d => a.insert b.olean d
+      | none => a
+    if ← logsUsageCutoffRecords then
+      for (m, _) in memoed do logVerbose s!"usage cutoff: memo taken {m}"
+  let mods := unmemoed
+  if mods.isEmpty then
+    if stepTimesOn then noteStepCounts "readImports" start [memoed.size, 0, 0, 0, 0]
+    return
   let sidecars ← hashes.sidecarReads.get
   let had ← hashes.facts.get
   let (snap, taken) ← bindFacts hashes importArts (mods.filter fun m => !had.contains m && !sidecars.contains m)
@@ -1457,11 +1626,17 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     fast := fast.push (m, r)
   unless fast.isEmpty do
     reads.modify fun all => fast.foldl (fun a (m, r) => a.insert m r) all
+  if usageMemoOn then
+    for (m, r) in fast do
+      let (#[], .ok b) := r | continue
+      let some f := facts[m]? | continue
+      keepMemoBinding memo m
+        {olean := f.olean, modsys := f.modsys, read? := f.read?, oleanHash? := f.olean?.map (·.2), binding := b}
   let afterFast ← stepClock
   if slow.isEmpty then
     publishFacts { frozen, taken }
     if stepTimesOn then
-      noteStepCounts "readImports" start [mods.size, taken, fast.size, 0, 0]
+      noteStepCounts "readImports" start [memoed.size + mods.size, taken, fast.size, 0, 0]
       noteStepCounts "readImports.facts" start [afterFacts - start]
       noteStepCounts "readImports.fast" afterFacts [afterFast - afterFacts]
     return
@@ -1498,13 +1673,18 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   for m in slow, r in runs do
     if r.2 matches .ok (some _, _) then read := read + 1
     unless r.1.isEmpty do continue
-    let .ok (_, _, olean?, (#[], .ok (some (olean, read?))), some stamp) := r.2 | continue
+    let .ok (_, b, olean?, (#[], .ok (some (olean, read?))), stamp?) := r.2 | continue
     let modsys := (importArts.find? m).any (·.oleanServer?.isSome)
+    if usageMemoOn then
+      -- the `.olean` hash the binding compared, as this decision recorded it, if the binding hashed it
+      let oleanHash? ← if read?.any (·.1.isSome) then hashes.find? olean else pure none
+      keepMemoBinding memo m {olean, modsys, read?, oleanHash?, binding := b}
+    let some stamp := stamp? | continue
     let sidecar := olean.withExtension (if modsys then "usage" else "usekey")
     imports := imports.push (m, ← ImportFact.make olean modsys sidecar stamp read? olean?)
   publishFacts { imports, frozen, taken, read }
   if stepTimesOn then
-    noteStepCounts "readImports" start [mods.size, taken, fast.size, slow.size, read]
+    noteStepCounts "readImports" start [memoed.size + mods.size, taken, fast.size, slow.size, read]
     noteStepCounts "readImports.facts" start [afterFacts - start]
     noteStepCounts "readImports.fast" afterFacts [afterFast - afterFacts]
     noteStepCounts "readImports.slow" afterFast [(← IO.monoNanosNow) - afterFast, ← sidecarNs.get, ← bindNs.get]
@@ -1631,6 +1811,15 @@ def directModules (presetup : ModulePreSetup) : Array Name :=
   presetup.directImports.filterMap (·.module?) |>.map (·.name) |>.qsort Name.quickLt |>.eraseReps
 
 /--
+The direct workspace imports of a module that is not a `module` file (`ModulePreSetup.isModule`), through which the
+build's cells reach every workspace module of its closure as `mkModuleSetup` gives it with the usage cutoff on
+(`fetchNonModuleImportArts`): the `roots?` of `untrustedClosureModule?` for that closure. `none` for a `module` file,
+whose closure follows the kinds of its imports.
+-/
+public def memoRoots? (presetup : ModulePreSetup) : Option (Array Module) :=
+  if presetup.isModule then none else some (presetup.directImports.filterMap (·.module?))
+
+/--
 The digest `closureHash` folds from the recorded `closure` digest of each direct workspace import, which
 `closure? m` gives, with its name, or `none` if it gives none for one.
 -/
@@ -1707,12 +1896,127 @@ def closureFindable (snap : UsageFacts) (m : Name) : JobM Bool := do
   return (← findModule? m).isSome
 
 /--
+The binding of closure module `m` in the decision (`importUsage?`, reading it if the decision has not), with whether
+the build's memo holds it (`BuildContext.usageMemo`), or `none` if that read logged anything or threw: a check that
+takes a binding without walking the closure meets no log, so such a module is left to the walk
+(`untrustedClosureModule?`), which replays it.
+-/
+def quietBinding? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
+    JobM (Option (Option (FilePath × UsageImport) × Bool)) := do
+  -- a module the walk would not meet is bound by none of its checks
+  let some arts := importArts.find? m | return none
+  readImports hashes importArts #[m]
+  let some (log, r) := (← hashes.imports.get)[m]? | return none
+  unless log.isEmpty do return none
+  let .ok b := r | return none
+  let kept := ((← usageMemoSnapshot).bindings.find? m).bind (·.get? MemoBinding)
+    |>.any (some ·.olean == arts.olean?)
+  return some (b, kept)
+
+/--
+The verdict on the closure of `root` (`ClosureVerdict`), a module of the decision's closure `importArts`, as the build's
+memo has it for its current generation (`BuildContext.usageMemo`), or else made now: from the cells of the modules it
+reaches (`ModuleCell`: their imports that are workspace modules, whether each is a `module` file and findable), each
+verdict from those of its imports, and the binding of each import inside the root package's directory
+(`memoInWorkspace?`) that is not a `module` file and is findable, from the memo or read now in the decision
+(`quietBinding?`). The modules outside that directory are listed, not bound: each check binds them itself. A verdict
+made from bindings the memo holds, and from verdicts so made, is kept for the generation, so that each module's
+verdict is made once per generation; one that took a binding the memo does not hold (a read that raced a write) holds
+for this decision only. `none` if a module the closure reaches has no cell, or a binding logged or threw.
+-/
+def closureVerdict? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (snap : UsageFacts)
+    (root : Module) : JobM (Option ClosureVerdict) := do
+  let memo ← usageMemoSnapshot
+  let generation := memo.generation
+  -- each verdict with whether it was made from what the memo holds
+  let known (made : Std.HashMap Name (ClosureVerdict × Bool)) (m : Name) : Option (ClosureVerdict × Bool) := Id.run do
+    if let some v := made[m]? then return some v
+    let some v := (memo.verdicts.find? m).bind (·.get? ClosureVerdict) | return none
+    return if v.generation == generation then some (v, true) else none
+  let mut made : Std.HashMap Name (ClosureVerdict × Bool) := {}
+  if let some (v, _) := known made root.name then return some v
+  let some rootCell := snap.cell? root.name | return none
+  -- a walk of the modules without a verdict, each after its imports
+  let mut stack : Array (Module × Array Module × Nat) := #[(root, rootCell.children, 0)]
+  let mut onStack : Std.HashSet Name := ({} : Std.HashSet Name).insert root.name
+  while h : 0 < stack.size do
+    let (mod, children, i) := stack[stack.size - 1]'(by omega)
+    if h' : i < children.size then
+      stack := stack.set! (stack.size - 1) (mod, children, i + 1)
+      let child := children[i]
+      if (known made child.name).isSome || onStack.contains child.name then continue
+      let some cell := snap.cell? child.name | return none
+      stack := stack.push (child, cell.children, 0)
+      onStack := onStack.insert child.name
+      continue
+    stack := stack.pop
+    onStack := onStack.erase mod.name
+    let mut untrusted := false
+    let mut backed := true
+    let mut outside : Array Name := #[]
+    for child in children do
+      let some (v, vBacked) := known made child.name | return none
+      untrusted := untrusted || v.untrusted
+      backed := backed && vBacked
+      outside := v.outside.foldl (fun o m => if o.contains m then o else o.push m) outside
+      if ← memoInWorkspace? child.name then
+        if untrusted then continue
+        let some cell := snap.cell? child.name | return none
+        unless cell.allArts.oleanServer?.isNone && cell.findable do continue
+        let some (binding, kept) ← quietBinding? hashes importArts child.name | return none
+        backed := backed && kept
+        if binding.isNone then untrusted := true
+      else if !outside.contains child.name then
+        outside := outside.push child.name
+    let v : ClosureVerdict := {generation, untrusted, outside}
+    made := made.insert mod.name (v, backed)
+    if backed then
+      (← getBuildContext).usageMemo.atomically <| modify fun s =>
+        if s.generation == generation then {s with verdicts := s.verdicts.insert mod.name (Dynamic.mk v)} else s
+  return made[root.name]?.map (·.1)
+
+/--
+`untrustedClosureModule?` from the build's memo (`BuildContext.usageMemo`), for a non-`module` module whose direct
+workspace imports are `roots`, so that its closure (`importArts`) is exactly the modules they reach: `some none` if no
+module of it is untrusted, from each root's binding and closure verdict (`closureVerdict?`), and the binding in the
+decision of each module outside the workspace; `none` if they show an untrusted module, or cannot tell, and the walk
+must find the first one.
+-/
+def untrustedClosureFromMemo? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (roots : Array Module) :
+    JobM (Option (Option Name)) := do
+  let snap ← usageFactsSnapshot
+  let mut outside : Array Name := #[]
+  for root in roots do
+    let some cell := snap.cell? root.name | return none
+    unless importArts.contains root.name do return none
+    if ← memoInWorkspace? root.name then
+      if cell.allArts.oleanServer?.isNone && cell.findable then
+        let some (binding, _) ← quietBinding? hashes importArts root.name | return none
+        if binding.isNone then return none
+    else if !outside.contains root.name then
+      outside := outside.push root.name
+    let some v ← closureVerdict? hashes importArts snap root | return none
+    if v.untrusted then return none
+    outside := v.outside.foldl (fun o m => if o.contains m then o else o.push m) outside
+  for m in outside do
+    let some arts := importArts.find? m | return none
+    unless arts.oleanServer?.isNone && (← closureFindable snap m) do continue
+    let some (binding, _) ← quietBinding? hashes importArts m | return none
+    if binding.isNone then return none
+  return some none
+
+/--
 The first workspace module of the closure (`importArts`; module-system files aside, which `modsysHash` pins) whose
 `.usage` importers do not trust (`importUsage?`): one without a usage key that binds its `.usage` to its current
-`.olean`. The closure's modules are read in parallel and walked from the decision's view (`boundKeyed`).
+`.olean`. With `roots?`, the direct workspace imports of a non-`module` module whose closure `importArts` is, the
+build's memo may show that there is none (`untrustedClosureFromMemo?`) without a walk of the closure. Otherwise, or if
+there is one, the closure's modules are read in parallel and walked from the decision's view (`boundKeyed`).
 -/
-def untrustedClosureModule? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
-    JobM (Option Name) := do
+def untrustedClosureModule? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts)
+    (roots? : Option (Array Module) := none) : JobM (Option Name) := do
+  if usageMemoOn then
+    if let some roots := roots? then
+      if let some none ← untrustedClosureFromMemo? hashes importArts roots then return none
   let (view, bound) ← boundKeyed hashes importArts
   for e in view.entries do
     if e.keyed?.isNone then continue
@@ -1723,19 +2027,20 @@ def untrustedClosureModule? (hashes : ContentHashes) (importArts : NameMap Impor
 /--
 The closure state `Module.writeUsekey` must find unchanged after the compile: the `modsysHash` of the closure
 (`modsysBefore`), and whether any workspace module of the closure is untrusted — without a key binding its
-`.usage` to its `.olean` (`untrustedClosureModule?`). A compile reads these at its start; `writeUsekey` writes a key
-only when they still hold, because another workspace can change a shared dependency while the module compiles. With
-`decision?`, the module's decision before the compile (`Module.skipOrBuild`), the `modsysHash` is taken from the
-files it read, which were read earlier, so the comparison is stricter. The untrusted module is read now: a dependency's
-key can change between the decision and the compile. Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`). `who`, the module whose compile it is, names the steps it times (`timedStep`).
+`.usage` to its `.olean` (`untrustedClosureModule?`, from the build's memo with `roots?`). A compile reads these at its
+start; `writeUsekey` writes a key only when they still hold, because another workspace can change a shared dependency
+while the module compiles. With `decision?`, the module's decision before the compile (`Module.skipOrBuild`), the
+`modsysHash` is taken from the files it read, which were read earlier, so the comparison is stricter. The untrusted
+module is read now: a dependency's key can change between the decision and the compile. Counted in
+`BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`). `who`, the module whose compile it is, names the
+steps it times (`timedStep`).
 -/
 public def usekeyBefore (importArts : NameMap ImportArtifacts) (decision? : Option ContentHashes := none)
-    (who : Name := .anonymous) :
+    (who : Name := .anonymous) (roots? : Option (Array Module) := none) :
     JobM (ModuleUsage.Digest × Option Name) := countedInFlight do
   let hashes ← ContentHashes.new
   let modsys ← timedStep who "ub.modsys" <| modsysHash (decision?.getD hashes) importArts
-  return (modsys, ← timedStep who "ub.untrusted" <| untrustedClosureModule? hashes importArts)
+  return (modsys, ← timedStep who "ub.untrusted" <| untrustedClosureModule? hashes importArts roots?)
 
 /--
 Whether every edge of the closure is current: for every module `x` of the closure that is not a module-system file
@@ -2153,12 +2458,13 @@ so that a build that later keeps these outputs for another input can name the co
 `usageBytes?` supplies the exact bytes already checked against the service's digest. The key
 requires matching source stamps from before the source was hashed and after the compile
 (`sourceKeyMetadata?`), even if the old bytes were restored.
-Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
+With `roots?` (`memoRoots?`), the check for an untrusted closure module may come from the build's memo
+(`untrustedClosureModule?`). Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (keepParsed := false) (usageBytes? : Option ByteArray := none) :
+    (keepParsed := false) (usageBytes? : Option ByteArray := none) (roots? : Option (Array Module) := none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2182,7 +2488,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
   -- dependency an ordinary key while this module compiles.
   if let some m := untrustedBefore? then
     return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
-  if let some m ← timedStep mod.name "wk.untrusted" <| untrustedClosureModule? hashes importArts then
+  if let some m ← timedStep mod.name "wk.untrusted" <| untrustedClosureModule? hashes importArts roots? then
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
   let some closure ← timedStep mod.name "wk.closure" <|
       closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
@@ -2293,11 +2599,13 @@ only for an unchanged closure.
 
 The records are `files`: by default the module's own, in its build directory; the usage index's lookup
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in
-`hashes`, the module's decision (`ContentHashes`). Counted in `BuildContext.usageCutoffInFlight` while it runs
-(`countedInFlight`).
+`hashes`, the module's decision (`ContentHashes`). With `roots?` (`memoRoots?`), the check for an untrusted closure
+module may come from the build's memo (`untrustedClosureModule?`). Counted in `BuildContext.usageCutoffInFlight` while
+it runs (`countedInFlight`).
 -/
 def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
+    (roots? : Option (Array Module) := none) :
     JobM UsageVerdict := countedInFlight do
   -- Code of the closure can read imported data past the seal, which no usage record covers (`Module.sealBreach?`)
   if let some (m, s) := presetup.sealBreach? then
@@ -2429,16 +2737,17 @@ def Module.usageVerdictCore (mod : Module) (presetup : ModulePreSetup)
       unless imp.own.find? c == some d do return .compile s!"a constant it used, {c}, changed meaning"
   unless (← usage.specProvidersUnchanged hashes importArts) do
     return .compile "a specialization-cache key it looked up has other providers"
-  if let some m ← untrustedClosureModule? hashes importArts then
+  if let some m ← untrustedClosureModule? hashes importArts roots? then
     return .compile s!"{m}, of its closure, has no usage key that binds its records to its .olean"
   return .upToDate
 
 /-- Checks all recorded imported reads and logs the verdict, including every compile reason,
 under LAKE_USAGE_CUTOFF_TRACE with verbose output. -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
-    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles) :
+    (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
+    (roots? : Option (Array Module) := none) :
     JobM UsageVerdict := do
-  let verdict ← mod.usageVerdictCore presetup importArts hashes files
+  let verdict ← mod.usageVerdictCore presetup importArts hashes files roots?
   if ← logsUsageCutoffRecords then
     let result := match verdict with
       | .compile reason => s!"compile: {reason}"

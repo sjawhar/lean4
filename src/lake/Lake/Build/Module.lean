@@ -2571,7 +2571,8 @@ def Module.buildLean
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
-  let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+  let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? (roots? := memoRoots? presetup)
+    else pure none
   withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
     (← getLeanPath) (← getLean) (takeSlot := false)
   mod.checkSourceUnchanged presetup
@@ -2585,7 +2586,7 @@ def Module.buildLean
       (← mod.pkg.restoreAllArtifacts)
     let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
       (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
-      (keepParsed := indexed)
+      (keepParsed := indexed) (roots? := memoRoots? presetup)
     mod.packUsageRecords key?
   return arts
 
@@ -2722,7 +2723,7 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
     let checkCpuStart ← IO.threadCpuNanosNow
     let verdict ← id do
       try
-        mod.usageVerdict presetup importArts hashes files
+        mod.usageVerdict presetup importArts hashes files (roots? := memoRoots? presetup)
       catch e =>
         let log ← takeLogFrom e
         logVerbose <| log.entries.foldl (s!"{·}\n- {·.message}")
@@ -2889,7 +2890,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     if let some descrs := savedTrace.moduleOutputDescrs? then
       mod.restoreMissingSidecars data.depHash descrs.olean.hash
   let setup ← timedStep mod.name "sob.setup" <| mkModuleSetup mod presetup
-  let verdict ← timedStep mod.name "sob.verdict" <| mod.usageVerdict presetup setup.importArts hashes
+  let verdict ← timedStep mod.name "sob.verdict" <|
+    mod.usageVerdict presetup setup.importArts hashes (roots? := memoRoots? presetup)
   -- The decision, and the importees whose records it took
   if ← logsUsageCutoffRecords then
     let listed (ms : Array Name) :=
@@ -2982,11 +2984,14 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
       keeping the build outputs:{details}"
     return arts
 
-/-- The import artifacts and closure evidence taken after the request promoted its imports. -/
+/-- The import artifacts and closure evidence taken after the request promoted its imports, with the direct imports
+through which the build's memo may check that closure (`memoRoots?`; `none` when a promotion replaced an import's
+artifacts, which the memo does not describe). -/
 structure RemoteUsageInputs where
   importArts : NameMap ImportArtifacts
   modsys : ModuleUsage.Digest
   untrusted? : Option Name
+  roots? : Option (Array Module)
 
 inductive RemoteSourceState where
   /-- The prepared request's usage evidence and by-path retry parameters. -/
@@ -3069,6 +3074,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     timedStep mod.name "fin.writeUsekey" <|
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
       (inputHash? := some depTrace.hash) (keepParsed := indexed) (usageBytes? := some usageBytes)
+      (roots? := inputs.roots?)
   timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
@@ -3140,7 +3146,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
     if usage then
       let .ok trace ← mod.retraceInputs presetup s | return none
-      mod.restorePromoted? trace localHash?
+      -- a restore writes the module's outputs and records: the rest of the build reads them again
+      withUsageMemoDropped mod.name <| mod.restorePromoted? trace localHash?
     else
       mod.restorePromoted? (← mod.retrace presetup s) localHash?
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
@@ -3159,6 +3166,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     if let some rel := mod.missingRemoteUsage? result then
       return .error (.failed (msg s!"the build service did not return output {rel}"))
   let inputs? ← inlineUsageInputs? source?
+  -- the promotion writes the module's outputs and records: the rest of the build reads them again
+  withUsageMemoDropped mod.name do
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let materializeEpoch ← remoteEpoch
   let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
@@ -3232,6 +3241,8 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let setup ← timedStep mod.name "req.setup" <| setup?.getDM (mkModuleSetup mod presetup)
   noteStepCount mod.name "closure" fun _ => setup.importArts.size
   let mut serviceArts := setup.importArts
+  -- Whether a promotion replaced an import's artifacts: the build's memo does not describe those (`memoRoots?`)
+  let mut replaced := false
   -- The output on the service of each import file, by the file's name in the input root (`rewriteImportArts`)
   let mut serviceOutputs : Std.HashMap String RemoteExec.RecordOutput := {}
   let settleStart ← stepClock
@@ -3241,6 +3252,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     | .ok service =>
       if let some arts := service.promoted? then
         serviceArts := serviceArts.insert n (arts.importArtifacts a)
+        replaced := true
       for ext in importArtExts.flatten do
         if let some o := service.record.outputs.get? ext then
           serviceOutputs := serviceOutputs.insert (remoteLibPath imp ext) o
@@ -3333,9 +3345,11 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     Json.mkObj (("inputs", Json.arr inputs) :: ("files", Json.arr files) :: fields)
   let params := mkParams inputsJson files
   if let some source := inline? then
-    let (modsys, untrusted?) ← timedStep mod.name "req.usekeyBefore" <| usekeyBefore serviceArts (who := mod.name)
+    let roots? := if replaced then none else memoRoots? presetup
+    let (modsys, untrusted?) ← timedStep mod.name "req.usekeyBefore" <|
+      usekeyBefore serviceArts (who := mod.name) (roots? := roots?)
     let srcByPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?}, srcByPath)))
+    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted?, roots?}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end
@@ -3780,7 +3794,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
     runWithClaimWaits fun sawDone => do
       let before := (← getThe JobState).buildTime
       let compiled ← trackBuilds
-      match ← fetchCore presetup sawDone line? with
+      -- The job writes the module's outputs and records: the rest of the build reads them again (`dropUsageMemo`)
+      match ← withUsageMemoDropped mod.name (fetchCore presetup sawDone line?) with
       | .done arts =>
         if let some mt := moduleTimes? then
           -- Only a compile (a `.build` action) records its time: a skip and a cache restore record nothing.

@@ -478,6 +478,7 @@ def mkBuildContext
   remoteReadStatus := ← IO.mkRef {}
   usageViews := ← Shards.new 1024 {}
   usageFacts := ← Std.Mutex.new {}
+  usageMemo := ← Std.Mutex.new {}
   usageCutoffInFlight := ← IO.mkRef 0
   sealMemo := ← IO.mkRef ({}, {})
   remoteStats := ← IO.mkRef {}
