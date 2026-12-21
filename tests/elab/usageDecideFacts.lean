@@ -69,6 +69,31 @@ def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(
     "its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, \
       used or referred to may resolve elsewhere"
 
+-- The toolchain index across decisions (round 3's review): a walk skips the modules of the current decision's closure,
+-- so the walk of decision A, whose closure held `Fix.W`, read the toolchain root `Fix.T` but not `Fix.W`, which `Fix.T`
+-- imports. Decision B's closure does not hold `Fix.W`, so its walk reads it, and `Fix.W` declares `Fix.w`, which `Fix.C`
+-- now declares too. The index built from A's walk must not let B skip its walk: B decides with the index as without it.
+def impC : UsageImport := {impA with provides := (#[`Fix.w], #[]), providesDigest := d 30}
+def factsB (ix? : Option ToolchainIndex) : Facts Id := {
+  module := `Fix.R, eligible := .ok ()
+  closure := #[{name := `Fix.C, isModuleFile := false, workspace := true}]
+  directImports := #[{module := `Fix.T, importAll := some false, workspace := false},
+    {module := `Fix.C, importAll := some false, workspace := true}]
+  binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
+  usage := .ok (usageOf #[])
+  view := fun m => if m == `Fix.C then some impC else none
+  kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
+  importOrder := #[`Fix.T, `Fix.C], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
+  toolchainKernel := some #[(`Fix.T, #[(`Fix.t).hash]), (`Fix.W, #[(`Fix.w).hash])]
+  toolchainIndex? := ix? }
+/-- The index after decision A's walk, which skipped `Fix.W`, a module of A's closure. -/
+def ixA : ToolchainIndex := ToolchainIndex.add {} #[(`Fix.T, #[(`Fix.t).hash])]
+#guard Id.run (kernelDuplicate? (factsB none) (usageOf #[]) #[(`Fix.C, impC)]) ==
+  some ({rule := "kernel-duplicate", module? := `Fix.C},
+    "Fix.C, whose provides changed, declares a kernel constant that Fix.W declares")
+#guard Id.run (kernelDuplicate? (factsB (some ixA)) (usageOf #[]) #[(`Fix.C, impC)]) ==
+  Id.run (kernelDuplicate? (factsB none) (usageOf #[]) #[(`Fix.C, impC)])
+
 -- decision records: Lake's reader takes a record of the current format version, and refuses one of another version and
 -- one without a version
 def rec (fields : List (String × Json)) : Json :=
