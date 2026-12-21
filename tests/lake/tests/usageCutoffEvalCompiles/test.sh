@@ -8,7 +8,8 @@ source ../common.sh
 # a change would hold stale values: `P.E` prints `n=<A.n>`, and `P.I` reads the file `A.file` names and prints it.
 #
 # The package `p`: `P.A` defines `A.n`, `A.file` and `A.v`; `P.E` and `P.I` import `P.A`. The meaning edit gives `A.n`
-# and `A.file` other values; the unused edit gives `A.v`, which neither uses, another value (control).
+# and `A.file` other values; the unused edit gives `A.v`, which neither uses, another value (control). The library
+# `needs` the directory `data`, so `P.I`'s read of a file of it is keyed (LINUX-2693: an undeclared read gives no key).
 ./clean.sh
 mkdir -p work && cd work
 unset LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
@@ -22,7 +23,7 @@ seta() {
   printf 'def A.n : Nat := %s\ndef A.file : String := "%s"\ndef A.v : Nat := %s\n' "$1" "$2" "$3" > P/A.lean
 }
 mkdir -p P data
-printf 'name = "p"\n[[lean_lib]]\nname = "P"\n' > lakefile.toml
+printf 'name = "p"\n[[input_dir]]\nname = "data"\npath = "data"\n[[lean_lib]]\nname = "P"\nneeds = ["data"]\n' > lakefile.toml
 printf 'import P.E\nimport P.I\n' > P.lean
 printf 'import P.A\n#eval IO.println s!"n={A.n}"\n' > P/E.lean
 printf 'import P.A\ndef I.s : String := include_str ("../data/" ++ A.file)\n#eval IO.println s!"file={I.s}"\n' > P/I.lean

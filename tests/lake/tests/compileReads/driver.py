@@ -567,7 +567,7 @@ def run_held(p, label, cutoff, holds, extra=None):
                 built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None)
 
 
-def probe(name):
+def hold_probe(name):
     return f'discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-{name}")'
 
 
@@ -579,7 +579,7 @@ def renamed_case(way):
     rule_tree(t, '"unused"', False)
     put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
         '  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
-        f'  {probe("renamed")}\n'
+        f'  {hold_probe("renamed")}\n'
         '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n'
         '  IO.println s!"LAYER1-VALUE: {names.toList}"\n  IO.FS.removeDirAll d\n')
     entry = GATES / f"entry-{way}.txt"
@@ -593,10 +593,11 @@ def renamed_case(way):
     extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir)}
     r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
     r1 = run(t, f"renamed-{way}-1", cutoff, extra)
-    label = f"renamed-{way}-1"
+    # The first build's compile listed the renamed entry: no key, which it names; the second build compiles again
+    label = f"renamed-{way}-0"
     if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
         status = "INVALID"
-    elif r1["built"] and warned(label):
+    elif r1["built"] and names_path(label, str(tmpdir)):
         status = "NO KEY"
     elif not r1["built"]:
         status = "KEPT"
@@ -613,7 +614,7 @@ def restored_case(way):
     t = ROOT / f"restored-{way}"
     rule_tree(t, '"unused"', True)
     put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
-        f'  {probe("before")}\n  let v ← IO.FS.readFile "data/sel.txt"\n  {probe("after")}\n'
+        f'  {hold_probe("before")}\n  let v ← IO.FS.readFile "data/sel.txt"\n  {hold_probe("after")}\n'
         '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
     sel = t / "data/sel.txt"
     r0 = run_held(t, f"restored-{way}-0", cutoff,
