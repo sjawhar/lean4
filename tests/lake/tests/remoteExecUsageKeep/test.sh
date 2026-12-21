@@ -509,8 +509,9 @@ else (
 ); fi
 
 # A service compile in the usage index restores, with its record and pack, in a fresh tree whose `a` has the same
-# value, in service mode. A local build cannot: the candidate's pack names its records by the service's digests
-# (`doc/dev/usepack.md`), which a build with no service cannot fetch, so it compiles B instead.
+# value, in service mode. A local build cannot: the candidate's compact usage record (the entry's `.pre`) and its pack
+# name its records by the service's digests (`doc/dev/usepack.md`), which a build with no service cannot fetch, so it
+# compiles B instead. The first record the lookup reads is the compact one when the index names it by digest.
 (
   tree="$W/checked"
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/checked-cache"
@@ -528,7 +529,7 @@ else (
   test_cmd_eq 'kept T.B' remote_results checked-remote kept
   match_text 'Built T.B' "$W/checked-local.out"
   no_match_text 'usage index: restored' "$W/checked-local.out"
-  match_pat '\.(usage|resolved): not fetched from the build service \(this build uses no build service\)' \
+  match_pat '\.(pre|usage|resolved): not fetched from the build service \(this build uses no build service\)' \
     "$W/checked-local.out"
   match_text 'usage index: restored' "$W/checked-remote.out"
   assert_record "$W/checked-seed.trace" "$W/checked-remote/$OUT/B.trace"
