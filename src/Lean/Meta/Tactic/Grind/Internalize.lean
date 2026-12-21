@@ -17,6 +17,7 @@ import Lean.Util.CollectLevelParams
 import Lean.Util.ForEachExpr
 import Lean.Meta.Tactic.Grind.EMatchTheorem
 import Init.Grind.Util
+import Lean.Util.UsedByChecks
 public section
 namespace Lean.Meta.Grind
 
@@ -88,8 +89,10 @@ where
     unless (← isEqFalse e) do return false
     return !(← isEqFalse e')
 
+/-- Marks `k` found. A constant found is recorded (`noteTreeSymbol`): theorems with that symbol may now activate. -/
 def updateIndicesFound (k : HeadIndex) : GoalM Unit := do
-  if (← get).indicesFound.contains k then return ()
+  let found := (← get).indicesFound.contains k
+  if (match k with | .const n => noteTreeSymbol n found | _ => found) then return ()
   modify fun s => { s with indicesFound := s.indicesFound.insert k }
 
 /--

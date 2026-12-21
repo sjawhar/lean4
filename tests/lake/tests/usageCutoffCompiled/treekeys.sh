@@ -267,3 +267,51 @@ EOF
 }
 tk_simp_listed_s1() { tk_simp_other_s1; }
 tk_simp_listed_c_check() { rd_built && rd_message 1 && rd_message 'listed true'; }
+
+# Grind (commit 2). `gP` and `gR` are opaque, so B's `grind` proves `gP 3 = 3` only with an E-matching theorem about
+# `gP`. A new theorem whose symbols B's grind found reruns B (`tk_grind_hit`); one about `gR`, which B never meets, keeps
+# it (`tk_grind_other`), as does a new structure (`tk_grind_struct`); on the port, which records a read of the whole
+# grind set, both compile B again. A cases type B's grind asks about reruns it (`tk_grind_cases`); a grind erasure in Z
+# is Z's own, so B is kept, on the port too (`tk_grind_erase`).
+tk_grind_a() { tk_a; printf '@[grind =] theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl\n' >> T/A.lean; }
+tk_grind_hit_s0() { tk_files grind 'gP 3 = 3'; }
+tk_grind_hit_s1() { tk_z '@[grind =] theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl'; }
+tk_grind_hit_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_grind_other_s0() { tk_files grind 'gP 3 = 3'; }
+tk_grind_other_s1() { tk_z '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'; }
+tk_grind_other_c_check() { tk_keep && rd_message 2; }
+# `tk_grind_other` with the grind key off (LAKE_USAGE_KEYS_OFF=grind): the whole digest decides, so B compiles again.
+tk_off_grind_s0() { tk_grind_other_s0; }
+tk_off_grind_s1() { tk_grind_other_s1; }
+tk_off_grind_env() { echo LAKE_USAGE_KEYS_OFF=grind; }
+tk_off_grind_c_check() {
+  tk_reason; rd_built && rd_message 2 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: key-off)' "$(rd_log 1)"
+}
+tk_grind_struct_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
+tk_grind_struct_s1() { tk_z $'structure NewS where\n  a : Nat\n  b : Nat'; }
+tk_grind_struct_c_check() { tk_keep && rd_message 1; }
+tk_grind_cases_s0() { tk_files grind '∀ c : Col, c = .red ∨ c = .blue'; }
+tk_grind_cases_s1() { tk_z 'attribute [grind cases eager] Col'; }
+tk_grind_cases_c_check() { rd_built; }
+tk_grind_erase_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
+tk_grind_erase_s1() { tk_z 'attribute [-grind] gP_eq'; }
+tk_grind_erase_c_check() { rd_kept && rd_message 1; }
+# A grind reader that also lists the grind set through the public getter (`getEMatchTheorems`, a whole read, which wins
+# over its keyed reads) compiles again on `tk_grind_other`'s change, which its `grind` alone would keep it across; the
+# reason names the public getter (`tk_grind_listed`).
+tk_grind_listed_s0() {
+  tk_grind_other_s0
+  sed -i '1i import Lean' T/B.lean
+  cat >> T/B.lean <<'EOF'
+open Lean in
+#eval show CoreM Unit from do
+  let n := (← Meta.Grind.grindExt.getEMatchTheorems).getOrigins.length
+  logInfo m!"listed {decide (n > 0)}"
+EOF
+}
+tk_grind_listed_s1() { tk_grind_other_s1; }
+tk_grind_listed_c_check() {
+  tk_reason; rd_built && rd_message 2 && rd_message 'listed true' || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: public-getter)' "$(rd_log 1)"
+}
