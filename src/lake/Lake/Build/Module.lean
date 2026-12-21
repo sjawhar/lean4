@@ -931,9 +931,9 @@ def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJ
   }
 
 /--
-The `input_file` targets among the library's `needs`, each as its path and whether Lake hashes it as text: the typed
-files of its `needs`, by their declarations (not by a trace's caption, which names no typed path). An `input_dir` and
-any other target is not among them.
+The files among the library's `needs` that compile-time code may read, each as its path and whether Lake hashes it as
+text: each `input_file`, and each file of each `input_dir` that its filter takes (listed as the target lists them), by
+their declarations (not by a trace's caption, which names no typed path). Any other target is not among them.
 -/
 def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)) := do
   let ws ← getWorkspace
@@ -946,8 +946,11 @@ def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)
     let pkg := if p.isAnonymous then some self.pkg else ws.findPackageByName? p
     let some pkg := pkg | continue
     let some decl := pkg.findTargetDecl? t | continue
-    let some cfg := decl.config? InputFile.configKind | continue
-    out := out.push (pkg.dir / cfg.path, cfg.text)
+    if let some cfg := decl.config? InputFile.configKind then
+      out := out.push (pkg.dir / cfg.path, cfg.text)
+    else if let some cfg := decl.config? InputDir.configKind then
+      let files ← (← inputDir (pkg.dir / cfg.path) cfg.text cfg.filter.matches).await
+      out := out ++ files.map (·, cfg.text)
   return out
 
 /--
