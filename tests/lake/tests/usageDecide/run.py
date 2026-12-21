@@ -19,17 +19,21 @@ recorded answer of the closure shortcut from the replay (LAKE_USAGE_DECIDE_REPLA
 answer (true: the direct import has no key) equals the replay's stand-in, so only a report of the unrecorded question
 can show it; on `compile_seal_breach`, `control_drop_import_all` drops every `import all` flag of the eager reader's
 edges (LAKE_USAGE_DECIDE_EAGER=drop-import-all, the shape of `parity.py --drop-import-all`), and the eager decision must
-then not refuse at the seal (`seal-breach`). Four controls damage one fact of the module-file cutoff each, and the
-damaged side must refuse at the rule that reads it: on `modfile_flat_keep`, `control_flip_flat` negates the replay's
-`recordedFlat` (LAKE_USAGE_DECIDE_REPLAY=flip-flat, refusal `flat-changed`) and `control_swap_levels` swaps the
-replay's exported and private levels (`ClosureModule.level`; swap-levels, refusal `closure-changed` from the rows); on
-`modfile_composed_deep_keep`, `control_flip_module` negates the replay's `isModule` (flip-module, refusal
-`flat-changed`); on `modfile_exported_view_keep`, `control_drop_views_e` drops every exported view of the eager reader
-(`viewE`; LAKE_USAGE_DECIDE_EAGER=drop-views-e, refusal `no-exported-view`). The `buck_*` cases run rows with the
-eager reader on the gate's input as it is today (LAKE_USAGE_DECIDE_EAGER=buck): edges that carry module names only,
-every `import all` flag unknown. A row whose closure has an edge to a sealed module, `import all` or not, must then
-refuse at the seal with a reason that names the unknown flag; a row without one must decide as Lake does. The
-merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
+then not refuse at the seal (`seal-breach`); `control_records_drop_import_all` does the same to the flags of the header
+records the eager reader takes its edges from (LAKE_USAGE_DECIDE_EAGER=records-drop-import-all). Four controls damage
+one fact of the module-file cutoff each, and the damaged side must refuse at the rule that reads it: on
+`modfile_flat_keep`, `control_flip_flat` negates the replay's `recordedFlat` (LAKE_USAGE_DECIDE_REPLAY=flip-flat,
+refusal `flat-changed`) and `control_swap_levels` swaps the replay's exported and private levels
+(`ClosureModule.level`; swap-levels, refusal `closure-changed` from the rows); on `modfile_composed_deep_keep`,
+`control_flip_module` negates the replay's `isModule` (flip-module, refusal `flat-changed`); on
+`modfile_exported_view_keep`, `control_drop_views_e` drops every exported view of the eager reader (`viewE`;
+LAKE_USAGE_DECIDE_EAGER=drop-views-e, refusal `no-exported-view`). With USAGE_DECIDE_EAGER=records, every row runs
+with the eager reader's edges from each module's header record (`lake usage-header`'s, read back strictly), as the gate
+takes them from the usage tools, and must decide the same; the controls and the `buck_*` cases then do not run again.
+The `buck_*` cases run rows with the eager reader on the gate's input as it is today (LAKE_USAGE_DECIDE_EAGER=buck):
+edges that carry module names only, every `import all` flag unknown. A row whose closure has an edge to a sealed
+module, `import all` or not, must then refuse at the seal with a reason that names the unknown flag; a row without one
+must decide as Lake does. The merge-queue gate's `parity.py` runs the same rows through `usage_verdict`.
 
 A row is an object with exactly these fields:
   name         the row's name;
@@ -80,7 +84,11 @@ CONTROLS = {
                             "flat-changed"),
     "control_drop_views_e": ("LAKE_USAGE_DECIDE_EAGER", "drop-views-e", "eager", "modfile_exported_view_keep", None,
                              "no-exported-view"),
+    "control_records_drop_import_all": ("LAKE_USAGE_DECIDE_EAGER", "records-drop-import-all", "eager",
+                                        "compile_seal_breach", "seal-breach", None),
 }
+# How the rows' eager reader takes its edges (LAKE_USAGE_DECIDE_EAGER): from the headers, or from the header records
+EAGER = os.environ.get("USAGE_DECIDE_EAGER", "1")
 # The gate's input today (LAKE_USAGE_DECIDE_EAGER=buck): each case's row, and whether the eager decision must equal
 # Lake's (`same`) or refuse at the seal because a flag is unknown (`unknown-flag`)
 BUCK_CASES = {
@@ -260,7 +268,7 @@ def run_row(row, lake, root, control=None, buck=None):
     os.makedirs(work)
     os.chdir(work)
     env = dict(os.environ, LAKE_USAGE_CUTOFF="1", LAKE_USAGE_CUTOFF_TRACE="1", LAKE_CACHE_DIR="",
-               LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY="1", LAKE_USAGE_DECIDE_EAGER="1")
+               LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY="1", LAKE_USAGE_DECIDE_EAGER=EAGER)
     if control:
         var, value = CONTROLS[control][:2]
         env[var] = value
@@ -361,11 +369,12 @@ def main():
         finally:
             os.chdir(root)
         verdict = "N/A" if ok is None else ("PASS" if ok else "FAIL")
-        print(f"CASE {row['name']}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
+        label = row["name"] if EAGER == "1" else f"{EAGER}/{row['name']}"
+        print(f"CASE {label}: {verdict}" + (f"\n  {why.replace(chr(10), chr(10) + '  ')}" if why else ""))
         if ok is False:
             failed.append(row)
     extra = [(c, v[3], {"control": c}) for c, v in CONTROLS.items()] + \
-        [(b, v[0], {"buck": b}) for b, v in BUCK_CASES.items()]
+        [(b, v[0], {"buck": b}) for b, v in BUCK_CASES.items()] if EAGER == "1" else []
     for control, row_name, how in extra:
         if only and control not in only:
             continue

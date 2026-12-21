@@ -3,4 +3,6 @@
 # (run.py). CASES selects rows by name.
 set -euo pipefail
 cd "$(dirname "$0")"
-exec python3 run.py
+python3 run.py
+# the same rows with the eager reader's edges from the usage tools' header records, as the gate takes them
+USAGE_DECIDE_EAGER=records python3 run.py

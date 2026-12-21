@@ -117,7 +117,6 @@ public structure ModulePreSetup where
   srcStamp? : Option String := none
   isModule : Bool
   directImports : Array ModuleImport
-  directImportArts : NameMap ImportArtifacts
   plugins : Array Dynlib
   dynlibs : Array Dynlib
   leanOptions : LeanOptions

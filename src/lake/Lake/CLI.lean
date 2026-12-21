@@ -18,3 +18,5 @@ public import Lake.CLI.Shake
 public import Lake.CLI.Translate
 public import Lake.CLI.Translate.Lean
 public import Lake.CLI.Translate.Toml
+public import Lake.CLI.UsageHeader
+public import Lake.CLI.UsageSetup

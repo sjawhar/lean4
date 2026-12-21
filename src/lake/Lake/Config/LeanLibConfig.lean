@@ -13,6 +13,7 @@ public import Lake.Config.LeanConfig
 public import Lake.Config.Glob
 meta import all Lake.Config.Meta
 import Lake.Config.Meta
+import Lake.Config.UsagePlan
 
 namespace Lake
 open Lean System
@@ -136,7 +137,6 @@ public def isLocalModule (mod : Name) (self : LeanLibConfig n) : Bool :=
   self.roots.any (fun root => root.isPrefixOf mod) ||
   self.globs.any (fun glob => glob.matches mod)
 
-/-- Whether the given module is a buildable part of the library. -/
+/-- Whether the given module is a buildable part of the library (`UsagePlan.isBuildable`). -/
 public def isBuildableModule (mod : Name) (self : LeanLibConfig n) : Bool :=
-  self.globs.any (fun glob => glob.matches mod) ||
-  self.roots.any (fun root => root.isPrefixOf mod && self.globs.any (·.matches root))
+  UsagePlan.isBuildable self.roots self.globs mod
