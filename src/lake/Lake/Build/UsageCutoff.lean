@@ -150,6 +150,12 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- Each `module` file the compile loaded with `import all`, with the provides digest of its exported view then
   (`Lean.ModuleUsage.exportedReads`): a presence query in its public scope depends on its exported names. -/
   digestedE : Array (Name × ModuleUsage.Digest)
+  /-- Each trie of each indexed extension the module read by key (`Lean.ModuleUsage.TreeRead`): the closure digest a
+  whole read records, the digest of the trie's entries the module's queries select
+  (`Lean.ModuleUsage.treeSelectionDigest`), and the visited nodes the toolchain's own entries fix. -/
+  readTrees : Array ModuleUsage.TreeRead
+  /-- The module's queries of the indexed extensions, per trie (`Lean.ModuleUsage.TreeQueries`). -/
+  treeQueries : ModuleUsage.TreeQueries
   /-- The usage writer's self-check misses (`Lean.ModuleUsage.TreeUncovered`); each extension so listed is a whole
   read (`readStates`). -/
   uncovered : Array ModuleUsage.TreeUncovered
@@ -228,14 +234,27 @@ def threeNameDigestRows (j : Json) : Except String (Array (Name × Name × Name 
 def nameDigestRows (j : Json) : Except String (Array (Name × ModuleUsage.Digest)) :=
   return (← fromJson? (α := Array (SidecarName × ModuleUsage.Digest)) j).map fun (n, d) => (n.name, d)
 
+/-- Reads `extTrees`: per indexed extension, `[extension, kind, entries]` (`Lean.ModuleUsage.treeExportJsonInto`). -/
+def treeExportsOfJson (j : Json) : Except String (Array ModuleUsage.TreeExport) := do
+  (← j.getArr?).mapM fun row => do
+    let #[e, k, es] ← row.getArr? | throw s!"expected an extension's index entries, got {row.compress}"
+    let some kind := ModuleUsage.TreeKind.ofNat? (← k.getNat?) | throw s!"unknown index kind {k.compress}"
+    return { ext := (← fromJson? (α := SidecarName) e).name, kind
+             entries := ← (← es.getArr?).mapM ModuleUsage.TreeEntry.ofJson? }
+
+/-- Reads `readTrees` (`Lean.ModuleUsage.treeReadJsonInto` rows). -/
+def readTreesOfJson (j : Json) : Except String (Array ModuleUsage.TreeRead) := do
+  (← j.getArr?).mapM ModuleUsage.TreeRead.ofJson?
+
 def readDigestsOfJson (j : Json) : Except String ModuleUsage.OwnReadDigests := do
   let extDecls ← twoNameDigestRows (← j.getObjVal? "extDecls")
   let extInsts ← nameDigestRows (← j.getObjVal? "extInsts")
   let extMods ← nameDigestRows (← j.getObjVal? "extMods")
   let extScopes ← twoNameDigestRows (← j.getObjVal? "extScopes")
+  let extTrees ← treeExportsOfJson (← j.getObjVal? "extTrees")
   let ownTheorems ← nameDigestRows (← j.getObjVal? "ownTheorems")
   let headerDigest ← j.getObjValAs? ModuleUsage.Digest "headerDigest"
-  return { extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest }
+  return { extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest }
 
 def internReadDigests (d : ModuleUsage.OwnReadDigests) : NameIntern ModuleUsage.OwnReadDigests := do
   return {
@@ -244,6 +263,7 @@ def internReadDigests (d : ModuleUsage.OwnReadDigests) : NameIntern ModuleUsage.
     extInsts := ← d.extInsts.mapM fun (n, d) => return (← intern n, d)
     extMods := ← d.extMods.mapM fun (e, d) => return (← intern e, d)
     extScopes := ← d.extScopes.mapM fun (e, n, d) => return (← intern e, ← intern n, d)
+    extTrees := ← d.extTrees.mapM fun x => return { x with ext := ← intern x.ext }
     ownTheorems := ← d.ownTheorems.mapM fun (n, d) => return (← intern n, d)
   }
 
@@ -270,18 +290,19 @@ def onlyKeys (keys : Array String) : Json → Bool
 /-- The keys of a `.usage` (`Lean.ModuleUsage.writeUsage`, `UsageLayout.decode?`), each of which `FromJson UsageSidecar`
 reads, or `parseUsageSidecar` (`version`). -/
 def usageKeys : Array String := #["closure", "closureFlat", "closureParts", "digested", "digestedE", "exported",
-  "extDecls", "extInsts", "extMods", "extScopes", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest",
-  "importedClosureParts", "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own",
-  "ownParts", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
-  "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
-  "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeWhole", "uncovered", "used",
-  "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"]
+  "extDecls", "extInsts", "extMods", "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE",
+  "headerDigest", "importedClosureParts", "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest",
+  "noskip", "own", "ownParts", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders",
+  "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees",
+  "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
+  "treeQueries", "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version",
+  "wholeConstructs"]
 
 /-- The keys of a `module` file's `exported` object in its `.usage` (`Lean.ModuleUsage.writeUsage`): those
 `importerViewOfJson` reads, and `importedClosures`, which the writer leaves empty there. -/
-def exportedKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
-  "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
-  "specKeys", "table"]
+def exportedKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "extTrees",
+  "headerDigest", "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides",
+  "providesDigest", "specKeys", "table"]
 
 /-- Reads a `.usage`'s `closureFlat`: rows `[name, isExported, importAll, hasData, irPhases, hasIR, imports, table]`,
 the two digests `null` where the compile had none. -/
@@ -340,6 +361,8 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       readScopes := ← twoNameDigestRows (← j.getObjVal? "readScopes")
       readStates := ← nameDigestRows (← j.getObjVal? "readStates")
       readInstances := ← nameDigestRows (← j.getObjVal? "readInstances")
+      readTrees := ← readTreesOfJson (← j.getObjVal? "readTrees")
+      treeQueries := ← ModuleUsage.TreeQueries.ofJson? (← j.getObjVal? "treeQueries")
       uncovered := ← (← j.getObjValAs? (Array Json) "uncovered").mapM ModuleUsage.TreeUncovered.ofJson?
       treeWhole := ← (← j.getObjValAs? (Array Json) "treeWhole").mapM ModuleUsage.treeWholeOfJson?
       extraUses := ← (← j.getObjValAs? (Array Json) "extraUses").mapM fun r => do
@@ -589,44 +612,6 @@ def table? (b : ByteArray) (i : Nat) : Option (ModuleUsage.Digest × Nat) := do
   guard (byteAt b i == 125)
   return (digest, i + 1)
 
-/-- A `module` file's `exported` object at `i` (`ImporterView`) and the position after it. -/
-def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
-  let i ← lit? b i "{\"closure\":".toUTF8
-  let (closure, i) ← digest? b i
-  let i ← lit? b i ",\"extDecls\":".toUTF8
-  let (extDecls, i) ← arr? twoNameDigest? b i
-  let i ← lit? b i ",\"extInsts\":".toUTF8
-  let (extInsts, i) ← arr? nameDigest? b i
-  let i ← lit? b i ",\"extMods\":".toUTF8
-  let (extMods, i) ← arr? nameDigest? b i
-  let i ← lit? b i ",\"extScopes\":".toUTF8
-  let (extScopes, i) ← arr? twoNameDigest? b i
-  let i ← lit? b i ",\"headerDigest\":".toUTF8
-  let (headerDigest, i) ← digest? b i
-  let i ← lit? b i ",\"importedClosures\":[]".toUTF8
-  let i ← lit? b i ",\"imports\":".toUTF8
-  let (imports, i) ← digest? b i
-  let i ← lit? b i ",\"indirect\":".toUTF8
-  let (indirect, i) ← arr? name? b i
-  let i ← lit? b i ",\"moduleDigest\":".toUTF8
-  let (moduleDigest, i) ← digest? b i
-  let i ← lit? b i ",\"own\":".toUTF8
-  let (own, i) ← nameMap? b i
-  let i ← lit? b i ",\"ownTheorems\":".toUTF8
-  let (ownTheorems, i) ← arr? nameDigest? b i
-  let i ← lit? b i ",\"provides\":".toUTF8
-  let (provides, i) ← pair? (arr? name?) (arr? name?) b i
-  let i ← lit? b i ",\"providesDigest\":".toUTF8
-  let (providesDigest, i) ← digest? b i
-  let i ← lit? b i ",\"specKeys\":".toUTF8
-  let (specKeys, i) ← arr? (pair? digest? name?) b i
-  let i ← lit? b i ",\"table\":".toUTF8
-  let (table, i) ← table? b i
-  guard (byteAt b i == 125)
-  let view : ImporterView := {
-    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect, moduleDigest, own
-    provides, providesDigest, specKeys, table }
-  return (view, i + 1)
 /-- An `importedClosureParts` row: module, order digest, table-part digests. -/
 def closurePartsRow? (b : ByteArray) (i : Nat) :
     Option ((Name × ModuleUsage.Digest × Array ModuleUsage.Digest) × Nat) := do
@@ -671,6 +656,102 @@ def treeWhole? (b : ByteArray) (i : Nat) : Option ((Name × ModuleUsage.WholeCau
   let (cause, i) ← str? b (i + 1)
   guard (byteAt b i == 93)
   return ((ext, ← ModuleUsage.WholeCause.ofName? cause), i + 1)
+/-- A string of hex words at `i` (`ModuleUsage.hexWordsJsonInto`) and the position after it. -/
+def hexWords? (b : ByteArray) (i : Nat) : Option (Array UInt64 × Nat) := do
+  guard (byteAt b i == 34)
+  let e ← strEnd b (i + 1)
+  let n := e - (i + 1)
+  guard (n % 16 == 0)
+  let ws ← (Array.range (n / 16)).mapM fun k => hex16 b (i + 1 + 16 * k)
+  return (ws, e + 1)
+
+/-- An index entry at `i` (`ModuleUsage.treeEntryJsonInto`) and the position after it. -/
+def treeEntry? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeEntry × Nat) := do
+  guard (byteAt b i == 91)
+  let (bucket, i) ← hexWords? b (i + 1)
+  let #[bucket, tree] := bucket | none
+  guard (byteAt b i == 44)
+  let (path, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 44)
+  let (names, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 44)
+  let (digest, i) ← digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ bucket, tree, path, names, digest }, i + 1)
+
+def treeKind? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeKind × Nat) := do
+  let (k, i) ← nat? b i
+  return (← ModuleUsage.TreeKind.ofNat? k, i)
+
+/-- A module's entries of one indexed extension (`ModuleUsage.treeExportJsonInto`). -/
+def treeExport? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeExport × Nat) := do
+  guard (byteAt b i == 91)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (kind, i) ← treeKind? b (i + 1)
+  guard (byteAt b i == 44)
+  let (entries, i) ← arr? treeEntry? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ ext, kind, entries }, i + 1)
+
+/-- A `module` file's `exported` object at `i` (`ImporterView`) and the position after it. -/
+def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
+  let i ← lit? b i "{\"closure\":".toUTF8
+  let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"extDecls\":".toUTF8
+  let (extDecls, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extInsts\":".toUTF8
+  let (extInsts, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extMods\":".toUTF8
+  let (extMods, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extScopes\":".toUTF8
+  let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extTrees\":".toUTF8
+  let (extTrees, i) ← arr? treeExport? b i
+  let i ← lit? b i ",\"headerDigest\":".toUTF8
+  let (headerDigest, i) ← digest? b i
+  let i ← lit? b i ",\"importedClosures\":[]".toUTF8
+  let i ← lit? b i ",\"imports\":".toUTF8
+  let (imports, i) ← digest? b i
+  let i ← lit? b i ",\"indirect\":".toUTF8
+  let (indirect, i) ← arr? name? b i
+  let i ← lit? b i ",\"moduleDigest\":".toUTF8
+  let (moduleDigest, i) ← digest? b i
+  let i ← lit? b i ",\"own\":".toUTF8
+  let (own, i) ← nameMap? b i
+  let i ← lit? b i ",\"ownTheorems\":".toUTF8
+  let (ownTheorems, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"provides\":".toUTF8
+  let (provides, i) ← pair? (arr? name?) (arr? name?) b i
+  let i ← lit? b i ",\"providesDigest\":".toUTF8
+  let (providesDigest, i) ← digest? b i
+  let i ← lit? b i ",\"specKeys\":".toUTF8
+  let (specKeys, i) ← arr? (pair? digest? name?) b i
+  let i ← lit? b i ",\"table\":".toUTF8
+  let (table, i) ← table? b i
+  guard (byteAt b i == 125)
+  let view : ImporterView := {
+    extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest, closure, imports, indirect,
+    moduleDigest, own, provides, providesDigest, specKeys, table }
+  return (view, i + 1)
+
+/-- A `readTrees` row (`ModuleUsage.treeReadJsonInto`): extension, kind, trie, whole digest, selection digest, fixed
+nodes. -/
+def readTree? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeRead × Nat) := do
+  guard (byteAt b i == 91)
+  let (ext, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (kind, i) ← treeKind? b (i + 1)
+  guard (byteAt b i == 44)
+  let (trie, i) ← nat? b (i + 1)
+  guard (byteAt b i == 44)
+  let (whole, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (selection, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (fixed, i) ← hexWords? b (i + 1)
+  guard (byteAt b i == 93)
+  return ({ ext, kind, trie := trie.toUInt64, whole, selection, fixed }, i + 1)
 
 /-- An `uncovered` row (`ModuleUsage.treeUncoveredJsonInto`): rule, module, extension, trie. -/
 def treeUncovered? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeUncovered × Nat) := do
@@ -685,6 +766,36 @@ def treeUncovered? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeUncovered
   guard (byteAt b i == 93)
   return ({ rule, module, ext, trie := trie.toUInt64 }, i + 1)
 
+/-- The queries at `i` (`ModuleUsage.treeQueriesJsonInto`) and the position after them. -/
+def treeQueries? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeQueries × Nat) := do
+  let i ← lit? b i "{\"keys\":".toUTF8
+  let (keys, i) ← hexWords? b i
+  let code (b : ByteArray) (i : Nat) : Option (UInt64 × Nat) := do
+    let (k, j) ← nat? b i
+    return (← keys[k]?, j)
+  let i ← lit? b i ",\"names\":".toUTF8
+  let (names, i) ← hexWords? b i
+  let i ← lit? b i ",\"symbols\":".toUTF8
+  let (symbols, i) ← hexWords? b i
+  let i ← lit? b i ",\"trees\":".toUTF8
+  let trie (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeQuerySet × Nat) := do
+    guard (byteAt b i == 91)
+    let (ext, i) ← name? b (i + 1)
+    guard (byteAt b i == 44)
+    let (trie, i) ← nat? b (i + 1)
+    guard (byteAt b i == 44)
+    let (strict, i) ← arr? (arr? code) b (i + 1)
+    guard (byteAt b i == 44)
+    let (unify, i) ← arr? (arr? code) b (i + 1)
+    guard (byteAt b i == 44)
+    let (buckets, i) ← arr? code b (i + 1)
+    guard (byteAt b i == 93)
+    return ({ ext, trie := trie.toUInt64, strict, unify, buckets }, i + 1)
+  let (trees, i) ← arr? trie b i
+  guard (byteAt b i == 125)
+  return ({ trees, names, symbols }, i + 1)
+-- the `do` block reads every field of the layout in turn: one nested `let` per field, past the default depth
+set_option maxRecDepth 2048 in
 /--
 The sidecar of `b` if `b` is in the layout `writeUsage` writes (the module docstring above), `some none` if it is but
 has another format version than `ModuleUsage.usageVersion`, and `none` if it is not. Where it returns `some`, `b` is
@@ -713,6 +824,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (extMods, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"extScopes\":".toUTF8
   let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extTrees\":".toUTF8
+  let (extTrees, i) ← arr? treeExport? b i
   let i ← lit? b i ",\"extra\":".toUTF8
   let (extra, i) ← arr? (pair? name? bool?) b i
   let i ← lit? b i ",\"extraUses\":".toUTF8
@@ -771,6 +884,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (readScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"readStates\":".toUTF8
   let (readStates, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"readTrees\":".toUTF8
+  let (readTrees, i) ← arr? readTree? b i
   let i ← lit? b i ",\"resolvedAll\":".toUTF8
   let (resolvedAll, i) ← bool? b i
   let i ← lit? b i ",\"resolvedDigest\":".toUTF8
@@ -785,6 +900,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (specLookups, i) ← arr? (pair? digest? digest?) b i
   let i ← lit? b i ",\"table\":".toUTF8
   let (table, i) ← table? b i
+  let i ← lit? b i ",\"treeQueries\":".toUTF8
+  let (treeQueries, i) ← treeQueries? b i
   let i ← lit? b i ",\"treeWhole\":".toUTF8
   let (treeWhole, i) ← arr? treeWhole? b i
   let i ← lit? b i ",\"uncovered\":".toUTF8
@@ -807,8 +924,9 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   -- only a text in the layout reads as another version's: a text cut short or broken past `version` is not one
   if version != ModuleUsage.usageVersion then return none
   return some {
-    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
-    readDecls, readHeaders, readInstances, readModules, readScopes, readStates, uncovered, treeWhole
+    extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest, found, foundAll
+    readDecls, readHeaders, readInstances, readModules, readScopes, readStates, readTrees, treeQueries, uncovered
+    treeWhole
     noskip, moduleDigest, closure, closureParts, importedClosureParts, digested, importedClosures, importedDigests, own
     ownParts, used, usedParts, usedBodyReads, usedBodyRecorders
     extra := extra.map (·.1), extraUses, wholeConstructs
@@ -938,6 +1056,8 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
     ("extInsts", nameDigestJson v.extInsts),
     ("extMods", nameDigestJson v.extMods),
     ("extScopes", twoNameDigestJson v.extScopes),
+    ("extTrees", Json.arr <| v.extTrees.map fun x =>
+      Json.arr #[ModuleUsage.nameToJson x.ext, toJson x.kind.toNat, Json.arr (x.entries.map (·.toJson))]),
     ("headerDigest", toJson v.headerDigest),
     ("importedClosures", Json.arr <| importedClosures.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
@@ -959,17 +1079,17 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
 /-- The keys of a view of a `.usekey` (`ImporterView.importerJson`: the `importer` object, and a `module` file's
 `importerE`), each of which `UsageImport.ofJson?` reads. -/
 def importerKeys : Array String := #["closure", "closureParts", "extDecls", "extInsts", "extMods", "extScopes",
-  "headerDigest", "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownParts", "ownTheorems", "provides",
-  "providesDigest", "sealedReads", "sealedReadsComplete", "specKeys", "table"]
+  "extTrees", "headerDigest", "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownParts",
+  "ownTheorems", "provides", "providesDigest", "sealedReads", "sealedReadsComplete", "specKeys", "table"]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 27 joins the
 module-file branch's 26 (round 2's 24, whose importer view (`ImporterView.importerJson`) carries `sealedReads` and
 `sealedReadsComplete` over `.usage` 21, with a `module` file's fields: the pins and their hash, the closure strategy
 `flat`, the importer's exported view; it reads `.usage` 23) and layer 1's `log` (`UsekeySidecar.log`), which the
 release integration's 25 added to 24. 31 (LINUX-4034) is over `.usage` version 31 and adds `closureParts` and
-`ownParts` to the importer view. 32 (LINUX-4034) adds `directClosureParts` (`UsekeySidecar.directClosureParts?`). No
-other toolchain writes 31 or 32. -/
-def usekeyVersion : Nat := 32
+`ownParts` to the importer view. 32 (LINUX-4034) adds `directClosureParts` (`UsekeySidecar.directClosureParts?`). 33
+(Key 2) is over `.usage` version 32 and adds `extTrees` to the importer view. No other toolchain writes 31, 32 or 33. -/
+def usekeyVersion : Nat := 33
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
