@@ -1,9 +1,12 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 9, 2026-12-21.
+Revision 10, 2026-12-21.
 
 Changes:
 
+- Revision 10: an incomplete record (`complete: false`: `noskip`, unsealed or unrecorded reads) no longer makes
+  `analyze` invalid: its module counts as reading its whole closure, and its row says why (`incomplete`, and `why`
+  `incomplete` on each kept import). F0 has 7 such compiles in 9313, which made the whole run invalid.
 - Revision 9: every name of a read-sets file is an index into its `names` table. The table may hold `[]`, the root
   namespace, which a read set may name only in the namespace position of a scope pair: a compile at the root namespace
   reads `namespacesExt` there (ImportCone's replay of Revision 8, Job lc-import-r8-inputs-rvznw: the scope read of
@@ -118,7 +121,8 @@ These lines name modules in Lean's string form, for a reader; the report is the 
   toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it);
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
-An incomplete record is projected, marked (`complete`); `analyze` refuses it where its reads decide anything.
+An incomplete record is projected, marked (`complete`). `analyze` takes its module as reading its whole closure, the
+most it can have read, so the record's gaps can keep imports but never drop one.
 
 ### Output: the read-sets file
 
@@ -235,7 +239,6 @@ its `public import` does.
   closure. The subset is checked here, by names, from the read set; the verdict is what makes a smaller closure
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
-- a read set that is not `complete`, of an analyzed module or of a module that imports one;
 - a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` or an
   `exports` name that is not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
@@ -247,7 +250,8 @@ On any refusal but the last, `modules` is empty.
 
 For each module `N` whose reads decide anything, `Need(N)` is the set of modules that must stay in its reach:
 
-- every module it read by name (`reads`), or every module of its reach if `readAll`;
+- every module it read by name (`reads`), or every module of its reach if `readAll` or if its record is incomplete
+  (`complete: false`);
 - every module its manifest entry exports (`exports`);
 - for each keyed read (`states`, `scopes`, `classes`), every module of its reach that provides entries for that key;
 - every toolchain module of its reach: a toolchain `.olean` carries no digests, so the records cannot show what a
@@ -285,10 +289,10 @@ without the module staying in reach. Before it reports, `analyze` checks every `
    "add": [{"import": ["MachCSL", "Bar"], "replaces": [["MachCSL", "Umbrella"]]}],
    "keep": [{"import": ["Std", "Data", "HashMap"], "carries": ["Std", "Data", "HashMap"],
              "why": "unrecorded", "consumer": null}],
-   "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}]},
+   "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}], "incomplete": null},
   {"name": ["MachCSL", "Baz"], "status": "clean", "remove": [], "add": [], "keep": [
     {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "read", "consumer": null}],
-   "pinned": []}],
+   "pinned": [], "incomplete": null}],
  "errors": []}
 ```
 
@@ -298,9 +302,12 @@ without the module staying in reach. Before it reports, `analyze` checks every `
 - `remove`, `add`, `keep`, `pinned`: legacy `import` lines, by module name; `Init` is never listed.
 - `pinned[]`: each import the manifest's `keep` pins, with its reason, apart from the imports kept for what is read
   through them (`keep`).
+- `incomplete`: why the module's record may miss a read (`noskip` set, `sealedReadsComplete` false, or reads past the
+  seal), or `null`. The module then counts as reading its whole closure.
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
   `exported` (the manifest's `exports` names it), `consumer` (the downstream module `consumer` reads it through this
-  import), or `unrecorded` (a toolchain module).
+  import), `unrecorded` (a toolchain module), or `incomplete` (the module's record is incomplete, so it counts as
+  having read everything).
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
 ## Limits
