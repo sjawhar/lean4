@@ -260,14 +260,19 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   let table ← match ModuleUsage.ResolvedTable.decode? resolvedBytes with
     | .ok t => pure t
     | .error e => throw s!"its .resolved does not decode: {e}"
+  /- Two reads of each direct import that go with the import itself, so are no need of the module: the header's
+  deprecation check reads the import's deprecation entry only to warn about it (`checkDeprecatedImports`,
+  src/Lean/Elab/Import.lean:86-101), and the C emitter reads its package only to call its initializer
+  (src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059). A package read for a declaration the module uses (name mangling,
+  src/Lean/Compiler/ModPkgExt.lean:83-86) comes with a use of that declaration, which `used` records. -/
+  let importBookkeeping : Array Name :=
+    #[`Lean.deprecatedModuleExt, .str (.str (.num `_private.Lean.Compiler.ModPkgExt 0) "Lean") "modPkgExt"]
   let mut reads : Std.HashSet Name := {}
   for (m, _) in u.used do reads := reads.insert m
   for (m, _, _) in u.found do reads := reads.insert m
   for (_, m, _, _) in u.readDecls do reads := reads.insert m
-  -- The header's deprecation check reads each direct import's own deprecation entry (`checkDeprecatedImports`,
-  -- src/Lean/Elab/Import.lean:86-101) only to warn about that import, which goes with it: no need of the module
   for (e, m, _) in u.readModules do
-    unless e == `Lean.deprecatedModuleExt do reads := reads.insert m
+    unless importBookkeeping.contains e do reads := reads.insert m
   for (m, _) in u.readHeaders do reads := reads.insert m
   for m in u.extra do reads := reads.insert m
   for m? in table.modules do
