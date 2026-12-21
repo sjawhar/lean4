@@ -109,7 +109,7 @@ acts = [json.loads(line) for line in log.read_text().splitlines()]
 assert str(tree) not in json.dumps(acts), 'the action log names a local path'
 for module, declared, memory in (('T/D', 'data/input.txt', 'large'), ('T/S', 'T/A.lean', 'std')):
     # `lean` reads the source by its path in the package; the input root holds it under the client's name too
-    mine = [act for act in acts if f'{module}.lean' in act['argv']]
+    mine = [act for act in acts if f'./{module}.lean' in act['argv']]
     assert len(mine) == 1, (module, mine)
     inputs = {rel: [digest, executable] for rel, digest, executable in mine[0]['inputs']}
     for rel in (f'src/{module}.lean', f'{module}.lean'):
