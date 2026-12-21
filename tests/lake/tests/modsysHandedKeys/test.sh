@@ -12,7 +12,8 @@
 #           the compile when it finds no `--setup`, no entry for T.Dep, or no `.olean` in it
 #   api     (`Elab.inServer = true` in N's lean options, which a package may set) the docstring of T.g
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
-#           that option selects
+#           that option selects, `.server`. State 0 must show them (`KEYS-LEVEL`, `api_level`): a build that imports
+#           below that level reads `none`
 # Cases (CASES, default all): ROUTE-KIND, KIND one of
 #   plain      `module`, `import T.Dep`          public     `module`, `public import T.Dep`
 #   meta       `module`, `meta import T.Dep`     all        `module`, `import all T.Dep`
@@ -38,7 +39,7 @@
 # T.Dep; for leanir, of L.M and L.N in L.B's `leanir` setup) must be exactly those its importer's trace keys
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
-# the reader's message, and every KEYS-PARTS line OK; it fails on an empty case set.
+# the reader's message, and every KEYS-PARTS and KEYS-LEVEL line OK; it fails on an empty case set.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
@@ -165,6 +166,16 @@ allowed() {
     leanir) echo M:ir M:irsig M:olean M:private M:server N:irsig N:olean ;;
   esac
 }
+# api_level CASE: an api case's state-0 value at the `.server` level, where the loader reads T.Dep's `.olean.server`
+# (T.g's docstring) and IR (T.f's value) of a direct import; under `trans`, T.g is out of N's scope and N evaluates
+# T.mid = T.f + 100
+api_level() {
+  case "$1" in
+    api-plain|api-public|api-meta|api-all) echo 'doc=doc-A,value=1' ;;
+    api-trans) echo 'doc=none,value=101' ;;
+    api-transdirect) echo 'doc=none,value=1' ;;
+  esac
+}
 # handed DIR OUT: the parts the case's build handed, sorted, in `allowed`'s form
 handed() {
   if [ -d "$1/L" ]; then
@@ -227,6 +238,17 @@ run() {
     else
       echo "KEYS-PARTS[$c/$e]: BAD: handed '$h0', allowed '$want_parts' (build exit $rc0)"
       failed+=("$c/$e:parts")
+    fi
+  fi
+  # the level the api route's loader reads at
+  local want_level
+  want_level=$(api_level "$c")
+  if [ -n "$want_level" ]; then
+    if [ "$rc0" -eq 0 ] && [ "$v0" = "$want_level" ]; then
+      echo "KEYS-LEVEL[$c/$e]: OK: state 0 '$v0'"
+    else
+      echo "KEYS-LEVEL[$c/$e]: BAD: state 0 '$v0', want '$want_level' (build exit $rc0)"
+      failed+=("$c/$e:level")
     fi
   fi
   edit "$d" "$e"
