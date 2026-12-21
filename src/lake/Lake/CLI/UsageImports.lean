@@ -403,11 +403,14 @@ structure Imp where
   deriving Inhabited
 
 def Imp.ofJson (j : Json) : Except String Imp := do
+  let bool (k : String) : Except String Bool := do
+    let .ok b := (← field j k).getBool? | throw s!"an import's `{k}` is not a boolean: {(j.compress.take 200).copy}"
+    return b
   return {
     module := ← nameOfJson (← field j "module")
-    all := ← (j.getObjValD "all").getBool?
-    isPublic := ← (j.getObjValD "public").getBool?
-    isMeta := ← (j.getObjValD "meta").getBool?
+    all := ← bool "all"
+    isPublic := ← bool "public"
+    isMeta := ← bool "meta"
   }
 
 /-- A module of the header graph: a manifest entry, or a toolchain module read from the sysroot. -/
@@ -424,6 +427,38 @@ structure Node where
   /-- The imports its manifest entry exports (`exports`): they must stay in its reach, through any kept import. -/
   exports : Array Name := #[]
   deriving Inhabited
+
+/-- The manifest entry `e` of module `name`, at position `k`. Every field present must have its type; `analyze`,
+`keep` and `exports` may be absent. -/
+def Node.ofJson (name : Name) (k : Nat) (e : Json) : Except String Node := do
+  let .ok kind := (← field e "kind").getStr? | throw "its `kind` is not a string"
+  match kind with
+  | "toolchain" =>
+    return { name, toolchain := true, isModule := false, analyze := false, imports := #[], entry? := some k }
+  | "module" =>
+    let .ok isModule := (← field e "isModule").getBool? | throw "its `isModule` is not a boolean"
+    let analyze ← match e.getObjValD "analyze" with
+      | .null => pure false
+      | .bool b => pure b
+      | v => throw s!"its `analyze` is {v.compress}, not a boolean"
+    let .ok imports := (← field e "imports").getArr? | throw "its `imports` is not an array"
+    let imports ← imports.mapM Imp.ofJson
+    let pins ← match e.getObjValD "keep" with
+      | .null => pure #[]
+      | .arr ps => ps.mapM fun p => do
+        let .ok reason := (← field p "reason").getStr? | throw "a `keep` entry's `reason` is not a string"
+        return (← nameOfJson (← field p "module"), reason)
+      | v => throw s!"its `keep` is {v.compress}, not an array"
+    let exports ← match e.getObjValD "exports" with
+      | .null => pure #[]
+      | .arr ns => ns.mapM nameOfJson
+      | v => throw s!"its `exports` is {v.compress}, not an array"
+    for (m, _) in pins do
+      unless imports.any (·.module == m) do throw s!"its keep names {m}, which is not among its effective imports"
+    for m in exports do
+      unless imports.any (·.module == m) do throw s!"its exports name {m}, which is not among its effective imports"
+    return { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins, exports }
+  | kind => throw s!"its `kind` is `{kind}`, not `module` or `toolchain`"
 
 /-- A module's read set, as `project` wrote it. -/
 structure ReadSet where
@@ -450,27 +485,42 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
   let provides ← field j "provides"
   -- `[]` is the root namespace, a name only in the namespace position of a scope (`INTERFACE.md`, Revision 9)
   let nm (rootOk : Bool) (i : Json) : Except String Name := do
-    let k ← i.getNat?
+    let .ok k := i.getNat? | throw s!"its read set holds {i.compress} where it takes an index into the file's names"
     match names[k]? with
     | some m =>
       if m.isAnonymous && !rootOk then
         throw s!"its read set names the root namespace [] where it takes a module, an extension or a class"
       pure m
-    | none => throw s!"its read set holds the index {k}, which is not in the file's names"
+    | none => throw s!"its read set holds the index {k}, which is not in the file's names ({names.size})"
   let ids (o : Json) (k : String) : Except String (Array Name) := do
-    (← (← field o k).getArr?).mapM (nm false)
+    let .ok a := (← field o k).getArr? | throw s!"its read set's `{k}` is not an array"
+    a.mapM (nm false)
   let pairs (o : Json) (k : String) : Except String (Array (Name × Name)) := do
-    (← (← field o k).getArr?).mapM fun p => do
-      let #[a, b] ← p.getArr? | throw s!"its read set holds {p.compress} where it takes a pair of indices"
+    let .ok a := (← field o k).getArr? | throw s!"its read set's `{k}` is not an array"
+    a.mapM fun p => do
+      let .ok #[a, b] := p.getArr? | throw s!"its read set holds {p.compress} where it takes a pair of indices"
       return (← nm false a, ← nm true b)
+  let bool (k : String) : Except String Bool := do
+    let .ok b := (← field j k).getBool? | throw s!"its read set's `{k}` is not a boolean"
+    return b
+  for k in ["usageDigest", "resolvedDigest", "moduleDigest"] do
+    unless ((← field j k).getStr?).isOk do throw s!"its read set's `{k}` is not a string"
+  let incomplete ← match j.getObjValD "incomplete" with
+    | .null => pure ""
+    | .str s => pure s
+    | v => throw s!"its read set's `incomplete` is {v.compress}, not a string or null"
+  let keep ← match j.getObjValD "verdict" with
+    | .null => pure false
+    | .str "keep" => pure true
+    | v => throw s!"its read set's `verdict` is {v.compress}, not \"keep\" or null"
   return (name, {
-    complete := ← (← field j "complete").getBool?
-    incomplete := (j.getObjValD "incomplete").getStr?.toOption.getD ""
+    complete := ← bool "complete"
+    incomplete
     imports := ← ids j "imports"
     closure := ← ids j "closure"
-    keep := (j.getObjValD "verdict").getStr?.toOption == some "keep"
+    keep
     reads := ← ids j "reads"
-    readAll := ← (← field j "readAll").getBool?
+    readAll := ← bool "readAll"
     states := ← ids j "states"
     scopes := ← pairs j "scopes"
     classes := ← ids j "classes"
@@ -536,35 +586,19 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut nodes : Array Node := #[]
   let mut index : Std.HashMap Name Nat := {}
   for e in entries, k in [0:entries.size] do
-    let name ← IO.ofExcept <| nameOfJson (← IO.ofExcept <| field e "name")
-    if index.contains name then
-      problems := problems.push { module? := some name, reason := "the manifest lists it twice" }
+    let name? := (field e "name").bind nameOfJson
+    if let .error err := name? then
+      problems := problems.push { module? := none, reason := s!"manifest entry {k}: {err}" }
       continue
-    let kind ← IO.ofExcept <| (← IO.ofExcept <| field e "kind").getStr?
-    match kind with
-    | "module" =>
-      let isModule ← IO.ofExcept <| (← IO.ofExcept <| field e "isModule").getBool?
-      let analyze := ((e.getObjValD "analyze").getBool?.toOption).getD false
-      let imports ← IO.ofExcept <| (← IO.ofExcept <| field e "imports").getArr? >>= (·.mapM Imp.ofJson)
-      let pins ← IO.ofExcept <| ((e.getObjValD "keep").getArr?.toOption.getD #[]).mapM fun p => do
-        return (← nameOfJson (← field p "module"), (← field p "reason").getStr?.toOption.getD "")
-      for (m, _) in pins do
-        unless imports.any (·.module == m) do
-          problems := problems.push (.of name s!"its keep names {m}, which is not among its effective imports")
+    let .ok name := name? | continue
+    if index.contains name then
+      problems := problems.push (.of name "the manifest lists it twice")
+      continue
+    match Node.ofJson name k e with
+    | .ok node =>
       index := index.insert name nodes.size
-      let exports ← IO.ofExcept <| namesOfJson <| match e.getObjValD "exports" with
-        | .null => .arr #[]
-        | v => v
-      for m in exports do
-        unless imports.any (·.module == m) do
-          problems := problems.push (.of name s!"its exports name {m}, which is not among its effective imports")
-      nodes := nodes.push
-        { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins, exports }
-    | "toolchain" =>
-      index := index.insert name nodes.size
-      nodes := nodes.push
-        { name, toolchain := true, isModule := false, analyze := false, imports := #[], entry? := some k }
-    | k => throw <| IO.userError s!"{name}: unknown kind `{k}` in the manifest"
+      nodes := nodes.push node
+    | .error err => problems := problems.push (.of name err)
   let lib? ← toolchainLibDir?
   let headerOf (m : Name) : IO (Except String (Bool × Array Imp)) := do
     let some lib := lib? | return .error "this Lake has no toolchain sysroot to read it from"
@@ -648,19 +682,43 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut readSets : Array (Option ReadSet) := Array.replicate n none
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
-    let names ← IO.ofExcept ((j.getObjValD "names").getArr? >>= (·.mapM (nameOfJson (anonymous := true))))
-    for e in (j.getObjValD "errors").getArr?.toOption.getD #[] do
-      problems := problems.push ⟨(e.getObjValD "module" |> nameOfJson).toOption,
-        s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}"⟩
+    let file (reason : String) : Problem := { module? := none, reason := s!"{path}: {reason}" }
+    let names? := (j.getObjValD "names").getArr? >>= (·.mapM (nameOfJson (anonymous := true)))
+    if let .error e := names? then
+      problems := problems.push (file s!"its `names` is not an array of names: {e}")
+      continue
+    let .ok names := names? | continue
+    let errs? := (j.getObjValD "errors").getArr?
+    if let .error _ := errs? then
+      problems := problems.push (file "its `errors` is not an array")
+      continue
+    let .ok errs := errs? | continue
+    for e in errs do
+      match (e.getObjValD "module"), (e.getObjValD "reason").getStr? with
+      | .null, .ok reason => problems := problems.push (file reason)
+      | m, .ok reason => match nameOfJson m with
+        | .ok m => problems := problems.push (.of m s!"{path}: {reason}")
+        | .error err => problems := problems.push (file s!"an error row's `module` is not a name ({err}): {reason}")
+      | _, .error _ => problems := problems.push (file s!"an error row is not a module and a reason: {e.compress}")
     for r in rows do
-      let name ← IO.ofExcept <| nameOfJson (← IO.ofExcept <| field r "name")
+      let name? := (field r "name").bind nameOfJson
+      if let .error err := name? then
+        problems := problems.push (file s!"a read set's `name` is not a name: {err}")
+        continue
+      let .ok name := name? | continue
       let decoded := ReadSet.ofJson names r
       if let .error e := decoded then
         problems := problems.push (.of name s!"{path}: {e}")
         continue
       let .ok (_, rs) := decoded | continue
+      -- A read set of a module outside the manifest's graph, or of a toolchain module, is no evidence of it
+      if !index.contains name then
+        problems := problems.push (.of name s!"{path}: the manifest has no module of that name")
+        continue
       let some i := index[name]? | continue
-      if nodes[i]!.toolchain then continue
+      if nodes[i]!.toolchain then
+        problems := problems.push (.of name s!"{path}: it is a toolchain module, which has no read set")
+        continue
       if readSets[i]!.isSome then
         problems := problems.push { module? := some name, reason := "two read sets name it" }
       readSets := readSets.set! i (some rs)
