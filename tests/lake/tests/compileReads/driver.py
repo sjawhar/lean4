@@ -621,7 +621,7 @@ def renamed_case(way):
         '  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
         f'  {hold_probe("renamed")}\n'
         '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n'
-        '  IO.println s!"LAYER1-VALUE: {names.toList}"\n  IO.FS.removeDirAll d\n')
+        '  IO.println s!"LAYER1-VALUE: {names.toList}"\n')
     entry = GATES / f"entry-{way}.txt"
     entry.write_text("e")
     def rename_in():

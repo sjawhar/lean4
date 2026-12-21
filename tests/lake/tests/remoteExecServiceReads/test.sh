@@ -187,7 +187,6 @@ cat > "$rn/T/Rn.lean" <<'LEAN'
   discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-svcrn")
   let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
   IO.println s!"SVC-RN: {names.toList}"
-  IO.FS.removeDirAll d
 def svcRn : Nat := 1
 LEAN
 printf 'e' > "$W/rn-entry.txt"
