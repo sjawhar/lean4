@@ -271,21 +271,26 @@ match_text "usage cutoff: decision C.T9: compile: a part of a \`module\` file of
 # J's check binds A (its own `.usage` no longer matches its key, so the check stops after the closure) and publishes
 # A's record; J's closure read before its compile then takes that record (a fast binding). Once J's job is done, the
 # test rewrites A's `.olean` and gives A's key another digest of `a`. N's cached candidate passes the pre-filter only on
-# the frozen view, so it reaches the full check, which rejects the rewritten A.
+# the frozen view, so it reaches the full check, which rejects the rewritten A. A is in a path dependency outside the
+# root (`t12-dep`), whose records each check reads again: the build's memo holds only modules under the root, which a
+# check takes as the build first bound them (`usageCutoffMemo` checks that the next build sees such a rewrite).
 t12_ready="$GATES/t12-j-go.waiting"
 t12_release="$GATES/t12-release"
+mkdir -p t12-dep/CA
+printf 'name = "t12dep"\n[[lean_lib]]\nname = "CA"\n' > t12-dep/lakefile.toml
+printf 'def a : Nat := 1\n' > t12-dep/CA/A.lean
 make_t12() {
   mkdir -p "$1/C"
-  printf 'name = "t12"\n[[lean_lib]]\nname = "C"\n' > "$1/lakefile.toml"
-  printf 'def a : Nat := 1\n' > "$1/C/A.lean"
+  printf 'name = "t12"\n[[require]]\nname = "t12dep"\npath = "../t12-dep"\n[[lean_lib]]\nname = "C"\n' \
+    > "$1/lakefile.toml"
   printf 'def tick : Nat := 0\n' > "$1/C/Tick.lean"
   printf 'def gate : Nat := 0\n' > "$1/C/Gate.lean"
   if [ "$2" = marker ]; then
-    { printf 'import C.A\nimport C.Tick\n'; hold_eval t12-j; printf 'def j : Nat := tick\n'; } > "$1/C/J.lean"
+    { printf 'import CA.A\nimport C.Tick\n'; hold_eval t12-j; printf 'def j : Nat := tick\n'; } > "$1/C/J.lean"
   else
-    printf 'import C.A\nimport C.Tick\ndef j : Nat := tick\n' > "$1/C/J.lean"
+    printf 'import CA.A\nimport C.Tick\ndef j : Nat := tick\n' > "$1/C/J.lean"
   fi
-  printf 'import C.A\nimport C.J\nimport C.Gate\ntheorem n : a = 1 := rfl\n' > "$1/C/N.lean"
+  printf 'import CA.A\nimport C.J\nimport C.Gate\ntheorem n : a = 1 := rfl\n' > "$1/C/N.lean"
 }
 # the log of MOD's job in FILE: its caption line and what follows, up to the next job's caption
 joblog() {
@@ -314,15 +319,15 @@ make_t12 t12-view marker
   done
   test_exp -f "$t12_ready"
   test_exp t12-view/.lake/build/lib/lean/C/J.trace -nt t12-started
-  printf 'def a : Nat := 2\n' > t12-view/C/A.lean
-  (cd t12-view && "$LAKE" env lean C/A.lean -o ../A.rewrite.olean)
-  mv -f A.rewrite.olean t12-view/.lake/build/lib/lean/C/A.olean
-  usepack_part t12-view/.lake/build/lib/lean/C/A.usepack k | \
+  printf 'def a : Nat := 2\n' > t12-dep/CA/A.lean
+  (cd t12-dep && "$LAKE" env lean CA/A.lean -o ../A.rewrite.olean)
+  mv -f A.rewrite.olean t12-dep/.lake/build/lib/lean/CA/A.olean
+  usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack k | \
     sed -E 's/("own":\[\[\["a"\],")[0-9a-f]+/\1deadbeefdeadbeefdeadbeefdeadbeef/' > A.usekey.tmp
-  test_cmd usepack_set t12-view/.lake/build/lib/lean/C/A.usepack k A.usekey.tmp
-  usepack_part t12-view/.lake/build/lib/lean/C/A.usepack k > A.usekey.tmp
+  test_cmd usepack_set t12-dep/.lake/build/lib/lean/CA/A.usepack k A.usekey.tmp
+  usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack k > A.usekey.tmp
   test_cmd grep -q deadbeef A.usekey.tmp
-  printf 'def a : Nat := 1\n' > t12-view/C/A.lean
+  printf 'def a : Nat := 1\n' > t12-dep/CA/A.lean
   touch "$t12_release"
   wait $t12_pid && rc=0 || rc=$?
   cat t12.log
@@ -330,7 +335,7 @@ make_t12 t12-view marker
   joblog C.J t12.log > t12-j.log
   match_text "usage cutoff: decision C.J" t12-j.log
   no_match_pat 'usage cutoff: decision C\.J fact imports' t12-j.log
-  match_text "usage cutoff: fact import taken C.A" t12-j.log
+  match_text "usage cutoff: fact import taken CA.A" t12-j.log
   match_text "Built C.J" t12-j.log
   joblog C.N t12.log > t12-n.log
   match_text 'usage index: no match (1 candidates, 1 parsed, 1 fully checked' t12-n.log
@@ -403,37 +408,42 @@ match_text "Replayed C.DO" tc.log
 
 # A module-system module whose machinery a module used (an `extra` module of its `.usage`) has its `.olean` hash taken
 # by `modsysHash`. X1 reads PM first. X2 waits until X1 completed, then the test rewrites PM.olean with `lean -o`;
-# X2 must see the changed artifact and compile against its macro, which makes its theorem fail.
+# X2 must see the changed artifact and compile against its macro, which makes its theorem fail. PM is in a path
+# dependency outside the root (`pm-dep`), whose artifact hashes each check takes again: the build's memo holds only
+# modules under the root (`usageCutoffMemo`).
 pm_release="$GATES/pm-release"
 pm_ready="$pm_release.waiting"
 pm_waiter() { hold_eval pm; }
-printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
-printf 'def ou : Nat := 0\n' > c/C/OU.lean
-printf 'def slow2 : Nat := 0\n' > c/C/Slow2.lean
-printf 'import C.PM\nimport C.OU\ntheorem t : (mkv : Nat) = 1 := rfl\n' > c/C/X1.lean
-printf 'import C.PM\nimport C.OU\nimport C.Slow2\ntheorem t : (mkv : Nat) = 1 := rfl\n' > c/C/X2.lean
-(cd c && test_run build C.X1 C.X2)
+mkdir -p pm-dep/CP pmw/C
+printf 'name = "pmdep"\n[[lean_lib]]\nname = "CP"\n' > pm-dep/lakefile.toml
+printf 'name = "pmw"\n[[require]]\nname = "pmdep"\npath = "../pm-dep"\n[[lean_lib]]\nname = "C"\n' > pmw/lakefile.toml
+printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > pm-dep/CP/PM.lean
+printf 'def ou : Nat := 0\n' > pmw/C/OU.lean
+printf 'def slow2 : Nat := 0\n' > pmw/C/Slow2.lean
+printf 'import CP.PM\nimport C.OU\ntheorem t : (mkv : Nat) = 1 := rfl\n' > pmw/C/X1.lean
+printf 'import CP.PM\nimport C.OU\nimport C.Slow2\ntheorem t : (mkv : Nat) = 1 := rfl\n' > pmw/C/X2.lean
+(cd pmw && test_run build C.X1 C.X2)
 # each module keeps its usage-cutoff records in one file, its pack, with no `.hash` file
-usepack_alone c/.lake/build/lib/lean/C/X1 c/.lake/build/lib/lean/C/X2 c/.lake/build/lib/lean/C/OU
-usepack_part c/.lake/build/lib/lean/C/X1.usepack u > X1.usage.tmp
-test_cmd grep -q '"extra":\[\[\["C","PM"\]' X1.usage.tmp
-# `C.PM`'s IR as X1's key pins it (X1, a non-module file, loads every part of `C.PM`)
-cp c/.lake/build/lib/lean/C/PM.ir pm.ir.0
-printf 'def ou : Nat := 0\ndef ou2 : Nat := 0\n' > c/C/OU.lean
-{ pm_waiter; printf 'def slow2 : Nat := 1\n'; } > c/C/Slow2.lean
+usepack_alone pmw/.lake/build/lib/lean/C/X1 pmw/.lake/build/lib/lean/C/X2 pmw/.lake/build/lib/lean/C/OU
+usepack_part pmw/.lake/build/lib/lean/C/X1.usepack u > X1.usage.tmp
+test_cmd grep -q '"extra":\[\[\["CP","PM"\]' X1.usage.tmp
+# `CP.PM`'s IR as X1's key pins it (X1, a non-module file, loads every part of `CP.PM`)
+cp pm-dep/.lake/build/lib/lean/CP/PM.ir pm.ir.0
+printf 'def ou : Nat := 0\ndef ou2 : Nat := 0\n' > pmw/C/OU.lean
+{ pm_waiter; printf 'def slow2 : Nat := 1\n'; } > pmw/C/Slow2.lean
 rm -f "$pm_ready" "$pm_release"
 sleep 3
 touch pm-started
-(cd c && "$LAKE" build -v C.X1 C.X2) > extra.log 2>&1 &
+(cd pmw && "$LAKE" build -v C.X1 C.X2) > extra.log 2>&1 &
 pm_pid=$!
 for _ in $(seq 600); do
-  test -f "$pm_ready" && test c/.lake/build/lib/lean/C/X1.trace -nt pm-started && break
+  test -f "$pm_ready" && test pmw/.lake/build/lib/lean/C/X1.trace -nt pm-started && break
   sleep 0.1
 done
 test_exp -f "$pm_ready"
-test_exp c/.lake/build/lib/lean/C/X1.trace -nt pm-started
-printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(2)\nend\n' > c/C/PM.lean
-(cd c && "$LAKE" env lean C/PM.lean -o .lake/build/lib/lean/C/PM.olean)
+test_exp pmw/.lake/build/lib/lean/C/X1.trace -nt pm-started
+printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(2)\nend\n' > pm-dep/CP/PM.lean
+(cd pm-dep && "$LAKE" env lean CP/PM.lean -o .lake/build/lib/lean/CP/PM.olean)
 touch "$pm_release"
 wait $pm_pid && rc=0 || rc=$?
 cat extra.log
@@ -441,14 +451,14 @@ test_exp $rc != 0
 match_text "Replayed C.X1" extra.log
 no_match_text "Replayed C.X2" extra.log
 match_text "C/X2.lean" extra.log
-# The text goes back to `(1)`, and `C.PM`'s input trace matches again, but its outputs are the ones `lean -o` wrote
-# from the `(2)` text: Lake reads them, finds other bytes than its trace's, and compiles `C.PM` again (Verification
+# The text goes back to `(1)`, and `CP.PM`'s input trace matches again, but its outputs are the ones `lean -o` wrote
+# from the `(2)` text: Lake reads them, finds other bytes than its trace's, and compiles `CP.PM` again (Verification
 # v44's fourth import-state case: an output rewritten at rest is compiled, not replayed), so the IR is again the one
 # X1's key pins.
-printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
-test_out "does not hold the bytes its trace records" -d c build -v C.PM
-match_text "Built C.PM" produced.out
-test_cmd cmp pm.ir.0 c/.lake/build/lib/lean/C/PM.ir
+printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > pm-dep/CP/PM.lean
+test_out "does not hold the bytes its trace records" -d pmw build -v CP.PM
+match_text "Built CP.PM" produced.out
+test_cmd cmp pm.ir.0 pm-dep/.lake/build/lib/lean/CP/PM.ir
 
 # The walk is skipped only when every toolchain module it starts from was walked in full, also those that closure
 # modules import: `C.Z`'s check walks only `Init` (its closure gains a constant); `C.DN2`, checked after it (it waits
@@ -476,13 +486,13 @@ no_match_text "Replayed C.DN2" seeds.log
 # record of it is made or taken. The importer is `C.XU`, which imports `C.OU` alone, so that no other import's check
 # runs before it reads `C.OU`'s key.
 if [ "$(id -u)" != 0 ]; then
-  printf 'import C.OU\ndef xu : Nat := ou\n' > c/C/XU.lean
-  (cd c && test_run build C.XU)
-  printf 'def ou : Nat := 0\ndef ou3 : Nat := 0\n' > c/C/OU.lean
-  (cd c && test_run build C.OU)
-  chmod 000 c/.lake/build/lib/lean/C/OU.usepack
-  (cd c && "$LAKE" build -v C.XU) > unread.log 2>&1 && rc=0 || rc=$?
-  chmod 644 c/.lake/build/lib/lean/C/OU.usepack
+  printf 'import C.OU\ndef xu : Nat := ou\n' > pmw/C/XU.lean
+  (cd pmw && test_run build C.XU)
+  printf 'def ou : Nat := 0\ndef ou3 : Nat := 0\n' > pmw/C/OU.lean
+  (cd pmw && test_run build C.OU)
+  chmod 000 pmw/.lake/build/lib/lean/C/OU.usepack
+  (cd pmw && "$LAKE" build -v C.XU) > unread.log 2>&1 && rc=0 || rc=$?
+  chmod 644 pmw/.lake/build/lib/lean/C/OU.usepack
   cat unread.log
   test_exp $rc != 0
   test_exp "$(grep -c 'OU.usekey: read failed' unread.log)" = 1
