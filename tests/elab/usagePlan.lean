@@ -40,6 +40,15 @@ def optA (v : Nat) : LeanOptions := {values := ({} : NameMap LeanOptionValue).in
 #guard !usageEligible .module false
 #guard !usageEligible .moduleAtServer false
 #guard importerLevel true == ImporterLevel.module && importerLevel false == ImporterLevel.legacy
+-- the `.server` level: only a module-system file, with `Elab.inServer` from the options, else from the arguments' last
+-- `-D`
+#guard importerLevel true (atServer := true) == ImporterLevel.moduleAtServer
+#guard importerLevel false (atServer := true) == ImporterLevel.legacy
+#guard importsAtServerLevel true {} #["-DElab.inServer=true"]
+#guard !importsAtServerLevel false {} #["-DElab.inServer=true"]
+#guard !importsAtServerLevel true {} #["-DElab.inServer=true", "-DElab.inServer=false"]
+#guard !importsAtServerLevel true (LeanOptions.mk ((∅ : NameMap LeanOptionValue).insert `Elab.inServer (.ofBool false)))
+  #["-DElab.inServer=true"]
 
 /-- A workspace of records: each module, whether it is a module-system file, and its header's mentions. -/
 def ws : List (Name × Bool × Array Import) := [
