@@ -175,6 +175,12 @@ def expect(argv):
                         m = dict(m, closure=[dotted(d['names'][i]) for i in m['closure']]
                                  if 'names' in d and isinstance(m.get('closure'), list) else m.get('closure'))
                         print(f'  read set ({rs}): {json.dumps(m)}')
+            try:
+                u = json.loads(records(mod)[0])
+                for k in ('used', 'found', 'readDecls', 'readModules', 'readHeaders', 'extra', 'readStates'):
+                    print(f'  .usage {k}: {json.dumps(u.get(k))[:2000]}')
+            except (Exception, SystemExit) as err:
+                print(f'  no .usage of {mod}: {err}')
     assert failed == 0, f'{failed} rows failed'
     print(f'ok status {argv[1]}, {argv[2]} analyzed')
 
