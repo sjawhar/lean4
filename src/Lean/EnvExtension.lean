@@ -155,24 +155,53 @@ end SimplePersistentEnvExtension
     Declarations must only be tagged in the module where they were declared. -/
 @[expose] def TagDeclarationExtension := SimplePersistentEnvExtension Name NameSet
 
-/-- A `TagDeclarationExtension`. Not inlined and not specialized: its body names this module's toolchain mark
-(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
-@[noinline, nospecialize]
-def mkTagDeclarationExtension (name : Name := by exact decl_name%)
-  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
-  (logWrites : Bool := false) : IO TagDeclarationExtension :=
-  registerSimplePersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+/-- The registration of `mkTagDeclarationExtension` and `mkTagDeclarationExtensionExportingPrivate`, with the mark that
+they pass (`mark?`). It builds every function it registers itself, the exporter included, so the mark's relaxed flags
+hold for it; it names no mark itself, so that only the two helpers pass this module's (LINUX-2693). -/
+private def mkTagDeclarationExtensionCore (name : Name) (asyncMode : EnvExtension.AsyncMode)
+    (logWrites : Bool) (exportPrivate : Bool) (mark? : Option ToolchainMark) : IO TagDeclarationExtension :=
+  -- The exporter reads the local entries and the environment's own declarations, never the imported state
+  registerSimplePersistentEnvExtensionWithPolicy (mark? := mark?)
       (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true })
-      (entryKey? := some id) {
+      (entryKey? := some id) (exportStateImports := false) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
     addEntryFn    := fun s n => s.insert n,
     toArrayFn     := fun es => es.toArray.qsort Name.quickLt
+    exportEntriesFnEx? := if exportPrivate then none else some fun env _ entries =>
+      let all := entries.toArray.qsort Name.quickLt
+      let exported := all.filter ((env.setExporting true).contains (skipRealize := false))
+      { exported, server := all, «private» := all }
     asyncMode
     replay?       := some <|
       SimplePersistentEnvExtension.replayOfFilter (!·.contains ·) (·.insert ·)
   }
+
+/--
+The tags of declarations that the exported environment does not contain, such as the private
+auxiliary declarations of a module's proofs, are written only at the server and private levels, so
+that they do not change the module's public `.olean`. The server level keeps them, as it keeps the
+declaration ranges of private declarations. A tag that importers read for declarations they cannot
+see uses `mkTagDeclarationExtensionExportingPrivate` instead. Not inlined and not specialized: its body names this
+module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693).
+-/
+@[noinline, nospecialize]
+def mkTagDeclarationExtension (name : Name := by exact decl_name%)
+  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
+  (logWrites : Bool := false) : IO TagDeclarationExtension :=
+  mkTagDeclarationExtensionCore name asyncMode logWrites (exportPrivate := false) (mark? := toolchainMark)
+
+/--
+Like `mkTagDeclarationExtension`, but writes every tag at every `.olean` level, also the tags of
+declarations that the exported environment does not contain: for a tag that importers read for such
+declarations. Not inlined and not specialized, as `mkTagDeclarationExtension` is.
+-/
+@[noinline, nospecialize]
+def mkTagDeclarationExtensionExportingPrivate (name : Name := by exact decl_name%)
+  (asyncMode : EnvExtension.AsyncMode := .mainOnly)
+  (logWrites : Bool := false) : IO TagDeclarationExtension :=
+  mkTagDeclarationExtensionCore name asyncMode logWrites (exportPrivate := true) (mark? := toolchainMark)
 
 namespace TagDeclarationExtension
 
