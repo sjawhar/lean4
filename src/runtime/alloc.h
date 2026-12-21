@@ -10,6 +10,14 @@ Author: Leonardo de Moura
 #include <lean/lean.h>
 #include "runtime/alloc_tls.h"
 
+extern "C" {
+/* The usage recorder's heap (`runtime/mimalloc.cpp`): between `lean_usage_heap_enter` and `lean_usage_heap_leave`
+   this thread's Lean objects come from it; `lean_usage_heap_owns` tells whether `p` is one of its blocks. */
+LEAN_EXPORT void lean_usage_heap_enter(void);
+LEAN_EXPORT void lean_usage_heap_leave(void);
+LEAN_EXPORT bool lean_usage_heap_owns(void const * p);
+}
+
 namespace lean {
 LEAN_EXPORT void * alloc(size_t sz);
 LEAN_EXPORT void dealloc(void * o, size_t sz);

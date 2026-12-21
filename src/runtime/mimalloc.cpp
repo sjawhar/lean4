@@ -50,3 +50,63 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_co
     o->m_cs_sz = sz;
     return o;
 }
+
+/* The usage recorder's heap (`lean --usage`, LINUX-2693 and LINUX-4034's c-heartbeats): between
+   `lean_usage_heap_enter` and `lean_usage_heap_leave`, this thread's Lean objects, small and large,
+   come from its theap of this heap instead of its default theap. The recorders allocate there and
+   keep there what they record, so a compile with recording on hands its own objects the same
+   blocks, in the same order, as one with recording off: addresses decide work wherever a cache or
+   a hash map is keyed by an object's address, and with it the heartbeats the work counts. Nested
+   calls stay in the heap until the outermost leave.
+
+   The heap allocates only in an arena of its own, so it takes no pages from the arenas the
+   compile's heap uses, which would move the compile's later pages. `initialize_alloc` makes it at
+   startup with recording on or off alike: the reservation is address space only, committed as the
+   recorders use it, and reserving it later would move the compile's later arenas. Where the
+   reservation fails, the heap shares the compile's arenas. */
+static constexpr size_t usage_arena_size = size_t(64) << 30;
+static mi_heap_t * g_usage_heap = nullptr;
+
+extern "C" void lean_usage_heap_init(void) {
+    if (g_usage_heap) return;
+    mi_arena_id_t arena;
+    if (mi_reserve_os_memory_ex(usage_arena_size, /* commit */ false, /* allow_large */ false, /* exclusive */ true,
+                                &arena) == 0)
+        g_usage_heap = mi_heap_new_in_arena(arena);
+    if (!g_usage_heap) g_usage_heap = mi_heap_new();
+}
+
+static mi_heap_t * usage_heap() {
+    // `initialize_alloc` makes it; a host that skips that gets it on first use
+    if (LEAN_UNLIKELY(g_usage_heap == nullptr)) lean_usage_heap_init();
+    return g_usage_heap;
+}
+
+struct usage_heap_tls {
+    unsigned depth;
+    mi_theap_t * theap;
+    mi_theap_t * saved_lean;
+    mi_theap_t * saved_mi;
+};
+static thread_local usage_heap_tls g_usage_heap_tls = { 0, nullptr, nullptr, nullptr };
+
+extern "C" LEAN_EXPORT void lean_usage_heap_enter(void) {
+    usage_heap_tls & t = g_usage_heap_tls;
+    if (t.depth++ > 0) return;
+    if (t.theap == nullptr) t.theap = mi_heap_theap(usage_heap());
+    t.saved_lean = lean_g_tls.mi_theap_default;
+    lean_g_tls.mi_theap_default = t.theap;
+    t.saved_mi = mi_theap_set_default(t.theap);
+}
+
+extern "C" LEAN_EXPORT void lean_usage_heap_leave(void) {
+    usage_heap_tls & t = g_usage_heap_tls;
+    lean_assert(t.depth > 0);
+    if (--t.depth > 0) return;
+    lean_g_tls.mi_theap_default = t.saved_lean;
+    mi_theap_set_default(t.saved_mi);
+}
+
+extern "C" LEAN_EXPORT bool lean_usage_heap_owns(void const * p) {
+    return mi_heap_of(p) == usage_heap();
+}

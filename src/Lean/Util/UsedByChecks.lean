@@ -46,17 +46,40 @@ def enableUsageRecording : BaseIO Unit := do
 def usageRecordingEnabled : BaseIO Bool :=
   usageRecordingRef.get
 
+@[extern "lean_usage_heap_enter_io"]
+private def usageHeapEnterNative : BaseIO Unit := pure ()
+@[extern "lean_usage_heap_leave_io"]
+private def usageHeapLeaveNative : BaseIO Unit := pure ()
+@[extern "lean_usage_keep"]
+private def usageKeepNative {α : Type} (a : @& α) : BaseIO α := pure a
+
+/-- Switches this thread's Lean allocations to the usage recorder's heap (`src/runtime/mimalloc.cpp`) until the matching
+`usageHeapLeave`. -/
+@[inline] def usageHeapEnter : BaseIO Unit := unless Internal.isStage0 () do usageHeapEnterNative
+/-- Ends the matching `usageHeapEnter`. -/
+@[inline] def usageHeapLeave : BaseIO Unit := unless Internal.isStage0 () do usageHeapLeaveNative
+/-- What a recorder keeps of `a` (`usage_keep`, `src/library/usage_digest.cpp`): `a` itself when it is persistent or
+already the recorder heap's, else a copy in the recorder heap, so that no reference keeps one of the compile's own
+objects alive. -/
+@[inline] def usageKeep {α : Type} (a : @& α) : BaseIO α :=
+  if Internal.isStage0 () then pure a else usageKeepNative a
+
 /--
-Runs `record a`, a recorder's update of the state that usage recording keeps, without counting what it allocates in
-this thread's heartbeats (`IO.getNumHeartbeats`), as the imported-constant lookup caches do
-(`src/library/const_cache.cpp`): a compile counts heartbeats against `maxHeartbeats`, and recording must not change
-what it elaborates. Not inlined, with the record's work in the function `record`: inlined, the compiler hoisted the pure
-part of a record (`declConstVals` in `recordDeclConsts`) above the counter read, where its allocations counted. Pass a
-closed `record`, which the compiler allocates once, and its data as `a`.
+Runs `record`, a recorder's update of the state that usage recording keeps, on what it may keep of `a` (`usageKeep`),
+in the usage recorder's heap (`usageHeapEnter`) and without counting what it allocates in this thread's heartbeats
+(`IO.getNumHeartbeats`), as the imported-constant lookup caches do (`src/library/const_cache.cpp`): a compile counts
+heartbeats against `maxHeartbeats`, and recording must not change what it elaborates. Neither may it change which
+blocks the compile's own objects get, which a cache or hash map keyed by an object's address turns into work and
+heartbeats: so the record allocates in its own heap and keeps none of the compile's objects (LINUX-4034's
+c-heartbeats). Not inlined, with the record's work in the function `record`: inlined, the compiler can hoist the pure
+part of a record above the counter read and the heap switch, where its allocations count and land on the compile's
+heap. Pass a closed `record`, which the compiler allocates once, and its data as `a`.
 -/
-@[noinline] def recordUncounted {α : Type} (record : α → BaseIO Unit) (a : α) : BaseIO Unit := do
+@[noinline] def recordUncounted {α : Type} (record : α → BaseIO Unit) (a : @& α) : BaseIO Unit := do
   let heartbeats ← IO.getNumHeartbeats
-  record a
+  usageHeapEnter
+  record (← usageKeep a)
+  usageHeapLeave
   IO.setNumHeartbeats heartbeats
 
 /--
@@ -298,50 +321,28 @@ def recordHintsIfCompiling (opts : Options) (hints : Array Name) : BaseIO Unit :
 def compileHints : BaseIO NameSet :=
   compileHintsRef.get
 
-/-- The constants of a declaration's type and value, with that type and value. -/
-structure DeclConsts where
-  type : Expr
-  value? : Option Expr
-  consts : NameSet
-
-/-- Per name, the `DeclConsts` of the last axiom, definition, theorem or opaque given to `addDecl` under that
-name, so that `ModuleUsage.refs` does not walk a kept constant's type and value again. -/
-private builtin_initialize declConstsRef : IO.Ref (NameMap DeclConsts) ← IO.mkRef {}
-
-/-- `(name, type, value?)` of each constant `decl` adds as given: those of axioms, definitions, theorems and
-opaques. `none` for inductive and quotient declarations. -/
-private def declConstVals : Declaration → Option (Array (Name × Expr × Option Expr))
-  | .axiomDecl v => some #[(v.name, v.type, none)]
-  | .defnDecl v => some #[(v.name, v.type, some v.value)]
-  | .thmDecl v => some #[(v.name, v.type, some v.value)]
-  | .opaqueDecl v => some #[(v.name, v.type, some v.value)]
-  | .mutualDefnDecl vs => some (vs.toArray.map fun v => (v.name, v.type, some v.value))
-  | _ => none
-
 /-- The constants of `e`, as `Expr.foldConsts` visits them (its `const` names and the structure names of its `proj`
 nodes), collected natively (`src/library/usage_digest.cpp`): each name object once, in no particular order. -/
 @[extern "lean_usage_expr_consts"]
 opaque exprConsts (e : @& Expr) : Array Name
 
-/-- `recordDeclConsts`' record, run uncounted (`recordUncounted`). -/
-private def recordDeclConstsCore (decl : Declaration) : BaseIO Unit := do
-  let some vals := declConstVals decl | do
-    let used := decl.foldExprM (m := Id) (fun s e => (exprConsts e).foldl (·.insert ·) s) ({} : NameSet)
-    usedByChecksRef.modify fun acc => used.foldl (·.insert ·) acc
-  -- one walk of type and value, so that a subterm they share is visited once
-  let recs := vals.map fun (n, type, value?) =>
-    let consts := (exprConsts (value?.elim type (.app type ·))).foldl (·.insert ·) ({} : NameSet)
-    (n, ({ type, value?, consts } : DeclConsts))
-  usedByChecksRef.modify fun acc => recs.foldl (fun acc (_, r) => r.consts.foldl (·.insert ·) acc) acc
-  declConstsRef.modify fun m => recs.foldl (fun m (n, r) => m.insert n r) m
+/-- `recordDeclConsts`' record: the constants of `decl`'s expressions, each as a recorder may keep it (`usageKeep`).
+Not inlined, so that its work stays after the counter read and in the recorder heap. -/
+@[noinline] private def recordDeclConstsCore (decl : @& Declaration) : BaseIO Unit := do
+  let names : Array Name := Id.run <| decl.foldExprM (fun acc e => pure (acc ++ exprConsts e)) #[]
+  for n in names do
+    let n ← usageKeep n
+    usedByChecksRef.modify (·.insert n)
 
-/-- When recording is on, records the constants of `decl` as used and, per constant it adds as given, its
-`DeclConsts`, computed here from `decl` itself, uncounted (`recordUncounted`). -/
-def recordDeclConsts (decl : Declaration) : BaseIO Unit := do
-  if (← usageRecordingRef.get) then recordUncounted recordDeclConstsCore decl
-
-/-- The `DeclConsts` recorded so far. -/
-def recordedDeclConsts : BaseIO (NameMap DeclConsts) :=
-  declConstsRef.get
+/-- When recording is on, records the constants of `decl` as used, uncounted and in the recorder heap, as
+`recordUncounted` runs a record: a copy of `decl`, which `recordUncounted` would keep, is not needed, as only its
+constants are kept. -/
+def recordDeclConsts (decl : @& Declaration) : BaseIO Unit := do
+  if (← usageRecordingRef.get) then
+    let heartbeats ← IO.getNumHeartbeats
+    usageHeapEnter
+    recordDeclConstsCore decl
+    usageHeapLeave
+    IO.setNumHeartbeats heartbeats
 
 end Lean

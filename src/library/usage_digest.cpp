@@ -8,12 +8,14 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <ctime>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
 #include <vector>
 #include <unordered_set>
+#include <unordered_map>
 #include <sys/stat.h>
 #if defined(LEAN_WINDOWS)
 #include <io.h>
@@ -24,6 +26,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <sys/vfs.h>
 #endif
 #include "runtime/io.h"
+#include "runtime/alloc.h"
+#include "runtime/object.h"
 #include "runtime/exception.h"
 #include "runtime/object_ref.h"
 #include "runtime/thread.h"
@@ -1165,8 +1169,94 @@ extern "C" LEAN_EXPORT obj_res lean_usage_expr_consts(b_obj_arg e) {
 }
 
 namespace {
-/* A set of names, each held by a reference, with open addressing on `Name.hash`: a probe compares the pointer, then
-the stored hash, and only then the names. */
+/* What a usage recorder keeps of an object: never the compile's own object, which a reference would keep alive past
+the point where a compile without recording frees it, but `o` itself when it is a scalar, persistent (a compacted
+region's or an initializer's, whose reference count never changes) or already the recorder heap's, and else a copy in
+the recorder heap (`lean_usage_heap_enter`), uncounted. So the compile's heap hands out the same blocks in the same
+order with recording on and off, and the heartbeats that address-keyed caches and hash maps make it count are the
+same (LINUX-4034's c-heartbeats). The copy shares the persistent and recorder-heap parts of `o`, and the sharing
+within it. A closure, thunk, task, reference or external object is kept by reference: no recorder keeps one. */
+bool keepable_as_is(object * o) {
+    return lean_is_scalar(o) || lean_is_persistent(o) || lean_usage_heap_owns(o);
+}
+object * usage_copy(object * o, std::unordered_map<object *, object *> & done) {
+    if (keepable_as_is(o)) { lean_inc(o); return o; }
+    auto it = done.find(o);
+    if (it != done.end()) { lean_inc(it->second); return it->second; }
+    object * r;
+    switch (lean_ptr_tag(o)) {
+    case LeanArray: {
+        size_t n = lean_array_size(o);
+        r = lean_alloc_array(n, n);
+        for (size_t i = 0; i < n; i++) lean_array_set_core(r, i, usage_copy(lean_array_get_core(o, i), done));
+        break;
+    }
+    case LeanScalarArray: {
+        size_t esz = lean_sarray_elem_size(o), n = lean_sarray_size(o);
+        r = lean_alloc_sarray(esz, n, n);
+        memcpy(lean_sarray_cptr(r), lean_sarray_cptr(o), esz * n);
+        break;
+    }
+    case LeanString:
+        r = lean_mk_string_unchecked(lean_string_cstr(o), lean_string_size(o) - 1, lean_string_len(o));
+        break;
+    case LeanMPZ:
+        r = alloc_mpz(mpz_value(o));
+        break;
+    default:
+        if (!lean_is_ctor(o)) { lean_inc(o); return o; }
+        unsigned n = lean_ctor_num_objs(o);
+        size_t ssz = lean_object_byte_size(o) - sizeof(lean_ctor_object) - n * sizeof(void *);
+        r = lean_alloc_ctor(lean_ptr_tag(o), n, ssz);
+        for (unsigned i = 0; i < n; i++) lean_ctor_set(r, i, usage_copy(lean_ctor_get(o, i), done));
+        memcpy(lean_ctor_scalar_cptr(r), lean_ctor_scalar_cptr(o), ssz);
+    }
+    done.emplace(o, r);
+    return r;
+}
+}
+
+/* `o` (borrowed) as a recorder may keep it, owned (`usage_copy`). */
+object * usage_keep(b_obj_arg o) {
+    if (keepable_as_is(o)) { lean_inc(o); return o; }
+    uint64_t heartbeats = get_num_heartbeats();
+    lean_usage_heap_enter();
+    std::unordered_map<object *, object *> done;
+    object * r = usage_copy(o, done);
+    lean_usage_heap_leave();
+    set_heartbeats(heartbeats);
+    return r;
+}
+
+/* `Lean.usageKeep`: `usage_keep` for the recorders written in Lean, which call it in the recorder heap. */
+extern "C" LEAN_EXPORT obj_res lean_usage_keep(b_obj_arg o) {
+    return usage_keep(o);
+}
+
+/* `Lean.usageHeapEnter` and `Lean.usageHeapLeave`: the recorder heap for a recorder written in Lean. */
+extern "C" LEAN_EXPORT obj_res lean_usage_heap_enter_io() {
+    lean_usage_heap_enter();
+    return box(0);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_heap_leave_io() {
+    lean_usage_heap_leave();
+    return box(0);
+}
+
+/* The plant of the heartbeat-equality case (LINUX-2693's c-seal, LINUX-4034's c-heartbeats): with
+`LEAN_USAGE_HB_PLANT=1` in the environment, read once at startup, every recorded read allocates one counted object
+more, as a recorder that worked on the compile's own heap and counted it would, so the exact rule must fail. */
+static bool const g_hb_plant = [] {
+    char const * v = std::getenv("LEAN_USAGE_HB_PLANT");
+    return v != nullptr && v[0] == '1' && v[1] == 0;
+}();
+static inline void hb_plant() {
+    if (LEAN_UNLIKELY(g_hb_plant)) lean_dec_ref(lean_alloc_ctor(0, 0, sizeof(uint64_t)));
+}
+
+namespace {
+/* A set of names, each kept as a recorder keeps an object (`usage_keep`), with open addressing on `Name.hash`: a probe
+compares the pointer, then the stored hash, and only then the names. */
 class resolved_set {
     struct slot { object * m_name; uint64_t m_hash; };
     slot * m_slots;
@@ -1204,19 +1294,21 @@ public:
             if (m_slots[i].m_hash == h && lean_name_eq(m_slots[i].m_name, n)) return true;
         return false;
     }
-    /* Adds `n` unless the set holds an equal name; returns whether it did. */
-    bool insert(b_obj_arg n) {
+    /* Adds `n` unless the set holds an equal name; returns what the set keeps for it (`usage_keep`) if it did, else
+    null. */
+    object * insert_kept(b_obj_arg n) {
         uint64_t h = lean_name_hash(n);
         size_t i = h & m_mask;
         while (object * o = m_slots[i].m_name) {
-            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) return false;
+            if (o == n || (m_slots[i].m_hash == h && lean_name_eq(o, n))) return nullptr;
             i = (i + 1) & m_mask;
         }
-        lean_inc(n);
-        m_slots[i] = {n, h};
+        object * k = usage_keep(n);
+        m_slots[i] = {k, h};
         if (2 * ++m_size > m_mask) grow();
-        return true;
+        return k;
     }
+    bool insert(b_obj_arg n) { return insert_kept(n) != nullptr; }
     /* The names, as a new array. */
     object * to_array() const {
         object * r = lean_alloc_array(m_size, m_size);
@@ -1228,9 +1320,10 @@ public:
 };
 
 /* A per-thread, direct-mapped cache of objects, each held by a reference so that no other object can take a cached
-address: a hit is the same object, found by one pointer compare. Its users store only a name the same thread's set
-already holds, which no set ever drops, or an extension whose `g_digested` answer is final, so a hit skips only work
-whose outcome is known, and a first sighting still takes the path to the process-wide set. */
+address: a hit is the same object, found by one pointer compare. It holds only objects a recorder may keep as they
+are (`keepable_as_is`): a reference to one of the compile's own objects would keep it alive. Its users store only a
+name the same thread's set already holds, which no set ever drops, or an extension whose `g_digested` answer is final,
+so a hit skips only work whose outcome is known, and a first sighting still takes the path to the process-wide set. */
 class ptr_cache {
     static constexpr unsigned bits = 10;
     object * m_slots[size_t(1) << bits] = {};
@@ -1241,6 +1334,7 @@ public:
     ~ptr_cache() { for (object * o : m_slots) if (o) lean_dec(o); }
     bool contains(b_obj_arg o) const { return m_slots[index(o)] == o; }
     void store(b_obj_arg o) {
+        if (!keepable_as_is(o)) return;
         object *& s = m_slots[index(o)];
         object * old = s;
         lean_inc(o);
@@ -1252,12 +1346,12 @@ public:
 struct cached_names {
     resolved_set names;
     ptr_cache    cache;
-    /* As `names.insert(n)`, but a hit in `cache` skips the probe. */
-    bool insert(b_obj_arg n) {
-        if (cache.contains(n)) return false;
-        bool added = names.insert(n);
+    /* As `names.insert_kept(n)`, but a hit in `cache` skips the probe. */
+    object * insert_kept(b_obj_arg n) {
+        if (cache.contains(n)) return nullptr;
+        object * k = names.insert_kept(n);
         cache.store(n);
-        return added;
+        return k;
     }
 };
 }
@@ -1282,9 +1376,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
-    if (!get_seen_resolved().insert(n)) return x;
+    hb_plant();
+    object * k = get_seen_resolved().insert_kept(n);
+    if (!k) return x;
     lock_guard<mutex> lock(g_resolved_mutex);
-    if (g_resolved->insert(n)) lean_mark_mt(n);
+    if (object * g = g_resolved->insert_kept(k)) lean_mark_mt(g);
     return x;
 }
 
@@ -1340,8 +1436,10 @@ static resolved_set * g_body_reads = new resolved_set();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
 struct header_reads {
     resolved_set names;
-    // Owning the immutable array prevents both in-place changes and reused-address hits.
-    object_ref modules;
+    /* The element pointers of the last array traversed, all persistent (`keepable_as_is`), so equal pointers are the
+    same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
+    compile's own objects alive (`usage_keep`). */
+    std::vector<object *> modules;
 };
 MK_THREAD_LOCAL_GET_DEF(header_reads, get_seen_headers);
 
@@ -1362,11 +1460,13 @@ MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
-    if (all.insert(n)) lean_mark_mt(n);
+    if (object * k = all.insert_kept(n)) lean_mark_mt(k);
 }
 void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
-    if (!seen.insert(n)) return;
-    note_all(all, n);
+    if (object * k = seen.insert_kept(n)) note_all(all, k);
+}
+void note_single(cached_names & seen, resolved_set & all, b_obj_arg n) {
+    if (object * k = seen.insert_kept(n)) note_all(all, k);
 }
 // `g_digested->contains(ext)`; call only once `g_digested_ready` reads true, after which the answers are final.
 bool is_digested(b_obj_arg ext) {
@@ -1378,11 +1478,12 @@ bool is_digested(b_obj_arg ext) {
     return r;
 }
 void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
-    read_pair p{name(ext, true), name(key, true)};
-    if (!seen.insert(p).second) return;
+    if (seen.count(read_pair{name(ext, true), name(key, true)})) return;
+    read_pair p{name(usage_keep(ext)), name(usage_keep(key))};
+    seen.insert(p);
     lock_guard<mutex> lock(g_reads_mutex);
-    lean_mark_mt(ext);
-    lean_mark_mt(key);
+    lean_mark_mt(p.ext.raw());
+    lean_mark_mt(p.key.raw());
     all.insert(std::move(p));
 }
 object * pairs_array(read_pairs const & ps) {
@@ -1408,7 +1509,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_enable_reads() {
 extern "C" LEAN_EXPORT obj_res lean_usage_register_digested(b_obj_arg ns) {
     for (size_t i = 0; i < lean_array_size(ns); ++i) {
         object * n = lean_array_cptr(ns)[i];
-        if (g_digested->insert(n)) lean_mark_mt(n);
+        if (object * k = g_digested->insert_kept(n)) lean_mark_mt(k);
     }
     g_digested_ready.store(true);
     return box(0);
@@ -1421,14 +1522,14 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
     (*g_state_policies)[i] = policy;
     // bit 8 is `Lean.usageEntriesMember`, which selects the extension for the all-extension-entries accessor
     // (`Lean.ModuleData.entries`); the `noteUsageState` kinds are bits 1, 2 and 4
-    if ((policy & 8) && g_entry_extensions->insert(n)) lean_mark_mt(n);
+    if (policy & 8) { if (object * k = g_entry_extensions->insert_kept(n)) lean_mark_mt(k); }
     return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
     g_entry_extensions->for_each([](object * n) {
-        if (g_states->insert(n)) lean_mark_mt(n);
+        if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
     });
     return x;
 }
@@ -1436,9 +1537,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
-    if (!get_seen_found().insert(n)) return x;
-    lean_usage_note_resolved(n, box(0));
-    note_all(*g_found, n);
+    hb_plant();
+    object * k = get_seen_found().insert_kept(n);
+    if (!k) return x;
+    lean_usage_note_resolved(k, box(0));
+    note_all(*g_found, k);
     return x;
 }
 extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
@@ -1450,6 +1553,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
     // Publish the immutable inventory to threads that predate the recording window.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return lean_usage_note_found(n, x);
@@ -1464,11 +1568,15 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg m
 extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     auto & seen = get_seen_headers();
-    if (seen.modules.raw() == modules) return x;
-    for (size_t i = 0; i < lean_array_size(modules); ++i)
-        note_single(seen.names, *g_headers, lean_array_cptr(modules)[i]);
+    size_t n = lean_array_size(modules);
+    object ** ms = lean_array_cptr(modules);
+    if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin())) return x;
+    for (size_t i = 0; i < n; ++i)
+        note_single(seen.names, *g_headers, ms[i]);
     // Cache only a traversal whose names have all reached the process-wide recorder.
-    seen.modules = object_ref(modules, true);
+    seen.modules.clear();
+    if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); }))
+        seen.modules.assign(ms, ms + n);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
@@ -1478,12 +1586,13 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ext, uint8 kind, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
     size_t i = lean_unbox(idx);
     // One thread-local bit per extension and kind (1, 2 or 4): the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
-    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind) && g_states->insert(ext))
-        lean_mark_mt(ext);
+    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
+        if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
@@ -1501,8 +1610,8 @@ pointer compare or one thread-local probe for a repeated name, and a name's firs
 process-wide set. */
 extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
-    if (!get_seen_body_reads().insert(n)) return;
-    note_all(*g_body_reads, n);
+    hb_plant();
+    note_single(get_seen_body_reads(), *g_body_reads, n);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {
     lock_guard<mutex> lock(g_reads_mutex);
