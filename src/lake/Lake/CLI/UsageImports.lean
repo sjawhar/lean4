@@ -252,19 +252,16 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   let table ← match ModuleUsage.ResolvedTable.decode? resolvedBytes with
     | .ok t => pure t
     | .error e => throw s!"its .resolved does not decode: {e}"
-  /- Two reads of each direct import that go with the import itself, so are no need of the module: the header's
-  deprecation check reads the import's deprecation entry only to warn about it (`checkDeprecatedImports`,
-  src/Lean/Elab/Import.lean:86-101), and the C emitter reads its package only to call its initializer
-  (src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059). A package read for a declaration the module uses (name mangling,
-  src/Lean/Compiler/ModPkgExt.lean:83-86) comes with a use of that declaration, which `used` records. -/
-  let importBookkeeping : Array Name :=
-    #[`Lean.deprecatedModuleExt, .str (.str (.num `_private.Lean.Compiler.ModPkgExt 0) "Lean") "modPkgExt"]
+  -- A read that only an import itself made (`importBookkeeping`: the header's deprecation check, the emitters'
+  -- per-import initializer calls) goes with the import, so it is no need of the module; a read of the same pair by the
+  -- compile's own code is not listed there, and stays a read
+  let bookkeeping : Std.HashSet (Name × Name) := u.importBookkeeping.foldl (·.insert ·) {}
   let mut reads : Std.HashSet Name := {}
   for (m, _) in u.used do reads := reads.insert m
   for (m, _, _) in u.found do reads := reads.insert m
   for (_, m, _, _) in u.readDecls do reads := reads.insert m
   for (e, m, _) in u.readModules do
-    unless importBookkeeping.contains e do reads := reads.insert m
+    unless bookkeeping.contains (e, m) do reads := reads.insert m
   for (m, _) in u.readHeaders do reads := reads.insert m
   for m in u.extra do reads := reads.insert m
   for m? in table.modules do
