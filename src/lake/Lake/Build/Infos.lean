@@ -139,8 +139,10 @@ Whether the module's read record is known (`Lake.ModuleReads`): the one predicat
 restores the module across a changed input. With a record that is not known (a lost one, or the marker of a compile on
 the build service, whose reads were not recorded), the module stands on its plain trace, which keys every input, so
 only an exact replay with every input unchanged keeps it. Its callers: the usage cutoff's keep (`Module.skipOrBuild`),
-the kept-module checker (`Module.checkOrBuild`), the usage index (`Module.restoreFromUsageIndex?`) and the restore
-from the Lake cache (`fetchFromCache?`, in `Module.recBuildLean`).
+the kept-module checker (`Module.checkOrBuild`) and the usage index (`Module.restoreFromUsageIndex?`), which keep or
+restore across a change; and the restore from the Lake cache (`fetchFromCache?`, in `Module.recBuildLean`), whose hit
+is an exact replay, outside service mode, so that a tree outside service mode never receives the outputs of a compile
+whose reads were not recorded.
 -/
 public def ModulePreSetup.readsKnown (self : ModulePreSetup) : Bool :=
   self.reads.known
