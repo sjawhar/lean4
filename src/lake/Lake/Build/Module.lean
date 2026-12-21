@@ -4385,23 +4385,22 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         let lazy? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
           | none, true, some record, some descrs => do
             let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
-            let mut checked : Std.TreeMap String Hash := {}
             let mut otherBytes := false
             for (d, file) in files do
               unless record.outputs.contains d.ext && (← file.pathExists) do continue
-              -- An output that cannot be read fails `computeArtifacts` after the replay, as with the setting off
-              if (← (IO.FS.Handle.mk file .read).toBaseIO) matches .error _ then continue
-              let hash := (← computeArtifact file d.ext).descr.hash
-              if hash != d.hash then
+              -- An output that cannot be hashed fails `computeArtifacts` after the replay, as with the setting off
+              let pos ← getLogPos
+              let some art ← tryCatch (some <$> computeArtifact file d.ext) fun _ => dropLogFrom pos *> pure none
+                | continue
+              if art.descr.hash != d.hash then
                 otherBytes := true
                 break
-              checked := checked.insert d.ext hash
             if otherBytes then
               unless (← mod.fetchRecordedOutputs? record exts (some descrs)
                   (replay? := some fun _ => replay record)) do return none
               pure none
             else
-              pure (some (saved, files, checked))
+              pure (some (saved, files))
           | _, _, _, _ => pure none
         if ← savedTrace.replayCachedIfUpToDate inputHash then
           let arts : ModuleOutputArtifacts ← match arts?, lazy? with
@@ -4411,13 +4410,13 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
                   (log := savedTrace.log) (remote? := remote? <|> savedTrace.remote?)
                   (fromArchive := savedTrace.fromArchive)
               pure arts
-            | none, some (saved, files, checked) => do
+            | none, some (saved, files) => do
               -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
               let mut hashes : Std.TreeMap String Hash := {}
               for (descr, file) in files do
                 unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := remote?)
-                (hashes := hashes) (checked := checked)
+                (hashes := hashes)
               -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
               pure {arts with
                 usepack? := saved.usepack?, usage? := saved.usage?
