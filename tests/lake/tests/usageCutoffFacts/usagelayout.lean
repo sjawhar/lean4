@@ -20,7 +20,9 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
-    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete
+    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete &&
+    a.uncovered == b.uncovered && a.treeWhole.map (fun (n, c) => (n, c.name)) == b.treeWhole.map (fun (n, c) => (n, c.name)) &&
+    a.extraUses == b.extraUses && a.wholeConstructs == b.wholeConstructs
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -121,6 +123,10 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"extScopes\":") id two
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
+  -- extra uses: a machinery use and a declaration use (LINUX-4034)
+  out := arrayJsonInto (out ++ ",\"extraUses\":") (extra.zip #["machinery", "declaration"]) fun acc (n, k) =>
+    let acc := (nameJsonInto (acc.push '[') n).push ','
+    (nameJsonInto ((acc ++ (Json.str k).compress).push ',') (if k == "machinery" then .anonymous else n)).push ']'
   out := arrayJsonInto (out ++ ",\"found\":") own two
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
@@ -148,9 +154,20 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') d).push ',') d).push ']'
+  let causes := WholeCause.all
+  out := arrayJsonInto (out ++ ",\"treeWhole\":") (own.zipIdx.map fun ((n, _), i) =>
+    (n, (causes[i % causes.size]?).getD .notKeyed)) treeWholeJsonInto
+  out := arrayJsonInto (out ++ ",\"uncovered\":")
+    (own.map fun (n, _) => ({ rule := "simp", module := n, ext := n, trie := 0 } : TreeUncovered))
+    treeUncoveredJsonInto
   out := arrayJsonInto (out ++ ",\"used\":") (um.zip #[uc, uc.extract 0 1]) fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
-  out := (out ++ ",\"version\":" ++ toString version).push '}'
+  out := out ++ ",\"version\":" ++ toString version
+  -- the constructs of the whole reads: of the name map (no module) and of a header
+  out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") (indirect.map fun n => (n, seed % 2 == 0)) fun acc (n, h) =>
+    let acc := (acc.push '[' ++ (Json.str (if h then "header" else "resolved-all")).compress).push ','
+    let acc := (if h then nameJsonInto acc n else acc ++ "null").push ','
+    (nameJsonInto acc n).push ']').push '}'
   return out.toUTF8
 
 /-- `b` with `bytes` in place of the byte at `i`. -/
