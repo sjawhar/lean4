@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+source ../common.sh
+./clean.sh
+source ../remoteExec/usage-cutoff.sh
+
+# LINUX-2693: the cutoff records of a module that Lake takes from the build service stay with the service until a
+# decision reads them. Its pack (`doc/dev/usepack.md`) names them by the service's digests: always its `.resolved`, and
+# its `.usage` when the outputs hold the compile's part of the usage key (`usekey.part`), so that Lake makes the key
+# without it, unless the module is a module-system file, whose importers read its `.usage`. A record is fetched by its
+# digest when a decision about its own module reads it, and one that cannot be fetched makes that module compile.
+#
+# The package: T.A (no import), T.B (imports T.A, uses `a`), M (a module-system file), T.C (imports M). A seed tree
+# builds every action, so that the service's action cache holds them; the tree `cached` is then built from nothing.
+# Cases (CASES, default all):
+#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` of a plain module once the outputs hold
+#      the key part; M's `.usage`, which T.C's key reads, came with M's outputs. Each pack names the records it does not
+#      hold by the digests of its trace's service record, and holds the others.
+#   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, as when its records were in its pack; T.B's
+#      `.resolved` is fetched, since T.A's provides changed, and T.C's records are not.
+#   c  the same edit after the service lost T.B's `.resolved`, and the same edit while the service is down (fallback
+#      `local`): T.B compiles rather than being kept, and the build succeeds.
+#   d  a fresh tree that `cached`'s Lake cache restores (packs with digests, through the cache) decides as in b; a pack
+#      of format 1 is refused, with a warning, so its module compiles.
+: "${CASES=a b c d}"
+want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+make_lazy() {
+  make_pkg "$1"
+  printf '\n[[lean_lib]]\nname = "M"\n' >> "$1/lakefile.toml"
+  write_a "$1"
+  printf 'import T.A\n/-! A plain user of `a`. -/\ndef b : Nat := a + 1\n' > "$1/T/B.lean"
+  printf 'module\n/-! A module-system source. -/\npublic def m : Nat := 2\n' > "$1/M.lean"
+  printf 'import M\n/-! A plain importer of the module-system file `M`. -/\ndef c : Nat := m + 1\n' > "$1/T/C.lean"
+}
+targets=(T.B T.C)
+mods=(M T.A T.B T.C)
+
+# fetches LABEL TREE: for each record of each module, how many times the build LABEL materialized it with the module's
+# outputs (`eager`) and fetched it by its digest (`fetched`)
+fetches() {
+  "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
+}
+
+# recorded STEM EXT: the digest of the module's record EXT in its trace's service record
+recorded() {
+  "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["remote"]["outputs"][sys.argv[2]]["digest"])' \
+    "$1.trace" "$2"
+}
+
+# compiled LABEL TARGET...: the build LABEL took each TARGET from a service compile, run now (`executed`) or found in the
+# action cache (`cached`: an earlier case ran the same action)
+compiled() {
+  local label=$1 t
+  shift
+  remote_results "$label" > "$W/$label.results"
+  for t in "$@"; do match_pat "^(executed|cached) ${t//./\\.}\$" "$W/$label.results"; done
+}
+
+export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+make_lazy "$W/seed"
+LAKE_CACHE_DIR="$W/seed-cache" remote_build seed "$W/seed" "${targets[@]}"
+test_cmd_eq $'executed M\nexecuted T.A\nexecuted T.B\nexecuted T.C' remote_results seed
+make_lazy "$W/cached"
+LAKE_CACHE_DIR="$W/cached-cache" remote_build cached "$W/cached" "${targets[@]}"
+test_cmd_eq $'cached M\ncached T.A\ncached T.B\ncached T.C' remote_results cached
+cp -r "$W/cached-cache" "$W/restored-cache"
+# whether the outputs hold the compile's part of the key, so that a plain module's `.usage` stays with the service
+part=$("$PYTHON" "$RECORD_CHECK" key-part "$W/cached.requests")
+if [ "$part" = yes ]; then plain='eager=0 fetched=0'; else plain='eager=1 fetched=0'; fi
+
+if want a; then
+  test_cmd_eq "M usage eager=1 fetched=0
+M resolved eager=0 fetched=0
+T.A usage $plain
+T.A resolved eager=0 fetched=0
+T.B usage $plain
+T.B resolved eager=0 fetched=0
+T.C usage $plain
+T.C resolved eager=0 fetched=0" fetches cached "$W/cached"
+  for mod in "${mods[@]}"; do
+    if [ "$mod" = M ]; then stem="$W/cached/.lake/build/lib/lean/M"; else stem="$W/cached/$OUT/${mod#T.}"; fi
+    usepack_alone "$stem"
+    test_cmd usepack_has "$stem.usepack" k
+    for ext in usage resolved; do
+      digest=$(recorded "$stem" "$ext")
+      case $ext in usage) tag=u ;; *) tag=v ;; esac
+      if [ "$ext" = resolved ] || { [ "$mod" != M ] && [ "$plain" = 'eager=0 fetched=0' ]; }; then
+        test_cmd_eq "$digest" usepack_ref "$stem.usepack" "$tag"
+      else
+        test_cmd_fails usepack_ref "$stem.usepack" "$tag"
+        FAKE_CAS= usepack_part "$stem.usepack" "$tag" > "$W/part.tmp"
+        test_exp "$digest" = "$(sha256sum < "$W/part.tmp" | cut -c1-64)/$(( $(wc -c < "$W/part.tmp") ))"
+      fi
+    done
+  done
+fi
+
+if want b; then
+  unused_edit "$W/cached"
+  LAKE_CACHE_DIR="$W/cached-cache" remote_build cached-edit "$W/cached" -v "${targets[@]}"
+  test_cmd_eq 'executed T.A' remote_results cached-edit executed
+  test_cmd_eq 'kept T.B' remote_results cached-edit kept
+  fetches cached-edit "$W/cached" > "$W/cached-edit.fetches"
+  cat "$W/cached-edit.fetches"
+  match_pat '^T\.B resolved eager=0 fetched=[1-9][0-9]*$' "$W/cached-edit.fetches"
+  # T.B's decision reads its `.usage`, fetched when it stayed with the service
+  if [ "$part" = yes ]; then
+    match_pat '^T\.B usage eager=0 fetched=[1-9][0-9]*$' "$W/cached-edit.fetches"
+  else
+    match_pat '^T\.B usage eager=0 fetched=0$' "$W/cached-edit.fetches"
+  fi
+  match_pat '^T\.C usage eager=0 fetched=0$' "$W/cached-edit.fetches"
+  match_pat '^T\.C resolved eager=0 fetched=0$' "$W/cached-edit.fetches"
+fi
+
+if want c; then
+  # The service lost T.B's `.resolved`
+  (
+    export FAKE_CAS="$W/lost-cas" LAKE_CACHE_DIR="$W/lost-cache"
+    cp -r "$W/cas" "$FAKE_CAS"
+    make_lazy "$W/lost"
+    remote_build lost-cached "$W/lost" "${targets[@]}"
+    digest=$(recorded "$W/lost/$OUT/B" resolved)
+    test_cmd rm -- "$FAKE_CAS/${digest%%/*}"
+    unused_edit "$W/lost"
+    remote_build lost "$W/lost" -v "${targets[@]}"
+    compiled lost T.A T.B
+    assert_no_keep lost
+    match_text 'B.resolved: not fetched from the build service' "$W/lost.out"
+  )
+  # The service is down, and the fallback builds here
+  (
+    export FAKE_CAS="$W/down-cas" LAKE_CACHE_DIR="$W/down-cache" LAKE_REMOTE_EXEC_FALLBACK=local FAKE_DOWN_FILE="$W/down"
+    cp -r "$W/cas" "$FAKE_CAS"
+    make_lazy "$W/down-tree"
+    remote_build down-cached "$W/down-tree" "${targets[@]}"
+    unused_edit "$W/down-tree"
+    touch "$W/down"
+    remote_build down "$W/down-tree" -v "${targets[@]}"
+    test_cmd_eq $'local T.A\nlocal T.B' remote_results down local
+    assert_no_keep down
+    match_text 'B.resolved: not fetched from the build service' "$W/down.out"
+  )
+fi
+
+if want d; then
+  # Restored from the Lake cache of `cached`, as the all-cached build left it
+  make_lazy "$W/restored"
+  LAKE_CACHE_DIR="$W/restored-cache" remote_build restored "$W/restored" "${targets[@]}"
+  test_cmd_eq $'local-cache M\nlocal-cache T.A\nlocal-cache T.B\nlocal-cache T.C' remote_results restored
+  test_cmd_eq "$(recorded "$W/restored/$OUT/B" resolved)" usepack_ref "$W/restored/$OUT/B.usepack" v
+  unused_edit "$W/restored"
+  LAKE_CACHE_DIR="$W/restored-cache" remote_build restored-edit "$W/restored" -v "${targets[@]}"
+  compiled restored-edit T.A
+  test_cmd_eq 'kept T.B' remote_results restored-edit kept
+  fetches restored-edit "$W/restored" > "$W/restored-edit.fetches"
+  cat "$W/restored-edit.fetches"
+  match_pat '^T\.B resolved eager=0 fetched=[1-9][0-9]*$' "$W/restored-edit.fetches"
+  # A pack of format 1 (the usage index is off, so that it cannot restore T.B's earlier compile instead)
+  (
+    export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/old-cache"
+    make_lazy "$W/old"
+    remote_build old-cached "$W/old" "${targets[@]}"
+    pack="$W/old/$OUT/B.usepack"
+    sed '1s/^lake-usepack 2 /lake-usepack 1 /' "$pack" > "$pack.tmp"
+    test_cmd mv -f "$pack.tmp" "$pack"
+    test_cmd_out 'lake-usepack 1 ' head -n 1 "$pack"
+    unused_edit "$W/old"
+    remote_build old "$W/old" -v "${targets[@]}"
+    compiled old T.A T.B
+    assert_no_keep old
+    match_text 'B.usepack: not a usage-cutoff pack this Lake can read' "$W/old.out"
+  )
+fi
+rm -f produced.out

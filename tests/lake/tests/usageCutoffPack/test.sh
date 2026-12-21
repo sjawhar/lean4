@@ -122,10 +122,12 @@ packart() {
 # that length before the file's size would allocate it and fail the build: Lake reads such a pack as invalid without
 # reading past its header), then a pack one byte larger than the 256 MiB that Lake reads of a record file, with its
 # `.usekey` intact and a header whose lengths add up to its size (Lake reads a pack of that size as invalid, whichever
-# record is asked for, rather than failing the build or reading it). Each time, after the proof edit, `P.C` compiles
-# rather than being skipped, the build warns that it cannot read `P.C`'s pack, and the build succeeds. (The artifact
-# cache is off: its usage index would restore the earlier compile of `P.C`, whose cache entries are intact.)
-for damage in flip cut huge big; do
+# record is asked for, rather than failing the build or reading it), then a pack of format 1, the format before a pack
+# could name a part by the build service's digest, with the same parts, and then a pack whose `.usekey` is named by a
+# digest (a key is always held). Each time, after the proof edit, `P.C` compiles rather than being skipped, the build
+# warns that it cannot read `P.C`'s pack, and the build succeeds. (The artifact cache is off: its usage index would
+# restore the earlier compile of `P.C`, whose cache entries are intact.)
+for damage in flip cut huge big v1 kref; do
   t=bad-$damage
   mkpkg $t
   test_run -d $t build P.C
@@ -157,6 +159,14 @@ for damage in flip cut huge big; do
       dd if=/dev/null of=bad.tmp bs=1 seek=$bigsize status=none
       test_exp "$(wc -c < bad.tmp)" = "$bigsize"
       ;;
+    v1) sed '1s/^lake-usepack 2 /lake-usepack 1 /' "$p" > bad.tmp
+      test_cmd_out 'lake-usepack 1 k=' head -n 1 bad.tmp;;
+    kref)
+      # the `.usekey` part dropped from the bytes, and named by the digest of its blob instead
+      kd=$(usepack_part "$p" k | sha256sum | cut -c1-64)
+      { printf '%s\n' "$(printf '%s\n' "$header" | sed "s/ k=[0-9]*:[0-9a-f]*/ k=$k@$kd/")"
+        tail -c +$(( ${#header} + 1 + k + 1 )) "$p"; } > bad.tmp
+      test_cmd_out " k=$k@$kd" head -n 1 bad.tmp;;
   esac
   test_cmd mv -f bad.tmp "$p"
   test_cmd_fails cmp -s good.tmp "$p"
@@ -190,11 +200,11 @@ max=$((256 * 1024 * 1024))
 # mkbig FILE SIZE -- such a pack of SIZE bytes
 mkbig() {
   local f=$1 size=$2 hl u ud
-  hl=$(( $(printf 'lake-usepack 1 k=%s:%s u=123456789:%s v=-' "$k" "$kd" "$kd" | wc -c) + 1 ))
+  hl=$(( $(printf 'lake-usepack 2 k=%s:%s u=123456789:%s v=-' "$k" "$kd" "$kd" | wc -c) + 1 ))
   u=$((size - hl - k))
   test_exp ${#u} = 9
   ud=$(head -c "$u" /dev/zero | sha256sum | cut -c1-32)
-  { printf 'lake-usepack 1 k=%s:%s u=%s:%s v=-\n' "$k" "$kd" "$u" "$ud"; cat reader/key; } > "$f"
+  { printf 'lake-usepack 2 k=%s:%s u=%s:%s v=-\n' "$k" "$kd" "$u" "$ud"; cat reader/key; } > "$f"
   dd if=/dev/null of="$f" bs=1 seek="$size" status=none
   test_exp "$(( $(wc -c < "$f") ))" = "$size"
 }
