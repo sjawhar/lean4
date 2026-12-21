@@ -327,6 +327,14 @@ def choose_path_dir():
         return f"{PATH_DIR}, declared in LAKE_LEAN_ENV=PATH (/usr/local/bin is not writable)"
 
 
+def show(out):
+    """Prints a build's lines that decide a row (its values, warnings, errors and which modules it built); the whole
+    output is in the build's log, whose tail the driver prints for a row that fails (ctest keeps only so much)."""
+    for line in out.splitlines():
+        if re.search(r'LAYER1-VALUE|warning:|error:|Built T\.|Replayed T\.|its key|usage cutoff: decision', line):
+            print(line[:400], flush=True)
+
+
 def run(p, label, cutoff, extra=None):
     env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"} | (extra or {})
     cmd = LAKE + ["build", "-v", "T.N"]
@@ -334,7 +342,7 @@ def run(p, label, cutoff, extra=None):
     print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
     r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (ROOT / (label + ".log")).write_text(r.stdout)
-    print(r.stdout, end="", flush=True)
+    show(r.stdout)
     print("EXIT:", label, r.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', r.stdout)
     built = re.search(r'\bBuilt T\.N(?:\s|$)', r.stdout) is not None
@@ -362,7 +370,7 @@ def run_changing(p, label):
     (GATES / "go").touch()
     out, _ = proc.communicate(timeout=300)
     (ROOT / (label + ".log")).write_text(out)
-    print(out, end="", flush=True)
+    show(out)
     print("EXIT:", label, proc.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
     # The build says why the compile has no key: the file it read is not the one its key holds
@@ -583,7 +591,7 @@ def run_held(p, label, cutoff, holds, extra=None):
         g.touch()
     out, _ = proc.communicate(timeout=300)
     (ROOT / (label + ".log")).write_text(out)
-    print(out, end="", flush=True)
+    show(out)
     print("EXIT:", label, proc.returncode, "held at every probe:", held_all, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
     return dict(exit=proc.returncode if held_all else 1, value=vals[-1] if vals else None,
@@ -709,6 +717,12 @@ for n in names:
         case(c, w)
 shutil.rmtree(GATES, ignore_errors=True)
 (ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
-print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
 ok = lambda r: r.get("ok", r["status"] in ("NO GAP", "SKIPPED"))
+# The logs of each failing row's builds, last lines first-built first
+for r in RESULTS:
+    if not ok(r):
+        for log in sorted(ROOT.glob(f"{r['name']}*.log")):
+            print(f"=== {log.name} (last 60 lines)", flush=True)
+            print("\n".join(log.read_text().splitlines()[-60:]), flush=True)
+print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
 raise SystemExit(0 if RESULTS and all(ok(r) for r in RESULTS) else 1)
