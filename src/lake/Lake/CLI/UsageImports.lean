@@ -206,7 +206,8 @@ def ChunkRow.verdictKeeps (row : ChunkRow) (usageDigest resolvedDigest : String)
     | .ok text => pure text
     | .error e => throw s!"no verdict spec at {spec}: {e}"
   let .ok j := Json.parse text | throw s!"its verdict spec {spec} is not JSON"
-  let module? := ((j.getObjValD "module").getStr?.toOption.bind (nameComponents ·.toList)).map
+  let chars (s : String) : List Char := (s.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
+  let module? := ((j.getObjValD "module").getStr?.toOption.bind (nameComponents <| chars ·)).map
     (·.foldl Name.mkStr .anonymous)
   unless module? == some row.name do
     throw s!"its keep verdict is for another module ({(j.getObjValD "module").compress}): a verdict for other inputs"
