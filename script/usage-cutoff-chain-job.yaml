@@ -1,0 +1,98 @@
+# The builds-linux Job of script/usage-cutoff-chain.py (LINUX-4034): one run's phases, or one arm, in one pod.
+# `script/usage-cutoff-chain.py render-job` fills each placeholder and stages the harness under gs://theorem-build-io/in/;
+# create the result on the MultiKueue manager after a server dry run (agent-infra legion/references/heavy-work.md).
+# Kinds: lean-usage-chain (the fixture project, minutes) and lean-usage-chain-run (a gate run of machcsl-riscv: size of
+# LINUX-2693's Job of the same work, linux2693-raw-main-cutoff-5sx8m, 210Gi and 22-32 CPUs, 43,200 s). Each kind keeps
+# the probe mark until it has three runs. Every Job of one run takes the same shape and class, so that the class picks
+# the same machine type; the harness records each Job's machine type and CPU model, and a run whose Jobs differ reads
+# UNKNOWN. Results go to gs://theorem-build-io/out/linux/LINUX-4034/chain/<role>/<run>/, one prefix per role.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: "linux-l4034-chain-@NAME@-"
+  namespace: builds-linux
+  labels:
+    owner: sjawhar
+    project: linux
+    theorem.dev/omp-session: "@SESSION@"
+  annotations:
+    theorem.dev/omp-session-title: "@SESSION_TITLE@"
+spec:
+  # A reclaimed node starts the pod again; the phases already stored are skipped.
+  backoffLimit: 3
+  podReplacementPolicy: Failed
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: @JOB_DEADLINE@
+  podFailurePolicy:
+    rules:
+    - action: Count
+      onPodConditions: [{type: DisruptionTarget, status: "True"}]
+    - action: FailJob
+      onExitCodes: {containerName: chain, operator: NotIn, values: [0]}
+  template:
+    metadata:
+      labels:
+        theorem.dev/kind: "@KIND@"
+        owner: sjawhar
+        project: linux
+        theorem.dev/omp-session: "@SESSION@"
+      annotations:
+        theorem.dev/omp-session-title: "@SESSION_TITLE@"
+        # The inputs and results are in gs://theorem-build-io, the bucket of cluster dispatch.
+        theorem.dev/cluster: dispatch
+        size.theorem.dev/source: probe
+        size.theorem.dev/chain: '@SIZE_NOTE@'
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      activeDeadlineSeconds: @DEADLINE@
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        cloud.google.com/compute-class: "@CLASS@"
+      securityContext:
+        fsGroup: 1000
+      containers:
+      - name: chain
+        # theorem-labs/lean-build-perf pool/image/IMAGE: git, zstd, curl, python3 and the Lean build's libraries.
+        image: us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:ab24a13545f97575c5ce609c171b3d8d15cd213be4ba2013bef68b95573e032b
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+        env:
+        - {name: HOME, value: /scratch/home}
+        - {name: TMPDIR, value: /scratch/tmp}
+        - name: CHAIN_NODE
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        - {name: LEAN_STACK_SIZE_KB, value: "1048576"}
+        - {name: CHAIN_SCRIPT_OBJ, value: "@SCRIPT_OBJ@"}
+        - {name: CHAIN_SCRIPT_SHA256, value: "@SCRIPT_SHA256@"}
+        - {name: CHAIN_ARGS, value: '@ARGS_JSON@'}
+        command: [bash, -c]
+        args:
+        - |
+          set -euo pipefail
+          want=131072
+          ulimit -S -s "$want" 2> /dev/null || { ulimit -H -s "$want" 2> /dev/null || true; ulimit -S -s "$want"; }
+          mkdir -p "$HOME" "$TMPDIR"
+          t=$(curl -fsS -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+          printf 'Authorization: Bearer %s\n' "$t" |
+            curl -fsS --retry 5 -H @- -o /scratch/usage-cutoff-chain.py "https://storage.googleapis.com/theorem-build-io/$CHAIN_SCRIPT_OBJ"
+          unset t
+          echo "$CHAIN_SCRIPT_SHA256  /scratch/usage-cutoff-chain.py" | sha256sum --check --strict
+          exec python3 -c 'import json, os, sys; os.execv(sys.executable, [sys.executable, "/scratch/usage-cutoff-chain.py"] + json.loads(os.environ["CHAIN_ARGS"]))'
+        resources:
+          requests: {cpu: "@CPU@", memory: "@MEMORY@", ephemeral-storage: 4Gi}
+          limits: {cpu: "@CPU@", memory: "@MEMORY@", ephemeral-storage: 4Gi}
+        volumeMounts:
+        - {name: scratch, mountPath: /scratch}
+      volumes:
+      - name: scratch
+        ephemeral:
+          volumeClaimTemplate:
+            spec:
+              accessModes: [ReadWriteOnce]
+              storageClassName: build-scratch
+              resources:
+                requests:
+                  storage: "@SCRATCH@"

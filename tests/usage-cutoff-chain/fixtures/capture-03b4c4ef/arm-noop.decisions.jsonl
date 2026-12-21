@@ -1,0 +1,5 @@
+{"candidate":null,"kind":"terminal","module":["Seed"],"result":"traceReuse","uncovered":{},"version":3}
+{"candidate":null,"kind":"terminal","module":["SeedMod"],"result":"traceReuse","uncovered":{},"version":3}
+{"candidate":null,"kind":"terminal","module":["Reader"],"result":"traceReuse","uncovered":{},"version":3}
+{"candidate":null,"kind":"terminal","module":["ReaderMod"],"result":"traceReuse","uncovered":{},"version":3}
+{"candidate":null,"kind":"terminal","module":["Other"],"result":"traceReuse","uncovered":{},"version":3}

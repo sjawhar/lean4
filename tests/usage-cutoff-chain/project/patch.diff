@@ -1,0 +1,5 @@
+--- a/NOTES.md
++++ b/NOTES.md
+@@ -1 +1,2 @@
+ The fixture project of script/usage-cutoff-chain.py.
++A line from the fixture's --patch.

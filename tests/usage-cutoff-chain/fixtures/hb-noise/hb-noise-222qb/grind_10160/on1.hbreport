@@ -1,0 +1,16 @@
+# heartbeat-report v1 module=elab.grind_10160 thrown=0 kernel_thrown=0
+1:0	PreInt	29063	200000000	0
+5:0	PreInt.instSetoid	213269	200000000	0
+14:0	MyInt	1615	200000000	0
+16:0	MyInt.formalDiff	9834	200000000	0
+18:0	MyInt.eq	32675	200000000	0
+21:0	MyInt.instOfNat	10624	200000000	0
+24:0	MyInt.instNatCast	12003	200000000	0
+27:0	MyInt.natCast_eq	3148	20000000	0
+29:0	MyInt.natCast_inj	25883	200000000	0
+33:0	Lean.Parser.Command.declaration	286346	200000000	0
+36:0	MyInt.eq_0_of_cast_eq_0	104596	200000000	0
+41:0	MyInt.pos_iff_gt_0	105908	200000000	0
+45:0	Lean.Parser.Command.declaration	67371	200000000	0
+47:0	Lean.Parser.Command.eoi	0	0	0
+-	<outside>	101423	200000000	0
