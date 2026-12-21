@@ -343,6 +343,119 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+/-! Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of simp sets, simprocs, grind
+theorems and instances (`ModuleUsage.TreeQueries`). -/
+
+/-- The tag of the indexed extension named `ext` in its state (`SimpTheorems.usageTree`, `Simprocs.usageTree`): the
+name's hash, never `0`, which marks a tree of no indexed extension. -/
+@[inline] def usageTreeTag (ext : Name) : UInt64 :=
+  if ext.hash == 0 then 1 else ext.hash
+
+/-- The id of trie `trie` of the indexed extension whose tag is `tag` (`usageTreeTag`), as a query records the
+tree it ran on: `0` when `tag` is `0`, the tag of a tree that holds no indexed extension's entries (a `simp only` set, a
+local index). A simp set's or simproc set's `pre` trie is `0`, its `post` trie `1`; the instance table is trie `0`. -/
+@[inline] def usageTreeId (tag trie : UInt64) : UInt64 :=
+  if tag == 0 then 0 else
+    let h := mixHash tag (trie + 1)
+    if h == 0 then 1 else h
+
+@[never_extract, extern "lean_usage_tree_root"]
+def noteTreeRootNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (tree : UInt64) (flags : UInt8)
+    (x : α) : α := x
+
+/-- Records that a discrimination-tree retrieval on the tree `tree` (`usageTreeId`) starts at the query term `e`, whose
+root key has code `code` (`Lean.Meta.DiscrTree.Key.usageCode`) and children `args`. Every retrieval calls it, those on
+no indexed extension's tree with `tree = 0`, so that the keys it computes (`noteTreeKey`) never reach another query's
+record. `flags`: bit 1 for a unification retrieval (`getUnify`), else strict (`getMatch`). The recorder keeps a
+reference to each node of a recorded query until the query ends (`noteTreeEnd`), so a node is known by its address.
+Not inlined: the retrieval sees one call that returns `x`, with no branch, so its code reuses the same cells and
+allocates what it allocated without the recorder. -/
+@[noinline, never_extract]
+def noteTreeRoot {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (tree : UInt64) (flags : UInt8)
+    (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeRootNative e code args tree flags x
+
+@[never_extract, extern "lean_usage_tree_key"]
+def noteTreeKeyNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (flags : UInt8) (x : α) :
+    α := x
+
+/-- Records that the retrieval begun last on this thread (`noteTreeRoot`) computed the key with code `code` and the
+children `args` for its node `e`; `flags` as for `noteTreeRoot`. Not inlined, as `noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeKey {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (flags : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeKeyNative e code args flags x
+
+@[never_extract, extern "lean_usage_tree_end"]
+def noteTreeEndNative {α : Type u} (e : @& Expr) (x : α) : α := x
+
+/-- Ends the query whose root is `e` and records its key tree with its tree. A query an exception ends is recorded
+later, of the keys it computed (`src/library/usage_digest.cpp`). Not inlined, as `noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeEnd {α : Type u} (e : @& Expr) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeEndNative e x
+
+@[never_extract, extern "lean_usage_tree_bucket"]
+def noteTreeBucketNative {α : Type u} (tree : UInt64) (code : UInt64) (x : α) : α := x
+
+/-- Records a read of the whole root bucket with key code `code` of the tree `tree` (`getMatchLiberal`,
+`getMatchWithExtra`'s root look-ups); nothing for `tree = 0`. Not inlined, as `noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeBucket {α : Type u} (tree : UInt64) (code : UInt64) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeBucketNative tree code x
+
+@[never_extract, extern "lean_usage_tree_returned"]
+def noteTreeReturnedNative {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α := x
+
+/-- Records that a retrieval on the tree `tree` (`usageTreeId`) returned an entry named `n` (its origin's or its
+declaration's name); nothing for `tree = 0`. The usage writer's self-check: an imported entry so named that no recorded
+query of the tree selects makes the record of its extension whole. Not inlined, as `noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeReturned {α : Type u} (tree : UInt64) (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeReturnedNative tree n.hash x
+
+@[never_extract, extern "lean_usage_note_tree_keyed"]
+def noteTreeKeyedNative {α : Type u} (ext : @& Name) (x : α) : α := x
+
+/-- Records that the state of indexed extension `ext` was read by key: the reader's queries, names and symbols stand
+for it, unless the module also read the state whole. Only toolchain code that never lists a tree or hands the state on
+to other code reads by key (`SimpExtension.getTheoremsByKey` and its siblings), so the queries are all it observes.
+This and the recorders below are called, not inlined, as `noteTreeKey`: the caller's code keeps its cell reuse. -/
+@[noinline, never_extract]
+def noteTreeKeyed {α : Type u} (ext : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeKeyedNative ext x
+
+@[never_extract, extern "lean_usage_note_tree_name"]
+def noteTreeNameNative {α : Type u} (h : UInt64) (x : α) : α := x
+
+/-- Records that a reader asked an index about the name `n` (whether it is a lemma, unfolded, erased, ...). -/
+@[noinline, never_extract]
+def noteTreeName {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeNameNative n.hash x
+
+@[never_extract, extern "lean_usage_note_tree_symbol"]
+def noteTreeSymbolNative {α : Type u} (h : UInt64) (x : α) : α := x
+
+/-- Records that grind found the symbol `n`, whose theorems it may then activate. -/
+@[noinline, never_extract]
+def noteTreeSymbol {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeSymbolNative n.hash x
+
+@[never_extract, extern "lean_usage_note_tree_simproc"]
+def noteTreeSimprocNative {α : Type u} (decl : @& Name) (x : α) : α := x
+
+/-- Records that the simproc `decl` ran. It runs in the simp context and may read the simp set whole; the usage writer
+makes every read by key of the module a whole-state read when such a simproc is not builtin (part of the toolchain,
+`ModuleUsage.registerToolchainSimproc`). -/
+@[noinline, never_extract]
+def noteTreeSimproc {α : Type u} (decl : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeSimprocNative decl x
+
+/-- Records a run of the simproc `decl` (`noteTreeSimproc`) and a read of its declaration (`noteFound`): its code decides
+the step even when it declines. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
+@[noinline, never_extract]
+def noteSimprocTried {α : Type u} (decl : @& Name) (x : α) : α :=
+  noteTreeSimproc decl (noteFound decl x)
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -375,6 +488,32 @@ private def usageReadInstancesNative : BaseIO (Array Name) := pure #[]
 private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadHeadersNative
+@[extern "lean_usage_tree_queries"]
+private def usageTreeQueriesNative : BaseIO (Array (Array UInt64)) := pure #[]
+/-- The distinct queries recorded so far, in no particular order: each `[tree, kind, words...]`, with `tree` its tree
+(`usageTreeId`) and `kind` `0` for a strict query, `1` for a unification query, each with its key codes in preorder,
+`2` for a read of the root bucket of the one code that follows, and `3` for a returned entry, the hash of its name
+(`noteTreeReturned`). -/
+@[inline] def usageTreeQueries : BaseIO (Array (Array UInt64)) :=
+  if Internal.isStage0 () then pure #[] else usageTreeQueriesNative
+@[extern "lean_usage_tree_complete"]
+private def usageTreeCompleteNative : BaseIO Bool := pure false
+/-- Whether the recorder kept every distinct query (it keeps at most 100,000; past that, every read by key is written
+as a whole-state read). -/
+@[inline] def usageTreeComplete : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else usageTreeCompleteNative
+@[extern "lean_usage_tree_keyed"]
+private def usageTreeKeyedNative (_simprocs : UInt8) : BaseIO (Array Name) := pure #[]
+/-- The indexed extensions read by key (`noteTreeKeyed`), or with `simprocs := 1`, the simprocs that ran
+(`noteTreeSimproc`). -/
+@[inline] def usageTreeKeyed (simprocs : UInt8) : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageTreeKeyedNative simprocs
+@[extern "lean_usage_tree_names"]
+private def usageTreeNamesNative (_symbols : UInt8) : BaseIO (Array UInt64) := pure #[]
+/-- The hashes of the names a reader asked an index about (`noteTreeName`), or with `symbols := 1`, of the grind
+symbols it found (`noteTreeSymbol`). -/
+@[inline] def usageTreeNames (symbols : UInt8) : BaseIO (Array UInt64) :=
+  if Internal.isStage0 () then pure #[] else usageTreeNamesNative symbols
 
 /-- See `recordCompilerCode`. -/
 private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
@@ -398,8 +537,56 @@ def compilerCodeSeen : BaseIO Bool :=
 /-- Whether a plugin's initializers are running (`withPluginLoading`). -/
 private builtin_initialize pluginLoadingRef : IO.Ref Bool ← IO.mkRef false
 
-/-- Runs `act`, a plugin's initializers (`Lean.loadPlugin`), marked as such for `pluginLoading`. -/
+/-- Whether the toolchain's own registrations are over (`sealToolchainCode`). -/
+private builtin_initialize toolchainSealedRef : IO.Ref Bool ← IO.mkRef false
+/-- Snapshots to take when the toolchain's registrations are sealed (`registerSealedState`). -/
+private builtin_initialize sealHooksRef : IO.Ref (Array (BaseIO (BaseIO Bool))) ← IO.mkRef #[]
+/-- The checks the snapshots returned: each tells whether its state changed after the seal. -/
+private builtin_initialize sealChecksRef : IO.Ref (Array (BaseIO Bool)) ← IO.mkRef #[]
+
+/-- Seals the toolchain's own registrations (LINUX-2693 Key 2): everything registered from now on comes from a plugin
+or an imported module, not from the toolchain. Called before a plugin's initializers run (`withPluginLoading`) and when
+usage recording starts, before the compile's imports run theirs (`ModuleUsage.prepareReadRecording`). Takes each
+registered snapshot (`registerSealedState`) the first time. -/
+def sealToolchainCode : BaseIO Unit := do
+  if (← toolchainSealedRef.get) then return
+  toolchainSealedRef.set true
+  sealChecksRef.set (← (← sealHooksRef.get).mapM id)
+
+/-- Whether the toolchain's own registrations are sealed (`sealToolchainCode`). -/
+def toolchainSealed : BaseIO Bool :=
+  toolchainSealedRef.get
+
+/-- Registers `snapshot`, which `sealToolchainCode` runs: it reads a state only the toolchain should set up (a table of
+builtin callbacks) and returns a check that tells whether that state changed since. For toolchain initializers, before
+the seal. -/
+def registerSealedState (snapshot : BaseIO (BaseIO Bool)) : IO Unit := do
+  unless (← toolchainSealedRef.get) do sealHooksRef.modify (·.push snapshot)
+
+/-- Whether a state registered with `registerSealedState` changed after the seal. -/
+def sealedStateChanged : BaseIO Bool := do
+  (← sealChecksRef.get).anyM id
+
+private unsafe def refSnapshotUnsafe {α : Type} (r : IO.Ref α) : BaseIO (BaseIO Bool) := do
+  -- The snapshot keeps `a` alive, so no later write can update it in place: a write leaves another object in `r`.
+  let a ← r.get
+  return return ptrAddrUnsafe a != ptrAddrUnsafe (← r.get)
+
+/-- A snapshot of `r` for `registerSealedState`: its check tells whether `r` holds another object than when the snapshot
+was taken. Outside compiled code it always reports a change. -/
+@[implemented_by refSnapshotUnsafe]
+private def refSnapshot {α : Type} (_r : IO.Ref α) : BaseIO (BaseIO Bool) :=
+  pure (pure true)
+
+/-- Registers the table `r`, which only the toolchain's initializers should write, with `registerSealedState`: a write
+after the seal (a plugin or an imported module replacing a builtin callback) shows in `sealedStateChanged`. -/
+def registerSealedRef {α : Type} (r : IO.Ref α) : IO Unit :=
+  registerSealedState (refSnapshot r)
+
+/-- Runs `act`, a plugin's initializers (`Lean.loadPlugin`), marked as such for `pluginLoading`. The toolchain's
+registrations are sealed first (`sealToolchainCode`): what a plugin registers is not the toolchain's. -/
 def withPluginLoading (act : IO α) : IO α := do
+  sealToolchainCode
   pluginLoadingRef.set true
   try act finally pluginLoadingRef.set false
 
