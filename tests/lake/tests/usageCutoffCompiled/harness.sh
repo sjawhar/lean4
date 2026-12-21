@@ -125,7 +125,10 @@ run_case() {
   fi
   (cd "$cut" && "${c}_s1" && modulize)
   rc=0
-  (cd "$cut" && env "${env[@]}" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
+  # the state-1 build's decision records (LAKE_USAGE_DECISIONS), which checks read with `rd_site` (reads.sh)
+  local dec=$PWD/cut/$n.1.decisions.jsonl
+  rm -f "$dec"
+  (cd "$cut" && env "${env[@]}" "LAKE_USAGE_DECISIONS=$dec" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
   local cutrc=$rc rcs=0
   if [ "$mode" = cache ]; then

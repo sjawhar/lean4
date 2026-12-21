@@ -34,6 +34,24 @@ rd_kept() {
     grep -qE "$status T\\.B( |$)" "$(rd_log 1)" &&
     ! grep -qE '(Building|Built) T\.B( |$)' "$(rd_log 1)"
 }
+# rd_site FIELD [MODULE]: the value of FIELD (`rule`, `cause`, `extension`...) of the refusal site of MODULE's (default
+# T.B) last `compile` attempt in the state-1 build's decision records (LAKE_USAGE_DECISIONS, run_case), names written
+# with `.`; empty if it has none. The decision records, not the trace's reason text, carry the structured fields.
+rd_site() {
+  python3 - "../${PWD##*/}.1.decisions.jsonl" "$1" "${2:-T.B}" <<'EOF'
+import json, sys
+path, field, mod = sys.argv[1:4]
+val = ''
+for line in open(path):
+    r = json.loads(line)
+    name = '.'.join(str(c) for c in r.get('module') or [])
+    if r.get('kind') != 'attempt' or name != mod or r.get('decision') != 'compile' or not r.get('site'):
+        continue
+    v = r['site'].get(field)
+    val = '.'.join(str(c) for c in v) if isinstance(v, list) else ('' if v is None else str(v))
+print(val)
+EOF
+}
 
 # A computed Name must not turn into an elaborator-resolved (two-backtick) reference to f.
 rd_doc_a() {

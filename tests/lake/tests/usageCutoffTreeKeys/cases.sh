@@ -11,9 +11,11 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_grind_hit tk_grind_other tk_off_grind tk_grind_struct tk_grind_cases tk_grind_erase tk_grind_listed
   tk_inst_hit tk_inst_star tk_inst_prio tk_inst_cache tk_inst_other tk_off_inst tk_inst_fvar tk_inst_default
   tk_inst_outparam"
-# one generated case per public route (`../usageKeys.routes`; the cases are in treekeys.sh)
-while read -r tk_name _; do
+# one generated case per public route that reads an index (`../usageKeys.routes` rows `whole` and `named`; the cases
+# are in treekeys.sh)
+while read -r tk_name tk_kind _; do
   [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
+  [ "$tk_kind" = whole ] || [ "$tk_kind" = named ] || continue
   SLICED_CASES+=" tk_route_${tk_name//./_}"
 done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
 export LAKE_USAGE_CUTOFF_TRACE=1

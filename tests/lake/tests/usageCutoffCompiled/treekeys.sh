@@ -94,8 +94,9 @@ tk_off_simp_s1() { tk_root_simponly_s1; }
 tk_off_simp_env() { echo LAKE_USAGE_KEYS_OFF=simp; }
 tk_off_simp_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 1 || return 1
-  # the reason names the switch, except on a toolchain without the key, which reads the set whole anyway
-  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: key-off)' "$(rd_log 1)"
+  # the site names the switch as its cause (decision records), except on a toolchain without the key, which reads
+  # the set whole anyway
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
 
 # A new simp lemma that B's query `myF (myG 3)` returns, of higher priority, rewrites to `myQ 3`: B compiles again and
@@ -297,7 +298,7 @@ tk_off_grind_s1() { tk_grind_other_s1; }
 tk_off_grind_env() { echo LAKE_USAGE_KEYS_OFF=grind; }
 tk_off_grind_c_check() {
   tk_reason; rd_built && rd_message 2 || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: key-off)' "$(rd_log 1)"
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
 tk_grind_struct_s0() { rd_package; tk_grind_a; tk_z ''; tk_b grind 'gP 3 = 3'; }
 tk_grind_struct_s1() { tk_z $'structure NewS where\n  a : Nat\n  b : Nat'; }
@@ -324,35 +325,46 @@ EOF
 tk_grind_listed_s1() { tk_grind_other_s1; }
 tk_grind_listed_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 'listed true' || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: public-getter)' "$(rd_log 1)"
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = public-getter ]
 }
 
-# One generated case per public route to a keyed index's state (`tests/lake/tests/usageKeys.routes`, LINUX-4034): B
-# reaches the state through the route and nothing else, by the row's call (the rest of its line, a `MetaM` term; the
-# route's name when the row gives none); Z adds a simp lemma and a grind theorem under constants no query of B's could
-# reach. A `whole` route reads the index whole, so B compiles again; an `empty` route reads no index, so B is kept. Either
-# way B's outputs equal a fresh compile's (`run_case`). Each case is `tk_route_<route, dots as _>`.
+# One generated case per public route to a keyed index's state that reads it (`tests/lake/tests/usageKeys.routes`,
+# rows `whole` and `named`, LINUX-4034): B reaches the state through the route and nothing else, by the row's CALL (a
+# `MetaM` term; the route's name when the row gives none); Z, which imports `Lean` in both states, adds in state 1 the
+# row's CHANGE (Lean text, `\n` for a line break; by default a simp lemma, a grind theorem and an instance), entries of
+# the index the route reads under constants no query of B's could reach. The route reads the index whole, so B compiles
+# again, and its decision record names the cause public-getter; B's outputs equal a fresh compile's (`run_case`). Each
+# case is `tk_route_<route, dots as _>`. A row is `NAME KIND [| CALL [| CHANGE]]`.
 tk_routes_file="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/usageKeys.routes"
+tk_route_default=$'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl\nstructure ZR where\n  x : Nat\ninstance : Inhabited ZR := ⟨⟨0⟩⟩'
+tk_route_z() { printf 'import Lean\nimport T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
 tk_route_files() { # CALL
-  rd_package; tk_a; tk_z ''
+  rd_package; tk_a; tk_route_z ''
   printf 'import Lean\nimport T.A\nimport T.Z\nopen Lean Lean.Meta in\n#eval show MetaM Unit from do\n  let _ ← (%s)\n  IO.println "route ran"\n' \
     "$1" > T/B.lean
 }
-tk_route_change() {
-  tk_z $'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl\nstructure ZR where\n  x : Nat\ninstance : Inhabited ZR := ⟨⟨0⟩⟩'
-}
-while read -r tk_name tk_kind tk_call; do
-  [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
-  tk_id=${tk_name//./_}
-  tk_call=${tk_call%%#*}
-  [ -n "${tk_call// /}" ] || tk_call=$tk_name
-  eval "tk_route_${tk_id}_s0() { tk_route_files $(printf '%q' "$tk_call"); }"
-  eval "tk_route_${tk_id}_s1() { tk_route_change; }"
-  if [ "$tk_kind" = whole ] || [ "$tk_kind" = named ]; then
-    eval "tk_route_${tk_id}_c_check() { rd_built && rd_message 'route ran'; }"
-  else
-    eval "tk_route_${tk_id}_c_check() { tk_keep && rd_message 'route ran'; }"
+while IFS= read -r tk_row; do
+  tk_row=${tk_row%%#*}
+  read -r tk_name tk_kind _ <<< "${tk_row%%|*}"
+  [ -n "${tk_name:-}" ] || continue
+  [ "$tk_kind" = whole ] || [ "$tk_kind" = named ] || continue
+  tk_call= tk_change=
+  if [[ $tk_row = *'|'* ]]; then
+    tk_rest=${tk_row#*|}
+    tk_call=${tk_rest%%|*}
+    [[ $tk_rest = *'|'* ]] && tk_change=${tk_rest#*|}
   fi
+  tk_call=$(echo "$tk_call" | sed 's/^ *//; s/ *$//')
+  tk_change=$(echo "$tk_change" | sed 's/^ *//; s/ *$//')
+  [ -n "$tk_call" ] || tk_call=$tk_name
+  [ -n "$tk_change" ] && tk_change=$(printf '%b' "$tk_change") || tk_change=$tk_route_default
+  tk_id=${tk_name//./_}
+  eval "tk_route_${tk_id}_s0() { tk_route_files $(printf '%q' "$tk_call"); }"
+  eval "tk_route_${tk_id}_s1() { tk_route_z $(printf '%q' "$tk_change"); }"
+  eval "tk_route_${tk_id}_c_check() {
+    rd_built && rd_message 'route ran' || return 1
+    [ \"\${TREEKEYS_BASE:-}\" = 1 ] || [ \"\$(rd_site cause)\" = public-getter ]
+  }"
 done < "$tk_routes_file"
 
 # Instances. B prints `MyC.v` at the type `$1` names, which instance synthesis decides. A new instance its query
@@ -360,8 +372,9 @@ done < "$tk_routes_file"
 # priority change alone (`tk_inst_prio`), and the same with the lookup made twice, the second served from the cache
 # (`tk_inst_cache`). An instance of the same class for another type keeps B (`tk_inst_other`; the base reads the whole
 # class and compiles B again), and with the instance key off the class decides again (`tk_off_inst`). `MyC (Fin 3)` for
-# B's query `MyC (Fin n)`, `n` a variable, changes the walk only (`tk_inst_fvar`). A new default instance reruns a B
-# that elaborates a numeral: default instances stay a whole read (`tk_inst_default`). An outParam is a fresh
+# B's query `MyC (Fin n)`, `n` a variable, neither unifies nor adds a child the walk takes: B is kept (`tk_inst_fvar`).
+# A new default instance reruns a B that elaborates a numeral: default instances stay a whole read
+# (`tk_inst_default`). An outParam is a fresh
 # metavariable in the query, a wildcard: B's `MyO Nat ?β` conflicts with an added `MyO Nat FreshT`, `FreshT` a type its
 # queries never named (`tk_inst_outparam`).
 tk_inst_a() {
@@ -401,13 +414,14 @@ tk_off_inst_s1() { tk_inst_other_s1; }
 tk_off_inst_env() { echo LAKE_USAGE_KEYS_OFF=inst; }
 tk_off_inst_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: key-off)' "$(rd_log 1)"
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
 tk_inst_fvar_s0() { tk_inst_files 'w 3' '' 'def w (n : Nat) : Nat := MyC.v (α := Fin n)'; }
 tk_inst_fvar_s1() { tk_z 'instance (priority := high) : MyC (Fin 3) := ⟨5⟩'; }
-# `MyC (Fin 3)` gives the `Fin` node a second child next to the `*` of `MyC (Fin n)`, which changes the walk: B
-# compiles again with the same result.
-tk_inst_fvar_c_check() { rd_built && rd_message 4; }
+# B's query `MyC (Fin n)`, `n` a local variable, cannot unify with `MyC (Fin 3)`, and the walk does not take the literal
+# child `3` gives the `Fin` node (the shape counts only the children a query follows, spec v4): B is kept, with the
+# outputs of a fresh compile; the base, which reads the class whole, compiles B again.
+tk_inst_fvar_c_check() { tk_keep && rd_message 4; }
 tk_inst_default_s0() { tk_inst_files 'MyC.v (α := Nat)' '' '#eval 2 + 3'; }
 tk_inst_default_s1() { tk_z '@[default_instance] instance zd : MyD Nat := ⟨1⟩'; }
 tk_inst_default_c_check() { rd_built && rd_message 5; }
@@ -418,4 +432,4 @@ tk_inst_outparam_s0() {
 tk_inst_outparam_s1() {
   tk_z $'structure FreshT where\n  x : Nat\nderiving Repr\ninstance (priority := high) : MyO Nat FreshT := ⟨fun n => ⟨n⟩⟩'
 }
-tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message 'x := 3'; }
+tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message '\{ x := 3 \}'; }

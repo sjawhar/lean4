@@ -50,7 +50,7 @@ inst usageCutoffTreeKeys tk_inst_hit control
 inst usageCutoffTreeKeys tk_inst_star control
 inst usageCutoffTreeKeys tk_inst_prio control
 inst usageCutoffTreeKeys tk_inst_cache control
-inst usageCutoffTreeKeys tk_inst_fvar control
+inst usageCutoffTreeKeys tk_inst_fvar pair
 inst usageCutoffTreeKeys tk_inst_outparam control
 inst usageCutoffTreeKeys tk_inst_default whole
 inst usageCutoffTreeKeys tk_inst_other pair
