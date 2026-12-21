@@ -46,9 +46,11 @@ changed) and the artifact it concerns, when there is one; for a read of an exten
 an indexed extension and the stop point of the query that selected what changed (its position in the query's key
 codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`); for an extra module, the
 kind of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one
-declaration whose data it was used for; and for a whole read of the name map or of a header, the syntax kinds of the
-constructs that made it (comma-separated, sorted). A harness groups decisions by these fields, never by the reason's
-text. -/
+declaration whose data it was used for; for a whole read of the name map or of a header, the syntax kinds of the
+constructs that made it (comma-separated, sorted); for a used constant whose body alone changed with no read of it
+shown (`used-body`), the body-read recorders that were on (comma-separated; empty when none was); and for a changed
+closure, the table parts that changed (`Lean.ModuleUsage.tableParts`, comma-separated). A harness groups decisions by
+these fields, never by the reason's text. -/
 public structure RefusalSite where
   rule : String
   check? : Option String := none
@@ -61,6 +63,8 @@ public structure RefusalSite where
   useKind? : Option String := none
   declaration? : Option Name := none
   construct? : Option String := none
+  recorders? : Option String := none
+  tables? : Option String := none
   deriving Inhabited, BEq, Repr
 
 /-- A refusal site as JSON; its module, extension and declaration are name component arrays
@@ -79,7 +83,9 @@ public instance : ToJson RefusalSite where
       ("cause", toJson s.cause?),
       ("useKind", toJson s.useKind?),
       ("declaration", name s.declaration?),
-      ("construct", toJson s.construct?)]
+      ("construct", toJson s.construct?),
+      ("recorders", toJson s.recorders?),
+      ("tables", toJson s.tables?)]
 
 /-- Parses a refusal site as `ToJson RefusalSite` writes it. -/
 public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
@@ -98,6 +104,8 @@ public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
     useKind? := ← j.getObjValAs? (Option String) "useKind"
     declaration? := ← name? "declaration"
     construct? := ← j.getObjValAs? (Option String) "construct"
+    recorders? := ← j.getObjValAs? (Option String) "recorders"
+    tables? := ← j.getObjValAs? (Option String) "tables"
   }
 
 /-- The kind of use and the one declaration of the extra uses of `mm` a usage record names (`extraUses`): `machinery`
@@ -461,6 +469,38 @@ public def flatMismatch? (f : Facts m) (usage : UsageSidecar) (moduleFilesOnly :
     unless row.imports? == some imp.imports do return some s!"the header imports of {row.module} changed"
     unless row.table? == some imp.table do return some s!"the compiler-table digest of {row.module} changed"
   return none
+/-- Which part of the closure changed (LINUX-4034), as a `closure-changed` site's cause, with the table parts that
+changed (`Lean.ModuleUsage.tableParts`, comma-separated, in that order): `closure-unrecorded` if a direct import has
+no current record (`currentClosure` is `none`: nothing shows its closure; mapped to no key), else `closure-order` if a
+direct import's module order changed and no part did, `closure-tables` if a table part did (the derived constants with
+it or not) and the order did not, `closure-derived` if the derived constants alone did, `closure-both` if the order and
+a part did (each against the parts the compile recorded, `UsageSidecar.importedClosureParts`), and `uncomputed` where
+the parts cannot tell: no usage record, a direct import whose recorded or current parts are missing, or parts that all
+agree although the closure changed (a module without digests). A harness refuses `uncomputed`; it is never read as
+`closure-both`. -/
+public def closureCause (f : Facts m) : m (String × Option String) := do
+  for mm in f.directModules do
+    if (← f.view mm).isNone then return ("closure-unrecorded", none)
+  let .ok usage ← f.usage | return ("uncomputed", none)
+  let mut order := false
+  let mut missing := false
+  let mut changed : Array Bool := ModuleUsage.tableParts.map fun _ => false
+  for mm in f.directModules do
+    let some (ro, rt) := usage.importedClosureParts.find? mm | missing := true; continue
+    let some imp ← f.view mm | missing := true; continue
+    let some (co, ct) := imp.closureParts? | missing := true; continue
+    order := order || ro != co
+    changed := changed.mapIdx fun k c => c || rt[k]? != ct[k]?
+  let names := (ModuleUsage.tableParts.zip changed).filterMap fun (n, c) => if c then some n.toString else none
+  let tables? := if names.isEmpty then none else some (",".intercalate names.toList)
+  let derivedOnly := names == #["derivedConsts"]
+  let cause := match order, !names.isEmpty with
+    | true, true => "closure-both"
+    | true, false => "closure-order"
+    | false, true => if derivedOnly then "closure-derived" else "closure-tables"
+    | false, false => "uncomputed"
+  -- a direct import whose parts are unknown may hold the change: the cause found among the others cannot stand alone
+  return (if missing then "uncomputed" else cause, tables?)
 
 /-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
 workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
@@ -669,10 +709,13 @@ public def decide (f : Facts m) : m Decision := do
     -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
     -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
     -- does not take the shortcut must decide the same
-    if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
+    let closureSite : m RefusalSite := do
+      let (cause, tables?) ← closureCause f
+      return {rule := "closure-changed", cause? := some cause, tables? := tables?}
+    if ← f.closureChangedFast then return .compile (← closureSite) closureChanged
     f.prefetch f.directModules
-    let some closure ← currentClosure f | return .compile {rule := "closure-changed"} closureChanged
-    unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
+    let some closure ← currentClosure f | return .compile (← closureSite) closureChanged
+    unless closure == (← f.recordedClosure) do return .compile (← closureSite) closureChanged
   let usage ← match ← f.usage with
     | .ok usage => pure usage
     | .error (site, why) => return .compile site why
@@ -823,14 +866,30 @@ public def decide (f : Facts m) : m Decision := do
           s!"the instances of {cls} in its closure changed"
   f.prefetch <| ← usage.used.filterMapM fun (mm, _) => do
     return if (← f.kind mm) == .closure then some mm else none
-  for (mm, consts) in usage.used do
+  for (mm, consts) in usage.used, k in [0:usage.used.size] do
     match ← rowView f mm "whose constants it used" with
     | .error d => return d
     | .ok none => continue
     | .ok (some imp) =>
-      for (c, d) in consts do
+      for (c, d) in consts, j in [0:consts.size] do
         unless imp.own.find? c == some d do
-          return .compile {rule := "used-constant", module? := mm} s!"a constant it used, {c}, changed meaning"
+          -- which part changed (LINUX-4034): the statement, else its unfolding status, else only the body, from the
+          -- parts the compile recorded (`usedParts`) and the provider's now (`ownParts`); none if either is missing. A
+          -- body-only change is `used-body-read` where a recorder saw the module read that body (`usedBodyReads`), else
+          -- `used-body`, with the recorders that were on: until every body-read recorder is on (the bodies key), no
+          -- record can show that the module did not read the body, so `used-body` is not yet a read the bodies key
+          -- refines
+          let bodyRead := (usage.usedBodyReads.find? (·.1 == mm)).any (·.2.contains c)
+          let cause? := do
+            let was ← (← usage.usedParts[k]?)[j]?
+            let now ← imp.ownParts.find? c
+            some <| if was.hi != now.hi then "used-statement" else if was.lo != now.lo then "used-unfolding"
+              else if bodyRead then "used-body-read" else "used-body"
+          let recorders? := if cause? == some "used-body" then some (",".intercalate usage.usedBodyRecorders.toList)
+            else none
+          return .compile
+              {rule := "used-constant", module? := mm, declaration? := c, cause? := cause?, recorders? := recorders?}
+            s!"a constant it used, {c}, changed meaning"
   -- A module it loaded with `import all` it also saw at its exported level, in its public scope: those reads are checked
   -- against that module's exported view (`Facts.viewE`).
   for (mm, consts) in usage.usedE do
@@ -1549,8 +1608,11 @@ version it does not know, and a record with none (`DecisionRecord.ofJson?`). Ver
 `viewsE` of a module-file decision (`FactReads`). 3 (LINUX-4034) adds the refusal site's `extension`, `tree`, `stop`,
 `cause`, `useKind`, `declaration` and `construct`, the attempt's `verdictNs` (monotonic nanoseconds from the verdict's
 start to its decision) and the terminal record's `uncovered` (the module's self-check misses per rule, `{}` when
-none). -/
-public def DecisionRecord.formatVersion : Nat := 3
+none). 4 adds the refusal site's `recorders` (the body-read recorders that were on, for a `used-body` cause) and
+`tables` (the closure's table parts that changed), and the causes `closure-order`, `closure-tables`,
+`closure-derived`, `closure-both`, `closure-unrecorded`, `uncomputed`, `used-statement`, `used-unfolding`,
+`used-body-read` and `used-body`. -/
+public def DecisionRecord.formatVersion : Nat := 4
 
 /-- The kinds of decision record. -/
 public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]

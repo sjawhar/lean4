@@ -11,3 +11,14 @@ self-check-miss      # the writer's self-check found an entry a retrieval return
 outside-retrieval    # the keyed state was read outside a recorded retrieval
 module-file-pin      # a non-module or import-all reader of a module-system file
 key-off              # the key is switched off (LAKE_USAGE_KEYS_OFF or the release's default set)
+closure-order        # closure-changed: a direct import's module order changed, no part did
+closure-tables       # closure-changed: a table part changed (the derived constants with it or not), the order did not
+closure-derived      # closure-changed: the derived constants of another module's base changed alone
+closure-both         # closure-changed: the order and a part changed
+closure-unrecorded   # closure-changed: a direct import has no current record, so nothing shows its closure; no key
+uncomputed           # closure-changed: the parts cannot tell (recorded or current parts missing); a harness refuses it
+used-statement       # used-constant: the constant's statement (universe parameters, type) changed
+used-unfolding       # used-constant: its statement stayed, its unfolding status (kind, hints, reducibility) changed
+used-body-read       # used-constant: only its body changed, and a body-read recorder saw the module read the body
+used-body            # used-constant: only its body changed, with no read of it shown by the recorders that were on
+                     # (named on the site); not yet the bodies key's unread read, which needs every recorder on

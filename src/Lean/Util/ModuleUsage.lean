@@ -103,6 +103,21 @@ def localHash (c : ConstantInfo) : Digest :=
       fun e (rl : RecursorRule) => e.name rl.ctor |>.nat rl.nfields |>.digest (v rl.rhs)
   e.finish
 
+/-- The parts of `c` a decision tells apart when its digest changed (LINUX-4034), as one digest: `hi` a hash of its
+statement (universe parameters and type, `localHash`'s view of the type) and `lo` of its unfolding status (its kind,
+its reducibility hints and safety, and its reducibility attribute in `env`). Local, not Merkle: the parts only name the
+cause of a change that the digest decided. -/
+def constParts (env : Environment) (c : ConstantInfo) : Digest :=
+  let stmt := (({} : Enc).names c.levelParams |>.digest (exprDigest .namesInfos .eqv c.type)).finish
+  let kind : Enc := match c with
+    | .defnInfo d => hintsEnc (({} : Enc).u8 1) d.hints |> (safetyEnc · d.safety)
+    | .thmInfo _ => ({} : Enc).u8 2
+    | .opaqueInfo o => ({} : Enc).u8 3 |>.bool o.isUnsafe
+    | _ => ({} : Enc).u8 0
+  let red : UInt8 := match getReducibilityStatusCore env c.name with
+    | .reducible => 0 | .semireducible => 1 | .irreducible => 2 | .implicitReducible => 3 | .instanceReducible => 4
+  ⟨stmt.lo, (kind.u8 red).finish.lo⟩
+
 /-- The constants `c`'s kernel meaning depends on: those in its type and value, its inductive's block and
 constructors, its recursor rules' right-hand sides, and its `implemented_by` target. The constants of an axiom's,
 definition's, theorem's or opaque's type and value come from one native walk of both (`exprConsts`), so that a subterm
@@ -647,9 +662,12 @@ module's own comes from `kernel` alone, and an own declaration's digest from `ow
 module's declaration's digest, through the resolver of the module that computes the digest.
 
 Generic in the monad so that `TableRecord.ofExports` can record each name it asks `digestOf` about with the answer:
-the result depends on nothing but `t`, `kernel`, `ownDigest` and those answers. -/
+the result depends on nothing but `t`, `kernel`, `ownDigest` and those answers.
+
+One digest per part, in the order of `tableParts` (LINUX-4034): each table of `digestedCrossTables`, and the derived
+constants, which are in no table; `tablesDigest` combines them into the module's one digest. -/
 @[specialize] private def tableDigestM {m : Type → Type} [Monad m] (t : TableEntries) (kernel : Array Name)
-    (ownDigest : Name → Option Digest) (digestOf : Name → m (Option Digest)) : m Digest := do
+    (ownDigest : Name → Option Digest) (digestOf : Name → m (Option Digest)) : m (Array Digest) := do
   let foreign (n : Name) : Bool := !definedIn kernel n
   let insts := t.insts.filter fun e => match e with
     | .global a | .scoped _ a => a.globalName?.any foreign
@@ -664,29 +682,42 @@ the result depends on nothing but `t`, `kernel`, `ownDigest` and those answers. 
     | .global h | .scoped _ h => return (e, ← digest h.val)
   let derived := (foreignDerivedConsts kernel).map fun n => (n, ownDigest n)
   let digestEnc (e : Enc) (nd : Name × Option Digest) := e.name nd.1 |>.opt nd.2 Enc.digest
-  return ({} : Enc)
-    |>.array t.csimp (scopedEnc fun e (c : Compiler.CSimp.Entry) =>
+  return #[
+    (({} : Enc).array t.csimp (scopedEnc fun e (c : Compiler.CSimp.Entry) =>
       let ⟨fromDeclName, toDeclName, thmName⟩ := c
-      e.name fromDeclName |>.name toDeclName |>.name thmName)
-    |>.array insts (scopedEnc instanceEntryEnc)
-    |>.array t.reds (scopedEnc fun e ((n, st) : Name × ReducibilityStatus) => reducibilityEnc (e.name n) st)
-    |>.array classes (fun e c =>
+      e.name fromDeclName |>.name toDeclName |>.name thmName)).finish,
+    (({} : Enc).array insts (scopedEnc instanceEntryEnc)).finish,
+    (({} : Enc).array t.reds (scopedEnc fun e ((n, st) : Name × ReducibilityStatus) =>
+      reducibilityEnc (e.name n) st)).finish,
+    (({} : Enc).array classes (fun e c =>
       let ⟨name, outParams, outLevelParams⟩ := c
-      e.name name |>.nats outParams |>.nats outLevelParams)
-    |>.array passes digestEnc
-    |>.array folders (fun e (declName, n, d) => digestEnc (e.name declName) (n, d))
-    |>.array hints (fun e (x, d) => scopedEnc (fun e (h : Meta.UnificationHintEntry) =>
-      digestEnc (e.array h.keys discrKeyEnc) (h.val, d)) e x)
-    |>.array matchers (fun e mt =>
+      e.name name |>.nats outParams |>.nats outLevelParams)).finish,
+    (({} : Enc).array passes digestEnc).finish,
+    (({} : Enc).array folders (fun e (declName, n, d) => digestEnc (e.name declName) (n, d))).finish,
+    (({} : Enc).array hints (fun e (x, d) => scopedEnc (fun e (h : Meta.UnificationHintEntry) =>
+      digestEnc (e.array h.keys discrKeyEnc) (h.val, d)) e x)).finish,
+    (({} : Enc).array matchers (fun e mt =>
       let ⟨name, info⟩ := mt
-      (matcherInfoEnc { e := e.name name } info).e)
-    |>.array metas Enc.name
-    |>.array derived digestEnc |>.finish
+      (matcherInfoEnc { e := e.name name } info).e)).finish,
+    (({} : Enc).array metas Enc.name).finish,
+    (({} : Enc).array derived digestEnc).finish]
+
+/-- The parts `tableDigestM` digests, in its order (LINUX-4034): the tables of `digestedCrossTables`, then the derived
+constants of another module's base (`foreignDerivedConsts`), which are in no table. -/
+def tableParts : Array Name := #[
+  `Lean.Compiler.CSimp.ext, `Lean.Meta.instanceExtension, `reducibilityExtra, `Lean.classExtension,
+  `Lean.Compiler.LCNF.passManagerExt, `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt,
+  `Lean.Meta.unificationHintExtension, `Lean.Meta.Match.Extension.extension,
+  mkPrivateNameCore `Lean.Compiler.MetaAttr `Lean.declMetaExt, `derivedConsts]
+
+/-- One module's table digest, from its parts (`tableDigestM`). -/
+def tablesDigest (parts : Array Digest) : Digest :=
+  (({} : Enc).array parts Enc.digest).finish
 
 /-- The `tableDigestM` of imported module `i`'s entries (`TableEntries.ofModule`). Private, as it reads them
 unrecorded, for the usage writer. -/
 private def tableDigest (env : Environment) (i : ModuleIdx) (kernel : Array Name)
-    (ownDigest digestOf : Name → Option Digest) : Digest :=
+    (ownDigest digestOf : Name → Option Digest) : Array Digest :=
   Id.run <| tableDigestM (TableEntries.ofModule env i) kernel ownDigest (pure <| digestOf ·)
 
 /-- The registered names of the environment extensions whose entries for other modules' names `tableDigest`
@@ -710,14 +741,17 @@ def State.closureDigestOf (s : State) (env : Environment) (ownMap : Std.HashMap 
 
 /-- A module's `tableDigest` as its importers compute it, stored in its `.olean` (`tableExt`) with the questions the
 digest asked about other modules' declarations: an importer whose own answers to all of them are these takes
-`digest` instead of computing it (`importedTableDigest`). -/
+`parts` instead of computing them (`importedTableDigest`). -/
 structure TableRecord where
   /-- `tableDigestM` of the module's exported entries (`TableEntries.ofExports`), kernel constants and digests, and
-  these answers. -/
-  digest : Digest
+  these answers: one digest per part (`tableParts`). -/
+  parts : Array Digest
   /-- Each name `tableDigestM` asked `digestOf` about, in order, with the answer. -/
   digests : Array (Name × Option Digest)
   deriving Inhabited
+
+/-- The module's one table digest (`tablesDigest`). -/
+def TableRecord.digest (r : TableRecord) : Digest := tablesDigest r.parts
 
 /-- The current module's `TableRecord` at `level`: from its entries exported at that level
 (`TableEntries.ofExports`), its kernel constants `kernel` and digests `own` at that level, answering `digestOf` (for
@@ -730,8 +764,8 @@ private def TableRecord.ofExports (env : Environment) (own : Array (Name × Dige
     let d := ownMap[n]? <|> digestOf n
     modify (·.push (n, d))
     return d
-  let (digest, digests) := (tableDigestM (TableEntries.ofExports env level) kernel (ownMap[·]?) answer).run #[]
-  { digest, digests }
+  let (parts, digests) := (tableDigestM (TableEntries.ofExports env level) kernel (ownMap[·]?) answer).run #[]
+  { parts, digests }
 
 /-- Private like `ext`, which holds the module's other digests: the private record at the private level, a `module`
 file's exported record at the exported and server levels. -/
@@ -1169,19 +1203,20 @@ def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides
 /-- Imported module `i`'s `tableDigest` as an importer whose other modules' digests are `digestOf` computes it:
 `i`'s kernel constants (`importedKernel`) and digests (`State.findAt?`) come from its `.olean`. Private, for the usage
 writer. -/
-private def computedTableDigest (env : Environment) (i : ModuleIdx) (digestOf : Name → Option Digest) : Digest :=
+private def computedTableDigest (env : Environment) (i : ModuleIdx) (digestOf : Name → Option Digest) : Array Digest :=
   tableDigest env i (importedKernel env i) ((state env).findAt? i) digestOf
 
 /-- Whether `digestOf` answers each question of `r` as `r` does. -/
 def TableRecord.holds (r : TableRecord) (digestOf : Name → Option Digest) : Bool :=
   r.digests.all fun (n, d) => digestOf n == d
 
-/-- `computedTableDigest env i digestOf`: module `i`'s stored digest if its record holds (`TableRecord.holds`),
-which then is that value (`tableDigestM` reads the same entries, kernel constants and digests and gets the same
-answers), and computed otherwise. Private, for the usage writer. -/
-private def importedTableDigest (env : Environment) (i : ModuleIdx) (digestOf : Name → Option Digest) : Digest :=
+/-- `computedTableDigest env i digestOf`: module `i`'s stored parts if its record holds (`TableRecord.holds`), which
+then are that value (`tableDigestM` reads the same entries, kernel constants and digests and gets the same answers),
+and computed otherwise. Private, for the usage writer. -/
+private def importedTableDigest (env : Environment) (i : ModuleIdx) (digestOf : Name → Option Digest) :
+    Array Digest :=
   match tableRecord? env i with
-  | some r => if r.holds digestOf then r.digest else computedTableDigest env i digestOf
+  | some r => if r.holds digestOf then r.parts else computedTableDigest env i digestOf
   | none => computedTableDigest env i digestOf
 
 /-- The modules of the import closure of a module whose imports are `roots`, in the order in which `importModules` adds
@@ -1212,13 +1247,30 @@ compiler tables (`tableOf`, `none` for one without digests), and of `table`, the
 private def closureOf (order : Array Name) (tableOf : Name → Option Digest) (table : Digest) : Digest :=
   (({} : Enc).array order fun e m => e.name m |>.opt (tableOf m) Enc.digest) |>.digest table |>.finish
 
+/-- The parts of a closure digest (`closureOf`), so that a decision can tell which changed (LINUX-4034): the order of
+the closure's modules alone, and, apart from the order, one digest per table part (`tableParts`), each over the
+closure's modules by name, sorted, with their digest of that part (`tablePartsOf`, `none` for a module without
+digests), and the module's own part (`table`). A reordering changes the first alone; a changed entry of one table that
+table's digest alone; a module that joins or leaves the closure all of them. -/
+private def closurePartsOf (order : Array Name) (tablePartsOf : Name → Option (Array Digest)) (table : Array Digest) :
+    Digest × Array Digest :=
+  let sorted := order.qsort Name.quickLt
+  ((({} : Enc).array order fun e m => e.name m).finish,
+   tableParts.mapIdx fun k _ =>
+     (({} : Enc).array sorted (fun e m => e.name m |>.opt ((tablePartsOf m).bind (·[k]?)) Enc.digest)
+       |>.opt table[k]? Enc.digest).finish)
+
 /-- The closure digests (`closureDigest`) that the current module computes from the imported `.olean` files. -/
 private structure ImportClosures where
-  /-- The digest of each imported module's cross-module compiler tables (`importedTableDigest`, answered by the current
-  module's resolver), if its `.olean` carries digests. -/
+  /-- The table parts of each imported module (`importedTableDigest`, answered by the current module's resolver), if
+  its `.olean` carries digests. -/
+  tableParts : Std.HashMap Name (Array Digest)
+  /-- The digest of each imported module's cross-module compiler tables (`tablesDigest` of its parts). -/
   tables : Std.HashMap Name Digest
   /-- The closure digest of each direct import that is not a `module` file and whose `.olean` carries digests. -/
   direct : Std.HashMap Name Digest
+  /-- The parts of each such closure (`closurePartsOf`, LINUX-4034). -/
+  directParts : Std.HashMap Name (Digest × Array Digest)
 
 /-- The closure digests of the current module's imports (`ImportClosures`), from the imported `.olean` files: each
 module's imports (`ModuleData.imports`) give a direct import's closure in its own import order (`closureOrder`), and
@@ -1229,22 +1281,26 @@ private def importClosures (env : Environment) (digestOf : Name → Option Diges
   let s := state env
   -- once, unrecorded: the imported modules' own headers
   let moduleData := env.header.moduleDataSealed.get
-  let mut tables : Std.HashMap Name Digest := {}
+  let mut tableParts : Std.HashMap Name (Array Digest) := {}
   for (m, i) in env.header.moduleNames.zipIdx do
-    if s.hasEntries i then tables := tables.insert m (importedTableDigest env i digestOf)
+    if s.hasEntries i then tableParts := tableParts.insert m (importedTableDigest env i digestOf)
+  let tables : Std.HashMap Name Digest := tableParts.fold (init := {}) fun t m ps => t.insert m (tablesDigest ps)
   let importsOf (m : Name) : Array Name :=
     match (env.getModuleIdx? m).bind (moduleData[·.toNat]?) with
     | some d => d.imports.map (·.module)
     | none => #[]
   let mut direct : Std.HashMap Name Digest := {}
+  let mut directParts : Std.HashMap Name (Digest × Array Digest) := {}
   unless env.header.isModule do
     for imp in env.header.imports do
       let m := imp.module
       let some table := tables[m]? | continue
       let some i := env.getModuleIdx? m | continue
       if (moduleData[i.toNat]?).any (·.isModule) || direct.contains m then continue
-      direct := direct.insert m (closureOf (closureOrder (importsOf m) importsOf) (tables[·]?) table)
-  return { tables, direct }
+      let order := closureOrder (importsOf m) importsOf
+      direct := direct.insert m (closureOf order (tables[·]?) table)
+      directParts := directParts.insert m (closurePartsOf order (tableParts[·]?) ((tableParts[m]?).getD #[]))
+  return { tableParts, tables, direct, directParts }
 
 /-- A digest of the module's import closure: its modules in import order (`env.header.moduleNames`, the order in which
 every compiler table applies its entries, so that the last import wins where entries conflict), each with the digest
@@ -1547,8 +1603,11 @@ reads; it is above every number the fork's branches and the release integration 
 indexed extension read whole, with why: `WholeCause`) and `uncovered` (the writer's self-check misses,
 `TreeUncovered`), both empty until a finer key records reads by key; `extraUses` (why each extra module was used:
 machinery, one declaration's data, an attribute given to it, or compiler code); and `wholeConstructs` (the syntax kind
-of the construct that made each whole read of the name map or of a header). -/
-def usageVersion : Nat := 30
+of the construct that made each whole read of the name map or of a header). 31 adds what tells a decision which part of
+a read changed: `closureParts` and `importedClosureParts` (a closure's order apart from its tables), `ownParts` and
+`usedParts` (each constant's statement and unfolding status, `constParts`), and `usedBodyReads` with
+`usedBodyRecorders` (the used constants whose body a recorder saw read, and which body-read recorders were on). -/
+def usageVersion : Nat := 31
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -2385,6 +2444,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let ownMap : Std.HashMap Name Digest := own.foldl (fun m (n, d) => m.insert n d) {}
   let closures := importClosures env (s.closureDigestOf env ownMap)
   let closure := closureDigest env closures record.digest
+  let closureParts := closurePartsOf env.header.moduleNames (closures.tableParts[·]?) record.parts
   let resolvedAll ← allResolved
   -- the constructs that made the whole reads (LINUX-4034): of the name map and of each header read
   let allConstructs ← resolvedAllConstructs
@@ -2451,6 +2511,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let lookedUp := specLookups env lookups
   let mut out := digestJsonInto "{\"closure\":" closure
   out := out ++ ",\"closureFlat\":" ++ closureFlatJson
+  -- the closure's parts (LINUX-4034): `[order, [one digest per table part, in the order of `tableParts`]]`
+  out := (arrayJsonInto ((digestJsonInto (out ++ ",\"closureParts\":[") closureParts.1).push ',') closureParts.2
+    digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
   out := arrayJsonInto (out ++ ",\"digestedE\":") readsE.digested pair
   -- A `module` file's view for importers that load only its exported level, under the names of the private view's
@@ -2495,6 +2558,11 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
+  -- each direct import's closure parts as the compile computed them (LINUX-4034): `[name, order, tables]`
+  out := arrayJsonInto (out ++ ",\"importedClosureParts\":")
+    ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
+      (m, ·) <$> closures.directParts[m]?) fun acc (m, (o, t)) =>
+    (arrayJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') m).push ',') o).push ',') t digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":") importedClosures pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") importedDigests pair
   out := digestJsonInto (out ++ ",\"imports\":") importsD
@@ -2507,6 +2575,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     serverImports || recorderHeapFailure != 0
   out := out ++ ",\"noskip\":" ++ toString noskip
   out := arrayJsonInto (out ++ ",\"own\":") own pair
+  -- the parts of each own constant (`constParts`, LINUX-4034), in `own`'s order; zero for a compiler-only name
+  let partsOf (n : Name) : Digest := ((env.find? n).map (constParts env)).getD ⟨0, 0⟩
+  out := arrayJsonInto (out ++ ",\"ownParts\":") own fun acc (n, _) => digestJsonInto acc (partsOf n)
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") ownExt.ownTheorems pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") provides.1 nameJsonInto).push ',') provides.2
     nameJsonInto |>.push ']'
@@ -2538,7 +2609,16 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"treeWhole\":") reads.treeWhole treeWholeJsonInto
   out := arrayJsonInto (out ++ ",\"uncovered\":") reads.uncovered treeUncoveredJsonInto
   out := arrayJsonInto (out ++ ",\"used\":") usedMods usedJsonInto
+  -- the imported constants whose body a recorder saw read (LINUX-4034), and which body-read recorders were on: today
+  -- the kernel's delta unfolds, as `.bodyreads` lists them; none when the records may miss reads
+  out := arrayJsonInto (out ++ ",\"usedBodyReads\":") bodyReadMods fun acc (m, cs) =>
+    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs fun acc (c, _) => nameJsonInto acc c).push ']'
+  out := arrayJsonInto (out ++ ",\"usedBodyRecorders\":") (if recordedAll then #["kernel"] else #[]) fun acc s =>
+    acc ++ (Json.str s).compress
   out := arrayJsonInto (out ++ ",\"usedE\":") readsE.used usedJsonInto
+  -- the parts of each used constant as the compile saw it (`constParts`), in `used`'s order
+  out := arrayJsonInto (out ++ ",\"usedParts\":") usedMods fun acc (_, cs) =>
+    arrayJsonInto acc cs fun acc (c, _) => digestJsonInto acc (partsOf c)
   out := out ++ ",\"version\":" ++ toString usageVersion
   -- The constructs that made each whole read (LINUX-4034): `[read, module, construct]`, read `resolved-all` (the name
   -- map; module null) or `header` (that module's ordered header), construct the syntax kind of the elaborating command
