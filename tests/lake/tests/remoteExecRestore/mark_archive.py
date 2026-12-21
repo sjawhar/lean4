@@ -22,6 +22,12 @@ mark_archive.py --first|--last ARCHIVE OUT DIR: writes to OUT the build archive 
 and the members under it before (with DIR's parent directories) or after its other members, each part in ARCHIVE's
 order. GNU tar sets an unpacked directory's mode once it unpacks a member outside that directory, so DIR's members
 stay together after DIR, as `lake pack` writes them.
+
+mark_archive.py --add ARCHIVE OUT NAME FILE: writes to OUT the build archive ARCHIVE with one more regular member,
+last: NAME, with the content of the file FILE.
+
+mark_archive.py --link ARCHIVE OUT NAME TARGET: writes to OUT the build archive ARCHIVE with one more member, last:
+NAME, a hard link to TARGET, a path in the build directory.
 """
 import hashlib, io, json, shutil, struct, subprocess, sys, tarfile, tempfile
 from compression import zstd
@@ -98,20 +104,37 @@ def publish(mapping, archive, lake_hash):
     print(f'{mapping} names {new}, SHA-256 {sha}, in place of {old}')
 
 
-def outside(archive, out, d, trace):
-    if not d.is_absolute():
-        sys.exit(f'{d}: not an absolute path')
-    content = trace.read_bytes()
+def append(archive, out, *members):
+    """Writes to `out` the archive `archive` with `members`, each a `TarInfo` and its content or `None`, last."""
     with tarfile.open(archive) as src, tarfile.open(out, 'w:gz') as dst:
         for member in src.getmembers():
             dst.addfile(member, src.extractfile(member) if member.isfile() else None)
-        link = tarfile.TarInfo('./lib/lean/T/Linked.trace')
-        link.type, link.linkname = tarfile.SYMTYPE, str(d / 'linked.trace')
-        dst.addfile(link)
-        named = tarfile.TarInfo(str(d / 'named.trace'))
-        named.size = len(content)
-        dst.addfile(named, io.BytesIO(content))
+        for member, content in members:
+            if content is not None:
+                member.size = len(content)
+            dst.addfile(member, None if content is None else io.BytesIO(content))
+
+
+def outside(archive, out, d, trace):
+    if not d.is_absolute():
+        sys.exit(f'{d}: not an absolute path')
+    link = tarfile.TarInfo('./lib/lean/T/Linked.trace')
+    link.type, link.linkname = tarfile.SYMTYPE, str(d / 'linked.trace')
+    named = tarfile.TarInfo(str(d / 'named.trace'))
+    append(archive, out, (link, None), (named, trace.read_bytes()))
     print(f'{out} is {archive} with the members {link.name} -> {link.linkname} and {named.name}, a copy of {trace}')
+
+
+def add(archive, out, name, file):
+    append(archive, out, (tarfile.TarInfo(name), file.read_bytes()))
+    print(f'{out} is {archive} with the member {name}, a copy of {file}')
+
+
+def link(archive, out, name, target):
+    member = tarfile.TarInfo(name)
+    member.type, member.linkname = tarfile.LNKTYPE, target
+    append(archive, out, (member, None))
+    print(f'{out} is {archive} with the member {name}, a hard link to {target}')
 
 
 def reorder(archive, out, d, first):
@@ -144,6 +167,14 @@ def main():
     if args[:1] in (['--first'], ['--last']):
         archive, out, d = args[1:]
         reorder(Path(archive), Path(out), d, args[0] == '--first')
+        return
+    if args[:1] == ['--add']:
+        archive, out, name, file = args[1:]
+        add(Path(archive), Path(out), name, Path(file))
+        return
+    if args[:1] == ['--link']:
+        archive, out, name, target = args[1:]
+        link(Path(archive), Path(out), name, target)
         return
     olean = args[:1] == ['--olean']
     mapping, out = map(Path, args[1:] if olean else args)
