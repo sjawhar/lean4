@@ -483,3 +483,22 @@ usepack_set() {
   usepack_write "$pack" "${files[@]}"
   rm -rf -- "$t"
 }
+
+# usepack_hold PACK: rewrites PACK with every part it names by the build service's digest held in it instead, read from
+# the fake service's store FAKE_CAS (`usepack_part`), as a tool that copies packs to a machine without that service
+# does (`doc/dev/usepack.md`, "Copying packs"). Fails if a blob is not there.
+usepack_hold() {
+  local pack=$1 t tag
+  local -a files=()
+  t=$(mktemp -d)
+  for tag in k u v; do
+    if usepack_has "$pack" "$tag"; then
+      usepack_part "$pack" "$tag" > "$t/$tag" || { rm -rf -- "$t"; return 1; }
+      files+=("$t/$tag")
+    else
+      files+=(-)
+    fi
+  done
+  usepack_write "$pack" "${files[@]}"
+  rm -rf -- "$t"
+}
