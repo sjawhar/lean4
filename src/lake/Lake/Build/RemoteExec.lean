@@ -1054,6 +1054,30 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
+/--
+The bytes that the build service has for its blob `d`, which the file `what` names (a usage-cutoff record that a pack
+does not hold, `Lake.UsagePack.Read.remote`), or why there are none: the build uses no build service, this process does
+not use the service (`ensureDecision`: it does not answer, or it is refused), the service answers an error (`NOT_FOUND`:
+it does not have the blob), or what it wrote cannot be read. The service writes them (contract C5.1 `materialize`) into
+a file beside a temporary file of this process, whose name ends with `what`'s name, so that the service's request log
+tells which record was fetched; both files are then removed. An `UNAVAILABLE` answer is noted as for any request
+(`callService`). The caller checks that the bytes are the blob's.
+-/
+public def fetchServiceBlob (d : RemoteExec.Digest) (what : FilePath) : JobM (Except String ByteArray) := do
+  let some s ← remoteSession? | return .error "this build uses no build service"
+  unless (← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback) matches .active do
+    return .error s!"this build does not use the build service at {s.cfg.endpoint} now"
+  let .ok (_, tmp) ← (IO.FS.createTempFile).toBaseIO | return .error "no temporary file could be made for it"
+  let file : FilePath := ⟨s!"{tmp}-{what.fileName.getD "record"}"⟩
+  let materialized ← materializeFiles s (← remoteEpoch) #[(d, file, false)]
+  let read ← (IO.FS.readBinFile file).toBaseIO
+  discard <| (removeFileIfExists file).toBaseIO
+  discard <| (removeFileIfExists tmp).toBaseIO
+  match materialized, read with
+  | .error e, _ => return .error s!"the build service answered {e.code.toString}: {e.message}"
+  | .ok _, .error e => return .error s!"what the build service wrote cannot be read: {e}"
+  | .ok _, .ok bytes => return .ok bytes
+
 /-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
 The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
 Lost-input recovery can send more than one `run` within an attempt (`runRetryingLost`). -/
