@@ -13,8 +13,10 @@ open Lean Lake ModuleUsage
 
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
+    a.closureParts == b.closureParts && a.importedClosureParts.toList == b.importedClosureParts.toList &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
+    a.ownParts.toList == b.ownParts.toList && a.usedParts == b.usedParts &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
@@ -116,6 +118,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     let acc := (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') n).push ','
     (digestJsonInto ((nameJsonInto acc n).push ',') d).push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
+  out := (digestJsonInto ((digestJsonInto (out ++ ",\"closureParts\":[") md).push ',') closure).push ']'
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
   out := arrayJsonInto (out ++ ",\"extDecls\":") own two
   out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
@@ -131,12 +134,17 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
+  out := arrayJsonInto (out ++ ",\"importedClosureParts\":") ic fun acc (n, d) =>
+    (digestJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') n).push ',') d).push ',') md).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
+  -- parts parallel to `own`: the first one zero (a compiler-only name, left out of the map)
+  out := arrayJsonInto (out ++ ",\"ownParts\":") own.zipIdx fun acc ((_, d), i) =>
+    digestJsonInto acc (if i == 0 then ⟨0, 0⟩ else d)
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") sk pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
@@ -162,6 +170,8 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     treeUncoveredJsonInto
   out := arrayJsonInto (out ++ ",\"used\":") (um.zip #[uc, uc.extract 0 1]) fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
+  out := arrayJsonInto (out ++ ",\"usedParts\":") ((um.zip #[uc, uc.extract 0 1]).map (·.2)) fun acc cs =>
+    arrayJsonInto acc cs fun acc (_, d) => digestJsonInto acc d
   out := out ++ ",\"version\":" ++ toString version
   -- the constructs of the whole reads: of the name map (no module) and of a header
   out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") (indirect.map fun n => (n, seed % 2 == 0)) fun acc (n, h) =>
@@ -219,6 +229,16 @@ public def main (args : List String) : IO UInt32 := do
       cases := cases + 1
       unless sameResult (UsageSidecar.parse? v) (slow v) do
         IO.eprintln s!"failed: the readers differ on a text made from {what} (case {cases})"
+        -- where the variant departs from its text, and what each reader made of it
+        let first := (List.range (min b.size v.size)).find? (fun k => b[k]! != v[k]!) |>.getD (min b.size v.size)
+        let lo := first - min first 120
+        IO.eprintln s!"variant from byte {first} (text {b.size} bytes, variant {v.size}): \
+          {String.fromUTF8! (v.extract lo (min v.size (first + 120)))}"
+        let fast := match UsageLayout.decode? v with
+          | none => "none" | some none => "some none" | some (some _) => "some record"
+        let slowS := match slow v with
+          | .ok none => "ok none" | .ok (some _) => "ok record" | .error e => s!"error {e}"
+        IO.eprintln s!"layout reader: {fast}; JSON reader: {slowS}"
         return 1
   unless cases > 5000 do
     IO.eprintln s!"failed: only {cases} cases"

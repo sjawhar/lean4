@@ -11,3 +11,9 @@ self-check-miss      # the writer's self-check found an entry a retrieval return
 outside-retrieval    # the keyed state was read outside a recorded retrieval
 module-file-pin      # a non-module or import-all reader of a module-system file
 key-off              # the key is switched off (LAKE_USAGE_KEYS_OFF or the release's default set)
+closure-order        # closure-changed: a direct import's module order changed
+closure-tables       # closure-changed: a direct import's table digests changed, its order did not
+closure-both         # closure-changed: both changed
+used-statement       # used-constant: the constant's statement (universe parameters, type) changed
+used-unfolding       # used-constant: its statement stayed, its unfolding status (kind, hints, reducibility) changed
+used-body            # used-constant: only its body changed

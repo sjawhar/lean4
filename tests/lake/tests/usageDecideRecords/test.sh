@@ -59,10 +59,11 @@ seta 1 1
 step unused T/A:terminal=compiled T/B:terminal=kept@trace T/B:attempt=keep@trace T/B:envelope=trace T/B:facts.binding=ok \
   T/B:facts.usage=ok T/B:facts.modsys=ok T/C:terminal!=compiled
 
-# 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
+# 4. A used edit of A: B's decision refuses at the constant it used, `a`, whose body alone changed (LINUX-4034: the
+# statement `Nat` and the unfolding status stayed), and B compiles
 seta 2 1
 step used T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.module=T/A \
-  T/B:terminal=compiled
+  T/B:site.declaration=a T/B:site.cause=used-body T/B:terminal=compiled
 
 # The envelope check's controls: it fails on B's refused attempt of step 4, on step 3's keep with its module written
 # as a dotted string, and on step 3's records with B's name as the one component "T.B", another module than ("T","B")
@@ -173,6 +174,24 @@ printf 'import T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > 
 printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n' > T/A.lean
 step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states T/B:site.cause=not-keyed \
   T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
+
+# 10c. Which part of the closure changed (LINUX-4034): a new `@[inline]` definition in A changes A's cross-module
+# compiler tables and no module's order, so B's decision refuses at `closure-changed`, cause `closure-tables`
+printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n@[inline] def inl (n : Nat) := n + 1\n' \
+  > T/A.lean
+step closuretables T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=closure-changed \
+  T/B:site.cause=closure-tables
+# 10d. A module joins the closure: B imports a new module D, so C, which imports B, sees its import's order and tables
+# change, cause `closure-both`
+printf 'def d := 1\n' > T/D.lean
+printf 'import T.A\nimport T.D\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+step closureboth T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed T/C:site.cause=closure-both
+# 10e. A used constant's statement changed: `a` becomes an `Int`, so B's decision refuses at `used-constant` on `a`,
+# cause `used-statement`
+printf 'def a : Int := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n@[inline] def inl (n : Nat) := n + 1\n' \
+  > T/A.lean
+step usedstatement T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-statement
 
 # 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
 # whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped

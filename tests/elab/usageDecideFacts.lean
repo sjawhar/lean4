@@ -19,8 +19,10 @@ def impA : UsageImport := {
 
 /-- `Fix.R`'s last compile: it used `used`, and `Fix.A` provided what it provides now. -/
 def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageSidecar := {
-  noskip := false, moduleDigest := d 10, closure := d 11, digested := #[(`Fix.A, d 3)], importedClosures := {},
-  importedDigests := {}, own := {}, used, extra := #[], resolvedDigest := d 12, resolvedAll := false,
+  noskip := false, moduleDigest := d 10, closure := d 11, closureParts := (d 14, d 15), importedClosureParts := {},
+  digested := #[(`Fix.A, d 3)], importedClosures := {},
+  importedDigests := {}, own := {}, ownParts := {}, used, usedParts := #[], extra := #[], resolvedDigest := d 12,
+  resolvedAll := false,
   sealedReads := #[], sealedReadsComplete := true, providesDigest := d 13, provides := (#[], #[]), indirect := #[],
   specKeys := #[], specLookups := #[], found := #[], foundAll := none, readDecls := #[], readModules := #[],
   readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[], uncovered := #[], treeWhole := #[],
@@ -136,8 +138,9 @@ def rec (fields : List (String × Json)) : Json :=
 def siteW : RefusalSite :=
   {rule := "read-states", extension? := `Lean.Meta.simpExtension, cause? := ModuleUsage.WholeCause.notKeyed.name}
 #guard (RefusalSite.ofJson? (toJson siteW)).toOption == some siteW
-def siteT : RefusalSite := {rule := "read-tree", module? := `Fix.A, extension? := `Lean.Meta.simpExtension,
-  tree? := some 1, stop? := some 0}
+def siteT : RefusalSite :=
+  {rule := "read-tree", module? := `Fix.A, extension? := `Lean.Meta.simpExtension,
+   tree? := some 1, stop? := some 0}
 #guard (RefusalSite.ofJson? (toJson siteT)).toOption == some siteT
 -- a whole read of an extension that no key covers names its extension and its cause
 #guard match decidePure {factsOf #[] .closure with

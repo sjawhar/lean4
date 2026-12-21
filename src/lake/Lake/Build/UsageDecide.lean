@@ -385,6 +385,26 @@ public def edgesCurrent (f : Facts m) : m Bool := do
       unless cur.closure == recorded do return false
   return true
 
+/-- Which part of the closure changed (LINUX-4034), as a `closure-changed` site's cause: `closure-order` if a direct
+import's module order changed, `closure-tables` if its table digests did, `closure-both` if both did (each against
+the parts the compile recorded, `UsageSidecar.importedClosureParts`), or none if no direct import's parts tell (one
+without a record, or a record without parts). -/
+public def closureCause (f : Facts m) : m (Option String) := do
+  let .ok usage ← f.usage | return none
+  let mut order := false
+  let mut tables := false
+  for mm in f.directModules do
+    let some (ro, rt) := usage.importedClosureParts.find? mm | continue
+    let some imp ← f.view mm | continue
+    let some (co, ct) := imp.closureParts? | continue
+    order := order || ro != co
+    tables := tables || rt != ct
+  return match order, tables with
+    | true, true => some "closure-both"
+    | true, false => some "closure-order"
+    | false, true => some "closure-tables"
+    | false, false => none
+
 /-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
 workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
 that its changes touch no name the compile resolved. Returns the modules whose provides changed, with their records
@@ -555,10 +575,13 @@ public def decide (f : Facts m) : m Decision := do
   -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
   -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
   -- does not take the shortcut must decide the same
-  if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
+  if ← f.closureChangedFast then
+    return .compile {rule := "closure-changed", cause? := ← closureCause f} closureChanged
   f.prefetch f.directModules
-  let some closure ← currentClosure f | return .compile {rule := "closure-changed"} closureChanged
-  unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
+  let some closure ← currentClosure f
+    | return .compile {rule := "closure-changed", cause? := ← closureCause f} closureChanged
+  unless closure == (← f.recordedClosure) do
+    return .compile {rule := "closure-changed", cause? := ← closureCause f} closureChanged
   let usage ← match ← f.usage with
     | .ok usage => pure usage
     | .error (site, why) => return .compile site why
@@ -573,9 +596,11 @@ public def decide (f : Facts m) : m Decision := do
     let kind ← f.kind mm
     if kind == .toolchain then continue
     -- why the module was used: its own machinery or one declaration's data (`extraUses`, LINUX-4034)
-    let (useKind?, declaration?) := extraUseOf usage.extraUses mm
+    let (kind?, decl?) := extraUseOf usage.extraUses mm
     let some recorded ← f.extraRecorded mm
-      | return .compile {rule := "extra-unrecorded", module? := mm, artifact? := ".usekey", useKind?, declaration?} <|
+      | return .compile
+          {rule := "extra-unrecorded", module? := mm, artifact? := ".usekey", useKind? := kind?,
+           declaration? := decl?} <|
           s!"its usage key does not record {mm}, whose machinery it used"
     match ← rowView f mm "whose machinery it used" with
     | .error d => return d
@@ -584,9 +609,9 @@ public def decide (f : Facts m) : m Decision := do
       let olean ← f.extraOlean mm
       unless olean && imp.moduleDigest == recorded do
         return .compile
-          (if olean then {rule := "extra-changed", module? := mm, useKind?, declaration?}
-           else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean", useKind?,
-             declaration?})
+          (if olean then {rule := "extra-changed", module? := mm, useKind? := kind?, declaration? := decl?}
+           else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean",
+                 useKind? := kind?, declaration? := decl?})
           s!"{mm}, whose machinery it used, changed"
   let keyed := f.closure.filter (!·.isModuleFile) |>.map (·.name)
   let modsys := f.closure.filter (·.isModuleFile) |>.map (·.name)
@@ -595,8 +620,9 @@ public def decide (f : Facts m) : m Decision := do
   unless ← edgesCurrent f do
     return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
   let some changed ← resolvedChanges? f usage
-    | return .compile {rule := "resolved-changed", construct? := constructsOf usage.wholeConstructs "resolved-all",
-          cause? := if usage.resolvedAll then some ModuleUsage.WholeCause.notKeyed.name else none}
+    | return .compile
+        {rule := "resolved-changed", construct? := constructsOf usage.wholeConstructs "resolved-all",
+         cause? := if usage.resolvedAll then some ModuleUsage.WholeCause.notKeyed.name else none}
         "a name it looked up, used or referred to may now resolve to another module"
   if let some (site, reason) ← kernelDuplicate? f usage changed then return .compile site reason
   for cm in f.closure do
@@ -618,8 +644,9 @@ public def decide (f : Facts m) : m Decision := do
     | .ok none => continue
     | .ok (some imp) =>
       unless imp.headerDigest.vouchedEq recorded do
-        return .compile {rule := "read-header", module? := mm, cause? := ModuleUsage.WholeCause.notKeyed.name,
-            construct? := constructsOf usage.wholeConstructs "header" (some mm)}
+        return .compile
+            {rule := "read-header", module? := mm, cause? := ModuleUsage.WholeCause.notKeyed.name,
+             construct? := constructsOf usage.wholeConstructs "header" (some mm)}
           s!"the ordered header of {mm} that it read changed"
   for (ext, mm, n, recorded) in usage.readDecls do
     match ← rowView f mm s!"whose {ext} entry of {n} it read" with
@@ -682,19 +709,28 @@ public def decide (f : Facts m) : m Decision := do
     for (cls, recorded) in usage.readInstances do
       let now := digest (instRows.getD cls #[])
       unless now.vouchedEq recorded do
-        return .compile {rule := "read-instances", extension? := instanceExtensionName,
-            cause? := cause instanceExtensionName}
+        return .compile
+            {rule := "read-instances", extension? := instanceExtensionName,
+             cause? := cause instanceExtensionName}
           s!"the instances of {cls} in its closure changed"
   f.prefetch <| ← usage.used.filterMapM fun (mm, _) => do
     return if (← f.kind mm) == .closure then some mm else none
-  for (mm, consts) in usage.used do
+  for (mm, consts) in usage.used, k in [0:usage.used.size] do
     match ← rowView f mm "whose constants it used" with
     | .error d => return d
     | .ok none => continue
     | .ok (some imp) =>
-      for (c, d) in consts do
+      for (c, d) in consts, j in [0:consts.size] do
         unless imp.own.find? c == some d do
-          return .compile {rule := "used-constant", module? := mm} s!"a constant it used, {c}, changed meaning"
+          -- which part changed (LINUX-4034): the statement, else its unfolding status, else only the body, from the
+          -- parts the compile recorded (`usedParts`) and the provider's now (`ownParts`); none if either is missing
+          let cause? := do
+            let was ← (← usage.usedParts[k]?)[j]?
+            let now ← imp.ownParts.find? c
+            some <| if was.hi != now.hi then "used-statement" else if was.lo != now.lo then "used-unfolding"
+              else "used-body"
+          return .compile {rule := "used-constant", module? := mm, declaration? := c, cause?}
+            s!"a constant it used, {c}, changed meaning"
   unless ← specProvidersUnchanged f usage do
     return .compile {rule := "spec-providers"} "a specialization-cache key it looked up has other providers"
   if let some mm ← untrustedModule? f then
