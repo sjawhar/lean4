@@ -33,8 +33,10 @@ compiles (`ModuleReads.load`): a missing record never stands for a clean one.
 
 Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs but the source, the header's load of the imports Lake
 builds (and, with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under
-the temporary directory, and under the compile's own directory. A compile-time read of the module's own source stays
-in the record, keyed by its bytes: Lake's source hash leaves line endings out. A file that a `needs` declaration also puts in the key (an
+the temporary directory, and under the compile's own directory, each only for a read whose spelling resolves
+completely, by real paths (a read that does not resolve is recorded, so that its later appearance changes the key). A
+compile-time read of the module's own source stays in the record, keyed by its bytes: Lake's source hash leaves line
+endings out. A file that a `needs` declaration also puts in the key (an
 `input_file` or `input_dir`) stays in the record: keying it twice is redundant, not wrong, and a trace's caption is no
 typed path (a custom target's trace can name a file whose content it does not hold). Not seen by the record: a raw
 system call (e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
@@ -189,17 +191,22 @@ public def realPathOrSelf (p : FilePath) : BaseIO String := do
   | .error _ => return normalizePath p
 
 /--
-The file that a read of `path` (normalized, with a `..` component) reached, as a path without `..`: its real path if it
-exists; else its parent's real path with its name; else `path` itself, whose `..` the filesystem resolves when the file
-is fingerprinted.
+The real path that `path` (normalized) resolves to through the filesystem now, if it resolves completely: the real
+path of the file it names; for a name at which nothing exists, not even a link, in a directory that resolves, that
+directory's real path with the name. `none` when any other component does not resolve: a missing directory, a dangling
+or looping link, an error other than a missing name. Only a path that resolves is ever left out of a record.
 -/
-def resolveDotDot (path : String) : BaseIO String := do
-  if let .ok r ← (IO.FS.realPath path).toBaseIO then return normalizePath r
+def resolvedRealPath? (path : String) : BaseIO (Option String) := do
+  if let .ok r ← (IO.FS.realPath path).toBaseIO then return some (normalizePath r)
   let fp := FilePath.mk path
-  if let (some parent, some name) := (fp.parent, fp.fileName) then
-    if name != ".." then
-      if let .ok r ← (IO.FS.realPath parent).toBaseIO then return normalizePath (r / name)
-  return path
+  match ← fp.symlinkMetadata.toBaseIO with
+  | .error (.noFileOrDirectory ..) => pure ()
+  | _ => return none
+  let (some parent, some name) := (fp.parent, fp.fileName) | return none
+  if name == ".." then return none
+  match ← (IO.FS.realPath parent).toBaseIO with
+  | .ok r => return some (normalizePath (r / name))
+  | .error _ => return none
 
 /-- The real paths of `paths` (`realPathOrSelf`). -/
 def realPaths (paths : Std.HashSet String) : BaseIO (Std.HashSet String) := do
@@ -214,9 +221,15 @@ inputs `handed` (absolute and normalized: the setup, plugins, dynlibs; not the s
 of it keys, since Lake's source hash leaves line endings out), the paths
 under each directory of `dropDirs`, the toolchain's files, and the handed imports' artifacts `imports` where their key
 covers them, and the package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now.
-A path is compared, left out and fingerprinted as the file its spelling names; a path with `..`, as the file the read
-reached (`resolveDotDot`), by real paths: a `..` after a link leads under the link's target, so cancelling it against
-the component before it can name a handed file the read never reached.
+
+The record keeps each read's own spelling (only `.` and empty components dropped), and the key fingerprints what that
+spelling resolves to through the filesystem at each check (`ModuleReads.refresh`): a link pointed elsewhere, or a file
+created where none was, changes the key. A read is left out only when its spelling resolves completely
+(`resolvedRealPath?`) to a real path in a left-out set: the same spelling as a handed file or import artifact, or the
+real path of one, or a real path under the real path of a left-out directory or the toolchain. A read whose spelling
+does not resolve (a missing directory, a dangling or looping link) is never left out: it is recorded, an existence
+probe included, so that its later appearance changes the key. No path is left out by its lexical prefix, nor by
+cancelling a `..` against the component before it, since after a link `..` leads under the link's target.
 
 An import artifact the header resolves that is not one of `imports` (e.g., a prebuilt `.olean` on the search path,
 which Lake does not build) stays in the record and is keyed by its bytes. The header's load of one of `imports` is
@@ -239,36 +252,27 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
   let .ok (sysroot : String) := j.getObjValAs? String "sysroot" | return (.unknown, false)
   let .ok (libDir : String) := j.getObjValAs? String "libDir" | return (.unknown, false)
   let toolDirs ← (toolDirs ++ #[sysroot, libDir]).mapM fun (d : String) => realPathOrSelf (FilePath.mk d)
+  let dropDirs ← dropDirs.mapM fun (d : String) => realPathOrSelf (FilePath.mk d)
   let mut files : Array (String × String) := #[]
   let mut seen : Std.HashSet String := {}
   let mut unchanged := true
-  -- The handed files and the left-out directories by their real paths, made once if a path with `..` needs them
-  let mut real? : Option (Std.HashSet String × Std.HashSet String × Array String) := none
+  -- The handed files and import artifacts by their real paths, made once, when a read needs them
+  let mut real? : Option (Std.HashSet String × Std.HashSet String) := none
   for r in reads do
     let some (r0 : String) := r[0]? | return (.unknown, false)
     let some (state : String) := r[1]? | return (.unknown, false)
     let some (phases : String) := r[2]? | return (.unknown, false)
-    let mut p := normalizePath r0
-    let mut handedHere := handed
-    let mut importsHere := imports
-    let mut dropHere := dropDirs
-    -- A path without `..` names the file its spelling names. A path with `..` names the file the read reached,
-    -- which, after a link, is under the link's target: it is compared by that file's real path with the real paths of
-    -- the handed files and the left-out directories, and fingerprinted at it
-    if (p.splitOn "/").contains ".." then
-      p ← resolveDotDot p
+    let p := normalizePath r0
+    if let some rp ← resolvedRealPath? p then
+      if dropDirs.any (isUnder · rp) || toolDirs.any (isUnder · rp) then continue
+      let importOut := !(cutoff && phases.contains 'c')
+      -- A spelling of a handed file that resolves now resolves to that file
+      if handed.contains p || (importOut && imports.contains p) then continue
       if real?.isNone then
-        real? := some (← realPaths handed, ← realPaths imports,
-          ← dropDirs.mapM fun (d : String) => realPathOrSelf (FilePath.mk d))
-      if let some (h, i, d) := real? then
-        handedHere := h
-        importsHere := i
-        dropHere := d
-    if handedHere.contains p || dropHere.any (isUnder · p) then continue
-    if importsHere.contains p && !(cutoff && phases.contains 'c') then continue
-    let rp ← realPathOrSelf p
-    if toolDirs.any (isUnder · rp) then continue
-    -- Two spellings of one file are one file, fingerprinted once; each spelling's state is checked
+        real? := some (← realPaths handed, ← realPaths imports)
+      if let some (h, i) := real? then
+        if h.contains rp || (importOut && i.contains rp) then continue
+    -- A spelling read twice is fingerprinted once; the state of each read is checked
     if seen.contains p then
       unchanged := unchanged && (← readState p) == state
       continue
