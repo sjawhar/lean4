@@ -3,7 +3,12 @@
 `lean --usage=U --usekey=P` writes `P`, the part of the module's usage key (`.usekey`) that is a function of the
 compile's own inputs and outputs (`Lean.ModuleUsage.writeUsekeyPart`). Lake joins it with the fields only Lake has
 (`local`, `input`, `closure`) into the `.usekey`, whose format (`usekeyVersion` 24) and bytes do not change. A
-service action declares `P` as an output, so an all-cached build fetches it instead of computing the key.
+service action declares `P` as an output, so an all-cached build fetches it instead of computing the key. With
+`--usage-compact=K`, Lean also writes `K`, the compact record of the `.usage` that the usage index keeps; an all-cached
+build fetches `K` only for the index, apart from `P`.
+
+This is format version 2. Version 1 held the compact record as a third segment of `P`, with a header field `compact`
+for its size.
 
 Baseline for "today": `fork/v4.36-cachehit-perf` at 6de27841c94d, `src/lake/Lake/Build/UsageCutoff.lean`
 (`Module.writeUsekey`, `UsageSidecar.importerJson`, `modsysHash`, `PrefilterUsage`).
@@ -12,24 +17,27 @@ Baseline for "today": `fork/v4.36-cachehit-perf` at 6de27841c94d, `src/lake/Lake
 
 - `--usekey=FILE` (long option only). Without both `-o` and `--usage`, `lean` prints an error and exits with code 1
   before it elaborates.
-- Lean writes `FILE` once, after the `.usage` (it is the last output), by replacing it (`writeFileReplacing`).
+- `--usage-compact=FILE` (long option only). Without `--usekey`, `lean` prints an error and exits with code 1 before it
+  elaborates.
+- Lean writes the compact record first, then `P`, after the `.usage` (`P` is the last output), each once, by replacing
+  it (`writeFileReplacing`).
 - What it reads: `importArts` of the `--setup` file (empty without one), the `.olean` it wrote at `-o`, and the data it
   wrote to the `.usage`. It reads no other module's `.usage`, `.usekey` or pack.
-- Service action: `--usekey=usekey.part` comes right after `--usage=<lib>/M.usage` in argv, and `usekey.part` is a
-  declared output (a fixed name in the input root, as `reads.json`). A local compile: Lake chooses the path.
+- Service action: `--usekey=usekey.part --usage-compact=usage.compact` come right after `--usage=<lib>/M.usage` in
+  argv, and `usekey.part` and `usage.compact` are declared outputs (fixed names in the input root, as `reads.json`). A
+  local compile: `--usekey=<lib>/M.usekey.part --usage-compact=<lib>/M.usage.compact`, as Lake chooses.
 
 ## Bytes
 
 ```
-P = H 0x0A I C
+P = H 0x0A I
 ```
 
 - `H`, the header: one JSON object, UTF-8, printed as `Json.compress` prints it (keys in byte order, no whitespace).
   It holds no byte `0x0A`.
 - `I`, the importer segment: `header.importer` bytes.
-- `C`, the compact segment: `header.compact` bytes.
-- `size P = size H + 1 + header.importer + header.compact`. A reader refuses `P` (writes no key) if the size differs,
-  `H` does not parse, a field is missing or has another JSON type, or `version` is not `1`.
+- `size P = size H + 1 + header.importer`. A reader refuses `P` (writes no key) if the size differs, `H` does not
+  parse, a field is missing or has another JSON type, or `version` is not `2`.
 
 Value forms:
 - digest: a string of 32 lowercase hex digits (`toJson Lean.ModuleUsage.Digest`).
@@ -42,16 +50,15 @@ The keys, in this order:
 
 | Key | JSON type | Value |
 |---|---|---|
-| `compact` | number | `size C`; `0` when there is no compact record (below). |
 | `extra` | array of `[name, digest \| null, digest \| null]` | One element per entry of the `.usage`'s `extra` list, in its order, with duplicates (the list can name a module more than once). For module `m`: the XXH3-128 (`Lean.ModuleUsage.fileDigest`) of the file `(importArts.find? m).bind (·.olean?)`, or `null` when there is none; then `m`'s entry of the `.usage`'s `importedDigests`, or `null` when it has none. |
 | `importedClosures` | array of `[name, digest]` | The `.usage`'s `importedClosures`, as it has them (sorted by `Name.quickLt`, each name once). |
 | `importer` | number | `size I`. |
 | `modsys` | digest | `modsysHash` of `importArts` as today: `Enc` from `{}`; for each `(m, arts)` of `importArts` in its order (`NameMap`, `Name.quickCmp`) with `arts.oleanServer?.isSome`, `.name m`, `.nat arts.toArrays.flatten.size`, then `.digest (fileDigest p)` for each `p` of `arts.toArrays.flatten` in order; then `finish`. |
 | `olean` | digest | `fileDigest` of the `-o` file, read once after Lean wrote it. |
 | `oleanSha` | digest | `Lean.ModuleUsage.Digest.ofBytes` (the first 128 bits of SHA-256) of the same bytes. A client compares its hex with the first 32 hex digits of the SHA-256 that a service's record gives for the `.olean`, and `usage` likewise with the record's `.usage`, so that a part from a run whose record names other bytes gets no key. |
-| `refused` | `null` or string | `"uncovered"` when a module of `importArts` is not among the `.usage`'s `digested` names: Lake writes no key ("a workspace module of its closure had no digests when it compiled"). When it is not `null`, `importer` and `compact` are `0`, and the other fields still hold their values. |
+| `refused` | `null` or string | `"uncovered"` when a module of `importArts` is not among the `.usage`'s `digested` names: Lake writes no key ("a workspace module of its closure had no digests when it compiled"). When it is not `null`, `importer` is `0`, the compact record is empty, and the other fields still hold their values. |
 | `usage` | digest | `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` bytes Lean wrote. |
-| `version` | number | `1`, this format. |
+| `version` | number | `2`, this format. |
 
 ## Segment `I`: the importer view
 
@@ -63,12 +70,13 @@ that `own` and `importedClosures` follow `NameMap` order: sorted by `Name.quickC
 of the name's last entry in the `.usage`. (The `.usage` already writes both sorted, and `own` has no repeated name;
 the rule fixes the bytes if it ever has one.) Lake puts `I` unchanged as the value of the key's `importer`.
 
-## Segment `C`: the compact record
+## The compact record (`--usage-compact`)
 
 `Lean.ModuleUsage.PrefilterUsage.encode p header.usage` with `p` the `.usage`'s `noskip`, the names of its
 `digested` entries in order, its `used`, the names of its `extra` entries in order (duplicates kept) and its
-`specLookups`: the bytes Lake's `compactUsageToWrite?` writes today. Empty (`compact` = `0`) when `encode` gives
-`none` (a number component of 2^64 or more) or `refused` is not `null`.
+`specLookups`: the bytes Lake's `compactUsageToWrite?` writes today, and the bytes version 1 held as its segment `C`.
+The file is empty when `encode` gives `none` (a number component of 2^64 or more) or `refused` is not `null`, and it is
+written either way, since a service action's declared outputs must exist.
 
 ## The joined key (Lake)
 
@@ -123,5 +131,5 @@ Lake keeps `UsageSidecar.toPrefilter` and `PrefilterUsage.coversClosure`, which 
 ## Code ownership
 
 Lean side (`src/Lean/**`, `src/util/shell.cpp` for the option table, tests, this file): `writeUsekeyPart`,
-`--usekey`, the Prefilter module. Lake side (`src/lake/**`): `acceptUsekey`, the argv and outputs, the joining, and
-the switch of Lake's readers to the Prefilter module.
+`--usekey`, `--usage-compact`, the Prefilter module. Lake side (`src/lake/**`): `acceptUsekey`, the argv and outputs,
+the joining, and the switch of Lake's readers to the Prefilter module.
