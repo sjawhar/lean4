@@ -1438,6 +1438,7 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
   let sidecars ← hashes.sidecarReads.get
   let had ← hashes.facts.get
   let (snap, taken) ← bindFacts hashes importArts (mods.filter fun m => !had.contains m && !sidecars.contains m)
+  let afterFacts ← stepClock
   let facts ← hashes.facts.get
   let mut fast : Array (Name × ImportRead) := #[]
   let mut slow : Array Name := #[]
@@ -1456,11 +1457,18 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     fast := fast.push (m, r)
   unless fast.isEmpty do
     reads.modify fun all => fast.foldl (fun a (m, r) => a.insert m r) all
+  let afterFast ← stepClock
   if slow.isEmpty then
     publishFacts { frozen, taken }
-    if stepTimesOn then noteStepCounts "readImports" start [mods.size, taken, fast.size, 0, 0]
+    if stepTimesOn then
+      noteStepCounts "readImports" start [mods.size, taken, fast.size, 0, 0]
+      noteStepCounts "readImports.facts" start [afterFacts - start]
+      noteStepCounts "readImports.fast" afterFacts [afterFast - afterFacts]
     return
+  let sidecarNs ← IO.mkRef 0
+  let bindNs ← IO.mkRef 0
   let runs ← parallelRuns slow fun m => do
+    let readStart ← stepClock
     let (read, stamp?, fresh) ← match sidecars[m]? with
       | some (read, stamp?) => pure (read, stamp?, false)
       | none => match facts[m]? with
@@ -1468,7 +1476,12 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
         | none => do
           let r ← loggedRun (readImportSidecarsOf? importArts m)
           pure ((r.1, r.2.map (·.1)), r.2.toOption.bind (·.2), true)
+    let bindStart ← stepClock
     let (b, olean?) ← readImportUsage? hashes read
+    if stepTimesOn then
+      let bindEnd ← IO.monoNanosNow
+      sidecarNs.modify (· + (bindStart - readStart))
+      bindNs.modify (· + (bindEnd - bindStart))
     return (if fresh then some (read, stamp?) else none, b, olean?, read, stamp?)
   reads.modify fun reads => Id.run do
     let mut reads := reads
@@ -1490,7 +1503,11 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     let sidecar := olean.withExtension (if modsys then "usage" else "usekey")
     imports := imports.push (m, ← ImportFact.make olean modsys sidecar stamp read? olean?)
   publishFacts { imports, frozen, taken, read }
-  if stepTimesOn then noteStepCounts "readImports" start [mods.size, taken, fast.size, slow.size, read]
+  if stepTimesOn then
+    noteStepCounts "readImports" start [mods.size, taken, fast.size, slow.size, read]
+    noteStepCounts "readImports.facts" start [afterFacts - start]
+    noteStepCounts "readImports.fast" afterFacts [afterFast - afterFacts]
+    noteStepCounts "readImports.slow" afterFast [(← IO.monoNanosNow) - afterFast, ← sidecarNs.get, ← bindNs.get]
 
 /--
 `readImportUsage?` of `m`, read once per decision (`readImports`, `ContentHashes.imports`). Logs what that read logged
