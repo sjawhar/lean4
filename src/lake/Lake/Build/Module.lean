@@ -2050,23 +2050,30 @@ def Module.serviceRecordOf? (mod : Module) (arts : ModuleOutputArtifacts) : JobM
 (`--usekey`, `UsekeyPart`): a fixed name, so that every module's action names it the same way. -/
 def remoteUsekeyPartName : String := "usekey.part"
 
-/-- The cutoff records declared as outputs of a module's service action: the `.usage`, the `.resolved`, and the part of
-the `.usekey` the compile writes (`--usekey`, `UsekeyPart`), at a fixed name in the input root. -/
+/-- The path in a module's service action's input root at which its compile writes the compact record of its `.usage`
+(`--usage-compact`), a fixed name as `remoteUsekeyPartName` is. -/
+def remoteUsageCompactName : String := "usage.compact"
+
+/-- The cutoff records declared as outputs of a module's service action: the `.usage`, the `.resolved`, the part of the
+`.usekey` the compile writes (`--usekey`, `UsekeyPart`) and the compact record of its `.usage` (`--usage-compact`), the
+last two at fixed names in the input root. -/
 def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath) := [
   (remoteLibPath mod "usage", "usage", mod.usageFile),
   (remoteLibPath mod "resolved", "resolved", mod.resolvedFile),
-  (remoteUsekeyPartName, remoteUsekeyPartName, mod.usekeyPartFile)]
+  (remoteUsekeyPartName, remoteUsekeyPartName, mod.usekeyPartFile),
+  (remoteUsageCompactName, remoteUsageCompactName, mod.usageCompactFile)]
 
 /--
-Whether the cutoff record `ext` (`usage` or `resolved`) of a module's service outputs stays with the build service when
-Lake takes the outputs: it is not materialized, and the module's pack names it by the service's digest
-(`UsagePack.PartData.remote`), which a reader fetches when it reads the record (`Lake.readSidecarBytes?`). The
-`.resolved` always: only decisions about the module itself read it. The `.usage` when the outputs hold the compile's
-part of the usage key (`hasKeyPart`, `remoteUsekeyPartName`), so that Lake makes the key without reading the `.usage`,
-and the module is not a module-system file (`isModule`), whose importers read its `.usage`.
+Whether the cutoff record `ext` of a module's service outputs stays with the build service when Lake takes the
+outputs: it is not materialized, and the module's pack names it by the service's digest (`UsagePack.PartData.remote`),
+which a reader fetches when it reads the record (`Lake.readSidecarBytes?`). The `.resolved` always: only decisions about
+the module itself read it. The compact record of the `.usage` (`remoteUsageCompactName`) always: only a usage index
+lookup's pre-filter reads it, and the index entry names it by its digest. The `.usage` when the outputs hold the
+compile's part of the usage key (`hasKeyPart`, `remoteUsekeyPartName`), so that Lake makes the key without reading the
+`.usage`, and the module is not a module-system file (`isModule`), whose importers read its `.usage`.
 -/
 def lazyRemoteRecord (isModule hasKeyPart : Bool) (ext : String) : Bool :=
-  ext == "resolved" || (ext == "usage" && hasKeyPart && !isModule)
+  ext == "resolved" || ext == remoteUsageCompactName || (ext == "usage" && hasKeyPart && !isModule)
 
 /-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
 file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`). -/
@@ -2578,11 +2585,12 @@ where
 /--
 Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
 (`Module.skipOrBuild`); otherwise it is computed here. Only with usage cutoff enabled does Lean
-record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`) and write its part of the
-`.usekey` (`--usekey`), from which Lake makes the `.usekey` (`Module.acceptUsekey`); Lake then packs the three into
-the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the key's part must equal is taken from `hashes?`,
-the module's decision before the compile (`Module.skipOrBuild`), if given: the files it hashed were read before the
-compile, which makes the comparison stricter (`usekeyBefore`).
+record usage (`--usage`: digests in the `.olean`, the `.usage` and the `.resolved`), write its part of the
+`.usekey` (`--usekey`), from which Lake makes the `.usekey` (`Module.acceptUsekey`), and write the compact record of the
+`.usage` (`--usage-compact`), which the usage index keeps (`Module.indexUsage`); Lake then packs the `.usage`, the
+`.resolved` and the `.usekey` into the module's `.usepack` (`Module.packUsageRecords`). The `modsysHash` the key's part
+must equal is taken from `hashes?`, the module's decision before the compile (`Module.skipOrBuild`), if given: the
+files it hashed were read before the compile, which makes the comparison stricter (`usekeyBefore`).
 -/
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup := none)
@@ -2592,12 +2600,16 @@ def Module.buildLean
   buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
   let usage ← usageCutoffEnabled
   let args := mod.weakLeanArgs ++ mod.leanArgs
-  let args := if usage then args ++ #[s!"--usage={mod.usageFile}", s!"--usekey={mod.usekeyPartFile}"] else args
+  let args := if usage then
+      args ++ #[s!"--usage={mod.usageFile}", s!"--usekey={mod.usekeyPartFile}",
+        s!"--usage-compact={mod.usageCompactFile}"]
+    else args
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
   removeFileIfExists mod.usekeyPartFile
+  removeFileIfExists mod.usageCompactFile
   let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? (roots? := memoRoots? presetup)
     else pure none
   withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
@@ -2609,9 +2621,14 @@ def Module.buildLean
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
     let part? := (← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO).toOption
+    let compact? : Option UsagePack.PartData ← if indexed then do
+        let bytes? := (← (IO.FS.readBinFile mod.usageCompactFile).toBaseIO).toOption
+        pure <| bytes?.bind fun bytes => if bytes.isEmpty then none else some (.held bytes)
+      else pure none
     let key? ← mod.acceptUsekey presetup setup.importArts part? (some modsysBefore) untrustedBefore?
-      (inputHash? := some depTrace.hash) (keep := indexed) (roots? := memoRoots? presetup)
+      (inputHash? := some depTrace.hash) (keep := indexed) (compact? := compact?) (roots? := memoRoots? presetup)
     removeFileIfExists mod.usekeyPartFile
+    removeFileIfExists mod.usageCompactFile
     mod.packUsageRecords key?
   return arts
 
@@ -2881,6 +2898,8 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
     let some usage := arts.usagePath? | return none
     unless (arts.usepack? <|> arts.usage?).isSome do return none
     compactUsageToWrite? compact usekey usage (kept? := some (mod.name, keyHash))
+  -- a record the build service holds is not written: a lookup then reads the `.usage` (`readCandidateUsage?`)
+  let compact? := compact?.bind fun | .held bytes => some bytes | .remote _ => none
   cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact? (remote? := remote?)
 
@@ -3104,12 +3123,16 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let some inputs := inputs? | return none
     let .ok part ← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO | return none
     unless ← timedStep mod.name "fin.partDigest" (partNamed part) do return none
-    -- the compact record is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`)
+    -- the compact record is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`),
+    -- by the service's digest: Lake does not materialize it (`lazyRemoteRecord`)
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
+    let compact? : Option UsagePack.PartData := if !indexed then none else
+      (record.outputs.get? remoteUsageCompactName).bind fun o =>
+        if o.digest.size == 0 then none else some (.remote o.digest)
     timedStep mod.name "fin.acceptUsekey" <|
     mod.acceptUsekey presetup inputs.importArts (some part) none inputs.untrusted?
-      (inputHash? := some depTrace.hash) (keep := indexed) (roots? := inputs.roots?)
+      (inputHash? := some depTrace.hash) (keep := indexed) (compact? := compact?) (roots? := inputs.roots?)
       (recorded? := some fun ext => (record.outputs.get? ext).map (·.digest.hash))
   removeFileIfExists mod.usekeyPartFile
   timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usage, resolved))
@@ -3321,7 +3344,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let postpone := presetup.isModule && presetup.postponeCompile
   let mut argv := #[s!"{head.sysroot}/bin/lean"]
   argv := argv ++ mod.weakLeanArgs ++ mod.leanArgs
-  if usage then argv := argv ++ #[s!"--usage={remoteLibPath mod "usage"}", s!"--usekey={remoteUsekeyPartName}"]
+  if usage then
+    argv := argv ++ #[s!"--usage={remoteLibPath mod "usage"}", s!"--usekey={remoteUsekeyPartName}",
+      s!"--usage-compact={remoteUsageCompactName}"]
   argv := argv.push srcRel
   argv := argv ++ #["-o", oleanRel, "-i", ileanRel]
   unless postpone do

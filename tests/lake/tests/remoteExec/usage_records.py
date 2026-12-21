@@ -15,9 +15,10 @@ PACKAGE = 'cutoff'
 REMOTE_LIB = f'lib/{PACKAGE}.0/'
 LEGACY = {'u', 'v', 'k'}
 KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'closure', 'extra', 'importer', 'input'}
-# The compile's part of the usage key (`doc/dev/usekey-part.md`): a service action's output at this fixed name in the
-# input root, recorded under the same name
+# The compile's part of the usage key (`doc/dev/usekey-part.md`) and the compact record of its `.usage`
+# (`--usage-compact`): a service action's outputs at these fixed names in the input root, recorded under the same names
 USEKEY_PART = 'usekey.part'
+USAGE_COMPACT = 'usage.compact'
 
 
 def read_json(path):
@@ -63,8 +64,9 @@ def check_requests(log, tree, enabled, inventory):
         source = f'src/{rel}.lean'
         out = REMOTE_LIB + rel
         argv, outputs = req['argv'], req['outputs']
-        usage = [arg for arg in argv if arg.startswith('--usage')]
+        usage = [arg for arg in argv if arg.startswith('--usage=')]
         usekey = [arg for arg in argv if arg.startswith('--usekey')]
+        compact = [arg for arg in argv if arg.startswith('--usage-compact')]
         records = {name for name in outputs if name.endswith(('.usage', '.resolved'))}
         files = [file for file in req['files'] if file['rel'] == source]
         inputs = [item for item in req['inputs'] if item['rel'] == source]
@@ -73,13 +75,17 @@ def check_requests(log, tree, enabled, inventory):
             assert usage == [f'--usage={out}.usage'], (target, 'missing --usage', argv)
             assert usekey == [f'--usekey={USEKEY_PART}'] and argv[argv.index(usage[0]) + 1] == usekey[0], \
                 (target, 'missing --usekey after --usage', argv)
-            assert records == {out + '.usage', out + '.resolved'} and USEKEY_PART in outputs, (target, outputs)
+            assert compact == [f'--usage-compact={USAGE_COMPACT}'] and \
+                argv[argv.index(usekey[0]) + 1] == compact[0], (target, 'missing --usage-compact after --usekey', argv)
+            assert records == {out + '.usage', out + '.resolved'} and USEKEY_PART in outputs and \
+                USAGE_COMPACT in outputs, (target, outputs)
             assert [{k: v for k, v in file.items() if k != 'path'} for file in files] == \
                 [{'rel': source, 'contents': source_bytes.decode('utf-8')}], (target, files)
             assert os.path.samefile(files[0]['path'], tree / f'{rel}.lean'), (target, files)
             assert not inputs, (target, inputs)
         else:
-            assert not usage and not usekey and not records and USEKEY_PART not in outputs and not files, (target, req)
+            assert not usage and not usekey and not compact and not records and USEKEY_PART not in outputs and \
+                USAGE_COMPACT not in outputs and not files, (target, req)
             item, = inputs
             assert item['path'], item
 
@@ -105,7 +111,7 @@ def service_record(actions, cas, target, base, parts):
     for output in result['outputs']:
         rel = output['rel']
         assert rel in action['outputs'], (target, rel)
-        if rel == USEKEY_PART:
+        if rel in (USEKEY_PART, USAGE_COMPACT):
             actual[rel] = {'digest': output['digest'], 'executable': output['executable']}
             continue
         # Separate the module path from the extension, which may itself contain a dot.

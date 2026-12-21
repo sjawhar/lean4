@@ -2681,13 +2681,14 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
 What `Module.acceptUsekey` made of a compile of this process whose outputs the usage index records next
 (`Module.indexUsage`): the hash of the key's bytes (`Hash.ofByteArray`), the name of the compile's usage-index entry
 (`usageIndexName` of those bytes: the hash of the key without its `input`), and the compact record of the compile's
-`.usage` that the compile wrote (`UsekeyPart.compact`). The index takes them instead of reading the key and the
-`.usage` again, once it has checked that the key in the module's pack has that hash.
+`.usage` that the compile wrote (`--usage-compact`), held for a local compile or named by the build service's digest
+for a service action, `none` if it wrote none. The index takes them instead of reading the key and the `.usage`
+again, once it has checked that the key in the module's pack has that hash.
 -/
 structure KeptKey where
   keyHash : Hash
   indexName : Hash
-  compact : ByteArray
+  compact? : Option UsagePack.PartData
 
 /--
 The keys this process's compiles made (`KeptKey`), by module: an entry is removed when the usage index takes its
@@ -2713,13 +2714,13 @@ def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
   return none
 
 /-- The format version of the part of a `.usekey` that Lean writes (`UsekeyPart`). -/
-def usekeyPartVersion : Nat := 1
+def usekeyPartVersion : Nat := 2
 
 /--
 The part of a module's `.usekey` that Lean writes in the module's compile (`--usekey`,
 `Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`): what the key takes from the compile's own inputs and
 outputs. Its bytes are a header, one line of JSON, then the `importer` object of the key, exactly as the key embeds
-it, and the compact record of the `.usage` (`Lean.ModuleUsage.PrefilterUsage.encode`), whose sizes the header gives.
+it, whose size the header gives. The compact record of the `.usage` is a file of its own (`--usage-compact`).
 -/
 structure UsekeyPart where
   /-- `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` the compile wrote. -/
@@ -2742,8 +2743,6 @@ structure UsekeyPart where
   refused? : Option String
   /-- The `importer` object of the key. -/
   importer : ByteArray
-  /-- The compact record of the `.usage`; empty if there is none. -/
-  compact : ByteArray
 
 /-- The position of the first byte `10` (`\n`) of `b` from `i` on. -/
 def findNewline (b : ByteArray) (i : Nat) : Option Nat :=
@@ -2759,9 +2758,8 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
   let version ← j.getObjValAs? Nat "version"
   unless version == usekeyPartVersion do throw s!"it has version {version}, not {usekeyPartVersion}"
   let importerSize ← j.getObjValAs? Nat "importer"
-  let compactSize ← j.getObjValAs? Nat "compact"
   let start := nl + 1
-  unless bytes.size == start + importerSize + compactSize do throw "its size is not the one its header gives"
+  unless bytes.size == start + importerSize do throw "its size is not the one its header gives"
   let importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
     (init := {}) fun m (n, d) => m.insert n.name d
   let extra ← (← (← j.getObjVal? "extra").getArr?).mapM fun e => do
@@ -2775,8 +2773,7 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
     modsys := ← j.getObjValAs? ModuleUsage.Digest "modsys"
     importedClosures, extra
     refused? := ← j.getObjValAs? (Option String) "refused"
-    importer := bytes.extract start (start + importerSize)
-    compact := bytes.extract (start + importerSize) bytes.size
+    importer := bytes.extract start bytes.size
   }
 
 /--
@@ -2815,9 +2812,10 @@ module's `.usage` need not describe the `.olean` the compile read. That check is
 result as the compile started, and it is run again here. Another workspace can rebuild that dependency while this
 module compiles, so a module untrusted when the compile read it can have an ordinary key by the time the compile ends;
 the key is made only when neither the state the compile read nor the state now has an untrusted closure module.
-With `keep`, it keeps what the usage index reads of the compile, the key's hash and entry name and the compact record
-(`KeptKey`), so that the index does not read them again (`Module.indexUsage`). The key requires matching source stamps
-from before the source was hashed and after the compile (`sourceKeyMetadata?`), even if the old bytes were restored.
+With `keep`, it keeps what the usage index reads of the compile, the key's hash and entry name and `compact?`, the
+compact record the compile wrote (`KeptKey`), so that the index does not read them again (`Module.indexUsage`). The key
+requires matching source stamps from before the source was hashed and after the compile (`sourceKeyMetadata?`), even
+if the old bytes were restored.
 With `roots?` (`memoRoots?`), the check for an untrusted closure module may come from the build's memo
 (`untrustedClosureModule?`). With `recorded?`, the digest a service run's record names for each output, by its
 extension, the record must name the `.usage` and the `.olean` the compile wrote (the part's `usage` and `oleanSha`,
@@ -2826,8 +2824,8 @@ which its SHA-256 digests begin with), or there is no key. Counted in `BuildCont
 -/
 public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (part? : Option ByteArray) (modsysBefore? : Option ModuleUsage.Digest) (untrustedBefore? : Option Name)
-    (inputHash? : Option Hash := none) (keep := false) (roots? : Option (Array Module) := none)
-    (recorded? : Option (String → Option String) := none) :
+    (inputHash? : Option Hash := none) (keep := false) (compact? : Option UsagePack.PartData := none)
+    (roots? : Option (Array Module) := none) (recorded? : Option (String → Option String) := none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2887,7 +2885,7 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
     -- does not cache; an entry no build takes is dropped at the next insert past `maxKeptKeys`
     keptKeys.atomically <| modify fun m =>
-      (if m.size ≥ maxKeptKeys then {} else m).insert mod.name {keyHash, indexName, compact := part.compact}
+      (if m.size ≥ maxKeptKeys then {} else m).insert mod.name {keyHash, indexName, compact?}
   return some key
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
@@ -3175,20 +3173,22 @@ The compact record (`PrefilterUsage.encode`) of the `.usage` at the sidecar path
 the compile whose `.usekey` is at `usekeyFile` (`hasCompactUsage`), or the `.usage` cannot be read or parsed, or has
 another format version (the record is then never read in its place). With `kept?`, module `m` and the hash of that
 key's bytes, the record is the one this process's compile of `m` wrote when it made that key (`KeptKey`, which it
-removes; `none` if it wrote none), without reading the `.usage`, if the key it made has that hash.
+removes; `none` if it wrote none), held or named by the build service's digest, without reading the `.usage`, if the
+key it made has that hash.
 -/
 public def compactUsageToWrite? (compactFile usekeyFile usageFile : FilePath)
-    (kept? : Option (Name × Hash) := none) : BaseIO (Option ByteArray) := do
+    (kept? : Option (Name × Hash) := none) : BaseIO (Option UsagePack.PartData) := do
   if let some (m, keyHash) := kept? then
     if let some k ← keptKeys.atomically (modifyGet fun s => (s[m]?, s.erase m)) then
       if k.keyHash == keyHash then
-        if k.compact.isEmpty || (← hasCompactUsage compactFile usekeyFile) then return none
-        return some k.compact
+        let some compact := k.compact? | return none
+        if (← hasCompactUsage compactFile usekeyFile) then return none
+        return some compact
   let .ok (some bytes) ← (UsagePack.readSidecarBytes? usageFile).toBaseIO | return none
   let usage := ModuleUsage.Digest.ofBytes bytes
   if (← hasCompactUsage compactFile usekeyFile) then return none
   let some parsed := (UsageSidecar.parse? bytes).toOption.join | return none
-  return parsed.toPrefilter.encode usage
+  return some (.held (parsed.toPrefilter.encode usage))
 
 /--
 Reads what the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: from the compile's
