@@ -419,6 +419,14 @@ EOF
     --outputs "$NW/N15.outputs.jsonl" --lake "$LAKE_REMOTE_EXEC_LOG" --fake "$FAKE_LOG" "${promoted[@]}" \
     Nat0.Tac:c.o.export=.lake/build/ir/Nat0/Tac.c.o.export Nat0.Use:c.o.export=.lake/build/ir/Nat0/Use.c.o.export \
     Nat0.Tac:dynlib=.lake/build/lib/lean/native_Nat0_Tac.so Nat0.Use:dynlib=.lake/build/lib/lean/native_Nat0_Use.so
+  # Each promoted module's trace names the cache entry of the record in its tree, the promotion's marker: the
+  # promotion hashes the rewritten record again (`Module.clearOutputHashes`), not the local compile's record
+  for mod in "${promoted[@]}"; do
+    test_cmd "$PYTHON" -c 'import json, sys
+rd = json.load(open(sys.argv[1]))["outputs"]["rd"]
+sys.exit(open(sys.argv[2], "rb").read() != open(sys.argv[3] + "/artifacts/" + rd, "rb").read())' \
+      ".lake/build/lib/lean/${mod//./\/}.trace" ".lake/build/lib/lean/${mod//./\/}.reads.json" "$LAKE_CACHE_DIR"
+  done
   logs N15-again
   test_run build --no-build Use2 Nat0:shared
   test_run build Use2 Nat0:shared

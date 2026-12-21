@@ -660,17 +660,36 @@ hard links into them, and writes no temporary copies there.
 builtin_initialize noHardLinkDirs : IO.Ref (Array (FilePath × IO.Error)) ← IO.mkRef #[]
 
 /--
+Replaces `file` by a hard link to the cache entry `entry`, which holds the same bytes (`Cache.insertEntry`): a link at a
+temporary name, renamed over `file`, so that no write changes either file's bytes. On any error `file` stays as it is,
+which is logged at the verbose level.
+-/
+def linkToEntry (entry file : FilePath) : LogIO Unit := do
+  let tmp := file.addExtension "relink"
+  let link : IO Unit := do
+    removeFileIfExists tmp
+    IO.FS.hardLink entry tmp
+    IO.FS.rename tmp file
+  if let .error e ← link.toBaseIO then
+    discard <| (removeFileIfExists tmp).toBaseIO
+    logVerbose s!"could not link {file} to its cache entry {entry}, keeping the file: {e}"
+
+/--
 Makes the entry of `cache` for the artifact `descr` hold the build output `file`, whose contents
 Lake has just hashed to `descr.hash`. `bytes` are what the entry holds: those contents, with
 normalized line endings if `text`.
 
 A file that already has the entry's name is kept if it is `file` itself (e.g., `file` was restored
-from the entry as a hard link) or has the artifact's hash, or if it cannot be read. Any other file
-there (e.g., the first part of the output, left by a write that stopped part way) is moved into the
-quarantine directory, with a warning, and replaced. Without this, the build would map its input to
-those bytes, and every later restore would serve them. If that file cannot be moved, the insert
-fails, where a restore only reports it (`describeQuarantine`): the file would keep the entry's name,
-and the build would map its input to it.
+from the entry as a hard link) or has the artifact's hash, or if it cannot be read. When it has the
+artifact's hash and is another file (another module's output with the same bytes, such as a read
+record, `Lake.ModuleReads`, which many modules share), `file` is replaced by a hard link to it
+(`linkToEntry`), so that each output is the cache's entry, as the outputs stamp requires
+(`Module.unchangedOutputs?`). Any other file there (e.g., the first part of the output, left by a
+write that stopped part way) is moved into the quarantine directory, with a warning, and replaced.
+Without this, the build would map its input to those bytes, and every later restore would serve
+them. If that file cannot be moved, the insert fails, where a restore only reports it
+(`describeQuarantine`): the file would keep the entry's name, and the build would map its input to
+it.
 
 A new binary entry is a hard link to `file` where the file system allows it. A text entry is always
 written, because its normalized bytes can differ from those of `file` (e.g., in line endings).
@@ -695,6 +714,8 @@ def Cache.insertEntry
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
+        -- A text entry holds normalized bytes, which can differ from `file`'s
+        unless text do linkToEntry entry file
         return true
       match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
       | .ok moved =>

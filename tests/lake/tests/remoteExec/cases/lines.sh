@@ -111,12 +111,45 @@ row_L5d() (
   log_to L5d-local
   FAKE_UNREACHABLE=1 test_run build Rx
   lines L5d-local --modules "$MODS" --expect '*:result=local,action=null,outputs=null,exitCode=0,code=null'
+  # The five read records have the same bytes, so they are one Lake cache entry, and each module's record is that
+  # entry (`Cache.insertEntry` links an output to an entry that already holds its bytes), as the stamp below requires
+  local lib=.lake/build/lib/lean r
+  for r in Rx/B Rx/C Rx/M Rx; do test_exp "$lib/Rx/A.reads.json" -ef "$lib/$r.reads.json"; done
+  test_exp -n "$(find "$LAKE_CACHE_DIR/artifacts" -name '*.reads.json' -samefile "$lib/Rx/A.reads.json" -print -quit)"
   log_to L5d
   test_run build Rx
   lines L5d --modules "$MODS" --expect '*:result=stamp,action=null,outputs=null,code=null'
   enter L5d-fresh; export LAKE_CACHE_DIR="$LW/L5d.cache"; log_to L5d-fresh
   test_run build Rx
   lines L5d-fresh --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
+)
+
+# L5i: L5d's fallback build, whose five read records are one Lake cache entry; then a service build after an edit of
+# Rx.B runs Rx.B, Rx.C and Rx on the service, which promotes Rx.A (a local compile has no service record), and the
+# promotion writes Rx.A's record anew, with the marker of a compile whose reads were not recorded. It replaces the
+# file and writes none in place: Rx.M's record and the entry, which the promotion does not touch, keep the fallback's
+# record, and are still one file
+row_L5i() (
+  enter L5i
+  export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  log_to L5i-local
+  FAKE_UNREACHABLE=1 test_run build Rx
+  local lib=.lake/build/lib/lean entry
+  entry=$(find "$LAKE_CACHE_DIR/artifacts" -name '*.reads.json' -samefile "$lib/Rx/M.reads.json" -print -quit)
+  test_exp -n "$entry"
+  test_exp "$lib/Rx/A.reads.json" -ef "$entry"
+  cp "$entry" "$LW/L5i.record"
+  printf '\ndef b2 := b + 1\n' >> Rx/B.lean
+  log_to L5i
+  test_run build Rx
+  lines L5i --modules "$MODS" --expect 'Rx.B|Rx.C|Rx:result=executed'
+  # Rx.A was promoted: its record is the marker, in a file of its own
+  test_cmd grep -qF '"known":false' "$lib/Rx/A.reads.json"
+  test_exp ! "$lib/Rx/A.reads.json" -ef "$entry"
+  # Rx.M's record and the entry hold the fallback's record, unchanged, and are still one file
+  test_cmd cmp "$LW/L5i.record" "$entry"
+  test_cmd cmp "$LW/L5i.record" "$lib/Rx/M.reads.json"
+  test_exp "$lib/Rx/M.reads.json" -ef "$entry"
 )
 
 # L5b: a restore from `.ltar` archives alone (remoteExecArchiveCache's setup, with a seed built through the
@@ -681,5 +714,5 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
-run_rows L1 L2 L3 L4 L4b L5 L5d L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
+run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
   L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36

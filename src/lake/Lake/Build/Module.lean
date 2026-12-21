@@ -1437,6 +1437,8 @@ public def Module.clearOutputHashes (mod : Module) : IO PUnit := do
     clearFileHash mod.usageFile
     clearFileHash mod.resolvedFile
     clearFileHash mod.usekeyFile
+    -- The read record is an output too (`Lake.ModuleReads`), which a promotion rewrites with its marker
+    clearFileHash mod.readsFile
   catch e =>
     error s!"failed to remove output hashes: {e}"
 
@@ -1984,6 +1986,8 @@ def Module.packLtar
     | .ok files => pure files
     | .error e => error e
   let args := ltarPackArgs files self.fileName self.leanLibDir self.irDir self.ltarFile
+  -- leantar writes the archive in place, and the old one can be a hard link to its Lake cache entry
+  removeFileIfExists self.ltarFile
   withBuildSlot <| proc (quiet := true) (lend := true) {cmd := (← getLeantar).toString, args}
   if (← self.pkg.isArtifactCacheWritable) then
     cacheArtifact self.ltarFile "ltar" (useLocalFile := ← self.pkg.restoreAllArtifacts)
@@ -2742,14 +2746,17 @@ def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
 
 /--
 Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
-file systems) by a copy, which then removes `staged`.
+file systems) by a copy, which then removes `staged`. The copy goes to a new file: `final` can be a hard link to a
+Lake cache entry that other modules' outputs share (`Cache.insertEntry`), which a write in place would change.
 -/
 def publishFile (staged final : FilePath) : IO Unit := do
   createParentDirs final
   match (← (IO.FS.rename staged final).toBaseIO) with
   | .ok _ => pure ()
   | .error _ =>
-    IO.FS.writeBinFile final (← IO.FS.readBinFile staged)
+    let bytes ← IO.FS.readBinFile staged
+    removeFileIfExists final
+    IO.FS.writeBinFile final bytes
     removeFileIfExists staged
 
 /--
