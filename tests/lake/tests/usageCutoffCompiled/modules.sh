@@ -789,6 +789,45 @@ md_t48b_present_s0() { md_package T.N; md_t48_m 'noncomputable def Foo.x : Nat :
 md_t48b_present_s1() { md_t48_m ''; }
 md_t48b_present_c_check() { md_decision N; md_failed N; }
 
+## T49: a module whose compile read imported data past the seal without an `import all` of a sealed module (round 2's
+## record, `sealedReads`, for `module` files)
+
+# K `import all`s only Lean.Attributes, a toolchain module whose own `import all` chain forwards private access, so the
+# seal walk (`Module.sealBreach?`) passes it. R runs K's reader past the seal in an `#eval` and prints whether M declares
+# `m2` (a fact of M's constants alone: an entry count would also count the usage tables, which a cutoff-off build does
+# not write), so R's record names the readers it reached. M's names are at the root, so that the edit, which adds `m2`,
+# changes no namespace N reads. T49: N imports R publicly and T.M, whose edit N does not read: R compiles (its own record
+# names a reader past the seal), and so does N (a module of its closure has such a record). T49's control: R reads the
+# same fact through the recording readers: R compiles (its recorded read changed), and N is kept.
+md_t49_m() { printf 'module\npublic theorem m1 : True := trivial\n%b' "$1" > T/M.lean; }
+md_t49_k() {
+  printf 'module\npublic import Lean\nimport all Lean.Attributes\n%s\n%s\n' \
+    'public def T.hasConst (env : Lean.Environment) (i : Nat) (n : Lean.Name) : Bool :=' \
+    '  (env.header.moduleDataSealed.get)[i]!.constNames.contains n' > T/K.lean
+}
+# md_t49_r IMPORT FACT: R, which imports IMPORT for its `#eval` and prints FACT, whether M declares `m2`
+md_t49_r() {
+  { printf 'module\nmeta import Lean\n%s\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n' "$1"
+    printf '  let env ← getEnv\n  let some i := env.getModuleIdx? `T.M | throwError "no T.M"\n'
+    printf '  IO.println s!"m2 in T.M: {%s}"\npublic def T.r : Nat := 1\n' "$2"
+  } > T/R.lean
+}
+md_t49_n() { printf 'module\npublic import T.R\nimport T.M\npublic def T.n : Nat := T.r\n' > T/N.lean; }
+md_t49_sealed_s0() {
+  md_package T.N; md_t49_m ''; md_t49_k; md_t49_r 'meta import T.K' 'T.hasConst env i.toNat `m2'; md_t49_n
+}
+md_t49_sealed_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
+md_t49_sealed_c_check() {
+  md_decision R; md_decision N
+  md_built R && md_built N && grep -qF 'past the seal' "$(md_log 1)"
+}
+md_t49_ctl_s0() {
+  md_package T.N; md_t49_m ''
+  md_t49_r '' '(env.header.moduleData[i.toNat]!).constNames.contains `m2'; md_t49_n
+}
+md_t49_ctl_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
+md_t49_ctl_c_check() { md_decision R; md_decision N; md_built R && md_kept N; }
+
 md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6_proof md_t6_body md_t6_runtime
   md_t6b_axioms md_t6b_user md_t7_importall md_t7_ctl md_t8_used md_t8_unused_ir md_t8_stmt md_t9_guard_nonmodule
   md_t10_guard_module md_t11_kind md_t12_init md_t13_reexport_lost md_t14_private_meta md_t15_expose md_t18_elision
@@ -798,4 +837,5 @@ md_cases="md_t1_public md_t2_plain md_t3_used md_t4_reexport md_t5_exposed md_t6
   md_t34_exported_contains md_t36_private_unread md_t37_turns_public md_t38_import_all
   md_t39_new_path md_t36_plain_ctl md_t40_ir_only_edit md_t41_ineffective_add md_t41b_ineffective_remove
   md_t42_reorder md_t43_new_load md_t44_module_importer md_t45_kind_to_plain md_t45b_kind_to_module
-  md_t46_string_defs md_t47_chain md_t47b_public md_t48_absent md_t48b_present md_t1_public:cache"
+  md_t46_string_defs md_t47_chain md_t47b_public md_t48_absent md_t48b_present md_t49_sealed md_t49_ctl
+  md_t1_public:cache"
