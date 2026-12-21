@@ -86,16 +86,17 @@ obj_res io_result_mk_error(std::string const & msg) {
 }
 
 /*
-The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 5: each observation that code
+The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 6: each observation that code
 running in this process makes of the file system through the runtime's primitives, one entry per distinct (spelling,
 operation, device, inode), with the phases that made it merged: the path as the primitive got it, made absolute against
 the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
-`mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`); the phases (the header's import, `h`, compile-time
-code, `c`; the header phase is the import loader's own work, once, in `Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size and
-modification time; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
-reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated
-the object (`create` and `mktemp` only: the operation found the name absent and made it). Every primitive that opens,
-reads, stats, lists, loads or creates a path for Lean code records its operation through `lean_io_record_observe`
+`mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`, `remove`, `rmdir`, `rename`, `link`); the phases (the
+header's import, `h`, compile-time code, `c`; the header phase is the import loader's own work, once, in
+`Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size and modification time;
+for `readdir`, the names the listing returned); the identity (device, inode) of the object it reached, from the
+descriptor where the operation opened one, empty if it failed; and whether this process allocated the object (`create`
+and `mktemp` only: the operation found the name absent and made it). Every primitive that opens, reads, stats, lists,
+loads, creates, removes, moves or links a path for Lean code records its operation through `lean_io_record_observe`
 after it. Lake decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing
 until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), what a program the compile
 runs does, past the program's own file, and, during the header's import only, Lean's search for a module on the search
@@ -352,6 +353,16 @@ extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp) {
 extern "C" LEAN_EXPORT uint64_t lean_read_record_digest(b_obj_arg bytes, size_t n) {
     size_t m = lean_sarray_size(bytes);
     return fnv1a(fnv1a_offset, lean_sarray_cptr(bytes), n < m ? n : m);
+}
+
+/* The object `path` names, not following a final link, into `st`, if the record is on: what an operation that removes,
+   moves or links the name observes of it, taken before the operation (which can leave no object at the name). */
+static bool record_lstat(char const * path, struct stat & st) {
+#ifdef LEAN_WINDOWS
+    return read_record_active() && stat(path, &st) == 0;
+#else
+    return read_record_active() && lstat(path, &st) == 0;
+#endif
 }
 
 /* Records `op` on `path` with the object `path` names now (`stat`, following links); as failed if it names none. */
@@ -1699,10 +1710,16 @@ extern "C" LEAN_EXPORT obj_res lean_io_remove_dir(b_obj_arg p) {
     if (strlen(str) != lean_string_size(p) - 1) {
         return mk_embedded_nul_error(p);
     }
-    if (rmdir(str) == 0) {
+    // Whether it succeeds observes the object at the name (its kind, whether it is empty) or its absence
+    struct stat st;
+    bool had = record_lstat(str, st);
+    int ret = rmdir(str);
+    int e = errno;
+    lean_io_record_observe(str, "rmdir", had ? &st : nullptr, 0, nullptr);
+    if (ret == 0) {
         return io_result_mk_ok(box(0));
     } else {
-        return io_result_mk_error(decode_io_error(errno, p));
+        return io_result_mk_error(decode_io_error(e, p));
     }
 }
 
@@ -1715,11 +1732,21 @@ extern "C" LEAN_EXPORT obj_res lean_io_rename(b_obj_arg from, b_obj_arg to) {
     if (strlen(to_str) != lean_string_size(to) - 1) {
         return mk_embedded_nul_error(to);
     }
+    // Whether it succeeds observes the source's object or its absence; the object keeps its device and inode at the new
+    // name. Replacing an object at the target observes nothing of it but its kind, which only a failure reports
+    struct stat from_st, to_st;
+    bool from_had = record_lstat(from_str, from_st);
+    bool to_had = record_lstat(to_str, to_st);
+    auto record = [&](bool ok) {
+        lean_io_record_observe(from_str, "rename", from_had ? &from_st : nullptr, 0, nullptr);
+        if (!ok) lean_io_record_observe(to_str, "rename", to_had ? &to_st : nullptr, 0, nullptr);
+    };
 #ifdef LEAN_WINDOWS
     // Note: On windows, std::rename gives an error if the `to` file already exists,
     // so we have to call the underlying windows API directly to get behavior consistent
     // with the unix-like OSs
     bool ok = MoveFileEx(from_str, to_str, MOVEFILE_REPLACE_EXISTING) != 0;
+    record(ok);
     if (!ok) {
         // TODO: actually produce the right type of IO error
         return io_result_mk_error((sstream()
@@ -1727,7 +1754,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_rename(b_obj_arg from, b_obj_arg to) {
     }
 #else
     bool ok = std::rename(from_str, to_str) == 0;
+    int e = errno;
+    record(ok);
     if (!ok) {
+        errno = e;
         std::ostringstream s;
         s << from_str << " and/or " << to_str;
         object_ref out{mk_string(s.str())};
@@ -1747,9 +1777,16 @@ extern "C" LEAN_EXPORT obj_res lean_io_hard_link(b_obj_arg orig, b_obj_arg link)
     if (strlen(link_str) != lean_string_size(link) - 1) {
         return mk_embedded_nul_error(link);
     }
+    // Whether it succeeds observes the original's object or its absence, and the link's name: its absence (a link never
+    // replaces) or what is there. The link's object is the original's, which this process did not allocate
+    struct stat orig_st, link_st;
+    bool orig_had = record_lstat(orig_str, orig_st);
+    bool link_had = record_lstat(link_str, link_st);
     uv_fs_t req;
     int ret = uv_fs_link(NULL, &req, orig_str, link_str, NULL);
     uv_fs_req_cleanup(&req);
+    lean_io_record_observe(orig_str, "link", orig_had ? &orig_st : nullptr, 0, nullptr);
+    lean_io_record_observe(link_str, "link", link_had ? &link_st : nullptr, 0, nullptr);
     if (ret < 0) {
         return io_result_mk_error(decode_uv_error(ret, orig));
     } else {
@@ -1859,9 +1896,13 @@ extern "C" LEAN_EXPORT obj_res lean_io_remove_file(b_obj_arg filename) {
     if (strlen(fname) != lean_string_size(filename) - 1) {
         return mk_embedded_nul_error(filename);
     }
+    // Whether it succeeds observes the object at the name (not a link's target) or its absence
+    struct stat st;
+    bool had = record_lstat(fname, st);
     uv_fs_t req;
     int ret = uv_fs_unlink(NULL, &req, fname, NULL);
     uv_fs_req_cleanup(&req);
+    lean_io_record_observe(fname, "remove", had ? &st : nullptr, 0, nullptr);
     if (ret < 0) {
         return io_result_mk_error(decode_uv_error(ret, filename));
     } else {

@@ -253,7 +253,7 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
-The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5), given what Lake handed the compile
+The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 6), given what Lake handed the compile
 (`ReadInputs`); one rule for a local compile and a compile on the build service. Each observation is, in this order:
 
 * scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
@@ -275,13 +275,15 @@ The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5)
   exist; any other listing is not keyed.
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
-* else, it leaves the compile with no key; `first?` names the first such observation.
+* else, it leaves the compile with no key; `first?` names the first such observation. So does any other operation:
+  `remove`, `rmdir`, `rename` and `link` (whose success or failure observes what is at the name), and one this rule does
+  not know, which is never skipped.
 
 A record of another version, or an entry that is not eight strings, is an unknown record.
 -/
 public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
-  unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
+  unless j.getObjValAs? Nat "version" matches .ok 6 do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from

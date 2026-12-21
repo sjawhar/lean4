@@ -13,7 +13,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
 /-- The verdict on a record whose toolchain is `sysroot` and whose one observation is the load of `obs`. -/
 def verdict (dir : FilePath) (sysroot obs : String) (ranFrom : Array String) : IO ModuleReads := do
   let file := dir / "reads.json"
-  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson (5 : Nat)), ("cwd", toJson dir.toString),
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson (6 : Nat)), ("cwd", toJson dir.toString),
     ("sysroot", toJson sysroot), ("libDir", toJson s!"{sysroot}/lib/lean"),
     ("reads", toJson #[#[obs, "mmap", "h", "file", "", "", "", ""]])]
   let v ← ModuleReads.ofLeanRecord file
