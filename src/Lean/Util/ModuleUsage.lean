@@ -120,14 +120,14 @@ def constParts (env : Environment) (c : ConstantInfo) : Digest :=
   ⟨stmt.lo, (kind.u8 red).finish.lo⟩
 
 /-- The constants `c`'s kernel meaning depends on: those in its type and value, its inductive's block and
-constructors, its recursor rules' right-hand sides, and its `implemented_by` target. The constants of its type
-and value are `recorded`'s if it holds an equal type and value under `c`'s name (`recordedDeclConsts`). -/
-def refs (env : Environment) (c : ConstantInfo) (recorded : NameMap DeclConsts := {}) : Array Name :=
-  let s : NameSet := match c, recorded.find? c.name with
-    | .axiomInfo _, some r | .defnInfo _, some r | .thmInfo _, some r | .opaqueInfo _, some r =>
-      if r.type == c.type && r.value? == c.value? (allowOpaque := true) then r.consts
-      else c.getUsedConstantsAsSet
-    | _, _ => c.getUsedConstantsAsSet
+constructors, its recursor rules' right-hand sides, and its `implemented_by` target. The constants of an axiom's,
+definition's, theorem's or opaque's type and value come from one native walk of both (`exprConsts`), so that a subterm
+they share is visited once. -/
+def refs (env : Environment) (c : ConstantInfo) : Array Name :=
+  let s : NameSet := match c with
+    | .axiomInfo _ | .defnInfo _ | .thmInfo _ | .opaqueInfo _ =>
+      (exprConsts ((c.value? (allowOpaque := true)).elim c.type (.app c.type ·))).foldl (·.insert ·) {}
+    | _ => c.getUsedConstantsAsSet
   let s : NameSet := match c with
     | .inductInfo i => i.all.foldl (·.insert ·) s
     | .ctorInfo k => s.insert k.induct
@@ -430,9 +430,8 @@ private def importedOwnProvides (env : Environment) (i : ModuleIdx) : Array Name
   (es[0]?.getD #[], es[1]?.getD #[])
 
 /-- The current module's own constants, from the kernel environment, each with its `refs`. -/
-def ownConsts (env : Environment) (recorded : NameMap DeclConsts := {}) :
-    Array (Name × ConstantInfo × Array Name) :=
-  env.checked.get.constants.foldStage2 (fun cs n ci => cs.push (n, ci, refs env ci recorded)) #[]
+def ownConsts (env : Environment) : Array (Name × ConstantInfo × Array Name) :=
+  env.checked.get.constants.foldStage2 (fun cs n ci => cs.push (n, ci, refs env ci)) #[]
 
 /-- A unit of the current module's digests: a kernel constant, or a compiler-only name with no kernel constant
 to fold into, with every compiler-only name folded into it. -/
