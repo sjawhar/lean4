@@ -2807,43 +2807,78 @@ public def takeCompactUsage? (art : Hash) : BaseIO (Option (Option ByteArray)) :
   return parsed?.map fun (usage, digest) => usage.toPrefilter.encode digest
 
 /--
-The compact record at `compactFile` (`compactUsage?`) if it decodes and was made from a `.usage` with the digest
+The compact record in `bytes` (`compactUsage?`) if it decodes and was made from a `.usage` with the digest
 `usage`, the one the compile's key records: the only record any reader takes. With `current`, only a record of the
 current format (`PrefilterUsage.isCurrent`). `none` otherwise.
 -/
-def readCompactUsage? (compactFile : FilePath) (usage : ModuleUsage.Digest) (current := false) :
-    BaseIO (Option PrefilterUsage) := do
-  let .ok bytes ← (IO.FS.readBinFile compactFile).toBaseIO | return none
-  if current && !PrefilterUsage.isCurrent bytes then return none
-  let some (from_, record) := PrefilterUsage.decode? bytes | return none
-  return if from_ == usage then some record else none
+def decodeCompactUsage? (bytes : ByteArray) (usage : ModuleUsage.Digest) (current := false) :
+    Option PrefilterUsage := do
+  guard (!current || PrefilterUsage.isCurrent bytes)
+  let (from_, record) ← PrefilterUsage.decode? bytes
+  if from_ == usage then some record else none
+
+/-- What a read of a usage-index entry's compact record found (`readCompactUsage?`). -/
+inductive CompactRead where
+  /-- The record, made from the `.usage` the key names. -/
+  | found (record : PrefilterUsage)
+  /-- No record that a reader takes: no file, or bytes that are not a usable record. -/
+  | absent
+  /-- A record the build service holds (`UsagePack.compactRef?`) that could not be fetched, or whose bytes are not a
+  usable record made from that `.usage`. -/
+  | unfetched
 
 /--
-Whether the usage index has a compact record a reader takes (`readCompactUsage?`) at `compactFile` for the compile
-whose `.usekey` is at `usekeyFile`, in the current format: one that decodes and was made from the `.usage` that key
-names. An unusable one (e.g., a file a crash left empty after its rename, or one damaged since) is never read, and
-one of format 1 has no header for a lookup to compare (`headerRejects`), so the index writes either again
-(`Module.indexUsage`). Every compile and every hit asks, and a fresh compile has no record, so it answers that
-before it reads the key, and it reads the key without the build's shared sidecar cache (`readUsageSidecar`), whose
-insert under one mutex the question would otherwise add to each of them.
+The compact record at `compactFile` (`compactUsageToWrite?`, `Lake.Cache.writeUsageIndex`) if it decodes and was made
+from a `.usage` with the digest `usage` (`decodeCompactUsage?`). A record that the build service holds, which the file
+names by its digest (`UsagePack.compactRef?`), is fetched by that digest now (`fetchRecord?`); one that cannot be
+fetched, or whose bytes are not such a record, is `unfetched`, which the caller takes as a miss.
+-/
+def readCompactUsage? (compactFile : FilePath) (usage : ModuleUsage.Digest) (current := false) :
+    JobM CompactRead := do
+  let .ok bytes ← (IO.FS.readBinFile compactFile).toBaseIO | return .absent
+  let some d := UsagePack.compactRef? bytes
+    | return (match decodeCompactUsage? bytes usage current with | some r => .found r | none => .absent)
+  let some (fetched, _) ← fetchRecord? compactFile d none | return .unfetched
+  match decodeCompactUsage? fetched usage current with
+  | some r => return .found r
+  | none =>
+    logVerbose s!"{compactFile}: the build service's compact record is not one made from the `.usage` its key names"
+    return .unfetched
+
+/--
+Whether the usage index has a compact record a reader takes at `compactFile` for the compile whose `.usekey` is at
+`usekeyFile`: one the build service holds, which the file names by its digest (`UsagePack.compactRef?`; the entry's
+name binds the key, and a reader checks the record when it fetches it, `readCompactUsage?`), or one in the current
+format that decodes and was made from the `.usage` that key names. An unusable one (e.g., a file a crash left empty
+after its rename, or one damaged since) is never read, and one of format 1 has no header for a lookup to compare
+(`headerRejects`), so the index writes either again (`Module.indexUsage`). Every compile and every hit asks, and a
+fresh compile has no record, so it answers that before it reads the key, and it reads the key without the build's
+shared sidecar cache (`readUsageSidecar`), whose insert under one mutex the question would otherwise add to each of
+them.
 -/
 public def hasCompactUsage (compactFile usekeyFile : FilePath) : BaseIO Bool := do
-  unless (← compactFile.pathExists) do return false
+  let .ok compact ← (IO.FS.readBinFile compactFile).toBaseIO | return false
+  if (UsagePack.compactRef? compact).isSome then return true
   let .ok (some bytes) ← (UsagePack.readSidecarBytes? usekeyFile).toBaseIO | return false
   let .ok (some key) := parseUsageSidecar.parse UsekeySidecar usekeyVersion bytes | return false
-  return (← readCompactUsage? compactFile key.usage (current := true)).isSome
+  return (decodeCompactUsage? compact key.usage (current := true)).isSome
 
 /--
 Reads what the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: from the compile's
 compact record at `compactFile` (`compactUsage?`), if it decodes and was made from a `.usage` with the digest `usage`,
-the one the compile's key records (`readCompactUsage?`); else from the `.usage` at `usageFile`, without checking its
-digest, fetched by the build service's digest if its pack names it so (`fetchRecord?`). Both give the same values while
-the cached `.usage` has the bytes its key names; the check that decides (`Module.usageVerdict`) reads it by that digest.
-`none` if neither can be read, or the `.usage` cannot be parsed or has another format version.
+the one the compile's key records (`readCompactUsage?`, which fetches a record the build service holds); else from the
+`.usage` at `usageFile`, without checking its digest, fetched by the build service's digest if its pack names it so
+(`fetchRecord?`). Both give the same values while the cached `.usage` has the bytes its key names; the check that decides
+(`Module.usageVerdict`) reads it by that digest. `none` if neither can be read, or the `.usage` cannot be parsed or has
+another format version, and, with no read of the `.usage`, if the compact record is one the build service holds that
+cannot be fetched or is not usable: the candidate is then a miss, never a match.
 -/
 def readCandidateUsage? (compactFile usageFile : FilePath) (usage : ModuleUsage.Digest) :
     JobM (Option PrefilterUsage) := do
-  if let some record ← readCompactUsage? compactFile usage then return some record
+  match ← readCompactUsage? compactFile usage with
+  | .found record => return some record
+  | .unfetched => return none
+  | .absent => pure ()
   let bytes? ← match ← (UsagePack.readSidecar usageFile).toBaseIO with
     | .ok (.found bytes ..) => pure (some bytes)
     | .ok (.remote d _) => (·.map (·.1)) <$> fetchRecord? usageFile d none
@@ -2879,7 +2914,9 @@ Whether the header of the compact record at `compactFile` (`PrefilterUsage.Heade
 (`usagePrefilter`) rejects, by `memo`, what it found current for earlier candidates: one with `noskip`, one whose
 `digested` names do not cover the closure, or one that records other digests for a used module's constants. It only
 rejects: `false` for a record of format 1, one whose header cannot be read, and one whose modules `memo` does not
-hold; with an empty `memo` it reads nothing. A false header can cost a candidate, never pass one.
+hold; with an empty `memo` it reads nothing. A false header can cost a candidate, never pass one. A file that names a
+record the build service holds (`UsagePack.compactRef?`) starts with no record's magic, so it has no header here: the
+check fetches nothing and leaves the record to the pre-filter, which fetches it once (`readCompactUsage?`).
 -/
 public def headerRejects (compactFile : FilePath) (memo : UsageMemo) : BaseIO Bool := do
   if memo.uncovered.isEmpty && memo.digests.isEmpty then return false

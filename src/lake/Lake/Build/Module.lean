@@ -3116,9 +3116,10 @@ Records the module's outputs, `arts`, which are in the cache, in the usage index
 lookup can read them: they name a `.usekey` (in their pack, or as a file before packs), the build restores artifacts
 (`restore`), as a lookup requires, and usage cutoff can apply to the module. The entry has no archive and holds
 `log` and `remote?` from the same build as its outputs. With it goes the compact record of its `.usage` that the
-pre-filter reads (`compactUsage?`), unless the index has a usable one already (`hasCompactUsage`: it has the current
-format, decodes and was made from the `.usage` the key names). The entry is named by its dependency state
-(`usageIndexName`); a record that is not usable is written again here.
+pre-filter reads (`compactUsage?`): its bytes, or, for a record the build service holds, its digest, which a lookup
+fetches when it reads it (`Lake.UsagePack.compactFileBytes`, `readCompactUsage?`), unless the index has a usable one
+already (`hasCompactUsage`). The entry is named by its dependency state (`usageIndexName`); a record that is not usable
+is written again here.
 -/
 def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (restore : Bool)
     (log : Log) (remote? : Option RemoteExec.Record := none) : JobM Unit := do
@@ -3137,14 +3138,14 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
   let name ← usageIndexName usekey keyHash
   let compact := Cache.usageIndexCompactFile <|
     cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash name
-  let compact? ← id do
+  let compact? : Option UsagePack.PartData ← id do
     let some usage := arts.usagePath? | return none
     let some usageArt := arts.usepack? <|> arts.usage? | return none
     -- the record of the `.usage` this process's compile parsed, if it did (`takeCompactUsage?`)
     let made? ← takeCompactUsage? usageArt.hash
     if (← hasCompactUsage compact usekey) then return none
-    if let some made := made? then return made
-    compactUsage? usage
+    if let some made := made? then return made.map .held
+    return (← compactUsage? usage).map .held
   cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact? (remote? := remote?)
 
