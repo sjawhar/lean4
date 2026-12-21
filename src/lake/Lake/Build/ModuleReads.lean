@@ -8,6 +8,7 @@ prelude
 public import Lake.Build.Trace
 public import Std.Data.HashSet
 import Lean.Data.Json
+import Lean.Util.ModuleUsage.Basic
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -118,15 +119,19 @@ public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := 
   IO.FS.writeFile file self.toJson.compress
 
 /--
-The fingerprint of a read file: `absent`; `file:` and the hash of its bytes; `dir:` and the hash of its entries' names,
-sorted (a directory listing); or `other`.
+The fingerprint of a read file: `absent`; `file:`, the hash of its bytes and its permission bits (which
+`ModuleUsage.fileMode` reads, and a spawn needs); `dir:` and the hash of its entries' names, sorted (a directory
+listing); or `other`. Not in it: timestamps (a checkout sets them anew), so compile-time code that reads a file's stamp
+sees a change of its bytes, not of its times.
 -/
 public def readFingerprint (path : FilePath) : IO String := do
   match ← path.metadata.toBaseIO with
   | .error _ => return "absent"
   | .ok m =>
     match m.type with
-    | .file => return s!"file:{(← computeBinFileHash path).hex}"
+    | .file =>
+      let mode := ((← Lean.ModuleUsage.fileMode path).map (·.toNat)).getD 0
+      return s!"file:{(← computeBinFileHash path).hex}:{mode}"
     | .dir =>
       let names := (← path.readDir).map (·.fileName) |>.qsort (fun a b => compare a b == .lt)
       return s!"dir:{(Hash.ofString ("\n".intercalate names.toList)).hex}"

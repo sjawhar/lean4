@@ -266,7 +266,7 @@ extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
 /* After `open` of `path` for reading gave `fd`: unless the opened file is the one at the real path the record found for
    `path` (the same device and inode), the path resolved otherwise between the two (e.g., a link swapped), and its
    record is marked so. */
-static void record_opened(char const * path, int fd) {
+extern "C" LEAN_EXPORT void lean_io_record_opened(char const * path, int fd) {
 #ifdef LEAN_WINDOWS
     (void)path; (void)fd;
 #else
@@ -696,7 +696,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (fd == -1) {
         return io_result_mk_error(decode_io_error(errno, filename));
     }
-    if (mode == 0 || mode == 3) record_opened(fname, fd);
+    if (mode == 0 || mode == 3) lean_io_record_opened(fname, fd);
     char const * fp_mode;
     switch (mode) {
     case 0: fp_mode = "r"; break;  // read
