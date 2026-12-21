@@ -25,7 +25,7 @@ look-ups (`Theorems.retrieve?`, `updateIndicesFound`) and the names it asks abou
 it so (`Grind.mkParamsByKey`, `Grind.getLiaExtensionsByKey`); code that lists the theorems (`Theorems.getOrigins`)
 uses a whole-read getter.
 -/
-@[noinline] def Extension.getStateByKey (ext : Extension) (env : Environment) : ExtensionState :=
+@[noinline] private def Extension.getStateByKey (ext : Extension) (env : Environment) : ExtensionState :=
   noteTreeKeyed ext.ext.name (ext.getStateRaw env)
 
 end Lean.Meta.Grind

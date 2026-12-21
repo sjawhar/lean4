@@ -6,6 +6,7 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.Meta.Tactic.Grind.Main
+import all Lean.Meta.Tactic.Grind.Main  -- for the by-key readers `mkParamsByKey`, `getLiaExtensionsByKey`
 public import Lean.Meta.Tactic.TryThis
 public import Lean.Elab.Tactic.Grind.Config
 public import Lean.LibrarySuggestions.Basic

@@ -385,10 +385,13 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:369-371"),
   (`Lean.Meta.getInstancePriority?, "records noteFound, Instances.lean:377-379"),
   (`Lean.Meta.getInstanceAttrKind?, "records noteFound, Instances.lean:383-385"),
-  (`Lean.Meta.SimpExtension.getTheoremsByKey, "records noteTreeKeyed, whose queries the usage data records instead \
-    (LINUX-4034), Simp/KeyedReads.lean:29-30"),
-  (`Lean.Meta.Simp.getSimprocsByKey, "records noteTreeKeyed (LINUX-4034), Simp/KeyedReads.lean:41-42"),
-  (`Lean.Meta.Grind.Extension.getStateByKey, "records noteTreeKeyed (LINUX-4034), Grind/KeyedReads.lean:28-29"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Simp.KeyedReads `Lean.Meta.SimpExtension.getTheoremsByKey,
+    "records noteTreeKeyed, whose queries the usage data records instead (LINUX-4034); private, so no public route \
+    hands its state on, Simp/KeyedReads.lean:29-30"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Simp.KeyedReads `Lean.Meta.Simp.getSimprocsByKey,
+    "records noteTreeKeyed (LINUX-4034); private, Simp/KeyedReads.lean:41-42"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Grind.KeyedReads `Lean.Meta.Grind.Extension.getStateByKey,
+    "records noteTreeKeyed (LINUX-4034); private, Grind/KeyedReads.lean:28-29"),
   (`Lean.isClass, "records noteFound, Class.lean:80-81"),
   (`Lean.getOutParamPositions?, "records noteFound, Class.lean:85-86"),
   (`Lean.getOutLevelParamPositions?, "records noteFound, Class.lean:96-97"),
