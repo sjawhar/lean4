@@ -19,12 +19,14 @@ def impA : UsageImport := {
 
 /-- `Fix.R`'s last compile: it used `used`, and `Fix.A` provided what it provides now. -/
 def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageSidecar := {
-  noskip := false, moduleDigest := d 10, closure := d 11, digested := #[(`Fix.A, d 3)], importedClosures := {},
-  importedDigests := {}, own := {}, used, extra := #[], resolvedDigest := d 12, resolvedAll := false,
+  noskip := false, moduleDigest := d 10, closure := d 11, closureParts := (d 14, #[d 15]), importedClosureParts := {},
+  digested := #[(`Fix.A, d 3)], importedClosures := {},
+  importedDigests := {}, own := {}, ownParts := {}, used, usedParts := #[], extra := #[], resolvedDigest := d 12,
+  resolvedAll := false,
   sealedReads := #[], sealedReadsComplete := true, providesDigest := d 13, provides := (#[], #[]), indirect := #[],
   specKeys := #[], specLookups := #[], found := #[], foundAll := none, readDecls := #[], readModules := #[],
   readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[], uncovered := #[], treeWhole := #[],
-  extraUses := #[], wholeConstructs := #[] }
+  extraUses := #[], wholeConstructs := #[], usedBodyReads := #[], usedBodyRecorders := #[] }
 
 /-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
 def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=
@@ -125,11 +127,11 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
 def rec (fields : List (String × Json)) : Json :=
   Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
 #guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
-#guard DecisionRecord.formatVersion == 3
+#guard DecisionRecord.formatVersion == 4
 #guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .error _
 #guard (DecisionRecord.ofJson? (rec [])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .ok _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (4 : Nat))])) matches .ok _
 
 -- a refusal site round-trips with its structured fields (LINUX-4034): the extension, the tree, the stop point and why a
 -- read is whole
@@ -147,3 +149,37 @@ def siteT : RefusalSite :=
       s.extension? == some `Lean.Meta.simpExtension
   | .keep => false
 
+-- which part of a used constant changed (LINUX-4034): `Fix.a`'s digest changed; the parts the compile recorded
+-- (`usedParts`) against the provider's now (`ownParts`: statement `hi`, unfolding status `lo`) name it
+def impA2 : UsageImport :=
+  {impA with own := ({} : NameMap _).insert `Fix.a (d 6), ownParts := ({} : NameMap _).insert `Fix.a ⟨1, 2⟩}
+def usedSite (was : ModuleUsage.Digest) (bodyReads : Array (Name × Array Name)) : Option RefusalSite :=
+  match decidePure {factsOf #[(`Fix.A, #[(`Fix.a, d 5)])] .closure with
+      view := fun m => if m == `Fix.A then some impA2 else none
+      usage := .ok {usageOf #[(`Fix.A, #[(`Fix.a, d 5)])] with
+        usedParts := #[#[was]], usedBodyReads := bodyReads, usedBodyRecorders := #["kernel"]}} with
+  | .compile s _ => some s
+  | .keep => none
+#guard (usedSite ⟨9, 2⟩ #[]).map (·.cause?) == some (some "used-statement")
+#guard (usedSite ⟨1, 3⟩ #[]).map (·.cause?) == some (some "used-unfolding")
+-- the pair: a body-only change of a constant whose body a recorder saw the module read, and of one with no read shown,
+-- which names the recorders that were on (not yet the bodies key's unread read: only the kernel's recorder is on)
+#guard (usedSite ⟨1, 2⟩ #[(`Fix.A, #[`Fix.a])]).map (fun s => (s.cause?, s.recorders?, s.declaration?)) ==
+  some (some "used-body-read", none, some `Fix.a)
+#guard (usedSite ⟨1, 2⟩ #[]).map (fun s => (s.cause?, s.recorders?, s.declaration?)) ==
+  some (some "used-body", some "kernel", some `Fix.a)
+
+-- which part of the closure changed (LINUX-4034): `Fix.A`'s closure parts now against the parts the compile recorded.
+-- One table part changed (the unification hints, `tableParts[6]`): `closure-tables`, naming that table alone; the
+-- order alone: `closure-order`, naming none
+def partsNow : Array ModuleUsage.Digest := ModuleUsage.tableParts.mapIdx fun k _ => d (60 + k)
+def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Option RefusalSite :=
+  match decidePure {factsOf #[] .closure with
+      view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
+      recordedClosure := d 99
+      usage := .ok {usageOf #[] with importedClosureParts := ({} : NameMap _).insert `Fix.A recorded}} with
+  | .compile s _ => some s
+  | .keep => none
+#guard (closureSite (d 50, partsNow.set! 6 (d 99))).map (fun s => (s.rule, s.cause?, s.tables?)) ==
+  some ("closure-changed", some "closure-tables", some "Lean.Meta.unificationHintExtension")
+#guard (closureSite (d 51, partsNow)).map (fun s => (s.cause?, s.tables?)) == some (some "closure-order", none)

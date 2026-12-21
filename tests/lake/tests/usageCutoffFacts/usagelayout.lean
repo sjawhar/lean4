@@ -13,8 +13,11 @@ open Lean Lake ModuleUsage
 
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
+    a.closureParts == b.closureParts && a.importedClosureParts.toList == b.importedClosureParts.toList &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
+    a.ownParts.toList == b.ownParts.toList && a.usedParts == b.usedParts && a.usedBodyReads == b.usedBodyReads &&
+    a.usedBodyRecorders == b.usedBodyRecorders &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
@@ -116,6 +119,8 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     let acc := (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') n).push ','
     (digestJsonInto ((nameJsonInto acc n).push ',') d).push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
+  out := (arrayJsonInto ((digestJsonInto (out ++ ",\"closureParts\":[") md).push ',') #[closure, md]
+    digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
   out := arrayJsonInto (out ++ ",\"extDecls\":") own two
   out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
@@ -131,12 +136,17 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
+  out := arrayJsonInto (out ++ ",\"importedClosureParts\":") ic fun acc (n, d) =>
+    (arrayJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') n).push ',') d).push ',') #[md] digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
+  -- parts parallel to `own`: the first one zero (a compiler-only name, left out of the map)
+  out := arrayJsonInto (out ++ ",\"ownParts\":") own.zipIdx fun acc ((_, d), i) =>
+    digestJsonInto acc (if i == 0 then ⟨0, 0⟩ else d)
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") sk pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
@@ -162,6 +172,12 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     treeUncoveredJsonInto
   out := arrayJsonInto (out ++ ",\"used\":") (um.zip #[uc, uc.extract 0 1]) fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
+  out := arrayJsonInto (out ++ ",\"usedBodyReads\":") (um.zip #[uc.map (·.1), #[]]) fun acc (m, cs) =>
+    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs nameJsonInto).push ']'
+  out := arrayJsonInto (out ++ ",\"usedBodyRecorders\":") (if seed % 2 == 0 then #["kernel"] else #[]) fun acc s =>
+    acc ++ (Json.str s).compress
+  out := arrayJsonInto (out ++ ",\"usedParts\":") ((um.zip #[uc, uc.extract 0 1]).map (·.2)) fun acc cs =>
+    arrayJsonInto acc cs fun acc (_, d) => digestJsonInto acc d
   out := out ++ ",\"version\":" ++ toString version
   -- the constructs of the whole reads: of the name map (no module) and of a header
   out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") (indirect.map fun n => (n, seed % 2 == 0)) fun acc (n, h) =>

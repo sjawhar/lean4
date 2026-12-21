@@ -39,10 +39,10 @@ step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-# ... and on a record of format version 1 (the release before LINUX-4034's fields), and on one without a version (each
-# record's last key is `version`, as Lean writes a JSON object's keys sorted)
-sed 's/"version":3}$/"version":1}/' cold.jsonl > v1.jsonl
-sed 's/,"version":3}$/}/' cold.jsonl > noversion.jsonl
+# ... and on a record of the previous format version, 3 (LINUX-4034's first, without the closure and used-constant
+# detail), and on one without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
+sed 's/"version":4}$/"version":3}/' cold.jsonl > v1.jsonl
+sed 's/,"version":4}$/}/' cold.jsonl > noversion.jsonl
 for c in twice none v1 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
@@ -59,10 +59,11 @@ seta 1 1
 step unused T/A:terminal=compiled T/B:terminal=kept@trace T/B:attempt=keep@trace T/B:envelope=trace T/B:facts.binding=ok \
   T/B:facts.usage=ok T/B:facts.modsys=ok T/C:terminal!=compiled
 
-# 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
+# 4. A used edit of A: B's decision refuses at the constant it used, `a`, whose body alone changed (LINUX-4034: the
+# statement `Nat` and the unfolding status stayed), and B compiles
 seta 2 1
 step used T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.module=T/A \
-  T/B:terminal=compiled
+  T/B:site.declaration=a T/B:site.cause=used-body T/B:terminal=compiled
 
 # The envelope check's controls: it fails on B's refused attempt of step 4, on step 3's keep with its module written
 # as a dotted string, and on step 3's records with B's name as the one component "T.B", another module than ("T","B")
@@ -173,6 +174,40 @@ printf 'import T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > 
 printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n' > T/A.lean
 step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states T/B:site.cause=not-keyed \
   T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
+
+# 10c. Which part of the closure changed (LINUX-4034): a unification hint in A changes one table of A's cross-module
+# compiler tables (`Lean.Meta.unificationHintExtension`) and no module's order, so B's decision refuses at
+# `closure-changed`, cause `closure-tables`, naming that table alone. Every later A keeps the hint.
+atail='def unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\ndef myT := Nat\nunif_hint where |- myT =?= Nat\n'
+printf "def a := 2\n$atail" > T/A.lean
+step closuretables T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=closure-changed \
+  T/B:site.cause=closure-tables T/B:site.tables=Lean.Meta.unificationHintExtension
+# 10d. A module joins the closure: B imports a new module D, so C, which imports B, sees its import's order and tables
+# change, cause `closure-both`
+printf 'def d := 1\n' > T/D.lean
+printf 'import T.A\nimport T.D\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+step closureboth T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed T/C:site.cause=closure-both
+# 10e. A used constant's statement changed: `a` becomes an `Int`, so B's decision refuses at `used-constant` on `a`,
+# cause `used-statement`
+printf "def a : Int := 2\n$atail" > T/A.lean
+step usedstatement T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-statement
+# 10f/10g. A used constant whose body alone changed (`a := 3`, then `4`: the statement `Nat` and the unfolding status
+# stay). In 10f B checks `a ≤ 10` by `decide`, so the kernel unfolds `a`: cause `used-body-read`. In 10g B only uses `a`
+# in a definition, which the kernel checks without unfolding it: cause `used-body`, with the body-read recorders that
+# were on (`kernel`), as no record can yet show that B did not read the body in `Meta` or the compiler
+seta3() { printf "def a := $1\n$atail" > T/A.lean; }
+seta3 2
+printf 'import T.A\nimport T.D\ndef b := a + 1\ntheorem bt : a ≤ 10 := by decide\n' > T/B.lean
+"$LAKE" build > settle3.out 2>&1 || { echo "--- settle3: build failed"; cat settle3.out; }
+seta3 3
+step usedbodyread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-body-read
+printf 'import T.A\nimport T.D\ndef b := a + 1\n' > T/B.lean
+"$LAKE" build > settle4.out 2>&1 || { echo "--- settle4: build failed"; cat settle4.out; }
+seta3 4
+step usedbody T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-body T/B:site.recorders=kernel
 
 # 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
 # whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped
