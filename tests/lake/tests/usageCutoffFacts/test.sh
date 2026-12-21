@@ -4,10 +4,15 @@ source ../common.sh
 ./clean.sh
 mkdir work
 cd work
-# The files that hold and release builds (`waiter` and the like): under /tmp, which no compile's read record holds, so
-# that they are not inputs of the modules that wait on them
+# The files that release held builds (`waiter` and the like) and the `.waiting` files that held compiles write: outside
+# the compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their keys. A module that only
+# signals that it compiles holds at a gate that is always open (`j-go`, `t12-j-go`): its `.waiting` is the signal.
 GATES=$(mktemp -d /tmp/lake-usageCutoffFacts-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
+touch "$GATES/j-go" "$GATES/t12-j-go"
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release;lake-test-hold-facts-j=$GATES/j-go;\
+lake-test-hold-facts-late=$GATES/j-go.waiting;lake-test-hold-t12-j=$GATES/t12-j-go;\
+lake-test-hold-t12-gate=$GATES/t12-release;lake-test-hold-pm=$GATES/pm-release"
 
 # The kept/plain projection is pure, so this direct check isolates it from later closure checks that also reject kept
 # modules.
@@ -32,15 +37,8 @@ for ws in a b; do
 done
 printf '[[lean_lib]]\nname = "T"\n' >> a/lakefile.toml
 
-# Lines of a command that holds the build of the module it is in until the test creates `release`.
-waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$GATES/ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$GATES/release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the build"'
-}
+# A line that holds the compile of the module it is in until the test creates `release` (it writes `release.waiting`).
+waiter() { hold_eval release; }
 
 # `T.E` and `T.X` read `D` early in a build of `a`, and publish its records. `T.Slow` holds the build and does not import
 # `D`, so that no read of `D` comes between a rewrite of `D` during the hold and the check of `T.M`, which waits for
@@ -61,7 +59,7 @@ touch "$GATES/release"
 # its output is `race.log`.
 round=0
 race() {
-  rm -f "$GATES/ready" "$GATES/release"
+  rm -f "$GATES/release.waiting" "$GATES/release"
   round=$((round + 1))
   write_a $round
   # stamps older than two seconds stand for their bytes on every file system, so `D`'s reads give records
@@ -70,10 +68,10 @@ race() {
   (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
   pid=$!
   for _ in $(seq 600); do
-    test -f "$GATES/ready" && test a/.lake/build/lib/lean/T/X.trace -nt started && break
+    test -f "$GATES/release.waiting" && test a/.lake/build/lib/lean/T/X.trace -nt started && break
     sleep 0.1
   done
-  test_exp -f "$GATES/ready"
+  test_exp -f "$GATES/release.waiting"
   test_exp a/.lake/build/lib/lean/T/X.trace -nt started
   eval "$1"
   touch "$GATES/release"
@@ -125,17 +123,11 @@ reset_d
 # `T.J`'s check published `D`'s record, so `T.K`'s check takes that record (its decision line names `D`). `T.K` is
 # compiled, not replayed, as a check of a closure with a kept module always is; `project.lean` checks the projection
 # that keeps the record's plain binding empty.
-facts_ready="$GATES/facts-ready"
-wait_for_facts() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$facts_ready.waiting\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$facts_ready\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not publish facts"'
-}
+# `T.J` writes `facts_ready` as it compiles (`hold_eval facts-j`, at an open gate), and `T.Late` waits for it
+facts_ready="$GATES/j-go.waiting"
+wait_for_facts() { hold_eval facts-late; }
 write_j() {
-  printf 'import D\n#eval IO.FS.writeFile "%s" ""\ndef j : Nat := sharedValue + %s\n' "$facts_ready" "$1" > a/T/J.lean
+  { printf 'import D\n'; hold_eval facts-j; printf 'def j : Nat := sharedValue + %s\n' "$1"; } > a/T/J.lean
 }
 write_late() {
   { wait_for_facts; printf 'def late : Nat := %s\n' "$1"; } > a/T/Late.lean
@@ -272,7 +264,7 @@ match_text "usage cutoff: decision C.T9 fact arts C.P9" t9.log
 # another digest of `a`. N's cached candidate passes the pre-filter only on the frozen view, so it reaches the full
 # check, which rejects the rewritten A. A fast binding that skips the freeze leaves the pre-filter A's new key, which
 # rejects the candidate before the full check.
-t12_ready="$GATES/t12-ready"
+t12_ready="$GATES/t12-j-go.waiting"
 t12_release="$GATES/t12-release"
 make_t12() {
   mkdir -p "$1/C"
@@ -281,7 +273,7 @@ make_t12() {
   printf 'def tick : Nat := 0\n' > "$1/C/Tick.lean"
   printf 'def gate : Nat := 0\n' > "$1/C/Gate.lean"
   if [ "$2" = marker ]; then
-    printf 'import C.A\nimport C.Tick\n#eval IO.FS.writeFile "%s" ""\ndef j : Nat := tick\n' "$t12_ready" > "$1/C/J.lean"
+    { printf 'import C.A\nimport C.Tick\n'; hold_eval t12-j; printf 'def j : Nat := tick\n'; } > "$1/C/J.lean"
   else
     printf 'import C.A\nimport C.Tick\ndef j : Nat := tick\n' > "$1/C/J.lean"
   fi
@@ -301,12 +293,7 @@ make_t12 t12-view marker
   (cd t12-view && LAKE_ARTIFACT_CACHE=false test_run build C.J)
   rm -f "$t12_ready" "$t12_release"
   printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > t12-view/C/Tick.lean
-  printf '%s\n' '#eval show IO Unit from do' \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$t12_release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release the index pre-filter"' \
-    'def gate : Nat := 0' > t12-view/C/Gate.lean
+  { hold_eval t12-gate; printf 'def gate : Nat := 0\n'; } > t12-view/C/Gate.lean
   { usepack_part t12-view/.lake/build/lib/lean/C/J.usepack u; printf ' '; } > t12-view/J.usage.tmp
   test_cmd usepack_set t12-view/.lake/build/lib/lean/C/J.usepack u t12-view/J.usage.tmp
   sleep 3
@@ -407,16 +394,9 @@ match_text "Replayed C.DO" tc.log
 # A module-system module whose machinery a module used (an `extra` module of its `.usage`) has its `.olean` hash taken
 # by `modsysHash`. X1 reads PM first. X2 waits until X1 completed, then the test rewrites PM.olean with `lean -o`;
 # X2 must see the changed artifact and compile against its macro, which makes its theorem fail.
-pm_ready="$GATES/pm-ready"
 pm_release="$GATES/pm-release"
-pm_waiter() {
-  printf '%s\n' '#eval do' \
-    "  IO.FS.writeFile \"$pm_ready\" \"\"" \
-    '  for _ in [:600] do' \
-    "    if ← System.FilePath.pathExists \"$pm_release\" then return" \
-    '    IO.sleep 100' \
-    '  throw <| IO.userError "the test did not release PM"'
-}
+pm_ready="$pm_release.waiting"
+pm_waiter() { hold_eval pm; }
 printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
 printf 'def ou : Nat := 0\n' > c/C/OU.lean
 printf 'def slow2 : Nat := 0\n' > c/C/Slow2.lean

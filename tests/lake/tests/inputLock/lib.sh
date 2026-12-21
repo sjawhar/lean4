@@ -32,43 +32,26 @@ EXTRA_PIDS=()
 
 ## Packages
 
-# gate_eval COUNTER GATE SECS -- Lean code that appends the process ID of `lean` to COUNTER (so
-# that the file has one line per compile), then waits until GATE exists (at most SECS seconds)
-gate_eval() {
-  cat << EOF
-#eval show IO Unit from do
-  let h ← IO.FS.Handle.mk "$1" .append
-  h.putStrLn (toString (← IO.Process.getPID))
-  h.flush
-  for _ in [0:$(($3 * 20))] do
-    if ← System.FilePath.pathExists "$2" then return
-    IO.sleep 50
-EOF
-}
+# The gates: each held compile (`hold_eval NAME`, held by the runtime outside the compile, so that the module keeps its
+# key) appends the process ID of its `lean` to its gate's `.waiting` file, its counter (one line per compile), and waits
+# until the gate exists. `P.X`, `A` and `B` wait for `$GO`, each through a link of its own to it, so that each has its
+# own counter (`case_dir` sets `LAKE_TEST_HOLD_AFTER`).
 
-# mkp ROOT -- package `p` in ROOT, with library `P`: `P.X` records its compile in `$COUNTER`, waits
-# for `$GO` and then fails if `$X_FAILS` exists; `P.Hold` records its compile in `$HOLD_COUNTER` and
-# waits for `$HOLD`; `P.Y1` to `P.Y4` import nothing. Every root of a case gets the same bytes, so
-# the roots share each module's input hash.
+# mkp ROOT -- package `p` in ROOT, with library `P`: `P.X` records its compile in `$COUNTER` and waits
+# for `$GO`; `P.Hold` records its compile in `$HOLD_COUNTER` and waits for `$HOLD`; `P.Y1` to `P.Y4`
+# import nothing. Every root of a case gets the same bytes, so the roots share each module's input
+# hash.
 mkp() {
   mkdir -p "$1/P"
   printf 'name = "p"\n\n[[lean_lib]]\nname = "P"\n' > "$1/lakefile.toml"
-  {
-    gate_eval "$COUNTER" "$GO" 60
-    cat << EOF
-#eval show IO Unit from do
-  if ← System.FilePath.pathExists "$X_FAILS" then
-    throw (IO.userError "P.X fails on purpose")
-def X.v : Nat := 1
-EOF
-  } > "$1/P/X.lean"
-  { gate_eval "$HOLD_COUNTER" "$HOLD" 120; echo 'def Hold.v : Nat := 0'; } > "$1/P/Hold.lean"
+  { hold_eval x; echo 'def X.v : Nat := 1'; } > "$1/P/X.lean"
+  { hold_eval hold; echo 'def Hold.v : Nat := 0'; } > "$1/P/Hold.lean"
   local i
   for i in 1 2 3 4; do echo "def Y$i.v : Nat := $i" > "$1/P/Y$i.lean"; done
 }
 
 # mkab ROOT -- package `p` in ROOT, with libraries `LA` (module `A`) and `LB` (module `B`). `A` and
-# `B` record their compiles in `$COUNTER_A` and `$COUNTER_B` and wait for `$GO` (at most 120 s).
+# `B` record their compiles in `$COUNTER_A` and `$COUNTER_B` and wait for `$GO`.
 # The targets `r1` and `r2` reach the modules in opposite orders: `r1` starts the build of `A`,
 # then, while that build runs, waits while the environment variable `CROSS_GATE` names a file that
 # does not exist (at most 120 s; no environment variable is part of a trace), and only then starts
@@ -109,8 +92,8 @@ lean_lib LA where
 lean_lib LB where
   roots := #[`B]
 EOF
-  { gate_eval "$COUNTER_A" "$GO" 120; echo 'def A.v : Nat := 1'; } > "$1/A.lean"
-  { gate_eval "$COUNTER_B" "$GO" 120; echo 'def B.v : Nat := 2'; } > "$1/B.lean"
+  { hold_eval a; echo 'def A.v : Nat := 1'; } > "$1/A.lean"
+  { hold_eval b; echo 'def B.v : Nat := 2'; } > "$1/B.lean"
 }
 
 # case_dir NAME -- makes a fresh directory for the case NAME, `cd`s into it, and sets its cache,
@@ -122,16 +105,18 @@ case_dir() {
   cd "$CASE_DIR"
   export LAKE_CACHE_DIR="$CASE_DIR/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   unset LAKE_NO_BUILD_LOCK CROSS_GATE
-  # The gates: under /tmp, which no compile's read record holds, so that they are not inputs of the modules that wait
-  # on them (their roots share each module's input hash); `teardown` removes them
+  # The gates and counters (see `mkp`); `teardown` removes them
   GATE_DIR=$(mktemp -d /tmp/lake-inputLock-XXXXXX)
   GO="$GATE_DIR/go"
   HOLD="$GATE_DIR/hold"
-  X_FAILS="$GATE_DIR/x-fails"
-  COUNTER="$CASE_DIR/counter"
-  HOLD_COUNTER="$CASE_DIR/counter-hold"
-  COUNTER_A="$CASE_DIR/counter-a"
-  COUNTER_B="$CASE_DIR/counter-b"
+  local m
+  for m in x a b; do mkdir "$GATE_DIR/$m"; ln -s ../go "$GATE_DIR/$m/go"; done
+  COUNTER="$GATE_DIR/x/go.waiting"
+  HOLD_COUNTER="$HOLD.waiting"
+  COUNTER_A="$GATE_DIR/a/go.waiting"
+  COUNTER_B="$GATE_DIR/b/go.waiting"
+  export LAKE_TEST_HOLD_AFTER="lake-test-hold-x=$GATE_DIR/x/go;lake-test-hold-hold=$HOLD;\
+lake-test-hold-a=$GATE_DIR/a/go;lake-test-hold-b=$GATE_DIR/b/go"
   : > "$CASE_DIR/locks.seen"
 }
 

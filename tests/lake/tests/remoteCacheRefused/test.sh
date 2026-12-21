@@ -35,18 +35,23 @@ cat >> lakefile.toml << EOF
 name = "Chain"
 roots = [$(IFS=,; echo "${chain_roots[*]}")]
 EOF
+# The counters of compiles: each module of `Many` and of `Long` holds as it compiles at a gate that is
+# always open (`hold_eval`, outside the compile, so that the modules keep their keys), and appends the
+# process ID of its `lean` to the gate's `.waiting` file: `$MARKS` for `Many`, `$COMPILES` for `Long`.
+OPEN=$(mktemp -d /tmp/lake-remoteCacheRefused-XXXXXX)
+touch "$OPEN/many" "$OPEN/long"
+MARKS="$OPEN/many.waiting"
+COMPILES="$OPEN/long.waiting"
+export LAKE_TEST_HOLD_AFTER="lake-test-hold-many=$OPEN/many;lake-test-hold-long=$OPEN/long"
+trap 'kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -rf "$OPEN"' EXIT
 # A library of 16 modules, none of which imports another, so that a build reads their mappings at
-# once; each compile appends a line to `marks` in the package's directory, where it runs (a compile
-# gets none of Lake's environment). `Late` imports all of them, so the build reads its mapping after
-# they have all compiled.
+# once; each compile appends a line to `$MARKS`. `Late` imports all of them, so the build reads its
+# mapping after they have all compiled.
 mkdir -p Many
 many_roots=()
 late_imports=()
 for i in $(seq 1 16); do
-  cat > "Many/M$i.lean" << 'EOF'
-#eval show IO Unit from do
-  IO.FS.withFile "marks" .append fun h => h.putStrLn "+"
-EOF
+  hold_eval many > "Many/M$i.lean"
   echo "def m$i := $i" >> "Many/M$i.lean"
   many_roots+=("\"Many.M$i\"")
   late_imports+=("import Many.M$i")
@@ -63,20 +68,15 @@ roots = [$(IFS=,; echo "${many_roots[*]}")]
 name = "Late"
 EOF
 # A chain of 40 modules, each of which imports the one before it, sleeps half a second while it
-# compiles (a compile took about 0.75 s in the build pool), and appends its name to `$COMPILES` when
-# it compiles, if that file exists. The file is under /tmp, which no compile's read record holds, so
-# that it is not an input of the modules that check it.
-COMPILES=$(mktemp -u /tmp/lake-remoteCacheRefused-compiles-XXXXXX)
-trap 'kill $SERVER_PID $SERVER2_PID 2> /dev/null; rm -f "$COMPILES"' EXIT
+# compiles (a compile took about 0.75 s in the build pool), and appends a line to `$COMPILES` when it
+# compiles.
 mkdir -p Long
 long_roots=()
 for i in $(seq 1 40); do
   {
     if [ "$i" -gt 1 ]; then echo "import Long.L$((i - 1))"; fi
-    echo '#eval show IO Unit from do'
-    echo "  if ← System.FilePath.pathExists \"$COMPILES\" then"
-    echo "    IO.FS.withFile \"$COMPILES\" .append (·.putStrLn \"Long.L$i\")"
-    echo '  IO.sleep 500'
+    hold_eval long
+    echo '#eval IO.sleep 500'
     echo "def l$i := $i"
   } > "Long/L$i.lean"
   long_roots+=("\"Long.L$i\"")
@@ -151,7 +151,7 @@ test_cmd cp -r .lake/build seed-build
   --build seed-build
 
 # Builds `$1` with the seeded `ok` service and the reads `$REFUSE` names refused, at verbose level;
-# each module of `Long` that compiles appends its name to `$COMPILES`
+# each module of `Long` that compiles appends a line to `$COMPILES`
 seeded_build() {
   fresh
   : > "$SERVER_LOG"
@@ -213,11 +213,11 @@ case_refused_briefly() {
   # The 16 reads of `Many`, which go at once, are all refused, and then the remote answers again:
   # 16 refused reads in a row that did not go on for 3 s do not stop the reads, so the build still
   # reads the mapping of `Late`, which it reads after them.
-  local marks="$WORK_DIR/marks"
+  local marks="$MARKS"
   rm -f "$marks"
   LEAN_NUM_THREADS=16 REFUSE="until:$marks:16" build_refusing Late
   test_cmd_eq 0 count 'stopped reading the remote cache' "$WORK_DIR/build.out"
-  test_cmd_eq 16 count '^+$' "$marks"
+  test_cmd_eq 16 count '^[0-9]+$' "$marks"
   test_cmd_eq 1 count_path /in/ "$SERVER_LOG"
   stopped_status no
 }
@@ -243,7 +243,7 @@ case_outage_recovers() {
   # that of the first however fast or loaded the machine is, and the reads stop.
   local compiled
   REFUSE="until:$COMPILES:8" seeded_build Long.L40
-  compiled="$(count '^Long\.' "$COMPILES")"
+  compiled="$(count '^[0-9]+$' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 8 of the outage; then, at most two a second, those of the up to 2 s until the next probe may
   # go and of the time that probe takes; and two more for the edges
@@ -297,7 +297,7 @@ case_silent_outage_recovers() {
   # later, gets an answer, and the rest of the chain restores.
   local compiled
   REFUSE="until:$REFUSE_LOG:6" REFUSE_SILENT=1 seeded_build Long.L40
-  compiled="$(count '^Long\.' "$COMPILES")"
+  compiled="$(count '^[0-9]+$' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 3 that waited, one probe interval, at most two modules a second, and two more for the edges
   test_exp "$compiled" -le 9

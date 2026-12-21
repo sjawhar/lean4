@@ -620,7 +620,8 @@ mkrace() { # mkrace DIR -- `shared` (lib Sh: `A.w := 0`, `K.u := A.w`) required 
 }
 XPACK=t62/w/.lake/build/lib/lean/W/X.usepack
 KPACK=t62/shared/.lake/build/lib/lean/Sh/K.usepack
-# The gate's files are under /tmp, which no compile's read record holds, so that `go` is not an input of `W.X`
+# The gate: `go` releases `W.X`'s compile, which the runtime holds (`hold_eval`) after `W.X` has loaded its imports,
+# and `go.waiting` says it is held; outside the compile, so that only the kept closure can deny `W.X` its key
 gate=$(mktemp -d /tmp/lake-keptCheck-XXXXXX)
 mkrace t62
 # round 0: every module compiles under the cutoff, so each gets a key
@@ -629,20 +630,13 @@ test_cmd usepack_has "$XPACK" k
 # round 1: `A.w` changes meaning, and `W.X` waits at a gate after it has loaded `Sh.K`'s `.olean`
 rm -f t62/shared/Sh/A.lean; printf 'def A.w : Nat := 5\n' > t62/shared/Sh/A.lean
 rm -f t62/w/W/X.lean
-cat > t62/w/W/X.lean <<EOF
-import Sh.K
-#eval show IO Unit from do
-  IO.FS.writeFile "$gate/started" ""
-  for _ in [0:3000] do
-    if (← System.FilePath.pathExists "$gate/go") then return
-    IO.sleep 100
-theorem X.t : K.u = 5 := rfl
-EOF
+{ printf 'import Sh.K\n'; hold_eval go; printf 'theorem X.t : K.u = 5 := rfl\n'; } > t62/w/W/X.lean
 export STUB_LOG="$PWD/t62.log"
-( LAKE_KEPT_CHECKER="$STUB" "$LAKE" -d t62/w build W > t62.r1 2>&1; echo $? > t62.r1.rc ) &
+( LAKE_KEPT_CHECKER="$STUB" LAKE_TEST_HOLD_AFTER="lake-test-hold-go=$gate/go" "$LAKE" -d t62/w build -v W > t62.r1 2>&1
+  echo $? > t62.r1.rc ) &
 r1pid=$!
-for _ in $(seq 3000); do [ -e "$gate/started" ] && break; sleep 0.1; done
-test_exp -e "$gate/started"
+for _ in $(seq 3000); do [ -e "$gate/go.waiting" ] && break; sleep 0.1; done
+test_exp -e "$gate/go.waiting"
 # `Sh.K` is kept right now; the `shared` tree rebuilds it normally, giving it an ordinary key
 usepack_part "$KPACK" k > kkey.tmp
 test_cmd grep -q '"kept":true' kkey.tmp
@@ -659,6 +653,7 @@ rm -rf "$gate"
 # `W.X` compiled against the kept `Sh.K`, so it has no usage key although `Sh.K` now has an ordinary one
 test_exp -f "$XPACK"
 test_cmd_fails usepack_has "$XPACK" k
+match_text 'W.X: no usage key: its closure module Sh.K was untrusted when its compile started' t62.r1
 # round 2 (no checker): `A.w` back to `0` and `Sh.K` touched; with no key `W.X` recompiles and its
 # false `X.t : K.u = 5` fails
 rm -f t62/shared/Sh/A.lean; printf 'def A.w : Nat := 0\n' > t62/shared/Sh/A.lean
