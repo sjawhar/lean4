@@ -1896,6 +1896,11 @@ def referenceGraph (env : Environment) (constants : List (Name × ConstantInfo))
     for d in Compiler.LCNF.baseExt.getModuleEntries env i ++ Compiler.LCNF.baseExt.getModuleIREntries env i ++
         Compiler.LCNF.monoExt.getModuleEntries env i ++ Compiler.LCNF.monoExt.getModuleIREntries env i do
       compiled := compiled.push (d.name, CompiledRefs.decl projections d)
+  -- The planted precise readers are this file's own declarations, whose compiled code no imported module holds; the
+  -- walk sees them through their local IR (a plain file compiles each definition as it elaborates it)
+  for d in IR.getDecls env do
+    if plantedPreciseRows.any (·.1 == d.name) then
+      compiled := compiled.push (d.name, NameSet.ofArray (IR.collectUsedDecls env [d]))
   let mut shared : Std.HashMap Name NameSet := compiled.foldl (init := {}) fun m (n, refs) =>
     if isSharedCode n then m.insert n (refs ++ m.getD n {}) else m
   for (n, ci) in constants do
