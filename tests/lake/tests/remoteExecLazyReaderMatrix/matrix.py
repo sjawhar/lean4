@@ -874,22 +874,22 @@ def cmd_mock_only(mappings, module):
 
 
 def mapping_reads(mappings, module, facets, pairs):
-    """Whether the windows of the mock shared cache's log (the requests of one command or build each, `mock_window`)
-    read MODULE's mapping: with FACETS `-`, a `GET` answered 200 of the mapping under the input hash given with its
-    window whose target in the mock (MAPPINGS) is MODULE; else, for each facet of the comma-separated FACETS, a `GET`
-    answered 200 of a mapping whose target is that facet of MODULE (a precompiled output's, under its own key). PAIRS:
-    `INPUT_HASH WINDOW` pairs. Returns that and a line for each window with its mapping requests and their targets."""
+    """Whether each window of the mock shared cache's log (the requests of one command, `mock_window`) reads MODULE's
+    mapping: with FACETS `-`, a `GET` answered 200 of the mapping under the input hash given with the window whose
+    target in the mock (MAPPINGS) is MODULE; else, for each facet of the comma-separated FACETS, a `GET` answered 200 of
+    a mapping whose target is that facet of MODULE (a precompiled output's, under its own key). PAIRS: `INPUT_HASH
+    WINDOW` pairs, at least one. Returns that and a line for each window with its mapping requests and their targets."""
     def target(h):
         try:
             return json.loads((Path(mappings) / f'{h}.json').read_text()).get('target')
         except (OSError, ValueError, AttributeError):
             return None
     wanted = [] if facets == '-' else facets.split(',')
-    found, seen, out = False, set(), []
+    every, out = bool(pairs), []
     for h, window in zip(pairs[::2], pairs[1::2]):
         p = Path(window)
         lines = p.read_text().splitlines() if p.exists() else []
-        reads = []
+        found, seen, reads = False, set(), []
         for line in lines:
             m = re.match(r'GET \S*/in/([0-9a-f]+)\.json -> (\S+)', line)
             if not m:
@@ -903,50 +903,63 @@ def mapping_reads(mappings, module, facets, pairs):
             f = re.fullmatch(rf'(?:[^/]+/\+)?{re.escape(module)}:(\S+)', str(t))
             if f and f.group(1) in wanted:
                 seen.add(f.group(1))
+        read = seen == set(wanted) if wanted else found
+        every = every and read
         out.append(f'{norm_text(window)} ({module} input hash {h or "none"}): {len(lines)} requests, mapping reads: '
-                   f'{"; ".join(reads) or "none"}')
-    return (found if not wanted else seen == set(wanted)), out
+                   f'{"; ".join(reads) or "none"}{"" if read else " (none that counts)"}')
+    return every, out
 
 
 def cmd_mapping_read(mappings, module, facets, *pairs):
-    """(a): the windows read MODULE's mapping from the mock shared cache (`mapping_reads`). Prints each window's mapping
-    requests, then the targets of the mock's mappings and aliases."""
+    """(a): each window reads MODULE's mapping from the mock shared cache (`mapping_reads`). Prints each window's
+    mapping requests, then the targets of the mock's mappings and aliases."""
     ok, lines = mapping_reads(mappings, module, facets, pairs)
     print('\n'.join(lines))
     held = Counter(f'{p.parent.name}: {t}' for p, t in mock_mappings(mappings))
     print('mock shared cache mappings now: ' + ', '.join(f'{k} x{n}' for k, n in sorted(held.items())))
     if not ok:
-        what = 'the mapping under the input hash' if facets == '-' else f'the mappings of {facets}'
-        print(f"(a) no command of the cell or of its reference read {module}'s {what} from the mock shared cache")
+        what = 'mapping under its input hash' if facets == '-' else f'mappings of {facets}'
+        print(f"(a) not every command of the cell read {module}'s {what} from the mock shared cache")
         sys.exit(1)
 
 
 def cmd_mapping_read_selftest():
-    """The control of `mapping_reads`: a read of T.A's mapping under the cell's input hash, or of both named facets'
-    mappings, answered 200, counts; a read of another input hash (also one whose mapping is T.A's), of another target,
-    of a facet where none is named, of one named facet but not the other, or one not answered 200, does not."""
+    """The control of `mapping_reads`: a window counts when it reads T.A's mapping under its input hash, or both named
+    facets' mappings, answered 200; a read of another input hash (also one whose mapping is T.A's), of another target,
+    of a facet where none is named, of one named facet but not the other, or one not answered 200, does not. Every
+    window must count: one window of two, named facets split between two windows, or no window, does not."""
     d = Path(tempfile.mkdtemp(dir=W))
     for h, t in (('aaaa', 'T.A'), ('bbbb', 'T.A'), ('cccc', 'T.B'), ('dddd', 'cutoff/+T.A:c.o.export'),
                  ('eeee', 'cutoff/+T.A:dynlib'), ('ffff', 'cutoff/+T.B:dynlib')):
         (d / f'{h}.json').write_text(json.dumps({'target': t}))
     get = lambda h, st=200: f'GET /ok/a0/scope/in/{h}.json -> {st} auth=none gen=-'
+    both = 'c.o.export,dynlib'
     cases = [
-        ('the cell input hash', '-', 'aaaa', [get('aaaa')], True),
-        ('another input hash of T.A', '-', 'aaaa', [get('bbbb')], False),
-        ('another target', '-', 'cccc', [get('cccc')], False),
-        ('the cell input hash, not answered 200', '-', 'aaaa', [get('aaaa', 404)], False),
-        ('no input hash', '-', '', [get('aaaa')], False),
-        ('a facet where none is named', '-', 'aaaa', [get('dddd'), get('eeee')], False),
-        ('both named facets', 'c.o.export,dynlib', 'aaaa', [get('dddd'), get('eeee')], True),
-        ('one named facet', 'c.o.export,dynlib', 'aaaa', [get('dddd')], False),
-        ("another module's facets", 'c.o.export,dynlib', 'aaaa', [get('ffff'), get('dddd')], False),
-        ('the module mapping where facets are named', 'c.o.export,dynlib', 'aaaa', [get('aaaa')], False),
+        ('the cell input hash', '-', [('aaaa', [get('aaaa')])], True),
+        ('another input hash of T.A', '-', [('aaaa', [get('bbbb')])], False),
+        ('another target', '-', [('cccc', [get('cccc')])], False),
+        ('the cell input hash, not answered 200', '-', [('aaaa', [get('aaaa', 404)])], False),
+        ('no input hash', '-', [('', [get('aaaa')])], False),
+        ('a facet where none is named', '-', [('aaaa', [get('dddd'), get('eeee')])], False),
+        ('both named facets', both, [('aaaa', [get('dddd'), get('eeee')])], True),
+        ('one named facet', both, [('aaaa', [get('dddd')])], False),
+        ("another module's facets", both, [('aaaa', [get('ffff'), get('dddd')])], False),
+        ('the module mapping where facets are named', both, [('aaaa', [get('aaaa')])], False),
+        ('two windows, each under its input hash', '-', [('aaaa', [get('aaaa')]), ('bbbb', [get('bbbb')])], True),
+        ('one window of two', '-', [('aaaa', [get('aaaa')]), ('bbbb', [])], False),
+        ('both named facets in each of two windows', both,
+         [('aaaa', [get('dddd'), get('eeee')]), ('bbbb', [get('eeee'), get('dddd')])], True),
+        ('the named facets split between two windows', both, [('aaaa', [get('dddd')]), ('bbbb', [get('eeee')])], False),
+        ('no window', '-', [], False),
     ]
     bad = []
-    for i, (name, facets, h, window, want) in enumerate(cases):
-        w = d / f'w{i}.mock'
-        w.write_text('\n'.join(window) + '\n')
-        got, _ = mapping_reads(str(d), 'T.A', facets, (h, str(w)))
+    for i, (name, facets, windows, want) in enumerate(cases):
+        pairs = []
+        for j, (h, window) in enumerate(windows):
+            w = d / f'w{i}-{j}.mock'
+            w.write_text('\n'.join(window) + '\n')
+            pairs += [h, str(w)]
+        got, _ = mapping_reads(str(d), 'T.A', facets, pairs)
         print(f'mapping-read control: {name}: {"counts" if got else "does not count"}{"" if got == want else " (wrong)"}')
         if got != want:
             bad.append(name)
