@@ -209,8 +209,8 @@ printf '{"version":1,"modules":[%s]}\n' "$entry" > version.json
 test_status 2 usage-imports project --manifest version.json --out version-rs.json
 test_cmd $FIX errors version-rs.json T.X 'version'
 
-# An incomplete record (`noskip`: F0 has 7 such compiles in 9313) is projected and marked, and its module counts as
-# reading its whole closure: T.Unused keeps T.Y, which its complete record shows unread
+# An incomplete record (`noskip`: F0 has 7 such compiles in 9313) is projected and marked, and its module observes
+# everything (review-usage-imports-r2.md R2-1): T.Unused keeps every import, T.Y too, which its complete record shows unread
 entry=$($FIX plain noskip T.Unused noskip)
 printf '{"version":1,"modules":[%s]}\n' "$entry" > noskip.json
 test_status 0 usage-imports project --manifest noskip.json --out noskip-rs.json
@@ -226,7 +226,7 @@ test_cmd $FIX expect unused-report.json findings 1 \
 test_status 0 usage-imports analyze --manifest unused.json --readsets noskip-rs.json --readsets rs-xy.json \
   --out noskip-report.json
 test_cmd $FIX expect noskip-report.json clean 1 \
-  'T.Unused incomplete=yes keep=T.X/T.X/incomplete,T.Y/T.Y/incomplete,Std.Data.HashMap/Std.Data.HashMap/incomplete'
+  'T.Unused incomplete=yes unchanged=yes keep=T.X/T.X/unchanged,T.Y/T.Y/unchanged,Std.Data.HashMap/Std.Data.HashMap/unchanged'
 
 # Malformed evidence is refused, with the module named where there is one, in strict and report-only runs alike
 # (review-usage-imports.md P2, P3). refuse TAG MANIFEST READSETS MODULE TEXT
@@ -339,6 +339,38 @@ test_cmd $FIX manifest pick.json T.PickConsumer T.Pick T.PickA T.PickB T.PickUmb
 test_status 0 usage-imports analyze --manifest pick.json --readsets rs8.json --out pick-report.json
 test_cmd $FIX expect pick-report.json clean 1 \
   'T.PickConsumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged'
+
+# An incomplete reader freezes every module of its closure and keeps its own imports (review-usage-imports-r2.md R2-1):
+# T.HeaderConsumer's record, incomplete, without its header observation, still keeps T.A's import of T.X (input A), and
+# T.PickConsumer's, incomplete, without its instance read, still keeps its imports (input B)
+cp rs7.json rs7-incomplete.json
+test_cmd $FIX set rs7-incomplete.json T.HeaderConsumer complete false
+test_cmd $FIX set rs7-incomplete.json T.HeaderConsumer incomplete '"unrecorded reads"'
+test_cmd $FIX set rs7-incomplete.json T.HeaderConsumer headers '[]'
+test_status 0 usage-imports analyze --manifest hdr.json --readsets rs7-incomplete.json --out hdr-incomplete-report.json
+test_cmd $FIX expect hdr-incomplete-report.json clean 1 'T.A unchanged=yes keep=T.X/T.X/unchanged'
+cp rs8.json rs8-incomplete.json
+test_cmd $FIX set rs8-incomplete.json T.PickConsumer complete false
+test_cmd $FIX set rs8-incomplete.json T.PickConsumer incomplete '"unrecorded reads"'
+for k in classes scopes states; do test_cmd $FIX set rs8-incomplete.json T.PickConsumer $k '[]'; done
+test_status 0 usage-imports analyze --manifest pick.json --readsets rs8-incomplete.json --out pick-incomplete-report.json
+test_cmd $FIX expect pick-incomplete-report.json clean 1 \
+  'T.PickConsumer incomplete=yes unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged'
+
+# A header observation of a module outside the manifest, or outside the reader's closure, is bad evidence
+# (review-usage-imports-r2.md R2-3), in strict and report-only runs
+cp rs7.json rs7-foreign-header.json
+test_cmd $FIX addheader rs7-foreign-header.json T.HeaderConsumer T.NotInGraph
+cp rs7.json rs7-outside-header.json
+test_cmd $FIX addheader rs7-outside-header.json T.A T.HeaderConsumer
+for c in foreign:T.HeaderConsumer outside:T.A; do
+  test_status 2 usage-imports analyze --manifest hdr.json --readsets "rs7-${c%%:*}-header.json" \
+    --out "hdr-${c%%:*}-strict.json"
+  test_cmd $FIX errors "hdr-${c%%:*}-strict.json" "${c#*:}" 'header'
+  test_status 2 usage-imports analyze --manifest hdr.json --readsets "rs7-${c%%:*}-header.json" \
+    --out "hdr-${c%%:*}-ro.json" --report-only
+  test_cmd $FIX errors "hdr-${c%%:*}-ro.json" "${c#*:}" 'header'
+done
 
 # The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated

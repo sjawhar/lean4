@@ -48,6 +48,8 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
   fixture.py index RS MODULE WHICH
       Sets MODULE's `classes` in RS to one index: `first` (0), `last`, `size` (the table's size, out of range), `neg`
       (-1) or `frac` (0.5); or, for `pair1` and `pair3`, its `scopes` to a malformed pair of one or three indices.
+  fixture.py addheader RS MODULE NAME
+      Adds NAME (dotted) to the `headers` of MODULE's read set in the read-sets file RS, and to its names table.
   fixture.py rootread RS MODULE
       Adds the root namespace `[]` to MODULE's `reads` in the read-sets file RS: a module position, which no reader
       may take as a name.
@@ -186,7 +188,7 @@ def expect(argv):
         for k in r['keep']:
             dotted(k['import'])
             dotted(k['carries'])
-            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported', 'incomplete', 'unchanged'), k
+            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported', 'unchanged'), k
             assert (k['consumer'] is None) == (k['why'] != 'consumer'), k
             if k['consumer'] is not None:
                 dotted(k['consumer'])
@@ -390,6 +392,14 @@ def main(argv):
             else:
                 row['classes'] = [{'first': 0, 'last': len(d['names']) - 1, 'size': len(d['names']), 'neg': -1,
                                    'frac': 0.5}[which]]
+        json.dump(d, open(argv[1], 'w'))
+    elif cmd == 'addheader':
+        d = json.load(open(argv[1]))
+        name = comps(argv[3])
+        if name not in d['names']:
+            d['names'].append(name)
+        row = next(m for m in d['modules'] if m['name'] == comps(argv[2]))
+        row['headers'].append(d['names'].index(name))
         json.dump(d, open(argv[1], 'w'))
     elif cmd == 'settop':
         d = json.load(open(argv[1]))
