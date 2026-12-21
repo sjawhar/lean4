@@ -9,9 +9,22 @@ echo "# SETUP"
 echo "# TEST: Configuration"
 test_no_out -q resolve-deps
 
+# exe_values EXPECTED: runs `lake -q exe test`, whose values (the lines that are not the build's) must be EXPECTED. The
+# module reads `inputs/untraced.txt` and `inputs/barz/untraced.txt` with `include_str` and no declaration, which leaves it
+# with no key (LINUX-2693): the build warns, naming the first of them, and compiles the module on every build.
+exe_values() {
+  echo '$' lake -q exe test
+  if "$LAKE" -q exe test > produced.out 2>&1; then rc=0; else rc=$?; fi
+  cat produced.out
+  test_exp $rc = 0
+  match_text "inputs/barz/untraced.txt' (open), which its key does not determine" produced.out
+  grep -v -e '^⚠' -e '^warning: ' produced.out > produced.values
+  check_diff_core "$1" produced.values
+}
+
 # Validate initial directory structure
 echo "# TEST: Directory structure"
-test_out_diff <(cat << 'EOF'
+exe_values <(cat << 'EOF'
 foo
 bar
 baz
@@ -19,7 +32,7 @@ boo
 untraced
 untraced
 EOF
-) -q exe test
+)
 
 # Test Lean<->TOML equivalence
 echo "# TEST: Lean->TOML translation"
@@ -56,12 +69,12 @@ test_eq "traced" exe test baz
 echo traced > inputs/barz/bam/boo.txt
 test_eq "traced" exe test boo
 
-# Test undeclared dependencies: a file that `include_str` reads without a declaration is in the module's key through
-# the compile's read record (`lean --reads`), so changing it rebuilds the module (Lake used to leave it untraced)
+# Test undeclared dependencies: a file that `include_str` reads without a declaration leaves the module with no key, so
+# the module compiles on every build and sees the change (Lake used to leave the file untraced)
 echo "# TEST: Undeclared dependencies"
 echo traced > inputs/untraced.txt
 echo traced > inputs/barz/untraced.txt
-test_out_diff <(cat << 'EOF'
+exe_values <(cat << 'EOF'
 traced
 traced
 traced
@@ -69,7 +82,7 @@ traced
 traced
 traced
 EOF
-) -q exe test
+)
 
 # Cleanup
 rm -f produced*

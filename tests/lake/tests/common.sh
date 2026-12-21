@@ -52,7 +52,7 @@ norm_dirname() { norm_path "$(dirname -- "$1")";  }
 # `lake-test-hold-NAME` exists beside `lean`: an observation under the toolchain, which the module's key covers, so
 # that the module keeps its key (a gate file the module itself polled would leave it with none).
 hold_eval() {
-  printf '#eval show IO Unit from do discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-%s")\n' "$1"
+  printf '#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-%s").pathExists\n' "$1"
 }
 
 # Copy the given paths into the ignored `work/` directory and `cd` into it, so that tests

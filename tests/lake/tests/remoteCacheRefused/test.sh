@@ -217,7 +217,7 @@ case_refused_briefly() {
   rm -f "$marks"
   LEAN_NUM_THREADS=16 REFUSE="until:$marks:16" build_refusing Late
   test_cmd_eq 0 count 'stopped reading the remote cache' "$WORK_DIR/build.out"
-  test_cmd_eq 16 count '^[0-9]+$' "$marks"
+  test_cmd_eq 16 count '^[0-9][0-9]*$' "$marks"
   test_cmd_eq 1 count_path /in/ "$SERVER_LOG"
   stopped_status no
 }
@@ -243,7 +243,7 @@ case_outage_recovers() {
   # that of the first however fast or loaded the machine is, and the reads stop.
   local compiled
   REFUSE="until:$COMPILES:8" seeded_build Long.L40
-  compiled="$(count '^[0-9]+$' "$COMPILES")"
+  compiled="$(count '^[0-9][0-9]*$' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 8 of the outage; then, at most two a second, those of the up to 2 s until the next probe may
   # go and of the time that probe takes; and two more for the edges
@@ -297,7 +297,7 @@ case_silent_outage_recovers() {
   # later, gets an answer, and the rest of the chain restores.
   local compiled
   REFUSE="until:$REFUSE_LOG:6" REFUSE_SILENT=1 seeded_build Long.L40
-  compiled="$(count '^[0-9]+$' "$COMPILES")"
+  compiled="$(count '^[0-9][0-9]*$' "$COMPILES")"
   echo "$compiled of the 40 modules of Long compiled"
   # The 3 that waited, one probe interval, at most two modules a second, and two more for the edges
   test_exp "$compiled" -le 9

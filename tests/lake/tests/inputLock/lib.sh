@@ -37,17 +37,21 @@ EXTRA_PIDS=()
 # until the gate exists. `P.X`, `A` and `B` wait for `$GO`, each through a link of its own to it, so that each has its
 # own counter (`case_dir` sets `LAKE_TEST_HOLD_AFTER`).
 
+# case_mark -- a comment line that names the case, at the head of each module: every root of a case
+# gets the same bytes, so the roots share each module's input hash, and two cases never share one
+# (they share the remote cache of a test)
+case_mark() { printf -- '-- %s\n' "${CASE_DIR##*/}"; }
+
 # mkp ROOT -- package `p` in ROOT, with library `P`: `P.X` records its compile in `$COUNTER` and waits
 # for `$GO`; `P.Hold` records its compile in `$HOLD_COUNTER` and waits for `$HOLD`; `P.Y1` to `P.Y4`
-# import nothing. Every root of a case gets the same bytes, so the roots share each module's input
-# hash.
+# import nothing.
 mkp() {
   mkdir -p "$1/P"
   printf 'name = "p"\n\n[[lean_lib]]\nname = "P"\n' > "$1/lakefile.toml"
-  { hold_eval x; echo 'def X.v : Nat := 1'; } > "$1/P/X.lean"
-  { hold_eval hold; echo 'def Hold.v : Nat := 0'; } > "$1/P/Hold.lean"
+  { case_mark; hold_eval x; echo 'def X.v : Nat := 1'; } > "$1/P/X.lean"
+  { case_mark; hold_eval hold; echo 'def Hold.v : Nat := 0'; } > "$1/P/Hold.lean"
   local i
-  for i in 1 2 3 4; do echo "def Y$i.v : Nat := $i" > "$1/P/Y$i.lean"; done
+  for i in 1 2 3 4; do { case_mark; echo "def Y$i.v : Nat := $i"; } > "$1/P/Y$i.lean"; done
 }
 
 # mkab ROOT -- package `p` in ROOT, with libraries `LA` (module `A`) and `LB` (module `B`). `A` and
@@ -92,8 +96,8 @@ lean_lib LA where
 lean_lib LB where
   roots := #[`B]
 EOF
-  { hold_eval a; echo 'def A.v : Nat := 1'; } > "$1/A.lean"
-  { hold_eval b; echo 'def B.v : Nat := 2'; } > "$1/B.lean"
+  { case_mark; hold_eval a; echo 'def A.v : Nat := 1'; } > "$1/A.lean"
+  { case_mark; hold_eval b; echo 'def B.v : Nat := 2'; } > "$1/B.lean"
 }
 
 # case_dir NAME -- makes a fresh directory for the case NAME, `cd`s into it, and sets its cache,

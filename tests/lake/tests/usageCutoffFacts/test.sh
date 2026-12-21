@@ -164,11 +164,12 @@ for i in $(seq 48); do
 done
 printf 'import F.Base\n' > a/F.lean
 for i in $(seq 48); do printf 'import F.I%s\n' $i >> a/F.lean; done
-(cd a && test_run build F)
+(cd a && test_run build -v F)
 for r in $(seq 5); do
   printf 'def fv : Nat := 1\ndef unused%s : Nat := 0\n' $r > a/F/Base.lean
   sleep 3
   (cd a && "$LAKE" build -v F) > fan.log 2>&1 || { cat fan.log; test_exp false; }
+  [ "$(grep -c 'Replayed F.I' fan.log)" = 48 ] || cat fan.log
   test_exp "$(grep -c 'Replayed F.I' fan.log)" = 48
   printf 'def fv : Nat := 2\n' > a/F/Base.lean
   (cd a && "$LAKE" build -v F) > fan.log 2>&1 && rc=0 || rc=$?
