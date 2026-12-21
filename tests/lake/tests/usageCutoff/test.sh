@@ -311,6 +311,32 @@ printf 'def nx := 0\ndef nx2 := 0\n' > Test/NX.lean
 lake_out build -v Test.IA Test.NB
 match_text "Built Test.IA" produced.out
 no_match_text "Built Test.NB" produced.out
+# a module of a `precompileModules` library is never kept either (`UsagePlan.usageEligible`): the cutoff does not decide
+# PP when its import PY gains an unused constant. PP compiles again in any case, since PY's shared library is in its
+# trace, so the case reads the cutoff's decision lines. Control: PQ, a module of a library that is not precompiled, with
+# the same import, is decided and kept
+mkdir -p pre
+cat > pre/lakefile.toml <<'EOF'
+name = "pre"
+[[lean_lib]]
+name = "PP"
+precompileModules = true
+[[lean_lib]]
+name = "PQ"
+[[lean_lib]]
+name = "PY"
+EOF
+printf 'def py := 0\n' > pre/PY.lean
+printf 'import PY\ndef pp := 1\n' > pre/PP.lean
+printf 'import PY\ndef pq := 1\n' > pre/PQ.lean
+test_run -d pre build PP PQ
+printf 'def py := 0\ndef py2 := 0\n' > pre/PY.lean
+LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d pre build -v PP PQ
+match_text "Built PP" produced.out
+no_match_text "usage cutoff: decision PP" produced.out
+match_text "usage cutoff: decision PQ: upToDate" produced.out
+no_match_text "Built PQ" produced.out
+match_text "Replayed PQ" produced.out
 # toolchain modules in the closure: KS drops `import Std.Data.HashMap`, which MS reaches only through KS.
 # MS must rebuild and fail as it does from scratch, not replay and leave the error to a new importer PS.
 printf 'import Std.Data.HashMap\ndef k := 1\n' > Test/KS.lean

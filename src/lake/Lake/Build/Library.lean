@@ -15,6 +15,7 @@ import Lake.Build.Target.Fetch
 import Lake.Build.Infos
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
+import Lake.Config.UsagePlan
 
 /-! # Library Facet Builds
 Build function definitions for a library's builtin facets.
@@ -26,13 +27,8 @@ namespace Lake
 
 /-! ## Build Lean & Static Lib -/
 
-structure ModuleCollection where
-  mods : Array Module := #[]
-  modSet : ModuleSet := ∅
-  hasErrors : Bool := false
-
 /--
-Collect the local modules of a library.
+Collect the local modules of a library (`UsagePlan.localModules`).
 That is, the modules from `getModuleArray` plus their local transitive imports.
 
 The walk reads the library's sources only after the library's extra dependencies (e.g., `needs`) have finished, as
@@ -42,41 +38,26 @@ has no modules (`getModuleArray` expands only the globs), so its walk reads no s
 
 [1]: https://github.com/leanprover/lean4/issues/13598
 -/
-partial def LeanLib.recCollectLocalModules
+def LeanLib.recCollectLocalModules
   (self : LeanLib) : FetchM (Job (Array Module))
 := ensureJob do
   unless self.config.globs.isEmpty do
     discard <| (← self.extraDep.fetch).wait
-  let mut col : ModuleCollection := {}
   let roots ← self.getModuleArray
-  -- `go` awaits each module's `imports` job before it walks the module's imports. Fetched first (here, and in `go`
-  -- for each module's imports), the sources are read side by side instead of one after another.
+  -- The walk awaits each module's `imports` job before it walks the module's imports. Fetched first (here, and for
+  -- each module's imports), the sources are read side by side instead of one after another.
   for mod in roots do discard mod.imports.fetch
-  for mod in roots do
-    col ← go mod col (viaImport := false)
-  if col.hasErrors then
+  -- Importers report failures reached through imports. Directly reached modules
+  -- stay in the collection so their build jobs report those failures.
+  let (mods, hasErrors) ← UsagePlan.localModules roots
+    (fun mod => do (← mod.imports.fetch).waitUnlessCanceled?)
+    (fun mod => discard mod.imports.fetch)
+    (·.lib.name == self.name)
+  if hasErrors then
     -- This is not considered a fatal error because we want the modules
     -- built to provide better error categorization in the monitor.
     logError s!"{self.name}: some modules have bad imports or could not be read"
-  return Job.pure col.mods
-where
-  go root col (viaImport : Bool) := do
-    let mut col := col
-    unless col.modSet.contains root do
-      col := {col with modSet := col.modSet.insert root}
-      -- Importers report failures reached through imports. Directly reached modules
-      -- stay in the collection so their build jobs report those failures.
-      let some imps ← (← root.imports.fetch).waitUnlessCanceled?
-        | let col' := {col with hasErrors := true}
-          return if viaImport then col' else {col' with mods := col'.mods.push root}
-      for mod in imps do
-        if mod.lib.name = self.name && !col.modSet.contains mod then
-          discard mod.imports.fetch
-      for mod in imps do
-        if mod.lib.name = self.name then
-          col ← go mod col (viaImport := true)
-      col := {col with mods := col.mods.push root}
-    return col
+  return Job.pure mods
 
 /-- The `LibraryFacetConfig` for the builtin `modulesFacet`. -/
 def LeanLib.modulesFacetConfig : LibraryFacetConfig modulesFacet :=
@@ -166,15 +147,8 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
   let libJobs ← id do
     -- Fetch dependency dynlibs
     -- for situations that need them (see `Dynlib.deps`)
-    let imps ← mods.foldlM (init := OrdModuleSet.empty) fun imps mod => do
-      return imps.appendArray (← (← mod.transImports.fetch).await)
-    let s := (NameSet.empty.insert self.name, #[])
-    let (_, jobs) ← imps.foldlM (init := s) fun (libs, jobs) imp => do
-      if libs.contains imp.lib.name then
-        return (libs, jobs)
-      else
-        let jobs ← jobs.push <$> imp.lib.shared.fetch
-        return (libs.insert imp.lib.name, jobs)
+    let modImps ← mods.mapM fun mod => do return (← (← mod.transImports.fetch).await)
+    let jobs ← (UsagePlan.sharedLibDeps self.name modImps (·.lib.name)).mapM (·.lib.shared.fetch)
     let jobs ← self.moreLinkLibs.foldlM
       (·.push <$> ·.fetchIn self.pkg) jobs
     let jobs ← self.pkg.externLibs.foldlM

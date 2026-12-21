@@ -30,8 +30,10 @@ test_run build Test.CrossPackageImportAll
 # Tests importing of a module's private segment
 # should not not be imported by a plain `import` in a module
 test_run build Test.Module.Import
-test_cmd_fails grep -F "TModule.olean.private" .lake/build/ir/Test/Module/Import.setup.json
+test_exp -f .lake/build/ir/Test/Module/Import.setup.json
+test_cmd_fails grep -F "Module.olean.private" .lake/build/ir/Test/Module/Import.setup.json
 test_run build Test.Module.PublicImport
+test_exp -f .lake/build/ir/Test/Module/PublicImport.setup.json
 test_cmd_fails grep -F "Module.olean.private" .lake/build/ir/Test/Module/PublicImport.setup.json
 # should be imported by an `import all` in a module
 test_run build Test.Module.ImportAll
@@ -57,21 +59,36 @@ test_cmd grep -F "Module.olean" .lake/build/ir/Test/Module/MetaRevisitTransAll.s
 # should be imported by a non-module
 test_run build Test.NonModule.Import
 test_cmd grep -F "Module.olean.private" .lake/build/ir/Test/NonModule/Import.setup.json
+# and so should every module that a non-module reaches through other imports, also a module's private import
+test_run build Test.NonModule.ImportModuleImport
+test_cmd grep -F "Module.olean.private" .lake/build/ir/Test/NonModule/ImportModuleImport.setup.json
 # should not be imported by a module transitive import of a private `import all`
 test_run build Test.Module.ImportImportAll
+test_exp -f .lake/build/ir/Test/Module/ImportImportAll.setup.json
 test_cmd_fails grep -F "Module.olean.private" .lake/build/ir/Test/Module/ImportImportAll.setup.json
 # should not be imported by an `import all` of a private module `import`
 test_run build Test.Module.ImportAllImport
+test_exp -f .lake/build/ir/Test/Module/ImportAllImport.setup.json
 test_cmd_fails grep -F "Module.olean.private" .lake/build/ir/Test/Module/ImportAllImport.setup.json
+# nor by a `meta import` of a module that has it by `import all`: the `meta import` reaches it, at the public level, as
+# the `import all` does not pass on through an import that is not one
+test_run build Test.Module.MetaImportImportAll
+test_cmd grep -F "Module.ir" .lake/build/ir/Test/Module/MetaImportImportAll.setup.json
+test_cmd_fails grep -F "Module.olean.private" .lake/build/ir/Test/Module/MetaImportImportAll.setup.json
 
 # Tests that the transitive module import of a private import does not include its artifacts
 test_run build Test.Module.ImportImport
+test_exp -f .lake/build/ir/Test/Module/ImportImport.setup.json
 test_cmd_fails grep -F "Module.olean" .lake/build/ir/Test/Module/ImportImport.setup.json
 
 # Tests that `meta import` properly includes transitive import artifacts
 # IR should be included for a transitive `public meta import`
 test_run build Test.Module.ImportPublicMetaImport
 test_cmd grep -F "Module.ir" .lake/build/ir/Test/Module/ImportPublicMetaImport.setup.json
+# and for the private imports of a module that a transitive `public meta import` reaches: the `meta import` passes
+# its requirement on beyond the importer's direct imports
+test_run build Test.Module.ImportPublicMetaImportImport
+test_cmd grep -F "Module.olean" .lake/build/ir/Test/Module/ImportPublicMetaImportImport.setup.json
 # IR should be included for private imports of a `meta import`ed module
 # https://github.com/leanprover/lean4/issues/13419
 test_run build Test.Module.MetaImportImport
@@ -82,6 +99,7 @@ test_run build Test.Module.MetaRevisit
 test_cmd grep -F "Module.ir" .lake/build/ir/Test/Module/MetaRevisit.setup.json
 # IR should not be included for a transitive private `meta import`
 test_run build Test.Module.ImportMetaImport
+test_exp -f .lake/build/ir/Test/Module/ImportMetaImport.setup.json
 test_cmd_fails grep -F "Module.ir" .lake/build/ir/Test/Module/ImportMetaImport.setup.json
 
 # Build all tests before making an edit
