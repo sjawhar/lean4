@@ -259,9 +259,22 @@ def flip(args):
 def cpu(args):
     """Runs a command, its standard error on its standard output, and appends to a file the CPU
     seconds (user and system) that it and the children it waited for used (`getrusage` before and
-    after it). Exits with the command's status."""
+    after it). Exits with the command's status.
+
+    Where the system lets a process choose its CPUs, the command runs on one CPU: the one this
+    helper runs on. A Lake thread waits for a shared reference that another thread holds by
+    spinning and yielding, so on several CPUs most of a push's CPU time is such waiting, and other
+    processes change how much: a CPU that nothing else wants lets a waiting thread spin, a busy one
+    takes the CPU from it. On one CPU, a waiting thread runs only while the thread it waits for
+    does not, and it yields to it after a few tries."""
+    pin = None
+    if hasattr(os, "sched_setaffinity"):
+        # Field 39 of `/proc/self/stat`: the CPU this process last ran on
+        with open("/proc/self/stat") as f:
+            here = int(f.read().rsplit(")", 1)[1].split()[36])
+        pin = lambda: os.sched_setaffinity(0, {here})
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    status = subprocess.run(args.cmd, stderr=subprocess.STDOUT).returncode
+    status = subprocess.run(args.cmd, stderr=subprocess.STDOUT, preexec_fn=pin).returncode
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     used = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
     with open(args.file, "a") as f:
