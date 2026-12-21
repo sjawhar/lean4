@@ -672,6 +672,37 @@ def workspace_import_sources():
 
 
 
+# --- build-remote.json: the client looks for it first and takes lean-remote.json only without it; `dirs` stands for
+# each regular file under the directory, at any depth, at its rel and under src/; a directory with a symlink, or a
+# missing one, answers INVALID
+@case
+def workspace_dirs():
+    ws = os.path.join(work, "wsd")
+    write_tree(ws, {"lakefile.toml": 'name = "wsd"\n', "T/D.lean": "def d := 1\n", "T/L.lean": "def l := 1\n",
+                    "tools/pairs/a.txt": "a\n", "tools/pairs/sub/b.txt": "b\n", "data/old.txt": "old\n",
+                    "build-remote.json": json.dumps({"moduleInputs": {"T.D": {"dirs": ["tools/pairs"]},
+                                                                      "T.L": {"dirs": ["tools/linked"]}}}),
+                    "lean-remote.json": json.dumps({"moduleInputs": {"T.D": {"files": ["data/old.txt"]}}})})
+    os.symlink(os.path.join(ws, "tools", "pairs"), os.path.join(ws, "tools", "linked"))
+    run_d = sh("cat tools/pairs/a.txt src/tools/pairs/sub/b.txt > out/out.txt", outputs=["out/out.txt"],
+               mnemonic="LeanModule", target="T.D", inputs=[{"rel": "src/T/D.lean", "path": os.path.join(ws, "T", "D.lean")}])
+    log = os.path.join(work, "wsd.log")
+    b = greeted(FAKE_LOG=log)
+    r = result(b.call("run", run_d))
+    linked = b.call("run", dict(run_d, target="T.L", inputs=[{"rel": "src/T/L.lean", "path": os.path.join(ws, "T", "L.lean")}]))
+    b.close()
+    with open(log + ".actions") as f: act = json.loads(f.readline())
+    a, bb = digest_of(os.path.join(ws, "tools", "pairs", "a.txt")), digest_of(os.path.join(ws, "tools", "pairs", "sub", "b.txt"))
+    added = [i for i in act["inputs"] if i[0] != "src/T/D.lean"]
+    check("build-remote.json wins over lean-remote.json, and a declared directory adds each file under it",
+          r["exitCode"] == 0 and added == sorted([["tools/pairs/a.txt", a, False], ["src/tools/pairs/a.txt", a, False],
+                                                  ["tools/pairs/sub/b.txt", bb, False],
+                                                  ["src/tools/pairs/sub/b.txt", bb, False]]),
+          json.dumps([r, act["inputs"]]))
+    check("a declared directory that is a symlink answers INVALID", linked.get("error", {}).get("code") == "INVALID",
+          json.dumps(linked))
+
+
 @case
 def wrong_output_digest():
     usage, resolved = "lib/t/T/B.usage", "lib/t/T/B.resolved"
