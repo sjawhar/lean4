@@ -97,6 +97,8 @@ Knobs, all through the environment:
                       CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
+  FAKE_PLANT_USEKEY   `TARGET:FIELD`: rewrite the header of TARGET's `usekey.part` before it is stored, as an action
+                      that lies about it (`plant_usekey`)
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
@@ -540,6 +542,32 @@ def tree_bytes(root):
     return sum(os.lstat(os.path.join(d, f)).st_size for d, _, fs in os.walk(root) for f in fs)
 
 
+def plant_usekey(target, path):
+    """FAKE_PLANT_USEKEY `TARGET:FIELD`: rewrite the header of TARGET's `usekey.part` (`doc/dev/usekey-part.md`)
+    before it is stored, as an action that lies about it: `refused` sets `uncovered`; `importedClosures`, `extra-olean`,
+    `extra-digest`, `olean` and `modsys` flip the first hex digit of that digest (the first entry of a list)."""
+    plant_target, sep, field = (os.environ.get("FAKE_PLANT_USEKEY") or "").rpartition(":")
+    if not sep or plant_target != target or not os.path.exists(path): return
+    with open(path, "rb") as f: data = f.read()
+    line, _, rest = data.partition(b"\n")
+    header = json.loads(line)
+    flip = lambda d: f"{int(d[0], 16) ^ 1:x}" + d[1:]
+    if field == "refused":
+        header["refused"] = "uncovered"
+    elif field == "importedClosures":
+        header["importedClosures"][0][1] = flip(header["importedClosures"][0][1])
+    elif field == "extra-olean":
+        header["extra"][0][1] = flip(header["extra"][0][1])
+    elif field == "extra-digest":
+        header["extra"][0][2] = flip(header["extra"][0][2])
+    elif field in ("olean", "modsys"):
+        header[field] = flip(header[field])
+    else:
+        raise ValueError(f"FAKE_PLANT_USEKEY: unknown field {field}")
+    with open(path, "wb") as f:
+        f.write(json.dumps(header, sort_keys=True, separators=(",", ":")).encode() + b"\n" + rest)
+
+
 def run_action(p):
     files = inline_files(p)
     key = action_key(p, files)
@@ -577,6 +605,7 @@ def run_action(p):
                     kill(proc); out, err = proc.communicate()
                     raise timeout_error(p, action_digest(key), out, err, max(0, tree_bytes(root) - staged))
         ended = time.time()
+        plant_usekey(p.get("target"), os.path.join(root, "usekey.part"))
         outs = [{"rel": o, "digest": put(os.path.join(root, o)), "executable": False}
                 for o in p["outputs"] if os.path.exists(os.path.join(root, o))]
         res = {"action": action_digest(key), "cached": False, "exitCode": proc.returncode,
