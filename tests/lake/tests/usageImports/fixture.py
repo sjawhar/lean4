@@ -156,41 +156,60 @@ def expect(argv):
         names = [dotted(n) for n in r['remove']] + [dotted(a['import']) for a in r['add']] + \
             [dotted(k['import']) for k in r['keep']]
         assert 'Init' not in names, f'{dotted(r["name"])} lists Init: {r}'
+    failed = 0
     for spec in argv[3:]:
-        mod, *fields = spec.split(' ')
-        want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': ''}
-        for f in fields:
-            k, v = f.split('=', 1)
-            want[k] = v
+        mod = spec.split(' ')[0]
         r = rows.get(mod)
-        assert r is not None, f'no row of {mod}'
-        got_remove = sorted(dotted(n) for n in r['remove'])
-        exp_remove = sorted(x for x in want['remove'].split(',') if x)
-        assert got_remove == exp_remove, f'{mod}: remove {got_remove}, expected {exp_remove}'
-        got_add = sorted(dotted(a['import']) + '<' + '+'.join(sorted(dotted(n) for n in a['replaces']))
-                         for a in r['add'])
-        exp_add = sorted('<'.join([x.split('<')[0], '+'.join(sorted(x.split('<')[1].split('+')))])
-                         for x in want['add'].split(',') if x)
-        assert got_add == exp_add, f'{mod}: add {got_add}, expected {exp_add}'
-        got_keep = {dotted(k['import']): k for k in r['keep']}
-        exp_keep = [x.split('/') for x in want['keep'].split(',') if x]
-        assert sorted(got_keep) == sorted(x[0] for x in exp_keep), \
-            f'{mod}: keep {sorted(got_keep)}, expected {[x[0] for x in exp_keep]}'
-        for x in exp_keep:
-            k = got_keep[x[0]]
-            assert dotted(k['carries']) == x[1], f'{mod}: keep {x[0]} carries {dotted(k["carries"])}, expected {x[1]}'
-            if x[2] != '*':
-                assert k['why'] == x[2], f'{mod}: keep {x[0]} why {k["why"]}, expected {x[2]}'
-            if len(x) > 3:
-                assert k['consumer'] is not None and dotted(k['consumer']) == x[3], \
-                    f'{mod}: keep {x[0]} consumer {k["consumer"]}, expected {x[3]}'
-        got_pinned = sorted(dotted(p['import']) for p in r['pinned'])
-        exp_pinned = sorted(x for x in want['pinned'].split(',') if x)
-        assert got_pinned == exp_pinned, f'{mod}: pinned {got_pinned}, expected {exp_pinned}'
-        status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
-        assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
-        print(f'ok {spec}')
+        try:
+            assert r is not None, f'no row of {mod}'
+            check_row(r, spec)
+            print(f'ok {spec}')
+        except AssertionError as e:
+            failed += 1
+            print(f'FAILED {spec}: {e}')
+            print(f'  row: {json.dumps(r)}')
+            for rs in sorted(f for f in os.listdir('.') if f.startswith('rs') and f.endswith('.json')):
+                d = json.load(open(rs))
+                for m in d.get('modules', []):
+                    if dotted(m['name']) == mod:
+                        m = dict(m, closure=[dotted(d['names'][i]) for i in m['closure']]
+                                 if 'names' in d and isinstance(m.get('closure'), list) else m.get('closure'))
+                        print(f'  read set ({rs}): {json.dumps(m)}')
+    assert failed == 0, f'{failed} rows failed'
     print(f'ok status {argv[1]}, {argv[2]} analyzed')
+
+
+def check_row(r, spec):
+    mod, *fields = spec.split(' ')
+    want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': ''}
+    for f in fields:
+        k, v = f.split('=', 1)
+        want[k] = v
+    got_remove = sorted(dotted(n) for n in r['remove'])
+    exp_remove = sorted(x for x in want['remove'].split(',') if x)
+    assert got_remove == exp_remove, f'{mod}: remove {got_remove}, expected {exp_remove}'
+    got_add = sorted(dotted(a['import']) + '<' + '+'.join(sorted(dotted(n) for n in a['replaces']))
+                     for a in r['add'])
+    exp_add = sorted('<'.join([x.split('<')[0], '+'.join(sorted(x.split('<')[1].split('+')))])
+                     for x in want['add'].split(',') if x)
+    assert got_add == exp_add, f'{mod}: add {got_add}, expected {exp_add}'
+    got_keep = {dotted(k['import']): k for k in r['keep']}
+    exp_keep = [x.split('/') for x in want['keep'].split(',') if x]
+    assert sorted(got_keep) == sorted(x[0] for x in exp_keep), \
+        f'{mod}: keep {sorted(got_keep)}, expected {[x[0] for x in exp_keep]}'
+    for x in exp_keep:
+        k = got_keep[x[0]]
+        assert dotted(k['carries']) == x[1], f'{mod}: keep {x[0]} carries {dotted(k["carries"])}, expected {x[1]}'
+        if x[2] != '*':
+            assert k['why'] == x[2], f'{mod}: keep {x[0]} why {k["why"]}, expected {x[2]}'
+        if len(x) > 3:
+            assert k['consumer'] is not None and dotted(k['consumer']) == x[3], \
+                f'{mod}: keep {x[0]} consumer {k["consumer"]}, expected {x[3]}'
+    got_pinned = sorted(dotted(p['import']) for p in r['pinned'])
+    exp_pinned = sorted(x for x in want['pinned'].split(',') if x)
+    assert got_pinned == exp_pinned, f'{mod}: pinned {got_pinned}, expected {exp_pinned}'
+    status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
+    assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
 
 
 def main(argv):
