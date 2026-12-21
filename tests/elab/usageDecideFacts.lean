@@ -28,7 +28,7 @@ def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageS
   readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[], imports := d 14, table := d 15,
   closureFlat := #[], exported? := none, usedE := #[], foundE := #[], readDeclsE := #[], readModulesE := #[],
   readHeadersE := #[], digestedE := #[], uncovered := #[], treeWhole := #[], extraUses := #[], wholeConstructs := #[],
-  usedBodyReads := #[], usedBodyRecorders := #[] }
+  usedBodyReads := #[], usedBodyRecorders := #[], readTrees := #[], treeQueries := {} }
 
 /-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
 def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=

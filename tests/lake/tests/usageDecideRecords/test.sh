@@ -171,13 +171,15 @@ printf 'import 1\n' > T/A.lean
 step badheader T/A:terminal=otherFailure T/B:terminal=blocked T/C:terminal=blocked
 seta 2 9
 
-# 10b. A whole read names its extension and why it is whole (LINUX-4034): B runs simp, which reads the simp set whole,
-# as no key covers it yet; a new simp lemma in A compiles B at `read-states`, cause `not-keyed`
-printf 'import T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+# 10b. A whole read names its extension and why it is whole (LINUX-4034): B reads the simp set through the public
+# getter `getSimpTheorems`, a whole read (its `simp` reads the set by key, which A's new lemma does not reach); a new
+# simp lemma in A compiles B at `read-states`, cause `public-getter`
+printf 'import Lean\nimport T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\nopen Lean Meta in\n#eval show MetaM Unit from do let _ ← getSimpTheorems\n' \
+  > T/B.lean
 "$LAKE" build > settle2.out 2>&1 || { echo "--- settle2: build failed"; cat settle2.out; }
 printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n' > T/A.lean
-step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states T/B:site.cause=not-keyed \
-  T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
+step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states \
+  T/B:site.cause=public-getter T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
 
 # 10c. Which part of the closure changed (LINUX-4034): a unification hint in A changes one table of A's cross-module
 # compiler tables (`Lean.Meta.unificationHintExtension`) and no module's order, so B's decision refuses at
