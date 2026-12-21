@@ -36,11 +36,11 @@ def returnsKeyed (ci : ConstantInfo) : Bool := Id.run do
     | _ => break
   return mentionsKeyed t && !args.any mentionsKeyed
 
-/-- The listed routes, from the list's lines `NAME KIND [CALL]` (comments and blank lines left out). -/
+/-- The listed routes, from the list's lines `NAME KIND [| CALL [| CHANGE]]` (comments and blank lines left out). -/
 def listed : IO (Array (Name × String)) := do
   let lines ← IO.FS.lines "../lake/tests/usageKeys.routes"
   return lines.filterMap fun l =>
-    let l := (l.splitOn "#")[0]!.trimAscii.toString
+    let l := ((l.splitOn "#")[0]!.splitOn "|")[0]!.trimAscii.toString
     match (l.splitOn " ").filter (!·.isEmpty) with
     | n :: k :: _ => some (n.toName, k)
     | _ => none
@@ -57,7 +57,7 @@ def listed : IO (Array (Name × String)) := do
   -- still be a declaration
   let missing := routes.filterMap fun (n, k) =>
     if (k == "named" && env.contains n) || found.contains n then none else some n
-  let badKind := routes.filter fun (_, k) => k != "whole" && k != "empty" && k != "named"
+  let badKind := routes.filter fun (_, k) => !["whole", "named", "field", "none"].contains k
   IO.println s!"planted plantedRoute reported: {found.contains `plantedRoute}"
   IO.println s!"unlisted routes: {unlisted.toList}"
   IO.println s!"listed names that are no route: {missing.toList}"
