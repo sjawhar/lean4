@@ -10,6 +10,8 @@ import all Lake.Build.UsageCutoff
 public import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Config.UsagePlan
+import Lake.Config.UsageHeader
+import Lean.Elab.ParseImportsFast
 
 /-!
 # The usage cutoff's verdict, over facts
@@ -858,6 +860,12 @@ inductive EagerMode where
   /-- The control `poison-cache`: before the lazy decision, the build's cached parse of the module's own `.usekey`
   records another `.olean` (`poisonUsekeyParse`), the file left as it is; the eager reader reads as `plain` does. -/
   | poisonCache
+  /-- `records`: the gate's input from the usage tools, each workspace module's edges taken from its header record
+  (`lake usage-header`): written from its source, read back strictly (`UsagePlan.readHeaderRecords`), the mentions in
+  order with the record's `import all` flags, and a mention that a workspace module provides as the workspace's. -/
+  | records
+  /-- The control `records-drop-import-all`: `records` with every `import all` flag of the records dropped. -/
+  | recordsDropImportAll
   deriving BEq
 
 /--
@@ -870,7 +878,8 @@ closure module's record is bound to its `.olean`'s bytes; the kinds are found, a
 read, for every module the `.usage` names; a module-system file's kernel constants are read from its `.olean` parts,
 which must still have the bytes the pin hashed after the read. The toolchain modules'
 kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
-order from the build's module graph; the edges come from each module's header (`Module.input`). The shortcut
+order from the build's module graph; the edges come from each module's header (`Module.input`), or from its header
+record (`EagerMode.records`). The shortcut
 `closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The controls of the
 eager run and the gate's input today (`EagerMode`) change one input.
 -/
@@ -921,11 +930,22 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     | .buck => {e with importAll := none}
     | _ => e
   let store ← getBuildStoreSnapshot
+  -- a workspace module's edges: from its header (`Module.input`), or from its header record (`records`)
+  let edgesOf (m : Module) : JobM (Array UsageDecide.Edge) := do
+    unless mode == .records || mode == .recordsDropImportAll do
+      return (← (← fetchFrom store m.input).await).imports.map edge
+    let source := m.leanFile.toString
+    let bytes := (UsagePlan.HeaderRecord.ofHeader source (← Lean.parseImports' (← IO.FS.readFile m.leanFile) source)).bytes
+    let some r := (UsagePlan.readHeaderRecords #[source] #[(UsagePlan.recordFileName bytes, bytes)]).toOption.bind (·[0]?)
+      | error s!"{m.name}: its header record does not read back"
+    return r.imports.map fun imp =>
+      {module := imp.module, importAll := some (mode == .records && imp.importAll),
+        workspace := (ws.findModule? imp.module).isSome}
   let mut closure := Array.emptyWithCapacity importArts.size
   for (m, arts) in importArts do
     let mod? ← findModule? m
     let imports ← match mod? with
-      | some mod => do pure ((← (← fetchFrom store mod.input).await).imports.map edge)
+      | some mod => edgesOf mod
       | none => pure #[]
     closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace := mod?.isSome, imports }
   -- each closure module's record, bound to its `.olean`'s bytes
@@ -978,9 +998,11 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       unless pinned[p]? == some (← ModuleUsage.fileDigest p) do return none
     return some hs
   let reached ← toolchainKernel presetup (← ContentHashes.new) importArts
+  let directImports ← if mode == .records || mode == .recordsDropImportAll then edgesOf mod
+    else pure (presetup.directImports.map edge)
   return {
     module := mod.name, eligible := mod.usageEligible presetup, closure
-    directImports := presetup.directImports.map edge
+    directImports
     binding := pure binding
     modsys := pure modsys
     closureChangedFast := pure false
@@ -1009,6 +1031,8 @@ def decideEager? : BaseIO (Option EagerMode) := do
   | some "drop-import-all" => return some .dropImportAll
   | some "buck" => return some .buck
   | some "poison-cache" => return some .poisonCache
+  | some "records" => return some .records
+  | some "records-drop-import-all" => return some .recordsDropImportAll
   | some _ => return some .plain
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
@@ -1300,10 +1324,11 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     match eager? with
     | some eager =>
       -- with the build's memoization, as Lake's decision has it, and without it. The seal reach map holds for the
-      -- build's edges only: the modes that change the eager reader's edges walk them without it
+      -- build's edges only: the modes that change the eager reader's edges, or take them from elsewhere (the header
+      -- records), walk them without it
       let ctx ← getBuildContext
-      let reach? ← if mode == .dropImportAll || mode == .buck then pure none
-        else some <$> ctx.sealReach.atomically get
+      let ownEdges := !(mode == .dropImportAll || mode == .buck || mode == .records || mode == .recordsDropImportAll)
+      let reach? ← if ownEdges then some <$> ctx.sealReach.atomically get else pure none
       let index := (← ctx.kernelProviders.atomically get).index
       let withMemo := UsageDecide.decidePure {eager with sealReach? := reach?, toolchainIndex? := some index}
       let bare := UsageDecide.decidePure eager
