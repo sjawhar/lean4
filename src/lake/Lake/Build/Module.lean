@@ -3494,9 +3494,9 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
 
 /-- Computes the artifacts and the trace that describes the promoted inputs. Unless `verifyBlobs` (a lazy result whose
 outputs stay held, so they are checked as they are fetched and read), every output of `record` is in the build
-directory, and its hash is taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch is one
-request `inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the
-bytes parsed for the usage key must match the same run's record. -/
+directory, and its hash is taken of bytes checked against the record's digest (`checkServiceOutputs`). For cutoff
+builds, the bytes that give the `.olean` artifact hash and the bytes parsed for the usage key must match the same run's
+record. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
     (hashes : Std.TreeMap String Hash := {}) (verifyBlobs inPromotion := false) :
@@ -4385,13 +4385,23 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         let lazy? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
           | none, true, some record, some descrs => do
             let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
-            let otherBytes ← files.anyM fun (d, file) => do
-              unless record.outputs.contains d.ext && (← file.pathExists) do return false
-              return (← computeArtifact file d.ext).descr.hash != d.hash
+            let mut checked : Std.TreeMap String Hash := {}
+            let mut otherBytes := false
+            for (d, file) in files do
+              unless record.outputs.contains d.ext && (← file.pathExists) do continue
+              -- An output that cannot be read fails `computeArtifacts` after the replay, as with the setting off
+              if (← (IO.FS.Handle.mk file .read).toBaseIO) matches .error _ then continue
+              let hash := (← computeArtifact file d.ext).descr.hash
+              if hash != d.hash then
+                otherBytes := true
+                break
+              checked := checked.insert d.ext hash
             if otherBytes then
               unless (← mod.fetchRecordedOutputs? record exts (some descrs)
                   (replay? := some fun _ => replay record)) do return none
-            pure (some (record, saved, files, otherBytes))
+              pure none
+            else
+              pure (some (saved, files, checked))
           | _, _, _, _ => pure none
         if ← savedTrace.replayCachedIfUpToDate inputHash then
           let arts : ModuleOutputArtifacts ← match arts?, lazy? with
@@ -4401,13 +4411,13 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
                   (log := savedTrace.log) (remote? := remote? <|> savedTrace.remote?)
                   (fromArchive := savedTrace.fromArchive)
               pure arts
-            | none, some (record, saved, files, false) => do
+            | none, some (saved, files, checked) => do
               -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
               let mut hashes : Std.TreeMap String Hash := {}
               for (descr, file) in files do
                 unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
-              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
-                (hashes := hashes)
+              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := remote?)
+                (hashes := hashes) (checked := checked)
               -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
               pure {arts with
                 usepack? := saved.usepack?, usage? := saved.usage?
