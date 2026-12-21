@@ -5,12 +5,13 @@ source ../remoteExec/usage-cutoff.sh
 
 # The local build runs LAKE_REMOTE_EXEC_CC as the fake does, with only PATH=$LAKE_REMOTE_EXEC_PATH. The importer's
 # input hash includes the shared library's bytes, and CI's Nix `cc` wrapper links other bytes under the test's environment.
+# The wrapper holds both values: Lake runs the C compiler without the test's environment.
 LAKE_REMOTE_EXEC_CC=$(command -v cc)
 export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH=/usr/bin:/bin
 if lld=$(command -v ld.lld); then
   LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):$LAKE_REMOTE_EXEC_PATH"
 fi
-printf '#!/bin/sh\nexec env -i PATH="$LAKE_REMOTE_EXEC_PATH" "$LAKE_REMOTE_EXEC_CC" "$@"\n' > "$W/cc"
+printf '#!/bin/sh\nexec env -i PATH=%q %q "$@"\n' "$LAKE_REMOTE_EXEC_PATH" "$LAKE_REMOTE_EXEC_CC" > "$W/cc"
 chmod +x "$W/cc"
 export LEAN_CC="$W/cc"
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
