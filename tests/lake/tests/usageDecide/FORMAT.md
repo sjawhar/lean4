@@ -1,0 +1,48 @@
+# The shared table's row format: the module-file change
+
+The rows of `cases.json` changed with the module-file cutoff in `decide` (LINUX-2693). Each runner of the table
+(`run.py` here, machcsl's `parity.py` on the gate's side) must read the changes below. A row still fails on an unknown
+or a missing field.
+
+## Fields
+
+- **`expect[i].site`**, new, in every expectation: `null`, or the refusal site of a `compile` as `decide` returns it
+  (`RefusalSite`): `{"rule": R, "check": C, "module": M, "artifact": A}`. `rule` is a string; the other three are a
+  string or `null`, and `module` is a dotted name. A runner compares the four with the site of its decision for that
+  module. `null` means "do not compare", and a `keep` always has `null`. Lake's decision records
+  (`LAKE_USAGE_DECISIONS`) write the site's module as a name component array; `run.py` takes the site of the module's
+  last `attempt` record whose candidate is `{"kind": "trace"}`.
+- **`dependency`**, new, in every row: `null`, or `{"name": N, "lib": L}`. The row then has a second package in the
+  directory `N/` beside the root's `lakefile.toml`. Its `lakefile.toml` is `name = "N"` with one `[[lean_lib]]`,
+  `name = "L"`, `globs = ["L.+"]`. The root's `lakefile.toml` adds `[[require]]` with `name = "N"` and `path = "N"`.
+  The row's `base` and `edits` hold that package's files under `N/`, for example `dep/Dep/D.lean` for the module
+  `Dep.D`. Its modules are workspace modules (Lake builds them), not toolchain modules.
+- **`modules`**, changed: the files that are `module` files after the last edit. In `modfile_flat_changed`,
+  `Fix/M.lean` is a plain file in `base` and a `module` file after the edit.
+- The modsys reason is now "a part of a `module` file of its closure that its key pins changed" (it was "a module-system
+  file of its closure changed").
+
+## The new facts, and where a reader gets them
+
+`.usekey` is format 27 and `.usage` is format 23. "The decided module" is the module the expectation names.
+
+| Fact | Meaning | Where it comes from |
+|---|---|---|
+| `isModule` | The decided module is a `module` file. | Its header starts with `module`; its path is in `modules`. |
+| `ClosureModule.level` | The level at which the decided module loads each module of its closure: `plain`, `exported` or `private`. | `plain` for a file that is not a `module` file. For a `module` file: `private` if the decided module loads its private part (an `import all` of it, or the decided module is not a `module` file), else `exported`. Lake: `ImportView.of` (the `.olean.private` is among the import artifacts). |
+| `recordedFlat` | The last compile checked its closure row by row. | The decided module's `.usekey`, field `"flat"`. |
+| `view m` | The current record of `m` at its `level`. | `m`'s `.usekey`. `plain` and `private`: `"importer"`; `exported`: `"importerE"`. The view counts only if the files have the hashes the key records: `"olean"` for `plain` and `exported`; `"olean"`, `"server"` (`.olean.server`) and `"private"` (`.olean.private`) for `private`. |
+| `viewE m` | The exported view of the `module` file `m`, for the reads that a compile that loaded `m` with `import all` made in its public scope. | `m`'s `.usekey`, field `"importerE"`, if `m`'s `.olean` has the hash of `"olean"`; else none. |
+
+The caller's `modsys` check reads the decided module's `.usekey` fields `"pins"` (`[[name, whole], ...]`) and
+`"modsys"`: for each pin, the name, `whole`, and the hashes of the module's import artifacts, all of them if `whole`,
+else only its IR row (`.ir.sig`, `.ir`, as the setup passes them).
+
+The new rules read these `.usage` fields: `closureFlat`, rows `[name, isExported, importAll, hasData, irPhases, hasIR,
+imports, table]`; `usedE`, `foundE`, `readDeclsE`, `readModulesE`, `readHeadersE` and `digestedE`; and, in each
+importer view, `"imports"` and `"table"`.
+
+## Controls
+
+The four new controls (`control_flip_flat`, `control_swap_levels`, `control_flip_module`, `control_drop_views_e`) damage
+one fact in Lake's replay or eager reader. They are not rows, and the gate's runner needs nothing for them.
