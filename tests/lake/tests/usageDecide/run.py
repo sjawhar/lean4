@@ -175,16 +175,21 @@ def pack_path(module):
 
 
 def read_pack(path):
+    """The parts of the pack at path (format 2, `doc/dev/usepack.md`): each tag's bytes, None for a part the module does
+    not have, or `("@", "<size>@<sha256>")` for a part the pack names by the build service's digest."""
     data = open(path, "rb").read()
     nl = data.index(b"\n")
     header = data[:nl].decode().split()
-    if header[:2] != ["lake-usepack", "1"]:
+    if header[:2] != ["lake-usepack", "2"]:
         raise ValueError(f"{path}: not a pack")
     parts, off = {}, nl + 1
     for item in header[2:]:
         tag, spec = item.split("=", 1)
         if spec == "-":
             parts[tag] = None
+            continue
+        if "@" in spec:
+            parts[tag] = ("@", spec)
             continue
         size = int(spec.split(":")[0])
         parts[tag] = data[off:off + size]
@@ -193,12 +198,14 @@ def read_pack(path):
 
 
 def write_pack(path, parts):
-    header = "lake-usepack 1"
+    header = "lake-usepack 2"
     body = b""
     for tag in ("k", "u", "v"):
         b = parts.get(tag)
         if b is None:
             header += f" {tag}=-"
+        elif isinstance(b, tuple):
+            header += f" {tag}={b[1]}"
         else:
             header += f" {tag}={len(b)}:{hashlib.sha256(b).hexdigest()[:32]}"
             body += b
