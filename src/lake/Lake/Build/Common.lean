@@ -1084,12 +1084,14 @@ public def computeArtifact (path : FilePath) (ext := "art") (text := false) : Jo
 
 /--
 `computeArtifact` for a file whose hash the caller computed from the bytes it just read: saves that hash to the
-file's `.hash` file, as `fetchFileHash` does. Its identity is unknown (`Artifact.id?`): the read is the caller's.
+file's `.hash` file, as `fetchFileHash` does. Its identity (`Artifact.id?`) is `id?`, which the caller takes around its
+read (`withFileId`); unknown without one.
 -/
-public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art") : JobM Artifact := do
+public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art")
+    (id? : Option (UInt64 × UInt64) := none) : JobM Artifact := do
   writeFileHash path hash
   let mtime := (← getMTime path |>.toBaseIO).toOption.getD 0
-  return {descr := artifactWithExt hash ext, name := path.toString, path, mtime}
+  return {descr := artifactWithExt hash ext, name := path.toString, path, mtime, id?}
 
 /--
 Moves the cache entry of `art` into the cache's quarantine directory if it is an entry of the

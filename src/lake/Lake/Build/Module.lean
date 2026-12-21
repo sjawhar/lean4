@@ -1628,11 +1628,12 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
 
 def Module.computeArtifacts
   (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
+  (oleanId? : Option (UInt64 × UInt64) := none)
 : FetchM ModuleOutputArtifacts :=
   return {
     isModule
     olean := ← match oleanHash? with
-      | some hash => computeArtifactOfHash mod.oleanFile hash "olean"
+      | some hash => computeArtifactOfHash mod.oleanFile hash "olean" oleanId?
       | none => compute mod.oleanFile "olean"
     oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
     oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
@@ -3286,8 +3287,10 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let matchesDigest (ext : String) (bytes : ByteArray) :=
     (record.outputs.get? ext).any fun o => bytes.size == o.digest.size && (sha256Bytes bytes).hex == o.digest.hash
   let (arts, oleanDigest?) ← withBuildSlot do
-    let olean ← IO.FS.readBinFile mod.oleanFile
+    -- The identity of the `.olean` whose bytes give its hash, so that an importer's compile can be keyed by it
+    let (olean, oleanId?) ← withFileId mod.oleanFile (IO.FS.readBinFile mod.oleanFile)
     let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (some (Hash.ofByteArray olean))
+      (oleanId? := oleanId?)
     let oleanDigest? := if inputs?.isSome && matchesDigest "olean" olean then
       some (ModuleUsage.fileDigestOfBytes olean) else none
     return (arts, oleanDigest?)
