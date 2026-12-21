@@ -12,7 +12,8 @@
 #           the compile when it finds no `--setup`, no entry for T.Dep, or no `.olean` in it
 #   api     (`Elab.inServer = true` in N's lean options, which a package may set) the docstring of T.g
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
-#           that option selects
+#           that option selects, `.server`. State 0 must show them (`KEYS-LEVEL`, `api_level`): a build that imports
+#           below that level reads `none`
 #   spath   the path reader with `Elab.inServer = true`: at the `.server` level a build hands what the importer's
 #           server trace keys (`ModuleImportInfo.serverTrace`), where the class-1 hand and the server-trace member
 #           meet: the `.olean`, `.olean.server` and IR of a module whose data the loader reads, the IR alone of one it
@@ -25,8 +26,8 @@
 #              must fail with the reader's message, so the run is INVALID
 #   trans      (api, spath) `module`, `import T.Mid`; T.Mid imports T.Dep privately (api: N evaluates
 #              T.mid = T.f + 100)
-#   transdirect (api only) the same import, but N evaluates T.f by name: the IR of T.Dep, which the setup does not
-#              hand, as the loader reads it from the search path at the `.server` level
+#   transdirect (api only) the same import, but N evaluates T.f by name: the IR of T.Dep, which N reaches only through
+#              T.Mid's private import, so at the `.server` level the setup hands it alone (as under `spath-trans`)
 #   leanir     `compiler.postponeCompile`: L.B `import all`s L.M, which imports L.N privately; L.B calls L.N's
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
 #              value is the SHA-256 of L.B's `.c`, which `leanir` writes from the signatures it loads.
@@ -43,7 +44,7 @@
 # T.Dep; for leanir, of L.M and L.N in L.B's `leanir` setup) must be exactly those its importer's trace keys
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
-# the reader's message, and every KEYS-PARTS line OK; it fails on an empty case set.
+# the reader's message, and every KEYS-PARTS and KEYS-LEVEL line OK; it fails on an empty case set.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
@@ -175,6 +176,16 @@ allowed() {
     leanir) echo M:ir M:irsig M:olean M:private M:server N:irsig N:olean ;;
   esac
 }
+# api_level CASE: an api case's state-0 value at the `.server` level, where the loader reads T.Dep's `.olean.server`
+# (T.g's docstring) and IR (T.f's value) of a direct import; under `trans`, T.g is out of N's scope and N evaluates
+# T.mid = T.f + 100
+api_level() {
+  case "$1" in
+    api-plain|api-public|api-meta|api-all) echo 'doc=doc-A,value=1' ;;
+    api-trans) echo 'doc=none,value=101' ;;
+    api-transdirect) echo 'doc=none,value=1' ;;
+  esac
+}
 # handed DIR OUT: the parts the case's build handed, sorted, in `allowed`'s form
 handed() {
   if [ -d "$1/L" ]; then
@@ -237,6 +248,17 @@ run() {
     else
       echo "KEYS-PARTS[$c/$e]: BAD: handed '$h0', allowed '$want_parts' (build exit $rc0)"
       failed+=("$c/$e:parts")
+    fi
+  fi
+  # the level the api route's loader reads at
+  local want_level
+  want_level=$(api_level "$c")
+  if [ -n "$want_level" ]; then
+    if [ "$rc0" -eq 0 ] && [ "$v0" = "$want_level" ]; then
+      echo "KEYS-LEVEL[$c/$e]: OK: state 0 '$v0'"
+    else
+      echo "KEYS-LEVEL[$c/$e]: BAD: state 0 '$v0', want '$want_level' (build exit $rc0)"
+      failed+=("$c/$e:level")
     fi
   fi
   edit "$d" "$e"
