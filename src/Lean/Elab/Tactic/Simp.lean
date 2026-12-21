@@ -584,6 +584,40 @@ def mkSimpContext (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp)
   return { r with dischargeWrapper }
 
 /--
+`mkSimpContext` with the default simp set and simprocs read by key (`SimpExtension.getTheoremsByKey`,
+`Simp.getSimprocsByKey`): for a simp tactic that runs the context itself and hands it to no other code, the simprocs
+it runs being the one exception the usage writer handles (`Lean.noteTreeSimproc`). Its body is `mkSimpContext`'s with
+the two getters replaced, so it compiles to the same code, which allocates and counts the heartbeats `mkSimpContext`
+does; keep the two bodies equal.
+-/
+def mkSimpContextByKey (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp) (ignoreStarArg : Bool := false)
+    (simpTheorems : CoreM SimpTheorems := getSimpTheoremsByKey) : TacticM MkSimpContextResult := do
+  if !stx[2].isNone then
+    if kind == SimpKind.simpAll then
+      throwError "Tactic `simp_all` does not support the `discharger` option"
+    if kind == SimpKind.dsimp then
+      throwError "Tactic `dsimp` does not support the `discharger` option"
+  let dischargeWrapper ← mkDischargeWrapper stx[2]
+  let simpOnly := !stx[simpOnlyPos].isNone
+  let mut simpTheorems ← if simpOnly then
+    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+  else
+    simpTheorems
+  let simprocs ← if simpOnly then pure {} else Simp.getSimprocsByKey
+  let congrTheorems ← getSimpCongrTheorems
+  let { config, userConfig } ← elabSimpConfig stx[1] (kind := kind)
+  -- Add local definitions if +locals is enabled
+  if config.locals then
+    simpTheorems ← elabSimpLocals simpTheorems kind
+  let ctx ← Simp.mkContext
+     (config := config)
+     (userConfig := userConfig)
+     (simpTheorems := #[simpTheorems])
+     congrTheorems
+  let r ← elabSimpArgs stx[4] (eraseLocal := eraseLocal) (kind := kind) (simprocs := #[simprocs]) (ignoreStarArg := ignoreStarArg) ctx
+  return { r with dischargeWrapper }
+
+/--
 Runs the given action.
 If it throws a maxRecDepth exception (nested or not), run the loop checking.
 If it does not throw, run the loop checking only if explicitly enabled.
@@ -790,7 +824,7 @@ def withSimpDiagnostics (x : TacticM Simp.Diagnostics) : TacticM Unit := do
   (location)?
 -/
 @[builtin_tactic Lean.Parser.Tactic.simp] def evalSimp : Tactic := fun stx => withMainContext do withSimpDiagnostics do
-  let r@{ ctx, simprocs, dischargeWrapper, simpArgs } ← mkSimpContext stx (eraseLocal := false)
+  let r@{ ctx, simprocs, dischargeWrapper, simpArgs } ← mkSimpContextByKey stx (eraseLocal := false)
   if ctx.config.suggestions then
     throwError "+suggestions requires using simp? instead of simp"
   let stats ← dischargeWrapper.with fun discharge? =>
@@ -805,7 +839,8 @@ def withSimpDiagnostics (x : TacticM Simp.Diagnostics) : TacticM Unit := do
 
 @[builtin_tactic Lean.Parser.Tactic.simpAll] def evalSimpAll : Tactic := fun stx => withMainContext do withSimpDiagnostics do
   withInstancesTypeCheckNote (← getMainTarget) do
-  let r@{ ctx, simprocs, dischargeWrapper := _, simpArgs } ← mkSimpContext stx (eraseLocal := true) (kind := .simpAll) (ignoreStarArg := true)
+  let r@{ ctx, simprocs, dischargeWrapper := _, simpArgs } ←
+    mkSimpContextByKey stx (eraseLocal := true) (kind := .simpAll) (ignoreStarArg := true)
   if ctx.config.suggestions then
     throwError "+suggestions requires using simp_all? instead of simp_all"
   let (result?, stats) ←
@@ -843,7 +878,7 @@ where
     return stats.diag
 
 @[builtin_tactic Lean.Parser.Tactic.dsimp] def evalDSimp : Tactic := fun stx => do
-  let { ctx, simprocs, .. } ← withMainContext <| mkSimpContext stx (eraseLocal := false) (kind := .dsimp)
+  let { ctx, simprocs, .. } ← withMainContext <| mkSimpContextByKey stx (eraseLocal := false) (kind := .dsimp)
   dsimpLocation ctx simprocs (expandOptLocation stx[5])
 
 end Lean.Elab.Tactic
