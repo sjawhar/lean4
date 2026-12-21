@@ -164,13 +164,15 @@ def splitBytes (bytes : List UInt8) (sep : UInt8) : List (List UInt8) :=
   (cur.reverse :: done).reverse
 
 /-- The build service's digest that the bytes of a compact record's file name (`compactFileBytes`), if they are such a
-line, exactly. -/
+line, exactly: the line `compactFileBytes` writes for that digest, byte for byte. -/
 public def compactRef? (bytes : ByteArray) : Option RemoteExec.Digest := do
   let n := bytes.size
   guard (n > 0 && bytes[n - 1]! == 10)
   let [m, v, d] := splitBytes (bytes.extract 0 (n - 1)).data.toList ' '.toUInt8 | none
   guard (m == compactRefMagic.toUTF8.data.toList && v == ['1'.toUInt8])
-  RemoteExec.Digest.ofString? (← String.fromUTF8? ⟨d.toArray⟩)
+  let digest ← RemoteExec.Digest.ofString? (← String.fromUTF8? ⟨d.toArray⟩)
+  guard ((compactFileBytes (.remote digest)).data == bytes.data)
+  return digest
 
 /-- The number that the decimal digits `ds` write, if they are one or more decimal digits. -/
 def decimal? (ds : List UInt8) : Option Nat := do
