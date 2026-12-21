@@ -1,0 +1,20 @@
+# The public routes to a keyed index's state (LINUX-4034, R2): every public declaration that returns a simp set, simprocs,
+# grind theorems or a context holding them without taking one, as `NAME KIND [CALL]`:
+#   whole   it reads the environment's state through a public getter, which records a whole read of the index
+#           (`readStates`; cause public-getter): a reader through it compiles again on any change of the index
+#   empty   it builds a state from nothing (a default, an empty set): it reads no index
+# CALL (the rest of the line) is a `MetaM` term that reaches the state through the route, for its generated case in
+# usageCutoffTreeKeys (`tk_route_<NAME, dots as _>`); without one the case calls NAME itself.
+# tests/elab/usageKeysRoutes.lean fails on a public declaration of that shape that this list does not name, and on a
+# name here that is no such declaration. The pull request body copies this list.
+Lean.Meta.getSimpTheorems whole
+Lean.Meta.getSEvalTheorems whole
+Lean.Meta.Simp.getSimprocs whole
+Lean.Meta.Simp.getSEvalSimprocs whole
+Lean.Meta.Grind.getDefaultExtensionState whole
+Lean.Meta.Grind.getOnlyExtensionState whole
+Lean.Meta.Grind.getLiaExtensions whole
+Lean.Meta.Grind.getNormTheorems whole
+Lean.Elab.Tactic.Do.getSpecSimpTheorems whole
+Lean.Meta.Split.getSimpMatchContext whole
+Lean.Meta.SplitIf.getSimpContext whole
