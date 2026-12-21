@@ -1,9 +1,10 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 3, 2026-12-21.
+Revision 4, 2026-12-21.
 
 Changes:
 
+- Revision 4: a manifest entry's `keep` pins imports, each with a reason; the report lists them under `pinned`.
 - Revision 3: `analyze --report-only`, which exits 0 for findings as for clean, and writes the same report.
 - Revision 2: `project` binds each module to its compile's `DIGESTS` file (`digests`, a path), or to the two digest
   strings; `moduleDigest` is optional. The read-sets file is the compact per-chunk bindings file, and the analysis
@@ -131,7 +132,9 @@ the records of its compile, and the read set itself. `analyze` takes the binding
     {"module": ["Init"], "all": false, "public": true, "meta": false},
     {"module": ["Init"], "all": false, "public": true, "meta": true},
     {"module": ["MachCSL", "Bar"], "all": false, "public": true, "meta": false},
-    {"module": ["Std", "Data", "HashMap"], "all": false, "public": true, "meta": false}]},
+    {"module": ["Std", "Data", "HashMap"], "all": false, "public": true, "meta": false},
+    {"module": ["MachCSL", "Draft"], "all": false, "public": true, "meta": false}],
+   "keep": [{"module": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}]},
   {"name": ["Std", "Data", "HashMap"], "kind": "toolchain"}]}
 ```
 
@@ -140,6 +143,11 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `{module, all, public, meta}` as Buck's `LeanModule` keeps it. A name may appear in more than one entry. `analyze:
   true` selects the repo-owned population; the other entries give the graph and the reads of downstream consumers.
 - Every module that imports an analyzed module must be in the manifest: its reads constrain the analyzed module.
+- `keep` (optional): imports the module must keep, each `{module, reason}`, as Shake's `shake: keep`: a generated
+  module whose imports are the theorems CI selects, or an umbrella that gathers proofs. `analyze` never proposes
+  removing or replacing a kept import, and the module's other imports are still analyzed. A kept import is reach as
+  any other: for the module's other imports, and for its downstream consumers. A `keep` naming a module that is not
+  among the module's effective imports is bad evidence (exit 2).
 - `toolchain` entries are optional and hold a name only. A toolchain module has no `.usage` and no read set; `analyze`
   reads its imports from its `.olean` in the sysroot of the Lake it runs under (`<sysroot>/lib/lean`). An import that
   is neither in the manifest nor in that sysroot is bad evidence (exit 2).
@@ -164,7 +172,8 @@ its `public import` does.
   `closure` count or digest is not that of the `module` entries of the manifest's closure: the record was made against
   another header graph;
 - a read set that is not `complete`, of an analyzed module or of a module that imports one;
-- a read of a module outside the module's closure; an import that resolves nowhere; an import cycle;
+- a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` that is
+  not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
 
@@ -184,14 +193,16 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
 
 1. Modules are visited in reverse topological order of the header graph (every importer before its imports).
 2. At an analyzed module `M`, `Req(M)` is `Need(M)` plus what its consumers, all already decided, rely on reaching
-   through `M` (`Prop(M)`, step 4). `Init` entries are kept as given and never proposed for removal or addition. The
-   proposed import set is the `Init` entries and the unique smallest-reach set covering the rest of `Req(M)`: the
-   members of `Req(M)` that neither another member nor `Init` reaches. An import outside it is a removal; a member that
-   is not an import is an addition, which replaces the removed imports through which `M` reached it.
+   through `M` (`Prop(M)`, step 4). `Init` entries are kept as given and never proposed for removal or addition, and so
+   are the imports the manifest's `keep` pins. The proposed import set is those fixed imports and the unique
+   smallest-reach set covering the rest of `Req(M)`: the members of `Req(M)` that neither another member nor a fixed
+   import reaches. An import outside it is a removal; a member that is not an import is an addition, which replaces
+   the removed imports through which `M` reached it.
 3. A module that is not analyzed keeps its imports.
-4. Each member of `Req(M)` that is not itself one of `M`'s final imports is reached through one of them, `a`; it is
-   added to `Prop(a)`, so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, a
-   toolchain module is preferred (its reach is fixed), then manifest order.
+4. Each member of `Req(M)` that is not itself one of `M`'s final imports is reached through one of them, `a`. When
+   `a`'s reach can change (`a` is analyzed, or an analyzed module is in its closure), the member is added to `Prop(a)`,
+   so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
+   change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
 
 This terminates after one visit per module: `Prop` flows only from importers to their imports, so a module's `Req` is
 complete when it is visited, and no decision is revisited. Every module's `Need` holds in the final graph: by induction
@@ -208,16 +219,20 @@ without the module staying in reach. Before it reports, `analyze` checks every `
    "remove": [["MachCSL", "Umbrella"]],
    "add": [{"import": ["MachCSL", "Bar"], "replaces": [["MachCSL", "Umbrella"]]}],
    "keep": [{"import": ["Std", "Data", "HashMap"], "carries": ["Std", "Data", "HashMap"],
-             "why": "unrecorded", "consumer": null}]},
+             "why": "unrecorded", "consumer": null}],
+   "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}]},
   {"name": ["MachCSL", "Baz"], "status": "clean", "remove": [], "add": [], "keep": [
-    {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "read", "consumer": null}]}],
+    {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "read", "consumer": null}],
+   "pinned": []}],
  "errors": []}
 ```
 
 - `status`: `clean` (no removal or addition anywhere), `findings`, or `invalid` (any `errors` row).
 - `analyzed`: the number of analyzed modules; `modules` has one row each, in manifest order, with its own `status`
   (`clean`, `findings` or `unsupported`).
-- `remove`, `add`, `keep`: legacy `import` lines, by module name; `Init` is never listed.
+- `remove`, `add`, `keep`, `pinned`: legacy `import` lines, by module name; `Init` is never listed.
+- `pinned[]`: each import the manifest's `keep` pins, with its reason, apart from the imports kept for what is read
+  through them (`keep`).
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
   `consumer` (the downstream module `consumer` reads it through this import), or `unrecorded` (a toolchain module).
 - `errors[]`: `{"module": name or null, "reason": text}`.
