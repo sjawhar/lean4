@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 4).
+"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 5).
 
   fixture.py chunk OUT MODULE...
       The chunk manifest of MODULE... (dotted names of the test, whose components are plain), from the records Lake
@@ -19,6 +19,12 @@
       Writes MODULE's `.usage` and `.resolved` as plain files DIR/<last component>.usage and .resolved, the `.usage`
       with its `version` replaced by N, or its `noskip` set, and prints a chunk row of that module for them, with the
       digests as literal strings.
+  fixture.py verdict DIR ROW LINE [other]
+      The chunk row ROW (JSON, as `plain` prints it) bound instead to a DIGESTS file DIR/<last component>.digests.json
+      of its records, with a `verdict` as machcsl-riscv's gate writes one (#5063, `usage_verdict verdict SPEC OUT`):
+      DIR/<last component>.verdict holds LINE (`keep` or `compile: <reason>`), and DIR/<last component>.spec.json the
+      spec, whose `module` is the module's name in Lean's string form and whose `entry` gives the digests of the
+      records and of the DIGESTS file. With `other`, the spec's `usage` digest is another record's. Prints the row.
   fixture.py expect REPORT STATUS ANALYZED [ROW...]
       Checks the report: its status, its analyzed count, that every name in it is a component array, and each ROW:
       `MODULE [status=S] remove=A,B add=X<A+B,... keep=I/C/WHY[/CONSUMER],... pinned=P,...`, where an absent field
@@ -232,6 +238,29 @@ def main(argv):
             f.write(resolved)
         print(json.dumps({'name': comps(mod), 'usage': base + '.usage', 'resolved': base + '.resolved',
                           'usageDigest': digest(usage), 'resolvedDigest': digest(resolved)}))
+    elif cmd == 'verdict':
+        d, row, line = argv[1], json.loads(argv[2]), argv[3]
+        os.makedirs(d, exist_ok=True)
+        base = os.path.join(d, row['name'][-1])
+        usage, resolved = row.pop('usageDigest'), row.pop('resolvedDigest')
+        with open(base + '.digests.json', 'w') as f:
+            json.dump({'olean': 'not read', 'resolved': resolved, 'usage': usage}, f)
+        with open(base + '.digests.json', 'rb') as f:
+            digests = digest(f.read())
+        with open(base + '.verdict', 'w') as f:
+            f.write(line + '\n')
+        entry_usage = usage
+        if len(argv) > 4 and argv[4] == 'other':
+            entry_usage = digest(b'the .usage of another compile')
+        spec = {'closure': 'not read', 'digests': base + '.digests.json', 'entry': [
+                    ['digests', digests], ['resolved', resolved], ['usage', entry_usage]],
+                'header': [], 'identity_file': 'not read', 'module': '.'.join(row['name']), 'pins': 'not read',
+                'precompile': False, 'resolved': row['resolved'], 'toolchain': 'not read', 'usage': row['usage']}
+        with open(base + '.spec.json', 'w') as f:
+            json.dump(spec, f)
+        row['digests'] = base + '.digests.json'
+        row['verdict'] = {'result': base + '.verdict', 'spec': base + '.spec.json'}
+        print(json.dumps(row))
     elif cmd == 'expect':
         expect(argv[1:])
     elif cmd == 'errors':

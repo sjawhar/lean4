@@ -84,6 +84,7 @@ def sortedPairs (ps : Array (Name × Name)) : Array (Name × Name) :=
 structure Problem where
   module? : Option Name
   reason : String
+  deriving Inhabited
 
 def Problem.toJson (p : Problem) : Json :=
   Json.mkObj [("module", p.module?.elim .null nameJson), ("reason", .str p.reason)]
@@ -249,6 +250,7 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
 /-- A set of node indices. -/
 structure Bits where
   data : ByteArray
+  deriving Inhabited
 
 namespace Bits
 
@@ -317,6 +319,7 @@ structure Imp where
   all : Bool
   isPublic : Bool
   isMeta : Bool
+  deriving Inhabited
 
 def Imp.ofJson (j : Json) : Except String Imp := do
   return {
@@ -337,6 +340,7 @@ structure Node where
   entry? : Option Nat
   /-- The imports its manifest entry pins (`keep`), each with its reason: never proposed for removal. -/
   pins : Array (Name × String) := #[]
+  deriving Inhabited
 
 /-- A module's read set, as `project` wrote it. -/
 structure ReadSet where
@@ -353,6 +357,7 @@ structure ReadSet where
   provStates : Array Name
   provScopes : Array (Name × Name)
   provClasses : Array Name
+  deriving Inhabited
 
 def ReadSet.ofJson (j : Json) : Except String (Name × ReadSet) := do
   let name ← nameOfJson (← field j "name")
@@ -397,6 +402,7 @@ structure ReportRow where
   keep : Array (Name × Name × String × Option Name) := #[]
   /-- Each import the manifest pins, with its reason. -/
   pinned : Array (Name × String) := #[]
+  deriving Inhabited
 
 def ReportRow.toJson (r : ReportRow) : Json :=
   Json.mkObj [
@@ -510,9 +516,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         order := order.push v
   let mut pos := Array.replicate n 0
   for o in order, k in [0:n] do pos := pos.set! o k
-  let nodes := order.map (nodes[·]!)
+  nodes := order.map (nodes[·]!)
   let deps := order.map fun o => deps0[o]!.map (pos[·]!)
-  let index : Std.HashMap Name Nat := nodes.foldl (init := {}) fun m nd => m.insert nd.name m.size
+  index := nodes.foldl (init := {}) fun m nd => m.insert nd.name m.size
   -- The strict closure of each node: what its imports reach
   let mut clo : Array Bits := #[]
   for i in [0:n] do
