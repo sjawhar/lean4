@@ -23,23 +23,25 @@ The runtime records each path that `IO.FS.Handle.mk` opens for reading, that `Sy
 made absolute against the working directory when it is read, each with the file's state just before its first read
 (`absent`, or its kind, size and modification time), which Lake compares with the file's state after the compile, to
 tell whether the file changed while the compile ran, and with the phases that read it: the header's import (`h`,
-`whileHeader`), compile-time code (`c`), or both. Not recorded: a raw system call (e.g., in a precompiled extern),
+`whileHeader`), compile-time code (`c`), or both, followed by `l` when a read listed it as a directory (`readDir`), not
+only looked it up. Not recorded: a raw system call (e.g., in a precompiled extern),
 which is code written to evade the record, the reads of a program the compile runs, past the program's own file, and
 Lean's search for a module's package on the search path (`Lean.SearchPath.withoutReadRecord`).
 -/
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. -/
-def version : Nat := 3
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 4
+added the working directory (`cwd`) and the phase letter `l` of a directory listing. -/
+def version : Nat := 4
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
 opaque start : IO Unit
 
 /--
-Each path read so far, with the file's state at its first read and the phases that read it (`h`, `c` or `hc`), sorted
-by path; recording goes on.
+Each path read so far, with the file's state at its first read and the phases that read it (`h`, `c` or `hc`), followed
+by `l` when a read listed it as a directory (`System.FilePath.readDir`), sorted by path; recording goes on.
 -/
 @[extern "lean_io_take_read_record"]
 opaque take : IO (Array (String × String × String))
@@ -57,16 +59,19 @@ def whileHeader (act : IO α) : IO α := do
   try act finally endHeader
 
 /--
-Writes the read record so far to `file`: `{"version": version, "sysroot": …, "libDir": …,
-"reads": [[path, state, phases], …]}`, with the toolchain directory and library directory this `lean` runs from
-(`getBuildDir`, `getLibDir`), which Lake compares, by their real paths, with the real path of each recorded file, to
-leave the toolchain's files out: the toolchain is keyed as a whole, by its identity.
+Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …,
+"reads": [[path, state, phases], …]}`, with the working directory, against which each recorded path was made absolute
+(on the build service, the action's input root, so that Lake can tell the files of the input root from the others),
+and the toolchain directory and library directory this `lean` runs from (`getBuildDir`, `getLibDir`), which Lake
+compares, by their real paths, with the real path of each recorded file, to leave the toolchain's files out: the
+toolchain is keyed as a whole, by its identity.
 -/
 def write (file : System.FilePath) : IO Unit := do
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
+  let cwd ← IO.currentDir
   let reads := (← take).map fun (p, s, k) => #[p, s, k]
-  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version),
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version), ("cwd", toJson cwd.toString),
     ("sysroot", toJson sysroot.toString), ("libDir", toJson libDir.toString), ("reads", toJson reads)]
 
 end Lean.ReadRecord
