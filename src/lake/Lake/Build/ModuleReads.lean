@@ -81,7 +81,7 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let first? ← match j.getObjValD "first" with
     | .null => pure none
     | f => do
-      let e ← fromJson? (α := Array String) f
+      let e : Array String ← fromJson? f
       if h : e.size = 2 then pure (some (e[0], e[1])) else throw "malformed read record"
   return {known, notRecorded, first?}
 

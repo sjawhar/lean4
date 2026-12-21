@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""A file that compile-time code reads is part of the module's key (LINUX-2693, layer 1, class 4).
+"""A compile is keyed only when its key determines every observation it made (LINUX-2693, layer 1, class 4).
 
-The module `T.N` prints a value it reads at compile time from outside its declared inputs; state 0 gives `a`, state 1
-`b`. Sub-cases, by how it reads:
+The module `T.N` prints a value it reads at compile time; state 0 gives `a`, state 1 `b`. An observation outside what
+the key determines leaves the compile with no key, so the next build compiles `T.N` again; one the key determines
+keeps it. Sub-cases, by how it reads:
   readfile   `IO.FS.readFile "data/sel.txt"`
   includestr `include_str "sel.txt"`, beside the source
   readdir    the number of entries of `data/` (state 1 adds one)
@@ -11,9 +12,9 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   spawnpath  runs a program by name, found through the compile's `PATH` (state 1 changes it): in `/usr/local/bin`,
              which the compile's default `PATH` names, when that directory can be written; else in a directory outside
              the workspace that `PATH` names, declared in `LAKE_LEAN_ENV` (the row says which)
-  declared   reads `data/sel.txt`, which the library also declares through `needs` (an `input_file`): keyed through
-             `needs` and through `T.N`'s read record (`N.reads.json`) both, redundant and not wrong; after the state-1
-             build, one more build with nothing changed does not compile `T.N` again (else RECOMPILED)
+  declared   reads `data/sel.txt`, which the library declares through `needs` (an `input_file`, hashed as text, so
+             the key holds its raw bytes too): keyed; after the state-1 build, one more build with nothing changed does
+             not compile `T.N` again (else RECOMPILED)
   caption    reads `data/sel.txt`, and the library `needs` a custom target whose trace has the caption `data/sel.txt`
              and a hash that does not hold the file's content: a caption is not a typed path, so the read stays in the
              record (GAP when Lake takes the caption for a declared file and leaves the read out)
@@ -39,10 +40,9 @@ The module `T.N` prints a value it reads at compile time from outside its declar
              state 0; state 1 creates the file (its spelling starts with `/tmp/`, a left-out root)
   tmplinkdotdot probes `<gates>/link/../../../<ext>/missing/flag`, where `<gates>` is a directory under `/tmp` and
              `link` a link in it to `<gates>/sub`: the same outside path, by a spelling under `/tmp`
-  tmpdel     reads `data/sel.txt`, and writes, reads and removes a file under `/tmp` (as a tactic that runs a solver on
-             a temporary file does): the removed file, in a directory under the left-out root, stays out of the record,
-             and after the state-1 build one more build with nothing changed does not compile `T.N` again (else
-             RECOMPILED)
+  tmpdel     reads `data/sel.txt`, declared, and writes and reads a file of `IO.FS.withTempFile`, which removes it
+             (as bv_decide's solver files): scratch, so after the state-1 build one more build with nothing changed
+             does not compile `T.N` again (else RECOMPILED; a precision control)
   aliashanded reads `alias.bin` as bytes, a link in the workspace to `T.M`'s `.olean`, a handed import artifact:
              state 1 points the link at a file outside with other bytes, and leaves the `.olean` as it was
   aliassetup the same with `alias.json`, a link to the setup file Lake writes for `T.N`'s compile (a handed input in both
@@ -50,26 +50,44 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   tmpalias   at compile time, makes a link under `/tmp` to a file outside, reads the file through it, and removes the
              link; state 1 changes the outside file: the read went outside `/tmp` when it happened, though its name is
              under `/tmp` and missing at Lake's check
-  tmpdirdel  reads `data/sel.txt`, and makes a directory under `/tmp` with a file in it, reads the file, and removes the
-             directory with its parent (as a temporary directory's cleanup does): after the state-1 build, one more
-             build with nothing changed does not compile `T.N` again (else RECOMPILED)
+  tmpdirdel  reads `data/sel.txt`, declared, and in a directory of `IO.FS.withTempDir` makes a directory with a file,
+             reads the file and lists the directory; `withTempDir` removes it all: scratch, so after the state-1 build
+             one more build with nothing changed does not compile `T.N` again (else RECOMPILED; a precision control)
   readfilestamped, filedigest, filedigeststamped: read `data/sel.txt` through `Lean.ModuleUsage.readFileStamped`,
              `fileDigest` and `fileDigestStamped`, runtime primitives that did not go through the record
   filestamp  probes `data/flag` with `Lean.ModuleUsage.fileStamp` (state 1 creates it)
   filemode   prints whether `data/sel.txt` is executable, by `Lean.ModuleUsage.fileMode`; state 1 sets its execute bit
              and changes nothing else (the fingerprint of a read file holds its permission bits)
-  stampsfine calls `Lean.ModuleUsage.stampsFine "data/sel.txt"`, whose answer depends on the file system only: the row
-             checks that the record names the file (NO GAP), else GAP
+  stampsfine calls `Lean.ModuleUsage.stampsFine "data/sel.txt"`, whose answer depends on the file system only: no key
+             determines it, so the record must name the file as the observation that left the compile with no key
+             (NO GAP), else GAP
   loaddynlib loads `data/lib.so` with `Lean.loadDynlib` and prints whether it loaded; state 1 makes the file a
              non-library (SKIPPED when no C compiler builds the library)
   crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
-             hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
-             nothing changed does not compile `T.N` again (else RECOMPILED)
+             hash, which leaves line endings out on purpose, does not): the compile-time read of the source gives no
+             key
   declkeep   (cutoff way only) `T.N` uses `T.a` of its import `T.M` and holds `include_str "../data/sel.txt"`, a file
              the library declares through `needs`; state 1 adds an unrelated declaration to `T.M` and changes nothing
              else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
              (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
+Rule rows (`rule_case`), each one tree built twice with nothing changed, in both ways: the second build must compile
+`T.N` again and warn that the key does not determine the observation (NO KEY), else KEPT; a keyed row must keep it
+with no warning (KEPT), else NO KEY:
+  nokey-read      reads `data/other.txt`, which nothing declares
+  nokey-metadata  the metadata of `data/sel.txt`, which `needs` declares: no key holds a file's metadata
+  nokey-realpath  the real path of `data/sel.txt`, declared
+  nokey-listing   lists `data/`
+  nokey-create    creates `data/made.txt` with `.writeNew` (a fixed name in a directory that existed before: its success
+                  observed the name's absence) and removes it
+  keyed-control   reads `data/sel.txt`, declared: KEPT (the control: the no-key rows lose their key for the observation)
+  scratch-keep    writes and reads a file of `IO.FS.withTempFile`: KEPT
+  scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
+                  directories: KEPT
+and `hadkey` (cutoff way): `T.N` reads `data/sel.txt`, declared, and is kept across an unused edit of `T.M`; then it
+also reads `data/other.txt`, undeclared, and builds; after one more unused edit of `T.M` it must compile again
+(NO GAP), not be kept by its earlier key (GAP).
+
 Each runs in the way `plain` (usage cutoff off) and the way `cutoff` (usage cutoff on; the state-1 edit also adds an
 unrelated declaration to `T.M`, which `T.N` imports, so that the cutoff decides).
 
@@ -78,7 +96,8 @@ one after the other in one tree. Its result is:
   GAP      the state-1 build in the shared tree exited 0, did not compile `T.N`, and printed another value than the
            fresh state-1 build: a kept or replayed compile whose key missed the read
   NO GAP   that build printed the fresh state-1 value (and, for `declared`, the build after it compiled nothing)
-  RECOMPILED `declared` only: the build after the state-1 build, with nothing changed, compiled `T.N` again
+  RECOMPILED `declared`, `tmpdel`, `tmpdirdel`, `declkeep` only: a build with nothing changed, or across an unused edit,
+           compiled `T.N` again
   INVALID  a build failed, or the fresh builds agree
 The script exits 0 when every case is NO GAP.
 """
@@ -158,12 +177,14 @@ def module(case, ext=None):
                 f'  let v ← IO.FS.readFile "{a}"\n'
                 f'  IO.FS.removeFile "{a}"\n')
     if case == "tmpdirdel":
-        d = f"{GATES}/dir-{ext.name}"
-        body += (f'  IO.FS.createDirAll "{d}/sub"\n  IO.FS.writeFile "{d}/sub/f.txt" "x"\n'
-                 f'  discard <| IO.FS.readFile "{d}/sub/f.txt"\n  IO.FS.removeDirAll "{d}"\n')
+        # A temporary directory, as `IO.FS.withTempDir` makes and removes it: scratch for the compile
+        body += ('  IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'
+                 '    IO.FS.writeFile (d / "sub" / "f.txt") "x"\n    discard <| IO.FS.readFile (d / "sub" / "f.txt")\n'
+                 '    discard <| (d / "sub").readDir\n')
     if case == "tmpdel":
-        body += (f'  let t : System.FilePath := "{GATES}/tmpdel.txt"\n'
-                 '  IO.FS.writeFile t "x"\n  discard <| IO.FS.readFile t\n  IO.FS.removeFile t\n')
+        # A temporary file, as `IO.FS.withTempFile` makes and removes it (bv_decide's solver files): scratch
+        body += ('  IO.FS.withTempFile fun h t => do\n    h.putStr "x"\n    h.flush\n'
+                 '    discard <| IO.FS.readFile t\n')
     head = 'import T.M\n'
     if case in USAGE_CASES:
         head += 'import Lean.Util.ModuleUsage.Basic\n'
@@ -196,7 +217,7 @@ def put(p, text, mode=None):
 def write_state(p, case, way, state):
     v = "b" if state else "a"
     libs = '[[lean_lib]]\nname = "T"\n'
-    if case in ("declared", "declkeep"):
+    if case in ("declared", "declkeep", "tmpdel", "tmpdirdel"):
         libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
                 '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
     if case == "caption":
@@ -359,7 +380,7 @@ def case(case, way):
             set_path_program(1)
         b1 = run(f1, name + "-f1", False, extra)
         s1 = run(inc, name + "-s1", cutoff, extra)
-        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf", "tmpdel", "tmpdirdel") else None
+        again = run(inc, name + "-again", cutoff) if case in ("declared", "tmpdel", "tmpdirdel") else None
     finally:
         if case == "spawnpath":
             (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
@@ -399,6 +420,86 @@ def case(case, way):
     print(f"LAYER1-RESULT[{name}]: {status}: {json.dumps(row)}", flush=True)
 
 
+RULE = {
+    "nokey-read": ('IO.FS.readFile "data/other.txt"', False),
+    "nokey-metadata": ('pure (toString (← System.FilePath.metadata "data/sel.txt").byteSize)', True),
+    "nokey-realpath": ('pure (toString (← IO.FS.realPath "data/sel.txt"))', True),
+    "nokey-listing": ('pure (toString (← System.FilePath.readDir "data").size)', False),
+    "nokey-create": ('do\n    let h ← IO.FS.Handle.mk "data/made.txt" .writeNew\n    h.putStr "x"\n    h.flush\n'
+                     '    IO.FS.removeFile "data/made.txt"\n    pure "made"', False),
+    "keyed-control": ('IO.FS.readFile "data/sel.txt"', True),
+    "scratch-keep": ('IO.FS.withTempFile fun h t => do\n    h.putStr "a"\n    h.flush\n    IO.FS.readFile t', False),
+    "scratchdir-keep": ('IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'
+                        '    IO.FS.writeFile (d / "sub" / "f.txt") "a"\n    discard <| d.readDir\n'
+                        '    discard <| (d / "sub").readDir\n    IO.FS.readFile (d / "sub" / "f.txt")', False),
+}
+WARNING = "which its key does not determine"
+
+
+def rule_tree(p, body, declared, extra=""):
+    libs = '[[lean_lib]]\nname = "T"\n'
+    if declared:
+        libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
+                '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
+    put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
+    put(p / "T/M.lean", 'def T.a : Nat := 1\n' + extra)
+    put(p / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
+        f'  let v ← {body}\n  IO.println s!"LAYER1-VALUE: {{v.trimAscii.copy}}"\n')
+    put(p / "data/sel.txt", "a\n")
+    put(p / "data/other.txt", "a\n")
+
+
+def warned(label):
+    return WARNING in (ROOT / (label + ".log")).read_text()
+
+
+def rule_case(name, way):
+    cutoff = way == "cutoff"
+    body, declared = RULE[name]
+    t = ROOT / f"{name}-{way}"
+    rule_tree(t, body, declared)
+    r0 = run(t, f"{name}-{way}-0", cutoff)
+    r1 = run(t, f"{name}-{way}-1", cutoff)
+    keyed = name in ("keyed-control", "scratch-keep", "scratchdir-keep")
+    if r0["exit"] or r1["exit"] or r0["value"] is None:
+        status = "INVALID"
+    elif keyed:
+        status = "KEPT" if not r1["built"] and not warned(f"{name}-{way}-1") else "NO KEY"
+    else:
+        status = "NO KEY" if r1["built"] and warned(f"{name}-{way}-1") else "KEPT"
+    row = dict(name=f"{name}-{way}", second_built=r1["built"], warned=warned(f"{name}-{way}-1"), status=status,
+               expect="KEPT" if keyed else "NO KEY")
+    row["ok"] = status == row["expect"]
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[{name}-{way}]: {status}: {json.dumps(row)}", flush=True)
+
+
+def hadkey_case():
+    # `include_str`, not `#eval`, which reads the whole imported environment, so that the cutoff can keep `T.N`
+    def tree(other, unused):
+        rule_tree(t, '"a"', True, extra="".join(f"def T.u{i} : Nat := {i}\n" for i in range(unused)))
+        put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\ndef T.s : String := include_str "../data/sel.txt"\n' +
+            ('def T.o : String := include_str "../data/other.txt"\n' if other else ''))
+    t = ROOT / "hadkey-cutoff"
+    tree(False, 0)
+    a = run(t, "hadkey-0", True)
+    tree(False, 1)
+    kept = run(t, "hadkey-1", True)
+    tree(True, 1)
+    nokey = run(t, "hadkey-2", True)
+    tree(True, 2)
+    last = run(t, "hadkey-3", True)
+    if any(x["exit"] for x in (a, kept, nokey, last)) or kept["built"] or not nokey["built"]:
+        status = "INVALID"
+    else:
+        status = "NO GAP" if last["built"] else "GAP"
+    row = dict(name="hadkey-cutoff", control_kept=not kept["built"], gained_built=nokey["built"],
+               last_built=last["built"], status=status, expect="NO GAP")
+    row["ok"] = status == "NO GAP"
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[hadkey-cutoff]: {status}: {json.dumps(row)}", flush=True)
+
+
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
                           "caption", "dotdot", "dotdotsetup", "relinkdotdot", "relink", "tmpdotdot",
@@ -406,10 +507,18 @@ names = sys.argv[1:] or [f"{c}-{w}" for c in
                           "readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine",
                           "loaddynlib", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
+names = (names if sys.argv[1:] else [f"{r}-{w}" for r in RULE for w in ("plain", "cutoff")] + ["hadkey-cutoff"] +
+         names)
 for n in names:
     c, w = n.rsplit("-", 1)
-    case(c, w)
+    if c in RULE:
+        rule_case(c, w)
+    elif c == "hadkey":
+        hadkey_case()
+    else:
+        case(c, w)
 shutil.rmtree(GATES, ignore_errors=True)
 (ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
 print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
-raise SystemExit(0 if RESULTS and all(r["status"] in ("NO GAP", "SKIPPED") for r in RESULTS) else 1)
+ok = lambda r: r.get("ok", r["status"] in ("NO GAP", "SKIPPED"))
+raise SystemExit(0 if RESULTS and all(ok(r) for r in RESULTS) else 1)
