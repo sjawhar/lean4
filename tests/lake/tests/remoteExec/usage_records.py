@@ -219,18 +219,18 @@ def materialized_files(log):
             for item in row['params']['files']]
 
 
-def record_fetches(log, tree, modules):
-    """Print, for each record (`.usage`, `.resolved`) of each module, how many files of the fake's `materialize`
-    requests in LOG had its digest (from the service record of the module's trace): `eager` those written at the
-    record's own path with the module's other outputs, `fetched` those written elsewhere (a fetch by digest when a
+def record_fetches(log, tree, modules, exts=('usage', 'resolved')):
+    """Print, for each record EXT (default `.usage` and `.resolved`) of each module, how many files of the fake's
+    `materialize` requests in LOG had its digest (from the service record of the module's trace): `eager` those written
+    at the record's own path with the module's other outputs, `fetched` those written elsewhere (a fetch by digest when a
     decision read it, `Lake.fetchServiceBlob`)."""
     files = materialized_files(log)
     for target in modules:
         base = stem(tree, target)
         outputs = read_json(base.with_suffix('.trace'))['remote']['outputs']
-        for ext in ('usage', 'resolved'):
+        for ext in exts:
             d = outputs[ext]['digest']
-            own = os.path.realpath(base.with_suffix('.' + ext))
+            own = os.path.realpath(base.parent / f'{base.name}.{ext}')
             hits = [os.path.realpath(item['path']) == own for item in files if item['digest'] == d]
             print(f'{target} {ext} eager={hits.count(True)} fetched={hits.count(False)}')
 
@@ -259,8 +259,12 @@ def main():
         log, target, ext, materialized = args
         check_wrong_digest(Path(log), target, ext, Path(materialized))
     elif command == 'fetches':
+        exts = ('usage', 'resolved')
+        if args and args[0].startswith('--ext='):
+            exts = tuple(args[0][len('--ext='):].split(','))
+            args = args[1:]
         log, tree, *modules = args
-        record_fetches(Path(log), Path(tree), modules)
+        record_fetches(Path(log), Path(tree), modules, exts)
     elif command == 'key-part':
         key_part(Path(args[0]))
     else:
