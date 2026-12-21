@@ -3,9 +3,9 @@
 
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
-carry the format version 1 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
-have exactly its kind's version-1 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
-`views` and `extraOlean` sub-keys),
+carry the format version 2 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
+have exactly its kind's version-2 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
+`views`, `viewsE` and `extraOlean` sub-keys),
 name its module as a component array and have a known kind. Each EXPECT is one of:
 
   M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry);
@@ -20,7 +20,7 @@ name its module as a component array and have a known kind. Each EXPECT is one o
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
   M:envelope=CANDIDATE            M has exactly one line in the merge-queue gate's envelope shape: kind `attempt`,
-                                  `version` 1 as its last key, the module as a component array, a candidate of kind
+                                  `version` 2 as its last key, the module as a component array, a candidate of kind
                                   CANDIDATE, decision `keep`, and `site` and `reason` null (the gate compiles on zero
                                   such lines or two)
 
@@ -30,9 +30,9 @@ import json, sys
 
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
 # Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
-VERSION = 1
-# The exact keys of each kind of record at version 1 (the merge-queue gate's reader refuses any other key): a change to
-# a record's fields must bump the version
+VERSION = 2
+# The exact keys of each kind of record at version 2 (the merge-queue gate's reader refuses any other key): a change to
+# a record's fields must bump the version. Version 2 added the facts recordedFlat and viewsE
 KEYS = {
     "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts"},
     "noVerdict": {"version", "module", "kind", "reason"},
@@ -40,8 +40,8 @@ KEYS = {
     "mode": {"version", "module", "kind", "mode"},
     "terminal": {"version", "module", "kind", "result", "candidate"},
 }
-FACT_KEYS = {"binding", "modsys", "closureChangedFast", "recordedClosure", "usage", "resolved", "importOrder",
-             "kernelDisjoint", "views", "extraOlean"}
+FACT_KEYS = {"binding", "modsys", "closureChangedFast", "recordedClosure", "recordedFlat", "usage", "resolved",
+             "importOrder", "kernelDisjoint", "views", "viewsE", "extraOlean"}
 VIEW_KEYS = {"ok", "absent"}
 EXTRA_KEYS = {"ok", "error"}
 SITE_KEYS = {"rule", "check", "module", "artifact"}
@@ -49,7 +49,7 @@ CANDIDATE_KEYS = {"trace": {"kind"}, "index": {"kind", "entry"}}
 
 
 def schema_errors(r):
-    """The ways record `r` departs from its kind's exact version-1 key set (KEYS and the nested sets)."""
+    """The ways record `r` departs from its kind's exact version-2 key set (KEYS and the nested sets)."""
     errs = []
     want = KEYS[r["kind"]]
     if set(r) != want:
@@ -66,11 +66,12 @@ def schema_errors(r):
         if not isinstance(f, dict) or set(f) != FACT_KEYS:
             errs.append(f"facts keys {sorted(set(f or {}) ^ FACT_KEYS)} differ from the schema")
         else:
-            if not isinstance(f["views"], dict) or set(f["views"]) != VIEW_KEYS:
-                errs.append(f"facts.views {f['views']} has not the keys {sorted(VIEW_KEYS)}")
+            for v in ("views", "viewsE"):
+                if not isinstance(f[v], dict) or set(f[v]) != VIEW_KEYS:
+                    errs.append(f"facts.{v} {f[v]} has not the keys {sorted(VIEW_KEYS)}")
             if not isinstance(f["extraOlean"], dict) or set(f["extraOlean"]) != EXTRA_KEYS:
                 errs.append(f"facts.extraOlean {f['extraOlean']} has not the keys {sorted(EXTRA_KEYS)}")
-            for k in FACT_KEYS - {"views", "extraOlean"}:
+            for k in FACT_KEYS - {"views", "viewsE", "extraOlean"}:
                 if f[k] not in ("ok", "error", "absent", "notRead"):
                     errs.append(f"facts.{k} is {f[k]}")
     return errs
@@ -176,7 +177,7 @@ def main():
                    if r["kind"] == "attempt" and r.get("decision") == "keep" and r.get("site") is None
                    and r.get("reason") is None and "site" in r and "reason" in r
                    and isinstance(r.get("module"), list) and (r.get("candidate") or {}).get("kind") == cand
-                   and l.endswith('"version":1}')]
+                   and l.endswith(f'"version":{VERSION}}}')]
             ok = len(env) == 1
             if ok:
                 print(f"envelope of {mstr}: {env[0][:600]}")

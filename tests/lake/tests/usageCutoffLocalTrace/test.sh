@@ -162,19 +162,21 @@ key_set() {
   if [ -f $lib/B.usepack ]; then usepack_set $lib/B.usepack k "$1"; else cp --remove-destination "$1" $lib/B.usekey; fi
 }
 # The required fields: all that `FromJson UsekeySidecar` and `FromJson UsageImport` read, and the format version.
-# The optional ones are `kept` and `input`. `importer.sealedReads` and `importer.sealedReadsComplete` are the readers
-# past the seal that the importer's decision binds (`UsageImport`, LINUX-2693): a key without either is no key.
-fields=$(echo version local usage olean modsys closure extra log importer \
+# The optional ones are `kept` and `input`, and a `module` file's `importerE`, `server` and `private`.
+# `importer.sealedReads` and `importer.sealedReadsComplete` are the readers past the seal that the importer's decision
+# binds (`UsageImport`, LINUX-2693): a key without either is no key.
+fields=$(echo version local usage olean modsys pins flat closure extra log importer \
   importer.closure importer.extDecls importer.extInsts importer.extMods importer.extScopes importer.headerDigest \
-  importer.importedClosures importer.indirect importer.moduleDigest importer.own importer.ownTheorems \
-  importer.provides importer.providesDigest importer.sealedReads importer.sealedReadsComplete importer.specKeys)
+  importer.importedClosures importer.imports importer.indirect importer.moduleDigest importer.own \
+  importer.ownTheorems importer.provides importer.providesDigest importer.sealedReads importer.sealedReadsComplete \
+  importer.specKeys importer.table)
 # Every field of the key Lake wrote is in the list, or optional
 test_cmd key_get key.json
 listed=$("$LAKE" env lean --run "$DROP" --list key.json)
 echo "the fields of T.B's .usekey:" $listed
 test_exp "$(echo $listed | wc -w)" -gt 0
 for f in $listed; do
-  case " $fields kept input " in
+  case " $fields kept input importerE server private " in
     *" $f "*) ;;
     *) echo "FAILURE: T.B's .usekey has field $f, which the test does not know"; exit 1 ;;
   esac
