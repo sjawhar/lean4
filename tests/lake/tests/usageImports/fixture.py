@@ -244,8 +244,8 @@ def check_row(r, spec):
     exp_pinned = sorted(x for x in want['pinned'].split(',') if x)
     assert got_pinned == exp_pinned, f'{mod}: pinned {got_pinned}, expected {exp_pinned}'
     if r.get('status') != 'unsupported':
-        assert (r['incomplete'] is not None) == (want['incomplete'] == 'yes'), \
-            f'{mod}: incomplete {r["incomplete"]!r}, expected {"a reason" if want["incomplete"] else "none"}'
+        assert (r.get('incomplete') is not None) == (want['incomplete'] == 'yes'), \
+            f'{mod}: incomplete {r.get("incomplete")!r}, expected {"a reason" if want["incomplete"] else "none"}'
     status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
     assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
 
