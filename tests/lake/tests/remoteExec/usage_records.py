@@ -104,6 +104,9 @@ def service_record(actions, cas, target, base, parts):
     for output in result['outputs']:
         rel = output['rel']
         assert rel in action['outputs'], (target, rel)
+        # The compile's read record, at a fixed name in the input root (`serviceReadsName`), which Lake reads and drops
+        if rel == 'reads.json':
+            continue
         # Separate the module path from the extension, which may itself contain a dot.
         prefix, ext = rel.split('/' + module_path(target) + '.', 1)
         assert prefix in (REMOTE_LIB.rstrip('/'), f'ir/{PACKAGE}.0'), (target, output)

@@ -126,8 +126,9 @@ row_L5d() (
 
 # L5i: L5d's fallback build, whose five read records are one Lake cache entry; then a service build of Rx.B alone after
 # an edit of it runs Rx.B on the service, which promotes its import Rx.A (a local compile has no service record), and
-# the promotion writes Rx.A's record anew, the service compile's (`Module.serviceReads`). It replaces the file and
-# writes none in place: Rx.M's record, which the build does not touch (Rx.B does not import it), and the
+# the promotion writes Rx.A's record anew, the service compile's (`Module.serviceReads`), as a new file: the entry is
+# read-only, so a write in place would fail the build (the removal control of the writers' unlink). The service's
+# record has the fallback's bytes, a known empty record, so the cache links it to the same entry again: Rx.M's record, which the build does not touch (Rx.B does not import it), and the
 # entry keep the fallback's record, and are still one file
 row_L5i() (
   enter L5i
@@ -144,8 +145,6 @@ row_L5i() (
   test_run build Rx.B
   # Rx.A's line is its promotion's
   lines L5i --modules Rx.A,Rx.B --expect 'Rx.B:result=executed'
-  # Rx.A was promoted: its record was written anew, a file of its own
-  test_exp ! "$lib/Rx/A.reads.json" -ef "$entry"
   # Rx.M's record and the entry hold the fallback's record, unchanged, and are still one file
   test_cmd cmp "$LW/L5i.record" "$entry"
   test_cmd cmp "$LW/L5i.record" "$lib/Rx/M.reads.json"
