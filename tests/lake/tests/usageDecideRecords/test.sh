@@ -115,12 +115,14 @@ else echo "CASE control_schema_same: FAIL"; cat schema-same.check; failed+=(cont
 printf 'def a : Nat := "x"\ndef unused := 1\n' > T/A.lean
 step broken T/A:terminal=compileFailed T/B:terminal=blocked T/C:terminal=blocked
 
-# 6. A back as in step 4: its input is the one step 4 compiled, so its outputs come from the cache by input hash. B and
-# C still have the traces step 4 left, for the same inputs: with a writable cache that restores artifacts, Lake takes the
-# cache's entry for that input (`fetchFromCache?`, which replays the current trace) unless the outputs' stamp shows them
+# 6. A back as in step 4. Its failed compile in step 5 removed its outputs with its read record (`Lake.ModuleReads`), and
+# a module built in this tree whose record is lost has an unknown record, which keys it with a value no other build has:
+# A restores nothing from the cache (`fetchFromCache?`, `ModulePreSetup.readsKnown`) and compiles. B and C still have
+# the traces step 4 left, for the same inputs: with a writable cache that restores artifacts, Lake takes the cache's
+# entry for that input (`fetchFromCache?`, which replays the current trace) unless the outputs' stamp shows them
 # unchanged (`unchangedOutputs?`), so their outputs come from the trace or the cache's entry, never a compile or a keep
 seta 2 1
-step restored T/A:terminal=inputHashRestore T/B:terminal='traceReuse|inputHashRestore' \
+step restored T/A:terminal=compiled T/B:terminal='traceReuse|inputHashRestore' \
   T/C:terminal='traceReuse|inputHashRestore' 
 
 # 7. An unrelated edit of A no tree has seen, and B.ilean replaced behind Lake's back: B's decision keeps it, the keep
