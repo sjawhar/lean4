@@ -55,3 +55,4 @@ inst usageCutoffTreeKeys tk_inst_outparam control
 inst usageCutoffTreeKeys tk_inst_default whole
 inst usageCutoffTreeKeys tk_inst_other pair
 inst usageCutoffTreeKeys tk_off_inst off
+inst usageCutoffTreeKeys tk_inst_libsimproc control
