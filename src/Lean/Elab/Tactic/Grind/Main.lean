@@ -215,13 +215,18 @@ def elabGrindLocals (params : Grind.Params) : MetaM Grind.Params := do
     trace[grind.debug.locals] "{added}"
   return params
 
-def mkGrindParams
+/-- `mkGrindParams`; with `byKey`, the default `grind` attribute is read by key (`Grind.mkParamsByKey`), unless the
+`grind.debug.inj` trace, which lists its injectivity theorems, is on. -/
+private def mkGrindParamsCore (byKey : Bool)
     (config : Grind.Config) (only : Bool) (ps : TSyntaxArray ``Parser.Tactic.grindParam) (mvarId : MVarId)
     (extensions? : Option Grind.ExtensionStateArray := none) :
     TermElabM Grind.Params := do
+  let byKey := byKey && !(← isTracingEnabledFor `grind.debug.inj)
   let params ← match extensions? with
     | some extensions => Grind.mkParams config extensions
-    | none => if only then Grind.mkOnlyParams config else Grind.mkDefaultParams config
+    | none =>
+      if byKey then Grind.mkParamsByKey config only
+      else if only then Grind.mkOnlyParams config else Grind.mkDefaultParams config
   let mut params ← elabGrindParams params ps (lax := config.lax) (only := only)
   if config.suggestions then
     let lsConfig : LibrarySuggestions.Config := { caller := some "grind" }
@@ -242,6 +247,12 @@ def mkGrindParams
     params := { params with config.clean := false }
   return params
 
+def mkGrindParams
+    (config : Grind.Config) (only : Bool) (ps : TSyntaxArray ``Parser.Tactic.grindParam) (mvarId : MVarId)
+    (extensions? : Option Grind.ExtensionStateArray := none) :
+    TermElabM Grind.Params :=
+  mkGrindParamsCore false config only ps mvarId extensions?
+
 def checkTerminalAsSorry (mvarId : MVarId) : TacticM Bool := do
   if debug.terminalTacticsAsSorry.get (← getOptions) then
     mvarId.admit
@@ -260,7 +271,9 @@ def grind
     : TacticM Unit := do
   if (← checkTerminalAsSorry mvarId) then return ()
   mvarId.withContext do
-    let params ← mkGrindParams config only ps mvarId (extensions? := extensions?)
+    -- Without a tactic sequence, grind's own code is the only reader of the parameters' states, so the default
+    -- `grind` attribute is read by key; a sequence runs grind tactics, which may look at them.
+    let params ← mkGrindParamsCore seq?.isNone config only ps mvarId (extensions? := extensions?)
     let params := if Grind.grind.unusedLemmaThreshold.get (← getOptions) > 0 then
       { params with config.markInstances := true }
     else params
@@ -444,7 +457,7 @@ def evalGrindTraceCore (stx : Syntax) (trace := true) (verbose := true) (useSorr
 @[builtin_tactic Lean.Parser.Tactic.lia] def evalLia : Tactic := fun stx => do
   let `(tactic| lia $config:optConfig $[ [$params:grindParam,*] ]?) := stx | throwUnsupportedSyntax
   let config ← elabCutsatConfig config
-  let extensions ← Grind.getLiaExtensions
+  let extensions ← Grind.getLiaExtensionsByKey
   evalGrindCore stx { config with } none params none (extensions? := some extensions)
 
 @[builtin_tactic Lean.Parser.Tactic.cutsat] def evalCutsat : Tactic := fun stx => do
@@ -456,7 +469,7 @@ def evalGrindTraceCore (stx : Syntax) (trace := true) (verbose := true) (useSorr
   Tactic.TryThis.addSuggestion stx { suggestion := .tsyntax liaTac }
   -- Execute the same logic as lia
   let config ← elabCutsatConfig config
-  let extensions ← Grind.getLiaExtensions
+  let extensions ← Grind.getLiaExtensionsByKey
   evalGrindCore stx { config with } none none none (extensions? := some extensions)
 
 @[builtin_tactic Lean.Parser.Tactic.grind_order] def evalOrder : Tactic := fun stx => do

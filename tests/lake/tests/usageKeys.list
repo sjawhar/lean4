@@ -38,3 +38,10 @@ simp usageCutoffTreeKeys tk_scope_marker control
 simp usageCutoffTreeKeys tk_simp_shape control
 simp usageCutoffTreeKeys tk_simp_insert_hit control
 simp usageCutoffTreeKeys tk_simp_listed whole
+grind usageCutoffTreeKeys tk_grind_hit control
+grind usageCutoffTreeKeys tk_grind_cases control
+grind usageCutoffTreeKeys tk_grind_erase control
+grind usageCutoffTreeKeys tk_grind_other pair
+grind usageCutoffTreeKeys tk_grind_struct pair
+grind usageCutoffTreeKeys tk_off_grind off
+grind usageCutoffTreeKeys tk_grind_listed whole

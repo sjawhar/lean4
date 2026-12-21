@@ -314,8 +314,9 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `getReducibilityStatusCore`'s scoped half (`ReducibilityAttrs.lean`),
 `Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstances`,
-and the readers by key (`Meta.SimpExtension.getTheoremsByKey`, `Meta.Simp.getSimprocsByKey`), which record their read
-(`noteTreeKeyed`) and whose queries of the state the usage data records instead (LINUX-4034).
+and the readers by key (`Meta.SimpExtension.getTheoremsByKey`, `Meta.Simp.getSimprocsByKey`,
+`Meta.Grind.Extension.getStateByKey`), which record their read (`noteTreeKeyed`) and whose queries of the state the
+usage data records instead (LINUX-4034).
 -/
 private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
     (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)
