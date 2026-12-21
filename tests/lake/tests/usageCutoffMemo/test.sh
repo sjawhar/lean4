@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+source ../common.sh
+# The usage cutoff's once-per-build memo (`BuildContext.usageMemo`): within one build, the checks take a closure
+# module under the root package's directory as the build first bound it, as Lake takes every other file once per
+# build; the next build reads it again. A hook outside Lake writes a real build of other sources over a closure
+# module's outputs while a build is held, and the importer is decided after that write, in the same build: the build
+# keeps it against what it bound first. An edit then sends the importer to its check, and the next build compiles
+# it, with the result of a build from scratch. The control, a planted Lake that keeps the memo across builds
+# (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the next build too, and the check fails on it.
+./clean.sh
+mkdir -p work && cd work
+unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_MEMO_PLANT
+unset LAKE_USAGE_CUTOFF_MEMO
+export LAKE_USAGE_CUTOFF=1
+
+OUT=.lake/build/lib/lean/P
+
+# Lines of a command that holds the build of the module it is in until the test creates `release` in DIR.
+waiter() {
+  printf '%s\n' '#eval do' \
+    "  IO.FS.writeFile \"$1/ready\" \"\"" \
+    '  for _ in [:600] do' \
+    "    if ← System.FilePath.pathExists \"$1/release\" then return" \
+    '    IO.sleep 100' \
+    '  throw <| IO.userError "the test did not release the build"'
+}
+
+# mkpkg DIR [V] -- package `p` in DIR: `P.D` defines `sharedValue := V` (default 2). `P.Slow` imports `P.D` and holds
+# its compile until the test creates `DIR/release`. `P.M` imports `P.D`, `P.E` and `P.Slow`, so that its check comes
+# after that hold, and proves `sharedValue = 2`. `P.R` imports `P.M`.
+mkpkg() {
+  mkdir -p "$1/P"
+  local dir
+  dir=$(cd "$1" && pwd)
+  printf 'name = "p"\n[[lean_lib]]\nname = "P"\n' > "$1/lakefile.toml"
+  printf 'def sharedValue : Nat := %s\n' "${2:-2}" > "$1/P/D.lean"
+  printf 'def e0 : Nat := 0\n' > "$1/P/E.lean"
+  { printf 'import P.D\n'; waiter "$dir"; printf 'def slow : Nat := 0\n'; } > "$1/P/Slow.lean"
+  printf 'import P.D\nimport P.E\nimport P.Slow\ntheorem kept : sharedValue = 2 := rfl\n' > "$1/P/M.lean"
+  printf 'import P.M\ndef r : Nat := 0\n' > "$1/P/R.lean"
+}
+# ede DIR N -- `P.E` gains a definition no module uses: `P.M` and `P.R` get new input hashes and go to their checks
+ede() { printf 'def e%s : Nat := %s\n' "$2" "$2" >> "$1/P/E.lean"; }
+# eslow DIR N -- `P.Slow` gains a definition: it compiles again, and holds the build
+eslow() { printf 'def slow%s : Nat := %s\n' "$2" "$2" >> "$1/P/Slow.lean"; }
+# hook DIR -- what a non-Lake writer does: writes `alt`'s outputs of `P.D` (`sharedValue := 3`, a real build) over
+# DIR's: its `.olean` and the records beside it, not its trace
+hook() {
+  local f
+  for f in alt/$OUT/D.*; do
+    case "$f" in *.trace|*.hash) continue;; esac
+    test_exp -f "$1/$OUT/$(basename "$f")"
+    test_cmd cp "$f" "$1/$OUT/$(basename "$f")"
+  done
+  test_cmd cmp alt/$OUT/D.olean "$1/$OUT/D.olean"
+}
+# held_build DIR -- a build of `P.R` in DIR after edits to `P.E` and `P.Slow`. While `P.Slow` holds it, the hook writes
+# `alt`'s `P.D` over DIR's; `P.M`'s check comes after. Its output is `held.out`.
+held_build() {
+  rm -f "$1/ready" "$1/release"
+  ede "$1" 1
+  eslow "$1" 1
+  "$LAKE" -d "$1" build -v P.R > held.out 2>&1 &
+  local pid=$!
+  for _ in $(seq 600); do
+    test -f "$1/ready" && break
+    sleep 0.1
+  done
+  test_exp -f "$1/ready"
+  hook "$1"
+  touch "$1/release"
+  wait $pid && rc=0 || rc=$?
+  cat held.out
+}
+# next_build_compiles DIR -- the next build, after an edit to `P.E` that sends `P.M` to its check, compiles `P.M`
+# against the `P.D` on disk (`sharedValue := 3`): its proof fails, as it does from scratch, and `P.M` is not kept
+next_build_compiles() {
+  ede "$1" 2
+  "$LAKE" -d "$1" build -v P.R > produced.out 2>&1 && rc=0 || rc=$?
+  cat produced.out
+  test_exp $rc = 1 && match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
+}
+
+mkpkg alt 3
+test_run -d alt build P.D
+
+# The case with this Lake. The held build decides `P.M` after the hook (`P.M` imports `P.Slow`, which holds the build
+# until the hook is done) and keeps it against the `P.D` it bound before the hook: the stale keep happens in that
+# build. The next build compiles it.
+mkpkg t
+touch t/release
+test_run -d t build P.R
+held_build t
+test_exp $rc = 0
+match_text "Replayed P.M" held.out
+test_cmd next_build_compiles t
+# from scratch: the same failure
+mkpkg fresh
+touch fresh/release
+cp alt/P/D.lean fresh/P/D.lean
+test_status_out 1 "P/M.lean" -d fresh build P.R
+
+# The control: the same case with a Lake that keeps the memo across builds keeps `P.M` in the next build too, so the
+# check fails on it.
+mkpkg c
+touch c/release
+test_run -d c build P.R
+export LAKE_USAGE_MEMO_PLANT="$PWD/plant"
+held_build c
+test_exp $rc = 0
+test_exp -d plant/P.D
+test_cmd_fails next_build_compiles c
+match_text "Replayed P.M" produced.out
+unset LAKE_USAGE_MEMO_PLANT
+
+# With the memo off (`LAKE_USAGE_CUTOFF_MEMO=0`), each check reads `P.D` again: the held build compiles `P.M` against
+# the hook's `P.D`, and its proof fails. So the keep above came from the memo.
+mkpkg o
+touch o/release
+test_run -d o build P.R
+export LAKE_USAGE_CUTOFF_MEMO=0
+held_build o
+unset LAKE_USAGE_CUTOFF_MEMO
+test_exp $rc = 1
+match_text "P/M.lean" held.out
+no_match_text "Replayed P.M" held.out
+
+rm -f produced.out held.out
