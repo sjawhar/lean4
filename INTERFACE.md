@@ -1,9 +1,11 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 5, 2026-12-21.
+Revision 6, 2026-12-21.
 
 Changes:
 
+- Revision 6: `reads` leaves out two reads of each direct import that go with the import itself (its deprecation
+  entry, its package); with them, every direct import counted as read and nothing was removable.
 - Revision 5: a chunk row's optional `verdict` (the gate's usage verdict and its spec) lets a module whose earlier
   records the gate kept after an upstream import cut be analyzed: its read set says `verdict: "keep"`, and `analyze`
   then accepts a current closure that is a subset, by name, of the recorded one. Read sets carry the recorded closure
@@ -133,7 +135,12 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   digests when the module compiled (the `.usage`'s `digested`), ascending.
 - `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
-  and every module of the `.resolved` groups (names whose defining module the compile looked up).
+  and every module of the `.resolved` groups (names whose defining module the compile looked up). Two `readModules`
+  rows that every direct import gets are left out, since they go with the import: `Lean.deprecatedModuleExt`, which the
+  header's deprecation check reads only to warn about that import (`checkDeprecatedImports`,
+  src/Lean/Elab/Import.lean:86-101), and `Lean.modPkgExt`, which the C emitter reads only to call that import's
+  initializer (src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059). A package read for a declaration the module uses (name
+  mangling) comes with a use of that declaration, which `used` records.
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).
 - `states`, `scopes`, `classes`: keyed reads of the whole state of an extension (`readStates`), of one namespace's
   scoped entries (`readScopes`), and of one class's instances (`readInstances`). `analyze` resolves each to the modules
