@@ -53,6 +53,15 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   tmpdirdel  reads `data/sel.txt`, and makes a directory under `/tmp` with a file in it, reads the file, and removes the
              directory with its parent (as a temporary directory's cleanup does): after the state-1 build, one more
              build with nothing changed does not compile `T.N` again (else RECOMPILED)
+  readfilestamped, filedigest, filedigeststamped: read `data/sel.txt` through `Lean.ModuleUsage.readFileStamped`,
+             `fileDigest` and `fileDigestStamped`, runtime primitives that did not go through the record
+  filestamp  probes `data/flag` with `Lean.ModuleUsage.fileStamp` (state 1 creates it)
+  filemode   prints whether `data/sel.txt` is executable, by `Lean.ModuleUsage.fileMode`; state 1 sets its execute bit
+             and changes nothing else (the fingerprint of a read file holds its permission bits)
+  stampsfine calls `Lean.ModuleUsage.stampsFine "data/sel.txt"`, whose answer depends on the file system only: the row
+             checks that the record names the file (NO GAP), else GAP
+  loaddynlib loads `data/lib.so` with `Lean.loadDynlib` and prints whether it loaded; state 1 makes the file a
+             non-library (SKIPPED when no C compiler builds the library)
   crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
              hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
@@ -110,6 +119,18 @@ READ = {
     "aliassetup": 'pure (toString (← IO.FS.readFile "alias.json").length)',
     "tmpdirdel": 'IO.FS.readFile "data/sel.txt"',
     "tmpalias": 'pure ""',
+    "readfilestamped": 'pure (String.fromUTF8! (← Lean.ModuleUsage.readFileStamped "data/sel.txt").1)',
+    "filedigest": ('do\n    let d ← Lean.ModuleUsage.fileDigest "data/sel.txt"\n'
+                   '    let e := Lean.ModuleUsage.fileDigestOfBytes "a\\n".toUTF8\n'
+                   '    pure (if d.hi == e.hi && d.lo == e.lo then "a" else "b")'),
+    "filedigeststamped": ('do\n    let d := (← Lean.ModuleUsage.fileDigestStamped "data/sel.txt").1\n'
+                          '    let e := Lean.ModuleUsage.fileDigestOfBytes "a\\n".toUTF8\n'
+                          '    pure (if d.hi == e.hi && d.lo == e.lo then "a" else "b")'),
+    "filestamp": 'pure (if (← Lean.ModuleUsage.fileStamp "data/flag").isSome then "b" else "a")',
+    "filemode": 'pure (if ((← Lean.ModuleUsage.fileMode "data/sel.txt").getD 0) &&& 0o100 != 0 then "b" else "a")',
+    "stampsfine": 'do\n    discard <| Lean.ModuleUsage.stampsFine "data/sel.txt"\n    pure "a"',
+    "loaddynlib": ('do\n    try\n      Lean.loadDynlib "data/lib.so"\n      pure "a"\n'
+                   '    catch _ => pure "b"'),
     "crlf": 'pure (if (← IO.FS.readBinFile "T/N.lean").toList.contains 13 then "crlf" else "lf")',
 }
 
@@ -143,8 +164,19 @@ def module(case, ext=None):
     if case == "tmpdel":
         body += (f'  let t : System.FilePath := "{GATES}/tmpdel.txt"\n'
                  '  IO.FS.writeFile t "x"\n  discard <| IO.FS.readFile t\n  IO.FS.removeFile t\n')
-    return ('import T.M\n#eval show IO Unit from do\n' + body +
+    head = 'import T.M\n'
+    if case in USAGE_CASES:
+        head += 'import Lean.Util.ModuleUsage.Basic\n'
+    if case == "loaddynlib":
+        head += 'import Lean.LoadDynlib\n'
+    return (head + '#eval show IO Unit from do\n' + body +
             '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
+
+
+# The cases that call `Lean.ModuleUsage`'s file primitives
+USAGE_CASES = ("readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine")
+# A C compiler for `loaddynlib`'s library, if there is one
+CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
 
 def probe(path):
@@ -202,7 +234,17 @@ def write_state(p, case, way, state):
         put(p / "T/N.lean", module(case, ext))
     shutil.rmtree(p / "data", ignore_errors=True)
     (p / "data").mkdir(parents=True)
-    put(p / "data/sel.txt", ("a" if case == "declkeep" else v) + "\n")
+    put(p / "data/sel.txt", ("a" if case in ("declkeep", "filemode", "stampsfine") else v) + "\n")
+    if case == "filemode" and state:
+        (p / "data/sel.txt").chmod(0o755)
+    if case == "filestamp" and state:
+        put(p / "data/flag", "x\n")
+    if case == "loaddynlib":
+        if state:
+            put(p / "data/lib.so", "not a library\n")
+        elif CC:
+            put(p / "data/lib.c", "int layer1_lib(void) { return 1; }\n")
+            subprocess.run([CC, "-shared", "-fPIC", "-o", str(p / "data/lib.so"), str(p / "data/lib.c")], check=True)
     put(p / "T/sel.txt", v + "\n")
     if case == "readdir" and state:
         put(p / "data/extra", "x\n")
@@ -331,7 +373,13 @@ def case(case, way):
     record = inc / ".lake/build/lib/lean/T/N.reads.json"
     if case in ("declared", "caption"):
         row["in_read_record"] = record.exists() and "data/sel.txt" in record.read_text()
-    if case == "declkeep":
+    if case == "loaddynlib" and not CC:
+        status = "SKIPPED"
+    elif case == "stampsfine":
+        # The answer depends on the file system only: the record must name the file
+        status = "INVALID" if any(x["exit"] for x in [b0, b1, s0, s1]) else (
+            "NO GAP" if record.exists() and "data/sel.txt" in record.read_text() else "GAP")
+    elif case == "declkeep":
         # The fresh builds agree by design and print nothing: the state-1 build must keep `T.N`
         ok = not any(x["exit"] for x in [b0, b1, s0, s1])
         status = "INVALID" if not ok else ("RECOMPILED" if s1["built"] else "NO GAP")
@@ -354,7 +402,9 @@ def case(case, way):
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
                           "caption", "dotdot", "dotdotsetup", "relinkdotdot", "relink", "tmpdotdot",
-                          "tmplinkdotdot", "tmpdel", "tmpdirdel", "aliashanded", "aliassetup", "tmpalias", "crlf")
+                          "tmplinkdotdot", "tmpdel", "tmpdirdel", "aliashanded", "aliassetup", "tmpalias",
+                          "readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine",
+                          "loaddynlib", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
 for n in names:
     c, w = n.rsplit("-", 1)
@@ -362,4 +412,4 @@ for n in names:
 shutil.rmtree(GATES, ignore_errors=True)
 (ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
 print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
-raise SystemExit(0 if RESULTS and all(r["status"] == "NO GAP" for r in RESULTS) else 1)
+raise SystemExit(0 if RESULTS and all(r["status"] in ("NO GAP", "SKIPPED") for r in RESULTS) else 1)
