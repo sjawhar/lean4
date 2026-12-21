@@ -11,41 +11,42 @@ import Lean.Util.Path
 public section
 
 /-!
-The read record of a compile (`lean --reads=file`): the paths that the compile read through the runtime's file system
-functions, and the programs it ran. It is the compile's dependency file, as a C compiler's (`-MD`) is: Lake hashes the
-paths it records into the module's key, so that a file that compile-time code reads (e.g., with `include_str` or
-`IO.FS.readFile`), a program it runs, or an import artifact that the header resolves outside the inputs Lake hands the
-compile (e.g., a prebuilt `.olean` on the search path) is part of it (`Lake.ModuleReads`).
+The read record of a compile (`lean --reads=file`), format version 5: every observation that the compile made of the
+file system through the runtime's primitives, as a dependency file records a compile's inputs (a C compiler's `-MD`).
+Lake decides from it whether the compile gets a key (`Lake.ModuleReads`): an observation the key determines is keyed,
+one of an object the compile itself allocated is scratch, and any other leaves the module with no key.
 
-The runtime records each path that `IO.FS.Handle.mk` opens for reading, that `System.FilePath.readDir` lists, that
-`System.FilePath.metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath` and `CompactedRegion.read` (which reads
-`.olean` files) look up, and the program that `IO.Process.spawn` runs (found through `PATH` as the spawn finds it),
-made absolute against the working directory when it is read, each with the file's state just before its first read
-(`absent`, or its kind, size and modification time), which Lake compares with the file's state after the compile, to
-tell whether the file changed while the compile ran, with the phases that read it: the header's import (`h`,
-`whileHeader`), compile-time code (`c`), or both, and with where the read went when it happened: the real path it
-reached and the real location of each link it traversed (no real path if it did not resolve; `varied` if a later read
-of the same path, or the open of the file it named, went elsewhere). Lake leaves a read out of a module's key only by where
-it went when it happened. Not recorded: a raw system call (e.g., in a precompiled extern),
-which is code written to evade the record, the reads of a program the compile runs, past the program's own file, and
-Lean's search for a module's package on the search path (`Lean.SearchPath.withoutReadRecord`).
+Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
+primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
+`exists` (`System.FilePath.pathExists`, `isDir`), `metadata`, `lstat` (`symlinkMetadata`), `realpath`, `samefile`
+(`isSameFile`, one entry per path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candidate it
+rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
+(`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
+(`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode
+open, `IO.FS.createDir`) or `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`); the
+phases: the header's import (`h`, `whileHeader`), compile-time code (`c`), or both; the object's state as the operation
+found it (`absent`, or its kind, size and modification time; for `readdir`, `list:` and the names it returned, sorted,
+joined by `/`); the device and inode of the object it reached, from the descriptor where it opened one, empty if it
+failed; and whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was absent and
+the allocation succeeded).
+
+Not recorded: a raw system call (e.g., in a precompiled extern), which is code written to evade the record, what a
+program the compile runs does, past the program's own file, and, during the header's import only, Lean's search for a
+module on the search path (`Lean.SearchPath.withoutReadRecord`).
 -/
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 4
-added where each read went when it happened. -/
-def version : Nat := 4
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. -/
+def version : Nat := 5
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
 opaque start : IO Unit
 
 /--
-Each path read so far, sorted by path, as `#[path, state, phases, real, link, …]`: the file's state at its first read,
-the phases that read it (`h`, `c` or `hc`), the real path the read reached (empty if it did not resolve; `varied` if a
-later read of the path, or the open of the file it named, went elsewhere), and the real location of each link it
-traversed; recording goes on.
+Each observation so far, sorted, as `#[spelling, op, phases, state, dev, ino, created]` (see the module doc);
+recording goes on.
 -/
 @[extern "lean_io_take_read_record"]
 opaque take : IO (Array (Array String))
@@ -54,26 +55,26 @@ opaque take : IO (Array (Array String))
 @[extern "lean_io_read_record_header_end"] private opaque endHeader : IO Unit
 
 /--
-Runs `act`, the header's import of the module's imports, with the reads on this thread tagged as the header's (`h`):
-Lake keys the import artifacts the header resolves outside the inputs it hands the compile, and leaves the header's
-load of the handed ones out, while it keeps a compile-time read of them (`c`) with the usage cutoff on.
+Runs `act`, the header's import of the module's imports, with the observations on this thread tagged as the header's
+(`h`): Lake keys the header's load of a handed import by the import's key in both modes, and a compile-time read of it
+(`c`) only with the usage cutoff off, when the key holds the import's bytes.
 -/
 def whileHeader (act : IO α) : IO α := do
   beginHeader
   try act finally endHeader
 
 /--
-Writes the read record so far to `file`: `{"version": version, "sysroot": …, "libDir": …,
-"reads": [[path, state, phases, real, link, …], …]}`, with the toolchain directory and library directory this `lean` runs from
-(`getBuildDir`, `getLibDir`), which Lake takes for left-out roots, as spelled and by their real paths: a read that
-went under them, through links all under left-out roots, is left out, since the toolchain is keyed as a whole, by its
-identity.
+Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …,
+"reads": [[spelling, op, phases, state, dev, ino, created], …]}`, with the working directory (on the build service, the
+action's input root) and the toolchain directory and library directory this `lean` runs from (`getBuildDir`,
+`getLibDir`).
 -/
 def write (file : System.FilePath) : IO Unit := do
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
+  let cwd ← IO.currentDir
   let reads ← take
-  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version),
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version), ("cwd", toJson cwd.toString),
     ("sysroot", toJson sysroot.toString), ("libDir", toJson libDir.toString), ("reads", toJson reads)]
 
 end Lean.ReadRecord

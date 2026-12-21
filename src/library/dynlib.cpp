@@ -67,8 +67,8 @@ static inline void * symbol_ptr(b_obj_arg sym) {
 
 /* Dynlib.load : System.FilePath -> IO Dynlib */
 extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
-    // A read of the library's file, by `Lean.loadDynlib` and `Lean.loadPlugin` alike
-    lean_io_record_read(string_cstr(path));
+    // The library's file, by `Lean.loadDynlib` and `Lean.loadPlugin` alike (the object the path names when loaded)
+    lean_io_record_path(string_cstr(path), "dlopen");
 #ifdef LEAN_WINDOWS
     HMODULE h = LoadLibrary(string_cstr(path));
     if (!h) {

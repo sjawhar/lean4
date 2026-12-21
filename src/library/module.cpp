@@ -466,7 +466,6 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
 // Supports both `v2` and `v3` formats.
 extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
     std::string olean_fn(lean_string_cstr(ofname));
-    lean_io_record_read(olean_fn.c_str());
     try {
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
 #ifdef LEAN_WINDOWS
@@ -483,8 +482,11 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #else
         file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
         if (!fd) {
-            return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
+            int e = errno;
+            lean_io_record_observe(olean_fn.c_str(), "mmap", nullptr, 0, nullptr);
+            return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(e)).str());
         }
+        lean_io_record_fd(olean_fn.c_str(), "mmap", fd.get(), 0);
 #endif
 
         struct stat st;

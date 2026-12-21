@@ -382,18 +382,19 @@ FILE * open_for_digest(b_obj_arg path, obj_res & err) {
         err = mk_embedded_nul_error(path);
         return nullptr;
     }
-    // A read of compile-time code, through any of `fileDigest`, `fileDigestStamped` and `readFileStamped`
-    lean_io_record_read(fname);
 #if defined(LEAN_WINDOWS)
     int fd = open(fname, O_RDONLY | O_BINARY | O_NOINHERIT);
 #else
     int fd = open(fname, O_RDONLY | O_CLOEXEC);
 #endif
     if (fd == -1) {
-        err = io_result_mk_error(decode_io_error(errno, path));
+        int e = errno;
+        lean_io_record_observe(fname, "digest", nullptr, 0, nullptr);
+        err = io_result_mk_error(decode_io_error(e, path));
         return nullptr;
     }
-    lean_io_record_opened(fname, fd);
+    // A read of compile-time code, through any of `fileDigest`, `fileDigestStamped` and `readFileStamped`
+    lean_io_record_fd(fname, "digest", fd, 0);
     FILE * f = fdopen(fd, "rb");
     if (f == nullptr) {
         int e = errno;
@@ -625,7 +626,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_stamp(b_obj_arg path) {
     char const * fname = string_cstr(path);
     struct stat st;
     if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(mk_option_none());
-    lean_io_record_read(fname);
+    lean_io_record_path(fname, "stamp");
     if (stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
     uint64_t s[stamp_fields];
     stamp_of(st, s);
@@ -642,7 +643,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_mode(b_obj_arg path) {
     char const * fname = string_cstr(path);
     struct stat st;
     if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(mk_option_none());
-    lean_io_record_read(fname);
+    lean_io_record_path(fname, "stamp");
     if (stat(fname, &st) != 0) return io_result_mk_ok(mk_option_none());
     return io_result_mk_ok(mk_option_some(lean_box_uint32(static_cast<uint32_t>(st.st_mode & 07777))));
 #endif
@@ -658,7 +659,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_stamps_fine(b_obj_arg path) {
     char const * fname = string_cstr(path);
     struct statfs sf;
     if (strlen(fname) != lean_string_size(path) - 1) return io_result_mk_ok(box(0));
-    lean_io_record_read(fname);
+    lean_io_record_path(fname, "statfs");
     if (statfs(fname, &sf) != 0) return io_result_mk_ok(box(0));
     bool fine = coarse_tick_ns() > 0 && fine_fs_type(static_cast<uint64_t>(static_cast<uint32_t>(sf.f_type)));
     return io_result_mk_ok(box(fine ? 1 : 0));

@@ -1195,11 +1195,18 @@ exception if either file does not exist or its metadata cannot be accessed.
 opaque isSameFile (p₁ p₂ : @& FilePath) : IO Bool
 
 /--
+`metadata` for a caller that only asks whether the file exists and its kind (`isDir`, `pathExists`): the read record of
+a compile (`Lean.ReadRecord`) records it as such, an `exists` rather than a `metadata`.
+-/
+@[extern "lean_io_exists_metadata"]
+opaque existsMetadata : @& FilePath → IO IO.FS.Metadata
+
+/--
 Checks whether the indicated path can be read and is a directory. This function will traverse
 symlinks.
 -/
 def isDir (p : FilePath) : BaseIO Bool := do
-  match (← p.metadata.toBaseIO) with
+  match (← p.existsMetadata.toBaseIO) with
   | Except.ok m => return m.type == IO.FS.FileType.dir
   | Except.error _ => return false
 
@@ -1208,7 +1215,7 @@ Checks whether the indicated path points to a file that exists. This function wi
 symlinks.
 -/
 def pathExists (p : FilePath) : BaseIO Bool :=
-  return (← p.metadata.toBaseIO).toBool
+  return (← p.existsMetadata.toBaseIO).toBool
 
 /--
 Traverses a filesystem starting at the path `p` and exploring directories that satisfy `enter`,
