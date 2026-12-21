@@ -1347,6 +1347,19 @@ def coarseAccessors : List Name := [
   `Lean.Meta.getErasedInstances, `Lean.EnvironmentHeader.moduleDataRaw,
   `Lean.PersistentEnvExtension.exportedEntries, `Lean.noteUsageHeaders]
 
+/-- Planted failure (LINUX-2693): a reader listed as precise (`recordsK1`, `plantedPreciseRows`) that calls the coarse
+compiler-table lookup `findExtEntry?` directly, as `findExtEntryByName?` did on round 2's undigested branch. The
+inventory must report it (`checkReadSites`); a precise reader may reach `findExtEntry?` only through a dispatcher that
+checks the table first (`findExtDispatchers`). -/
+def plantedPreciseFallback (env : Environment) (declName : Name) :
+    Option (Compiler.LCNF.Decl .pure) :=
+  Compiler.LCNF.findExtEntry? env Compiler.LCNF.baseExt declName (fun _ _ => none) (fun _ _ => none)
+
+/-- The planted precise readers, and the error each must give. -/
+def plantedPreciseRows : List (Name × String) := [
+  (`ModuleUsageReadInventory.plantedPreciseFallback,
+    "precise/internal reader reaches coarse recording: ModuleUsageReadInventory.plantedPreciseFallback -> ")]
+
 /-- Reviewed boundaries. Existing compiler-writer rows below are also checked transitively. -/
 def siteGroups : List (SiteClass × String × List Name) := [
   (.recorder, "recording primitive, a recording alias under a pre-cutover raw name, or a raw half private to its \
@@ -1609,6 +1622,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
 
 def siteTable : List (Name × SiteClass × String) := Id.run do
   let mut rows := siteGroups.flatMap fun (cls, why, ns) => ns.map fun n => (n, cls, why)
+  rows := rows ++ plantedPreciseRows.map fun (n, _) =>
+    (n, .recordsK1, "PLANTED: a precise reader that must be reported")
   let mut seen : NameSet := .ofList (rows.map (·.1))
   for (_, ws) in writers do
     for (n, _, why) in ws do
@@ -2059,6 +2074,14 @@ def checkReadSites : CoreM Unit := do
     for path in coarsePaths graph stop fun n base => n != stop && (initialized.contains n ||
         [n, base].any fun b => raw.contains b || stops.contains b || sites.contains b) do
       errors := errors.push s!"reduction walk stop reaches an unclassed coarse recording: {showPath path}"
+  -- Each planted reader must be reported, and its error is the planted one, not a finding.
+  for (planted, expected) in plantedPreciseRows do
+    let hits := errors.filter (·.startsWith expected)
+    if hits.isEmpty then
+      errors := errors.push s!"planted precise reader `{planted}` was not reported: the walk cannot see a precise \
+        reader that calls the coarse lookup"
+    else
+      errors := errors.filter (!·.startsWith expected)
   unless errors.isEmpty do
     throwError "imported-data read-site inventory found {errors.size} issue(s):\n{"\n".intercalate errors.toList}"
 
