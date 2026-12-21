@@ -42,7 +42,7 @@ usepack_part() {
   return 1
 }
 usepack_set() {
-  local pack=$1 part=$2 src=$3 t tag header="lake-usepack 1" f
+  local pack=$1 part=$2 src=$3 t tag header="lake-usepack 2" f
   t=$(mktemp -d)
   for tag in k u v; do
     if [ "$tag" = "$part" ]; then [ "$src" = - ] || cat -- "$src" > "$t/$tag"
