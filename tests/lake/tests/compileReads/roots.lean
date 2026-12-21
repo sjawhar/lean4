@@ -1,4 +1,5 @@
 import Lake.Build.ModuleReads
+import Lean.Util.ReadRecord
 /-!
 A compile's read record names the toolchain it ran from (`sysroot`, `libDir`), whose files the key holds by the
 toolchain's identity. They count as the toolchain only if their real paths are those of the toolchain Lake runs
@@ -15,7 +16,7 @@ def check (ok : Bool) (what : String) : IO Unit :=
 /-- The verdict on a record whose toolchain is `sysroot` and whose observations are the loads of `obs`. -/
 def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : Array String) : IO ModuleReads := do
   let file := dir / "reads.json"
-  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson (6 : Nat)), ("cwd", toJson dir.toString),
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString),
     ("sysroot", toJson sysroot), ("libDir", toJson s!"{sysroot}/lib/lean"),
     ("reads", toJson (obs.map fun o => #[o, "mmap", "h", "file", "", "", "", ""]))]
   let v ← ModuleReads.ofLeanRecord file
