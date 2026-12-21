@@ -46,6 +46,15 @@ else
 fi
 norm_dirname() { norm_path "$(dirname -- "$1")";  }
 
+# hold_eval NAME -- a line of Lean that holds the compile of the module it is in, after the header has loaded the
+# imports, while the build sets `LAKE_TEST_HOLD_AFTER=lake-test-hold-NAME=GATE` and GATE does not exist; `lean` first
+# appends its process ID to `GATE.waiting` (see `LEAN_TEST_HOLD_AFTER` in the runtime). The line asks whether a file
+# `lake-test-hold-NAME` exists beside `lean`: an observation under the toolchain, which the module's key covers, so
+# that the module keeps its key (a gate file the module itself polled would leave it with none).
+hold_eval() {
+  printf '#eval show IO Unit from do discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-%s")\n' "$1"
+}
+
 # Copy the given paths into the ignored `work/` directory and `cd` into it, so that tests
 # which mutate their inputs or initialize a Git repository leave the checked-in source tree
 # untouched. The copies are made writable because `cp` propagates the source mode and CI
