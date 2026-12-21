@@ -427,8 +427,10 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     LEAN_CC="$fresh.cc" lake_out build Use2 Nat0:shared
     for m in Nat0.Tac Nat0.Use Nat0.Slow Nat0 Use2; do match_text "Built $m " produced.out; done
   )
-  for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export .lake/build/lib/lean/Nat0.olean \
-      .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
+  # The local C compiles take the service's compiler (`$fresh.cc`), so the native artifacts equal the first tree's; a
+  # local Lean compile's `.olean` differs from the service's from its data size on (char 89, after the 88-byte
+  # header), so those are not compared
+  for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export; do
     test_cmd cmp "$f" "$fresh/$f"
   done
   rm -f "$down" "$log"

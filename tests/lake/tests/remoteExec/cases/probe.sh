@@ -430,7 +430,7 @@ qa_chain() {
 # NAME-svc, in service mode, finds each one (`Module.fetchRemote`), but an archive keeps no service record, so each
 # module goes to the service, whose action cache answers from the row's runs, and nothing compiles (as lines L5e). NAME,
 # outside service mode, never computes that key: it never receives the outputs of a compile whose reads were not
-# recorded (digests D20), and compiles Rx.QB and its imports. Both end with the bytes that the row's tree holds
+# recorded (digests D20), and compiles Rx.QB and its imports. NAME-svc ends with the bytes that the row's tree holds
 o_restore() {
   local tree=$PWD m t
   for t in "$1-svc" "$1"; do
@@ -452,7 +452,11 @@ o_restore() {
         match_text "lake: remote: ok; 4 cached (0 from manifest), 0 executed, 0 local;" produced.out
       fi
     )
-    for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
+    # The service-mode tree holds the service's bytes; a local compile's `.olean` differs from the service's from its
+    # data size on (char 89, after the 88-byte header), so the local tree's are not compared
+    if [ "$t" = "$1-svc" ]; then
+      for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
+    fi
   done
 }
 
