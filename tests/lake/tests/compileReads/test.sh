@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# A file that compile-time code reads (`IO.FS.readFile`, `include_str`, a directory listing, `pathExists`, a program
-# it runs) is part of the module's key, through the compile's read record. `driver.py` describes the cases and their
-# results.
+# A compile is keyed only when its key determines every observation it made (`IO.FS.readFile`, `include_str`, a
+# directory listing, `pathExists`, a program it runs): `driver.py` describes the cases and their results. `roots.lean`
+# checks that a record that claims another toolchain than the one Lake runs gives no key.
 source ../common.sh
 
 ./clean.sh
@@ -9,4 +9,6 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the cases run shell programs (Linux only)"
   exit 0
 fi
+mkdir -p work-roots
+(cd work-roots && test_out "ok" env lean ../roots.lean)
 python3 driver.py "$@"

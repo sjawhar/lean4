@@ -175,6 +175,11 @@ public structure ReadInputs where
   stage : String
   stageId : String × String
   cutoff : Bool
+  /--
+  The real directories of the toolchain Lake runs (its `lean`'s sysroot and library directory): the record's own
+  `sysroot` and `libDir` count as the toolchain only if their real paths are among them.
+  -/
+  ranFrom : Array String := #[]
 
 /--
 The verdict on a compile's record: its record (`ModuleReads`); the first keyed file it reached as another object than
@@ -235,11 +240,16 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
-  -- The toolchain's directories also as the `lean` that ran sees them (its `sysroot` and `libDir`, by real paths),
-  -- which differ from Lake's when Lake's toolchain is a directory of links: the key holds the toolchain by its identity
-  let ranFrom := #["sysroot", "libDir"].filterMap fun k =>
-    (j.getObjValAs? String k).toOption.bind (normalizePath ∘ FilePath.mk)
-  let roots := inp.roots ++ ranFrom
+  -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
+  -- Lake's when Lake's toolchain is a directory of links, but only where they are Lake's toolchain by their real paths
+  -- now: a record that names another toolchain keys nothing under it
+  let mut roots := inp.roots
+  for k in #["sysroot", "libDir"] do
+    let .ok (d : String) := j.getObjValAs? String k | continue
+    let some spelled := normalizePath (FilePath.mk d) | continue
+    let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | continue
+    let some real := normalizePath real | continue
+    if inp.ranFrom.contains real then roots := roots.push spelled |>.push real
   let underRoot (p : String) : Bool := roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it

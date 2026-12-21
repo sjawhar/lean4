@@ -2903,8 +2903,14 @@ def Module.buildLean
             imports := imports.insert (abs p) id?
       let sysroot := abs (← getLeanSysroot)
       let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]
+      -- The real directories of the toolchain Lake runs: its `lean`'s sysroot and library directory
+      let real (p : FilePath) : JobM (Option String) := do
+        return (← (IO.FS.realPath p).toBaseIO).toOption.bind normalizePath
+      let leanSysroot? := (← real (← getLean)).bind fun l =>
+        (FilePath.mk l).parent.bind (·.parent) |>.map (·.toString)
+      let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
       let inputs : ReadInputs := {
-        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := abs stage, stageId, cutoff := usage}
+        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := abs stage, stageId, cutoff := usage, ranFrom}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
