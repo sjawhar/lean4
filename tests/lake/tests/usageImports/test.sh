@@ -92,6 +92,21 @@ test_cmd $FIX expect all-report.json findings 17 \
 # --report-only: the same report, byte for byte, and exit 0 for findings
 test_status 0 usage-imports analyze --manifest all.json $RS --out all-report-only.json --report-only
 test_cmd cmp all-report.json all-report-only.json
+# Strict analyze names each finding on stderr (a build that discards the outputs of an action that exits 1 keeps its
+# log), and still writes the same report
+rc=0
+"$LAKE" usage-imports analyze --manifest all.json $RS --out all-report-strict.json 2> findings.err || rc=$?
+cat findings.err
+test_exp "$rc" = 1
+test_cmd grep -F 'usage-imports analyze: T.Overlap: remove import T.A' findings.err
+test_cmd grep -F 'usage-imports analyze: T.Overlap: add import T.X' findings.err
+test_cmd grep -F 'usage-imports analyze: T.Unused: remove import T.Y' findings.err
+test_cmd cmp all-report-strict.json all-report-only.json
+rc=0
+"$LAKE" usage-imports analyze --manifest all.json $RS --out all-report-only2.json --report-only 2> report-only.err ||
+  rc=$?
+test_exp "$rc" = 0
+test_cmd_fails grep -F ': remove import' report-only.err
 
 # A legacy re-export with its consumer not analyzed: the consumer keeps its imports, and still constrains T.Reexp
 test_cmd $FIX manifest reexp.json T.Reexp $ALL
