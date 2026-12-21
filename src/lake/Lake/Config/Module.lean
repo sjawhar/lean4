@@ -7,7 +7,7 @@ module
 
 prelude
 public import Lake.Config.LeanLib
-public import Lake.Config.UsagePlan
+import Lake.Config.UsagePlan
 public import Lean.Compiler.Options
 
 namespace Lake
@@ -57,13 +57,13 @@ public def LeanLib.findModuleBySrc? (path : FilePath) (self : LeanLib) : Option 
   self.findModule? modName
 
 /--
-Locate the named, buildable, importable, local module in the package: the module of the library that owns it
-(`UsagePlan.ownerOf?`). Makes a `LeanLib` only for each library declaration it tests, where `leanLibs` would make one
+Locate the named, buildable, importable, local module in the package: the module of the last library that can build
+it (`UsagePlan.ownerOf?`). Makes a `LeanLib` only for each library declaration it tests, where `leanLibs` would make one
 for each library, on each call.
 -/
 public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
-  UsagePlan.ownerOf? self.targetDecls (buildable := LeanLib.isBuildableModule mod)
-    (mk := fun lib => ({lib, name := mod} : Module)) fun t =>
+  UsagePlan.ownerOf? mod self.targetDecls (buildable := fun lib mod => LeanLib.isBuildableModule mod lib)
+    (mk := fun lib name => ({lib, name} : Module)) fun t =>
       let {name := n, kind := k, config, pkg_eq, ..} := t
       if kind_eq : k = LeanLib.configKind then
         some (⟨self, n, kind_eq ▸ pkg_eq ▸ config⟩ : LeanLib)

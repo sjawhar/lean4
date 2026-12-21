@@ -98,7 +98,6 @@ public structure ModulePreSetup where
   srcFile : FilePath
   isModule : Bool
   directImports : Array ModuleImport
-  directImportArts : NameMap ImportArtifacts
   plugins : Array Dynlib
   dynlibs : Array Dynlib
   leanOptions : LeanOptions

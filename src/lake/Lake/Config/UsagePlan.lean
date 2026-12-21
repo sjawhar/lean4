@@ -7,21 +7,22 @@ module
 prelude
 public import Lean.Setup
 public import Lean.Data.NameMap
-public import Init.While
-public import Init.Data.Array.Basic
-public import Init.Data.Option.Basic
 public import Init.System.IO
+import Init.Data.Array.Basic
+import Init.Data.Option.Basic
 import Lean.Data.Json.Printer
 
 /-! # The rules of a module's setup (`Lake.UsagePlan`)
 
 The rules by which Lake's build decides what goes into a module's `setup.json` (`ModuleSetup`): which library owns a
-module, which artifacts of each import the module gets, the setup's fields that do not depend on where artifacts are,
-whether the usage cutoff can apply to the module, and how the setup is written.
+module and which provider an import takes, the level at which a module imports, the slot of each module it imports and
+the artifacts that slot names, the setup's other fields, whether the usage cutoff can apply to the module, and how the
+setup is written.
 
-The build calls these functions on its own values (`Lake.Build.Module`, `Lake.Config.Module`, `Lake.Config.Workspace`).
-They take no workspace and wait on nothing themselves, so a tool that plans a build from records can call the same rules
-on its records and get the setup the build would write.
+The functions take no workspace. `walkSlots` waits only through the callbacks its caller gives it, and `writeSetupFile`
+writes a file. A tool that plans a build from records can call the same rules on its records and get the setup the build
+would write, except the shared libraries and plugins the module loads (`ModuleSetup.dynlibs` and `plugins`), which the
+build still computes itself (`computeModuleDeps`).
 -/
 
 open System (FilePath)
@@ -29,49 +30,172 @@ open Lean
 
 namespace Lake.UsagePlan
 
-/-! ## Which library owns a module -/
+/-! ## Which library owns a module, and which provider an import takes -/
 
 /--
 The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last
-declaration that is a library (`lib?`) whose configuration makes `mod` buildable (`buildable`, which is
-`LeanLibConfig.isBuildableModule` in the build), given to `mk`. A later library takes a module from an earlier one.
+declaration that is a library (`lib?`) that makes `mod` buildable (`buildable`), given with `mod` to `mk`. A later
+library takes a module from an earlier one. Only the owner reaches `mk`.
 -/
-@[inline] public def ownerOf? (decls : Array δ) (lib? : δ → Option κ) (buildable : κ → Bool) (mk : κ → ρ) :
-    Option ρ :=
+@[inline] public def ownerOf? (mod : Name) (decls : Array δ) (lib? : δ → Option κ)
+    (buildable : κ → Name → Bool) (mk : κ → Name → ρ) : Option ρ :=
   decls.findSomeRev? fun d =>
     match lib? d with
-    | some l => if buildable l then some (mk l) else none
+    | some l => if buildable l mod then some (mk l mod) else none
     | none => none
 
 /--
-The providers of a module: for each package, in workspace order, the library of it that owns the module (`owner?`,
-`ownerOf?` on the package's declarations). The build's direct-import setup takes them all (`Workspace.findModules`);
-`Workspace.findModule?` takes the first.
+The providers of a module, one for each package that has it, in workspace order: what `owner?` gives for each package
+(in the build, the package's module, `Package.findModule?`).
 -/
 @[inline] public def providersOf (pkgs : Array π) (owner? : π → Option μ) : Array μ :=
   pkgs.filterMap owner?
 
-/-! ## Which artifacts of each import a module gets
+/-- The provider an import takes: the first of `providersOf`, found without making the others. -/
+@[inline] public def firstProviderOf? (pkgs : Array π) (owner? : π → Option μ) : Option μ :=
+  pkgs.findSome? owner?
 
-A slot is what a module's setup holds for one module it imports, directly or through other imports
-(`ModuleSetup.importArts`). The build's slot is an `ImportArtifacts`; its kinds are the legacy `.olean` of a module
-that is not a module-system file, the public artifacts of a module-system file, and those plus its `.olean.private`.
--/
+/-- How the build takes an import mention of a module, given the mention's providers (`directProvider`). -/
+public inductive DirectProvider (α : Type) where
+  /-- The module imports itself, which is an error. -/
+  | self
+  /-- No module of the workspace provides it: it is a toolchain module, and gets no slot. -/
+  | none
+  /-- Its providers, in workspace order: the setup takes the first (`firstProviderOf?`), and the others must agree with it
+  (`providersAgree`). -/
+  | some (providers : Array α) (nonempty : 0 < providers.size)
 
 /--
-The slot of the direct import `imp` added to `slots`, where `slot` gives the imported module's slot at the private
-level (`true`) or not: a non-module importer (`nonModule`) and an `import all` take the private level, and another
-import takes the public one unless the module already has a slot, so that a later plain `import` does not demote an
-`import all`.
+How the build takes the import mention `imp` of the module `self`, whose module the `providers` provide, in workspace
+order (`providersOf`).
 -/
-@[inline] public def addDirectSlot (nonModule : Bool) (imp : Import) (slots : NameMap β) (slot : Bool → β) :
-    NameMap β :=
-  if nonModule || imp.importAll then
-    slots.insert imp.module (slot true)
-  else if slots.contains imp.module then
-    slots
+@[inline] public def directProvider (self : Name) (imp : Import) (providers : Array α) : DirectProvider α :=
+  if imp.module == self then
+    .self
+  else if h : 0 < providers.size then
+    .some providers h
   else
-    slots.insert imp.module (slot false)
+    .none
+
+/--
+Whether the providers of an import agree with the first, which the setup takes: given each one's hash in workspace order
+(in the build, `ModuleMetaExportInfo.disambiguationHash`), each equals the first's.
+-/
+@[inline] public def providersAgree [BEq η] (hashes : Array η) : Bool :=
+  match hashes[0]? with
+  | some first => hashes.all (start := 1) (· == first)
+  | none => true
+
+/-! ## The level at which a module imports -/
+
+/--
+The level at which a module imports, which decides what its imports' slots hold. A module that is not a module-system
+file (`legacy`) imports every module of its closure at the private level. A module-system file (`module`) follows
+`import all` and `meta import`. One at the `.server` level (`moduleAtServer`) also reaches its direct imports' imports
+as through a `meta import`, as the language server loads their IR.
+-/
+public inductive ImporterLevel where
+  | legacy
+  | module
+  | moduleAtServer
+  deriving Inhabited, BEq, Repr, DecidableEq
+
+/-- Whether an importer at this level is a module-system file. -/
+@[inline] public def ImporterLevel.isModule : ImporterLevel → Bool
+  | .legacy => false
+  | _ => true
+
+/-- The level of an importer whose header makes it a module-system file (`isModule`) or not. The build of this
+toolchain sets up no module at the `.server` level. -/
+@[inline] public def importerLevel (isModule : Bool) : ImporterLevel :=
+  if isModule then .module else .legacy
+
+/-! ## The slot of each import, and the artifacts it names
+
+A slot is what a module's setup holds for one module it imports, directly or through other imports
+(`ModuleSetup.importArts`).
+-/
+
+/-- The kind of a slot. -/
+public inductive SlotKind where
+  /-- The `.olean` of a module that is not a module-system file. -/
+  | legacy
+  /-- The public artifacts of a module-system file (`public` is a keyword, so the constructor is named for the file
+  kind). -/
+  | module
+  /-- Those and the module's `.olean.private`. -/
+  | all
+  deriving Inhabited, BEq, Repr, DecidableEq
+
+/-- The files of a module that its slots name: a module that is not a module-system file has only its `.olean`. -/
+public inductive SlotFiles (π : Type) where
+  | legacy (olean : π)
+  | module (olean oleanServer oleanPrivate irSig ir : π)
+
+/--
+The slot of a module whose files are `files`, at the private level (`all`) or not, in the order `setup.json` holds it
+(`ImportArtifacts`): `[[olean]]` for a module that is not a module-system file, `[[olean, oleanServer], [irSig, ir]]`
+for the public artifacts of a module-system file, and `[[olean, oleanServer, oleanPrivate], [irSig, ir]]` for all of
+them.
+-/
+@[inline] public def SlotFiles.slot (files : SlotFiles π) (all : Bool) : Array (Array π) :=
+  match files with
+  | .legacy olean => #[#[olean]]
+  | .module olean oleanServer oleanPrivate irSig ir =>
+    if all then #[#[olean, oleanServer, oleanPrivate], #[irSig, ir]] else #[#[olean, oleanServer], #[irSig, ir]]
+
+/-- The kind of a slot that `SlotFiles.slot` made, from the positions it fills: an `.olean.server` second and an
+`.olean.private` third. -/
+@[inline] public def slotKind (slot : Array (Array π)) : SlotKind :=
+  match slot[0]? with
+  | some olean => if 3 ≤ olean.size then .all else if 2 ≤ olean.size then .module else .legacy
+  | none => .legacy
+
+/--
+Whether a direct import `imp` of an importer at `level` takes the private level of its module's slot: every import of
+an importer that is not a module-system file, and an `import all`. The build's trace of the imports
+(`ModuleImportInfo.addImport`) follows this rule, so that it covers the private artifacts that the setup names.
+-/
+@[inline] public def directSlotAll (level : ImporterLevel) (imp : Import) : Bool :=
+  !level.isModule || imp.importAll
+
+/--
+The slot of the direct import `imp` of an importer at `level` added to `slots` under `key`, where `slot` gives the
+imported module's slot at the private level (`true`) or not (`directSlotAll`). An import that takes the public level
+leaves a slot that is already there, so that a later plain `import` does not demote an `import all`.
+-/
+@[inline] public def addDirectSlotM [Monad m] (level : ImporterLevel) (imp : Import) (key : Name) (slots : NameMap β)
+    (slot : Bool → m β) : m (NameMap β) := do
+  if directSlotAll level imp then
+    return slots.insert key (← slot true)
+  else if slots.contains key then
+    return slots
+  else
+    return slots.insert key (← slot false)
+
+/-- `addDirectSlotM` keyed by the imported module's name, with a slot that waits on nothing. -/
+@[inline] public def addDirectSlot (level : ImporterLevel) (imp : Import) (slots : NameMap β) (slot : Bool → β) :
+    NameMap β :=
+  Id.run <| addDirectSlotM level imp imp.module slots fun all => pure (slot all)
+
+/--
+A direct import that the slot walk (`walkSlots`) starts from: an import mention of the module being set up, and the
+module that provides it. It is made only by `DirectImport.ofMention?`, so a mention without a provider, or of the module
+itself, never reaches the walk.
+-/
+public structure DirectImport (α : Type) where private mk ::
+  /-- The import mention, in the importer's header. -/
+  mention : Import
+  /-- The module that provides it (`firstProviderOf?`). -/
+  provider : α
+
+/--
+The direct import of the mention `imp` of the module `self`, whose provider is `provider?`: none for a mention that no
+module of the workspace provides (a toolchain module, which gets no slot), and none for `self` itself, which the build
+rejects before any setup (`directProvider`).
+-/
+public def DirectImport.ofMention? (self : Name) (imp : Import) (provider? : Option α) : Option (DirectImport α) :=
+  if imp.module == self then none else provider?.map (⟨imp, ·⟩)
 
 /--
 What the slot walk (`walkSlots`) reads of the modules it reaches (`α`), of their import mentions (`ε`), and of the
@@ -90,99 +214,150 @@ public structure SlotWalk (m : Type → Type) (α ε β : Type) where
   isExported : ε → Bool
   /-- Whether the mention is a `meta import`. -/
   isMeta : ε → Bool
-  /-- The module's slot, at the private level (`true`) or not. -/
+  /-- The module's slot, at the private level (`true`) or not (`SlotFiles.slot`). -/
   slot : α → Bool → m β
-  /-- Whether the slot is a module-system file's (it holds a `.olean.server`). -/
-  isModuleSlot : β → Bool
-  /-- Whether the slot is at the private level (it holds a `.olean.private`). -/
-  isAllSlot : β → Bool
+  /-- The kind of a slot (`slotKind`). -/
+  kind : β → SlotKind
 
-/--
-A module the slot walk has queued: whether it is reached at the private level (through `import all`s, or from a
-non-module importer) and whether it is reached through a `meta import` or from an importer at the `.server` level.
--/
+/-- A module the slot walk has queued. It is internal to `walkSlots`, and public only because the walk's loop
+(`walkLoop`), which a caller's inlined walk calls, takes it. -/
 public structure SlotQueued (α : Type) where
+  /-- The module reached. -/
   mod : α
+  /-- Whether it is reached at the private level: through `import all`s, or from an importer that is not a
+  module-system file. -/
   importAll : Bool
+  /-- Whether it is reached through a `meta import`, or from an importer at the `.server` level, so that its private
+  imports are reached too. -/
   needsMeta : Bool
 
+/-- The imports `imps` of a module the walk took, at the levels it was reached at, pushed onto the queue `q` in header
+order, so that the walk takes the last of them first (internal to `walkSlots`). -/
+@[inline] public def enqueueSlots (w : SlotWalk m α ε β) (nonModule importAll needsMeta : Bool) (imps : Array ε)
+    (q : Array (SlotQueued α)) : Array (SlotQueued α) :=
+  imps.foldl (init := q) fun q imp =>
+    if let some mod := w.target imp then
+      let reachable := importAll || w.isExported imp
+      let importAll := nonModule || (importAll && w.importAll imp)
+      let needsMeta := needsMeta || (reachable && w.isMeta imp)
+      if reachable || needsMeta then q.push {mod, importAll, needsMeta} else q
+    else q
+
 /--
-The slots of a module's whole import closure: `direct` (the slots of its direct imports, by `addDirectSlot`) with the
-slot of each module that its direct imports `directImports` reach through their own imports.
-
-A non-module importer (`nonModule`) reaches every import at the private level. Otherwise `import all` and `meta import`
-widen what is reached: an import is followed when it is public, when it is reached at the private level, or when it is
-reached through a `meta import`, and both widenings pass on to the imports of the module reached. An importer at the
-`.server` level (`atServer`) reaches its direct imports' imports as through a `meta import`, as the language server
-loads their IR.
-
-A module is walked again only when a module-system file's slot must widen: the first time it is reached at the
-private level, or the first time through a `meta import`. A slot is never narrowed: one at the private level stays
-there.
-
-The walk calls `w.imports` on each direct import first, from the last to the first, then on each module after it
-takes the module's slot (`w.slot`); in the build, these wait for the module's header and its export information. It is
-inlined, so that each caller's walk calls its own functions directly.
+The queue loop of `walkSlots` (internal to it): takes the last module of `q`, unless it already has a slot that it
+need not take again, and queues its imports. Its state is passed in its arguments, as the loop is a tail call.
 -/
-@[inline] public def walkSlots [Monad m] (w : SlotWalk m α ε β) (nonModule atServer : Bool)
-    (directImports : Array ε) (direct : NameMap β) : m (NameMap β) := do
-  let enqueue (importAll needsMeta : Bool) (imps : Array ε) (q : Array (SlotQueued α)) : Array (SlotQueued α) :=
-    imps.foldr (init := q) fun imp q =>
-      if let some mod := w.target imp then
-        let reachable := importAll || w.isExported imp
-        let importAll := nonModule || (importAll && w.importAll imp)
-        let needsMeta := needsMeta || (reachable && w.isMeta imp)
-        if reachable || needsMeta then q.push {mod, importAll, needsMeta} else q
-      else q
-  let mut q ← directImports.foldrM (init := #[]) fun imp q => do
-    let some mod := w.target imp | return q
-    return enqueue (strictOr nonModule (w.importAll imp)) (atServer || w.isMeta imp) (← w.imports mod) q
-  let mut slots := direct
-  -- The two widenings are tracked apart: a module reached at the private level is not thereby reached through a
-  -- `meta import`, or a later `meta import` of it would not pass the meta requirement on to its imports.
-  let mut allVisited : NameSet := {}
-  let mut metaVisited : NameSet := {}
-  while true do
-    let some {mod, importAll, needsMeta} := q.back? | break
-    q := q.pop
+@[specialize] public partial def walkLoop [Monad m] (w : SlotWalk m α ε β) (nonModule : Bool)
+    (q : Array (SlotQueued α)) (slots : NameMap β) (allVisited metaVisited : NameSet) : m (NameMap β) := do
+  if h : 0 < q.size then
+    let {mod, importAll, needsMeta} := q.back
+    let q := q.pop
     let name := w.name mod
-    let doAll := importAll && !allVisited.contains name
-    let doMeta := needsMeta && !metaVisited.contains name
     let existing? := slots.find? name
-    -- A module with a slot is taken again only to widen a module-system file's slot.
-    if let some slot := existing? then
-      unless w.isModuleSlot slot && (doAll || doMeta) do continue
-    if importAll then allVisited := allVisited.insert name
-    if needsMeta then metaVisited := metaVisited.insert name
-    -- The widest level reached so far, never below the slot's.
-    let wantAll := allVisited.contains name || existing?.any w.isAllSlot
-    slots := slots.insert name (← w.slot mod wantAll)
-    q := enqueue importAll needsMeta (← w.imports mod) q
-  return slots
+    -- A module that has a slot is taken again only to pass a widening on to its imports, the first time it is reached
+    -- at the private level or through a `meta import`; a slot that is not a module-system file's is never taken again.
+    let again := match existing? with
+      | some slot =>
+        w.kind slot != SlotKind.legacy &&
+          ((importAll && !allVisited.contains name) || (needsMeta && !metaVisited.contains name))
+      | none => true
+    if again then
+      -- The two widenings are tracked apart: a module reached at the private level is not thereby reached through a
+      -- `meta import`, or a later `meta import` of it would not pass the meta requirement on to its imports.
+      let allVisited := if importAll then allVisited.insert name else allVisited
+      let metaVisited := if needsMeta then metaVisited.insert name else metaVisited
+      -- The widest level reached so far, never below the slot's: only reaching it at the private level widens it.
+      let wantAll := allVisited.contains name || existing?.any (w.kind · == SlotKind.all)
+      let slots := slots.insert name (← w.slot mod wantAll)
+      let q := enqueueSlots w nonModule importAll needsMeta (← w.imports mod) q
+      walkLoop w nonModule q slots allVisited metaVisited
+    else
+      walkLoop w nonModule q slots allVisited metaVisited
+  else
+    return slots
 
-/-! ## The rest of the setup -/
-
-/-- A module's options in its setup: the module's own (`Module.leanOptions`), overridden by `overrides`. -/
-@[inline] public def setupOptions (modOptions overrides : LeanOptions) : LeanOptions :=
-  modOptions ++ overrides
+/-- The direct pass of `walkSlots` (internal to it): from the `i`-th direct import on, its slot (`addDirectSlotM`) and
+its imports queued. -/
+@[specialize] public def walkDirect [Monad m] (w : SlotWalk m α ε β) (level : ImporterLevel)
+    (direct : Array (DirectImport α)) (i : Nat) (slots : NameMap β) (q : Array (SlotQueued α)) :
+    m (NameMap β × Array (SlotQueued α)) := do
+  if h : i < direct.size then
+    let d := direct[i]
+    let slots ← addDirectSlotM level d.mention (w.name d.provider) slots (w.slot d.provider)
+    let nonModule := !level.isModule
+    let q := enqueueSlots w nonModule (strictOr nonModule d.mention.importAll)
+      (level == .moduleAtServer || d.mention.isMeta) (← w.imports d.provider) q
+    walkDirect w level direct (i + 1) slots q
+  else
+    return (slots, q)
+termination_by direct.size - i
 
 /--
-The fields of a module's setup that do not depend on where artifacts are: its name, whether its header makes it a
-module-system file, its package's identifier, no imports in place of its header's, and its options. The build adds the
-slots and the shared libraries.
+The slots of every module that a module at `level` imports, directly (`direct`) or through other imports.
+
+A direct import's slot follows `addDirectSlotM`. A module the direct imports reach through their own imports is taken
+when the import is public, when it is reached at the private level, or when it is reached through a `meta import`; both
+widenings pass on to the imports of the module taken. An importer that is not a module-system file reaches every import
+at the private level. An importer at the `.server` level reaches its direct imports' imports as through a `meta import`.
+
+A module is taken again the first time it is reached at the private level, and the first time it is reached through a
+`meta import`, so that the widening passes on to its imports; a module-system file's slot widens only in the former
+case, and is never narrowed.
+
+The walk goes through the direct imports in header order, taking each one's slot (`w.slot`) and then its imports
+(`w.imports`). It then takes the queued modules depth first, the last import queued first, each one's slot before its
+imports. In the build, these wait for a module's export information and its header. The walk is inlined, so that each
+caller's walk calls its own functions directly.
 -/
-@[inline] public def staticSetup (name : Name) (isModule : Bool) (package? : Option PkgId) (options : LeanOptions) :
-    ModuleSetup :=
-  {name, package?, isModule, imports? := none, options}
+@[inline] public def walkSlots [Monad m] (w : SlotWalk m α ε β) (level : ImporterLevel)
+    (direct : Array (DirectImport α)) : m (NameMap β) := do
+  let (slots, q) ← walkDirect w level direct 0 {} #[]
+  walkLoop w (!level.isModule) q slots {} {}
+
+/-! ## The setup's other fields, and the setup itself -/
+
+/-- The two layers of a module's options in its setup. -/
+public structure OptionLayers where
+  /-- The module's own options (`Module.leanOptions`). -/
+  module : LeanOptions
+  /-- The options that override them for the module's package (`getLeanOptOverrides`; only `lake lint` sets any). -/
+  overrides : LeanOptions
+
+/-- A module's options in its setup: its own, then the overrides, which take precedence (`LeanOptions.append` is
+right-biased). -/
+@[inline] public def setupOptions (layers : OptionLayers) : LeanOptions :=
+  layers.module ++ layers.overrides
+
+/-- The fields of a module's setup that do not depend on where artifacts are. -/
+public structure StaticSetup where
+  /-- The module's name. -/
+  name : Name
+  /-- The level at which it imports; its setup says whether it is a module-system file. -/
+  level : ImporterLevel
+  /-- Its package's identifier. -/
+  package? : Option PkgId
+  /-- Its options (`setupOptions`). -/
+  options : LeanOptions
 
 /--
-Whether the usage cutoff can apply to a module: the module is neither a module-system file (`isModule`) nor part of a
-`precompileModules` library (`shouldPrecompile`). The build also needs the cutoff to be on (`Module.usageIndexApplies`).
+The setup of the module that `s` describes, with the slots of its imports (`walkSlots`) and the shared libraries and
+plugins it loads. This is the one way from a `StaticSetup` to a `ModuleSetup`, so a setup is never written with these
+left out. Its imports are its header's (`imports? := none`).
 -/
-@[inline] public def usageEligible (isModule shouldPrecompile : Bool) : Bool :=
-  !isModule && !shouldPrecompile
+@[inline] public def StaticSetup.toSetup (s : StaticSetup) (importArts : NameMap ImportArtifacts)
+    (dynlibs : Array FilePath) (plugins : Array Plugin) : ModuleSetup :=
+  {name := s.name, package? := s.package?, isModule := s.level.isModule, imports? := none, importArts, dynlibs, plugins,
+    options := s.options}
 
-/-- Writes the setup to `path` as `lean --setup` reads it. -/
+/--
+Whether the usage cutoff can apply to a module at `level`: it is not a module-system file, and it is not part of a
+`precompileModules` library (`shouldPrecompile`, read only for a file that is not a module-system file). The build also
+needs the cutoff to be on (`Module.usageIndexApplies`).
+-/
+@[macro_inline, expose] public def usageEligible (level : ImporterLevel) (shouldPrecompile : Bool) : Bool :=
+  !(level.isModule || shouldPrecompile)
+
+/-- Writes the setup to `path`, in place, as `lean --setup` reads it. The directory of `path` must exist. -/
 public def writeSetupFile (setup : ModuleSetup) (path : FilePath) : IO Unit :=
   IO.FS.writeFile path (toJson setup).pretty
 

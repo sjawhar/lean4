@@ -276,14 +276,14 @@ public def isLocalModule (mod : Name) (self : Workspace) : Bool :=
 public def isBuildableModule (mod : Name) (self : Workspace) : Bool :=
   self.packages.any fun pkg => pkg.isBuildableModule mod
 
-/-- Locate the named, buildable, importable, local module in the workspace: the first package's that provides it. -/
-public protected def findModule? (mod : Name) (self : Workspace) : Option Module :=
-  self.packages.findSome? (·.findModule? mod)
-
 /--
-The providers of the named, buildable, importable, local module ({name}`UsagePlan.providersOf`): each package's, in
-order.
+Locate the named, buildable, importable, local module in the workspace (the first package, in workspace order, that
+has it).
 -/
+public protected def findModule? (mod : Name) (self : Workspace) : Option Module :=
+  UsagePlan.firstProviderOf? self.packages (·.findModule? mod)
+
+/-- For each package in the workspace, in order, locate the named, buildable, importable, local module. -/
 public protected def findModules (mod : Name) (self : Workspace) : Array Module :=
   UsagePlan.providersOf self.packages (·.findModule? mod)
 
