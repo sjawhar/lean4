@@ -133,6 +133,15 @@ def allowed : List (Name × String) := [
   (`Lean.Kernel.Environment.getModuleIdxFor?, "records noteResolved around modIdxCached?, Environment.lean:377-378"),
   -- public natives over a sealed type (check 4)
   (`Lean.ImportedConsts.dropCache, "native (ConstTrie.lean:397-398): empties the root's cache field in place and returns Unit, reading nothing, const_cache.cpp:605-611"),
+  (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, whether the tree has \
+    it or not (Environment.lean): the usage writer looks every found name up in the resolver (`State.usedNodes`), so \
+    a missed name reaches `.resolved` too, and a module that starts or stops declaring it fails the resolved check. \
+    Tests: usageCutoffModules T48 (missed, then declared) and T48b (declared, then missed); removal control \
+    module-declares-unrecorded"),
+  (`Lean.ModuleUsage.importedExported?, "records noteUsageHeaders and noteFoundAll through \
+    EnvironmentHeader.moduleData (ModuleUsage.lean)"),
+  (`Lean.ModuleUsage.importedPrivate?, "records noteUsageHeaders and noteFoundAll through \
+    EnvironmentHeader.moduleData (ModuleUsage.lean)"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
   (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3463"),
@@ -236,8 +245,13 @@ def allowed : List (Name × String) := [
     Environment.lean:1561-1574"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
     ModuleUsage.lean:440-442"),
-  (`Lean.ModuleUsage.setLocalDigests, "stores the module's own digests and table record for the usage writer and \
-    returns an environment, ModuleUsage.lean:847-856"),
+  (`Lean.ModuleUsage.setLocalDigests, "stores the module's own digests and table records for the usage writer and \
+    returns an environment; its one read past the seal is each loaded module's kind (`exportedTables`), and only for a \
+    `module` file's compile. Lake binds those kinds for such a module: its key records whether its closure holds a \
+    `module` file, and the verdict compiles when that changes; when the closure holds one, each loaded workspace module \
+    has a closure row whose header digest starts with its kind, checked against that module's current key, and a row \
+    without data is pinned whole. A toolchain module is pinned by the Lean githash. The extensions it sets are private \
+    (ModuleUsage.lean)"),
   (`Lean.ModuleUsage.LocalCompiled.ofEnv, "the module's own IR declarations and new instance entries, \
     ModuleUsage/Compiled.lean:314-321"),
   (`Lean.ModuleUsage.attrsEnc, "encodes a declaration's attributes from the module's own states (which hold no \
@@ -368,6 +382,18 @@ def stateExplained : List (Name × Name × String) := [
     accessors record (EnvExtension.getState, Environment.lean:2099-2102; PersistentEnvExtension.getState, \
     :2509-2512; getModuleEntries, :2421-2424); its raw accessors are members of S"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ext, "an extension: code reads it through the extension API, whose \
+    accessors record (EnvExtension.getState, Environment.lean:2099-2102; PersistentEnvExtension.getState, \
+    :2509-2512; getModuleEntries, :2421-2424); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1740-1742)"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExtExport.ext, "the field of ExtExport, the usage writer's record of an \
+    extension it reads with that extension's entries as writeModule exports them (collectExports, ModuleUsage.lean): \
+    it holds the extension's handle, which holds no state of its own (the state lives in the environment, read through \
+    the extension API, whose accessors record)"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extE, "an extension: code reads it through the extension API, whose \
+    accessors record (EnvExtension.getState, Environment.lean:2099-2102; PersistentEnvExtension.getState, \
+    :2509-2512; getModuleEntries, :2421-2424); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1740-1742)"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extDigestsExtE, "an extension: code reads it through the extension API, whose \
     accessors record (EnvExtension.getState, Environment.lean:2099-2102; PersistentEnvExtension.getState, \
     :2509-2512; getModuleEntries, :2421-2424); its raw accessors are members of S; a read of the usage writer's own \
     tables is marked unvouched (Environment.lean:1740-1742)"),

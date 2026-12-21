@@ -527,4 +527,30 @@ private unsafe def ownTableKeyUnsafe (ext : Name) : Option (EnvExtensionEntry �
 @[implemented_by ownTableKeyUnsafe]
 opaque ownTableKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
 
+/-- The compiled-code tables (`compiledCodeTables`) whose entries an importer finds per declaration beside its LCNF and
+IR declarations: the specialization info, the dead-branch summaries and the representation caches. -/
+def compiledCacheTables : List Name :=
+  compiledCodeTables.filter fun n => !([`Lean.Compiler.LCNF.baseExt, `Lean.Compiler.LCNF.monoExt,
+    `Lean.Compiler.LCNF.impureSigExt, `Lean.IR.declMapExt].contains n)
+
+/-- The declaration an entry of a compiled-cache table (`compiledCacheTables`) belongs to: each entry's first field is its
+declaration name (a map declaration extension's pair, a summary's pair, a `SpecEntry`'s `declName`). -/
+private unsafe def compiledCacheKeyUnsafe (ext : Name) : Option (EnvExtensionEntry → Option Name) :=
+  if compiledCacheTables.contains ext then some fun e => some (unsafeCast e : Name × Unit).1 else none
+
+@[implemented_by compiledCacheKeyUnsafe]
+opaque compiledCacheKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
+
+/-- The declaration an exported instance entry belongs to (`Meta.InstanceEntry.globalName?`), for the exported digests'
+own rows: the instance extension is registered without an entry key, and its private-level counterpart is read from
+the module's new entries (`LocalCompiled.insts`). `none` for any other extension. -/
+private unsafe def instanceKeyUnsafe (ext : Name) : Option (EnvExtensionEntry → Option Name) :=
+  if ext == `Lean.Meta.instanceExtension then
+    some fun e => match (unsafeCast e : ScopedEnvExtension.Entry Meta.InstanceEntry) with
+      | .global a | .scoped _ a => a.globalName?
+  else none
+
+@[implemented_by instanceKeyUnsafe]
+opaque instanceKey? (ext : Name) : Option (EnvExtensionEntry → Option Name)
+
 end Lean.ModuleUsage

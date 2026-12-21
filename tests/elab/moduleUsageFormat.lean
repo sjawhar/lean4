@@ -26,7 +26,15 @@ def formats : List (Nat × List String) := [
   (21, ["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra", "found", "foundAll",
     "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest",
     "readDecls", "readHeaders", "readInstances", "readModules", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
-    "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "used", "version"])]
+    "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "used", "version"]),
+  -- 21's fields and a `module` file's (the module-file branch wrote them as 22, which no integrated toolchain writes); a
+  -- `module` file's `.usage` also holds `exported`, its view for importers that load its exported level
+  (23, ["closure", "closureFlat", "digested", "digestedE", "extDecls", "extInsts", "extMods", "extScopes", "extra",
+    "found", "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests", "imports", "indirect",
+    "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
+    "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",
+    "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
+    "used", "usedE", "version"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [

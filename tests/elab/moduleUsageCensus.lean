@@ -1019,8 +1019,8 @@ def extensionGroups : List (ReadClass × String × List Name) := [
   (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input: a function of the module \
       data EnvironmentHeader.moduleData records, so ModuleData.entries needs no record of it, and a generic read of it \
       is unvouched (ModuleUsage.readDigests)", [
-    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
-    `Lean.ModuleUsage.extDigestsExt]),
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
+    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE]),
   (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
     `Lean.declRangeExt, `Lean.docStringExt, `Lean.inheritDocStringExt, `Lean.versoDocStringExt,
     `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.WF.eqnInfoExt, `envLinterSnapshotExt,
@@ -1410,17 +1410,21 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.Irrelevant.hasTrivialStructure?, `Lean.ParametricAttribute.getParam?]),
   (.recordsK1, "imported kernel constant found by name, recorded per declaration by \
       ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp); \
-      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?", [
+      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?; \
+      moduleDeclares records the name it asks one module's tree for (noteFound)", [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
-    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
+    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
   (.recordsK3, "public all-import traversal records foundAll", [
-    `Lean.Environment.moduleDeclares, `Lean.Meta.LazyDiscrTree.loadImportedModule,
+    `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq.go, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree.go,
     `Lean.Environment.importPath, `Lean.Elab.Command.elabShowDeprecatedModules,
     `Lean.formatDeprecatedModuleWarning]),
+  (.recordsK3, "test probes of the imported usage digest tables record all imported data through \
+      EnvironmentHeader.moduleData (noteFoundAll, noteUsageHeaders), of which those tables are a function", [
+    `Lean.ModuleUsage.importedExported?, `Lean.ModuleUsage.importedPrivate?]),
   (.recordsK4, "declaration-keyed OrderedTagAttribute records hits and misses", [
     `Lake.OrderedTagAttribute.hasTag]),
   (.recordsK5, "public per-module reader, even when declaration entries are otherwise digested", [
@@ -1463,7 +1467,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.setLocalDigests, `Lean.writeModule, `Lean.computeExtEntries,
     `Lean.mkModuleData, `Lean.saveModuleData, `Lean.saveModuleDataParts]),
   (.outputCallbacks, "private-level exporter inputs and deferred payloads are recorded through output", [
-    `Lean.PersistentEnvExtension.exportedEntriesForOutput, `Lean.ModuleUsage.ownReadDigests]),
+    `Lean.PersistentEnvExtension.exportedEntriesForOutput, `Lean.ModuleUsage.ownReadDigestsAt]),
   (.outputCallbacks, "Namespace.lean exporter reads SMap.map₂; imported namespaces occupy map₁", [
     `Lean.namespacesExt]),
   (.outputCallbacks, "Attributes.lean exporter reads newEntries, never the imported attribute map", [
@@ -1491,9 +1495,12 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
+    `Lean.Compiler.LCNF.Specialize.specCacheExportedEntries, `Lean.ModuleUsage.specCacheExportedEntries,
     `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
-    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
-    `Lean.ModuleUsage.extDigestsExt, `Lean.Compiler.LCNF.Specialize.specCacheExt,
+    `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
+    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.Compiler.LCNF.Specialize.specCacheExt,
+    `Lean.ModuleUsage.exportedTables, `Lean.ModuleUsage.exportedReads, `Lean.ModuleUsage.exportedEntriesOf,
+    `Lean.ModuleUsage.ExportedCompiled.ofEnv, `Lean.ModuleUsage.exportedNodes, `Lean.ModuleUsage.collectExports,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
   (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
       (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [

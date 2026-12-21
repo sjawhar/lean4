@@ -1,0 +1,19 @@
+rd_inst_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_isinst_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_instprio_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_instkind_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new instance changes A's `.ir`
+rd_matchinfo_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new function changes A's `.ir`
+rd_find_other B runs A's code at elaboration (`#eval`, so `meta import T.A`); the edit changes A's `.ir`
+rd_pattern_backtrack B runs A's code at elaboration (`meta import T.A`); A's new `g` changes A's `.ir`
+rd_none_use B runs A's code at elaboration (`meta import T.A`); the edit changes A's `.ir`
+rd_header_decls B runs A's code at elaboration (`#eval`, so `meta import T.A`); A's new declaration changes A's `.ir`
+rf_table_hint_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_import_read_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_init_new_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_nskey_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_modstate_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_owntable_control B runs code of A at elaboration (`meta import T.A`); A's edit changes A's `.ir`
+rf_hb_caught_control B runs code of A at elaboration (`meta import T.A`); A's new definition changes A's `.ir`
+rf_import_entry_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
+rf_import_entries_raw_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
+rf_replay_filter_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`

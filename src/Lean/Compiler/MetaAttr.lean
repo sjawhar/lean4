@@ -87,11 +87,11 @@ readers, which `import all` this file, may call it: the usage writer's cross-tab
 private def declMetaEntriesRaw (env : Environment) (i : ModuleIdx) : Array Name :=
   declMetaExt.getModuleEntriesRaw env i
 
-/-- The current module's `setDeclMeta` marks as its `.olean` exports them at the private level: what an importer
-reads as `declMetaEntries env (some i)` for it. -/
+/-- The current module's `setDeclMeta` marks as its `.olean` exports them at `level`: what an importer that loads that
+level reads as `declMetaEntries env (some i)` for it. -/
 @[noinline]
-def declMetaExportedEntries (env : Environment) : Array Name :=
-  (PersistentEnvExtension.exportedEntriesRaw declMetaExt env).«private»
+def declMetaExportedEntries (env : Environment) (level : OLeanLevel := .private) : Array Name :=
+  (PersistentEnvExtension.exportedEntriesRaw declMetaExt env).get level
 
 /--
 Returns the IR phases of the given declaration that should be considered accessible. Does not take

@@ -237,22 +237,27 @@ C.Q 5
 C.R 5
 C.S 5" cat setup.out
 
-# Records of module-system artifacts are kept per module and artifact level. `C.Q9` reads `C.P9`'s public artifacts and
-# `C.N9` its private ones, each publishing a record; `C.R9` reads the public ones again. `C.T9`, a non-`module`
-# importer, reads the private ones and takes `C.N9`'s record. With records keyed by module alone, the public read
-# replaces the private record, and `C.T9` reads `C.P9` again.
+# A non-`module` importer of `module` files: `C.T9` loads every `module` file of its closure with its private part and
+# its IR, so each is read through its private view (bound to all three parts) and pinned for its IR alone. So an edit to
+# `C.R9` that `C.T9` does not read and that leaves its IR as it was (a theorem) keeps it, and an edit to `C.Q9` that adds
+# a definition changes `C.Q9`'s IR and compiles it.
 printf 'module\npublic def p9 : Nat := 1\n' > c/C/P9.lean
 printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\n' > c/C/Q9.lean
 printf 'module\nimport C.Q9\nimport all C.P9\npublic def n9 : Nat := p9\n' > c/C/N9.lean
 printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\n' > c/C/R9.lean
 printf 'import C.R9\ntheorem t9 : p9 = 1 := rfl\n' > c/C/T9.lean
 (cd c && test_run build C.T9)
-printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\npublic def q9unused : Nat := 0\n' > c/C/Q9.lean
-printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\npublic def r9unused : Nat := 0\n' > c/C/R9.lean
+test_cmd_out '[["C","P9"],false]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
+test_cmd_out '[["C","R9"],false]' usepack_part c/.lake/build/lib/lean/C/T9.usepack k
+printf 'module\npublic import C.P9\nimport C.N9\npublic def r9 : Nat := p9\npublic theorem r9t : 1 = 1 := rfl\n' > c/C/R9.lean
 sleep 3
 (cd c && "$LAKE" build -v C.T9) > t9.log 2>&1 || { cat t9.log; test_exp false; }
 cat t9.log
-match_text "usage cutoff: decision C.T9 fact arts C.P9" t9.log
+match_text "usage cutoff: decision C.T9: upToDate" t9.log
+printf 'module\npublic import C.P9\npublic def q9 : Nat := p9\npublic def q9unused : Nat := 0\n' > c/C/Q9.lean
+sleep 3
+(cd c && "$LAKE" build -v C.T9) > t9.log 2>&1 || { cat t9.log; test_exp false; }
+match_text "usage cutoff: decision C.T9: compile: a part of a \`module\` file of its closure that its key pins changed" t9.log
 
 # A view is frozen at the first binding of the importee in the build, and a later usage-index pre-filter reads it.
 # J's check binds A (its own `.usage` no longer matches its key, so the check stops after the closure) and publishes
@@ -409,6 +414,8 @@ printf 'import C.PM\nimport C.OU\nimport C.Slow2\ntheorem t : (mkv : Nat) = 1 :=
 usepack_alone c/.lake/build/lib/lean/C/X1 c/.lake/build/lib/lean/C/X2 c/.lake/build/lib/lean/C/OU
 usepack_part c/.lake/build/lib/lean/C/X1.usepack u > X1.usage.tmp
 test_cmd grep -q '"extra":\[\[\["C","PM"\]' X1.usage.tmp
+# `C.PM`'s IR as X1's key pins it (X1, a non-module file, loads every part of `C.PM`)
+cp c/.lake/build/lib/lean/C/PM.ir pm.ir.0
 printf 'def ou : Nat := 0\ndef ou2 : Nat := 0\n' > c/C/OU.lean
 { pm_waiter; printf 'def slow2 : Nat := 1\n'; } > c/C/Slow2.lean
 rm -f "$pm_ready" "$pm_release"
@@ -431,8 +438,14 @@ test_exp $rc != 0
 match_text "Replayed C.X1" extra.log
 no_match_text "Replayed C.X2" extra.log
 match_text "C/X2.lean" extra.log
+# The text goes back to `(1)`, and Lake replays `C.PM` (its input trace matches again), so it keeps the outputs that
+# `lean -o` wrote from the `(2)` text: the IR is that compile's, not the one X1's key pins. A later decision on X1 then
+# compiles it for its pins, as it must (the outputs changed behind Lake's back). The test shows both: the replay, and
+# the IR bytes that differ.
 printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
-(cd c && test_run build C.PM)
+lake_out -d c build -v C.PM
+match_text "Replayed C.PM" produced.out
+test_cmd_fails cmp pm.ir.0 c/.lake/build/lib/lean/C/PM.ir
 
 # The walk is skipped only when every toolchain module it starts from was walked in full, also those that closure
 # modules import: `C.Z`'s check walks only `Init` (its closure gains a constant); `C.DN2`, checked after it (it waits
@@ -457,17 +470,21 @@ no_match_text "Replayed C.DN2" seeds.log
 
 # A closure module's `.usekey` that exists but cannot be read (here its pack has no read permission) fails the check
 # that binds it, with the read's error, which names the `.usekey`, once, as before the checks shared closure records: no
-# record of it is made or taken.
+# record of it is made or taken. The importer is `C.XU`, which imports `C.OU` alone: `C.X1` also loads the IR of the
+# `module` file `C.PM`, whose outputs the test rewrote above, and its key's pins on that IR make it compile before it
+# reads `C.OU`'s key.
 if [ "$(id -u)" != 0 ]; then
+  printf 'import C.OU\ndef xu : Nat := ou\n' > c/C/XU.lean
+  (cd c && test_run build C.XU)
   printf 'def ou : Nat := 0\ndef ou3 : Nat := 0\n' > c/C/OU.lean
   (cd c && test_run build C.OU)
   chmod 000 c/.lake/build/lib/lean/C/OU.usepack
-  (cd c && "$LAKE" build -v C.X1) > unread.log 2>&1 && rc=0 || rc=$?
+  (cd c && "$LAKE" build -v C.XU) > unread.log 2>&1 && rc=0 || rc=$?
   chmod 644 c/.lake/build/lib/lean/C/OU.usepack
   cat unread.log
   test_exp $rc != 0
   test_exp "$(grep -c 'OU.usekey: read failed' unread.log)" = 1
-  no_match_text "Replayed C.X1" unread.log
+  no_match_text "Replayed C.XU" unread.log
 fi
 
 # A decision's checks take each closure module's own binding from the decision's view of its closure (`ClosureView`,

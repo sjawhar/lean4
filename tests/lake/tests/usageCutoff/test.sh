@@ -66,7 +66,7 @@ test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
 # a name component that is neither a string nor a number is corrupt input: warned, then not replayed
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 3\n' > Test/H.lean
-printf '{"version":24,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
+printf '{"version":26,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","pins":[],"flat":false,"closure":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 test_out "expected a name component" build -v Test.HU
 built_or_restored Test.HU
@@ -82,14 +82,14 @@ test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 2\n' > Test/H.lean
 test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
-# a key of the previous format version (17, whose keys r25.2's Lake writes with another meaning) reads as absent too:
-# HU's own key is taken after an unrelated edit (control: replayed), and the same key with its version set back to 17
-# is not, after the next one (not replayed, no warning)
+# a key of the previous format version (21, the release integration's keys without a `module` file's fields) reads as
+# absent too: HU's own key is taken after an unrelated edit (control: replayed), and the same key with its version set
+# back to 21 is not, after the next one (not replayed, no warning)
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 5\n' > Test/H.lean
 test_not_out "warning" build -v Test.HU
 match_text "Replayed Test.HU" produced.out
 usepack_part .lake/build/lib/lean/Test/HU.usepack k > HU.usekey.cur
-sed -E 's/"version": ?24([^0-9]|$)/"version":17\1/' HU.usekey.cur > HU.usekey.tmp
+sed -E 's/"version": ?26([^0-9]|$)/"version":21\1/' HU.usekey.cur > HU.usekey.tmp
 test_cmd_fails cmp -s HU.usekey.cur HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 6\n' > Test/H.lean
@@ -299,8 +299,9 @@ test_cmd usepack_has .lake/build/lib/lean/Test/N.usepack k
 printf 'module\npublic def d : Nat := 2\n' > Test/U.lean
 test_err "Building Test.N" build -v Test.N
 # `import all` reads past the recording readers (here a module's entries, `ModuleData.entriesRaw`), and only a
-# module-system file may write it, which the cutoff never keeps (`Module.usageIndexApplies`): IA compiles again when
-# its import IX gains an unused constant. Control: NB, a non-module file whose import NX gains one, is kept
+# module-system file may write it. The cutoff keeps `module` files, but never one whose own header reaches a sealed module
+# through `import all` (`Module.sealBreach?`): IA compiles again when its import IX gains an unused constant. Control:
+# NB, a non-module file whose import NX gains one, is kept
 printf 'module\npublic def ix : Nat := 1\n' > Test/IX.lean
 printf 'module\npublic import Lean\nimport all Lean.Environment\npublic import Test.IX\nopen Lean\ndef ia (md : ModuleData) : Nat := md.entriesRaw.size + ix\n' > Test/IA.lean
 printf 'def nx := 0\n' > Test/NX.lean

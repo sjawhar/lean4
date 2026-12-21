@@ -29,21 +29,24 @@ def refImport (j : Json) : Except String UsageImport := do
       fun (n, d) => (n.name, d)
     own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
     providesDigest := ← j.getObjValAs? Digest "providesDigest"
+    sealedReads := ← namesOfJson (← j.getObjVal? "sealedReads")
+    sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
+    imports := ← j.getObjValAs? Digest "imports"
+    table := ← j.getObjValAs? Digest "table"
     provides
     indirect
     providedIds := .mk fun _ => providedIds provides
     indirectIds := .mk fun _ => indirect.map resolvedId
     kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
     specKeys := specKeys.map fun (d, n) => (d, n.name)
-    sealedReads := ← namesOfJson (← j.getObjVal? "sealedReads")
-    sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
   }
 
 def sameImport (a b : UsageImport) : Bool :=
   a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.importedClosures == b.importedClosures &&
     a.own.toList == b.own.toList && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.toOwnReadDigests == b.toOwnReadDigests &&
-    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete
+    a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete &&
+    a.imports == b.imports && a.table == b.table
 
 def sameResult : Except String UsageImport → Except String UsageImport → Bool
   | .ok a, .ok b => sameImport a b
@@ -143,6 +146,7 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
     ("extScopes", .arr (other.map fun n => .arr #[nameToJson n, nameToJson n, toJson d4])),
     ("headerDigest", toJson d4),
     ("importedClosures", .arr (mods.map fun m => .arr #[nameToJson m, toJson d2])),
+    ("imports", toJson d1),
     ("indirect", names (other.extract 0 10)),
     ("moduleDigest", toJson d3),
     ("own", .arr ownJ),
@@ -151,7 +155,8 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
     ("providesDigest", toJson d4),
     ("sealedReads", names (other.extract 0 2)),
     ("sealedReadsComplete", toJson (seed % 2 == 0)),
-    ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n]))]
+    ("specKeys", .arr ((other.extract 12 20).map fun n => .arr #[toJson d1, nameToJson n])),
+    ("table", toJson d2)]
 
 /-- `fields` as an object, and as objects that each lack one or two of them. -/
 def withEachRemoved (fields : List (String × Json)) : Array Json := Id.run do
