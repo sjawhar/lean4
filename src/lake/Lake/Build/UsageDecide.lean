@@ -1035,6 +1035,8 @@ inductive EagerMode where
   /-- The control `poison-cache`: before the lazy decision, the build's cached parse of the module's own `.usekey`
   records another `.olean` (`poisonUsekeyParse`), the file left as it is; the eager reader reads as `plain` does. -/
   | poisonCache
+  /-- The control `drop-views-e`: every exported view (`Facts.viewE`) answers no record. -/
+  | dropViewsE
   deriving BEq
 
 /--
@@ -1189,7 +1191,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       | some _, none => .error (usageRefusal mod.name)
       | some _, some u => .ok u)
     view := fun mm => pure (views.find? mm)
-    viewE := fun mm => pure (viewsE.find? mm)
+    viewE := fun mm => pure (if mode == .dropViewsE then none else viewsE.find? mm)
     kind := fun mm => pure ((kinds.find? mm).getD .unknown)
     extraRecorded := fun mm => pure ((key?.bind (·.extra.find? mm)).map (·.2))
     extraOlean := fun mm => pure ((extraOleans.find? mm).getD false)
@@ -1209,6 +1211,7 @@ def decideEager? : BaseIO (Option EagerMode) := do
   | some "drop-import-all" => return some .dropImportAll
   | some "buck" => return some .buck
   | some "poison-cache" => return some .poisonCache
+  | some "drop-views-e" => return some .dropViewsE
   | some _ => return some .plain
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
@@ -1300,13 +1303,20 @@ inductive ReplayMode where
   /-- The control `drop-closure-fast`: the replay loses the recorded answer of the closure shortcut
   (`Facts.closureChangedFast`). -/
   | dropClosureFast
+  /-- The control `flip-flat`: the replay negates the recorded answer of `Facts.recordedFlat`. -/
+  | flipFlat
+  /-- The control `flip-module`: the replay negates `Facts.isModule`. -/
+  | flipModule
+  /-- The control `swap-levels`: the replay gives each closure module loaded at its exported level its private level,
+  and the reverse (`ClosureModule.level`). -/
+  | swapLevels
   deriving BEq
 
 /-- Facts in `n` that answer every question as `memo` noted it, with the fields of `f` that are not questions, and
 call `missing` with each question the noted decision did not answer: the replay of the decision (`FactMemo.facts`) and
 its audit (`FactMemo.unrecorded`), which share these answers. An unrecorded question gets a stand-in answer (a refusal
 of rule `replay-unread`, or an ordinary value), which can equal the real one, so only `missing` shows that it was
-asked. The controls (`ReplayMode`) change one answer. -/
+asked. The controls (`ReplayMode`) change one fact. -/
 def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode)
     (missing : String → n Unit) : UsageDecide.Facts n :=
   let memo := if mode == .dropClosureFast then {memo with closureChangedFast? := none} else memo
@@ -1316,13 +1326,17 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     match answer? with
     | some a => pure a
     | none => do missing question; pure standIn
-  { module := f.module, eligible := f.eligible, closure := f.closure, isModule := f.isModule
+  let closure := if mode != .swapLevels then f.closure else f.closure.map fun c =>
+    {c with level := match c.level with | .exported => .private | .private => .exported | .plain => .plain}
+  { module := f.module, eligible := f.eligible, closure, isModule := f.isModule != (mode == .flipModule)
     directImports := f.directImports, toolchainIndex? := f.toolchainIndex?, sealReach? := f.sealReach?
     binding := ask "binding" memo.binding? (.error (unread "binding"))
     modsys := ask "modsys" memo.modsys? (.error (unread "modsys"))
     closureChangedFast := ask "closureChangedFast" memo.closureChangedFast? true
     recordedClosure := ask "recordedClosure" memo.recordedClosure? default
-    recordedFlat := ask "recordedFlat" memo.recordedFlat? false
+    recordedFlat := do
+      let flat ← ask "recordedFlat" memo.recordedFlat? false
+      pure (flat != (mode == .flipFlat))
     usage := ask "usage" memo.usage? (.error (unread "usage"))
     view := fun mm => if mode == .dropViews then pure none else ask s!"view {mm}" (memo.views.find? mm) none
     viewE := fun mm => if mode == .dropViews then pure none else ask s!"viewE {mm}" (memo.viewsE.find? mm) none
@@ -1354,6 +1368,9 @@ def decideReplay? : BaseIO (Option ReplayMode) := do
   | none | some "" => return none
   | some "drop-views" => return some .dropViews
   | some "drop-closure-fast" => return some .dropClosureFast
+  | some "flip-flat" => return some .flipFlat
+  | some "flip-module" => return some .flipModule
+  | some "swap-levels" => return some .swapLevels
   | some _ => return some .plain
 
 /--
