@@ -1,9 +1,15 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 11, 2026-12-21.
+Revision 12, 2026-12-21.
 
 Changes:
 
+- Revision 12 (the review's round 2, review-usage-imports-r2.md): a module whose record is incomplete may have
+  observed any header and any order in its closure, so it and every analyzed module of its closure are `unchanged`
+  (R2-1; it replaces Revision 10's reading of the whole closure, and `why` `incomplete` is gone). A header
+  observation of a module outside the reader's closure is refused (R2-3). The recorder's import-only readers are
+  private, so only the import's own bookkeeping can list a read in `importBookkeeping` (R2-2). Lean core keeps
+  `importModulesCore` as it was; the order check runs `Lean.importModulesDescribed`, beside it.
 - Revision 11 (the cross-family review, review-usage-imports.md): `.usage` version 22 lists the reads only an import
   itself made (`importBookkeeping`), and only those leave `reads`, so a body read of an import's deprecation entry or
   package keeps the import (P1-1). Read sets carry the `headers` a compile read; an analyzed module whose header a
@@ -128,8 +134,8 @@ These lines name modules in Lean's string form, for a reader; the report is the 
   toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it);
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
-An incomplete record is projected, marked (`complete`). `analyze` takes its module as reading its whole closure, the
-most it can have read, so the record's gaps can keep imports but never drop one.
+An incomplete record is projected, marked (`complete`). `analyze` keeps its module, and every analyzed module of its
+closure, `unchanged` (the rule, step 3): the record may miss any read, a header or an order among them.
 
 ### Output: the read-sets file
 
@@ -177,7 +183,9 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   deprecation check, `checkDeprecatedImports`, src/Lean/Elab/Import.lean:92; the C and LLVM emitters' per-import
   initializer calls, src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059, src/Lean/Compiler/IR/EmitLLVM.lean:1375). The
   recorder lists a pair there only when nothing else read it (src/Lean/Util/ModuleUsage.lean, `writeUsage`), so a read
-  by the compile's own code of the same entry stays a read.
+  by the compile's own code of the same entry stays a read. The hook and its readers are private to those callers
+  (src/Lean/Util/UsedByChecks.lean, `noteUsageImportBookkeeping`; the Lake test `importBookkeepingCensus` lists
+  every caller), so ordinary code cannot have a read listed there.
 - `headers`: the imported modules whose header (their imports, `EnvironmentHeader.moduleData`) the compile read
   (`readHeaders`).
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).
@@ -255,8 +263,8 @@ its `public import` does.
   closure. The subset is checked here, by names, from the read set; the verdict is what makes a smaller closure
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
-- a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` or an
-  `exports` name that is not an import of its module;
+- a read, or a header observation (`headers`), of a module outside the module's closure; an import that resolves
+  nowhere; an import cycle; a `keep` or an `exports` name that is not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
 
@@ -284,8 +292,10 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    import reaches. An import outside it is a removal; a member that is not an import is an addition, which replaces
    the removed imports through which `M` reached it.
 3. A module that is not analyzed keeps its imports, and so does an analyzed module that is `unchanged`: one whose
-   header a module of the manifest read (its `headers`: changing its imports would change what that module read), and
-   one whose edit the order check below refused.
+   header a module of the manifest read (its `headers`: changing its imports would change what that module read);
+   one whose record is incomplete, and every analyzed module in the closure of a module whose record is incomplete
+   (such a record may miss any read, so the module's closure, its headers and its discovery order stay as they are);
+   and one whose edit the order check below refused.
 4. Each member of `Req(M)` that is not itself one of `M`'s final imports is reached through one of them, `a`. When
    `a`'s reach can change (`a` is analyzed, or an analyzed module is in its closure), the member is added to `Prop(a)`,
    so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
@@ -293,7 +303,7 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
 5. The order check. For every module `N` of the manifest whose closure the plan changes, and every instance, scoped-
    entry and whole-state read of `N` (`classes`, `scopes`, `states`), the order in which Lean discovers the providers
    of that key is computed before and after the plan with Lean's import discovery over the described headers
-   (`Lean.importModulesDescribed`, `importModulesCore`'s discovery with a header reader in place of the files, and
+   (`Lean.importModulesDescribed`: `importModulesCore`'s discovery, beside it, with a header reader in place of the files, and
    `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in
    name order. Where an order differs, every analyzed module in `N`'s closure, and `N`, whose imports the plan changes
    becomes `unchanged`, and the plan is made again from step 1.
@@ -330,12 +340,11 @@ in reach. Before it reports, `analyze` checks every `Need` again in the final gr
 - `pinned[]`: each import the manifest's `keep` pins, with its reason, apart from the imports kept for what is read
   through them (`keep`).
 - `incomplete`: why the module's record may miss a read (`noskip` set, `sealedReadsComplete` false, or reads past the
-  seal), or `null`. The module then counts as reading its whole closure.
+  seal), or `null`. The module is then `unchanged`.
 - `unchanged`: why none of the module's imports may change (step 3), or `null`.
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
   `exported` (the manifest's `exports` names it), `consumer` (the downstream module `consumer` reads it through this
-  import), `unrecorded` (a toolchain module), `incomplete` (the module's record is incomplete, so it counts as having
-  read everything), or `unchanged` (the module is `unchanged`).
+  import), `unrecorded` (a toolchain module), or `unchanged` (the module is `unchanged`).
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
 ## Limits
