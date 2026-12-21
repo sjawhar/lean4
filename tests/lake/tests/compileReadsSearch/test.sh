@@ -3,12 +3,14 @@
 # cases): its header phase ends after the loader's search and loads, once per process, so code that runs later and
 # searches the search path is recorded like any compile-time observation. Between the two builds of each case, the
 # package root `Zz` of a module `Zz.M` is created inside an existing `LEAN_PATH` entry (the workspace's library
-# directory), with `LEAN_PATH` unchanged, so `findModuleWithExt` for `Zz.M` finds it in the second build only:
+# directory), with `Zz/M.olean` in it and `LEAN_PATH` unchanged, so `findModuleWithExt` for `Zz.M` finds it in the
+# second build only:
 #   init     an imported module's `initialize` code calls it while the importer loads its imports
 #   wrap     compile-time code calls it inside `Lean.ReadRecord.whileHeader`; a toolchain that exposes no public
 #            function entering the header phase does not elaborate it (NOT ELABORATED, which passes)
-#   extern   compile-time code calls it between its own bindings of the runtime's header begin and end
 #   plain    (control) compile-time code calls it plainly, which the record always held
+# (Compile-time code cannot bind the runtime's header begin itself: the interpreter finds no native implementation of
+# an `@[extern]` that a module declares, only of a precompiled one, which is code written to evade the record.)
 # Each case prints the result; the second build must print the found path: GAP when it replays the first build's
 # `none`, NO GAP when it prints the path. Each runs with the usage cutoff off (`-plain`) and on (`-cutoff`). Control
 # `imports`: a module that only imports keeps its key: its second build with nothing changed compiles nothing (KEPT).
@@ -27,8 +29,6 @@ mkcase() {  # mkcase DIR CASE: a workspace whose library T has the case's module
       printf 'import T.I\n#eval IO.println s!"SEARCH-VALUE: {searchResult}"\n' > "$1/T/N.lean" ;;
     wrap)
       printf 'import Lean\n#eval show IO Unit from do\n  let r ← Lean.ReadRecord.whileHeader do %s\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
-    extern)
-      printf 'import Lean\n@[extern "lean_io_read_record_header_begin"] opaque hb : IO Unit\n@[extern "lean_io_read_record_header_end"] opaque he : IO Unit\n#eval show IO Unit from do\n  hb\n  let r ← %s\n  he\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
     plain)
       printf 'import Lean\n#eval show IO Unit from do\n  let r ← %s\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
   esac
@@ -38,7 +38,7 @@ value() { grep -oE 'SEARCH-VALUE: [^ ]+' "$1" | tail -n 1 | cut -d' ' -f2- || tr
 
 for mode in plain cutoff; do
   if [ $mode = cutoff ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
-  for c in init wrap extern plain; do
+  for c in init wrap plain; do
     d=work/$c-$mode
     mkcase $d $c
     rc0=0; (cd $d && "$LAKE" build -v T.N) > $d.s0 2>&1 || rc0=$?
@@ -47,6 +47,7 @@ for mode in plain cutoff; do
       results+=("$c-$mode: NOT ELABORATED"); continue
     fi
     mkdir -p $d/.lake/build/lib/lean/Zz
+    touch $d/.lake/build/lib/lean/Zz/M.olean
     rc1=0; (cd $d && "$LAKE" build -v T.N) > $d.s1 2>&1 || rc1=$?
     cat $d.s1
     v0=$(value $d.s0); v1=$(value $d.s1)
