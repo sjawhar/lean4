@@ -17,6 +17,9 @@
       Adds `{module: IMPORT, reason: REASON}` to the `keep` list of MODULE's entry in the analysis manifest OUT.
   fixture.py export OUT MODULE IMPORT...
       Adds IMPORT... to the `exports` list of MODULE's entry in the analysis manifest OUT.
+  fixture.py rootscope RS MODULE
+      Adds to MODULE's read set in the read-sets file RS a provided scope of the root namespace (the name `[]`), as
+      a namespace-keyed entry of a declaration outside any namespace gives.
   fixture.py plain DIR MODULE [version=N] [noskip]
       Writes MODULE's `.usage` and `.resolved` as plain files DIR/<last component>.usage and .resolved, the `.usage`
       with its `version` replaced by N, or its `noskip` set, and prints a chunk row of that module for them, with the
@@ -174,8 +177,10 @@ def expect(argv):
                 d = json.load(open(rs))
                 for m in d.get('modules', []):
                     if dotted(m['name']) == mod:
-                        m = dict(m, closure=[dotted(d['names'][i]) for i in m['closure']]
-                                 if 'names' in d and isinstance(m.get('closure'), list) else m.get('closure'))
+                        names = d.get('names', [])
+                        m = dict(m, **{k: [dotted(names[i]) if names[i] else '[]' for i in m[k]]
+                                       for k in ('imports', 'closure', 'reads', 'states', 'classes')
+                                       if isinstance(m.get(k), list) and all(isinstance(i, int) for i in m[k])})
                         print(f'  read set ({rs}): {json.dumps(m)}')
             try:
                 u = json.loads(records(mod)[0])
@@ -232,6 +237,16 @@ def main(argv):
             mods.append({'name': comps(m), 'kind': 'module', 'isModule': is_module, 'analyze': m in analyzed,
                          'imports': imports})
         write(argv[1], {'version': 1, 'modules': mods})
+    elif cmd == 'rootscope':
+        d = json.load(open(argv[1]))
+        d['names'].append([])
+        root = len(d['names']) - 1
+        d['names'].append(['Test', 'rootScopedExt'])
+        ext = len(d['names']) - 1
+        for m in d['modules']:
+            if m['name'] == comps(argv[2]):
+                m['provides']['scopes'].append([ext, root])
+        json.dump(d, open(argv[1], 'w'))
     elif cmd == 'export':
         d = json.load(open(argv[1]))
         for e in d['modules']:
