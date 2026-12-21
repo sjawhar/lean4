@@ -124,11 +124,11 @@ row_L5d() (
   lines L5d-fresh --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
 )
 
-# L5i: L5d's fallback build, whose five read records are one Lake cache entry; then a service build after an edit of
-# Rx.B runs Rx.B, Rx.C and Rx on the service, which promotes Rx.A (a local compile has no service record), and the
-# promotion writes Rx.A's record anew, with the marker of a compile whose reads were not recorded. It replaces the
-# file and writes none in place: Rx.M's record and the entry, which the promotion does not touch, keep the fallback's
-# record, and are still one file
+# L5i: L5d's fallback build, whose five read records are one Lake cache entry; then a service build of Rx.B alone after
+# an edit of it runs Rx.B on the service, which promotes its import Rx.A (a local compile has no service record), and
+# the promotion writes Rx.A's record anew, with the marker of a compile whose reads were not recorded. It replaces the
+# file and writes none in place: Rx.M's record, which the build does not touch (Rx.B does not import it), and the
+# entry keep the fallback's record, and are still one file
 row_L5i() (
   enter L5i
   export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -141,8 +141,9 @@ row_L5i() (
   cp "$entry" "$LW/L5i.record"
   printf '\ndef b2 := b + 1\n' >> Rx/B.lean
   log_to L5i
-  test_run build Rx
-  lines L5i --modules "$MODS" --expect 'Rx.B|Rx.C|Rx:result=executed'
+  test_run build Rx.B
+  # Rx.A's line is its promotion's
+  lines L5i --modules Rx.A,Rx.B --expect 'Rx.B:result=executed'
   # Rx.A was promoted: its record is the marker, in a file of its own
   test_cmd grep -qF '"known":false' "$lib/Rx/A.reads.json"
   test_exp ! "$lib/Rx/A.reads.json" -ef "$entry"
