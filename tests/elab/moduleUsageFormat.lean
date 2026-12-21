@@ -40,7 +40,14 @@ def formats : List (Nat × List String) := [
     "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
     "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",
     "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
-    "treeWhole", "uncovered", "used", "usedE", "version", "wholeConstructs"])]
+    "treeWhole", "uncovered", "used", "usedE", "version", "wholeConstructs"]),
+  (31, ["closure", "closureFlat", "closureParts", "digested", "digestedE", "extDecls", "extInsts", "extMods",
+    "extScopes", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest", "importedClosureParts",
+    "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own", "ownParts",
+    "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
+    "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
+    "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeWhole", "uncovered", "used",
+    "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [

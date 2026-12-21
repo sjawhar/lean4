@@ -59,6 +59,11 @@ public structure ImporterView extends ModuleUsage.OwnReadDigests where
   them names none and is incomplete, so an importer fails closed (`sealedReadsReason?`). -/
   sealedReads : Array Name := #[]
   sealedReadsComplete : Bool := false
+  /-- The module's closure parts (`UsageSidecar.closureParts`), if the view gives them (LINUX-4034): the private view
+  does, a `module` file's exported view does not. -/
+  closureParts? : Option (ModuleUsage.Digest × Array ModuleUsage.Digest) := none
+  /-- The parts of each own constant (`UsageSidecar.ownParts`), empty if the view gives none (LINUX-4034). -/
+  ownParts : NameMap ModuleUsage.Digest := {}
 
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
 public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
@@ -67,6 +72,12 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- A digest of the module's import closure (`Lean.ModuleUsage.closureDigest`), which only the `.usage` records: no
   `.olean` carries it, so an `.olean` does not record other modules' tables. -/
   closure : ModuleUsage.Digest
+  /-- The closure's parts (LINUX-4034): the digest of its modules' order alone, and, apart from the order, one digest
+  per table part (`Lean.ModuleUsage.tableParts`), so that a decision can tell which changed. -/
+  closureParts : ModuleUsage.Digest × Array ModuleUsage.Digest
+  /-- Each direct import's closure parts as the compile computed them (`closureParts`), so that a decision can tell
+  whether an import's order or which of its tables changed. -/
+  importedClosureParts : NameMap (ModuleUsage.Digest × Array ModuleUsage.Digest)
   /-- The imported modules whose `.olean` carried digests when Lean compiled the module, each with the digest of the
   names it provided to the resolver then (`Lean.ModuleUsage.digestedModules`), sorted by `Name.quickLt`. -/
   digested : Array (Name × ModuleUsage.Digest)
@@ -76,7 +87,17 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- Each `extra` module's `moduleDigest` as the compile imported it. -/
   importedDigests : NameMap ModuleUsage.Digest
   own : NameMap ModuleUsage.Digest
+  /-- The parts of each own constant (`Lean.ModuleUsage.constParts`: statement, unfolding status), for those that have
+  them (LINUX-4034). -/
+  ownParts : NameMap ModuleUsage.Digest
   used : Array (Name × Array (Name × ModuleUsage.Digest))
+  /-- The parts of each used constant as the compile saw it, in `used`'s order; zero for one without parts. -/
+  usedParts : Array (Array ModuleUsage.Digest)
+  /-- The imported constants whose body a body-read recorder saw the compile read, by module (today the kernel's
+  delta unfolds, as the `.bodyreads` sidecar lists them). -/
+  usedBodyReads : Array (Name × Array Name)
+  /-- The body-read recorders that were on for the compile (`kernel`; none when its records may miss reads). -/
+  usedBodyRecorders : Array String
   extra : Array Name
   /-- The digest of the bytes of the module's `.resolved` sidecar (`Lean.ModuleUsage.encodeResolved`), which records
   every name whose defining module the compile looked up, used or referred to, grouped by the module the resolver
@@ -248,12 +269,13 @@ def onlyKeys (keys : Array String) : Json → Bool
 
 /-- The keys of a `.usage` (`Lean.ModuleUsage.writeUsage`, `UsageLayout.decode?`), each of which `FromJson UsageSidecar`
 reads, or `parseUsageSidecar` (`version`). -/
-def usageKeys : Array String := #["closure", "closureFlat", "digested", "digestedE", "exported", "extDecls", "extInsts",
-  "extMods", "extScopes", "extra", "found", "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests",
-  "imports", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls",
-  "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes",
-  "readStates", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups",
-  "table", "used", "usedE", "version"]
+def usageKeys : Array String := #["closure", "closureFlat", "closureParts", "digested", "digestedE", "exported",
+  "extDecls", "extInsts", "extMods", "extScopes", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest",
+  "importedClosureParts", "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own",
+  "ownParts", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
+  "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "resolvedAll", "resolvedDigest",
+  "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeWhole", "uncovered", "used",
+  "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"]
 
 /-- The keys of a `module` file's `exported` object in its `.usage` (`Lean.ModuleUsage.writeUsage`): those
 `importerViewOfJson` reads, and `importedClosures`, which the writer leaves empty there. -/
@@ -297,10 +319,15 @@ def importerViewOfJson (j : Json) : Except String ImporterView := do
 def usedRowsOfJson (j : Json) : Except String (Array (Name × Array (Name × ModuleUsage.Digest))) := do
   let rows ← fromJson? (α := Array (SidecarName × Array (SidecarName × ModuleUsage.Digest))) j
   return rows.map fun (m, cs) => (m.name, cs.map fun (c, d) => (c.name, d))
+/-- The parts of each own constant by name, from the names of `own` in file order and the parts in the same order
+(`ownParts`); a zero part (a compiler-only name) and a missing one are left out. -/
+def partsMap (names : Array Name) (parts : Array ModuleUsage.Digest) : NameMap ModuleUsage.Digest :=
+  names.zip parts |>.foldl (init := {}) fun m (n, p) => if p.hi == 0 && p.lo == 0 then m else m.insert n p
 
 /-- Parses the fields of a `.usage` that Lake checks from its JSON tree (`UsageSidecar.parse?` reads the bytes). -/
 public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
+    let ownParts ← j.getObjValAs? (Array ModuleUsage.Digest) "ownParts"
     let extra ← j.getObjValAs? (Array (SidecarName × Bool)) "extra"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
     return {
@@ -327,6 +354,10 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       noskip := ← j.getObjValAs? Bool "noskip"
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
+      closureParts := ← j.getObjValAs? (ModuleUsage.Digest × Array ModuleUsage.Digest) "closureParts"
+      importedClosureParts := ← (← j.getObjValAs? (Array Json) "importedClosureParts").foldlM (init := {}) fun m r => do
+        let #[n, o, t] ← r.getArr? | throw s!"expected an import's closure parts, got {r.compress}"
+        return m.insert (← fromJson? (α := SidecarName) n).name (← fromJson? o, ← fromJson? t)
       digested := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digested").map fun (n, d) => (n.name, d)
       digestedE := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digestedE").map fun (n, d) => (n.name, d)
       importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
@@ -334,7 +365,12 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       importedDigests := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedDigests").foldl
         (init := {}) fun m (n, d) => m.insert n.name d
       own := own.foldl (init := {}) fun m (n, d) => m.insert n.name d
+      ownParts := partsMap (own.map (·.1.name)) ownParts
       used := ← usedRowsOfJson (← j.getObjVal? "used")
+      usedParts := ← j.getObjValAs? (Array (Array ModuleUsage.Digest)) "usedParts"
+      usedBodyReads := (← j.getObjValAs? (Array (SidecarName × Array SidecarName)) "usedBodyReads").map
+        fun (m, cs) => (m.name, cs.map (·.name))
+      usedBodyRecorders := ← j.getObjValAs? (Array String) "usedBodyRecorders"
       extra := extra.map (·.1.name)
       resolvedDigest := ← j.getObjValAs? ModuleUsage.Digest "resolvedDigest"
       resolvedAll := ← j.getObjValAs? Bool "resolvedAll"
@@ -591,6 +627,18 @@ def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, closure, imports, indirect, moduleDigest, own
     provides, providesDigest, specKeys, table }
   return (view, i + 1)
+/-- An `importedClosureParts` row: module, order digest, table-part digests. -/
+def closurePartsRow? (b : ByteArray) (i : Nat) :
+    Option ((Name × ModuleUsage.Digest × Array ModuleUsage.Digest) × Nat) := do
+  guard (byteAt b i == 91)
+  let (m, i) ← name? b (i + 1)
+  guard (byteAt b i == 44)
+  let (o, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (t, i) ← arr? digest? b (i + 1)
+  guard (byteAt b i == 93)
+  return ((m, o, t), i + 1)
+
 /-- An `extraUses` row: module, kind, declaration. -/
 def extraUse? (b : ByteArray) (i : Nat) : Option ((Name × String × Name) × Nat) := do
   guard (byteAt b i == 91)
@@ -648,6 +696,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (closure, i) ← digest? b i
   let i ← lit? b i ",\"closureFlat\":".toUTF8
   let (closureFlat, i) ← arr? flatRow? b i
+  let i ← lit? b i ",\"closureParts\":".toUTF8
+  let (closureParts, i) ← pair? digest? (arr? digest?) b i
   let i ← lit? b i ",\"digested\":".toUTF8
   let (digested, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"digestedE\":".toUTF8
@@ -675,6 +725,10 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (foundE, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"headerDigest\":".toUTF8
   let (headerDigest, i) ← digest? b i
+  let i ← lit? b i ",\"importedClosureParts\":".toUTF8
+  let (partRows, i) ← arr? closurePartsRow? b i
+  let importedClosureParts : NameMap (ModuleUsage.Digest × Array ModuleUsage.Digest) :=
+    partRows.foldl (init := {}) fun m (n, o, t) => m.insert n (o, t)
   let i ← lit? b i ",\"importedClosures\":".toUTF8
   let (importedClosures, i) ← nameMap? b i
   let i ← lit? b i ",\"importedDigests\":".toUTF8
@@ -688,7 +742,11 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let i ← lit? b i ",\"noskip\":".toUTF8
   let (noskip, i) ← bool? b i
   let i ← lit? b i ",\"own\":".toUTF8
-  let (own, i) ← nameMap? b i
+  let (ownRows, i) ← arr? nameDigest? b i
+  let own : NameMap ModuleUsage.Digest := ownRows.foldl (init := {}) fun m (n, d) => m.insert n d
+  let i ← lit? b i ",\"ownParts\":".toUTF8
+  let (ownPartRows, i) ← arr? digest? b i
+  let ownParts := partsMap (ownRows.map (·.1)) ownPartRows
   let i ← lit? b i ",\"ownTheorems\":".toUTF8
   let (ownTheorems, i) ← arr? nameDigest? b i
   let i ← lit? b i ",\"provides\":".toUTF8
@@ -733,8 +791,14 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (uncovered, i) ← arr? treeUncovered? b i
   let i ← lit? b i ",\"used\":".toUTF8
   let (used, i) ← arr? (pair? name? (arr? nameDigest?)) b i
+  let i ← lit? b i ",\"usedBodyReads\":".toUTF8
+  let (usedBodyReads, i) ← arr? (pair? name? (arr? name?)) b i
+  let i ← lit? b i ",\"usedBodyRecorders\":".toUTF8
+  let (usedBodyRecorders, i) ← arr? str? b i
   let i ← lit? b i ",\"usedE\":".toUTF8
   let (usedE, i) ← arr? (pair? name? (arr? nameDigest?)) b i
+  let i ← lit? b i ",\"usedParts\":".toUTF8
+  let (usedParts, i) ← arr? (arr? digest?) b i
   let i ← lit? b i ",\"version\":".toUTF8
   let (version, i) ← nat? b i
   let i ← lit? b i ",\"wholeConstructs\":".toUTF8
@@ -745,7 +809,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   return some {
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
     readDecls, readHeaders, readInstances, readModules, readScopes, readStates, uncovered, treeWhole
-    noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
+    noskip, moduleDigest, closure, closureParts, importedClosureParts, digested, importedClosures, importedDigests, own
+    ownParts, used, usedParts, usedBodyReads, usedBodyRecorders
     extra := extra.map (·.1), extraUses, wholeConstructs
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
     imports, table, closureFlat, exported? := exported?.map fun v => {v with sealedReads, sealedReadsComplete}
@@ -777,6 +842,8 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   `UsageDecide.edgesCurrent` compares them with the imports' current ones. -/
   importedClosures : Array (Name × ModuleUsage.Digest)
   own : NameMap ModuleUsage.Digest
+  /-- The parts of each own constant (`UsageSidecar.ownParts`), empty if its record gives none (LINUX-4034). -/
+  ownParts : NameMap ModuleUsage.Digest := {}
   providesDigest : ModuleUsage.Digest
   provides : Array Name × Array Name
   indirect : Array Name
@@ -798,6 +865,8 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   imports : ModuleUsage.Digest
   /-- The digest of the module's compiler-table record at this level (`ImporterView.table`). -/
   table : ModuleUsage.Digest
+  /-- The module's closure parts (`UsageSidecar.closureParts`), if its record gives them (LINUX-4034). -/
+  closureParts? : Option (ModuleUsage.Digest × Array ModuleUsage.Digest) := none
   deriving TypeName
 
 /-- Reads the fields an importer checks from a view in a `.usekey` (`UsekeySidecar.importer`, `importerE?`). Its names share their prefixes (`intern`): the build keeps the
@@ -831,6 +900,9 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
       toOwnReadDigests := extensions
       moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
       sealedReadsComplete, imports, table
+      closureParts? := (j.getObjValAs? (ModuleUsage.Digest × Array ModuleUsage.Digest) "closureParts").toOption
+      ownParts := ((j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "ownParts").toOption.getD #[]).foldl
+        (init := {}) fun m (n, d) => m.insert n.name d
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
@@ -852,13 +924,15 @@ public def UsageSidecar.privateView (u : UsageSidecar) : ImporterView where
   table := u.table
   sealedReads := u.sealedReads
   sealedReadsComplete := u.sealedReadsComplete
+  closureParts? := some u.closureParts
+  ownParts := u.ownParts
 
 /-- A view of the module's `.usekey` (`UsekeySidecar.importer`, `importerE?`): `v`'s fields that `UsageImport` reads,
 with `importedClosures`, the module's direct imports' closures as its compile computed them (empty for the exported
 view). -/
 public def ImporterView.importerJson (v : ImporterView) (importedClosures : NameMap ModuleUsage.Digest) : Json :=
   let names (ns : Array Name) := Json.arr (ns.map ModuleUsage.nameToJson)
-  Json.mkObj [
+  Json.mkObj <| [
     ("closure", toJson v.closure),
     ("extDecls", twoNameDigestJson v.extDecls),
     ("extInsts", nameDigestJson v.extInsts),
@@ -872,27 +946,29 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
     ("moduleDigest", toJson v.moduleDigest),
     ("own", Json.arr <| v.own.foldl (init := #[]) fun (a : Array Json) n d =>
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
+    ("ownParts", Json.arr <| v.ownParts.foldl (init := #[]) fun (a : Array Json) n d =>
+      a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
     ("ownTheorems", nameDigestJson v.ownTheorems),
     ("provides", Json.arr #[names v.provides.1, names v.provides.2]),
     ("providesDigest", toJson v.providesDigest),
     ("sealedReads", names v.sealedReads),
     ("sealedReadsComplete", toJson v.sealedReadsComplete),
     ("specKeys", Json.arr (v.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n])),
-    ("table", toJson v.table)]
+    ("table", toJson v.table)] ++ (v.closureParts?.map fun p => ("closureParts", toJson p)).toList
 
 /-- The keys of a view of a `.usekey` (`ImporterView.importerJson`: the `importer` object, and a `module` file's
 `importerE`), each of which `UsageImport.ofJson?` reads. -/
-def importerKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
-  "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
-  "sealedReads", "sealedReadsComplete", "specKeys", "table"]
+def importerKeys : Array String := #["closure", "closureParts", "extDecls", "extInsts", "extMods", "extScopes",
+  "headerDigest", "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownParts", "ownTheorems", "provides",
+  "providesDigest", "sealedReads", "sealedReadsComplete", "specKeys", "table"]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 27 joins the
 module-file branch's 26 (round 2's 24, whose importer view (`ImporterView.importerJson`) carries `sealedReads` and
 `sealedReadsComplete` over `.usage` 21, with a `module` file's fields: the pins and their hash, the closure strategy
 `flat`, the importer's exported view; it reads `.usage` 23) and layer 1's `log` (`UsekeySidecar.log`), which the
-release integration's 25 added to 24. It is above every number the fork's branches and the release integration
-write. -/
-def usekeyVersion : Nat := 27
+release integration's 25 added to 24. 31 (LINUX-4034) is over `.usage` version 31 and adds `closureParts` and
+`ownParts` to the importer view. No other toolchain writes 31. -/
+def usekeyVersion : Nat := 31
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
