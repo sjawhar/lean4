@@ -5,8 +5,9 @@
 # slice (jobs 156666124926 and 156666186164), less the slice's fixed costs and starts, to those pool seconds; F14's
 # cells times 1.25, their cost with T.A in the mock shared cache alone (runs
 # lbp-l22-laketests-full-20261221t112836z-d90067 against lbp-l22-laketests-full-20261221t103309z-8fa0a0); plus 4.4 s
-# for the group's start and 0.7 s for its `rc` reference, CI's own (#41 slices s6 and s11). A group of `rel` cells
-# alone weighs 1, so that the groups spread over the slices where a reference Lake runs them.
+# for the group's start and 0.7 s for its `rc` reference, CI's own (#41 slices s6 and s11); F14's `absent` groups
+# weigh the mean of the trace states' groups that they replace. A group of `rel` cells alone weighs 1, so that the
+# groups spread over the slices where a reference Lake runs them.
 mchain.F0.c0 13 21
 mchain.F0.c1 13 28
 mchain.F1.c0 11 21
@@ -43,17 +44,9 @@ mchain.F13.c1.nrec.ac 13 23
 mchain.F13.c1.usepack 15 21
 mchain.F13.c1.usepack.ac 12 20
 mchain.F13.c0.native 11 21
-mchain.F14.c0.missing 1 14
-mchain.F14.c1.missing 1 15
-mchain.F14.c1.missing.ac 1 16
-mchain.F14.c0.stale 1 13
-mchain.F14.c1.stale 1 16
-mchain.F14.c1.stale.ac 1 14
-mchain.F14.c0.nrec 1 14
-mchain.F14.c1.nrec 1 14
-mchain.F14.c1.nrec.ac 1 17
-mchain.F14.c1.usepack 1 14
-mchain.F14.c1.usepack.ac 1 14
+mchain.F14.c0.absent 1 13
+mchain.F14.c1.absent 1 15
+mchain.F14.c1.absent.ac 1 15
 mchain.F14.c0.native 1 16
 chain.F15.c1.lost.lac-u.pac-u 40 68
 chain.F15.c1.present.lac-u.pac-u 23 53
@@ -183,17 +176,9 @@ chain.F13.c1.nrec.ac 18 36
 chain.F13.c1.usepack 27 36
 chain.F13.c1.usepack.ac 22 35
 chain.F13.c0.native 14 43
-chain.F14.c0.missing 1 23
-chain.F14.c1.missing 1 25
-chain.F14.c1.missing.ac 1 29
-chain.F14.c0.stale 1 25
-chain.F14.c1.stale 1 24
-chain.F14.c1.stale.ac 1 27
-chain.F14.c0.nrec 1 28
-chain.F14.c1.nrec 1 25
-chain.F14.c1.nrec.ac 1 29
-chain.F14.c1.usepack 1 25
-chain.F14.c1.usepack.ac 1 23
+chain.F14.c0.absent 1 25
+chain.F14.c1.absent 1 25
+chain.F14.c1.absent.ac 1 27
 chain.F14.c0.native 1 31
 chain.F16.c0.rel.lost.lac-u.pac-u 1 1
 chain.F16.c0.rel.present.lac-u.pac-u 1 1

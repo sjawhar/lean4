@@ -67,17 +67,14 @@ PY
 markers() { find "$1/.lake" -name '*.remote-rejected-*' | sort; }
 lib_state() { (cd "$1/.lake/build/lib" 2> /dev/null && find . -type f ! -name '*.lock' -exec sha256sum {} + | sort -k2); }
 
-# after_builds NAME TREE: three builds of T.C, each with its runs, Built/Replayed/Fetched lines, normalized output and
-# exit code (in .status); a failed build fails the caller
+# after_builds NAME TREE: three builds of T.C, each with its runs, Built/Replayed/Fetched lines and normalized output; a
+# failed build fails the caller
 after_builds() {
-  local name=$1 tree=$2 i st
+  local name=$1 tree=$2 i
   for i in 1 2 3; do
-    st=0
     remote_build "$name-b$i" "$tree" T.C
-    echo "$st" > "$W/$name-b$i.status"
     module_runs "$name-b$i" > "$W/$name-b$i.runs"
     grep -oE '(Built|Replayed|Fetched|Building) T\.[ABC]' "$W/$name-b$i.out" > "$W/$name-b$i.lines" || true
-    echo "exit $st" >> "$W/$name-b$i.lines"
     norm "$W/$name-b$i.out" "$name" "$tree" > "$W/$name-b$i.norm"
   done
 }

@@ -1823,8 +1823,7 @@ end
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
 `replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
 blobs of `files`, which a request for several targets got (`materializeTogether`): the first try takes it as the answer
-of its own request. Without `rerunLost`, a lost blob ends the fetch at once and runs no producer; an outage takes the
-fallback either way. Returns `false` when the `local` fallback must supply the files, or a blob is lost without
+of its own request. Returns `false` when the `local` fallback must supply the files, or a blob is lost without
 `rerunLost`. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none)
@@ -1878,8 +1877,7 @@ against the output's digest (`serviceOutputBytes?`), and the bytes of those whos
 discard a file that does not have its output's bytes, or that it cannot read (`discardServiceOutputs`), fetches it again
 by its digest and checks it again. If the fetch fails or throws, or the check rejects it again, the job fails with an
 integrity error, after Lake tries to discard each such file still there. In a promotion (`inPromotion`) the fetch is one
-request, which runs no producer of a lost blob again (`materializeHeldFiles?`): a promotion holds its input's lock, under
-which it may wait for no other lock.
+request: a promotion holds its input's lock, under which it may wait for no other lock.
 -/
 public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)

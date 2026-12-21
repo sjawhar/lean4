@@ -94,24 +94,28 @@ source ./lib.sh
 #      (b) compares with no change: the setting off restores from the cache, a
 #      reader must not. Plain shake's checkNoBuild runs outside reader mode: its cells expect the setting off's result,
 #      judged by (b) against the setting off's changes.
-#   F14 F13's starts with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A alone (../remoteCache/lib.sh;
+#   F14 own blob lost with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A alone (../remoteCache/lib.sh;
 #      after the plain route's pushes of the chain, every mapping and alias of another target is removed, so that no
-#      runner's inputs of T.B can restore T.B's lost blob from it): the start puts the mapping that the push of the same
-#      source made under the cell's input hash, which a restore of the cell's T.A looks up, and, but in `native`, then
-#      removes T.A from the build directory and from the Lake cache (its mappings, entries and usage-index files), so
-#      that only a restore from the mock could supply it.
+#      runner's inputs of T.B can restore T.B's lost blob from it), with LAKE_ARTIFACT_CACHE=true as F13. The start
+#      puts the mapping that the push of the same source made under the cell's input hash, which a restore of the
+#      cell's T.A looks up. `absent` (c0, c1, and c1 with `.ac`) then removes T.A from the build directory and from the
+#      Lake cache (its trace, outputs, mappings, entries and usage-index files), so that only a restore from the mock
+#      could supply it; that leaves nothing of F13's trace states, which would all start alike. `native` (c0) is F13's
+#      `native`, whose precompiled outputs the mock supplies: their keys in the Lake cache do not mix in the setting.
 #      The cell asserts before the command that the mock holds T.A's mapping of its current source's input hash and
-#      each artifact that it names, and that nothing else holds T.A (`native`: F13's Lake cache check; the mock supplies
-#      its precompiled outputs, whose keys in the Lake cache do not mix in the setting); that the first build of its
-#      reference (d) restores T.A from the mock (a `bucket` result); and that a command of the cell or that reference
-#      reads T.A's mapping there, or in `native` that of a precompiled output of T.A (a `GET` of it answered 200 in the
-#      mock's log, whose requests F14's phase takes one command at a time). F5's message, and (b) as F13's: a reader
-#      restores nothing. Plain shake's checkNoBuild and `setup-file-nobuild` restore T.A from the mock with both
-#      settings, so their (d) compares with the setting off's builds after its own command. F14's cells take a mock
-#      shared cache of their own, apart from the `rc` cells', whose restores of a T.A of the same inputs would find it.
+#      each artifact that it names, and that nothing else holds T.A (`native`: F13's Lake cache check); that the first
+#      build of its reference (d) restores T.A from the mock (a `bucket` result); and that a command of the cell or
+#      that reference reads from the mock T.A's mapping under the cell's input hash, or in `native` the mapping of
+#      T.A's `c.o.export` and `dynlib` (a `GET` of it answered 200 in the mock's log, whose requests F14's phase takes
+#      one command at a time; `matrix.py mapping-read-selftest`, run first, checks that a read of another input hash,
+#      target or facet, or one not answered 200, does not count). F5's message, and (b) as F13's: a reader restores
+#      nothing. Plain shake's checkNoBuild and `setup-file-nobuild` restore T.A from the mock with both settings, so
+#      their (d) compares with the setting off's builds after its own command. F14's cells take a mock shared cache of
+#      their own, apart from the `rc` cells', whose restores of a T.A of the same inputs would find it.
 #      Only where the head has the shared cache's restore (../remoteExec/restore.sh) and the runner python 3.11 or
 #      later and curl with --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with
-#      that setting (variant `rc`). Elsewhere the matrix prints `NOT RUN:` and what is missing.
+#      that setting (variant `rc`), against a mock of its own that holds nothing: the setting changes no result, and no
+#      `rc` cell restores from the mock. Elsewhere the matrix prints `NOT RUN:` and what is missing.
 #   F15 (c1) the usage cutoff keeps T.B, as in kept_case (../remoteExecLazyLost): `def unused : Nat := 0` in T/A.lean
 #      from the first build, then 1, and the build executes T.A and keeps T.B (with LAKE_ARTIFACT_CACHE=true and
 #      LAKE_RESTORE_ARTIFACTS=true when the combination turns the artifact cache on, whose cells then run with
@@ -180,6 +184,7 @@ source ./lib.sh
 # fail. A cell id is `<command>:<fault>:c<cutoff>[:<variant>]`.
 
 mx baseline-selftest
+mx mapping-read-selftest
 
 readers=$(reader_commands)
 MATRIX_COMMANDS=($readers "${NOBUILD_COMMANDS[@]}" "${BUILD_COMMANDS[@]}")

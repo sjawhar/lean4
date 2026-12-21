@@ -5,10 +5,10 @@ source ../remoteExec/lazy.sh
 
 # `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash and none of the module's files that later steps read when an
 # output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
-# the service holds"), and, with the service down, neither the messages that a build prints nor its exit. Each row
-# makes one state, runs the same `lake` commands on a copy of it with the setting on and on another copy with the
-# setting off, and compares what they leave or print. A compile on this machine gives other bytes than the service's
-# through `skew_toolchain`.
+# the service holds"), and neither the messages that a build prints nor its exit, with the service down or when an
+# output file there cannot be read or its `.hash` is stale. Each row makes one state, runs the same `lake` commands on a
+# copy of it with the setting on and on another copy with the setting off, and compares what they leave or print. A
+# compile on this machine gives other bytes than the service's through `skew_toolchain`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
@@ -284,6 +284,63 @@ present_down() {
   test_exp "$failures" = 0
 }
 
+# unreadable FILE: FILE with mode 000, checked unreadable (for root the mode changes nothing, and the row would have no
+# fault)
+unreadable() {
+  chmod 000 "$1"
+  if cat "$1" > /dev/null 2>&1; then
+    echo "FIXTURE FAILURE: $1 is readable with mode 000"
+    return 1
+  fi
+}
+
+# after_marker FILE TEXT: FILE has T.B's message, and after it a line that holds TEXT
+after_marker() {
+  sed -n '/B-eval-marker/,$p' "$1" | grep -F -- "$2"
+}
+
+# Rows unhashable-record, stale-ltar-hash and unreadable-ltar: the held chain, then `lake build +T.B:ltar`, which fetches
+# T.B's outputs and writes its archive and the archive's `.hash`; from copies of that state, each with the damage of row
+# NAME, `lake build T.B` with the service up, with the setting on and with it off. The exit is EXPECTED under both
+# settings, the messages printed are the same, and a line that holds FAULT prints after T.B's saved log: a lazy replay
+# decides its fetch before the log without the outputs it cannot read, and hashes and checks its artifacts after it.
+#   unhashable-record: T.B's `.ilean`, an output that its record holds, with mode 000 and no `.hash`
+#   stale-ltar-hash: T.B's `.ltar.hash` with another hash
+#   unreadable-ltar: T.B's `.ltar` with mode 000
+present_damaged() {
+  local name=$1 expected=$2 fault=$3 tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
+  held_seed "$name" "$OUT/B.ilean"
+  remote_build "$name-ltar" "$tree" +T.B:ltar
+  test_exp -f "$tree/$OUT/B.ilean"
+  test_exp -f "$tree/$ir/B.ltar"
+  test_exp -f "$tree/$ir/B.ltar.hash"
+  mkdir -p "$LAKE_CACHE_DIR"
+  for setting in on off; do
+    if [ "$setting" = on ]; then lazy=1; else lazy=0; fi
+    copy=$W/$name-$setting
+    cp -a "$tree" "$copy"
+    cp -a "$LAKE_CACHE_DIR" "$copy-cache"
+    cp -a "$FAKE_CAS" "$copy-cas"
+    # Damaged after the copy: `cp -a` cannot read a file with mode 000.
+    case $name in
+      unhashable-record)
+        rm -f "$copy/$OUT/B.ilean.hash"
+        unreadable "$copy/$OUT/B.ilean"
+        ;;
+      stale-ltar-hash) printf '0123456789abcdef' > "$copy/$ir/B.ltar.hash" ;;
+      unreadable-ltar) unreadable "$copy/$ir/B.ltar" ;;
+    esac
+    status=0
+    LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$copy-cache" FAKE_CAS="$copy-cas" \
+      service_at "$name-$setting" "$copy" build T.B || status=$?
+    messages "$name-$setting" "$copy" "$status" > "$copy.messages"
+  done
+  test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
+  test_exp "$(sed -n 1p "$W/$name-on.messages")" = "exit $expected" || failures=$((failures + 1))
+  test_cmd after_marker "$W/$name-on.messages" "$fault" || failures=$((failures + 1))
+  test_exp "$failures" = 0
+}
+
 # row NAME COMMAND...: COMMAND in a background subshell, which keeps `set -e`, so that every row runs and reports
 failed=()
 row() {
@@ -298,6 +355,9 @@ row olean-other present_olean olean-other other
 row olean-other-cache present_olean_cache olean-other-cache
 row down-local present_down down-local local 1
 row down-fail present_down down-fail fail 0
+row unhashable-record present_damaged unhashable-record 1 'permission denied (error code: 13)'
+row stale-ltar-hash present_damaged stale-ltar-hash 0 'T/B.ltar: does not match the hash recorded when it was packed'
+row unreadable-ltar present_damaged unreadable-ltar 1 'permission denied (error code: 13)'
 row outage outage
 row held-ilean held_steps held-ilean 'build +T.B:ilean'
 row held-ltar held_steps held-ltar 'build +T.B:ltar'
