@@ -102,11 +102,36 @@ else results+=("handed: KEPT"); fi
 if was_sent T.S; then results+=("scratch: RESENT"); else results+=("scratch: KEPT"); fi
 for m in D Mt L F R S; do echo "verdict T.$m: $(cat "$tree/$OUT/$m.reads.json" 2>/dev/null)"; done
 
+# The test hook that holds a compile (`LAKE_TEST_HOLD_AFTER`) changes a service request only when it is set: the same
+# module, in two trees, without it and with a hold that matches no path. Without it the action's `env` holds only
+# `LEAN_PATH`, as the request built before the hook did; with it, the action without `LEAN_TEST_HOLD_AFTER` is
+# byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this machine).
+for h in 0 1; do
+  make_pkg "$W/hold$h" svc
+  printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
+done
+remote_build hold0 "$W/hold0" T.H
+LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
+if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
+import json, sys
+def action(path):
+    lines = [json.loads(l) for l in open(path) if l.strip()]
+    assert len(lines) == 1, f"{path}: {len(lines)} actions"
+    return lines[0]
+a0, a1 = action(sys.argv[1]), action(sys.argv[2])
+assert sorted(a0["env"]) == ["LEAN_PATH"], f"env without the hook: {sorted(a0['env'])}"
+assert a1["env"].pop("LEAN_TEST_HOLD_AFTER", None) is not None, "the hook did not reach the request"
+assert json.dumps(a0, sort_keys=True) == json.dumps(a1, sort_keys=True), "the hook changed more than its variable"
+PY
+then results+=("hook-request: SAME")
+else results+=("hook-request: DIFFERS"); fi
+
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 ok=1
 for r in "${results[@]}"; do
   case "$r" in
     "undeclared: NO GAP"|"metadata: NO KEY"|"listing: NO KEY"|"lookup: NO KEY"|"handed: KEPT"|"scratch: KEPT") ;;
+    "hook-request: SAME") ;;
     *) ok=0 ;;
   esac
 done
