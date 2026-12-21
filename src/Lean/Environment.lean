@@ -29,7 +29,6 @@ import Init.Data.Range.Polymorphic.Iterators
 import Init.While
 -- public: `getModuleIdxFor?` may be inlined at its callers
 public import Lean.Util.UsedByChecks
-import all Lean.Util.UsedByChecks  -- for the private hook of the reads an import itself makes
 import all Lean.ConstTrie  -- for the module indices of the imported-constants views
 
 public section
@@ -2436,19 +2435,6 @@ its own tables unvouched (`ModuleUsage.readDigests`), as no module row describes
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
   let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
-  ext.getModuleEntriesRaw env m level
-
-/--
-`getModuleEntries` for a read that the import of module `m` itself makes, apart from the compile's own code: the
-header's deprecation check and the C and LLVM emitters' per-import initializer names. It records the read through
-`noteUsageImportBookkeeping`, not `noteUsageModule`; the usage writer still counts it among the module's reads, so no
-cutoff decision changes, and lists it apart as `importBookkeeping` when nothing else read the same pair. Private, as
-its callers are: the Lake test `importBookkeepingCensus` lists every caller.
--/
-@[noinline]
-private def getModuleEntriesForImport {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
-    (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
-  let env := if usageReadsEnabled () then noteUsageImportBookkeeping ext.name env.header.moduleNames[m]! env else env
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of

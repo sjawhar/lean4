@@ -7,7 +7,6 @@ module
 
 prelude
 public import Lean.Compiler.ModPkgExt
-import all Lean.Compiler.ModPkgExt  -- for the private reader of the reads an import itself makes
 
 public section
 
@@ -31,13 +30,6 @@ namespace Environment
 
 def getDeprecatedModuleByIdx? (env : Environment) (idx : ModuleIdx) : Option DeprecatedModuleEntry :=
   deprecatedModuleExt.getStateByIdx? env idx |>.join
-
-/-- `getDeprecatedModuleByIdx?` for the header's deprecation check, a read that the import itself makes
-(`ModuleEnvExtension.getStateByIdxForImport?`). Private: the header check `import all`s this file
-(the Lake test `importBookkeepingCensus`). -/
-private def getDeprecatedModuleByIdxForImport? (env : Environment) (idx : ModuleIdx) :
-    Option DeprecatedModuleEntry :=
-  (ModuleEnvExtension.getStateByIdxForImport? deprecatedModuleExt env idx).join
 
 def setDeprecatedModule (entry : Option DeprecatedModuleEntry) (env : Environment) : Environment :=
   deprecatedModuleExt.setState env entry

@@ -70,7 +70,7 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   (`Lean.ModuleUsage.specProviders`). -/
   specLookups : Array (ModuleUsage.Digest × ModuleUsage.Digest)
   /-- The per-module reads, as (extension, module) pairs sorted by `Name.quickLt`, that only an import itself made (the
-  header's deprecation check, the emitters' per-import initializer calls; `Lean.noteUsageImportBookkeeping`). Each is
+  header's deprecation check, the emitters' per-import initializer calls; `Lean.Compiler.ImportBookkeeping`). Each is
   also a `readModules` row, so the cutoff reads them as any other; `lake usage-imports` does not count them as reads of
   the compile's own code. -/
   importBookkeeping : Array (Name × Name)

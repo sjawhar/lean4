@@ -174,18 +174,6 @@ def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
 def noteUsageModule {α : Type u} (ext mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageModuleNative ext mod x
 
-@[never_extract, extern "lean_usage_note_module_bookkeeping"]
-private def noteUsageImportBookkeepingNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
-
-/-- Records a per-module extension read that an import itself makes, apart from the compile's own reads: the header's
-deprecation check and the C and LLVM emitters' per-import initializer names. The usage writer counts it as a read of
-the module as any other, and lists it apart as `importBookkeeping` when nothing else read the same pair. Private: only
-the import-only readers of `Lean.Environment`, `Lean.Compiler.ModPkgExt` and `Lean.DeprecatedModule` reach it, through
-`import all` (the Lake test `importBookkeepingCensus` lists their callers). -/
-@[inline, never_extract]
-private def noteUsageImportBookkeeping {α : Type u} (ext mod : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteUsageImportBookkeepingNative ext mod x
-
 @[never_extract, extern "lean_usage_note_headers"]
 def noteUsageHeadersNative {α : Type u} (modules : @& Array Name) (x : α) : α := x
 

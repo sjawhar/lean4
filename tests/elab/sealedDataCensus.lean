@@ -190,18 +190,8 @@ def allowed : List (Name × String) := [
     Environment.lean:2429-2432"),
   (`Lean.PersistentEnvExtension.findModuleEntries, "records noteUsageDecl or noteUsageModule while usage reads are \
     on, Environment.lean:2445-2457"),
-  (`Lean.Elab.checkDeprecatedImports, "reads each import's deprecation entry through \
-    getDeprecatedModuleByIdxForImport?, which records noteUsageImportBookkeeping while usage reads are on (the writer \
-    counts it among the module's reads), DeprecatedModule.lean:35-40, Environment.lean:2441-2452"),
-  (`Lean.Compiler.LCNF.emitInitFn, "reads each import's package through getModulePackageByIdxForImport?, which records \
-    noteUsageImportBookkeeping while usage reads are on, ModPkgExt.lean:59-62, Environment.lean:2441-2452"),
-  (`Lean.Compiler.LCNF.emitLegacyInitFn, "reads each import's package through getModulePackageByIdxForImport?, which \
-    records noteUsageImportBookkeeping while usage reads are on, ModPkgExt.lean:59-62, Environment.lean:2441-2452"),
-  (`Lean.IR.EmitLLVM.emitInitFn, "reads each import's package through getModulePackageByIdxForImport?, which records \
-    noteUsageImportBookkeeping while usage reads are on, ModPkgExt.lean:59-62, Environment.lean:2441-2452"),
-  (`Lean.Compiler.LCNF.emitCForDecls, "emits a module's C code, whose initializer (main, emitInitFn) reads each \
-    import's package through getModulePackageByIdxForImport?, which records noteUsageImportBookkeeping while usage \
-    reads are on, EmitC.lean:1177, ModPkgExt.lean:59-62"),
+  (`Lean.PersistentEnvExtension.getModuleEntriesForImport, "records lean_usage_note_module_bookkeeping, which the \
+    usage writer counts among the module's reads, while usage reads are on, Compiler/ImportBookkeeping.lean:32-39"),
   (`Lean.Environment.getImportedKernelDuplicates, "records noteAllResolved, Environment.lean:2210-2211"),
   (`Lean.Environment.isNamespace, "records noteNamespaceRead, Namespace.lean:74-75"),
   (`Lean.Environment.registerNamespace, "records noteNamespaceRead before it reads, Namespace.lean:66-67"),

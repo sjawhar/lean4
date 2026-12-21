@@ -1,9 +1,13 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 13, 2026-12-21.
+Revision 14, 2026-12-21.
 
 Changes:
 
+- Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
+  modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
+  the core modules keep their imports and their compiled code; on F0, the toolchain of Revision 13 compiled 7 of 29,900
+  outputs differently from Revision 10's, whose Lean core is the base's (Job `usage-imports-f0outputs-xg6r6`).
 - Revision 13: a reorder the order check refuses freezes only the analyzed modules whose edit moves the providers that
   changed places, not every edited module of the reader's closure; the scoped and whole-state reads of
   `namespacesExt` are exempt, as its imported state does not depend on the order of its providers. On F0, Revision 12's
@@ -185,12 +189,13 @@ the records of its compile, and the read set itself. `analyze` takes the binding
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
   and every module of the `.resolved` groups (names whose defining module the compile looked up). A `readModules` row
   whose pair the `.usage` lists in `importBookkeeping` is left out: only the import itself read it (the header's
-  deprecation check, `checkDeprecatedImports`, src/Lean/Elab/Import.lean:92; the C and LLVM emitters' per-import
-  initializer calls, src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059, src/Lean/Compiler/IR/EmitLLVM.lean:1375). The
+  deprecation check, `checkDeprecatedImports`, src/Lean/Elab/Import.lean:94; the C and LLVM emitters' per-import
+  initializer calls, src/Lean/Compiler/LCNF/EmitC.lean:1016, :1061, src/Lean/Compiler/IR/EmitLLVM.lean:1377). The
   recorder lists a pair there only when nothing else read it (src/Lean/Util/ModuleUsage.lean, `writeUsage`), so a read
-  by the compile's own code of the same entry stays a read. The hook and its readers are private to those callers
-  (src/Lean/Util/UsedByChecks.lean, `noteUsageImportBookkeeping`; the Lake test `importBookkeepingCensus` lists
-  every caller), so ordinary code cannot have a read listed there.
+  by the compile's own code of the same entry stays a read. Only those callers can record a read there: the native hook
+  is private to `Lean.Compiler.ImportBookkeeping`, and its readers take a token whose constructor and one value are
+  private to `Lean.ImportBookkeepingToken`, which only those callers `import all` (the Lake test
+  `importBookkeepingCensus` lists them).
 - `headers`: the imported modules whose header (their imports, `EnvironmentHeader.moduleData`) the compile read
   (`readHeaders`).
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).

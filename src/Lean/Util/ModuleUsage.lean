@@ -1225,7 +1225,7 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
 the compile named, and whether its record holds every read. 22 adds `importBookkeeping`: the per-module reads that only
-an import itself made (`noteUsageImportBookkeeping`). -/
+an import itself made (`Lean.Compiler.ImportBookkeeping`). -/
 def usageVersion : Nat := 22
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
@@ -1236,7 +1236,7 @@ private structure ReadSnapshot where
   foundAll : Bool
   decls : Array (Name × Name)
   modules : Array (Name × Name)
-  /-- The per-module reads that an import itself made (`noteUsageImportBookkeeping`). -/
+  /-- The per-module reads that an import itself made (`Lean.Compiler.ImportBookkeeping`). -/
   bookkeeping : Array (Name × Name)
   states : Array Name
   scopes : Array (Name × Name)
