@@ -76,13 +76,18 @@
 #   entryarrayown    COMPILE  control: machcsl-riscv's form of the same extension, its own push and concatenation passed
 #                             to `registerSimplePersistentEnvExtension`: the strict policy, so N compiles again
 #   entryarrayused   NO GAP   control: entryarray's registration; N prints the size of the state
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy entryarray entryarrayown entryarrayused}"
+#   entryarrayprecomp KEPT    entryarray with K in its own library with `precompileModules = true`, whose native code
+#                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
+#                             caller's
+#   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy entryarray entryarrayown entryarrayused entryarrayprecomp
+  entryarrayprecompown}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused|postsnapkey|entryarray) echo KEPT ;;
-    keyall|entryarrayown) echo COMPILE ;;
+    mapdecl*|simpunused|postsnapkey|entryarray|entryarrayprecomp) echo KEPT ;;
+    keyall|entryarrayown|entryarrayprecompown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -533,14 +538,22 @@ EOF
 
 # --- the push-and-concatenate helper (LINUX-2693, the extension rule's option C)
 mk_entryarray() {
-  local reg='registerEntryArrayExtension `T.kExt'
-  if [ "$2" = entryarrayown ]; then
+  local reg='registerEntryArrayExtension `T.kExt' k=T
+  if [ "$2" = entryarrayown ] || [ "$2" = entryarrayprecompown ]; then
     reg='registerSimplePersistentEnvExtension
     { name := `T.kExt
       addEntryFn := fun a e => a.push e
       addImportedFn := fun as => as.foldl (· ++ ·) #[] }'
   fi
-  cat > "$1/T/K.lean" <<EOF
+  case "$2" in
+    entryarrayprecomp*)
+      # K in library TK, precompiled
+      k=TK
+      mkdir -p "$1/TK"
+      printf '\n[[lean_lib]]\nname = "TK"\nprecompileModules = true\n' >> "$1/lakefile.toml"
+      printf 'import TK.K\n' > "$1/TK.lean" ;;
+  esac
+  cat > "$1/$k/K.lean" <<EOF
 import Lean
 open Lean Elab Command
 
@@ -554,10 +567,18 @@ end T
 elab "k_add " n:ident : command =>
   modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 EOF
-  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  printf 'import %s.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' "$k" > "$1/T/M.lean"
   local read='IO.println "value=none;"'
   [ "$2" = entryarrayused ] && read='IO.println s!"value={(T.kExt.getState (← getEnv)).size};"'
-  printf 'import T.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$read" > "$1/T/N.lean"
+  printf 'import %s.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$k" "$read" > "$1/T/N.lean"
+}
+
+# A precompiled case's fresh build must have built K's native library
+precondition() {
+  case "$1" in
+    entryarrayprecomp*) find "${2%.out}/.lake/build" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | grep -q . ;;
+    *) return 0 ;;
+  esac
 }
 
 mk() {
