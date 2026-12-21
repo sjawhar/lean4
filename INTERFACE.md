@@ -292,8 +292,9 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
 5. The order check. For every module `N` of the manifest whose closure the plan changes, and every instance, scoped-
    entry and whole-state read of `N` (`classes`, `scopes`, `states`), the order in which Lean discovers the providers
-   of that key is computed before and after the plan with Lean's own import code (`importModulesCore` over the
-   described headers, `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in
+   of that key is computed before and after the plan with Lean's import discovery over the described headers
+   (`Lean.importModulesDescribed`, `importModulesCore`'s discovery with a header reader in place of the files, and
+   `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in
    name order. Where an order differs, every analyzed module in `N`'s closure, and `N`, whose imports the plan changes
    becomes `unchanged`, and the plan is made again from step 1.
 

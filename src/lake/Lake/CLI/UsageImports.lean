@@ -816,20 +816,19 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     m.insert k s!"its header is read by {", ".intercalate ((rs.qsort nameLt).toList.map toString)}"
   let toImport (imp : Imp) : Lean.Import :=
     { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
-  -- Each module's header, as `importModulesCore` reads it (one part per level, so a module-system file's private part
+  -- Each module's header, as `importModulesDescribed` reads it (one part per level, so a module-system file's private part
   -- is there too), given its imports
   let stubOf (k : Nat) (imps : Array Imp) : Array Lean.ModuleData :=
     let md : Lean.ModuleData := { (default : Lean.ModuleData) with
       isModule := nodes[k]!.isModule, imports := imps.map toImport }
     #[md, md, md]
   let origStubs := (Array.range n).map fun k => stubOf k nodes[k]!.imports
-  -- The order in which Lean discovers the modules that `roots` reach, given each module's header: Lean's own import
-  -- code (`importModulesCore`) at a legacy root's level
+  -- The order in which Lean discovers the modules that `roots` reach, given each module's header: Lean's import
+  -- discovery (`importModulesDescribed`, `importModulesCore`'s over a described header graph) at a legacy root's level
   let discovery (stubs : Array (Array Lean.ModuleData)) (roots : Array Imp) : IO (Array Name) := do
     let reader (i : Lean.Import) : IO (Array Lean.ModuleData) :=
       return (index[i.module]?.map (stubs[·]!)).getD #[]
-    let ((), s) ← (Lean.importModulesCore (roots.map toImport) (globalLevel := .private)
-      (readParts? := some reader)).run
+    let ((), s) ← (Lean.importModulesDescribed (roots.map toImport) reader).run
     return s.discoveryOrder
   let mut props : Array (Option Bits) := Array.replicate n none
   let mut origins : Array (Std.HashMap Nat Nat) := Array.replicate n {}
