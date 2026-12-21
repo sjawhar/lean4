@@ -424,27 +424,36 @@ qa_chain() {
   slow W 25000
   printf 'import Rx.QA\nimport Rx.W\n\ndef qb := qa + w\n' > Rx/QB.lean
 }
-# o_restore NAME: the mappings of the row's `lake build Rx.QB -o $D/outputs.jsonl` do not serve a fresh tree outside
-# service mode: a fresh copy of the row's sources in $PW/NAME, and a new Lake cache that holds only the archives of the
-# row's cache, into which `lake cache add` installs the mappings. The service compiled the modules, so their mappings
-# are under the key of a service compile, which a tree outside service mode never computes: it never receives the
-# outputs of a compile whose reads were not recorded (digests D20). The fresh tree compiles Rx.QB and its imports, with
-# the bytes that the row's tree holds
+# o_restore NAME: the row's `lake build Rx.QB -o $D/outputs.jsonl` mappings, in two fresh trees: a fresh copy of the
+# row's sources each, and a new Lake cache that holds only the archives of the row's cache, into which `lake cache add`
+# installs the mappings. The service compiled the modules, so their mappings are under the key of a service compile.
+# NAME-svc, in service mode, finds each one (`Module.fetchRemote`), but an archive keeps no service record, so each
+# module goes to the service, whose action cache answers from the row's runs, and nothing compiles (as lines L5e). NAME,
+# outside service mode, never computes that key: it never receives the outputs of a compile whose reads were not
+# recorded (digests D20), and compiles Rx.QB and its imports. Both end with the bytes that the row's tree holds
 o_restore() {
-  local tree=$PWD fresh="$PW/$1" m
-  rm -rf "$fresh" "$fresh.cache"; mkdir -p "$fresh" "$fresh.cache"
-  cp -r "$tree/lakefile.toml" "$tree/Rx.lean" "$tree/Rx" "$fresh/"; chmod -R u+w "$fresh"
-  cp -r "$LAKE_CACHE_DIR/artifacts" "$fresh.cache/"
-  find "$fresh.cache/artifacts" -type f ! -name '*.ltar' -delete
-  test_exp "$(find "$fresh.cache/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
-  (
-    cd "$fresh"; unset LAKE_REMOTE_EXEC
-    export LAKE_CACHE_DIR="$fresh.cache" LAKE_RESTORE_ARTIFACTS=true
-    test_run cache add "$D/outputs.jsonl"
-    lake_out build Rx.QB
-    for m in QA0 QA W QB; do match_text "Built Rx.$m" produced.out; done
-  )
-  for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
+  local tree=$PWD m t
+  for t in "$1-svc" "$1"; do
+    local fresh="$PW/$t"
+    rm -rf "$fresh" "$fresh.cache"; mkdir -p "$fresh" "$fresh.cache"
+    cp -r "$tree/lakefile.toml" "$tree/Rx.lean" "$tree/Rx" "$fresh/"; chmod -R u+w "$fresh"
+    cp -r "$LAKE_CACHE_DIR/artifacts" "$fresh.cache/"
+    find "$fresh.cache/artifacts" -type f ! -name '*.ltar' -delete
+    test_exp "$(find "$fresh.cache/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
+    (
+      cd "$fresh"
+      export LAKE_CACHE_DIR="$fresh.cache" LAKE_RESTORE_ARTIFACTS=true
+      if [ "$t" = "$1" ]; then unset LAKE_REMOTE_EXEC; fi
+      test_run cache add "$D/outputs.jsonl"
+      lake_out build Rx.QB
+      if [ "$t" = "$1" ]; then
+        for m in QA0 QA W QB; do match_text "Built Rx.$m" produced.out; done
+      else
+        match_text "lake: remote: ok; 4 cached (0 from manifest), 0 executed, 0 local;" produced.out
+      fi
+    )
+    for m in QA0 QA W QB; do test_cmd cmp "$tree/.lake/build/lib/lean/Rx/$m.olean" "$fresh/.lake/build/lib/lean/Rx/$m.olean"; done
+  done
 }
 
 # P3c: the case of P3 with no promotion, so that P3 tests the mappings and not their restore: the service answers
