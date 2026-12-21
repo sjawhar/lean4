@@ -147,14 +147,24 @@ tk_scope_marker_s1() {
   tk_z $'namespace _treeKeyed\ndef nDummy : Nat := 0\n@[scoped simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl\nend _treeKeyed'
 }
 tk_scope_marker_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
-# A lemma B's query `myK (myG 1) 5` cannot return, `myK _ 9`, gives the retrieval a star branch to walk, which changes
-# its work and so its heartbeats: B compiles again (`tk_simp_shape`, finding 5).
+# The shape of the walk at the scope of spec v4: a visited node's followed children, the query's computed key, the `*`
+# child and every child at or past the query's stop point. A lemma B's query `myK (myG 1) 5` cannot return,
+# `myK _ 9`, puts a `*` child under `myK`'s node, which the walk follows: B compiles again (`tk_simp_shape`, finding 5).
 tk_simp_shape_s0() {
   tk_files simp 'myK (myG 1) 5 = 1'
   printf '@[simp] theorem myK_c : myK (myG 1) 7 = myG 1 := rfl\n' >> T/A.lean
 }
 tk_simp_shape_s1() { tk_z '@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl'; }
 tk_simp_shape_c_check() { rd_built && rd_message 2; }
+# A lemma under the key the query took at a node: B's query `myQ (myG 3)` stops at `myQ`'s node, whose only child is
+# `A`'s literal `0`; `myQ (myG 7)` gives it a `myG` child, which the walk follows to `7` and stops: B compiles again
+# with the same result (`tk_simp_taken`).
+tk_simp_taken_s0() {
+  tk_files simp 'myQ (myG 3) = myG 3'
+  printf '@[simp] theorem myQ_zero : myQ 0 = 0 := rfl\n' >> T/A.lean
+}
+tk_simp_taken_s1() { tk_z '@[simp] theorem myQ_g7 : myQ (myG 7) = 7 := rfl'; }
+tk_simp_taken_c_check() { rd_built && rd_message 2; }
 
 # Ledger entry 11 (a known gap, shared with the port): B's `simp [myH_eq2]` inserts under the root `myH`, which no query
 # of B's reaches. Z adding `@[simp] myH_eq` there keeps B (`tk_simp_insert_other`), although the insertion then
@@ -168,12 +178,13 @@ tk_simp_insert_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (m
 tk_simp_insert_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
 
 # The same lemma under a constant B queries at the root but not at the first argument: `myF 0` against `myF (myG 3)`.
-# The strict query sees `myG` there, not the literal, so it cannot return the lemma; but the lemma gives `myF`'s node a
-# second child, which changes the walk, so B compiles again with the same result (`tk_simp_lit`). With
-# `index := false` simp reads the root's whole bucket, so B compiles again (`tk_simp_noindex`).
+# The strict query sees `myG` there, not the literal, so it cannot return the lemma, and the walk does not take the
+# literal child the lemma adds to `myF`'s node: B is kept, with the outputs of a fresh compile (`tk_simp_lit`; the
+# base, which reads the simp set whole, compiles B). With `index := false` simp reads the root's whole bucket, so B
+# compiles again (`tk_simp_noindex`).
 tk_simp_lit_s0() { tk_files simp 'myF (myG 3) = 3'; }
 tk_simp_lit_s1() { tk_z '@[simp] theorem myF_zero : myF 0 = 0 := rfl'; }
-tk_simp_lit_c_check() { rd_built && rd_message 1; }
+tk_simp_lit_c_check() { tk_keep && rd_message 1; }
 tk_simp_noindex_s0() { tk_files 'simp (config := { index := false })' 'myF (myG 3) = 3'; }
 tk_simp_noindex_s1() { tk_simp_lit_s1; }
 tk_simp_noindex_c_check() { rd_built && rd_message 1; }

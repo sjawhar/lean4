@@ -18,7 +18,7 @@ simp usageCutoffTreeKeys tk_simp_other pair
 simp usageCutoffTreeKeys tk_struct_other pair
 simp usageCutoffTreeKeys tk_simp_insert_other pair
 simp usageCutoffTreeKeys tk_scope_inactive pair
-simp usageCutoffTreeKeys tk_simp_lit control
+simp usageCutoffTreeKeys tk_simp_lit pair
 simp usageCutoffTreeKeys tk_simp_noindex control
 simp usageCutoffTreeKeys tk_simp_prio control
 simp usageCutoffTreeKeys tk_simp_rev control
@@ -36,6 +36,7 @@ simp usageCutoffTreeKeys tk_simp_direct control
 simp usageCutoffTreeKeys tk_simp_local_erase control
 simp usageCutoffTreeKeys tk_scope_marker control
 simp usageCutoffTreeKeys tk_simp_shape control
+simp usageCutoffTreeKeys tk_simp_taken control
 simp usageCutoffTreeKeys tk_simp_insert_hit control
 simp usageCutoffTreeKeys tk_simp_listed whole
 grind usageCutoffTreeKeys tk_grind_hit control
