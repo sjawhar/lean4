@@ -2023,13 +2023,12 @@ Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the a
 goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
 -/
 def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
-  let cwd ← IO.currentDir
-  let names : Std.HashMap String FilePath :=
-    handed.names.foldl (init := {}) fun m (n, p) =>
-      match normalizePath (cwd / p) with
-      | some q => m.insert n (FilePath.mk q)
-      | none => m
-  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile names
+  let notRaw : Std.HashSet String := (handed.outputs ++ handed.sources ++ handed.imports).foldl (·.insert ·) {}
+  -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
+  -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
+  let inputs := handed.names.filterMap fun (n, _) => if notRaw.contains n then none else some n
+  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile inputs handed.imports handed.outputs handed.sysroot
+    handed.cutoff
   removeFileIfExists mod.serviceReadsFile
   return reads
 
@@ -2686,7 +2685,8 @@ def Module.buildLean
         (FilePath.mk l).parent.bind (·.parent) |>.map (·.toString)
       let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
       let inputs : ReadInputs := {
-        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := abs stage, stageId, cutoff := usage, ranFrom}
+        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := some (abs stage), stageId := some stageId,
+        cutoff := usage, ranFrom}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
@@ -3287,6 +3287,8 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let (resolvedBytes, _) ← ModuleUsage.readFileStamped mod.resolvedFile
   let key? : Option ByteArray ← id do
     unless traced do return none
+    -- A compile whose record is not known gets no usage key, as a local one (`Module.buildLean`)
+    unless presetup.reads.known do return none
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
@@ -3571,6 +3573,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
         digestInputs.map (fun (path, rel, _) => (rel, path)) ++ #[("setup.json", mod.setupFile)] ++
         (mod.remoteOutputFiles usage).toArray.map (fun (rel, _, path) => (rel, path))
       imports := importFiles.map (·.2)
+      sources := srcRels
+      outputs := outs
+      sysroot := head.sysroot
+      cutoff := usage
     }
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with

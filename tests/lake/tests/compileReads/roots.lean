@@ -17,7 +17,7 @@ def verdict (dir : FilePath) (sysroot obs : String) (ranFrom : Array String) : I
     ("sysroot", toJson sysroot), ("libDir", toJson s!"{sysroot}/lib/lean"),
     ("reads", toJson #[#[obs, "mmap", "h", "file", "", "", "", ""]])]
   let v ← ModuleReads.ofLeanRecord file
-    {stage := (dir / "stage").toString, stageId := ("", ""), cutoff := false, ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
   return v.reads
 
 #eval show IO Unit from do

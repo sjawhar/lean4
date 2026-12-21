@@ -49,9 +49,9 @@ compile observes only what its key determines: a compile that made an observatio
 names the first one: its path and operation); a record Lake lost or could not read; and the marker of a compile whose
 observations were not recorded (`notRecorded`: a compile on the build service, whose input root holds only the inputs
 Lake hands it), which keys it with a stable value instead, so that an exact replay stays up to date. Nothing keeps or
-restores a module whose record is not known across a changed input (`ModulePreSetup.readsKnown`). The record of a compile on the build service
-is read from the record the service returned (`ofServiceRecord`, with the names in the action's input root that it
-read and Lake did not hand it, `staged`).
+restores a module whose record is not known across a changed input (`ModulePreSetup.readsKnown`). The record of a
+compile on the build service is read from the record the service returned (`ofServiceRecord`) by the rule of a local
+compile (`classify`), with the action's input digests in place of each handed file's identity.
 -/
 public structure ModuleReads where
   known : Bool := true
@@ -59,8 +59,8 @@ public structure ModuleReads where
   notRecorded : Bool := false
   /-- With `known` false: the first observation the key does not determine, as its path and operation. -/
   first? : Option (String × String) := none
-  /-- With `known` false: the names in the action's input root that a compile on the build service read and Lake did
-  not hand it (`ModuleReads.ofServiceRecord`). -/
+  /-- With `known` false: names in the action's input root that a compile on the build service read and Lake did not
+  hand it, for the record's trace label (`trace?`). -/
   staged : Array String := #[]
   deriving Inhabited, BEq, Repr
 
@@ -177,25 +177,45 @@ def identityOf (path : String) : BaseIO (String × String) := do
   | .error _ => return ("", "")
 
 /--
-What Lake handed a compile, whose observations the key determines (`ModuleReads.ofLeanRecord`), all absolute and
-normalized: the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the `needs` files); the import
-artifacts Lake builds and hands it, each with the device and inode of the file Lake took its hash from (`none` if
-unknown); the toolchain's directories (as spelled and by their real paths), which the key covers by the toolchain's
-identity; the compile's stage directory, which Lake creates new for each compile, with its device and inode; and whether
-the usage cutoff is on, with which the key stands for each import's usage, not its bytes.
+What Lake handed a compile, whose observations the key determines (`ModuleReads.classify`), all absolute and normalized:
+the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the `needs` files; on the build service,
+every file of the action's input root that Lake handed it); the import artifacts Lake builds and hands it, each with the
+device and inode of the file Lake took its hash from (`none` if unknown); the toolchain's directories (as spelled and by
+their real paths), which the key covers by the toolchain's identity; the compile's stage directory, which Lake creates
+new for each compile, with its device and inode (none on the build service); and whether the usage cutoff is on, with
+which the key stands for each import's usage, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
   imports : Std.HashMap String (Option (String × String)) := {}
   roots : Array String := #[]
-  stage : String
-  stageId : String × String
+  stage : Option String := none
+  stageId : Option (String × String) := none
   cutoff : Bool
   /--
-  The real directories of the toolchain Lake runs (its `lean`'s sysroot and library directory): the record's own
-  `sysroot` and `libDir` count as the toolchain only if their real paths are among them.
+  The directories of the toolchain the compile runs: the record's own `sysroot` and `libDir` count as the toolchain only
+  if they are among them, by their real paths now (`identity`), or as spelled (on the build service, the sysroot that
+  the request names, whose identity the action's key holds).
   -/
   ranFrom : Array String := #[]
+  /--
+  Whether the key holds the handed files by their identity, as locally: an open of an import artifact must reach the
+  object Lake took its hash from, and a raw file the object at its name after the compile, whose bytes Lake compares
+  (`ReadVerdict.check`). On the build service (`false`), the action's input root holds the files by their digests,
+  which the action's key holds, so a handed name is the handed bytes.
+  -/
+  identity : Bool := true
+  /--
+  The compile's declared outputs: on the build service, the files of the action's input root that it writes (locally
+  they are in the stage directory, which is scratch). Their allocation is scratch.
+  -/
+  outputs : Std.HashSet String := {}
+  /--
+  On the build service, the directories of the declared outputs below the input root, the stage directory's
+  counterpart: what the compile allocates in one is scratch, and a failed lookup in one is scratch only for a declared
+  output's name (the input root holds other files there too, which a lookup must not observe unkeyed).
+  -/
+  outputDirs : Std.HashSet String := {}
 
 /--
 The verdict on a compile's record: its record (`ModuleReads`); the first keyed file it reached as another object than
@@ -228,11 +248,12 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
-The verdict on the record that `lean --reads` wrote at `file` (`Lean.ReadRecord`, version 5), given what Lake handed
-the compile (`ReadInputs`). Each observation is, in this order:
+The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5), given what Lake handed the compile
+(`ReadInputs`); one rule for a local compile and a compile on the build service. Each observation is, in this order:
 
 * scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
-  (`mktemp`), the stage directory, or one created at a fixed name inside a scratch directory; a failed lookup of a name
+  (`mktemp`), the stage directory, a declared output, or one created at a fixed name inside a scratch directory; a
+  failed lookup of a name
   in a scratch directory; a listing of a scratch directory only if it holds exactly the names the compile created
   there. A fixed-name allocation in a directory that existed before is not scratch: its success observed the name's
   absence.
@@ -242,40 +263,44 @@ the compile (`ReadInputs`). Each observation is, in this order:
   artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device and
   inode, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile; a raw
   file's, only if it reached the object at that name after the compile, whose bytes the caller compares
-  (`ReadVerdict.check`).
+  (`ReadVerdict.check`). On the build service (no `identity`), a handed name is keyed as it is: the input root holds the
+  bytes of the action's input digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only
+  by its own name.
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation.
 
-A missing or unreadable file, or one of another version, or an entry that is not eight strings, is an unknown record.
+A record of another version, or an entry that is not eight strings, is an unknown record.
 -/
-public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO ReadVerdict := do
+public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
-  let .ok text ← (IO.FS.readFile file).toBaseIO | return unknown
-  let .ok j := Json.parse text | return unknown
   unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
-  -- Lake's when Lake's toolchain is a directory of links, but only where they are Lake's toolchain by their real paths
-  -- now: a record that names another toolchain keys nothing under it
+  -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile: a
+  -- record that names another toolchain keys nothing under it
   let mut roots := inp.roots
   for k in #["sysroot", "libDir"] do
     let .ok (d : String) := j.getObjValAs? String k | continue
     let some spelled := normalizePath (FilePath.mk d) | continue
+    if !inp.identity then
+      if inp.ranFrom.contains spelled then roots := roots.push spelled
+      continue
     let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | continue
     let some real := normalizePath real | continue
     if inp.ranFrom.contains real then roots := roots.push spelled |>.push real
   let underRoot (p : String) : Bool := roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
-  let mut scratchIds : Std.HashSet (String × String) := ({} : Std.HashSet _).insert inp.stageId
-  let mut scratchDirs : Std.HashSet String := ({} : Std.HashSet _).insert inp.stage
+  let mut scratchIds : Std.HashSet (String × String) := inp.stageId.map ({} : Std.HashSet _).insert |>.getD {}
+  let mut scratchDirs : Std.HashSet String :=
+    inp.outputDirs.fold (·.insert ·) (inp.stage.map ({} : Std.HashSet _).insert |>.getD {})
   let mut createdIn : Std.HashMap String (Array String) := {}
   let creates := reads.filter (fun r => r[6]! == "1") |>.qsort (fun a b => a[0]!.length < b[0]!.length)
   for r in creates do
     let some p := normalizePath r[0]! | continue
-    if r[1]! == "mktemp" || scratchDirs.contains (parentOf p) then
+    if r[1]! == "mktemp" || inp.outputs.contains p || scratchDirs.contains (parentOf p) then
       scratchIds := scratchIds.insert (r[4]!, r[5]!)
       if r[3]!.startsWith "dir:" then scratchDirs := scratchDirs.insert p
       let name := (FilePath.mk p).fileName.getD p
@@ -298,7 +323,8 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
         if names == made then continue
       else
         continue
-    if dev == "" && (p?.map (scratchDirs.contains ∘ parentOf)).getD false then continue
+    if dev == "" && (p?.map fun p => scratchDirs.contains (parentOf p) &&
+        (!inp.outputDirs.contains (parentOf p) || inp.outputs.contains p)).getD false then continue
     -- Keyed
     let keyed ← match p?, op with
       | some p, "exists" => pure (inp.raw.contains p || inp.imports.contains p || underRoot p)
@@ -311,14 +337,16 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
           pure false
         else if inp.raw.contains p then do
           -- The object it reached is the one at that name now, whose bytes are compared after the compile
-          unless (← identityOf p) == id do changed? := changed? <|> some p
-          rehash := rehash.push (p, read)
+          if inp.identity then
+            unless (← identityOf p) == id do changed? := changed? <|> some p
+            rehash := rehash.push (p, read)
           pure true
         else if let some hashed := inp.imports.get? p then
           if inp.cutoff && phases.contains 'c' then pure false
           else do
             -- The object it reached is the one whose hash the key holds
-            unless hashed == some id do changed? := changed? <|> some p
+            if inp.identity then
+              unless hashed == some id do changed? := changed? <|> some p
             pure true
         else pure false
       | _, _ => pure false
@@ -330,21 +358,42 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   let byFile := fun (a b : String × String) => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt)
   return {reads, changed?, rehash := rehash.qsort byFile}
 
+/-- The record that `lean --reads` wrote at `file`, parsed, if Lake can read it. -/
+def readRecordJson? (file : FilePath) : BaseIO (Option Json) := do
+  let .ok text ← (IO.FS.readFile file).toBaseIO | return none
+  return (Json.parse text).toOption
+
+/-- The verdict on the record of a local compile at `file` (`ModuleReads.classify`); a missing or unreadable file is an
+unknown record. -/
+public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO ReadVerdict := do
+  let some j ← readRecordJson? file | return {reads := .unknown, changed? := none, rehash := #[]}
+  ModuleReads.classify j inp
+
 /--
-The record of a compile on the build service from the file `lean --reads` wrote there (`Lean.ReadRecord`, version 5,
-whose `cwd` is the action's input root), in Lake's terms. The rule that keys a service compile's observations at
-version 5 is not written yet (LINUX-2693): until it is, a service record of version 5 is not known, naming its first
-observation (`first?`), so a service compile is never kept, a tree in service mode sends its request again, and its
-outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`). `_handed`, the
-names in the input root that the request handed the action with their local paths, is the input of that rule. A
-missing or unreadable file, or one of another version or with a malformed entry, is an unknown record.
+The verdict on the record of a compile on the build service at `file` (`ModuleReads.classify`), whose names are
+relative to the action's input root, the record's `cwd`: `handed`, the files Lake handed the action (the source, the
+setup, the `needs` files), `imports`, the import artifacts it handed, `outputs`, the action's declared outputs, and
+`sysroot`, the toolchain directory the request names. A handed name is keyed by the action's input digests, without the
+identity a local compile checks; anything else the compile observed, under the input root or not, leaves it with no
+key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
 -/
-public def ModuleReads.ofServiceRecord (file : FilePath) (_handed : Std.HashMap String FilePath) : IO ModuleReads := do
-  let .ok text ← (IO.FS.readFile file).toBaseIO | return .unknown
-  let .ok j := Json.parse text | return .unknown
-  unless j.getObjValAs? Nat "version" matches .ok 5 do return .unknown
-  let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return .unknown
-  unless reads.all (·.size == 8) do return .unknown
-  return {known := false, first? := reads[0]?.map fun r => (r[0]!, r[1]!)}
+public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
+    (cutoff : Bool) : IO ModuleReads := do
+  let some j ← readRecordJson? file | return .unknown
+  let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
+  let inRoot (names : Array String) : Array String :=
+    names.filterMap fun (n : String) => normalizePath (FilePath.mk cwd / FilePath.mk n)
+  let sysroot := FilePath.mk sysroot
+  let root := normalizePath (FilePath.mk cwd)
+  let outs := inRoot outputs
+  let inp : ReadInputs := {
+    raw := (inRoot handed).foldl (·.insert ·) {}
+    imports := (inRoot imports).foldl (·.insert · none) {}
+    outputs := outs.foldl (·.insert ·) {}
+    outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
+    ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
+    identity := false
+    cutoff }
+  return (← ModuleReads.classify j inp).reads
 
 end Lake
