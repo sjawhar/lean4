@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# The import loader's own search of the search path goes unrecorded, and only it (LINUX-2693, layer 1, c-seal's search
+# cases): its header phase ends after the loader's search and loads, once per process, so code that runs later and
+# searches the search path is recorded like any compile-time observation. Between the two builds of each case, the
+# package root `Zz` of a module `Zz.M` is created inside an existing `LEAN_PATH` entry (the workspace's library
+# directory), with `LEAN_PATH` unchanged, so `findModuleWithExt` for `Zz.M` finds it in the second build only:
+#   init     an imported module's `initialize` code calls it while the importer loads its imports
+#   wrap     compile-time code calls it inside `Lean.ReadRecord.whileHeader`; a toolchain that exposes no public
+#            function entering the header phase does not elaborate it (NOT ELABORATED, which passes)
+#   extern   compile-time code calls it between its own bindings of the runtime's header begin and end
+#   plain    (control) compile-time code calls it plainly, which the record always held
+# Each case prints the result; the second build must print the found path: GAP when it replays the first build's
+# `none`, NO GAP when it prints the path. Each runs with the usage cutoff off (`-plain`) and on (`-cutoff`). Control
+# `imports`: a module that only imports keeps its key: its second build with nothing changed compiles nothing (KEPT).
+source ../common.sh
+./clean.sh
+mkdir -p work
+results=()
+
+mkcase() {  # mkcase DIR CASE: a workspace whose library T has the case's modules
+  mkdir -p "$1/T"
+  printf 'name = "search"\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
+  local find='Lean.SearchPath.findModuleWithExt (← Lean.searchPathRef.get) "olean" `Zz.M'
+  case "$2" in
+    init)
+      printf 'import Lean\n/-! Searches the search path in its initializer. -/\ninitialize searchResult : String ← do\n  return toString (← %s)\n' "$find" > "$1/T/I.lean"
+      printf 'import T.I\n#eval IO.println s!"SEARCH-VALUE: {searchResult}"\n' > "$1/T/N.lean" ;;
+    wrap)
+      printf 'import Lean\n#eval show IO Unit from do\n  let r ← Lean.ReadRecord.whileHeader do %s\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
+    extern)
+      printf 'import Lean\n@[extern "lean_io_read_record_header_begin"] opaque hb : IO Unit\n@[extern "lean_io_read_record_header_end"] opaque he : IO Unit\n#eval show IO Unit from do\n  hb\n  let r ← %s\n  he\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
+    plain)
+      printf 'import Lean\n#eval show IO Unit from do\n  let r ← %s\n  IO.println s!"SEARCH-VALUE: {r}"\n' "$find" > "$1/T/N.lean" ;;
+  esac
+}
+
+value() { grep -oE 'SEARCH-VALUE: [^ ]+' "$1" | tail -n 1 | cut -d' ' -f2- || true; }
+
+for mode in plain cutoff; do
+  if [ $mode = cutoff ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
+  for c in init wrap extern plain; do
+    d=work/$c-$mode
+    mkcase $d $c
+    rc0=0; (cd $d && "$LAKE" build -v T.N) > $d.s0 2>&1 || rc0=$?
+    cat $d.s0
+    if [ $c = wrap ] && [ $rc0 != 0 ] && grep -q "whileHeader" $d.s0; then
+      results+=("$c-$mode: NOT ELABORATED"); continue
+    fi
+    mkdir -p $d/.lake/build/lib/lean/Zz
+    rc1=0; (cd $d && "$LAKE" build -v T.N) > $d.s1 2>&1 || rc1=$?
+    cat $d.s1
+    v0=$(value $d.s0); v1=$(value $d.s1)
+    if [ $rc0 != 0 ] || [ $rc1 != 0 ] || [ "$v0" != none ] || [ -z "$v1" ]; then
+      results+=("$c-$mode: INVALID (exits $rc0 $rc1, values '$v0' '$v1')")
+    elif [ "$v1" = none ]; then
+      results+=("$c-$mode: GAP")
+    else
+      results+=("$c-$mode: NO GAP")
+    fi
+  done
+  d=work/imports-$mode
+  mkdir -p $d/T
+  printf 'name = "search"\n[[lean_lib]]\nname = "T"\n' > $d/lakefile.toml
+  printf 'def a : Nat := 1\n' > $d/T/A.lean
+  printf 'import T.A\ndef k : Nat := a\n' > $d/T/K.lean
+  (cd $d && test_run build T.K)
+  rc=0; (cd $d && "$LAKE" build -v T.K) > $d.s1 2>&1 || rc=$?
+  cat $d.s1
+  if [ $rc != 0 ]; then results+=("imports-$mode: INVALID")
+  elif grep -q 'Built T.K' $d.s1; then results+=("imports-$mode: RECOMPILED")
+  else results+=("imports-$mode: KEPT"); fi
+done
+
+echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
+ok=1
+for r in "${results[@]}"; do
+  case "$r" in *": NO GAP"|*": NOT ELABORATED"|imports-*": KEPT") ;; *) ok=0 ;; esac
+done
+[ "$ok" = 1 ]
