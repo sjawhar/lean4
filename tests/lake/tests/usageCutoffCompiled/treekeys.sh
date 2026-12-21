@@ -417,6 +417,29 @@ tk_off_inst_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
+# Where the keyed reads cannot stand (here a simproc of the library ran in B's `simp`), the instance table falls back to
+# the classes B looked up, as on the base, not to a whole read: an instance of another class added in Z keeps B, on the
+# base and with the key alike (`tk_inst_libsimproc`; a whole read made F0's warm-12 build compile 15 modules the base
+# kept).
+tk_inst_libsimproc_z() {
+  printf 'import T.A\nimport Lean\nopen Lean Meta Simp\ndef z0 : Nat := 0\nsimproc myDecl (myQ _) := fun _ => do\n  return .continue\n%s\n' \
+    "$1" > T/Z.lean
+}
+tk_inst_libsimproc_s0() {
+  rd_package; tk_a
+  cat >> T/A.lean <<'EOF'
+class MyC (α : Type) where
+  v : Nat
+instance : MyC Nat := ⟨1⟩
+class MyD (α : Type) where
+  d : α
+EOF
+  tk_inst_libsimproc_z ''
+  tk_b simp 'myQ 3 = 3' 'def w : Nat := MyC.v (α := Nat) + 10'
+  printf '#eval w\n' >> T/B.lean
+}
+tk_inst_libsimproc_s1() { tk_inst_libsimproc_z 'instance : MyD Nat := ⟨1⟩'; }
+tk_inst_libsimproc_c_check() { tk_reason; rd_kept && rd_message 2 && rd_message 11; }
 tk_inst_fvar_s0() { tk_inst_files 'w 3' '' 'def w (n : Nat) : Nat := MyC.v (α := Fin n)'; }
 tk_inst_fvar_s1() { tk_z 'instance (priority := high) : MyC (Fin 3) := ⟨5⟩'; }
 # B's query `MyC (Fin n)`, `n` a local variable, cannot unify with `MyC (Fin 3)`, and the walk does not take the literal
