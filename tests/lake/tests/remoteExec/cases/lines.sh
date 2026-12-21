@@ -1,7 +1,6 @@
 # The `lines` group of test.sh, which sources it: the rows of the log line's table (LAKE_REMOTE_EXEC_LOG),
-# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
-# (remoteExecSourceRace). Each row builds in directories of its own under $WORK/lines, and each build writes
-# its lines to a log of its own, which `lines_check.py` checks: one `lean` line for each module of the build,
+# L1-L36 (with lettered variants), excluding the toolchain mismatch and source-race tests.
+# Each row builds in its own directory under $WORK/lines and checks one log row per module:
 # every field with its type, and the row's own rules. L2, L3 and L4 build on L1's tree, Lake cache and
 # service: `build_L1` builds that tree once, so that each of them also runs without L1.
 
