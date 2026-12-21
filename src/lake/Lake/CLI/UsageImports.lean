@@ -765,6 +765,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       for m in rs.reads do
         unless (index[m]?.map clo[i]!.get).getD false do
           problems := problems.push (.of nd.name s!"it reads {m}, which is not in its closure")
+      for m in rs.headers do
+        unless (index[m]?.map clo[i]!.get).getD false do
+          problems := problems.push (.of nd.name s!"its record observes the header of {m}, which is not in its closure")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
   let mut provStates : Std.HashMap Name Bits := {}
@@ -782,7 +785,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     unless mutable[i]! && isLegacy i do continue
     let some rs := readSets[i]! | continue
     let c := clo[i]!
-    -- A record that may miss a read counts as a read of the whole closure (`INTERFACE.md`, Revision 10)
+    -- A record that may miss a read counts as a read of the whole closure, and freezes it (below)
     let mut r := if rs.readAll || !rs.complete then c else Bits.zeros n
     for m in rs.reads do r := r.set index[m]!
     for k in rs.states do if let some p := provStates[k]? then r := r.unionInter p c
@@ -814,6 +817,16 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         if analyzed k then headerReaders := headerReaders.insert k (((headerReaders[k]?).getD #[]).push nodes[j]!.name)
   let mut frozen : Std.HashMap Nat String := headerReaders.fold (init := {}) fun m k rs =>
     m.insert k s!"its header is read by {", ".intercalate ((rs.qsort nameLt).toList.map toString)}"
+  -- A module whose record is incomplete may have observed anything: every header and every order in its closure
+  -- (`INTERFACE.md`, Revision 12). So its own imports and those of every module of its closure stay as they are.
+  for j in [0:n] do
+    let some rs := readSets[j]! | continue
+    if rs.complete || !isLegacy j then continue
+    for k in (clo[j]!.set j).toArrayDesc do
+      if analyzed k && !frozen.contains k then
+        frozen := frozen.insert k <|
+          if k == j then s!"its record is incomplete ({rs.incomplete}), so it observes everything it reaches"
+          else s!"the record of {nodes[j]!.name}, which reaches it, is incomplete ({rs.incomplete})"
   let toImport (imp : Imp) : Lean.Import :=
     { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
   -- Each module's header, as `importModulesDescribed` reads it (one part per level, so a module-system file's private part
@@ -872,7 +885,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
           let nm := nodes[a]!.name
           if frozenWhy?.isSome then (nm, nm, "unchanged", none)
-          else if incomplete?.isSome then (nm, nm, "incomplete", none)
           else if recI.get a then (nm, nm, "read", none)
           else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
           else if (props[i]!.map (·.get a)).getD false then
