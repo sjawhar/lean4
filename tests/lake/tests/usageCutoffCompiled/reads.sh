@@ -1232,21 +1232,28 @@ EOF
 rd_dotted_backtrack_s1() { rd_add_g; }
 rd_dotted_backtrack_c_check() { rd_kept; }
 
-# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups. The compile writes the
-# snapshot at a fixed name in the package's directory, a write that its key does not determine, so the module gets no
-# key and compiles again with the fresh value (LINUX-2693, layer 1): the build must name the snapshot as the reason.
-rd_dotted_snapshot_s0() {
-  rd_dotted_backtrack_s0
-  printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml
+# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups. The snapshot files
+# exist before the first build, so the compile's writes to them (`B.snap` from C++, through a temporary file renamed
+# over it, and `B.snap.deps` through `IO.FS.writeFile`) observe nothing of them, and its key holds (LINUX-2693, layer 1).
+rd_snapshot_lib() { printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml; }
+rd_snapshot_show() {
+  echo "${PWD##*/}: B.snap files:"; ls -la B.snap* 2>&1 | sed 's/^/  /'
+  for i in 0 1; do echo "${PWD##*/}: T.B in the build of state $i:"; grep 'T\.B' "$(rd_log $i)" | sed 's/^/  /'; done
+  false
 }
+rd_dotted_snapshot_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; : > B.snap; : > B.snap.deps; }
 rd_dotted_snapshot_s1() { rd_add_g; }
 rd_dotted_snapshot_c_check() {
-  # (the first observation can be the temporary file next to the snapshot that the write renames into place)
-  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B\.snap" "$(rd_log 1)" || {
-    echo "rd_dotted_snapshot: B.snap files:"; ls -la B.snap* 2>&1 | sed 's/^/  /'
-    for i in 0 1; do echo "rd_dotted_snapshot: T.B in the build of state $i:"; grep 'T\.B' "$(rd_log $i)" | sed 's/^/  /'; done
-    false
-  }
+  test -s B.snap && ! grep -q "T.B: its compile observed" "$(rd_log 0)" && rd_kept || rd_snapshot_show
+}
+# Without them, the first build creates `B.snap.deps` at a fixed name in the package's directory, whose success
+# observed that name's absence, which the key does not determine: the module gets no key, the build names that
+# file, and the next build compiles it again.
+rd_dotted_snapshot_new_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; }
+rd_dotted_snapshot_new_s1() { rd_add_g; }
+rd_dotted_snapshot_new_c_check() {
+  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B\.snap\.deps' (create)" "$(rd_log 0)" && rd_built ||
+    rd_snapshot_show
 }
 
 rd_pattern_backtrack_s0() {

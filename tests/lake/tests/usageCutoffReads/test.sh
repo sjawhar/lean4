@@ -12,7 +12,7 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_instkind rd_instkind_other rd_matchinfo rd_matchinfo_other rd_ns_register rd_ns_register_other
   rd_scoped_key rd_scoped_other
   rd_thm_annotations rd_thm_fold rd_thm_unread
-  rd_field_backtrack rd_dotted_backtrack rd_dotted_snapshot rd_pattern_backtrack
+  rd_field_backtrack rd_dotted_backtrack rd_dotted_snapshot rd_dotted_snapshot_new rd_pattern_backtrack
   rd_field_hint rd_dotted_hint rd_pattern_hint
   rd_suggestions rd_stored_suggestions rd_deprecated rd_init_modules
   rd_ref_alias rd_ref_unread rd_header rd_header_decls
