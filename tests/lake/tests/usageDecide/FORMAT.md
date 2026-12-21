@@ -42,6 +42,13 @@ The new rules read these `.usage` fields: `closureFlat`, rows `[name, isExported
 imports, table]`; `usedE`, `foundE`, `readDeclsE`, `readModulesE`, `readHeadersE` and `digestedE`; and, in each
 importer view, `"imports"` and `"table"`.
 
+The caller's `modsysKernel m` reads the kernel constants of `m` at its `level`: the `.olean` alone for `exported`, and
+the `.olean`, `.olean.server` and `.olean.private` for `private` (`ImportArtifacts.oleanParts false`; the constant
+names of the last part, `readKernelProvides`). Both levels hash the parts they read before the read and after it, and
+answer none when a part is missing or unreadable or its bytes changed. An older instruction required `.olean.private`
+for every `module` file. A caller that still refuses a `module` file without one makes every `module` file loaded at
+the exported level refuse at `kernel-unread`.
+
 ## Controls
 
 The four new controls (`control_flip_flat`, `control_swap_levels`, `control_flip_module`, `control_drop_views_e`) damage
