@@ -18,13 +18,13 @@ keeps it. Sub-cases, by how it reads:
   caption    reads `data/sel.txt`, and the library `needs` a custom target whose trace has the caption `data/sel.txt`
              and a hash that does not hold the file's content: a caption is not a typed path, so the read stays in the
              record (GAP when Lake takes the caption for a declared file and leaves the read out)
-  changed    reads `data/sel.txt` (`a`), then waits while the test writes `b` into it (same size), then the next build,
-             with nothing else changed, must compile `T.N` again and print `b`: a compile whose read file changed while
-             it ran gets no key (GAP if that build replays `a`). Its gate files are under `/tmp`, which no record holds.
-             Plain way only.
+  changed    reads `data/sel.txt`, declared (`a`); then the runtime holds the compile (`LEAN_TEST_HOLD_AFTER`, at a
+             keyed probe beside `lean`) while the test writes `b` into the file (same size): a compile whose keyed file
+             changed while it ran gets no key, and the build names the file; the next build, with nothing else
+             changed, must compile `T.N` again and print `b` (GAP if that build replays `a`). Plain way only.
   symlink    reads `link/sel.txt`, where `link` is a link in the workspace to a directory outside it (beside the
-             tree, not under the toolchain or /tmp): Lake leaves out only the toolchain's files, by their real paths,
-             so the file stays in the record (state 1 changes the file outside). Plain way only.
+             tree, not under the toolchain or /tmp): an undeclared file, so the compile gets no key (state 1 changes
+             the file outside). Plain way only.
   dotdot     reads `link/../T/N.lean`, where `link` is a link in the workspace to `subdir` of a directory outside it:
              the read reaches that directory's `T/N.lean`, not the module's source, whose name the path spells once
              `..` is cancelled without the filesystem (state 1 changes the outside file only)
@@ -37,7 +37,7 @@ keeps it. Sub-cases, by how it reads:
              leaves `A/data.txt` as it was: the next compile would read `B/data.txt`
   relink     the same with `link/data.txt` and `link` pointing at `A`, then at `B` (no `..`)
   tmpdotdot  probes `/tmp/../<ext>/missing/flag`, a path outside `/tmp` whose directory `missing` does not exist in
-             state 0; state 1 creates the file (its spelling starts with `/tmp/`, a left-out root)
+             state 0; state 1 creates the file (its spelling starts with `/tmp/`; nothing under `/tmp` is left out)
   tmplinkdotdot probes `<gates>/link/../../../<ext>/missing/flag`, where `<gates>` is a directory under `/tmp` and
              `link` a link in it to `<gates>/sub`: the same outside path, by a spelling under `/tmp`
   tmpdel     reads `data/sel.txt`, declared, and writes and reads a file of `IO.FS.withTempFile`, which removes it
@@ -57,7 +57,7 @@ keeps it. Sub-cases, by how it reads:
              `fileDigest` and `fileDigestStamped`, runtime primitives that did not go through the record
   filestamp  probes `data/flag` with `Lean.ModuleUsage.fileStamp` (state 1 creates it)
   filemode   prints whether `data/sel.txt` is executable, by `Lean.ModuleUsage.fileMode`; state 1 sets its execute bit
-             and changes nothing else (the fingerprint of a read file holds its permission bits)
+             and changes nothing else (`fileMode` is a `stamp`, which no key determines)
   stampsfine calls `Lean.ModuleUsage.stampsFine "data/sel.txt"`, whose answer depends on the file system only: no key
              determines it, so the record must name the file as the observation that left the compile with no key
              (NO GAP), else GAP
@@ -119,7 +119,7 @@ PATH_PROGRAM = f"layer1-reads-{uuid.uuid4().hex[:12]}"
 # Where `spawnpath` puts its program, and the environment its builds add (`choose_path_dir`)
 PATH_DIR = Path("/usr/local/bin")
 PATH_ENV = {}
-# The `changed` case's gate files: under /tmp, which a read record leaves out
+# The gate of the `changed` case's hold, and the `/tmp` spellings of the `tmp` cases
 GATES = Path(tempfile.mkdtemp(prefix="lake-compileReads-", dir="/tmp"))
 
 READ = {
@@ -169,10 +169,8 @@ def module(case, ext=None):
     else:
         body = f'  let v ← {READ[case]}\n'
     if case == "changed":
-        body += (f'  IO.FS.writeFile "{GATES}/ready" ""\n'
-                 '  for _ in [0:1200] do\n'
-                 f'    if ← System.FilePath.pathExists "{GATES}/go" then break\n'
-                 '    IO.sleep 50\n')
+        # The runtime holds the compile here (`run_changing`), after the read: a probe beside `lean`, under the toolchain
+        body += ('  discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-changed")\n')
     if case == "tmpalias":
         # The link is made and removed by the compile itself, as `ln -sfn` and `IO.FS.removeFile` (of the link)
         a = f"{GATES}/alias-{ext.name}"
@@ -220,7 +218,7 @@ def put(p, text, mode=None):
 def write_state(p, case, way, state):
     v = "b" if state else "a"
     libs = '[[lean_lib]]\nname = "T"\n'
-    if case in ("declared", "declkeep", "tmpdel", "tmpdirdel"):
+    if case in ("declared", "declkeep", "tmpdel", "tmpdirdel", "changed"):
         libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
                 '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
     if case == "caption":
@@ -334,19 +332,20 @@ def run(p, label, cutoff, extra=None):
 
 
 def run_changing(p, label):
-    """The state-0 build of the `changed` case: once `T.N`'s compile has read `data/sel.txt` (`a`) and waits, writes
-    `b` into the file, then lets the compile go on."""
-    for f in ("ready", "go"):
+    """The state-0 build of the `changed` case: once `T.N`'s compile has read `data/sel.txt` (`a`) and the runtime
+    holds it, writes `b` into the file, then lets the compile go on."""
+    for f in ("go.waiting", "go"):
         (GATES / f).unlink(missing_ok=True)
-    env = ENV | {"LAKE_USAGE_CUTOFF": "false", "LAKE_USAGE_CUTOFF_TRACE": "true"}
+    env = ENV | {"LAKE_USAGE_CUTOFF": "false", "LAKE_USAGE_CUTOFF_TRACE": "true",
+                 "LAKE_TEST_HOLD_AFTER": f"lake-test-hold-changed={GATES}/go"}
     cmd = LAKE + ["build", "-v", "T.N"]
     print("COMMAND:", p, " ".join(cmd), "(changes data/sel.txt during the compile)", flush=True)
     proc = subprocess.Popen(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     import time
     deadline = time.monotonic() + 120
-    while not (GATES / "ready").exists() and proc.poll() is None and time.monotonic() < deadline:
+    while not (GATES / "go.waiting").exists() and proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.05)
-    changed = (GATES / "ready").exists()
+    changed = (GATES / "go.waiting").exists()
     if changed:
         (p / "data/sel.txt").write_text("b\n")
         print("CHANGED: data/sel.txt to b during the compile", flush=True)
@@ -356,8 +355,10 @@ def run_changing(p, label):
     print(out, end="", flush=True)
     print("EXIT:", label, proc.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
+    # The build says why the compile has no key: the file it read is not the one its key holds
+    named = re.search(r"data/sel\.txt', which is not the file its key holds", out) is not None
     return dict(exit=proc.returncode if changed else 1, value=vals[-1] if vals else None,
-                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None)
+                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None, named=named)
 
 
 def case(case, way):
@@ -369,8 +370,6 @@ def case(case, way):
         f0, f1, inc = [ROOT / f"{name}-{s}" for s in ("f0", "f1", "inc")]
         write_state(f0, case, way, 0)
         write_state(inc, case, way, 0)
-        if case == "changed":
-            (GATES / "go").touch()  # the fresh builds wait for nobody
         b0 = run(f0, name + "-f0", False, extra)
         if case == "changed":
             s0 = run_changing(inc, name + "-s0")
@@ -414,6 +413,9 @@ def case(case, way):
         status = "INVALID"
     elif not s1["built"] and s1["value"] != b1["value"]:
         status = "GAP"
+    elif case == "changed" and not s0.get("named"):
+        status = "INVALID"
+        row["reason"] = "the build did not name data/sel.txt as the reason for no key"
     elif s1["value"] == b1["value"]:
         status = "RECOMPILED" if again and again["built"] else "NO GAP"
     else:
