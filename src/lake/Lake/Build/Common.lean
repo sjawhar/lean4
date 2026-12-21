@@ -394,7 +394,8 @@ Runs `build` as a build action of kind `action`.
 The build's input trace (`depTrace`, or the trace that `finalTrace` gives for the result of `build`: that of an action
 whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
 result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
-record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
+record that `remote?` gives for the result, see `BuildMetadata.remote?`; `finalLocalHash` gives the local hash for the
+result in place of `localHash?`) if the build completes without a fatal error
 (i.e., it does not `throw`) and `saveTrace` accepts the result. `finalize`, if given, gives the trace and local hash to
 save in their place once `build` has run (a module's compile whose read record extends its key, `Module.buildLean`).
 Then, for an action of kind `.build`, it sets the job's `JobState.built`, even if no trace was saved: set after `build`
@@ -406,6 +407,7 @@ returns, so a site within `build` that clears the flag cannot clear it for this 
   (action : JobAction := .build) (localHash? : Option Hash := none)
   (remote? : α → Option RemoteExec.Record := fun _ => none)
   (finalTrace : α → BuildTrace := fun _ => depTrace)
+  (finalLocalHash : α → Option Hash := fun _ => localHash?)
   (saveTrace : α → Bool := fun _ => true)
   (finalize : Option (JobM (BuildTrace × Option Hash)) := none)
 : JobM α := do
@@ -424,7 +426,7 @@ returns, so a site within `build` that clears the flag cannot clear it for this 
       let a ← build -- fatal errors will abort here
       if saveTrace a then
         let log := (← getLog).takeFrom iniPos
-        let (trace, localHash?) ← finalize.getD (pure (finalTrace a, localHash?))
+        let (trace, localHash?) ← finalize.getD (pure (finalTrace a, finalLocalHash a))
         writeBuildTrace traceFile trace (toOutputJson a) log localHash? (remote? a)
       removeFileIfExists noBuildTraceFile
       if action matches .build then

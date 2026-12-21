@@ -1159,6 +1159,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.usageFile
     removeOutputFile mod.resolvedFile
     removeOutputFile mod.usekeyFile
+    removeFileIfExists mod.usebindFile
     removeOutputFile mod.readsFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
@@ -2713,8 +2714,10 @@ def Module.buildLean
         | none => verdict.check hashBefore
       let reads := verdict.reads
       let keyed := reads.known && changed?.isNone
+      let mut nonce? : Option BuildTrace := none
       unless keyed do
         if let some nonce ← ModuleReads.unknown.trace? then
+          nonce? := some nonce
           final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
       -- A keyed compile is saved, trace and usage key, as the next build computes it from the record this compile
       -- writes (a module whose last compile observed only what its key determines), whatever the record before it said
@@ -2749,12 +2752,21 @@ def Module.buildLean
       -- The compile's read record (`Lake.ModuleReads`), a known empty one included: an output like the others, cached
       -- and restored with them, which the next build's key covers
       outputs := outputs.push (mod.readsFile, "reads.json", ← computeFileHash (staged mod.readsFile))
-      if let some (modsysBefore, untrustedBefore) := before?.filter (fun _ => keyed) then
-        let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
+      -- A keyed compile writes its usage key; one with no key writes no `.usekey`, but the same record as the binding
+      -- of its `.usage` to its outputs for its importers (`Module.usebindFile`), so that they decide on its outputs and
+      -- a module with no key costs them nothing while its outputs stay the same. That record holds the local hash of
+      -- the compile's trace, which no other build computes
+      if let some (modsysBefore, untrustedBefore) := before? then
+        let keyPresetup := match nonce? with
+          | some n => {presetup with localTrace := presetup.localTrace.mix n}
+          | none => presetup
+        let key? ← mod.writeUsekey keyPresetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
           (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
           (inputHash? := some (← final.get).1.hash) (outputFile := staged)
-        packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
+        packUsageRecords (key?.filter fun _ => keyed) (staged mod.usageFile) (staged mod.resolvedFile)
+          (staged mod.usepackFile)
+        if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile (staged mod.usebindFile) bind
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
       lock.set (some (← mod.lockPublication))
@@ -2773,6 +2785,8 @@ def Module.buildLean
         arts := arts.push {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime, id?}
       if (← (staged mod.usepackFile).pathExists) then
         publishFile (staged mod.usepackFile) mod.usepackFile
+      if (← (staged mod.usebindFile).pathExists) then
+        publishFile (staged mod.usebindFile) mod.usebindFile
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
@@ -3287,15 +3301,18 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let (resolvedBytes, _) ← ModuleUsage.readFileStamped mod.resolvedFile
   let key? : Option ByteArray ← id do
     unless traced do return none
-    -- A compile whose record is not known gets no usage key, as a local one (`Module.buildLean`)
-    unless presetup.reads.known do return none
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted mod.usageFile log
       (oleanDigest? := some oleanDigest) (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash))
       (usageBytes? := some usageBytes)
-  packUsageRecords key? mod.usageFile mod.resolvedFile mod.usepackFile (records? := some (usageBytes, resolvedBytes))
+  -- A compile with no key writes no `.usekey`, but the binding for its importers (`Module.usebindFile`), as locally
+  let keyed := presetup.reads.known
+  removeFileIfExists mod.usebindFile
+  packUsageRecords (key?.filter fun _ => keyed) mod.usageFile mod.resolvedFile mod.usepackFile
+    (records? := some (usageBytes, resolvedBytes))
+  if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile mod.usebindFile bind
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
 mutual
@@ -3407,6 +3424,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.usageFile
     removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
+  removeFileIfExists mod.usebindFile
   -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
   let reads ← mod.serviceReads (← handed.get)
   reads.save mod.readsFile
@@ -3612,13 +3630,15 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
 end
 
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
-service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
-(`Module.retrace`). -/
+service's record of them, the module's line, the trace of the module's inputs after the request promoted them
+(`Module.retrace`), and the local hash of the module's inputs with the compile's read record (`ModulePreSetup.withReads`),
+which its trace and its usage key record. -/
 structure RemoteBuild where
   arts : ModuleOutputArtifacts
   record : RemoteExec.Record
   outcome : RemoteOutcome
   depTrace : BuildTrace
+  localHash : Hash
 
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
@@ -3707,7 +3727,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- the log that `buildAction` saves in the trace: every entry from the request on
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs?
     (do return (← getLog).takeFrom pos)
-  return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
+  return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace, localHash := presetup.localTrace.hash}
 
 /--
 Whether outputs go to the service, given the record of those that the caller would use and whether they come from an
@@ -3820,6 +3840,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let some b ← retryWhileUnavailable s line.outcome fun attempt =>
         buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome attempt usage source? setup?)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
+          (finalLocalHash := fun b => localHash?.map fun _ => b.localHash)
           (saveTrace := fun b => !b.arts.untraced)
       | do
         -- Do not let the abandoned service attempt mask a replay in the fallback.
