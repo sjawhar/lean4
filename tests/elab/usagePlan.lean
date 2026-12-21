@@ -34,11 +34,10 @@ def optA (v : Nat) : LeanOptions := {values := ({} : NameMap LeanOptionValue).in
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot false) == SlotKind.module
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot true) == SlotKind.all
 
--- eligibility for the usage cutoff: neither a module-system file nor a precompiled module
-#guard usageEligible .legacy false
-#guard !usageEligible .legacy true
-#guard !usageEligible .module false
-#guard !usageEligible .moduleAtServer false
+-- eligibility for the usage cutoff: any module outside a `precompileModules` library, a module-system file at any level
+-- too (the rule takes no level)
+#guard usageEligible false
+#guard !usageEligible true
 #guard importerLevel true == ImporterLevel.module && importerLevel false == ImporterLevel.legacy
 -- the `.server` level: only a module-system file, with `Elab.inServer` from the options, else from the arguments' last
 -- `-D`
