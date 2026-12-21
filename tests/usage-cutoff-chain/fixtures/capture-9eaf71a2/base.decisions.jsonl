@@ -1,0 +1,22 @@
+{"kind":"noVerdict","module":["Seed"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["SeedMod"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["TableSeed"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["BodySeed"],"reason":"it has no trace","version":4}
+{"candidate":null,"kind":"terminal","module":["TableSeed"],"result":"compiled","uncovered":{},"version":4}
+{"kind":"noVerdict","module":["TableReaderB"],"reason":"it has no trace","version":4}
+{"candidate":null,"kind":"terminal","module":["BodySeed"],"result":"compiled","uncovered":{},"version":4}
+{"kind":"noVerdict","module":["TableReaderA"],"reason":"it has no trace","version":4}
+{"candidate":null,"kind":"terminal","module":["SeedMod"],"result":"compiled","uncovered":{},"version":4}
+{"kind":"noVerdict","module":["BodyReaderS"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["BodyReaderU"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["ReaderMod"],"reason":"it has no trace","version":4}
+{"candidate":null,"kind":"terminal","module":["Seed"],"result":"compiled","uncovered":{},"version":4}
+{"kind":"noVerdict","module":["Other"],"reason":"it has no trace","version":4}
+{"kind":"noVerdict","module":["Reader"],"reason":"it has no trace","version":4}
+{"candidate":null,"kind":"terminal","module":["BodyReaderU"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["TableReaderA"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["TableReaderB"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["BodyReaderS"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["Reader"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["ReaderMod"],"result":"compiled","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["Other"],"result":"compiled","uncovered":{},"version":4}

@@ -1,0 +1,10 @@
+# heartbeat-report v1 module=elab.grind_10317 thrown=0 kernel_thrown=0
+1:0	Finset	316	200000000	0
+3:0	memFinset	2557	200000000	0
+6:0	finsetProd	1442	200000000	0
+8:0	toFinset	1637	200000000	0
+10:0	finsetProdCongr	12872	200000000	0
+13:0	Lean.Parser.Command.declaration	602918	200000000	0
+18:0	Lean.Parser.Command.declaration	597141	200000000	0
+22:0	Lean.Parser.Command.eoi	0	0	0
+-	<outside>	51115	200000000	0
