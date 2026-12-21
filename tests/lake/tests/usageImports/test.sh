@@ -105,6 +105,18 @@ printf 'import T.Pick\ninstance pickB : Pick := ⟨2⟩\n' > T/PickB.lean
 printf 'import T.PickB\nimport T.PickA\ndef pickMarker : Nat := 0\n' > T/PickUmbrella.lean
 printf 'import T.PickA\nimport T.PickB\nimport T.PickUmbrella\n' > T/PickConsumer.lean
 printf 'example : Pick.val (self := inferInstance) = 2 := rfl\nexample : pickMarker = 0 := rfl\n' >> T/PickConsumer.lean
+# A refused reorder freezes only the edits that move the providers (INTERFACE.md Revision 13): T.Pick2Consumer reorders
+# Pick's instances as T.PickConsumer does, and imports T.PickSide, whose own unused import of T.Y moves nothing
+printf 'import T.X\nimport T.Y\ntheorem side : x = 1 := rfl\n' > T/PickSide.lean
+printf 'import T.PickA\nimport T.PickB\nimport T.PickUmbrella\nimport T.PickSide\n' > T/Pick2Consumer.lean
+printf 'example : Pick.val (self := inferInstance) = 2 := rfl\nexample : pickMarker = 0 := rfl\n' >> T/Pick2Consumer.lean
+printf 'example : x = 1 := side\n' >> T/Pick2Consumer.lean
+# An order-free extension: T.NsUse reads the namespace Foo, which T.NsA and T.NsB both register; dropping its redundant
+# import of T.NsA reverses their order, which namespacesExt's join cannot observe
+printf 'namespace Foo\ndef a : Nat := 1\nend Foo\n' > T/NsA.lean
+printf 'namespace Foo\ndef b : Nat := 2\nend Foo\n' > T/NsB.lean
+printf 'import T.NsB\nimport T.NsA\ndef u : Nat := 0\n' > T/NsUmb.lean
+printf 'import T.NsA\nimport T.NsUmb\nnamespace Foo\ntheorem nsUse : a + u = 1 := rfl\nend Foo\n' > T/NsUse.lean
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -371,6 +383,24 @@ for c in foreign:T.HeaderConsumer outside:T.A; do
     --out "hdr-${c%%:*}-ro.json" --report-only
   test_cmd $FIX errors "hdr-${c%%:*}-ro.json" "${c#*:}" 'header'
 done
+
+# Attribution: T.Pick2Consumer's reorder freezes T.Pick2Consumer, and not T.PickSide, whose edit moves no provider
+test_cmd $FIX chunk chunk9.json T.PickSide T.Pick2Consumer
+test_status 0 usage-imports project --manifest chunk9.json --out rs9.json
+test_cmd $FIX manifest pick2.json T.Pick2Consumer,T.PickSide \
+  T.Pick T.PickA T.PickB T.PickUmbrella T.PickConsumer T.X T.Y T.PickSide T.Pick2Consumer
+test_status 1 usage-imports analyze --manifest pick2.json --readsets rs8.json --readsets rs-xy.json \
+  --readsets rs9.json --out pick2-report.json
+test_cmd $FIX expect pick2-report.json findings 2 \
+  'T.Pick2Consumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged,T.PickSide/T.PickSide/unchanged' \
+  'T.PickSide remove=T.Y keep=T.X/T.X/read'
+# Order-free: reversing the providers of the namespace Foo does not freeze T.NsUse's edit
+test_cmd $FIX chunk chunk10.json T.NsA T.NsB T.NsUmb T.NsUse
+test_status 0 usage-imports project --manifest chunk10.json --out rs10.json
+test_cmd $FIX hasscope rs10.json T.NsUse Foo
+test_cmd $FIX manifest ns.json T.NsUse T.NsA T.NsB T.NsUmb T.NsUse
+test_status 1 usage-imports analyze --manifest ns.json --readsets rs10.json --out ns-report.json
+test_cmd $FIX expect ns-report.json findings 1 'T.NsUse remove=T.NsA keep=T.NsUmb/T.NsUmb/read'
 
 # The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated

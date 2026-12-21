@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 9).
+"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 13).
 
 Module names are written as Lean writes them: dotted, with `«»` around a component that holds a dot.
 
@@ -55,6 +55,8 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       may take as a name.
   fixture.py hasroot RS MODULE
       Checks that MODULE's read set in the read-sets file RS reads a scope of the root namespace.
+  fixture.py hasscope RS MODULE NS
+      Checks that MODULE's read set in the read-sets file RS reads a scope of the namespace NS (dotted), of any extension.
 """
 import hashlib
 import json
@@ -283,6 +285,12 @@ def main(argv):
             if m['name'] == comps(argv[2]):
                 m['reads'].append(len(d['names']) - 1)
         json.dump(d, open(argv[1], 'w'))
+    elif cmd == 'hasscope':
+        d = json.load(open(argv[1]))
+        m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
+        hits = [dotted(d['names'][e]) for e, ns in m['scopes'] if d['names'][ns] == comps(argv[3])]
+        assert hits, f'{argv[2]} reads no scope of {argv[3]}'
+        print(f'ok {argv[2]} reads the scope {argv[3]} of {hits}')
     elif cmd == 'hasroot':
         d = json.load(open(argv[1]))
         hits = [(m['name'], d['names'][e]) for m in d['modules'] if dotted(m['name']) in argv[2:]
