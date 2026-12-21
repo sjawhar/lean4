@@ -1,9 +1,11 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 7, 2026-12-21.
+Revision 8, 2026-12-21.
 
 Changes:
 
+- Revision 8: a manifest entry's `exports` names imports that must stay in the module's reach (an umbrella's
+  re-exports) without pinning their direct edges; a kept row's `why` can be `exported`.
 - Revision 7: strict `analyze` (exit 1) also prints each finding on standard error, one per line.
 - Revision 6: `reads` leaves out two reads of each direct import that go with the import itself (its deprecation
   entry, its package); with them, every direct import counted as read and nothing was removable.
@@ -173,7 +175,8 @@ the records of its compile, and the read set itself. `analyze` takes the binding
     {"module": ["MachCSL", "Bar"], "all": false, "public": true, "meta": false},
     {"module": ["Std", "Data", "HashMap"], "all": false, "public": true, "meta": false},
     {"module": ["MachCSL", "Draft"], "all": false, "public": true, "meta": false}],
-   "keep": [{"module": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}]},
+   "keep": [{"module": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}],
+   "exports": [["MachCSL", "Bar"]]},
   {"name": ["Std", "Data", "HashMap"], "kind": "toolchain"}]}
 ```
 
@@ -187,6 +190,12 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   removing or replacing a kept import, and the module's other imports are still analyzed. A kept import is reach as
   any other: for the module's other imports, and for its downstream consumers. A `keep` naming a module that is not
   among the module's effective imports is bad evidence (exit 2).
+- `exports` (optional): imports whose modules the module re-exports, as an umbrella does: each must stay in the
+  module's reach, but not as a direct import. `analyze` puts them in the module's `Need` (section The rule), so a
+  direct edge to an exported module is proposed for removal when another kept import reaches it, and kept otherwise.
+  `keep` stays for edges that must stay as they are. A name of `exports` that is not among the module's effective
+  imports is bad evidence (exit 2). `exports` is in the analysis manifest, not the chunk manifest, since only the
+  analysis manifest holds the effective imports it is checked against.
 - `toolchain` entries are optional and hold a name only. A toolchain module has no `.usage` and no read set; `analyze`
   reads its imports from its `.olean` in the sysroot of the Lake it runs under (`<sysroot>/lib/lean`). An import that
   is neither in the manifest nor in that sysroot is bad evidence (exit 2).
@@ -216,8 +225,8 @@ its `public import` does.
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
 - a read set that is not `complete`, of an analyzed module or of a module that imports one;
-- a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` that is
-  not an import of its module;
+- a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` or an
+  `exports` name that is not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
 
@@ -228,6 +237,7 @@ On any refusal but the last, `modules` is empty.
 For each module `N` whose reads decide anything, `Need(N)` is the set of modules that must stay in its reach:
 
 - every module it read by name (`reads`), or every module of its reach if `readAll`;
+- every module its manifest entry exports (`exports`);
 - for each keyed read (`states`, `scopes`, `classes`), every module of its reach that provides entries for that key;
 - every toolchain module of its reach: a toolchain `.olean` carries no digests, so the records cannot show what a
   compile read of it (`State.hasEntries`), and every one counts as read. Such a read is satisfied by any remaining
@@ -278,7 +288,8 @@ without the module staying in reach. Before it reports, `analyze` checks every `
 - `pinned[]`: each import the manifest's `keep` pins, with its reason, apart from the imports kept for what is read
   through them (`keep`).
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
-  `consumer` (the downstream module `consumer` reads it through this import), or `unrecorded` (a toolchain module).
+  `exported` (the manifest's `exports` names it), `consumer` (the downstream module `consumer` reads it through this
+  import), or `unrecorded` (a toolchain module).
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
 ## Limits
