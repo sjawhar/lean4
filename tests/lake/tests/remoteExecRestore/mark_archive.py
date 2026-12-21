@@ -13,9 +13,15 @@ The archive's trace entry (after the trace's file name and a NUL, up to the `.ol
 entry: a zero byte, the length of a zstd frame (little-endian u64) and the frame. The helper unpacks both archives with
 the toolchain's leantar and checks that only the trace changed, as intended; otherwise it fails with the layout.
 
-mark_archive.py --outside ARCHIVE OUT DIR: writes to OUT the build archive ARCHIVE (a gzip'd tar, as `lake pack` writes
-it) with two more members that name files in DIR, an absolute path outside the build directory: the symbolic link
-`./lib/lean/T/Linked.trace` to DIR/linked.trace, and a regular file whose member name is DIR/named.trace.
+mark_archive.py --outside ARCHIVE OUT DIR TRACE: writes to OUT the build archive ARCHIVE (a gzip'd tar, as `lake pack`
+writes it) with two more members that name files in DIR, an absolute path outside the build directory: the symbolic
+link `./lib/lean/T/Linked.trace` to DIR/linked.trace, and a regular file whose member name is DIR/named.trace, with the
+content of the file TRACE.
+
+mark_archive.py --first|--last ARCHIVE OUT DIR: writes to OUT the build archive ARCHIVE with its directory member DIR
+and the members under it before (with DIR's parent directories) or after its other members, each part in ARCHIVE's
+order. GNU tar sets an unpacked directory's mode once it unpacks a member outside that directory, so DIR's members
+stay together after DIR, as `lake pack` writes them.
 """
 import hashlib, io, json, shutil, struct, subprocess, sys, tarfile, tempfile
 from compression import zstd
@@ -92,9 +98,10 @@ def publish(mapping, archive, lake_hash):
     print(f'{mapping} names {new}, SHA-256 {sha}, in place of {old}')
 
 
-def outside(archive, out, d):
+def outside(archive, out, d, trace):
     if not d.is_absolute():
         sys.exit(f'{d}: not an absolute path')
+    content = trace.read_bytes()
     with tarfile.open(archive) as src, tarfile.open(out, 'w:gz') as dst:
         for member in src.getmembers():
             dst.addfile(member, src.extractfile(member) if member.isfile() else None)
@@ -102,9 +109,26 @@ def outside(archive, out, d):
         link.type, link.linkname = tarfile.SYMTYPE, str(d / 'linked.trace')
         dst.addfile(link)
         named = tarfile.TarInfo(str(d / 'named.trace'))
-        named.size = 2
-        dst.addfile(named, io.BytesIO(b'{}'))
-    print(f'{out} is {archive} with the members {link.name} -> {link.linkname} and {named.name}')
+        named.size = len(content)
+        dst.addfile(named, io.BytesIO(content))
+    print(f'{out} is {archive} with the members {link.name} -> {link.linkname} and {named.name}, a copy of {trace}')
+
+
+def reorder(archive, out, d, first):
+    def moved(m):
+        name = m.name.rstrip('/')
+        return name == d or name.startswith(d + '/') or first and m.isdir() and d.startswith(name + '/')
+
+    with tarfile.open(archive) as src:
+        members = src.getmembers()
+        if not any(m.isdir() and m.name.rstrip('/') == d for m in members):
+            sys.exit(f'{archive}: no directory member {d}')
+        part = [m for m in members if moved(m)]
+        rest = [m for m in members if not moved(m)]
+        with tarfile.open(out, 'w:gz') as dst:
+            for member in part + rest if first else rest + part:
+                dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+    print(f'{out} is {archive} with {d} and the members under it {"first" if first else "last"}')
 
 
 def main():
@@ -114,8 +138,12 @@ def main():
         publish(Path(mapping), Path(archive), lake_hash)
         return
     if args[:1] == ['--outside']:
-        archive, out, d = map(Path, args[1:])
-        outside(archive, out, d)
+        archive, out, d, trace = map(Path, args[1:])
+        outside(archive, out, d, trace)
+        return
+    if args[:1] in (['--first'], ['--last']):
+        archive, out, d = args[1:]
+        reorder(Path(archive), Path(out), d, args[0] == '--first')
         return
     olean = args[:1] == ['--olean']
     mapping, out = map(Path, args[1:] if olean else args)

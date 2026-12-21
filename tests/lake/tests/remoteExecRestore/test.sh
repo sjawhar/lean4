@@ -443,12 +443,12 @@ case_15() {
 }
 
 # (16) An unpack removes the shared-cache mark only from the traces that it unpacks as regular files into the build
-# directory. An archive member that names a file outside it, a symbolic link `*.trace` or a member with an absolute name
-# (tar unpacks it under the build directory), leaves that file as it is after `lake unpack` and after a download (case
-# 12), while A's unpacked trace loses the mark (case 11). The files outside are copies of A's marked trace, one set for
-# each route. GNU tar fails an unpack whose archive holds a member with a `..` component, or a member under a link that
-# the archive made, so no such member reaches the rewrite; an archive of the latter kind, made with tar, guards its file
-# outside whatever tar does.
+# directory. An archive member that names a file outside it, a symbolic link `*.trace` or a member with an absolute
+# name, leaves that file as it is after `lake unpack` and after a download (case 12), while A's unpacked trace loses the
+# mark (case 11), and so does the absolute member, a copy of A's marked trace, which tar unpacks under the build
+# directory. The files outside are copies of A's marked trace, one set for each route. GNU tar fails an unpack whose
+# archive holds a member with a `..` component, or a member under a link that the archive made, so no such member
+# reaches the rewrite; an archive of the latter kind, made with tar, guards its file outside whatever tar does.
 case_16() {
   local pack="$W/escape-pack-$s" outside="$W/escape-$s.outside" release="$W/escape-release-$s"
   local stage="$W/escape-dir-$s.stage" route tree
@@ -461,10 +461,13 @@ case_16() {
   mkdir -p "$outside/dir" "$stage/lib/lean/T"
   cp "$pack/$OUT/A.trace" "$outside/dir/dir.trace"
   cp -R "$outside" "$outside.orig"
-  test_cmd "$PYTHON" "$HERE/mark_archive.py" --outside "$pack.tgz" "$W/escape-$s.tgz" "$outside/unpack"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --outside "$pack.tgz" "$W/escape-$s.tgz" "$outside/unpack" \
+    "$pack/$OUT/A.trace"
+  restore_check archived-mark "$W/escape-$s.tgz" "$outside/unpack/named.trace"
   mkdir -p "$release/releases/download/release"
   test_cmd "$PYTHON" "$HERE/mark_archive.py" --outside "$pack.tgz" "$release/releases/download/release/release.tgz" \
-    "$outside/release"
+    "$outside/release" "$pack/$OUT/A.trace"
+  restore_check archived-mark "$release/releases/download/release/release.tgz" "$outside/release/named.trace"
   ln -s "$outside/dir" "$stage/lib/lean/T/Dir"
   test_cmd tar -czf "$W/escape-dir-$s.tgz" -C "$stage" ./lib/lean/T/Dir ./lib/lean/T/Dir/dir.trace
   tree="$W/escape-unpack-$s"
@@ -472,12 +475,14 @@ case_16() {
   test_run -d "$tree" unpack "$W/escape-$s.tgz"
   test_exp -L "$tree/$OUT/Linked.trace"
   test_exp -f "$tree/.lake/build$outside/unpack/named.trace"
+  restore_check unmarked "$tree/.lake/build$outside/unpack/named.trace"
   restore_check unmarked "$tree/$OUT/A.trace"
   tree="$W/escape-released-$s"
   make_release_tree "$tree" "$release"
   test_run -d "$tree" build -v cutoff:release
   test_exp -L "$tree/$OUT/Linked.trace"
   test_exp -f "$tree/.lake/build$outside/release/named.trace"
+  restore_check unmarked "$tree/.lake/build$outside/release/named.trace"
   restore_check unmarked "$tree/$OUT/A.trace"
   tree="$W/escape-dir-$s"
   make_chain "$tree"
@@ -485,12 +490,23 @@ case_16() {
   test_cmd diff -r "$outside.orig" "$outside"
 }
 
-# (17) An unpack removes the shared-cache mark from a read-only trace as well: `lake unpack` of an archive whose marked
-# trace of A has mode 0444 exits 0, and A's unpacked trace is the packed one without the mark.
+# unwritable MODE PATH: PATH with mode MODE, checked unwritable (for root the mode changes nothing, and the case would
+# have no fault)
+unwritable() {
+  chmod "$1" "$2"
+  if [ -w "$2" ]; then
+    echo "FIXTURE FAILURE: $2 is writable with mode $1"
+    return 1
+  fi
+}
+
+# (17) An unpack removes the shared-cache mark from a read-only trace as well, as a user other than root: `lake unpack`
+# of an archive whose marked trace of A has mode 0444 exits 0, and A's unpacked trace is the packed one without the
+# mark.
 case_17() {
   local pack="$W/readonly-pack-$s" tree="$W/readonly-$s"
   pack_marked "readonly-pack-$s" "$pack.tgz"
-  chmod 444 "$pack/$OUT/A.trace"
+  unwritable 444 "$pack/$OUT/A.trace"
   test_run -d "$pack" pack "$pack-0444.tgz"
   test_cmd "$PYTHON" -c 'import sys, tarfile
 mode = tarfile.open(sys.argv[1]).getmember("./lib/lean/T/A.trace").mode
@@ -503,7 +519,92 @@ del packed["fromRemoteCache"]
 assert got == packed, got' "$pack/$OUT/A.trace" "$tree/$OUT/A.trace"
 }
 
-restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17)
+# marked_members ARCHIVE: the trace members of ARCHIVE with the shared-cache mark, in ARCHIVE's order
+marked_members() {
+  "$PYTHON" -c 'import json, sys, tarfile
+with tarfile.open(sys.argv[1]) as tar:
+    print(*(m.name for m in tar
+            if m.isfile() and m.name.endswith(".trace") and json.load(tar.extractfile(m)).get("fromRemoteCache")))' \
+    "$1"
+}
+
+# rodir_check ARCHIVE TREE STATUS: the unpack of ARCHIVE into TREE (case 18) exited with STATUS 0; each trace and each
+# directory that ARCHIVE holds has its packed permission bits, less the umask, as tar unpacks it for a user other than
+# root; and each trace is the packed one without the shared-cache mark.
+rodir_check() {
+  local fails=0
+  test_cmd "$PYTHON" -c 'import json, os, sys, tarfile
+umask = os.umask(0)
+os.umask(umask)
+wrong = []
+with tarfile.open(sys.argv[1]) as tar:
+    for m in tar:
+        if not (m.isdir() or m.isfile() and m.name.endswith(".trace")):
+            continue
+        path = os.path.join(sys.argv[2], m.name)
+        # Only the permission bits: the directories of the work tree may inherit the set-group-ID bit
+        mode, want = os.stat(path).st_mode & 0o777, m.mode & 0o777 & ~umask
+        if mode != want:
+            wrong.append(f"{m.name}: mode {mode:o}, should be {want:o}")
+        if m.isfile():
+            packed = json.load(tar.extractfile(m))
+            packed.pop("fromRemoteCache", None)
+            got = json.load(open(path))
+            wrong += [f"{m.name}: {k} {got.get(k)!r}, packed without the mark {packed.get(k)!r}"
+                      for k in sorted(got.keys() | packed.keys()) if got.get(k) != packed.get(k)]
+assert not wrong, "\n" + "\n".join(wrong)' "$1" "$2/.lake/build" || fails=1
+  # so that clean.sh can remove the tree
+  if [ -d "$2/$OUT/Z" ]; then chmod u+w "$2/$OUT/Z"; fi
+  test_exp "$3:$fails" = 0:0
+}
+
+# (18) An unpack removes the shared-cache mark from a trace in a directory without write permission as well, as a user
+# other than root. The archive holds A's marked trace, in a writable directory, and Q's (T.Z.Q, built in A's tree and
+# then marked), in T/Z, with T/Z and Q's trace read-only (modes 0555 and 0444). With either trace first, `lake unpack`
+# and a download (case 12) exit 0, each unpacked trace is the packed one without the mark, and each unpacked trace and
+# directory has its packed permission bits, so T/Z is read-only again.
+case_18() {
+  local pack="$W/rodir-pack-$s" status order traces release archive tree
+  pack_marked "rodir-pack-$s" "$pack.tgz"
+  mkdir -p "$pack/T/Z"
+  printf '/-! A module in a directory of its own. -/\ndef q : Nat := 1\n' > "$pack/T/Z/Q.lean"
+  LAKE_CACHE_DIR="$W/rodir-q-$s.cache" build_at "rodir-q-$s" "$pack" T.Z.Q
+  test_cmd "$PYTHON" -c 'import json, sys
+trace = json.load(open(sys.argv[1]))
+assert "fromRemoteCache" not in trace, trace
+open(sys.argv[1], "w").write(json.dumps(dict(trace, fromRemoteCache=True)))' "$pack/$OUT/Z/Q.trace"
+  chmod 444 "$pack/$OUT/Z/Q.trace"
+  unwritable 555 "$pack/$OUT/Z"
+  status=0
+  test_run -d "$pack" pack "$pack-0555.tgz" || status=$?
+  chmod 755 "$pack/$OUT/Z"
+  test_exp "$status" = 0
+  test_cmd "$PYTHON" -c 'import sys, tarfile
+tar = tarfile.open(sys.argv[1])
+modes = [oct(tar.getmember(n).mode & 0o777) for n in ("./lib/lean/T/Z", "./lib/lean/T/Z/Q.trace")]
+assert modes == ["0o555", "0o444"], modes' "$pack-0555.tgz"
+  for order in first last; do
+    traces="./lib/lean/T/Z/Q.trace ./lib/lean/T/A.trace"
+    if [ "$order" = last ]; then traces="./lib/lean/T/A.trace ./lib/lean/T/Z/Q.trace"; fi
+    release="$W/rodir-release-$order-$s"
+    archive="$release/releases/download/release/release.tgz"
+    mkdir -p "$(dirname "$archive")"
+    test_cmd "$PYTHON" "$HERE/mark_archive.py" "--$order" "$pack-0555.tgz" "$archive" ./lib/lean/T/Z
+    test_cmd_eq "$traces" marked_members "$archive"
+    tree="$W/rodir-unpack-$order-$s"
+    make_chain "$tree"
+    status=0
+    test_run -d "$tree" unpack "$archive" || status=$?
+    rodir_check "$archive" "$tree" "$status"
+    tree="$W/rodir-released-$order-$s"
+    make_release_tree "$tree" "$release"
+    status=0
+    test_run -d "$tree" build -v cutoff:release || status=$?
+    rodir_check "$archive" "$tree" "$status"
+  done
+}
+
+restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17 18)
 for n in ${RESTORE_CASES:-}; do
   if [[ " ${restore_cases[*]} " != *" $n "* ]]; then
     echo "FAILURE: RESTORE_CASES names no case $n" >&2

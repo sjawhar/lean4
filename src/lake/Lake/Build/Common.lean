@@ -227,18 +227,30 @@ public def SavedTrace.fromRemoteCache : SavedTrace → Bool
 | .ok data => data.fromRemoteCache && !data.fromArchive
 | _ => false
 
+/-- The rights of the permission bits `mode` (`st_mode & 0o777`). -/
+private def fileRightOf (mode : UInt32) : IO.FileRight :=
+  let acc (bits : UInt32) : IO.AccessRight :=
+    {read := bits &&& 4 != 0, write := bits &&& 2 != 0, execution := bits &&& 1 != 0}
+  ⟨acc (mode >>> 6), acc (mode >>> 3), acc mode⟩
+
 /--
 Removes the shared-cache mark (`BuildMetadata.fromRemoteCache`) from the trace file `traceFile`, as an unpack does: no
 read of this build checked those outputs in the shared cache. Its other fields stay as they are, so a trace that leantar
 wrote keeps leantar's shape. A file that is no JSON object or has no mark stays as it is, and so does one that cannot be
-read: a build that reads it fails (`readTraceFile`). The new trace replaces the file (`writeFileAtomic`), so a read-only
-trace loses its mark too, and an error is thrown when it cannot be replaced.
+read: a build that reads it fails (`readTraceFile`). The trace is rewritten in place, so its directory needs no write
+permission; a read-only trace gets write permission for the rewrite and its permission bits back after it. An error is
+thrown when the trace cannot be written.
 -/
 public def removeRemoteCacheMark (traceFile : FilePath) : IO Unit := do
   let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return
   let .ok trace@(.obj kvs) := Json.parse contents | return
-  if (trace.getObjVal? "fromRemoteCache").isOk then
-    writeFileAtomic traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+  unless (trace.getObjVal? "fromRemoteCache").isOk do return
+  let readOnly? := (← Lean.ModuleUsage.fileMode traceFile).filter (· &&& 0o200 == 0)
+  if let some bits := readOnly? then IO.setAccessRights traceFile (fileRightOf (bits ||| 0o200))
+  try
+    IO.FS.writeFile traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+  finally
+    if let some bits := readOnly? then IO.setAccessRights traceFile (fileRightOf bits)
 
 /--
 Try to read data from a trace file.

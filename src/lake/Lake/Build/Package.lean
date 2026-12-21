@@ -169,23 +169,34 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
 /--
 Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark from each
 trace file that the archive holds (`removeRemoteCacheMark`): `lake pack` keeps each trace as it is. A member that is no
-regular file once unpacked, or whose real path is outside the build directory (an absolute or `..` name, or a member
-under a linked directory), is left as it is, so the rewrite stays inside the build directory.
+regular file once unpacked, or whose real path is outside the build directory (a `..` name or a member under a linked
+directory), is left as it is, so the rewrite stays inside the build directory. Each trace is rewritten on its own, and
+the unpack fails after the last one when any of them keeps the mark.
 -/
 public def Package.unpackBuildArchive (self : Package) (file : FilePath) : LogIO PUnit := do
   untar file self.buildDir
   let root ← IO.FS.realPath self.buildDir
   -- A second pass lists the members: GNU tar and bsdtar print what they extract on other streams and in other forms
   let names ← withBuildSlot <| captureProc {cmd := "tar", args := #["-tzf", file.toString]}
+  let mut marked := 0
   for name in names.split '\n' |>.toStringArray do
+    -- tar unpacks a member with an absolute name under the directory, without the leading `/` that it lists
+    let name := (name.dropWhile '/').toString
     unless (FilePath.mk name).extension == some "trace" do continue
     let traceFile := self.buildDir / name
     let .ok {type := .file, ..} ← traceFile.symlinkMetadata.toBaseIO | continue
     let .ok real ← (IO.FS.realPath traceFile).toBaseIO | continue
     unless root.components.isPrefixOf real.components do continue
-    removeRemoteCacheMark traceFile
+    if let .error e ← (removeRemoteCacheMark traceFile).toBaseIO then
+      logError s!"{traceFile}: could not remove the shared-cache mark: {e}"
+      marked := marked + 1
+  if marked > 0 then
+    error s!"{file}: {marked} unpacked traces keep the shared-cache mark"
 
-/-- Tries to download and unpack a build archive for the package from a URL. -/
+/--
+Tries to download and unpack a build archive for the package from a URL. When the unpack fails, a build directory that
+the unpack made is removed, so that no trace that kept the shared-cache mark is replayed as a checked restore.
+-/
 def Package.fetchBuildArchive
   (self : Package) (url : String) (archiveFile : FilePath)
   (headers : Array String := #[])
@@ -194,9 +205,14 @@ def Package.fetchBuildArchive
   let traceFile := archiveFile.addExtension "trace"
   let upToDate ← buildUnlessUpToDate? (action := .fetch) archiveFile depTrace traceFile do
     download url archiveFile headers
-  unless upToDate && (← self.buildDir.pathExists) do
+  let hadBuildDir ← self.buildDir.pathExists
+  unless upToDate && hadBuildDir do
     updateAction .unpack
-    self.unpackBuildArchive archiveFile
+    try
+      self.unpackBuildArchive archiveFile
+    catch e =>
+      unless hadBuildDir do discard <| (IO.FS.removeDirAll self.buildDir).toBaseIO
+      throw e
 
 @[inline]
 def Package.mkOptBuildArchiveFacetConfig
