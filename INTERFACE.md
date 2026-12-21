@@ -1,9 +1,10 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 14, 2026-12-21.
+Revision 15, 2026-12-21.
 
 Changes:
 
+- Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
   the core modules keep their imports and their compiled code; on F0, the toolchain of Revision 13 compiled 7 of 29,900
@@ -384,3 +385,7 @@ weaker than it could be; the first is why every accepted removal must be confirm
 - A module outside the manifest that imports an analyzed module cannot be protected: its reads are not in the
   analysis.
 - Reach for analyzed modules is Lean's for a legacy importer (section Reach); a module-system file is not analyzed.
+- A workspace module that does `import all Lean.ImportBookkeepingToken` can have its own reads listed as import
+  bookkeeping, which this tool then does not count as needs (the cutoff still counts them as reads); the Lake test
+  `importBookkeepingCensus` watches that the toolchain's own holders of the token stay its four callers, and a
+  workspace's holder shows as that `import all` in its header.

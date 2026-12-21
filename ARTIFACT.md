@@ -3,7 +3,7 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 14 (`.usage` version 22).
+- Implements: INTERFACE.md Revision 15 (`.usage` version 22; Revision 15 changes only the text of section Limits).
 - Commit built: `6c26b168cc93942be99eb889e05e8cd3df86446a` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
   - `gs://theorem-build-io/out/linux/release-integration/6c26b168cc93942be99eb889e05e8cd3df86446a/toolchains/usage-imports-main-89ch5-vbltm.tar.zst`,
@@ -37,7 +37,10 @@ Red first, each test against the toolchain before its fix:
 Lean core: `importModulesCore` is as at the base, and every core module keeps its imports in their order; the emitters
 and `Lean.Elab.Import` add, after them, the module of the readers that record import bookkeeping and an `import all` of
 the code-free `Lean.ImportBookkeepingToken`. `Lean.importModulesDescribed` discovers the closure of `Lean` in
-`importModulesCore`'s order (`tests/elab/importModulesDescribed.lean`).
+`importModulesCore`'s order (`tests/elab/importModulesDescribed.lean`). A workspace module that does `import all
+Lean.ImportBookkeepingToken` can have its own reads listed as import bookkeeping, which `lake usage-imports` then does not
+count as needs, though the cutoff still counts them as reads; the Lake test `importBookkeepingCensus` watches the
+toolchain's own holders of the token (INTERFACE.md, Limits).
 
 Replaces the toolchain of `4664b001e017` (Revision 13; Job `usage-imports-main-l7bc8`, SHA-256
 `8c905ffcc4f2185d26b9b6914f196d9404862c5be2f0cb90b40ca0eedb574011`).
