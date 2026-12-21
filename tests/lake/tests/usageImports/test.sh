@@ -57,13 +57,16 @@ printf 'import T.Mid\ntheorem top : mid = mid := rfl\n' > T/Top.lean
 printf 'def ub : Nat := 3\n' > T/UmbBase.lean
 printf 'import T.UmbBase\ndef um : Nat := ub\n' > T/UmbMid.lean
 printf 'import T.UmbMid\nimport T.UmbBase\ntheorem umb : True := trivial\n' > T/Umb.lean
-# Dotted module names, as ImportCone's fixture has (`UsageImportsFixture.«Notation.only»`): a notation-only module at
-# the root namespace, whose compile reads namespacesExt at the root namespace, and an instance-only one. Revision 8's
-# analyze refused the root namespace in the read set (ImportCone's replay, Job lc-import-r8-inputs-rvznw, log
+# Dotted module names, as ImportCone's fixture has (`UsageImportsFixture.«Notation.only»`): a notation-only module and
+# an instance-only one, each with a `section` at the root namespace, whose compile reads namespacesExt at the root
+# namespace (src/Lean/Elab/BuiltinCommand.lean:49 registers the section's namespace, the root one;
+# src/Lean/Namespace.lean:67 records the read). Revision 8's analyze refused the root namespace in the read set
+# (ImportCone's replay, Job lc-import-r8-inputs-rvznw, log
 # gs://theorem-build-io/out/linux/lean-build-job/lc-import-r8-inputs-rvznw/build.log)
-printf 'notation "⟪⟪" n "⟫⟫" => n + 3\n' > T/Notation.only.lean
+printf 'section\nnotation "⟪⟪" n "⟫⟫" => n + 3\nend\n' > T/Notation.only.lean
 printf 'import T.«Notation.only»\nimport T.Y\ntheorem useDotNota : ⟪⟪(1 : Nat)⟫⟫ = 4 := rfl\n' > T/UseDotNota.lean
-printf 'import T.Cls\ninstance : Coe Bool Wrap := ⟨fun b => Wrap.mk b.toNat⟩\n' > T/Inst.only.lean
+printf 'import T.Cls\nnoncomputable section\ninstance : Coe Bool Wrap := ⟨fun b => Wrap.mk b.toNat⟩\nend\n' \
+  > T/Inst.only.lean
 printf 'import T.Cls\nimport T.«Inst.only»\nimport T.Y\ntheorem useDotInst : ((true : Bool) : Wrap).n = 1 := rfl\n' \
   > T/UseDotInst.lean
 test_run build
