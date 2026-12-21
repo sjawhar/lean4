@@ -108,9 +108,6 @@ public structure ModulePreSetup where
   this build computed the trace: the record the local trace covers.
   -/
   reads : ModuleReads := {}
-  /-- The files the library's extra dependencies put in the key (`needs`), normalized: a compile's record leaves them
-  out, so that they are keyed once. -/
-  declaredFiles : Array String := #[]
   /-- `trace` and `localTrace` before the read record's trace and the usage-cutoff setting (`cutoffTrace`) are mixed in:
   what a compile whose record differs from `reads` mixes its own record into (`ModulePreSetup.tracesWith`). -/
   traceNoReads : BuildTrace := .nil

@@ -998,9 +998,6 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     baseInputs.forM addTrace
     let traceNoReads ← getTrace
     let localNoReads := baseInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
-    let cwd ← IO.currentDir
-    let declaredFiles := traceCaptions extraDepJob.getTrace |>.filterMap fun c =>
-      if c.isEmpty then none else some (normalizePath (cwd / c))
     let presetup : ModulePreSetup := {
       trace := traceNoReads
       localTrace := localNoReads
@@ -1011,7 +1008,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, declaredFiles, traceNoReads, localNoReads, cutoffTrace
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
@@ -2836,7 +2833,7 @@ def Module.buildLean
       let cwd ← IO.currentDir
       let abs (p : FilePath) : String := normalizePath (cwd / p)
       let mut handed : Std.HashSet String := {}
-      for p in presetup.declaredFiles ++ #[abs presetup.srcFile, abs mod.setupFile] ++
+      for p in #[abs presetup.srcFile, abs mod.setupFile] ++
           setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
         handed := handed.insert p
       -- The artifacts of the imports Lake builds: the header's load of them is keyed as Lake keys those modules, and a
