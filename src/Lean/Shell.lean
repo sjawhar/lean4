@@ -15,6 +15,7 @@ import Init.System.Platform
 import Init.Data.String.Lossy
 import Lean.Compiler.Options
 import Std.Async.Process
+import Lean.Util.ReadRecord
 
 /-  Lean companion to  `shell.cpp` -/
 
@@ -561,6 +562,10 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       initLLVM
       profileitIO "LLVM code generation" opts.leanOpts do
         emitLLVM env mainModuleName bc
+  -- The read record (`--reads`, `Lean.ReadRecord`) covers everything the compile reads from here on, imports
+  -- included; it is written after the outputs, as the compile's dependency file. It is started and written here, not
+  -- in `runFrontend`, so that `runFrontend`'s signature and code, which other packages call, stay as they were.
+  if opts.readsFileName?.isSome then ReadRecord.start
   let env? ← Elab.runFrontend contents opts.leanOpts fileName mainModuleName
     opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.jsonOutput opts.errorOnKinds
     #[] opts.printStats setup?
@@ -568,8 +573,9 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
     (usageFileName? := opts.usageFileName?)
-    (readsFileName? := opts.readsFileName?)
     (codegen := codegen)
+  if let some readsFileName := opts.readsFileName? then
+    ReadRecord.write readsFileName
   if let some env := env? then
     if opts.run then
       return ← runMain env opts.leanOpts args

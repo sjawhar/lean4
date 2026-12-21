@@ -470,10 +470,9 @@ row_D13() (
 # D14: a tree built through the service (artifact cache on), then Rx.B changed: Rx.B's request takes each file of
 # Rx.A, and Rx's each file of Rx.A, Rx.B, Rx.C and Rx.M (a module-system module, which has more import files than the
 # `.olean`) that its setup names, one at least of each, by the digest and executable bit of the service's output, with
-# no path. A fresh tree on the first's Lake cache and service does not restore Rx.A from the cache: the entry's read
-# record is the marker of a compile whose reads were not recorded (the service records none), and nothing restores
-# such an entry into another tree (`ModulePreSetup.readsKnown`), so Rx.A's request goes to the service, which answers
-# from its action cache, and Rx.B's request (another change) takes Rx.A's files by the same digests
+# no path. A fresh tree on the first's Lake cache and service restores Rx.A from the cache with the entry's record
+# (under the key of a service compile, `Module.fetchRemote`), sends no request for it, and Rx.B's request (another
+# change) takes Rx.A's files by the same digests
 row_D14() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D14-first; logs D14-first
@@ -488,10 +487,10 @@ row_D14() (
   enter D14-fresh; export FAKE_CAS="$DW/D14-first.cas" LAKE_CACHE_DIR="$DW/D14-first.cache"; logs D14-fresh
   printf '\ndef b3 := b + 2\n' >> Rx/B.lean
   test_run build Rx.B
-  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
+  test_cmd_eq "LeanModule:Rx.B" run_seq
   test_cmd by_digest Rx.B Rx.A "$DW/D14-first.fake.log"
   check_lines "$DW/D14-fresh.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=cached,action=digest,outputs=digests' --expect 'Rx.B:result=executed'
+    --expect 'Rx.A:result=local-cache,action=digest,outputs=digests' --expect 'Rx.B:result=executed'
 )
 
 # D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
@@ -598,4 +597,36 @@ row_D19() (
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
 )
 
-run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16 D17 D18 D19
+# D20: a tree built through the service (artifact cache on): each module's outputs carry the marker of a compile whose
+# reads were not recorded, and are cached under the key with that marker. A fresh tree in service mode on that cache,
+# which has no record of the modules, looks that key up after its own (`Module.fetchRemote`): it restores Rx.A and
+# Rx.B, with their markers, and sends no request (an exact replay of the same service actions). After a change of
+# Rx.A, Rx.B's import, nothing restores Rx.B (no entry has its new inputs, and nothing keeps a module whose read
+# record is not known): its request goes to the service. A fresh tree outside service mode on the same cache never
+# computes the key of a service compile: it compiles both modules, and their records are known
+row_D20() (
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter D20-first; logs D20-first
+  test_run build Rx.B
+  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
+  enter D20; export FAKE_CAS="$DW/D20-first.cas" LAKE_CACHE_DIR="$DW/D20-first.cache"; logs D20
+  test_run build Rx.B
+  test_cmd_eq "" run_seq
+  check_lines "$DW/D20.jsonl" --modules Rx.A,Rx.B --expect '*:result=local-cache,action=digest,outputs=digests'
+  test_cmd grep -q '"recorded":false' .lake/build/lib/lean/Rx/B.reads.json
+  logs D20-change
+  printf '\ndef unusedA := 0\n' >> Rx/A.lean
+  test_run build Rx.B
+  test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
+  enter D20-local; export LAKE_CACHE_DIR="$DW/D20-first.cache"; logs D20-local
+  (
+    unset LAKE_REMOTE_EXEC
+    test_out "Built Rx.A" -v build Rx.B
+    match_text "Built Rx.B" produced.out
+  )
+  test_cmd_eq 0 count_method run
+  test_cmd grep -q '"known":true' .lake/build/lib/lean/Rx/A.reads.json
+  test_cmd grep -q '"known":true' .lake/build/lib/lean/Rx/B.reads.json
+)
+
+run_rows D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16 D17 D18 D19 D20

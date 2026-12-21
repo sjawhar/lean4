@@ -249,11 +249,13 @@ row_L5g() (
 )
 
 # L5h: L5f's tree A with service mode unset, which marks nothing: after the unpack under `--no-build`, each trace is the
-# one that the archive holds, byte for byte, and the Lake cache entry of the unpacked outputs has no `fromArchive`
+# one that the archive holds, byte for byte, and the Lake cache entry of the unpacked outputs has no `fromArchive`. The
+# seed builds with service mode unset too: a tree outside service mode never receives a service compile's outputs,
+# whose reads were not recorded (digests D20), so its archives are of local compiles
 row_L5h() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
-  archive_seed L5h
+  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_ARTIFACT_CACHE=true
   unset LAKE_REMOTE_EXEC
+  archive_seed L5h
   enter L5h; export LAKE_CACHE_DIR="$LW/L5h-seed.cache"
   test_run build --no-build Rx
   archive_traces L5h plain

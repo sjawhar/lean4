@@ -3807,10 +3807,17 @@ Untraced outputs (`ModuleOutputArtifacts.untraced`) get none of these: this buil
 and after the service's run, of the descriptions of its outputs. Returns `none` when the fallback `local` applies
 (`useService`, `retryWhileUnavailable`): the caller then fetches the module on this machine (`fetchLocal`) and sets
 the module's line. Every other path sets the line (`line`).
+
+A service compile's outputs carry the marker of a compile whose reads were not recorded, and are traced and cached
+under the key with that marker (`Lake.ModuleReads`). A tree that has no record of the module (it never built it) looks
+that key up in the Lake cache too, after its own: a hit is an exact replay of the same service action, whose key covers
+every input the action was given. A tree outside service mode never computes that key, so it never restores the
+outputs of a compile whose reads were not recorded.
 -/
 def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
     (savedTrace : SavedTrace)
-    (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → JobM (Option ModuleOutputArtifacts))
+    (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → Option (ModulePreSetup × Hash) →
+      JobM (Option ModuleOutputArtifacts))
     (stamp : ModuleOutputDescrs → JobM Unit) : JobM (Option ModuleOutputArtifacts) := do
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -3828,9 +3835,20 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let needRecord := needServiceRecord s usage
   let restore : JobM (Option ModuleOutputArtifacts) := do
     line.found.set none
-    if let some arts ← fromCache savedTrace needRecord then
+    if let some arts ← fromCache savedTrace needRecord none then
       line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
       return some arts
+    -- With no record of the module here, the key of a service compile of its inputs, which a Lake cache entry of
+    -- another tree's service build has
+    unless (← mod.readsFile.pathExists) do
+      let marker := presetup.withReads .notRecordedMarker (← ModuleReads.notRecordedMarker.trace?)
+      let markerTrace ← mod.retrace marker s
+      line.found.set none
+      if let some arts ← fromCache savedTrace needRecord (some (marker, markerTrace.hash)) then
+        setTrace markerTrace
+        serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name markerTrace.hash))
+        line.outcome.set ((← line.found.get).getD (.ofRecord "local-cache" none))
+        return some arts
     return none
   let cacheFirst := cacheWith? == some false
   if cacheFirst then
@@ -4157,9 +4175,11 @@ where
       (remoteRead := true) (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
-    -- A cache entry replaces the module's outputs: only for a module whose read record is known (an entry written
-    -- under a record that is not known is never restored, also not into a fresh tree)
-    unless presetup.readsKnown do return .incomplete savedTrace none
+    -- An entry's key covers every input of its compile, so a hit is an exact replay. Outside service mode (`line?`
+    -- none), a module whose read record is not known restores nothing: such a record is a service compile's marker or a
+    -- lost record, and a tree outside service mode never receives the outputs of a compile whose reads were not
+    -- recorded. In service mode the hit is the same service action (`Module.fetchRemote`).
+    unless presetup.readsKnown || line?.isSome do return .incomplete savedTrace none
     -- An archive of this input that this process could not unpack is not tried again.
     if (← rejectedArchives.atomically (return (← get).contains (mod.archiveKey inputHash)) : Bool) then
       return .incomplete savedTrace none
@@ -4336,20 +4356,25 @@ where
     if compiledFor == inputHash then return
     queueRemoteAlias mod.pkg inputHash mod.name.toString presetup.srcHash compiledFor
   fromLocalCache (presetup : ModulePreSetup) (line : ModuleLine) (savedTrace : SavedTrace)
-      (needRecord : Option RemoteExec.Record → Bool → JobM Bool) : JobM (Option ModuleOutputArtifacts) := do
+      (needRecord : Option RemoteExec.Record → Bool → JobM Bool)
+      (other? : Option (ModulePreSetup × Hash) := none) : JobM (Option ModuleOutputArtifacts) := do
+    -- `other?`: the pre-setup and input hash of the key of a service compile (`Module.fetchRemote`)
+    let (presetup, inputHash?) := match other? with
+      | some (p, h) => (p, some h)
+      | none => (presetup, none)
     let restore? : Option Bool ←
       if (← mod.pkg.isArtifactCacheWritable) then some <$> mod.pkg.restoreAllArtifacts
       else if (← mod.pkg.isArtifactCacheReadable) then pure (some true)
       else pure none
     let some restore := restore? | return none
     match ← fetchFromCache? presetup savedTrace restore (some line) (remoteRead := false)
-        (needRecord := needRecord) with
+        (needRecord := needRecord) (inputHash? := inputHash?) with
     | .complete arts => return some arts
     | .incomplete savedTrace (some ltar) =>
       -- An archive can contain every output without separate cache entries. Its trace and bytes
       -- must still verify before those unpacked outputs can be reused.
       let .ok data := savedTrace | return none
-      let inputHash := (← getTrace).hash
+      let inputHash := inputHash?.getD (← getTrace).hash
       unless data.depHash == inputHash do return none
       let writable ← mod.pkg.isArtifactCacheWritable
       let cacheWith? := if writable then some restore else none
@@ -4388,7 +4413,8 @@ where
       if let some arts ← stampedOutputs? presetup s savedTrace then
         line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
         return .done arts
-    if let some arts ← mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
+    if let some arts ← mod.fetchRemote presetup s line savedTrace
+        (fun t needRecord other? => fromLocalCache presetup line t needRecord other?)
         (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) then
       return .done arts
     let result ← fallbackResult
