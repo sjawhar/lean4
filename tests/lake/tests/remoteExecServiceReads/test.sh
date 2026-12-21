@@ -18,11 +18,29 @@
 #   handed      (control) T.R reads the handed `data/keyed.txt`: its verdict is known and the second build sends
 #               nothing for it (KEPT), else RESENT or NOT KNOWN
 #   scratch     (control) T.S writes and reads a file of its own (`IO.FS.withTempFile`): KEPT, else RESENT
-# The script exits 0 when undeclared is NO GAP, metadata, listing and lookup are NO KEY, and the controls are KEPT.
+#   tmp         T.Tm reads a file at a fixed name under /tmp, made before the first build: NO KEY, else KEPT
+#   realpath    T.Rp takes the real path of the handed `data/keyed.txt`: NO KEY, else KEPT
+#   create      T.Cr creates `data/made.txt` with `.writeNew` and removes it: NO KEY, else KEPT
+#   init        T.In imports T.Ii, whose `initialize` code searches the search path for `Zz.M`: NO KEY, else KEPT
+#   r4          T.Q, with the usage cutoff on, reads the `.olean` of its import T.Qa at compile time (seal-red R4):
+#               NO KEY, else KEPT
+#   r4-cached   (a copy of the tree, whose first build the fake answers from its action cache, so T.Q's record is
+#               restored, not compiled) T.Q is sent again at the copy's next build: NO KEY, else KEPT
+#   renamed     (a tree of its own) T.Rn lists a directory it made with `IO.FS.createTempDir` after a writer outside
+#               the compile renamed an entry into it (the runtime holds the compile between the two): NO KEY, else KEPT
+# A no-key row also requires that the second build sent the module again, that its warning names its path, that it
+# has no usage key (no `.usekey`, no part `k` in its pack) and that Lake's cache holds nothing of its outputs (else
+# KEYED OR PUBLISHED). The script exits 0 when undeclared is NO GAP, the other no-key rows are NO KEY, the controls
+# are KEPT and the hook check is SAME.
 
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
+# Lake's cache records what it publishes, which the no-key rows check
+export LAKE_ARTIFACT_CACHE=true
+TMPFILE=$(mktemp /tmp/lake-remoteExecServiceReads-XXXXXX)
+trap 'rm -f "$TMPFILE"' EXIT
+printf 'tmp\n' > "$TMPFILE"
 
 tree="$W/svc"
 make_pkg "$tree" svc
@@ -66,6 +84,49 @@ cat > "$tree/T/R.lean" <<'LEAN'
 #eval show IO Unit from do IO.println s!"SVC-KEYED: {(← IO.FS.readFile "data/keyed.txt").trimAscii.copy}"
 def svcR : Nat := 1
 LEAN
+cat > "$tree/T/Tm.lean" <<LEAN
+/-! Reads a file at a fixed name under /tmp. -/
+#eval show IO Unit from do IO.println s!"SVC-TMP: {(← IO.FS.readFile "$TMPFILE").trimAscii.copy}"
+def svcTm : Nat := 1
+LEAN
+cat > "$tree/T/Rp.lean" <<'LEAN'
+/-! Takes the real path of the handed `data/keyed.txt`. -/
+#eval show IO Unit from do discard <| IO.FS.realPath "data/keyed.txt"
+def svcRp : Nat := 1
+LEAN
+cat > "$tree/T/Cr.lean" <<'LEAN'
+/-! Creates `data/made.txt` and removes it. -/
+#eval show IO Unit from do
+  let h ← IO.FS.Handle.mk "data/made.txt" .writeNew
+  h.putStr "x"
+  h.flush
+  IO.FS.removeFile "data/made.txt"
+def svcCr : Nat := 1
+LEAN
+cat > "$tree/T/Ii.lean" <<'LEAN'
+import Lean
+/-! Searches the search path for `Zz.M` in its initializer. -/
+initialize svcSearch : String ← do
+  return toString (← Lean.SearchPath.findModuleWithExt (← Lean.searchPathRef.get) "olean" `Zz.M)
+LEAN
+cat > "$tree/T/In.lean" <<'LEAN'
+import T.Ii
+/-! Loads T.Ii, whose initializer searches. -/
+#eval IO.println s!"SVC-INIT: {svcSearch}"
+def svcIn : Nat := 1
+LEAN
+printf '/-! An import that T.Q reads. -/\ndef svcQa : Nat := 1\n' > "$tree/T/Qa.lean"
+cat > "$tree/T/Q.lean" <<'LEAN'
+import Lean
+import T.Qa
+/-! Reads the `.olean` of its import T.Qa at compile time. -/
+open Lean in
+#eval show CoreM Unit from do
+  -- M's `.olean` in the first `LEAN_PATH` entry, not through `findOLean`, whose search is an observation of its own
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "Qa.olean"
+  IO.println s!"SVC-R4: {(← IO.FS.readBinFile f).size}"
+def svcQ : Nat := svcQa
+LEAN
 cat > "$tree/T/S.lean" <<'LEAN'
 /-! Writes and reads a file of its own. -/
 #eval show IO Unit from do
@@ -75,7 +136,7 @@ cat > "$tree/T/S.lean" <<'LEAN'
 def svcS : Nat := 1
 LEAN
 
-targets=(T.D T.Mt T.L T.F T.R T.S)
+targets=(T.D T.Mt T.L T.F T.R T.S T.Tm T.Rp T.Cr T.In T.Q)
 remote_build b1 "$tree" "${targets[@]}"
 printf 'two\n' > "$tree/data/input.txt"
 rc=0
@@ -93,20 +154,123 @@ elif was_sent T.D && grep -q 'SVC-VALUE: two' "$W/b2.out"; then
 else
   results+=("undeclared: INVALID (sent: $(was_sent T.D && echo yes || echo no))")
 fi
-for c in metadata:T.Mt listing:T.L lookup:T.F; do
-  if was_sent "${c#*:}"; then results+=("${c%%:*}: NO KEY"); else results+=("${c%%:*}: KEPT"); fi
-done
+# nokey_row NAME MOD PATH-PART: a no-key row's result (see the header)
+nokey_row() {
+  local name=$1 mod=$2 part=$3 m=${2#T.}
+  if ! was_sent "$mod"; then results+=("$name: KEPT"); return; fi
+  if grep -q "$mod: its compile observed '[^']*$part" "$W/b2.out" && no_key_published_nothing "$tree" "$m"; then
+    results+=("$name: NO KEY")
+  else results+=("$name: KEYED OR PUBLISHED"); fi
+}
+# no_key_published_nothing TREE MOD: MOD has no usage key, and Lake's cache holds no file with the bytes of its `.olean`
+no_key_published_nothing() {
+  local lib="$1/$OUT" f
+  if [ -e "$lib/$2.usekey" ]; then echo "USEKEY: $lib/$2.usekey exists"; return 1; fi
+  if usepack_has "$lib/$2.usepack" k; then echo "USEKEY: $lib/$2.usepack holds a key"; return 1; fi
+  [ -d "$LAKE_CACHE_DIR" ] || return 0
+  while IFS= read -r -d '' f; do
+    if cmp -s "$f" "$lib/$2.olean"; then echo "PUBLISHED: $f has the bytes of $2.olean"; return 1; fi
+  done < <(find "$LAKE_CACHE_DIR" -type f -print0)
+}
+nokey_row metadata T.Mt data/keyed.txt
+nokey_row listing T.L "data'"
+nokey_row lookup T.F data/absent.txt
+nokey_row tmp T.Tm "$TMPFILE"
+nokey_row realpath T.Rp data/keyed.txt
+nokey_row create T.Cr data/made.txt
+nokey_row init T.In "Zz"
+nokey_row r4 T.Q "Qa.olean"
+# r4-cached: a copy of the tree, sharing the fake's action cache
+cp -r "$tree" "$W/svc2" && rm -rf "$W/svc2/.lake"
+remote_build c1 "$W/svc2" T.Q
+remote_build c2 "$W/svc2" T.Q
+if ! grep -q '[1-9][0-9]* cached' "$W/c1.out"; then results+=("r4-cached: INVALID (the first build compiled T.Q)")
+elif ! run_targets c2 | grep -qx T.Q; then results+=("r4-cached: KEPT")
+elif grep -q "T.Q: its compile observed '[^']*Qa.olean" "$W/c1.out" && no_key_published_nothing "$W/svc2" Q; then
+  results+=("r4-cached: NO KEY")
+else results+=("r4-cached: KEYED OR PUBLISHED"); fi
+# the undeclared read: no stale value (above), and the no-key checks
+case "${results[0]}" in
+  "undeclared: NO GAP")
+    if ! grep -q "T.D: its compile observed '[^']*data/input.txt" "$W/b2.out" || ! no_key_published_nothing "$tree" D
+    then results[0]="undeclared: KEYED OR PUBLISHED"; fi ;;
+esac
 if was_sent T.R; then results+=("handed: RESENT")
 elif ! grep -q '"known":true' "$tree/$OUT/R.reads.json"; then results+=("handed: NOT KNOWN")
 else results+=("handed: KEPT"); fi
 if was_sent T.S; then results+=("scratch: RESENT"); else results+=("scratch: KEPT"); fi
 for m in D Mt L F R S; do echo "verdict T.$m: $(cat "$tree/$OUT/$m.reads.json" 2>/dev/null)"; done
 
+# renamed: a tree of its own, with its temporary directories in `rn-tmp` (declared, so the service gets it)
+rn="$W/rn"
+make_pkg "$rn" svc
+mkdir -p "$W/rn-tmp"
+cat > "$rn/T/Rn.lean" <<'LEAN'
+/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/
+#eval show IO Unit from do
+  let d ← IO.FS.createTempDir
+  IO.FS.writeFile (d / "mine.txt") "m"
+  discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-svcrn")
+  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
+  IO.println s!"SVC-RN: {names.toList}"
+def svcRn : Nat := 1
+LEAN
+printf 'e' > "$W/rn-entry.txt"
+( for _ in $(seq 1 3000); do
+    if [ -e "$W/rn-gate.waiting" ]; then
+      # the compile's own directory, which holds its `mine.txt` (the fake's input roots are under `rn-tmp` too)
+      for dd in "$W/rn-tmp"/*/ "$W/rn-tmp"/*/*/; do
+        if [ -e "$dd/mine.txt" ]; then mv "$W/rn-entry.txt" "$dd/entry.txt"; break; fi
+      done
+      touch "$W/rn-gate"
+      exit 0
+    fi
+    sleep 0.05
+  done ) &
+TMPDIR="$W/rn-tmp" LAKE_LEAN_ENV=TMPDIR LAKE_TEST_HOLD_AFTER="lake-test-hold-svcrn=$W/rn-gate" \
+  remote_build rn1 "$rn" T.Rn
+# the first build's compile listed the renamed entry, so it has no key (the second's lists none, and is keyed)
+rn_clean=no
+if no_key_published_nothing "$rn" Rn; then rn_clean=yes; fi
+TMPDIR="$W/rn-tmp" LAKE_LEAN_ENV=TMPDIR remote_build rn2 "$rn" T.Rn
+if ! grep -q 'SVC-RN: .*entry.txt' "$W/rn1.out"; then results+=("renamed: INVALID (no entry renamed in)")
+elif ! run_targets rn2 | grep -qx T.Rn; then results+=("renamed: KEPT")
+elif grep -q "T.Rn: its compile observed '[^']*rn-tmp" "$W/rn1.out" && [ $rn_clean = yes ]; then
+  results+=("renamed: NO KEY")
+else results+=("renamed: KEYED OR PUBLISHED"); fi
+
+# The test hook that holds a compile (`LAKE_TEST_HOLD_AFTER`) changes a service request only when it is set: the same
+# module, in two trees, without it and with a hold that matches no path. Without it the action's `env` holds only
+# `LEAN_PATH`, as the request built before the hook did; with it, the action without `LEAN_TEST_HOLD_AFTER` is
+# byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this machine).
+for h in 0 1; do
+  make_pkg "$W/hold$h" svc
+  printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
+done
+# (with the artifact cache off: the second tree would restore T.H from the first's outputs, and send nothing)
+LAKE_ARTIFACT_CACHE=false remote_build hold0 "$W/hold0" T.H
+LAKE_ARTIFACT_CACHE=false LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
+if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
+import json, sys
+def action(path):
+    lines = [json.loads(l) for l in open(path) if l.strip()]
+    assert len(lines) == 1, f"{path}: {len(lines)} actions"
+    return lines[0]
+a0, a1 = action(sys.argv[1]), action(sys.argv[2])
+assert sorted(a0["env"]) == ["LEAN_PATH"], f"env without the hook: {sorted(a0['env'])}"
+assert a1["env"].pop("LEAN_TEST_HOLD_AFTER", None) is not None, "the hook did not reach the request"
+assert json.dumps(a0, sort_keys=True) == json.dumps(a1, sort_keys=True), "the hook changed more than its variable"
+PY
+then results+=("hook-request: SAME")
+else results+=("hook-request: DIFFERS"); fi
+
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 ok=1
 for r in "${results[@]}"; do
   case "$r" in
     "undeclared: NO GAP"|"metadata: NO KEY"|"listing: NO KEY"|"lookup: NO KEY"|"handed: KEPT"|"scratch: KEPT") ;;
+    "hook-request: SAME"|"tmp: NO KEY"|"realpath: NO KEY"|"create: NO KEY"|"init: NO KEY"|"renamed: NO KEY") ;;
+    "r4: NO KEY"|"r4-cached: NO KEY") ;;
     *) ok=0 ;;
   esac
 done

@@ -72,8 +72,9 @@ keeps it. Sub-cases, by how it reads:
              else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
              (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
 Rule rows (`rule_case`, c-seal's layer-1 cases), each one tree built twice, in both ways, with only the path the row
-observes changed between the builds (`RULE_CHANGE`): a no-key row's second build must compile `T.N` again, warn that
-the key does not determine the observation, naming the path, and print the value a fresh build prints (NO KEY), else
+observes changed between the builds (`rule_change`): a no-key row's second build must compile `T.N` again, warn that
+the key does not determine the observation, naming the path, and print the value a fresh build prints, with no usage key
+for `T.N` and nothing of its outputs in the row's own Lake cache (NO KEY; KEYED OR PUBLISHED if it wrote either), else
 KEPT (stale); a keyed row's second build, after an edit that changes nothing it reads, must keep `T.N` with no warning
 (KEPT), else NO KEY:
   nokey-read      reads `data/other.txt`, which nothing declares; it changes
@@ -326,6 +327,14 @@ def choose_path_dir():
         return f"{PATH_DIR}, declared in LAKE_LEAN_ENV=PATH (/usr/local/bin is not writable)"
 
 
+def show(out):
+    """Prints a build's lines that decide a row (its values, warnings, errors and which modules it built); the whole
+    output is in the build's log, whose tail the driver prints for a row that fails (ctest keeps only so much)."""
+    for line in out.splitlines():
+        if re.search(r'LAYER1-VALUE|warning:|error:|Built T\.|Replayed T\.|its key|usage cutoff: decision', line):
+            print(line[:400], flush=True)
+
+
 def run(p, label, cutoff, extra=None):
     env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"} | (extra or {})
     cmd = LAKE + ["build", "-v", "T.N"]
@@ -333,7 +342,7 @@ def run(p, label, cutoff, extra=None):
     print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
     r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (ROOT / (label + ".log")).write_text(r.stdout)
-    print(r.stdout, end="", flush=True)
+    show(r.stdout)
     print("EXIT:", label, r.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', r.stdout)
     built = re.search(r'\bBuilt T\.N(?:\s|$)', r.stdout) is not None
@@ -361,7 +370,7 @@ def run_changing(p, label):
     (GATES / "go").touch()
     out, _ = proc.communicate(timeout=300)
     (ROOT / (label + ".log")).write_text(out)
-    print(out, end="", flush=True)
+    show(out)
     print("EXIT:", label, proc.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
     # The build says why the compile has no key: the file it read is not the one its key holds
@@ -458,6 +467,34 @@ RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadat
              "nokey-rewind": "data/sel.txt"}
 
 
+def no_usekey(t):
+    """Whether `T.N` has no usage key: no `.usekey` and no part `k` in its pack (`Lake.UsagePack`'s header line)."""
+    lib = t / ".lake/build/lib/lean/T"
+    if (lib / "N.usekey").exists():
+        print(f"USEKEY: {lib / 'N.usekey'} exists", flush=True)
+        return False
+    pack = lib / "N.usepack"
+    if not pack.exists():
+        return True
+    header = pack.read_bytes().split(b"\n", 1)[0].decode()
+    if "k=-" not in header.split():
+        print(f"USEKEY: {pack} holds a key: {header}", flush=True)
+        return False
+    return True
+
+
+def published_nothing(t, cache):
+    """Whether Lake's cache `cache` holds no file with the bytes of `T.N`'s `.olean` or `.ilean`."""
+    lib = t / ".lake/build/lib/lean/T"
+    outs = {f.read_bytes() for f in (lib / "N.olean", lib / "N.ilean") if f.exists()}
+    hits = [f for f in cache.rglob("*") if f.is_file() and f.read_bytes() in outs] if cache.exists() else []
+    for f in hits:
+        print(f"PUBLISHED: {f.relative_to(cache)} has the bytes of an output of T.N", flush=True)
+    if cache.exists():
+        print(f"CACHE: {sorted(str(f.relative_to(cache)) for f in cache.rglob('*') if f.is_file())[:40]}", flush=True)
+    return not hits
+
+
 def names_path(label, part):
     """Whether the build's warning that the key does not determine an observation names `part` of its path."""
     return any(WARNING in l and part in l for l in (ROOT / (label + ".log")).read_text().splitlines())
@@ -507,9 +544,12 @@ def rule_case(name, way):
     tmpfile.write_text("a\n")
     rule_tree(t, body.replace("@TMPFILE@", str(tmpfile)), declared)
     (t / "data/link").symlink_to("sel.txt")
-    r0 = run(t, f"{name}-{way}-0", cutoff)
+    # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
+    cache = ROOT / f"{name}-{way}-cache"
+    cached = {} if name in KEYED_RULES else {"LAKE_CACHE_DIR": str(cache), "LAKE_ARTIFACT_CACHE": "true"}
+    r0 = run(t, f"{name}-{way}-0", cutoff, cached)
     rule_change(name, t)
-    r1 = run(t, f"{name}-{way}-1", cutoff)
+    r1 = run(t, f"{name}-{way}-1", cutoff, cached)
     # The fresh value after the change: a tree of the second state built from scratch
     fresh_t = ROOT / f"{name}-{way}-fresh"
     shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
@@ -521,7 +561,7 @@ def rule_case(name, way):
     elif keyed:
         status = "KEPT" if not r1["built"] and not warned(label) else "NO KEY"
     elif r1["built"] and warned(label) and r1["value"] == fresh["value"] and names_path(label, RULE_PATH[name]):
-        status = "NO KEY"
+        status = "NO KEY" if no_usekey(t) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
@@ -560,7 +600,7 @@ def run_held(p, label, cutoff, holds, extra=None):
         g.touch()
     out, _ = proc.communicate(timeout=300)
     (ROOT / (label + ".log")).write_text(out)
-    print(out, end="", flush=True)
+    show(out)
     print("EXIT:", label, proc.returncode, "held at every probe:", held_all, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
     return dict(exit=proc.returncode if held_all else 1, value=vals[-1] if vals else None,
@@ -581,7 +621,7 @@ def renamed_case(way):
         '  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
         f'  {hold_probe("renamed")}\n'
         '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n'
-        '  IO.println s!"LAYER1-VALUE: {names.toList}"\n  IO.FS.removeDirAll d\n')
+        '  IO.println s!"LAYER1-VALUE: {names.toList}"\n')
     entry = GATES / f"entry-{way}.txt"
     entry.write_text("e")
     def rename_in():
@@ -590,15 +630,19 @@ def renamed_case(way):
             entry.rename(made[0] / "entry.txt")
             print("RENAMED: an entry into", made[0], flush=True)
     # The compile's temporary directory is under `TMPDIR`, which the compile gets as a declared variable
-    extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir)}
+    cache = ROOT / f"renamed-{way}-cache"
+    extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir), "LAKE_CACHE_DIR": str(cache),
+             "LAKE_ARTIFACT_CACHE": "true"}
     r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
+    # The first build's compile listed the renamed entry, so it has no key: no usage key, nothing in the cache
+    clean0 = no_usekey(t) and published_nothing(t, cache)
     r1 = run(t, f"renamed-{way}-1", cutoff, extra)
     # The first build's compile listed the renamed entry: no key, which it names; the second build compiles again
     label = f"renamed-{way}-0"
     if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
         status = "INVALID"
     elif r1["built"] and names_path(label, str(tmpdir)):
-        status = "NO KEY"
+        status = "NO KEY" if clean0 else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
@@ -684,6 +728,12 @@ for n in names:
         case(c, w)
 shutil.rmtree(GATES, ignore_errors=True)
 (ROOT / "results.json").write_text(json.dumps(RESULTS, indent=2))
-print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
 ok = lambda r: r.get("ok", r["status"] in ("NO GAP", "SKIPPED"))
+# The logs of each failing row's builds, last lines first-built first
+for r in RESULTS:
+    if not ok(r):
+        for log in sorted(ROOT.glob(f"{r['name']}*.log")):
+            print(f"=== {log.name} (last 60 lines)", flush=True)
+            print("\n".join(log.read_text().splitlines()[-60:]), flush=True)
+print("LAYER1-SUMMARY:", json.dumps([(r["name"], r["status"]) for r in RESULTS]), flush=True)
 raise SystemExit(0 if RESULTS and all(ok(r) for r in RESULTS) else 1)

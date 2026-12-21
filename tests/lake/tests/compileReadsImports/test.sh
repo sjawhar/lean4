@@ -5,15 +5,22 @@
 # in the key, so a read of those bytes that the record does not see escaped it.
 #
 # `T.M` holds `theorem T.m1`; state 1 adds `@[simp] theorem T.m2`. `T.N` imports `T.M` and prints a value it reads at
-# compile time. Cases:
+# compile time, from M's `.olean` in the first `LEAN_PATH` entry (not through `findOLean`, whose search of the search
+# path is an observation of its own, so that the read is the case's one observation its key does not determine). Cases:
 #   r4c_readmoduledata_consts  N reads M's `.olean` with `readModuleData` and prints `constNames.size`
 #   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
+#   r4m_binfile_module         r4b_binfile in module form (M and N are `module` files, M's theorems public), with
+#                              the artifacts restored into the build directory (LAKE_RESTORE_ARTIFACTS), so that the
+#                              `.olean` N reads is the import artifact Lake hands it: Lake hands plain imports to no
+#                              compile, and without the restore it hands the cache's file
 #   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
 #                              so the header's own load of M is not a recorded read)
 # Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for the control), the reference (a fresh
 # cutoff-on build of state 1), then one tree: state 0 with the cutoff on, the edit, state 1 with the cutoff on. Result:
 #   GAP     state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
-#   NO GAP  state 1 recompiled N, which printed the reference's value
+#   NO GAP  state 1 recompiled N, which printed the reference's value, and (Verification v43, a read case) warned
+#           naming M's `.olean`, wrote no usage key for N and published nothing of N's outputs to the tree's own Lake
+#           cache (else KEYED OR PUBLISHED)
 #   KEPT    state 1 kept N, which printed the reference's value (the control's expected result)
 #   INVALID a build failed, or the fresh builds agree in a read case
 # The script exits 0 when the read cases are NO GAP and the control is KEPT.
@@ -21,27 +28,35 @@ source ../common.sh
 
 ./clean.sh
 mkdir -p work && cd work
-: "${CASES=r4c_readmoduledata_consts r4b_binfile c_plainimport}"
+: "${CASES=r4c_readmoduledata_consts r4b_binfile r4m_binfile_module c_plainimport}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
-edit() { printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"; }
+edit() {
+  case "$1" in
+    *_module*) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+  esac
+}
 
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra theorem)
 mk() {
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
-  printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+  case "$2" in
+    *_module) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+  esac
   [ "$3" = 1 ] && edit "$1"
   local body
   case "$2" in
     r4c_readmoduledata_consts) body='#eval show CoreM Unit from do
-  let f ← findOLean `T.M
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
   let (md, _) ← readModuleData f
   IO.println s!"value of N: consts={md.constNames.size}"
 ' ;;
-    r4b_binfile) body='#eval show CoreM Unit from do
-  let f ← findOLean `T.M
+    r4b_binfile | r4m_binfile_module) body='#eval show CoreM Unit from do
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
   let bytes ← IO.FS.readBinFile f
   IO.println s!"value of N: bytes={bytes.size}"
 ' ;;
@@ -49,18 +64,38 @@ mk() {
   IO.println s!"value of N: same"
 ' ;;
   esac
-  { printf 'import Lean\nimport T.M\nopen Lean\n\n'; printf '%s' "$body"; } > "$1/T/N.lean"
+  case "$2" in
+    *_module) { printf 'module\nmeta import Lean\nimport T.M\nopen Lean\n\n'; printf '%s' "$body"; } > "$1/T/N.lean" ;;
+    *) { printf 'import Lean\nimport T.M\nopen Lean\n\n'; printf '%s' "$body"; } > "$1/T/N.lean" ;;
+  esac
   printf 'import T.N\n' > "$1/T.lean"
 }
 # (`common.sh` runs this script with `set -euo pipefail`: a lookup that finds nothing, or a build that fails, must not
 # end it, so each is guarded)
 value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
 decision() { grep -oE 'usage cutoff: decision T\.N.*' "$1" | tail -n 1 || true; }
-# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code
+# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code. The one tree of each
+# case has a Lake cache of its own with the artifact cache on (`DIR.cache`)
 build() {
-  local rc=0
-  (cd "$1" && LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
+  local rc=0 cache=
+  case "$1" in *-f0|*-f1|*-r1) ;; *) cache="$PWD/$1.cache" ;; esac
+  local restore=false
+  case "$1" in *_module*) [ -z "$cache" ] || restore=true ;; esac
+  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$([ -n "$cache" ] && echo true || echo false) \
+    LAKE_RESTORE_ARTIFACTS=$restore LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) \
+    > "$2" 2>&1 || rc=$?
   echo "$rc"
+}
+# no_key_published_nothing DIR: N has no usage key (no `.usekey`, no part `k` in its pack), and DIR's Lake cache holds
+# no file with the bytes of its `.olean`
+no_key_published_nothing() {
+  local lib="$1/.lake/build/lib/lean/T" f
+  if [ -e "$lib/N.usekey" ]; then echo "USEKEY: $lib/N.usekey exists"; return 1; fi
+  if usepack_has "$lib/N.usepack" k; then echo "USEKEY: $lib/N.usepack holds a key"; return 1; fi
+  [ -d "$1.cache" ] || return 0
+  while IFS= read -r -d '' f; do
+    if cmp -s "$f" "$lib/N.olean"; then echo "PUBLISHED: $f has the bytes of N.olean"; return 1; fi
+  done < <(find "$1.cache" -type f -print0)
 }
 
 results=()
@@ -83,6 +118,9 @@ for c in $CASES; do
     status=INVALID
   elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
     status=GAP
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] && [ "$c" != c_plainimport ] &&
+      ! { grep -q "T.N: its compile observed '[^']*M\.olean" "$c-s1.out" && no_key_published_nothing "$c"; }; then
+    status="KEYED OR PUBLISHED"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
     status="NO GAP"
   elif [ "$rebuilt" = no ]; then

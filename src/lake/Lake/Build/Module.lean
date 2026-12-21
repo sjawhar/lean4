@@ -2063,6 +2063,10 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleRea
   let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile inputs handed.imports handed.outputs handed.sysroot
     handed.cutoff
   removeFileIfExists mod.serviceReadsFile
+  -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
+  if let some (p, op) := reads.first? then
+    logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets no key \
+      and compiles on every build; to key a file it reads, declare it in the library's `needs`"
   return reads
 
 /-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not
@@ -3218,6 +3222,19 @@ def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : 
 
 section RemoteExec
 
+/--
+The outputs of the compile that just ran (`Module.buildLean`), saved to Lake's cache (`cacheOutputArtifacts`) only if
+its read record is known (the marker of a service compile counts as known, as in the cache step's check): a compile with
+no key publishes nothing to Lake's cache, not even its outputs' bytes, which no build could find by its key.
+-/
+def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (useLocalFile : Bool) :
+    JobM ModuleOutputArtifacts := do
+  let saved ← ModuleReads.load mod.readsFile (fresh := false)
+  if saved.known || (saved.notRecorded && saved == presetup.reads) then
+    mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
+  else
+    mod.computeArtifacts presetup.isModule presetup.postponeCompile
+
 /-- Publishes the outputs and their record together, even when the index is the only entry we write. -/
 def Module.writeServiceOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
     (arts : ModuleOutputArtifacts) (restore : Bool) (log : Log) (remote? : Option RemoteExec.Record) :
@@ -3228,7 +3245,9 @@ def Module.writeServiceOutputs (mod : Module) (presetup : ModulePreSetup) (input
 
 def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
     (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (usage : Bool) : JobM ModuleOutputArtifacts := do
-  if arts.untraced then return arts
+  -- A service compile whose read record is not known (`ModuleOutputArtifacts.cacheIfKnown`) publishes nothing to Lake's
+  -- cache, not even its outputs' bytes
+  if arts.untraced || arts.cacheSkipped then return arts
   unless (← mod.pkg.isArtifactCacheWritable) do return arts
   try
     let restore ← mod.pkg.restoreAllArtifacts
@@ -4578,8 +4597,7 @@ where
               -- an mtime-only match, which leaves the hash unconfirmed
               discard <| mod.buildLean presetup
             if status.isCacheable then
-              cacheOutputs (← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile)
-                ltar? none false
+              cacheOutputs (← mod.cacheCompiledArtifacts presetup restore) ltar? none false
             else
               uncacheable ltar?
     else .done <$> do
@@ -4622,7 +4640,7 @@ where
     let compile decided? hashes? : JobM ModuleOutputArtifacts := do
       let arts ← mod.buildLean presetup (decided?.map (·.2)) hashes?
       match cacheWith? with
-      | some useLocalFile => mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
+      | some useLocalFile => mod.cacheCompiledArtifacts presetup useLocalFile
       | none => return arts
     match ← mod.skipOrBuild presetup savedTrace depTrace cacheWith? compile with
     | .continued arts => return arts

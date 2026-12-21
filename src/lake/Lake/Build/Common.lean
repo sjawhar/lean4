@@ -814,8 +814,11 @@ public def Cache.saveArtifactIfMatches
     if writeHash then writeFileHash file hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
-  -- The cache entry holds the bytes its name records; `file`, those it had when read
-  let id? ← if path == cacheFile then fileId? cacheFile else pure fileId
+  -- The cache entry holds the bytes its name records; `file`, those it had when read while it is still that object.
+  -- The insert may have replaced `file` by a link to an entry with the same bytes (`linkToEntry`): then it is the entry
+  let id? ← if path == cacheFile then fileId? cacheFile
+    else if (← fileId? file) == fileId then pure fileId
+    else entryId? file cacheFile
   return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached, id?}
 
 /--
@@ -1123,8 +1126,10 @@ copying the artifact to the new path.
 
 With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.saveArtifact`).
 
-The restored artifact has the entry's identity (`Artifact.id?`) where `file` is a link to the entry, and none where it
-is a copy.
+The restored artifact has the entry's identity (`Artifact.id?`) where `file` is a link to the entry, and elsewhere that
+of the file whose bytes Lake read to the artifact's hash (`withFileId`), while `file` is still that object: an existing
+`file` with the artifact's hash that could not be linked, or the copy where hard links fail. An importer's compile is
+keyed by it (`Lake.Module.recordImportIds`), so a copy without one would leave every importer without a cache entry.
 
 **For internal use.**
 -/
@@ -1136,8 +1141,13 @@ public def restoreArtifact
   if isEntry then
     if art.path == file then return {art.useLocalFile file with id? := art.id?}
     return {art.useLocalFile file with id? := ← entryId? file art.path}
+  -- The identity of `file` where it is the entry; else that of the object whose bytes `fid?` hashed, if it still is
+  let idOf (fid? : Option (UInt64 × UInt64)) : BaseIO (Option (UInt64 × UInt64)) := do
+    if let some e ← entryId? file art.path then return some e
+    return if fid?.isSome && (← fileId? file) == fid? then fid? else none
   if art.path != file && (← file.pathExists) then
-    if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
+    let (bytes, fid?) ← withFileId file (IO.FS.readBinFile file)
+    if hashBytes? bytes text == some art.hash then
       -- Link it to the entry, so that later builds take the identity path above, but only to an
       -- entry with the same hash: the file's own bytes say nothing about the entry's
       match (← (IO.FS.readBinFile art.path).toBaseIO) with
@@ -1168,16 +1178,19 @@ public def restoreArtifact
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
       if writeHash then writeFileHash file art.hash
-      return {art.useLocalFile file with id? := ← entryId? file art.path}
+      return {art.useLocalFile file with id? := ← idOf fid?}
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
     clearFileHash file
   logVerbose s!"found artifact in cache: {art.path}"
   createParentDirs file
+  let mut copied? : Option (UInt64 × UInt64) := none
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
     copyFile art.path file
+    let (bytes, fid?) ← withFileId file (IO.FS.readBinFile file)
+    copied? := if hashBytes? bytes text == some art.hash then fid? else none
     -- make the local file unwritable where possible to discourage users from
     -- writing to such paths as this can corrupt the cache if the file was hard linked instead
     let r := {read := true, write := false, execution := exe}
@@ -1189,7 +1202,7 @@ public def restoreArtifact
     setAccessRightsIfChanged file ⟨r, r, r⟩
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
-  return {art.useLocalFile file with id? := ← entryId? file art.path}
+  return {art.useLocalFile file with id? := ← idOf copied?}
 
 /-- **For internal use only.** -/
 @[inline] public def Internal.getOutputsRef? [Functor m] [MonadBuild m] (pkg : Package) : m (Option CacheRef) :=

@@ -1609,25 +1609,39 @@ def keyView (arts : ImportArtifacts) (olean : FilePath) (key : UsekeySidecar) : 
     return (#[(olean, key.olean), (← arts.oleanServer?, server), (← arts.oleanPrivate?, priv)], key.importer)
 
 /--
+The `.olean` beside which importee `m`'s records lie (its `.usekey`, its `.usebind`, or the pack that holds them): for a
+workspace module, the `.olean` of its own build directory (`Module.oleanFile`), where its build wrote them, also when
+the `.olean` Lake hands an importer is another file of the same bytes (with the artifact cache on and nothing restored
+into the build directory, the cache's copy); for any other module, `olean`, the handed `.olean`. The records stay bound
+to the handed bytes: a key is taken only if the `.olean` hash it records is the handed file's (`readImportUsage?`).
+-/
+def importRecordsOlean (m : Name) (olean : FilePath) : JobM FilePath := do
+  return match ← findModule? m with
+    | some mod => mod.oleanFile
+    | none => olean
+
+/--
 Reads the `.usekey` of the importee whose artifacts are `arts` as `importUsage?` does, without hashing its outputs:
 the view of the key for the level the importer loads it at (`ImportView.of`), with the files of the importee's outputs
-the key binds that view to and their hashes the key records (`KeyBinding`). `none` if there is no key of this format
+the key binds that view to and their hashes the key records (`KeyBinding`). The records lie beside `records`
+(`importRecordsOlean`); the binding is to `olean`, the handed `.olean`. `none` if there is no key of this format
 version, or it has no view for that level. With the stamp of the sidecar the value stands for
 (`readUsageSidecarStamped`).
 -/
-def readImportSidecarsStamped? (arts : ImportArtifacts) (olean : FilePath) :
+def readImportSidecarsStamped? (arts : ImportArtifacts) (olean : FilePath) (records := olean) :
     JobM (Option (KeyBinding × UsageImport) × Option ModuleUsage.FileStamp) := do
-  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usekey")
+  let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (records.withExtension "usekey")
   if let some key := key? then return (keyView arts olean key, stamp?)
   -- An importee whose compile had no key binds its `.usage` to its outputs for its importers in a record of its own
   -- (`Module.usebindFile`), which its own keep never reads
-  let (bind?, bindStamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (olean.withExtension "usebind")
+  let (bind?, bindStamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (records.withExtension "usebind")
   let some bind := bind? | return (none, stamp?)
   return (keyView arts olean bind, bindStamp?)
 
 @[inherit_doc readImportSidecarsStamped?]
-def readImportSidecars? (arts : ImportArtifacts) (olean : FilePath) : JobM (Option (KeyBinding × UsageImport)) :=
-  return (← readImportSidecarsStamped? arts olean).1
+def readImportSidecars? (arts : ImportArtifacts) (olean : FilePath) (records := olean) :
+    JobM (Option (KeyBinding × UsageImport)) :=
+  return (← readImportSidecarsStamped? arts olean records).1
 
 /--
 What a build first read of an imported module's sidecars at one level (`readImportSidecars?`), with the `.olean` hash
@@ -1678,7 +1692,8 @@ public def usageView? (importArts : NameMap ImportArtifacts) (m : Name) :
   if let some view := frozen? then
     let some view := view.get? UsageView | error s!"{viewFile}: cached usage view has the wrong type"
     return (view.read?, false)
-  freezeUsageView viewFile (UsageView.ofRead olean (← readImportSidecars? arts olean))
+  let records ← importRecordsOlean m olean
+  freezeUsageView viewFile (UsageView.ofRead olean (← readImportSidecars? arts olean records))
 
 /-- The `.olean` of importee `m` in `importArts` and what a read of its sidecars found (`readImportSidecars?`), or
 `none` if `importArts` has no `.olean` for it: what the binding of `m` takes (`readImportUsage?`). With the stamp of
@@ -1687,7 +1702,7 @@ def readImportSidecarsOf? (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option (FilePath × Option (KeyBinding × UsageImport)) × Option ModuleUsage.FileStamp) := do
   let some arts := importArts.find? m | return (none, none)
   let some olean := arts.olean? | return (none, none)
-  let (read?, stamp?) ← readImportSidecarsStamped? arts olean
+  let (read?, stamp?) ← readImportSidecarsStamped? arts olean (← importRecordsOlean m olean)
   return (some (olean, read?), stamp?)
 
 /--
@@ -1855,7 +1870,8 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
     let .ok (_, _, some hashed, (#[], .ok (some (olean, read?))), some stamp) := r.2 | continue
     let view := viewOf m
     imports := imports.push
-      (ImportFact.key m view, ← ImportFact.make olean view (olean.withExtension "usekey") stamp read? hashed)
+      (ImportFact.key m view,
+        ← ImportFact.make olean view ((← importRecordsOlean m olean).withExtension "usekey") stamp read? hashed)
   publishFacts { imports, frozen, taken, read }
 
 /--
@@ -2018,7 +2034,7 @@ def changedDirectImport? (hashes : ContentHashes) (presetup : ModulePreSetup) (i
   let runs ← parallelRuns mods fun m => do
     let some arts := importArts.find? m | return false
     let some olean := arts.olean? | return false
-    let some s ← UsagePack.usekeyStamp (olean.withExtension "usekey") | return true
+    let some s ← UsagePack.usekeyStamp ((← importRecordsOlean m olean).withExtension "usekey") | return true
     return s.mtimeSec > own.mtimeSec || (s.mtimeSec == own.mtimeSec && s.mtimeNsec > own.mtimeNsec)
   for m in mods, r in runs do
     unless (← replayRun r) do continue

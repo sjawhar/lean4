@@ -12,7 +12,8 @@
 # (Compile-time code cannot bind the runtime's header begin itself: the interpreter finds no native implementation of
 # an `@[extern]` that a module declares, only of a precompiled one, which is code written to evade the record.)
 # Each case prints the result; the second build must print the found path: GAP when it replays the first build's
-# `none`, NO GAP when it prints the path. Each runs with the usage cutoff off (`-plain`) and on (`-cutoff`). Control
+# `none`, NO GAP when it prints the path. The `init` case's module has no key, so it also must warn naming the found
+# module's directory, write no usage key and publish nothing to its own Lake cache (else KEYED OR PUBLISHED). Each runs with the usage cutoff off (`-plain`) and on (`-cutoff`). Control
 # `imports`: a module that only imports keeps its key: its second build with nothing changed compiles nothing (KEPT).
 source ../common.sh
 ./clean.sh
@@ -36,11 +37,24 @@ mkcase() {  # mkcase DIR CASE: a workspace whose library T has the case's module
 
 value() { grep -oE 'SEARCH-VALUE: [^ ]+' "$1" | tail -n 1 | cut -d' ' -f2- || true; }
 
+# no_key_published_nothing TREE CACHE: `T.N` has no usage key (no `.usekey`, no part `k` in its pack), and CACHE holds
+# no file with the bytes of its `.olean`
+no_key_published_nothing() {
+  local lib="$1/.lake/build/lib/lean/T" f
+  [ ! -e "$lib/N.usekey" ] || return 1
+  ! usepack_has "$lib/N.usepack" k || return 1
+  [ -d "$2" ] || return 0
+  while IFS= read -r -d '' f; do
+    if cmp -s "$f" "$lib/N.olean"; then return 1; fi
+  done < <(find "$2" -type f -print0)
+}
+
 for mode in plain cutoff; do
   if [ $mode = cutoff ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
   for c in init wrap plain; do
     d=work/$c-$mode
     mkcase $d $c
+    export LAKE_CACHE_DIR="$PWD/$d.cache" LAKE_ARTIFACT_CACHE=true
     rc0=0; (cd $d && "$LAKE" build -v T.N) > $d.s0 2>&1 || rc0=$?
     cat $d.s0
     if [ $c = wrap ] && [ $rc0 != 0 ] && grep -q "whileHeader" $d.s0; then
@@ -55,6 +69,9 @@ for mode in plain cutoff; do
       results+=("$c-$mode: INVALID (exits $rc0 $rc1, values '$v0' '$v1')")
     elif [ "$v1" = none ]; then
       results+=("$c-$mode: GAP")
+    elif [ $c = init ] && ! { grep -q "T.N: its compile observed '[^']*/Zz[/']" $d.s1 &&
+        no_key_published_nothing "$d" "$d.cache"; }; then
+      results+=("$c-$mode: KEYED OR PUBLISHED")
     else
       results+=("$c-$mode: NO GAP")
     fi

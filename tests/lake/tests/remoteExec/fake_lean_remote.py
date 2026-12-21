@@ -19,19 +19,22 @@ The action cache stores results that exited 0 and compile failures that declare 
 that a signal ended. If the CAS lacks an input given only by digest, the bridge answers UNAVAILABLE
 with `missing` before it executes the action.
 
-Like the client, it applies the module's `lean-remote.json` declaration to a `LeanModule` run. It
+Like the client, it applies the module's `build-remote.json` declaration (or, without that file,
+`lean-remote.json`, its former name) to a `LeanModule` run. It
 finds the module's root from the source's local path: the first input `src/<Target/Path>.lean` with a
 `path`, or else, only if this connection's `hello` answered `inlineSourcePath: true`, the `path` of the
 inline file with that rel. Without one, as for an older client's inline source, it applies none. The
 source directory is that path without `/<Target/Path>.lean`; the root is the nearest directory at or
-above it with `.git`, `lakefile.lean` or `lakefile.toml`. From `<root>/lean-remote.json`
-(`{"moduleInputs": {MODULE: {...}}}`) it takes `files` (relative to the root) of the module and of each
-ancestor module, and for the exact module `importSources` and `memory`. `importSources: true` adds the
+above it with `.git`, `lakefile.lean` or `lakefile.toml`. From `<root>/build-remote.json`
+(`{"moduleInputs": {MODULE: {...}}}`) it takes `files` and `dirs` (relative to the root) of the module
+and of each ancestor module, and for the exact module `importSources` and `memory`. A declared
+directory stands for each regular file under it, at any depth. `importSources: true` adds the
 source `<source dir>/<Module/Path>.lean`, relative to the root, of each compiled import that the request
 sends as `lib/<package>/<Module/Path>.<ext>` (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`),
 if it exists. Each file is an input at its rel and at `src/<rel>`, with its digest and executable bit,
 in the action's input root and its key; `memory` replaces the platform's. A declared file that is
-missing, a symlink or not a regular file answers INVALID.
+missing, a symlink or not a regular file answers INVALID, and so does a declared directory that is
+missing, a symlink or not a directory, or that holds a symlink.
 
 Knobs, all through the environment:
   FAKE_CAS            directory of the content store and the action cache; persists across Lake runs
@@ -85,6 +88,10 @@ Knobs, all through the environment:
   FAKE_EXTRA_OUTPUT_TARGET a target name: its result also names an output that the request did not
                       declare, whose blob is in the CAS
   FAKE_MALFORMED_TARGET a target name: its result's `exitCode` is a string, not a number
+  FAKE_READS_TARGET   `TARGET:missing` or `TARGET:v99`: that target's result leaves out the compile's read record
+                      (the output `reads.json`), or names in its place the compile's own record with its `version`
+                      changed to 99, whose blob is in the CAS, as a bridge that drops `--reads` or a record of
+                      another format (only its version tells it apart); the action cache keeps the original result
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
@@ -141,7 +148,8 @@ WRONG_OUTPUT_TARGET, _, WRONG_OUTPUT_KIND = os.environ.get("FAKE_WRONG_OUTPUT_DI
 DEFAULT_TIMEOUT_S = 3600
 # FAKE_DISK_TARGET's `writtenBytes`: the 101 GiB that the recorded disk-limit action (`fill --gib 101`) writes
 DISK_FILL_BYTES = 101 << 30
-WORKSPACE_INPUTS = "lean-remote.json"
+# The workspace's declarations, by the name the client looks for first
+WORKSPACE_INPUTS = ("build-remote.json", "lean-remote.json")
 IMPORT_EXTS = (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir")
 
 _lock = threading.Lock()   # the in-flight counters, the log files and the CAS
@@ -283,6 +291,24 @@ def undeclared():
         os.remove(tmp)
 
 
+def tamper_reads(res, target):
+    """`res` as FAKE_READS_TARGET changes it for `target` (see the top); the action cache keeps the original."""
+    reads_target, _, mode = (os.environ.get("FAKE_READS_TARGET") or "").rpartition(":")
+    if not reads_target or reads_target != target or not res.get("outputs"): return res
+    outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
+    if mode == "v99":
+        own = [o for o in res["outputs"] if o["rel"] == "reads.json"]
+        rec = json.load(open(blob_path(own[0]["digest"]))) if own else {"reads": []}
+        rec["version"] = 99
+        fd, tmp = tempfile.mkstemp(prefix="fake-reads-")
+        try:
+            with os.fdopen(fd, "wb") as f: f.write(json.dumps(rec).encode())
+            outs.append({"rel": "reads.json", "digest": put(tmp), "executable": False})
+        finally:
+            os.remove(tmp)
+    return dict(res, outputs=outs)
+
+
 def wait_at_barrier(kind, mark, release, target):
     var = f"FAKE_{kind.upper()}_BARRIER"
     prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
@@ -360,26 +386,39 @@ def input_identity(i):
 
 
 def apply_declaration(p):
-    """`p` with its module's `lean-remote.json` declaration applied (see the top)."""
+    """`p` with its module's `build-remote.json` declaration applied (see the top)."""
     target = p.get("target") or ""
     if p.get("mnemonic") != "LeanModule" or not target: return p
     stem = target.replace(".", "/")
     found = module_root(source_local_path(p, f"src/{stem}.lean"), stem)
     if found is None: return p
     root, src_dir = found
-    decl_path = os.path.join(root, WORKSPACE_INPUTS)
-    if not os.path.lexists(decl_path): return p
+    decl_path = next((d for d in (os.path.join(root, n) for n in WORKSPACE_INPUTS) if os.path.lexists(d)), None)
+    if decl_path is None: return p
     parts = target.split(".")
     try:
         with open(decl_path) as f: decls = json.load(f)["moduleInputs"]
         entries = [decls.get(".".join(parts[:n])) or {} for n in range(1, len(parts) + 1)]
         rels = [rel for e in entries for rel in e.get("files", [])]
+        dirs = [d for e in entries for d in e.get("dirs", [])]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise Err("INVALID", f"{decl_path}: {e}")
     for rel in rels:
         local = os.path.join(root, rel) if module_relative(rel) else None
         if not local or os.path.islink(local) or not os.path.isfile(local):
             raise Err("INVALID", f'module "{target}": declared file "{rel}" is missing or not a regular file in {root}')
+    for d in dirs:
+        local = os.path.join(root, d) if module_relative(d) else None
+        if not local or os.path.islink(local) or not os.path.isdir(local):
+            raise Err("INVALID", f'module "{target}": declared directory "{d}" is missing or not a directory in {root}')
+        for dirpath, dirnames, filenames in os.walk(local):
+            dirnames.sort()
+            for name in sorted(dirnames + filenames):
+                if os.path.islink(os.path.join(dirpath, name)):
+                    rel = os.path.relpath(os.path.join(dirpath, name), root)
+                    raise Err("INVALID", f'module "{target}": declared directory "{d}" holds the symlink "{rel}"')
+            rels += [os.path.relpath(os.path.join(dirpath, name), root) for name in sorted(filenames)
+                     if os.path.isfile(os.path.join(dirpath, name))]
     if entries[-1].get("importSources") is True:
         prefix = src_dir + "/" if src_dir else ""
         for i in p["inputs"]:
@@ -456,6 +495,7 @@ def run(p):
             misreport_output_digests(res)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
+        res = tamper_reads(res, target)
         wait_at_barrier("answer", "ran", "answer", target)
         return res
     finally:
