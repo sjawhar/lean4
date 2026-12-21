@@ -206,8 +206,9 @@ spelling is itself a handed file or a handed import's artifact, which Lake keys 
 real path under a left-out root (the compile's own directory, the temporary directory, the toolchain), through links
 each of which lies under a left-out root too. Any other read stays in the record, also one that reached a file whose
 bytes are keyed elsewhere (e.g., a workspace link to a handed file: the key covers where the link points), and one
-that did not resolve when it happened (a missing file or directory, a dangling or looping link), or whose later read
-or open went elsewhere. No read is left out by its lexical prefix, nor by cancelling a `..` against the component
+that did not resolve when it happened (a missing file or directory, a dangling or looping link). A read whose later
+read or open went elsewhere during the compile, or that `/proc` resolves (its meaning differs per process), gives the
+compile no key, as a file that changed while it ran does. No read is left out by its lexical prefix, nor by cancelling a `..` against the component
 before it, since after a link `..` leads under the link's target.
 
 An import artifact the header resolves that is not one of `imports` (e.g., a prebuilt `.olean` on the search path,
@@ -248,7 +249,12 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
     -- The spelling is a handed file, or a handed import's artifact, which Lake keys through that spelling
     if handed.contains p || (importOut && imports.contains p) then continue
     -- The read went, when it happened, under a left-out root, through links all under left-out roots
-    if !real.isEmpty && underRoot real && links.all underRoot then continue
+    if real.startsWith "/" && underRoot real && links.all underRoot then continue
+    -- A spelling that went to two places during the compile, or one that `/proc` resolves (for each process its own:
+    -- e.g., `/proc/self/cwd`, or `/dev/fd`, a link into it), names no file Lake can fingerprint for the compile: the
+    -- compile gets no key, and the next build compiles it again
+    if real == "varied" || p.startsWith "/proc/" || links.any (·.startsWith "/proc/") then
+      unchanged := false
     -- A spelling read twice is fingerprinted once; the state of each read is checked
     if seen.contains p then
       unchanged := unchanged && (← readState p) == state

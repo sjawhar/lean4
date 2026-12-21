@@ -24,8 +24,8 @@ made absolute against the working directory when it is read, each with the file'
 (`absent`, or its kind, size and modification time), which Lake compares with the file's state after the compile, to
 tell whether the file changed while the compile ran, with the phases that read it: the header's import (`h`,
 `whileHeader`), compile-time code (`c`), or both, and with where the read went when it happened: the real path it
-reached and the real location of each link it traversed, or no real path if it did not resolve, or if a later read of
-the same path, or the open of the file it named, went elsewhere. Lake leaves a read out of a module's key only by where
+reached and the real location of each link it traversed (no real path if it did not resolve; `varied` if a later read
+of the same path, or the open of the file it named, went elsewhere). Lake leaves a read out of a module's key only by where
 it went when it happened. Not recorded: a raw system call (e.g., in a precompiled extern),
 which is code written to evade the record, the reads of a program the compile runs, past the program's own file, and
 Lean's search for a module's package on the search path (`Lean.SearchPath.withoutReadRecord`).
@@ -43,9 +43,9 @@ opaque start : IO Unit
 
 /--
 Each path read so far, sorted by path, as `#[path, state, phases, real, link, …]`: the file's state at its first read,
-the phases that read it (`h`, `c` or `hc`), the real path the read reached (empty if it did not resolve, or if a later
-read of the path, or the open of the file it named, went elsewhere), and the real location of each link it traversed;
-recording goes on.
+the phases that read it (`h`, `c` or `hc`), the real path the read reached (empty if it did not resolve; `varied` if a
+later read of the path, or the open of the file it named, went elsewhere), and the real location of each link it
+traversed; recording goes on.
 -/
 @[extern "lean_io_take_read_record"]
 opaque take : IO (Array (Array String))

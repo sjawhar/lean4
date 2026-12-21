@@ -91,8 +91,9 @@ the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds
 working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
 modification time, or `absent`), whether the header's import read it, compile-time code did, or both
 (`Lean.ReadRecord.whileHeader`), and where the read went when it happened (`resolve_read`): the real path it reached,
-and the real location of each link it traversed, or nothing if it did not resolve or a later read of the same path
-resolved otherwise. Lake leaves a read out of a module's key only by where it went when it happened. Lake hashes the paths into the module's key, so that a file that compile-time code
+and the real location of each link it traversed (no real path if it did not resolve, `varied` if a later read of the
+same path, or the open of the file it named, went elsewhere). Lake leaves a read out of a module's key only by where it
+went when it happened. Lake hashes the paths into the module's key, so that a file that compile-time code
 reads (e.g., with `include_str`), or an import artifact the header resolves outside the inputs Lake hands it, is part
 of it, as a C compiler's dependency file (`-MD`) makes a header part of an object's, and compares each state with the
 file's after the compile, to tell whether the file changed while the compile ran. The runtime records nothing until
@@ -322,8 +323,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
 
 /* ReadRecord.take : IO (Array (Array String)): each path read so far, sorted by path, as `#[path, state, phases, real,
    link, …]`: its state at its first read, the phases that read it (`h` the header's import, `c` compile-time code, `hc`
-   both), the real path the read reached (empty if it did not resolve, or if a later read of the path resolved
-   otherwise), and the real location of each link it traversed; recording goes on */
+   both), the real path the read reached (empty if it did not resolve; `varied` if a later read of the path, or the
+   open of the file it named, went elsewhere), and the real location of each link it traversed; recording goes on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
     std::vector<std::pair<std::string, read_record_entry>> entries;
     {
@@ -339,7 +340,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
         row = lean_array_push(row, mk_string(e.first));
         row = lean_array_push(row, mk_string(e.second.state));
         row = lean_array_push(row, mk_string(kinds));
-        row = lean_array_push(row, mk_string(e.second.varied ? std::string() : e.second.real));
+        row = lean_array_push(row, mk_string(e.second.varied ? std::string("varied") : e.second.real));
         for (auto const & l : e.second.links) row = lean_array_push(row, mk_string(l));
         arr = lean_array_push(arr, row);
     }
