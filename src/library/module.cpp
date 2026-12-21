@@ -439,6 +439,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
 #endif
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << errno << " " << strerror(errno)).str());
     }
+#ifndef LEAN_WINDOWS
+    // The compile allocated the file it saved, as it allocates a file it writes through `IO.FS`: the read record
+    // (`lean --reads`) holds the create, so that a later read of the file by the same compile is of its own output.
+    struct stat st;
+    lean_io_record_observe(olean_fn, "create", stat(olean_fn, &st) == 0 ? &st : nullptr, 1, nullptr);
+#endif
 
     return io_result_mk_ok(cs_obj.steal());
 }
