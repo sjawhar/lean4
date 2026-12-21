@@ -12,6 +12,7 @@ public import Lean.Meta.Tactic.Simp.Arith
 public import Lean.Meta.Tactic.Simp.Attr
 public import Lean.Meta.BinderNameHint
 import Lean.Meta.WHNF
+import Lean.Util.UsedByChecks
 public import Lean.Meta.HasAssignableMVar
 public section
 namespace Lean.Meta.Simp
@@ -201,10 +202,25 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
       else
         return none
 
+/-- Records each candidate in `cs` as returned by a retrieval on the tree `tree` (`noteTreeReturned`), for the usage
+writer's self-check. Called once per retrieval, so the rewriting loop stays the stock code; it allocates nothing. -/
+@[noinline] private partial def noteSimpReturned (tree : UInt64) (i : Nat) (cs : Array (SimpTheorem × Nat)) :
+    Array (SimpTheorem × Nat) :=
+  if h : i < cs.size then noteSimpReturned tree (i + 1) (noteTreeReturned tree cs[i].1.origin.key cs) else cs
+
+/-- `noteSimpReturned` for the candidates of `getMatchLiberal`. -/
+@[noinline] private partial def noteSimpReturnedLiberal (tree : UInt64) (i : Nat) (cs : Array SimpTheorem) :
+    Array SimpTheorem :=
+  if h : i < cs.size then noteSimpReturnedLiberal tree (i + 1) (noteTreeReturned tree cs[i].origin.key cs) else cs
+
 /--
 Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
+
+`usageTree` is the tree `s` is (`Lean.usageTreeId`: a simp set's `pre` or `post` trie, `0` for a set built in this
+module): the usage data records each index query with it (LINUX-4034).
 -/
-def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
+def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool)
+    (usageTree : UInt64 := 0) : SimpM (Option Result) := do
   if (← getConfig).index then
     rewriteUsingIndex?
   else
@@ -212,7 +228,8 @@ def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : 
 where
   /-- For `(← getConfig).index := true`, use discrimination tree structure when collecting `simp` theorem candidates. -/
   rewriteUsingIndex? : SimpM (Option Result) := do
-    let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+    let candidates ← withSimpIndexConfig <| s.getMatchWithExtraIn e usageTree
+    let candidates := if usageTree == 0 then candidates else noteSimpReturned usageTree 0 candidates
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
@@ -244,7 +261,8 @@ where
   Only the root symbol is taken into account. Most of the structure of the discrimination tree is ignored.
   -/
   rewriteNoIndex? : SimpM (Option Result) := do
-    let (candidates, numArgs) ← withSimpIndexConfig <| s.getMatchLiberal e
+    let (candidates, numArgs) ← withSimpIndexConfig <| s.getMatchLiberalIn e usageTree
+    let candidates := if usageTree == 0 then candidates else noteSimpReturnedLiberal usageTree 0 candidates
     if candidates.isEmpty then
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
@@ -273,15 +291,16 @@ where
 
   diagnoseWhenNoIndex (thm : SimpTheorem) : SimpM Unit := do
     if (← isDiagnosticsEnabled) then
-      let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+      let candidates ← withSimpIndexConfig <| s.getMatchWithExtraIn e usageTree
       for (candidate, _) in candidates do
         if unsafe ptrEq thm candidate then
           return ()
       -- `thm` would not have been applied if `index := true`
       recordTheoremWithBadKeys thm
 
+  -- An imported converse orientation can erase `thm`, so the name is recorded (`noteTreeName`).
   inErasedSet (thm : SimpTheorem) : Bool :=
-    erased.contains thm.origin
+    noteTreeName thm.origin.key (erased.contains thm.origin)
 
 @[inline] def simpUsingDecide : Simproc := fun e => do
   unless (← getConfig).decide do
@@ -388,25 +407,29 @@ def simpMatch : Simproc := fun e => do
 
 def rewritePre (rflOnly := false) : Simproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly) then
+    if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly)
+        (usageTree := usageTreeId thms.usageTree 0) then
       return .visit r
   return .continue
 
 def rewritePost (rflOnly := false) : Simproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly) then
+    if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly)
+        (usageTree := usageTreeId thms.usageTree 1) then
       return .visit r
   return .continue
 
 def drewritePre : DSimproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true) then
+    if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true)
+        (usageTree := usageTreeId thms.usageTree 0) then
       return .visit r.expr
   return .continue
 
 def drewritePost : DSimproc := fun e => do
   for thms in (← getContext).simpTheorems do
-    if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true) then
+    if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true)
+        (usageTree := usageTreeId thms.usageTree 1) then
       return .visit r.expr
   return .continue
 
