@@ -29,28 +29,13 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
-  cat > "$1/T/W.lean" <<LEAN
+  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (keyed) while
+  # `promote_watcher` snapshots I's outputs, removes the down file and waits for a successful probe (LINUX-2693: a
+  # compile that wrote the snapshot or removed the down file itself would have no key)
+  cat > "$1/T/W.lean" <<'LEAN'
 import T.I
-/-! Finish the outage only after \`I\` has compiled locally, then wait for a successful probe. -/
-#eval show IO Unit from do
-  let down : System.FilePath := "$outage/down"
-  if !(← down.pathExists) then return
-  -- the package's directory, where the compile runs: the same source in every tree
-  let tree := "."
-  let snapshot := "$W/before"
-  let log : System.FilePath := "$W/promote.requests"
-  for (src, dst) in [("A.olean", "T.A.olean"), ("I.olean", "T.I.olean"),
-                     ("I.trace", "I.trace"), ("I.usepack", "I.usepack")] do
-    let bytes ← IO.FS.readBinFile (System.FilePath.mk tree / ".lake/build/lib/lean/T" / src)
-    IO.FS.writeBinFile (System.FilePath.mk snapshot / dst) bytes
-  IO.FS.removeFile down
-  for _ in [0:1200] do
-    if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
-      -- Let Lake process the hello answer before the importer starts.
-      IO.sleep 2000
-      return
-    IO.sleep 100
-  throw (IO.userError "the service did not come back")
+/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/
+#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-promote").pathExists
 def w : Nat := i
 LEAN
   cat > "$1/T/M.lean" <<'LEAN'
@@ -69,8 +54,25 @@ before="$W/before"
 make_promotion "$tree"
 mkdir "$before"
 touch "$outage/down"
+# promote_watcher: once W's compile holds, snapshots A's and I's outputs into `before`, removes the down file, waits until
+# the fake answered a `hello` as reachable and 2 s more (so that Lake processes it before the importer starts), then
+# releases W
+( for _ in $(seq 1 3000); do
+    if [ -e "$outage/promote.waiting" ]; then
+      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace" "I.usepack I.usepack"; do
+        set -- $pair
+        cp "$tree/$OUT/$1" "$before/$2"
+      done
+      rm -f "$outage/down"
+      for _ in $(seq 1 1200); do grep -q '"reachable": true' "$W/promote.requests" 2>/dev/null && break; sleep 0.1; done
+      sleep 2
+      touch "$outage/promote"
+      exit 0
+    fi
+    sleep 0.05
+  done ) &
 PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
-  remote_build promote "$tree" T.M:elabArts
+  LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
 check_record_requests promote "$tree" on "${inventory[@]}"
 test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
 test_cmd_eq $'T.A\nT.I\nT.W\nT.M' run_targets promote

@@ -366,32 +366,33 @@ row_N15() (
   mkdir -p "$NW/N15.bin"
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
-  # The module holds the paths of the row's down file and of a link to the fake's log (a compile gets none of Lake's
-  # environment; the service's compile of a promotion finds the down file gone). Both are under /tmp, which no
-  # compile's read record holds, so that they are not inputs of `Nat0.Slow`: its key stays the one a fresh tree computes
-  local down log
+  # The module's compile brings the build service back from outside it: the runtime holds it at a probe under the
+  # toolchain (keyed, so that its key stays the one a fresh tree computes) while a watcher of this row removes the
+  # fake's down file, waits until the fake answered a `hello` as reachable (at most 120 s), and 2 s more, then releases
+  # it (LINUX-2693: a compile that read or removed the down file itself would have no key)
+  local down gate
   down=$(mktemp -u /tmp/lake-remoteExec-N15-down-XXXXXX)
-  log=$(mktemp -u /tmp/lake-remoteExec-N15-log-XXXXXX)
-  ln -s "$FAKE_LOG" "$log"
-  cat > Nat0/Slow.lean << EOF
+  gate=$(mktemp -u /tmp/lake-remoteExec-N15-gate-XXXXXX)
+  cat > Nat0/Slow.lean << 'EOF'
 import Nat0.Use
 
-/-! A module whose compile brings the build service back: it removes the fake's down file, then waits until the fake
-answered a \`hello\` as reachable (at most 120 s), and 2 s more. -/
+/-! A module whose compile the row holds while it brings the build service back. -/
 
-#eval show IO Unit from do
-  let down : System.FilePath := "$down"
-  if !(← down.pathExists) then return
-  IO.FS.removeFile down
-  let log : System.FilePath := "$log"
-  for _ in [0:1200] do
-    if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
-      IO.sleep 2000
-      return
-    IO.sleep 100
+#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-n15").pathExists
 
 def slow : Nat := zero
 EOF
+  ( for _ in $(seq 1 3000); do
+      if [ -e "$gate.waiting" ]; then
+        rm -f "$down"
+        for _ in $(seq 1 1200); do grep -q '"reachable": true' "$FAKE_LOG" 2>/dev/null && break; sleep 0.1; done
+        sleep 2
+        touch "$gate"
+        exit 0
+      fi
+      sleep 0.05
+    done ) &
+  export LAKE_TEST_HOLD_AFTER="lake-test-hold-n15=$gate"
   printf 'import Nat0.Tac\nimport Nat0.Use\nimport Nat0.Slow\n\n/-! The root of the library `Nat0`. -/\n' > Nat0.lean
   touch "$down"
   # Every build of the row's tree has the row's local C compiler, as in N14
