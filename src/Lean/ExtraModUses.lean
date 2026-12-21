@@ -101,12 +101,32 @@ whose environment is then discarded (`example`, `#check`, `#eval`, `#synth`, `#r
 `getLocalExtraModUses` loses. Private: it only grows, through `recordExtraModUseCore`. -/
 builtin_initialize extraModUsesByChecksRef : IO.Ref (Std.HashSet ExtraModUse) ← IO.mkRef {}
 
-/-- The extra module uses `extraModUsesByChecksRef` holds. -/
+/-- The extra module uses `extraModUsesByChecks` holds. -/
 public def extraModUsesByChecks : BaseIO (Std.HashSet ExtraModUse) :=
   extraModUsesByChecksRef.get
 
-def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) :
-    m Unit := do
+/-- Why each extra module use was made, while usage recording is on (LINUX-4034): the module, the kind of use
+(`machinery`: the module itself, by `recordExtraModUse`; `declaration`: the module of one declaration whose data was
+used, by `recordExtraModUseFromDecl`; `indirect`: a module that gave that declaration an attribute) and the
+declaration (anonymous for `machinery`). Private: it only grows. -/
+builtin_initialize extraModUseKindsRef : IO.Ref (Std.HashSet (Name × String × Name)) ← IO.mkRef {}
+
+/-- The extra module uses `extraModUseKindsRef` holds, sorted. -/
+public def extraModUseKinds : BaseIO (Array (Name × String × Name)) := do
+  return (← extraModUseKindsRef.get).toArray.qsort fun (a, k, d) (b, l, e) =>
+    Name.quickLt a b || (a == b && (k < l || (k == l && Name.quickLt d e)))
+
+/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, uncounted: its own
+allocations restore the heartbeat count (`recordUncounted`), and its caller builds nothing for it. -/
+@[noinline] def noteExtraModUseKind (mod : Name) (kind : String) (hint : Name) : BaseIO Unit := do
+  if (← usageRecordingEnabled) then
+    let heartbeats ← IO.getNumHeartbeats
+    extraModUseKindsRef.modify (·.insert (mod, kind, hint))
+    IO.setNumHeartbeats heartbeats
+
+def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous)
+    (kind : String := "machinery") : m Unit := do
+  (noteExtraModUseKind mod kind hint : IO Unit)
   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
@@ -133,6 +153,7 @@ interpreter names the reader for the module it runs for (LINUX-2693).
     for mod in mods do
       recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e))
         { module := mod, isExported := env.isExporting, isMeta := false }
+      noteExtraModUseKind mod "indirect" declName
   return mods
 
 /--
@@ -156,11 +177,11 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
   if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
-    recordExtraModUseCore mod.module isMeta (hint := declName)
+    recordExtraModUseCore mod.module isMeta (hint := declName) (kind := "declaration")
     -- `m` lifts `IO` only, so the reader's `BaseIO` goes through `IO`
     let indirects ← (liftM (indirectExtraModUses (← getEnv) declName) : IO (Array Name))
     for indirect in indirects do
-      recordExtraModUseCore indirect (isMeta := false) (hint := declName)
+      recordExtraModUseCore indirect (isMeta := false) (hint := declName) (kind := "indirect")
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {

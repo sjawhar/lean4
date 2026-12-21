@@ -1,0 +1,13 @@
+# Why a usage record keeps a read whole (Lean.ModuleUsage.WholeCause.name, LINUX-4034): one cause per line, as a
+# decision record's refusal site writes it (`cause`). usageDecideRecords/check.py refuses any other; a harness that
+# groups decisions by cause takes its table from here.
+not-keyed            # no finer key covers the read: every whole read until a key covers it
+public-getter        # a public getter read the indexed state (getSimpTheorems, getSimprocs, getEMatchTheorems, ...)
+default-instances    # default instances, a separate map read whole
+recorder-bound       # the recorder passed one of its bounds, so the record misses queries
+library-simproc      # a simproc that is not builtin ran in a keyed simp call
+library-callback     # a library grind propagator or solver, or a builtin table written after the seal
+self-check-miss      # the writer's self-check found an entry a retrieval returned that the rule does not select
+outside-retrieval    # the keyed state was read outside a recorded retrieval
+module-file-pin      # a non-module or import-all reader of a module-system file
+key-off              # the key is switched off (LAKE_USAGE_KEYS_OFF or the release's default set)

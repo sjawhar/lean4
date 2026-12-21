@@ -1224,8 +1224,12 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
-the compile named, and whether its record holds every read. -/
-def usageVersion : Nat := 21
+the compile named, and whether its record holds every read. 30 (LINUX-4034) adds `treeWhole` (each indexed extension
+read whole, with why: `WholeCause`) and `uncovered` (the writer's self-check misses, `TreeUncovered`), both empty until
+a finer key records reads by key; `extraUses` (why each extra module was used: machinery, one declaration's data, an
+attribute given to it, or compiler code); and `wholeConstructs` (the syntax kind of the construct that made each whole
+read of the name map or of a header). -/
+def usageVersion : Nat := 30
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1260,6 +1264,10 @@ private structure ReadDigests where
   readStates : Array (Name × Digest) := #[]
   readInstances : Array (Name × Digest) := #[]
   readHeaders : Array (Name × Digest) := #[]
+  /-- The writer's self-check misses (`TreeUncovered`): each makes its extension a whole read (`readStates`). -/
+  uncovered : Array TreeUncovered := #[]
+  /-- Each indexed extension read whole, with why (`WholeCause`), sorted by extension. -/
+  treeWhole : Array (Name × WholeCause) := #[]
   complete : Bool := true
 
 private def threeNameDigestLt (a b : Name × Name × Name × Digest) : Bool :=
@@ -1574,6 +1582,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let snapshot ← ReadSnapshot.take
   let bodyReads ← kernelBodyReads
   let byChecks ← extraModUsesByChecks
+  let extraKinds ← extraModUseKinds
   let hints ← compileHints
   let compilerCode ← compilerCodeSeen
   let s := state env
@@ -1610,6 +1619,9 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   let closures := importClosures env (s.closureDigestOf env ownMap)
   let closure := closureDigest env closures record.digest
   let resolvedAll ← allResolved
+  -- the constructs that made the whole reads (LINUX-4034): of the name map and of each header read
+  let allConstructs ← resolvedAllConstructs
+  let headerCs ← headerConstructs
   -- Every name whose resolution can reach an output: used, looked up, referred to by a node, an imported kernel
   -- constant several modules declare (`moduleUsed`), or a prefix whose attributes the compiler reads with one of those
   -- (`internalPrefixes`). `resolvedGroups` looks up only these. Each distinct name's prefixes are added once, when the
@@ -1637,6 +1649,16 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"extScopes\":") ownExt.extScopes twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"extra\":") extraMods fun acc u =>
     nameJsonInto (acc.push '[') u.module ++ (if u.isMeta then ",true]" else ",false]")
+  -- Why each extra module was used (LINUX-4034): `[module, kind, declaration]`, kind `machinery` (the module itself),
+  -- `declaration` (one declaration's data, named), `indirect` (a module that gave that declaration an attribute), or
+  -- `compiler-code` (every imported module, as code or a unification hint ran: `compilerCode`).
+  let extraSet : NameSet := extraMods.foldl (·.insert ·.module) {}
+  let extraUses := (extraKinds.filter fun (m, _, _) => extraSet.contains m) ++
+    (if compilerCode || importedHint then (extraMods.map (·.module)).eraseReps.map (·, "compiler-code", Name.anonymous)
+     else #[])
+  out := arrayJsonInto (out ++ ",\"extraUses\":") extraUses fun acc (m, k, d) =>
+    let acc := (nameJsonInto (acc.push '[') m).push ','
+    (nameJsonInto ((acc ++ (Json.str k).compress).push ',') d).push ']'
   out := arrayJsonInto (out ++ ",\"found\":") reads.found twoNameDigestJsonInto
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
@@ -1672,9 +1694,23 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'
   out := arrayJsonInto (out ++ ",\"specLookups\":") (specLookups env lookups) fun acc (k, p) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') k).push ',') p).push ']'
+  out := arrayJsonInto (out ++ ",\"treeWhole\":") reads.treeWhole treeWholeJsonInto
+  out := arrayJsonInto (out ++ ",\"uncovered\":") reads.uncovered treeUncoveredJsonInto
   out := arrayJsonInto (out ++ ",\"used\":") usedMods fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
-  out := (out ++ ",\"version\":" ++ toString usageVersion).push '}'
+  out := out ++ ",\"version\":" ++ toString usageVersion
+  -- The constructs that made each whole read (LINUX-4034): `[read, module, construct]`, read `resolved-all` (the name
+  -- map; module null) or `header` (that module's ordered header), construct the syntax kind of the elaborating command
+  -- or term (`resolvedAllConstructs`, `headerConstructs`). Sorted.
+  let headerMods : NameSet := reads.readHeaders.foldl (·.insert ·.1) {}
+  let constructRows : Array (String × Option Name × Name) :=
+    (if resolvedAll then (allConstructs.qsort Name.quickLt).map ("resolved-all", none, ·) else #[]) ++
+      ((headerCs.filter (headerMods.contains ·.1)).qsort (fun a b => Name.quickLt a.1 b.1 ||
+        (a.1 == b.1 && Name.quickLt a.2 b.2))).map fun (m, k) => ("header", some m, k)
+  out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") constructRows fun acc (r, m?, k) =>
+    let acc := (acc.push '[' ++ (Json.str r).compress).push ','
+    let acc := (match m? with | some m => nameJsonInto acc m | none => acc ++ "null").push ','
+    (nameJsonInto acc k).push ']').push '}'
   let body := arrayJsonInto "{\"bodyReads\":" bodyReadMods fun acc (m, cs) =>
     (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs pair).push ']'
   let body := (body ++ ",\"complete\":" ++ toString recordedAll ++ ",\"version\":" ++ toString bodyReadsVersion).push '}'
