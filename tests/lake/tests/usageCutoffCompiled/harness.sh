@@ -31,11 +31,16 @@ export LAKE_ARTIFACT_CACHE=false
 export LAKE_USAGE_CUTOFF=1
 
 # Observations of a package directory after a build: its exit code (first argument) and log (second). The
-# messages are those of Lean modules (`info: FILE:LINE:COL: …`), which a replayed module logs again.
+# messages are those of Lean modules (`info:`, `warning:` or `error: FILE:LINE:COL: …`), which a replayed module logs
+# again, so a kept module whose warning or error differs from a fresh compile's differs here too. The package
+# directory's path, which differs between the trees compared, reads as `.`.
+observe_messages() {
+  grep -E '^(info|warning|error): [^ ]+\.lean:[0-9]+:[0-9]+: ' "$1" | sed "s|$PWD|.|g" | LC_ALL=C sort || true
+}
 observe() {
   if [ "$1" = 0 ]; then echo "build: ok"; else echo "build: failed"; fi
   echo "messages:"
-  grep -E '^info: [^ ]+\.lean:[0-9]+:[0-9]+: ' "$2" | LC_ALL=C sort || true
+  observe_messages "$2"
   if [ -f Main.lean ] && [ -x .lake/build/bin/app ] && [ "$1" = 0 ]; then
     local out rc=0
     out=$(./.lake/build/bin/app 2>&1) || rc=$?
@@ -49,6 +54,25 @@ observe() {
     printf '%s (exit %s):\n%s\n' "$f" "$rc" "$out"
   done
 }
+
+# The control of `observe_messages` (LINUX-4034): two logs that differ only in a warning of a module must observe
+# differently, where the earlier `^info: ` filter saw them equal. Run once; a failure stops the suite.
+observe_control() {
+  local d a b
+  d=$(mktemp -d)
+  printf 'info: T/B.lean:4:0: 1\n' > "$d/a"
+  printf 'info: T/B.lean:4:0: 1\nwarning: T/B.lean:2:4: unused variable `x`\n' > "$d/b"
+  a=$(observe_messages "$d/a"); b=$(observe_messages "$d/b")
+  local old_a old_b
+  old_a=$(grep -E '^info: ' "$d/a"); old_b=$(grep -E '^info: ' "$d/b")
+  rm -rf "$d"
+  if [ "$a" = "$b" ] || [ "$old_a" != "$old_b" ]; then
+    echo "FAILURE: observe control: a warning-only difference must be seen (new filter) and missed (old filter)"
+    exit 1
+  fi
+  echo "observe control: warning-only difference seen: true (the info-only filter misses it)"
+}
+observe_control
 
 # The `.olean`, `.ilean` and `.ir` files below build directory `$1`.
 build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' \)); }
@@ -69,6 +93,13 @@ run_case() {
   local -a env=()
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
+  fi
+  # A case that defines `CASE_env` has its words (`VAR=VALUE`) set for the cutoff tree's builds, such as
+  # `LAKE_USAGE_KEYS_OFF=simp` (LINUX-4034).
+  if declare -F "${c}_env" > /dev/null; then
+    local -a extra
+    read -ra extra <<< "$("${c}_env")"
+    env+=("${extra[@]}")
   fi
   if ! (cd "$cut" && "${c}_s0" && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
     cat "cut/$n.0.log"
@@ -2547,10 +2578,12 @@ all_cases="spec_transitive spec_link spec_type spec_precomp plugin_replay csimp_
   spec_transitive:cache provides_restore:cache"
 # `spec_transitive:cache`: the state the cutoff build of `spec_transitive` leaves behind, after another build and
 # in a fresh tree that shares its artifact cache.
+# `CASES` runs exactly the cases it names. Otherwise every `SLICES`-th case from the `SLICE`th runs, of `SLICED_CASES`
+# (a suite's own list, as usageCutoffTreeKeys') or else of `all_cases`.
 cases=${CASES:-}
 if [ -z "$cases" ]; then
   i=0
-  for c in $all_cases; do
+  for c in ${SLICED_CASES:-$all_cases}; do
     if [ -z "${SLICE:-}" ] || [ $((i % SLICES)) = $((SLICE - 1)) ]; then cases+=" $c"; fi
     i=$((i + 1))
   done
