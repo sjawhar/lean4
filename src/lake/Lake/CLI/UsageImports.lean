@@ -594,12 +594,14 @@ structure Analysis where
   rows : Array ReportRow := #[]
   problems : Array Problem := #[]
 
-/-- The extensions whose imported state does not depend on the order of the modules that provide it, so that an edit
-that reorders their providers changes nothing a reader can observe: `namespacesExt` joins its entries commutatively,
-a namespace being public when any provider makes it public (src/Lean/Namespace.lean:41-46). -/
-def orderFreeExtensions : Array Name := #[`Lean.namespacesExt]
+/-- The extensions whose scoped reads cannot observe the order of the modules that provide the scope: a scoped read
+of `namespacesExt` looks one namespace up (`isNamespace`, `registerNamespace`, src/Lean/Namespace.lean:64-75), and the
+entry it finds joins its providers' commutatively, a namespace being public when any provider makes it public (:41-46).
+A read of its whole state is not exempt: `getNamespaces` (:77-79) enumerates the imported hash map, whose order within
+a bucket is the providers' order. -/
+def orderFreeScopes : Array Name := #[`Lean.namespacesExt]
 
-def orderFree (ext : Name) : Bool := orderFreeExtensions.contains (privateToUserName ext)
+def orderFreeScope (ext : Name) : Bool := orderFreeScopes.contains (privateToUserName ext)
 
 /-- The analysis of the manifest `mj` against the read sets `sets` (`INTERFACE.md`, section The rule). -/
 def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint) :
@@ -965,10 +967,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let c := clo[j]!
       let keyed : Array (String × Bits) :=
         (rs.orderedClasses.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
-        (rs.scopes.filterMap fun (e, ns) => if orderFree e then none else
+        (rs.scopes.filterMap fun (e, ns) => if orderFreeScope e then none else
           (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
-        (rs.states.filterMap fun e => if orderFree e then none else
-          (provStates[e]?).map fun p => (s!"the state of {e}", p))
+        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p))
       let keyed := keyed.filterMap fun (what, p) =>
         let q := (Bits.zeros n).unionInter p c
         if several q then some (what, q) else none
