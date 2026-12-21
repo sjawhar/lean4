@@ -34,6 +34,11 @@
 #                          (interpreted): N's usage record must name no reader past the seal
 #   genericraw     MARKED  the control: K's command calls the unrecorded reader under it, `indirectModUseIdxs`, by its
 #                          private name; N's record must name it in `sealedReads`
+#   markpriv       MARKED  N names the simp-set helper's private toolchain mark (`toolchainMark` of
+#                          Lean.Meta.Tactic.Simp.SimpTheorems) by its built private name (`priv%`), as a workspace that
+#                          forges a registration's trust would: N's record must name it in `sealedReads`
+#   simpimportall  UNMARKED  (Batteries' Lint.Simp) a `module` N that `import all`s Lean.Meta.Tactic.Simp.SimpTheorems
+#                          and reads a simp set, not the mark: N's record must name no reader past the seal
 #   headerproj     UNMARKED  a plain N's `#eval` reads the module names of the environment's header
 #                          (`env.header.moduleNames`), a public field: elaborating the projection finds the header's
 #                          private constructor by name, which builds sealed data and reads none; N's record must name no
@@ -74,7 +79,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -84,8 +89,8 @@ required() {
     unrelated|recordingkept|ownenvstate) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
-    genericreader|headerproj) echo UNMARKED ;;
-    genericraw) echo MARKED ;;
+    genericreader|headerproj|simpimportall) echo UNMARKED ;;
+    genericraw|markpriv) echo MARKED ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -264,6 +269,11 @@ def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
       imports='import T.K'; count='T.getCaches env' ;;
     headerproj)
       imports=''; count='env.header.moduleNames.size' ;;
+    simpimportall)
+      imports=''; count='0' ;;
+    markpriv)
+      imports=''; pre=$PRIV
+      count='if ((priv% Lean.Meta.Tactic.Simp.SimpTheorems Lean.Meta.toolchainMark) : Option Lean.ToolchainMark).isSome then 1 else 0' ;;
     customext)
       imports=''; count='((Lean.Compiler.LCNF.getSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customdecl)
@@ -367,9 +377,25 @@ import all Lean.Environment'
     fi
     return
   fi
-  if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ]; then
+  if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ] || [ "$c" = markpriv ] ||
+     [ "$c" = simpimportall ]; then
     mk "$c" "$c" 0
     local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
+    [ "$c" = markpriv ] &&
+      reader='["_private","Lean","Meta","Tactic","Simp","SimpTheorems",0,"Lean","Meta","toolchainMark"]'
+    if [ "$c" = simpimportall ]; then
+      # a module file of the module system, as Batteries' Lint.Simp is
+      cat > "$c/T/N.lean" <<'EOF'
+module
+public import Lean
+import all Lean.Meta.Tactic.Simp.SimpTheorems
+import T.M
+open Lean Meta
+#eval show MetaM Unit from do
+  let thms ← getSimpTheorems
+  IO.println s!"entries of T.M: {thms.lemmaNames.size > 0}"
+EOF
+    fi
     (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
       cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return

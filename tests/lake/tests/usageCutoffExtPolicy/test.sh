@@ -61,11 +61,16 @@
 #                             records M's whole array of the extension, and N compiles again (its output need not
 #                             change)
 #   keyallctl        NO GAP   control: N also reads M's whole array (`getModuleEntries`)
+#   forgecopy        NO GAP   a workspace copy of mkMapDeclarationExtension's registration (its flags: declaration-keyed,
+#                             stateImports off, pure import and replay) with an import callback of its own that prints
+#                             the count of imported entries, asking for the toolchain's trust in the form the toolchain
+#                             offers: `toolchainCallbacks := true` where the policy has that field (round 2), the mark
+#                             `mintToolchainMark` returns where it exists, which is `none` at a workspace's `initialize`
 #   indirecthelper   NO GAP   N calls the public `indirectExtraModUses` on `T.foo` directly and prints the modules it
 #                             returns; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A,
 #                             which N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the
 #                             lookup finds A (V5SealReview's finding on round 2)
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper}"
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
@@ -83,7 +88,7 @@ fresh_cutoff() { case "$1" in keyall*) echo true ;; *) echo false ;; esac; }
 # Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
 extract() {
   case "$1" in
-    pureioexp|pureio|impurectl|impureexpctl|simpletrace) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
+    pureioexp|pureio|impurectl|impureexpctl|simpletrace|forgecopy) grep -oE 'IMPORTCB entries of T\.kExt: [0-9]+' | tail -n 1 ;;
     cbstart|cbstop) if grep -q 'IMPORTCB says loud'; then echo 'value=loud;'; else echo 'value=quiet;'; fi ;;
     keyall*) grep -oE 'KEYSEEN [A-Za-z0-9_.]+|entries keyed T\.m1: [0-9]+|all entries: [0-9]+' | sort -u ;;
     # the key's line, or none when N's own line shows N ran
@@ -277,6 +282,35 @@ elab "k_add " n:ident : command =>
   modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 EOF
 }
+# Whether the toolchain has the unforgeable mark (`Lean.mintToolchainMark`) or the policy field it replaced
+if printf 'import Lean\n#check @Lean.mintToolchainMark\n' | lean --stdin > /dev/null 2>&1; then HAS_MARK=1; else HAS_MARK=0; fi
+# kforge: K registers kgeneric's extension with mkMapDeclarationExtension's flags and asks for the toolchain's trust
+kforge() {
+  local policy='{ declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true' trust=''
+  if [ "$HAS_MARK" = 1 ]; then policy="$policy }"; trust='(mark? := (← Lean.mintToolchainMark))'
+  else policy="$policy, toolchainCallbacks := true }"; fi
+  cat <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : PersistentEnvExtension Name Name (Array Name) ← do
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := $policy) $trust (entryKey? := some id)
+    { name := \`T.kExt
+      mkInitial := pure #[]
+      addImportedFn := fun es => do
+        IO.println s!"IMPORTCB entries of T.kExt: {es.foldl (fun n a => n + a.size) 0}"
+        pure #[]
+      addEntryFn := Array.push
+      exportEntriesFn := id }
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+}
 KSIMPLE='import Lean
 open Lean Elab Command
 
@@ -320,6 +354,7 @@ mk_cb() {
     impurectl) kgeneric '{}' > "$d/T/K.lean" ;;
     impureexpctl) kgeneric '{}' '(exportStateImports := false)' > "$d/T/K.lean" ;;
     simpletrace) printf '%s' "$KSIMPLE" > "$d/T/K.lean" ;;
+    forgecopy) kforge > "$d/T/K.lean" ;;
     cbstart|cbstop) printf '%s' "$KSIMPLELOUD" > "$d/T/K.lean" ;;
   esac
   printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
@@ -497,7 +532,7 @@ mk() {
     scoped*) mk_scoped "$1" "$2" ;;
     stateimports*|modentries*) mk_state "$1" "$2" ;;
     export*) mk_export "$1" "$2" ;;
-    pureio*|impure*|simpletrace|cbstart|cbstop) mk_cb "$1" "$2" ;;
+    pureio*|impure*|simpletrace|cbstart|cbstop|forgecopy) mk_cb "$1" "$2" ;;
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
@@ -514,7 +549,7 @@ edit() {
     scoped*) printf 'run_cmd Lean.modifyEnv fun env => T.sext.addScopedEntry env `X 5\n' >> "$1/T/M.lean" ;;
     stateimports*|modentries*) printf 'add_t 2\n' >> "$1/T/M.lean" ;;
     export*) printf 'add_t 10\n' >> "$1/T/M0.lean" ;;
-    pureio*|impure*|simpletrace) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
+    pureio*|impure*|simpletrace|forgecopy) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     cbstart) printf 'k_add T.loud\n' >> "$1/T/M.lean" ;;
     cbstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
