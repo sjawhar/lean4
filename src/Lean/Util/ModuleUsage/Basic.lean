@@ -837,18 +837,17 @@ def TreeQueryIndex.queriesFor (idx : TreeQueryIndex) (e : TreeEntry) : Array (UI
   | some t => #[(0, t.strictByRoot.getD e.bucket #[]), (1, t.unifyByRoot.getD e.bucket #[])]
 
 /-- The trie nodes the reader's queries of trie `trie` visit, which decide the work each retrieval does and so the
-heartbeats it counts. Per query, each visited node: a prefix of a closure entry's path under the query's root that the
-walk reaches (`treeVisited`), named by a hash of the trie and the prefix, with its children: `(0, 0)` for a leaf,
-`(1, k)` for a node whose only child key in the closure is `k`, `(2, 0)` for one with more. Retrieval does the same work
-at each node it visits whatever the keys of children it does not visit, as long as the node keeps its shape (a `.chain`
-with one child, a `.node` with none or more), and a module's own entries can only add children: so a node with one
-imported child keeps its shape exactly when that child's key stays, and one with more keeps it as long as it has more.
-A node in `fixed`, whose shape the toolchain's own entries fix (`treeCoreFixed`), is left out. Two closures with equal
-selections and equal visited nodes give every recorded query the same walk and the same allocations. Sorted by query,
-then by node. -/
+heartbeats it counts, at the scope of spec v4 (LINUX-4034): only the children the query's matching follows. Per query,
+each visited node: a prefix of a closure entry's path under the query's root that the walk reaches (`treeVisited`),
+named by a hash of the trie and the prefix, with the children the walk follows there, the query's computed key, the
+`*` child, and every child at or past the query's stop point (where the query shows no key): `(0, 0)` for a leaf,
+`(1, k)` for a node whose only followed child key in the closure is `k`, `(2, 0)` for one with more. An entry under a
+child the walk does not take changes no row: a new simp lemma under `Eq`'s node with another constant than the one a
+query took leaves the query's rows as they were. A node in `fixed`, whose shape the toolchain's own entries fix
+(`treeCoreFixed`), is left out. Sorted by query, then by node. -/
 def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (modules : Array (Name × ImportReadDigests))
     (fixed : Std.HashSet UInt64) : Array (UInt8 × Array UInt64 × Array (UInt64 × UInt8 × UInt64)) := Id.run do
-  -- per query and visited node: the first child key seen, and whether another one was seen
+  -- per query and visited node: the first followed child key seen, and whether another one was seen
   let mut seen : Std.HashMap (UInt8 × Array UInt64) (Std.HashMap UInt64 (Option UInt64 × Bool)) := {}
   for (_, d) in modules do
     let some x := d.extTrees.find? (·.ext == ext) | continue
@@ -861,6 +860,8 @@ def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (module
           let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
           for len in [1:n + 1] do
             h := treePrefixMix h e.path[len - 1]!
+            -- the walk stopped here at a child it did not take: the entry adds nothing to this query's walk
+            if len == n && n < e.path.size then break
             if fixed.contains h then continue
             let child := e.path[len]?
             nodes := nodes.alter h fun
@@ -880,13 +881,13 @@ def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (module
   return rows.qsort fun (k₁, q₁, _) (k₂, q₂, _) => k₁ < k₂ || (k₁ == k₂ && treeQueryLt q₁ q₂)
 
 /-- The nodes the reader's queries of trie `trie` visit whose shape the toolchain's own entries `entries` fix: nodes
-with two child keys or more, or with a child and an entry that ends there, among the toolchain's entries alone. The
-toolchain is the same for as long as a module can be kept, and an import can only add children and entries to such a
-node, so it stays a `.node` with children, and a retrieval does the same work there whatever an import adds or removes
-(a child it then visits is a node of its own, which counts unless fixed too). Named as `treeVisitedNodes` names them;
-sorted. -/
+with two followed child keys or more, or with a followed child and an entry that ends there, among the toolchain's
+entries alone (`treeVisitedNodes`' scope). The toolchain is the same for as long as a module can be kept, and an import
+can only add children and entries to such a node, so it stays a `.node` with children, and a retrieval does the same
+work there whatever an import adds or removes (a child it then visits is a node of its own, which counts unless fixed
+too). Named as `treeVisitedNodes` names them; sorted. -/
 def treeCoreFixed (idx : TreeQueryIndex) (trie : UInt64) (entries : Array TreeEntry) : Array UInt64 := Id.run do
-  -- per visited node: up to two distinct child keys seen, and whether an entry ends there
+  -- per visited node: up to two distinct followed child keys seen, and whether an entry ends there
   let mut nodes : Std.HashMap UInt64 (Array UInt64 × Bool) := {}
   for e in entries do
     if e.tree != trie || e.bucket == treeNoBucket || e.bucket == treeStar then continue
@@ -896,6 +897,7 @@ def treeCoreFixed (idx : TreeQueryIndex) (trie : UInt64) (entries : Array TreeEn
         let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
         for len in [1:n + 1] do
           h := treePrefixMix h e.path[len - 1]!
+          if len == n && n < e.path.size then break
           let (cs, ends) := nodes.getD h (#[], false)
           nodes := nodes.insert h <| match e.path[len]? with
             | none => (cs, true)
