@@ -441,6 +441,24 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO Re
   return v
 
 /--
+Whether `n` is a relative path already in normal form (`normalizePath`): not empty, not absolute, and with no empty,
+`.` or `..` component, so that its normal form under a normalized directory `d` is `d ++ "/" ++ n`.
+-/
+def plainRelative (n : String) : Bool := Id.run do
+  let b := n.toUTF8
+  if b.size == 0 then return false
+  -- `/`, and past the end
+  let byte (i : Nat) : UInt8 := if i < b.size then b[i]! else 47
+  let mut start := 0
+  for i in [0:b.size + 1] do
+    if byte i == 47 then
+      let len := i - start
+      if len == 0 || (len == 1 && byte start == 46) || (len == 2 && byte start == 46 && byte (start + 1) == 46) then
+        return false
+      start := i + 1
+  return true
+
+/--
 The verdict on the record of a compile on the build service at `file` (`ModuleReads.classify`), whose names are
 relative to the action's input root, the record's `cwd`: `handed`, the files Lake handed the action (the source, the
 setup, the `needs` files), `imports`, the import artifacts it handed, `outputs`, the action's declared outputs, and
@@ -452,10 +470,23 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
     (cutoff : Bool) : IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
-  let inRoot (names : Array String) : Array String :=
-    names.filterMap fun (n : String) => normalizePath (FilePath.mk cwd / FilePath.mk n)
-  let sysroot := FilePath.mk sysroot
   let root := normalizePath (FilePath.mk cwd)
+  -- Each name under the input root, normalized; a name in normal form (a request's names are) is appended to the root
+  -- without being split
+  let inRoot (names : Array String) : Array String :=
+    names.filterMap fun (n : String) =>
+      match root with
+      | some r =>
+        if !plainRelative n then normalizePath (FilePath.mk cwd / FilePath.mk n)
+        else some (if r.isEmpty then n else if r == "/" then "/" ++ n else r ++ "/" ++ n)
+      | none => normalizePath (FilePath.mk cwd / FilePath.mk n)
+  -- The check of the writer (`LAKE_READS_CHECK`) also checks each name's normal form against `normalizePath`'s
+  if (← IO.getEnv "LAKE_READS_CHECK").isSome then
+    for n in handed ++ imports ++ outputs do
+      let full := normalizePath (FilePath.mk cwd / FilePath.mk n)
+      unless (inRoot #[n])[0]? == full do
+        throw <| IO.userError s!"read record check: the name {n} under {cwd} is {inRoot #[n]}, not {full}"
+  let sysroot := FilePath.mk sysroot
   let outs := inRoot outputs
   let inp : ReadInputs := {
     raw := (inRoot handed).foldl (·.insert ·) {}
