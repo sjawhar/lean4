@@ -81,6 +81,27 @@ a caller's term does not change with this fork. -/
 def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
   registerSimplePersistentEnvExtensionWithPolicy descr
 
+/--
+Registers a simple extension whose state is its imported entries in import order, then its own: the helper builds the
+push of a new entry and the concatenation of the imported modules' entries itself, so they are the toolchain's code,
+as the tag, simp and label helpers' are. A registration through it keeps its relaxed flags in a workspace too
+(`ImportReadPolicy.toolchainCallbacks`): the import records nothing, for the concatenation neither throws, prints nor
+reads anything else, and what it builds is observable only through the state, whose readers record the module arrays
+they read (`stateImports`, `moduleEntries`). A registration that passes its own `addImportedFn`, even this same
+concatenation, gets the strict policy, so that its import records a read of its entries (LINUX-2693).
+-/
+def registerEntryArrayExtension {α : Type} (name : Name := by exact decl_name%)
+    (asyncMode : EnvExtension.AsyncMode := .mainOnly) (logWrites : Bool := false) :
+    IO (SimplePersistentEnvExtension α (Array α)) :=
+  registerSimplePersistentEnvExtensionWithPolicy
+      (usagePolicy := { pureImport := some true, toolchainCallbacks := true }) {
+    name          := name,
+    asyncMode     := asyncMode,
+    logWrites     := logWrites,
+    addEntryFn    := Array.push,
+    addImportedFn := Array.flatten
+  }
+
 namespace SimplePersistentEnvExtension
 
 instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension α σ) :=
