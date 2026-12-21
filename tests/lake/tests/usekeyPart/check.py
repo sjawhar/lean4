@@ -265,6 +265,7 @@ def main():
         cand = by_digests.get(digests, [])
         if not cand:
             no_part += 1
+            print(f'no part: {where} (no part has its .usage and .olean digests)')
             continue
         good = [p for p in cand if join(km, p) == key]
         if good:
