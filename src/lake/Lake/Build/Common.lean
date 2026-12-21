@@ -227,71 +227,98 @@ public def SavedTrace.fromRemoteCache : SavedTrace → Bool
 | .ok data => data.fromRemoteCache && !data.fromArchive
 | _ => false
 
-/-- The rights of the permission bits `mode`; its set-ID and sticky bits (`0o7000`) are dropped. -/
-def fileRightOf (mode : UInt32) : IO.FileRight :=
-  let acc (bits : UInt32) : IO.AccessRight :=
-    {read := bits &&& 4 != 0, write := bits &&& 2 != 0, execution := bits &&& 1 != 0}
-  ⟨acc (mode >>> 6), acc (mode >>> 3), acc mode⟩
+/--
+The text of the trace file `traceFile` without the shared-cache mark (`BuildMetadata.fromRemoteCache`), or `none` when
+it has no mark. Its other fields stay as they are, so a trace that leantar wrote keeps leantar's shape. A file that is no
+JSON object has no mark, and neither does one that cannot be read: a build cannot read it either (`readTraceFile`).
+-/
+def unmarkedTraceText? (traceFile : FilePath) : BaseIO (Option String) := do
+  let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return none
+  unless contents.contains "fromRemoteCache" do return none
+  let .ok trace@(.obj kvs) := Json.parse contents | return none
+  unless (trace.getObjVal? "fromRemoteCache").isOk do return none
+  return some (Json.obj (kvs.erase "fromRemoteCache")).pretty
 
 /--
-Removes the shared-cache mark (`BuildMetadata.fromRemoteCache`) from the trace file `traceFile`, as an unpack does: no
-read of this build checked those outputs in the shared cache. Its other fields stay as they are, so a trace that leantar
-wrote keeps leantar's shape. A file that is no JSON object or has no mark stays as it is, and so does one that cannot be
-read: a build that reads it fails (`readTraceFile`). A new file with the old one's permission bits replaces the trace
-(`writeFileAtomic`), so another name of the old file, a hard link, keeps its bytes. A directory without write permission
-takes no new file: there the trace is rewritten in place, and a read-only trace gets write permission for the rewrite
-and its bits back after it. An error is thrown when the trace can be neither replaced nor written.
+Replaces the trace file `traceFile` with a new file of the text `text` (`writeFileAtomic`), so another name of the old
+file, a hard link or the target of a symbolic link, keeps its bytes; the trace's directory must take the new file. The
+new file gets the old one's mode where the file system keeps modes.
+-/
+def replaceTraceFile (traceFile : FilePath) (text : String) : IO Unit := do
+  let mode? ← Lean.ModuleUsage.fileMode traceFile
+  writeFileAtomic traceFile text
+  -- Only a file system that keeps no modes refuses the mode of a file this process just made.
+  if let some mode := mode? then discard <| (IO.Prim.setAccessRights traceFile mode).toBaseIO
+
+/--
+Removes the shared-cache mark from the trace file `traceFile` (`unmarkedTraceText?`, `replaceTraceFile`), as an unpack
+does: no read of this build checked those outputs in the shared cache. An error is thrown when a marked trace cannot be
+replaced.
 -/
 public def removeRemoteCacheMark (traceFile : FilePath) : IO Unit := do
-  let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return
-  let .ok trace@(.obj kvs) := Json.parse contents | return
-  unless (trace.getObjVal? "fromRemoteCache").isOk do return
-  let text := (Json.obj (kvs.erase "fromRemoteCache")).pretty
-  let mode? ← Lean.ModuleUsage.fileMode traceFile
-  if let .ok _ ← (writeFileAtomic traceFile text).toBaseIO then
-    if let some bits := mode? then IO.setAccessRights traceFile (fileRightOf bits)
-    return
-  let readOnly? := mode?.filter (· &&& 0o200 == 0)
-  if let some bits := readOnly? then IO.setAccessRights traceFile (fileRightOf (bits ||| 0o200))
-  try
-    IO.FS.writeFile traceFile text
-  finally
-    if let some bits := readOnly? then IO.setAccessRights traceFile (fileRightOf bits)
+  if let some text ← unmarkedTraceText? traceFile then replaceTraceFile traceFile text
 
 /--
 Removes the shared-cache mark from each trace under `root` (`removeRemoteCacheMark`), as an unpack does for the tree it
-unpacked: every regular `.trace` file in a directory under `root`, found by a walk that follows no link. A trace that was
-there before the unpack loses its mark too, which only makes a later build check it again. Logs each directory it cannot
-read and each trace it cannot rewrite, and returns how many.
+unpacked: every `.trace` entry, in any letter case, that is a regular file or a link to one. The walk enters no linked
+directory, whose content an archive cannot write. A directory gets its user's read and search permission only when it
+lacks them, and its user's write permission only when it lacks it and holds a marked trace, each until its entries are
+done; then it gets its mode back. A trace that was there before the unpack loses its mark too, which only makes a later
+build check it again. An entry whose name or metadata cannot be read stays as it is, as a build cannot read it as a trace
+either. Logs each directory it cannot read and each trace it cannot replace, and returns whether there was none.
 -/
-public partial def removeRemoteCacheMarksUnder (root : FilePath) : LogIO Nat := do
+public partial def removeRemoteCacheMarksUnder (root : FilePath) : LogIO Bool := do
   let resolved? ← if System.Platform.isWindows then some <$> IO.FS.realPath root else pure none
   go root resolved?
 where
-  go (dir : FilePath) (resolvedDir? : Option FilePath) : LogIO Nat := do
-    let entries ← match ← dir.readDir.toBaseIO with
-      | .ok entries => pure entries
-      | .error e => do
-        logError s!"{dir}: could not read the directory to remove shared-cache marks: {e}"
-        return 1
-    let mut failed := 0
-    for entry in entries do
-      let path := entry.path
-      -- On Windows `symlinkMetadata` follows links. Check the resolved child against its parent.
-      let mut resolved? : Option FilePath := none
-      if let some parent := resolvedDir? then
-        let .ok resolved ← (IO.FS.realPath path).toBaseIO | continue
-        unless resolved == parent / entry.fileName do continue
-        resolved? := some resolved
-      match ← path.symlinkMetadata.toBaseIO with
-      | .ok {type := .dir, ..} => failed := failed + (← go path resolved?)
-      | .ok {type := .file, ..} =>
-        unless path.extension == some "trace" do continue
-        if let .error e ← (removeRemoteCacheMark path).toBaseIO then
-          logError s!"{path}: could not remove the shared-cache mark: {e}"
-          failed := failed + 1
-      | _ => pure ()
-    return failed
+  go (dir : FilePath) (resolvedDir? : Option FilePath) : LogIO Bool := do
+    let mode? ← Lean.ModuleUsage.fileMode dir
+    -- The user permission bits the walk gave `dir`; a ref, as the `finally` below sees no later `let mut` value
+    let added ← IO.mkRef (0 : UInt32)
+    let grant (bits : UInt32) : BaseIO Unit := do
+      let some mode := mode? | return
+      let now := mode ||| (← added.get)
+      if now &&& bits == bits then return
+      if (← (IO.Prim.setAccessRights dir (now ||| bits)).toBaseIO) matches .ok _ then added.modify (· ||| bits)
+    grant 0o500
+    try
+      let entries ← match ← dir.readDir.toBaseIO with
+        | .ok entries => pure entries
+        | .error e => do
+          logError s!"{dir}: could not read the directory to remove shared-cache marks: {e}"
+          return false
+      let mut stripped := true
+      for entry in entries do
+        let path := entry.path
+        match ← path.symlinkMetadata.toBaseIO with
+        | .ok {type := .dir, ..} =>
+          -- On Windows `symlinkMetadata` follows links. Check the resolved child against its parent.
+          let mut resolved? := none
+          if let some parent := resolvedDir? then
+            match ← (IO.FS.realPath path).toBaseIO with
+            | .ok resolved =>
+              unless resolved == parent / entry.fileName do continue
+              resolved? := some resolved
+            | .error e =>
+              logError s!"{path}: could not resolve the directory to remove shared-cache marks: {e}"
+              stripped := false
+              continue
+          unless (← go path resolved?) do stripped := false
+        | .ok md@{type := .file, ..} | .ok md@{type := .symlink, ..} =>
+          unless path.extension.map (·.toLower) == some "trace" do continue
+          -- A link to anything but a regular file is no trace a build reads; reading a FIFO would block.
+          if md.type matches .symlink then
+            unless (← path.metadata.toBaseIO) matches .ok {type := .file, ..} do continue
+          let some text ← unmarkedTraceText? path | continue
+          grant 0o200
+          if let .error e ← (replaceTraceFile path text).toBaseIO then
+            logError s!"{path}: could not remove the shared-cache mark: {e}"
+            stripped := false
+        | _ => pure ()
+      return stripped
+    finally
+      if let some mode := mode? then
+        if (← added.get) != 0 then IO.Prim.setAccessRights dir mode
 
 /--
 Try to read data from a trace file.

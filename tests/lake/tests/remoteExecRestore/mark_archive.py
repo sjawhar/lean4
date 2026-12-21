@@ -26,8 +26,15 @@ stay together after DIR, as `lake pack` writes them.
 mark_archive.py --add ARCHIVE OUT NAME FILE: writes to OUT the build archive ARCHIVE with one more regular member,
 last: NAME, with the content of the file FILE.
 
-mark_archive.py --link ARCHIVE OUT NAME TARGET: writes to OUT the build archive ARCHIVE with one more member, last:
-NAME, a hard link to TARGET, a path in the build directory.
+mark_archive.py --link|--symlink ARCHIVE OUT NAME TARGET: writes to OUT the build archive ARCHIVE with one more member,
+last: NAME, a hard link to TARGET, a path in the build directory, or a symbolic link to TARGET.
+
+mark_archive.py --dir ARCHIVE OUT DIR MODE: writes to OUT the build archive ARCHIVE with one more member, last: the
+directory DIR, with the octal mode MODE. GNU tar gives DIR that mode once it unpacks a member outside DIR (see
+`--first`), so the members added after DIR are unpacked into it even when MODE lacks its user's write or search
+permission.
+
+mark_archive.py --rename ARCHIVE OUT NAME NEW: writes to OUT the build archive ARCHIVE with its member NAME named NEW.
 """
 import hashlib, io, json, shutil, struct, subprocess, sys, tarfile, tempfile
 from compression import zstd
@@ -130,11 +137,32 @@ def add(archive, out, name, file):
     print(f'{out} is {archive} with the member {name}, a copy of {file}')
 
 
-def link(archive, out, name, target):
+def link(archive, out, name, target, kind):
     member = tarfile.TarInfo(name)
-    member.type, member.linkname = tarfile.LNKTYPE, target
+    member.type, member.linkname = kind, target
     append(archive, out, (member, None))
-    print(f'{out} is {archive} with the member {name}, a hard link to {target}')
+    what = 'a hard link' if kind == tarfile.LNKTYPE else 'a symbolic link'
+    print(f'{out} is {archive} with the member {name}, {what} to {target}')
+
+
+def add_dir(archive, out, name, mode):
+    member = tarfile.TarInfo(name)
+    member.type, member.mode = tarfile.DIRTYPE, int(mode, 8)
+    append(archive, out, (member, None))
+    print(f'{out} is {archive} with the directory member {name}, mode {mode}')
+
+
+def rename(archive, out, name, new):
+    with tarfile.open(archive) as src, tarfile.open(out, 'w:gz') as dst:
+        members = src.getmembers()
+        if name not in (m.name for m in members):
+            sys.exit(f'{archive}: no member {name}')
+        for member in members:
+            content = src.extractfile(member) if member.isfile() else None
+            if member.name == name:
+                member.name = new
+            dst.addfile(member, content)
+    print(f'{out} is {archive} with its member {name} named {new}')
 
 
 def reorder(archive, out, d, first):
@@ -172,9 +200,17 @@ def main():
         archive, out, name, file = args[1:]
         add(Path(archive), Path(out), name, Path(file))
         return
-    if args[:1] == ['--link']:
+    if args[:1] in (['--link'], ['--symlink']):
         archive, out, name, target = args[1:]
-        link(Path(archive), Path(out), name, target)
+        link(Path(archive), Path(out), name, target, tarfile.LNKTYPE if args[0] == '--link' else tarfile.SYMTYPE)
+        return
+    if args[:1] == ['--dir']:
+        archive, out, d, mode = args[1:]
+        add_dir(Path(archive), Path(out), d, mode)
+        return
+    if args[:1] == ['--rename']:
+        archive, out, name, new = args[1:]
+        rename(Path(archive), Path(out), name, new)
         return
     olean = args[:1] == ['--olean']
     mapping, out = map(Path, args[1:] if olean else args)

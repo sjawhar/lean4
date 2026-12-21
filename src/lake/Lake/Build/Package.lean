@@ -168,18 +168,16 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
 /--
 Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark from each
 trace there (`removeRemoteCacheMarksUnder`): `lake pack` keeps each trace as it is. The walk runs also when the unpack
-fails, which can leave the members tar extracted before it stopped; the unpack's error is thrown after it, and the
-unpack fails as well when a trace keeps the mark.
+fails, which can leave the members tar extracted before it stopped. The unpack fails when a trace keeps the mark, and
+otherwise with the untar's error, if any.
 -/
 public def Package.unpackBuildArchive (self : Package) (file : FilePath) : LogIO PUnit := do
-  let untarError? ← try
-      untar file self.buildDir
-      pure none
-    catch e => pure (some e)
-  let marked ← if (← self.buildDir.pathExists) then removeRemoteCacheMarksUnder self.buildDir else pure 0
-  if marked > 0 then
-    error s!"{file}: {marked} unpacked traces or directories could not be stripped of the shared-cache mark"
-  if let some e := untarError? then throw e
+  try
+    untar file self.buildDir
+  finally
+    if (← self.buildDir.pathExists) then
+      unless (← removeRemoteCacheMarksUnder self.buildDir) do
+        error s!"{file}: some unpacked traces could not be stripped of the shared-cache mark"
 
 /-- Tries to download and unpack a build archive for the package from a URL. -/
 def Package.fetchBuildArchive

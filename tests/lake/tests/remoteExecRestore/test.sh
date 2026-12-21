@@ -442,13 +442,13 @@ case_15() {
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
 }
 
-# (16) An unpack removes the shared-cache mark only from the traces that it unpacks as regular files into the build
-# directory. An archive member that names a file outside it, a symbolic link `*.trace` or a member with an absolute
-# name, leaves that file as it is after `lake unpack` and after a download (case 12), while A's unpacked trace loses the
-# mark (case 11), and so does the absolute member, a copy of A's marked trace, which tar unpacks under the build
-# directory. The files outside are copies of A's marked trace, one set for each route. GNU tar fails an unpack whose
-# archive holds a member with a `..` component, or a member under a link that the archive made, so no such member
-# reaches the rewrite; an archive of the latter kind, made with tar, guards its file outside whatever tar does.
+# (16) An unpack writes no file outside the build directory that an archive member names: a symbolic link `*.trace` or
+# a member with an absolute name. After `lake unpack` and after a download (case 12), those files keep their bytes, and
+# A's unpacked trace (case 11), the absolute member (a copy of A's marked trace, which tar unpacks under the build
+# directory) and the link's name each read as a trace without the mark. The files outside are copies of A's marked
+# trace, one set for each route. GNU tar fails an unpack whose archive holds a member with a `..` component, or a member
+# under a link that the archive made, and writes neither member; an archive of the latter kind, made with tar, guards
+# its file outside whatever tar does.
 case_16() {
   local pack="$W/escape-pack-$s" outside="$W/escape-$s.outside" release="$W/escape-release-$s"
   local stage="$W/escape-dir-$s.stage" route tree
@@ -473,14 +473,14 @@ case_16() {
   tree="$W/escape-unpack-$s"
   make_chain "$tree"
   test_run -d "$tree" unpack "$W/escape-$s.tgz"
-  test_exp -L "$tree/$OUT/Linked.trace"
+  restore_check unmarked "$tree/$OUT/Linked.trace"
   test_exp -f "$tree/.lake/build$outside/unpack/named.trace"
   restore_check unmarked "$tree/.lake/build$outside/unpack/named.trace"
   restore_check unmarked "$tree/$OUT/A.trace"
   tree="$W/escape-released-$s"
   make_release_tree "$tree" "$release"
   test_run -d "$tree" build -v cutoff:release
-  test_exp -L "$tree/$OUT/Linked.trace"
+  restore_check unmarked "$tree/$OUT/Linked.trace"
   test_exp -f "$tree/.lake/build$outside/release/named.trace"
   restore_check unmarked "$tree/.lake/build$outside/release/named.trace"
   restore_check unmarked "$tree/$OUT/A.trace"
@@ -491,11 +491,13 @@ case_16() {
 }
 
 # unwritable MODE PATH: PATH with mode MODE, checked unwritable (for root the mode changes nothing, and the case would
-# have no fault)
-unwritable() {
-  chmod "$1" "$2"
-  if [ -w "$2" ]; then
-    echo "FIXTURE FAILURE: $2 is writable with mode $1"
+# have no fault); unreadable MODE PATH: the same, checked unreadable
+unwritable() { denied -w writable "$@"; }
+unreadable() { denied -r readable "$@"; }
+denied() {
+  chmod "$3" "$4"
+  if test "$1" "$4"; then
+    echo "FIXTURE FAILURE: $4 is $2 with mode $3"
     return 1
   fi
 }
@@ -654,21 +656,22 @@ print(*sorted(str(p.relative_to(root)) for p in root.rglob("*.trace")
               if p.is_file() and "fromRemoteCache" in json.loads(p.read_bytes())))' "$1"
 }
 
-# failed_check TREE STATUS: the unpack into TREE (case 20) failed, with STATUS other than 0, and no trace in TREE's
-# build directory keeps the shared-cache mark
+# failed_check TREE STATUS: the unpack into TREE (case 20) failed, with STATUS other than 0, after it unpacked Q's
+# trace, and no trace in TREE's build directory keeps the shared-cache mark
 failed_check() {
   local marked
   marked=$(marked_traces "$1/.lake/build")
   # so that clean.sh can remove the tree
   if [ -d "$1/$OUT/Z" ]; then chmod u+w "$1/$OUT/Z"; fi
+  test_exp -f "$1/$OUT/Z/Q.trace"
   test_exp "exit $([ "$2" = 0 ] && echo 0 || echo 'not 0'), marked: ${marked:-none}" = 'exit not 0, marked: none'
 }
 
 # (20) An unpack whose tar fails after it unpacked other members removes the shared-cache mark as well, as a user other
 # than root. Each archive is case 18's with a last member that makes GNU tar exit 2: `../dotdot.trace`, which tar
 # refuses, or 1 MiB of random bytes with the archive cut inside them. `lake unpack`, a download into a tree without a
-# build directory and one into a tree whose build directory exists each fail, and no trace in the build directory keeps
-# the mark.
+# build directory and one into a tree whose build directory exists each fail after tar unpacked Q's trace, and no trace
+# in the build directory keeps the mark.
 case_20() {
   local pack="$W/failed-pack-$s" kind release archive route tree status size
   pack_rodir "failed-pack-$s"
@@ -723,7 +726,234 @@ case_21() {
   restore_check unmarked "$tree/$OUT/H.trace"
 }
 
-restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17 18 19 20 21)
+# route_tree ROUTE TREE RELEASE: TREE for an unpack by ROUTE: make_chain's for `lake unpack` (ROUTE unpack), or
+# make_release_tree's, which downloads its build archive from RELEASE (ROUTE release, case 12)
+route_tree() {
+  if [ "$1" = unpack ]; then make_chain "$2"; else make_release_tree "$2" "$3"; fi
+}
+
+# unpack_by ROUTE TREE ARCHIVE: unpacks ARCHIVE into route_tree's TREE: `lake unpack ARCHIVE`, or the download of TREE's
+# build archive, ARCHIVE in its release repository
+unpack_by() {
+  if [ "$1" = unpack ]; then test_run -d "$2" unpack "$3"; else test_run -d "$2" build -v cutoff:release; fi
+}
+
+# mark_state FILE: FILE read through its name: `marked` or `unmarked` (a trace with or without the shared-cache mark),
+# `missing`, or the error of its read
+mark_state() {
+  if [ ! -e "$1" ]; then echo missing; return; fi
+  "$PYTHON" -c 'import json, sys
+try:
+    trace = json.load(open(sys.argv[1]))
+except (OSError, ValueError) as e:
+    print(type(e).__name__)
+else:
+    print("marked" if "fromRemoteCache" in trace else "unmarked")' "$1"
+}
+
+# same_state FILE COPY: whether FILE holds the bytes of the file COPY: `same`, `changed` or `missing`
+same_state() {
+  if [ ! -e "$1" ]; then echo missing; elif cmp -s "$1" "$2"; then echo same; else echo changed; fi
+}
+
+# found TEXT FILE: whether FILE holds the text TEXT: `yes` or `no`
+found() {
+  if grep -qF -- "$1" "$2"; then echo yes; else echo no; fi
+}
+
+# dir_marks BUILD DIR...: for each directory DIR in the build directory BUILD, DIR, its mode (`stat -c %a`) and the
+# mark_state of its `x.trace`, read once DIR has its user's read, write and search permission (which also lets clean.sh
+# remove the tree)
+dir_marks() {
+  local build=$1 d
+  shift
+  for d in "$@"; do
+    printf ' %s %s' "$d" "$(stat -c %a "$build/$d" 2> /dev/null || echo missing)"
+    chmod u+rwx "$build/$d" 2> /dev/null || true
+    printf ' %s;' "$(mark_state "$build/$d/x.trace")"
+  done
+}
+
+# (22) An unpack removes the shared-cache mark from a trace in a directory without read or search permission as well,
+# as a user other than root, and gives each such directory its mode back. The archive (`lake pack`'s) has last the
+# directories `lib/lean/T/X311`, `X111` and `X444`, with those modes, each holding `x.trace`, a copy of A's marked
+# trace. Before the unpack the build directory holds `junk/x.trace`, another copy, in `junk/` with mode 0000, which the
+# archive does not hold. `lake unpack` and a download (case 12) exit 0, each directory has the mode that it had before
+# the walk (each X directory the mode that GNU tar gives it, here unpacked into a directory of its own, and junk/ its
+# mode before the unpack), and no trace has the mark, read once its directory lets its user read it.
+case_22() {
+  local pack="$W/noread-pack-$s" release="$W/noread-release-$s" ref="$W/noread-ref-$s" archive route tree build
+  local d want jmode status
+  local dirs="lib/lean/T/X311 lib/lean/T/X111 lib/lean/T/X444"
+  archive="$release/releases/download/release/release.tgz"
+  pack_marked "noread-pack-$s" "$pack.tgz"
+  mkdir -p "$(dirname "$archive")" "$ref"
+  cp "$pack.tgz" "$archive"
+  for d in $dirs; do
+    test_cmd "$PYTHON" "$HERE/mark_archive.py" --dir "$archive" "$pack-dir.tgz" "./$d" "${d#lib/lean/T/X}"
+    test_cmd "$PYTHON" "$HERE/mark_archive.py" --add "$pack-dir.tgz" "$archive" "./$d/x.trace" "$pack/$OUT/A.trace"
+  done
+  test_cmd_eq "./lib/lean/T/A.trace ./lib/lean/T/X311/x.trace ./lib/lean/T/X111/x.trace ./lib/lean/T/X444/x.trace" \
+    marked_members "$archive"
+  test_cmd tar -xzf "$archive" -C "$ref"
+  want="exit 0;"
+  for d in $dirs; do want+=" $d $(stat -c %a "$ref/$d") unmarked;"; done
+  chmod -R u+rwx "$ref"
+  for route in unpack release; do
+    tree="$W/noread-$route-$s"
+    build="$tree/.lake/build"
+    route_tree "$route" "$tree" "$release"
+    mkdir -p "$build/junk"
+    cp "$pack/$OUT/A.trace" "$build/junk/x.trace"
+    unreadable 000 "$build/junk"
+    jmode=$(stat -c %a "$build/junk")
+    status=0
+    unpack_by "$route" "$tree" "$archive" || status=$?
+    test_exp "exit $status;$(dir_marks "$build" $dirs junk)" = "$want junk $jmode unmarked;"
+  done
+}
+
+# (23) An unpack removes the shared-cache mark from a trace that is a symbolic link to a marked file as well, and leaves
+# that file as it is. The archive holds two such links, each to a member that is no trace: `lib/lean/T/B.trace` to
+# `B.json`, a copy of A's marked trace, and `lib/lean/T/A.trace` to `A.trace.json`, the archive's A.trace renamed.
+# `lake unpack` and a download (case 12) exit 0, A.trace and B.trace read through their names have no mark, and
+# A.trace.json and B.json keep their bytes, mark included.
+case_23() {
+  local pack="$W/symtrace-pack-$s" release="$W/symtrace-release-$s" archive route tree status got
+  archive="$release/releases/download/release/release.tgz"
+  pack_marked "symtrace-pack-$s" "$pack.tgz"
+  mkdir -p "$(dirname "$archive")"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --rename "$pack.tgz" "$pack-1.tgz" ./lib/lean/T/A.trace \
+    ./lib/lean/T/A.trace.json
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --symlink "$pack-1.tgz" "$pack-2.tgz" ./lib/lean/T/A.trace A.trace.json
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --add "$pack-2.tgz" "$pack-3.tgz" ./lib/lean/T/B.json "$pack/$OUT/A.trace"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --symlink "$pack-3.tgz" "$archive" ./lib/lean/T/B.trace B.json
+  for route in unpack release; do
+    tree="$W/symtrace-$route-$s"
+    route_tree "$route" "$tree" "$release"
+    status=0
+    unpack_by "$route" "$tree" "$archive" || status=$?
+    got="exit $status; A.trace $(mark_state "$tree/$OUT/A.trace"),"
+    got+=" A.trace.json $(same_state "$tree/$OUT/A.trace.json" "$pack/$OUT/A.trace");"
+    got+=" B.trace $(mark_state "$tree/$OUT/B.trace"), B.json $(same_state "$tree/$OUT/B.json" "$pack/$OUT/A.trace")"
+    test_exp "$got" = 'exit 0; A.trace unmarked, A.trace.json same; B.trace unmarked, B.json same'
+  done
+}
+
+# (24) An unpack removes the shared-cache mark from a trace whose extension is in another letter case as well: the
+# archive holds `lib/lean/T/A.TRACE`, a copy of A's marked trace. Linux keeps the letter case of a name, so A.TRACE is
+# not A's trace here; on a file system that ignores it (macOS's and Windows' by default) a build reads A.TRACE as A's
+# trace, so the unpack takes a `.trace` name in any letter case, which this case pins on Linux. `lake unpack` and a
+# download (case 12) exit 0, and A.TRACE and A.trace have no mark.
+case_24() {
+  local pack="$W/upper-pack-$s" release="$W/upper-release-$s" archive route tree status
+  archive="$release/releases/download/release/release.tgz"
+  pack_marked "upper-pack-$s" "$pack.tgz"
+  mkdir -p "$(dirname "$archive")"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --add "$pack.tgz" "$archive" ./lib/lean/T/A.TRACE "$pack/$OUT/A.trace"
+  for route in unpack release; do
+    tree="$W/upper-$route-$s"
+    route_tree "$route" "$tree" "$release"
+    status=0
+    unpack_by "$route" "$tree" "$archive" || status=$?
+    test_exp "exit $status; A.TRACE $(mark_state "$tree/$OUT/A.TRACE"); A.trace $(mark_state "$tree/$OUT/A.trace")" = \
+      'exit 0; A.TRACE unmarked; A.trace unmarked'
+  done
+}
+
+# (25) In a directory without write permission, an unpack removes the shared-cache mark from a trace without writing
+# through a hard link to a file outside the build directory, as a user other than root, and it changes the mode of no
+# directory that holds no marked trace. Before the unpack the build directory holds `lib/lean/T/Y/old.trace`, a hard
+# link to a file outside, `lib/lean/T/P.json`, a hard link to another, and `lib/lean/T/U/u.trace`, the plain route's
+# trace of A (no mark), with Y and U read-only (mode 0555); each file outside is a copy of A's marked trace. The archive
+# (`lake pack`'s) has last the read-only directory `lib/lean/T/R` (mode 0555) and in it `H.trace`, a hard link to
+# `lib/lean/T/P.json`, so that tar makes H.trace another name of a file outside. `lake unpack` and a download (case 12)
+# exit 0, each file outside keeps its bytes, old.trace and H.trace have no mark, Y has its mode again and R the mode
+# that GNU tar gives it (here unpacked into a directory of its own), and U keeps its mode and its status change time
+# (`stat -c %z`), which a change of its mode would set.
+case_25() {
+  local pack="$W/rolink-pack-$s" release="$W/rolink-release-$s" ref="$W/rolink-ref-$s" archive route tree outside
+  local rmode ymode umode status got
+  archive="$release/releases/download/release/release.tgz"
+  pack_marked "rolink-pack-$s" "$pack.tgz"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --dir "$pack.tgz" "$pack-r.tgz" ./lib/lean/T/R 555
+  mkdir -p "$(dirname "$archive")" "$ref"
+  test_cmd tar -xzf "$pack-r.tgz" -C "$ref"
+  rmode=$(stat -c %a "$ref/lib/lean/T/R")
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --link "$pack-r.tgz" "$archive" ./lib/lean/T/R/H.trace ./lib/lean/T/P.json
+  for route in unpack release; do
+    tree="$W/rolink-$route-$s"
+    outside="$W/rolink-$route-$s.outside"
+    route_tree "$route" "$tree" "$release"
+    mkdir -p "$outside" "$tree/$OUT/Y" "$tree/$OUT/U"
+    cp "$pack/$OUT/A.trace" "$outside/old.json"
+    cp "$pack/$OUT/A.trace" "$outside/p.json"
+    ln "$outside/old.json" "$tree/$OUT/Y/old.trace"
+    ln "$outside/p.json" "$tree/$OUT/P.json"
+    cp "$W/push-$s/$OUT/A.trace" "$tree/$OUT/U/u.trace"
+    restore_check unmarked "$tree/$OUT/U/u.trace"
+    unwritable 555 "$tree/$OUT/Y"
+    unwritable 555 "$tree/$OUT/U"
+    ymode=$(stat -c %a "$tree/$OUT/Y")
+    umode=$(stat -c '%a %z' "$tree/$OUT/U")
+    status=0
+    unpack_by "$route" "$tree" "$archive" || status=$?
+    got="exit $status; old.json $(same_state "$outside/old.json" "$pack/$OUT/A.trace"),"
+    got+=" p.json $(same_state "$outside/p.json" "$pack/$OUT/A.trace");"
+    got+=" old.trace $(mark_state "$tree/$OUT/Y/old.trace"), H.trace $(mark_state "$tree/$OUT/R/H.trace");"
+    got+=" Y $(stat -c %a "$tree/$OUT/Y"), R $(stat -c %a "$tree/$OUT/R" 2> /dev/null || echo missing),"
+    got+=" U $(stat -c '%a %z' "$tree/$OUT/U")"
+    # so that clean.sh can remove the tree
+    chmod u+w "$tree/$OUT/Y" "$tree/$OUT/U"
+    if [ -d "$tree/$OUT/R" ]; then chmod u+w "$tree/$OUT/R"; fi
+    test_exp "$got" = \
+      "exit 0; old.json same, p.json same; old.trace unmarked, H.trace unmarked; Y $ymode, R $rmode, U $umode"
+  done
+}
+
+# (26) An unpack whose new trace cannot be written fails, naming the trace, and writes nothing through a hard link to a
+# file outside the build directory. Before the unpack the tree's `lib/lean/T/F.trace` is a hard link to a file outside,
+# `o.json`: A's marked trace with a list `pad` of 400000 zeros, written without spaces. Lake writes the trace without
+# the mark indented, each element of `pad` on a line of its own, more than twice as long; the unpack runs under a file
+# size limit (`ulimit -f`, with SIGXFSZ ignored) above the size of o.json, of the archive (`lake pack`'s) and of each of
+# its members, but below that. `lake unpack` and a download (case 12) exit 1, their output names F.trace and the
+# strip's failure, and the file outside keeps its bytes.
+case_26() {
+  local pack="$W/fsize-pack-$s" release="$W/fsize-release-$s" archive route tree outside limit status out got
+  archive="$release/releases/download/release/release.tgz"
+  (ulimit -f 64; trap '' XFSZ; head -c 200000 /dev/zero > "$W/fsize-$s.probe") 2> /dev/null || true
+  if [ "$(wc -c < "$W/fsize-$s.probe")" -gt 65536 ]; then
+    echo "FIXTURE FAILURE: the file size limit (ulimit -f) is not enforced"
+    return 1
+  fi
+  pack_marked "fsize-pack-$s" "$pack.tgz"
+  mkdir -p "$(dirname "$archive")"
+  cp "$pack.tgz" "$archive"
+  limit=$("$PYTHON" -c 'import json, os, sys, tarfile
+trace = json.load(open(sys.argv[1]))
+trace["pad"] = [0] * 400000
+open(sys.argv[2], "w").write(json.dumps(trace, separators=(",", ":")))
+largest = max([os.path.getsize(p) for p in sys.argv[2:]] + [m.size for m in tarfile.open(sys.argv[3])])
+print((largest + largest // 4) // 1024)' "$pack/$OUT/A.trace" "$W/fsize-$s.json" "$archive")
+  for route in unpack release; do
+    tree="$W/fsize-$route-$s"
+    outside="$W/fsize-$route-$s.outside"
+    out="$W/fsize-$route-$s.out"
+    route_tree "$route" "$tree" "$release"
+    mkdir -p "$outside" "$tree/$OUT"
+    cp "$W/fsize-$s.json" "$outside/o.json"
+    ln "$outside/o.json" "$tree/$OUT/F.trace"
+    status=0
+    (ulimit -f "$limit"; trap '' XFSZ; unpack_by "$route" "$tree" "$archive") > "$out" 2>&1 || status=$?
+    cat "$out"
+    got="exit $status; names F.trace: $(found "$OUT/F.trace: could not remove the shared-cache mark" "$out");"
+    got+=" strip failure: $(found 'some unpacked traces could not be stripped of the shared-cache mark' "$out");"
+    got+=" o.json $(same_state "$outside/o.json" "$W/fsize-$s.json")"
+    test_exp "$got" = 'exit 1; names F.trace: yes; strip failure: yes; o.json same'
+  done
+}
+
+restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26)
 for n in ${RESTORE_CASES:-}; do
   if [[ " ${restore_cases[*]} " != *" $n "* ]]; then
     echo "FAILURE: RESTORE_CASES names no case $n" >&2
