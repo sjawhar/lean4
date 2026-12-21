@@ -1225,8 +1225,10 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
 the compile named, and whether its record holds every read. 22 adds `importBookkeeping`: the per-module reads that only
-an import itself made (`Lean.Compiler.ImportBookkeeping`). -/
-def usageVersion : Nat := 22
+an import itself made (`Lean.Compiler.ImportBookkeeping`). 40 adds `instanceOrderReads`: the classes whose global
+instances reached code in their order (`noteUsageInstanceGlobal`). Format numbers are allocated by line, the
+usage-imports member taking the 40s (`INTERFACE.md` of `lake usage-imports`). -/
+def usageVersion : Nat := 40
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1241,6 +1243,8 @@ private structure ReadSnapshot where
   states : Array Name
   scopes : Array (Name × Name)
   instances : Array Name
+  /-- The classes whose global instances reached code in their order (`noteUsageInstanceGlobal`). -/
+  instancesGlobal : Array Name
   headers : Array Name
 
 private def ReadSnapshot.take : BaseIO ReadSnapshot := do
@@ -1253,6 +1257,7 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     states := (← usageReadStates)
     scopes := (← usageReadScopes)
     instances := (← usageReadInstances)
+    instancesGlobal := (← usageReadInstancesGlobal)
     headers := (← usageReadHeaders) }
 
 private structure ReadDigests where
@@ -1662,6 +1667,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"importedDigests\":")
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+  out := arrayJsonInto (out ++ ",\"instanceOrderReads\":") (snapshot.instancesGlobal.qsort Name.quickLt) nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
   out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone || exhausted)

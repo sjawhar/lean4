@@ -313,7 +313,7 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `getReducibilityStatusCore`'s scoped half (`ReducibilityAttrs.lean`),
-`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstances`.
+`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstancesFor`.
 -/
 private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
     (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)

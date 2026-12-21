@@ -209,6 +209,15 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+@[never_extract, extern "lean_usage_note_instance_global"]
+def noteUsageInstanceGlobalNative {α : Type u} (cls : @& Name) (x : α) : α := x
+
+/-- Records a class whose global instances reached code in their order: synthesis tried one of them, or a caller of
+`getInstances` received the candidate array. A reorder of the class's providers can change only such a compile. -/
+@[inline, never_extract]
+def noteUsageInstanceGlobal {α : Type u} (cls : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageInstanceGlobalNative cls x
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -241,6 +250,10 @@ private def usageReadScopesNative : BaseIO (Array (Name × Name)) := pure #[]
 private def usageReadInstancesNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadInstances : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadInstancesNative
+@[extern "lean_usage_read_instances_global"]
+private def usageReadInstancesGlobalNative : BaseIO (Array Name) := pure #[]
+@[inline] def usageReadInstancesGlobal : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadInstancesGlobalNative
 @[extern "lean_usage_read_headers"]
 private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=

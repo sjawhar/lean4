@@ -1288,6 +1288,9 @@ static mutex g_reads_mutex;
 static resolved_set * g_found = new resolved_set();
 static resolved_set * g_states = new resolved_set();
 static resolved_set * g_instances = new resolved_set();
+// Classes whose global instances reached code in their order: synthesis tried a global candidate, or a caller of
+// `getInstances` received the candidate array (`lean_usage_note_instance_global`).
+static resolved_set * g_instances_global = new resolved_set();
 static resolved_set * g_headers = new resolved_set();
 static resolved_set * g_digested = new resolved_set();
 static atomic<bool> g_digested_ready(false);
@@ -1314,6 +1317,7 @@ struct state_bits {
 };
 MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
 MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
+MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances_global);
 // Constants whose value the kernel unfolded (`lean_usage_note_body_read`).
 static resolved_set * g_body_reads = new resolved_set();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
@@ -1336,7 +1340,7 @@ static read_pairs * g_decls = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
 // Per-module reads that an import itself makes, apart from reads by the compile's own code: the header's deprecation
-// check and the C emitter's per-import initializer names (`noteUsageImportBookkeeping`).
+// check and the C emitter's per-import initializer names (`Lean.Compiler.ImportBookkeeping`).
 static read_pairs * g_bookkeeping = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
@@ -1479,6 +1483,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x
         note_single(get_seen_instances(), *g_instances, cls);
     return x;
 }
+extern "C" LEAN_EXPORT obj_res lean_usage_note_instance_global(b_obj_arg cls, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        note_single(get_seen_instances_global(), *g_instances_global, cls);
+    return x;
+}
 extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_found->to_array();
@@ -1504,6 +1513,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_instances() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_instances->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_instances_global() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_instances_global->to_array();
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
     lock_guard<mutex> lock(g_reads_mutex);

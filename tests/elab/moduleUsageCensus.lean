@@ -1499,8 +1499,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]),
   (.outputCallbacks, "Instances.lean default exporter and Match/MatcherInfo.lean exporter use only the separate local-entry list", [
     `Lean.Meta.defaultInstanceExtension, `Lean.Meta.Match.Extension.extension]),
-  (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
-    `Lean.Meta.SynthInstance.getInstances]),
+  (.recordsK8, "instance synthesis reads only the identified class through raw instance state (getInstancesFor, \
+      behind getInstances and mkGeneratorNode?)", [
+    `Lean.Meta.SynthInstance.getInstancesFor]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
@@ -1627,7 +1628,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Tactic.FunInd.deriveInductionStructural.doRealize, `Lean.Tactic.FunInd.isFunInductName,
     `Lean.isExternC, `Lean.Compiler.LCNF.hasTrivialStructure?]),
   (.passesExtension, "SynthInstance.lean synthInstanceCore? names the instance extension only to record its \
-      generation (recordExtGenAccess); per-class reads go through getInstances (K8)", [
+      generation (recordExtGenAccess); per-class reads go through getInstancesFor (K8)", [
     `Lean.Meta.synthInstanceCore?])]
 
 def siteTable : List (Name × SiteClass × String) := Id.run do

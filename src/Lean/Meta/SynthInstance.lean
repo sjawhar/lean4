@@ -47,6 +47,9 @@ def getMaxHeartbeats (opts : Options) : Nat :=
 structure Instance where
   val : Expr
   synthOrder : Array Nat
+  /-- The class of the goal a global candidate was retrieved for (`getInstances`), which `generate` records when it
+  tries the candidate; `.anonymous` for a local one. -/
+  cls : Name := .anonymous
   deriving Inhabited
 
 structure GeneratorNode where
@@ -182,6 +185,9 @@ structure TableEntry where
 structure Context where
   maxResultSize : Nat
   maxHeartbeats : Nat
+  /-- Whether the search is `main`'s, whose state no caller receives: its generator nodes then hand their global
+  candidates to `generate` alone, which records the class when it tries one (`noteUsageInstanceGlobal`). -/
+  private unobserved : Bool := false
 
 /--
   Remark: the SynthInstance.State is not really an extension of `Meta.State`.
@@ -205,9 +211,11 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-/-- Return globals and locals instances that may unify with `type` -/
+/-- `getInstances`, which records the class as one whose global instances reached code in their order only if `handOut`
+is set: in `main`'s search it is not (`Context.unobserved`), and `generate` records the class when it tries a global
+candidate. -/
 @[noinline]
-def getInstances (type : Expr) : MetaM (Array Instance) := do
+private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
   let localInstances ← getLocalInstances
   forallTelescopeReducing type fun _ type => do
@@ -216,6 +224,7 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let env := noteUsageInstance className (← getEnv)
+      let env := if handOut then noteUsageInstanceGlobal className env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type
@@ -234,6 +243,7 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
             return some {
               val := e.val.updateConst! (← us.mapM (fun _ => mkFreshLevelMVar))
               synthOrder := e.synthOrder
+              cls := className
             }
         | _ => panic! "global instance is not a constant"
       for linst in localInstances do
@@ -246,13 +256,24 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
                 order := order.push i
             return order
           result := result.push { val := linst.fvar, synthOrder }
-      trace[Meta.synthInstance.instances] result.map (·.val)
+      if (← isTracingEnabledFor `Meta.synthInstance.instances) then
+        -- the trace prints the global candidates in their order
+        addTrace `Meta.synthInstance.instances
+          (noteUsageInstanceGlobal className (result.map (·.val) : MessageData))
       return result
 
-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
+/-- Return globals and locals instances that may unify with `type`, globals first, sorted by priority. The caller
+receives the global candidates in their order, so the class is recorded as one whose global instances reached code in
+their order (`noteUsageInstanceGlobal`). -/
+@[noinline]
+def getInstances (type : Expr) : MetaM (Array Instance) :=
+  getInstancesFor type true
+
+/-- `mkGeneratorNode?`, which `newSubgoal` calls with `handOut` false in `main`'s search (`Context.unobserved`). -/
+private def mkGeneratorNodeFor? (key mvar : Expr) (handOut : Bool) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
-  let instances ← getInstances mvarType
+  let instances ← getInstancesFor mvarType handOut
   if instances.isEmpty then
     return none
   else
@@ -263,12 +284,17 @@ def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
       currInstanceIdx := instances.size
     }
 
+/-- A generator node for `mvar`; its `instances` hand the global candidates out in their order, so the class is recorded
+as one whose global instances reached code in their order (`noteUsageInstanceGlobal`). -/
+def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
+  mkGeneratorNodeFor? key mvar true
+
 /--
   Create a new generator node for `mvar` and add `waiter` as its waiter.
   `key` must be `mkTableKey mctx mvarType`. -/
 def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
   withMCtx mctx do withTraceNode' `Meta.synthInstance do
-    match (← mkGeneratorNode? key mvar) with
+    match (← mkGeneratorNodeFor? key mvar (!(← read).unobserved)) with
     | none      => pure ((), m!"no instances for {key}")
     | some node =>
       let entry : TableEntry := { waiters := #[waiter] }
@@ -632,6 +658,8 @@ def generate : SynthM Unit := do
       withTraceNode `Meta.synthInstance.apply
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
+      -- A global candidate (a constant; a local one is a free variable) reaches the search in its order
+      let inst := if inst.val.getAppFn.isConst then noteUsageInstanceGlobal inst.cls inst else inst
       if let some (mctx, subgoals) ← tryResolve mvar inst then
         consume { key, mvar, subgoals, mctx, size := 0 }
         return some ()
@@ -694,7 +722,8 @@ def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult
        synth
      tryCatchRuntimeEx
        -- unrestricted: a limit, exceeding it throws
-       (action.run { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted) } |>.run' {})
+       (action.run { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted), unobserved := true }
+         |>.run' {})
        fun ex =>
          if ex.isRuntime then
            throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"

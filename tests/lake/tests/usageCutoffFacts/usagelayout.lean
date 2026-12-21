@@ -21,7 +21,7 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
     a.sealedReads == b.sealedReads && a.sealedReadsComplete == b.sealedReadsComplete &&
-    a.importBookkeeping == b.importBookkeeping
+    a.importBookkeeping == b.importBookkeeping && a.instanceOrderReads == b.instanceOrderReads
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -131,6 +131,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+  out := arrayJsonInto (out ++ ",\"instanceOrderReads\":") um nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
