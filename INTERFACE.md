@@ -4,8 +4,11 @@ Revision 9, 2026-12-21.
 
 Changes:
 
-- Revision 9: every name of a read-sets file is an index into its `names` table, and a name there can be `[]`, the
-  root namespace. F0's read sets were 1.4 GB with the names spelled out, and a root-namespace scope did not parse.
+- Revision 9: every name of a read-sets file is an index into its `names` table. The table may hold `[]`, the root
+  namespace, which a read set may name only in the namespace position of a scope pair: a compile at the root namespace
+  reads `namespacesExt` there (ImportCone's replay of Revision 8, Job lc-import-r8-inputs-rvznw: the scope read of
+  `UsageImportsFixture.«Notation.only»`; F0's records too), and Revision 8 refused it. In any other position, module
+  names included, `[]` is bad evidence (exit 2). F0's read sets were 1.4 GB with the names spelled out.
 - Revision 8: a manifest entry's `exports` names imports that must stay in the module's reach (an umbrella's
   re-exports) without pinning their direct edges; a kept row's `why` can be `exported`.
 - Revision 7: strict `analyze` (exit 1) also prints each finding on standard error, one per line.
@@ -146,8 +149,12 @@ the records of its compile, and the read set itself. `analyze` takes the binding
 - `imports`: the direct imports whose `.olean` carried digests and that are not `module` files, as the compile saw
   them (the `.usage`'s `importedClosures`).
 - `names`: every name that the file's read sets hold, once each, sorted; each component array of a module, an
-  extension, a namespace or a class. `[]` is the root namespace (a namespace-keyed entry of a declaration outside any
-  namespace). Every name-valued field below holds indices into `names`, ascending, and `scopes` pairs of them.
+  extension, a namespace or a class. Every name-valued field below holds indices into `names`, ascending, and
+  `scopes` pairs of them. `[]` is the root namespace (`Name.anonymous`): the only position that takes it is the
+  namespace of a `scopes` pair, read or provided (src/Lean/Namespace.lean:61-62 records a read of the namespace a
+  compile looks up or registers, the root one included; src/Lean/Util/ModuleUsage.lean:796-797 keys a provided
+  `namespacesExt` entry by its namespace). `analyze` refuses `[]` in every other position: a module, an extension or a
+  class.
 - `closure`: the recorded closure: the imported modules whose `.olean` carried digests when the module compiled (the
   `.usage`'s `digested`).
 - `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
