@@ -1350,10 +1350,13 @@ def coarseAccessors : List Name := [
 /-- Planted failure (LINUX-2693): a reader listed as precise (`recordsK1`, `plantedPreciseRows`) that calls the coarse
 compiler-table lookup `findExtEntry?` directly, as `findExtEntryByName?` did on round 2's undigested branch. The
 inventory must report it (`checkReadSites`); a precise reader may reach `findExtEntry?` only through a dispatcher that
-checks the table first (`findExtDispatchers`). -/
+checks the table first (`findExtDispatchers`). Its lookups search what they are passed, as `getDeclCore?`'s do: with
+lookups that ignore their arguments, the compiler drops the inlined reads of the module arrays and the state, and the
+walk has nothing to see. -/
 def plantedPreciseFallback (env : Environment) (declName : Name) :
     Option (Compiler.LCNF.Decl .pure) :=
-  Compiler.LCNF.findExtEntry? env Compiler.LCNF.baseExt declName (fun _ _ => none) (fun _ _ => none)
+  Compiler.LCNF.findExtEntry? env Compiler.LCNF.baseExt declName
+    (fun decls n => decls.find? (·.name == n)) (·.find?)
 
 /-- The planted precise readers, and the error each must give. -/
 def plantedPreciseRows : List (Name × String) := [

@@ -2,7 +2,7 @@ toolchain roots: [Init, Lake, LakeMain, Lean, LeanChecker, LeanExport, LeanIR, L
 every shipped module scanned: true
 import all edges scanned: true
 check 1 (the list is complete): planted plantedRaw reported: true; planted native plantedPrivateNative reported: true; planted alias plantedAlias reported: true; planted implementation without a record plantedRawNat reported: true; planted implementation that records first plantedRecordImpl reported: false; other modules: []
-implementations of public readers that leave S (record before they read): [Lean.Environment Lean.EnvExtension.getStateUnsafe]; that stay: [Lean.ConstTrie Lean.SealedData.getUnsafe, Lean.ConstTrie Lean.SealedData.mkUnsafe]
+implementations of public readers that leave S (record before they read): [Lean.Environment Lean.EnvExtension.getStateUnsafe]; that stay: [Lean.ConstTrie Lean.SealedData.mkUnsafe]
 check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: true
 check 2 (public callers are allowed readers): planted plantedPublic reported: true; planted implemented_by plantedOpaque reported: true; others: []
 check 3 (the list is closed under import all): planted Planted.Forwarder reported: true; others: []

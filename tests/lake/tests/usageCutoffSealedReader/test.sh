@@ -67,7 +67,9 @@
 #                          declares T.m2
 #   objdigesthdr   NO GAP  (RedUnsafe's unsafe-15) a plain N reaches the private native `ModuleUsage.objDigest` by
 #                          `priv%`, as reflect does, and prints its digest of the whole environment header, whose sealed
-#                          module data holds every import: a native over `@& α`, whose type names no sealed type
+#                          module data holds every import: a native over `@& α`, whose type names no sealed type. The
+#                          digest covers the header's `regions`, which differ in each process, so N's recompile and the
+#                          read its decision names decide the outcome, not the printed value
 #   specalias      NO GAP  a plain N reaches the private native `ModuleUsage.specCacheEntries` by `priv%` (an alias of
 #                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
 #                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
@@ -467,6 +469,16 @@ EOF
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+  elif [ "$c" = objdigesthdr ]; then
+    # The header's digest covers its `regions`, the addresses of this process's loaded `.olean` files, so no two builds
+    # print the same value: N's recompile and the read its decision names decide the outcome
+    if [ "$rebuilt" = yes ] && printf '%s' "$n" | grep -qF 'Lean.ModuleUsage.objDigest'; then
+      echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N for its read of objDigest (no two builds print the same digest); $n"
+    elif [ "$rebuilt" = no ]; then
+      echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', a digest of the header of state 0; $n"
+    else
+      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and its decision names no read of objDigest; $n"
+    fi
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
     echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $n"
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then
