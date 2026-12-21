@@ -413,7 +413,7 @@ public structure BuildContext extends BuildConfig, Context where
   (`UsageBindingMemo`). -/
   usageMemo : Std.Mutex UsageBindingMemo
   /--
-  How many usage-cutoff checks (`Lake.Module.usageVerdict`), key writes (`Lake.Module.writeUsekey`) and closure reads
+  How many usage-cutoff checks (`Lake.Module.usageVerdict`), key writes (`Lake.Module.acceptUsekey`) and closure reads
   before a compile (`Lake.usekeyBefore`) run now: each reads its closure with more tasks the fewer run
   (`Lake.usageCutoffReadTasks`). An `IO.Ref` of a scalar: an update is an atomic exchange held for a few nanoseconds,
   with no mutex, and a build makes two per counted run.
