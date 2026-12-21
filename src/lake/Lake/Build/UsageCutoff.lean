@@ -1136,6 +1136,13 @@ public structure MemoBinding where
   binding : Option (FilePath × UsageImport)
   deriving TypeName
 
+/-- A `module` file's artifact hashes (`modsysHash`) as this build's first read of them gave them
+(`BuildContext.usageMemo`), with the paths they are of. -/
+public structure MemoArts where
+  paths : Array FilePath
+  digests : Array ModuleUsage.Digest
+  deriving TypeName
+
 /--
 The verdict on the closure of a module (its imports, transitively; `BuildContext.usageMemo`) that this build made in
 its memo's generation `generation`, from bindings the memo held: whether a module of it inside the root package's
@@ -1157,10 +1164,10 @@ builtin_initialize usageMemoOff : Bool ← return (← IO.getEnv "LAKE_USAGE_CUT
 
 /--
 A planted defect for the test of the memo's boundary (`tests/lake/tests/usageCutoffMemo`), never set in a real build:
-with `LAKE_USAGE_MEMO_PLANT` naming a directory, the first binding of a module that the memo keeps (`keepMemoBinding`)
-also keeps a copy of the `.olean` and the records beside it (`DIR/<module>/`), and every read of that module, in this
-build and in every later one with the same setting, reads the copies in place of the module's files
-(`plantedArts`): a memo kept across builds. The test's check of the next build must fail on this Lake.
+with `LAKE_USAGE_MEMO_PLANT` naming a directory, each binding and artifact hashes that the memo keeps
+(`keepMemoBinding`, `keepMemoArts`) also keep a copy of the files they were read from (`DIR/<module>/`), the first time
+only, and every read of those files, in this build and in every later one with the same setting, reads the copies in
+their place (`plantedArts`): a memo kept across builds. The test's check of the next build must fail on this Lake.
 -/
 builtin_initialize usageMemoPlant : Option FilePath ←
   return ((← IO.getEnv "LAKE_USAGE_MEMO_PLANT").filter (!·.isEmpty)).map FilePath.mk
@@ -1168,30 +1175,31 @@ builtin_initialize usageMemoPlant : Option FilePath ←
 /-- The files beside a module's `.olean` that a binding of it reads (`readImportSidecarsOf?`). -/
 def plantedRecordExts : Array String := #["usepack", "usekey", "usage", "resolved"]
 
-/-- Under the planted defect (`usageMemoPlant`), `importArts` with the `.olean` of each module of `mods` that has a
-copy replaced by the copy. -/
-def plantedArts (importArts : NameMap ImportArtifacts) (mods : Array Name) : BaseIO (NameMap ImportArtifacts) := do
+/-- Under the planted defect (`usageMemoPlant`), `importArts` with each artifact of each module of `mods` (all of
+them, with `mods` empty) that has a copy replaced by the copy. -/
+def plantedArts (importArts : NameMap ImportArtifacts) (mods : Array Name := #[]) :
+    BaseIO (NameMap ImportArtifacts) := do
   let some dir := usageMemoPlant | return importArts
+  let mods := if mods.isEmpty then importArts.toArray.map (·.1) else mods
   let mut arts := importArts
   for m in mods do
     let some a := arts.find? m | continue
-    let some olean := a.olean? | continue
-    let copy := dir / m.toString / olean.fileName.getD "olean"
-    unless ← copy.pathExists do continue
-    arts := arts.insert m (.ofArrays (a.toArrays.modify 0 (·.set! 0 copy)))
+    let toArrays ← a.toArrays.mapM (·.mapM fun p => do
+      let copy := dir / m.toString / (p.fileName.getD "")
+      return if (← copy.pathExists) then copy else p)
+    arts := arts.insert m (.ofArrays toArrays)
   return arts
 
-/-- Under the planted defect (`usageMemoPlant`), copies module `m`'s `.olean` and the records beside it into
-`DIR/<module>/`, unless a copy is there. -/
-def plantCopy (m : Name) (olean : FilePath) : IO Unit := do
+/-- Under the planted defect (`usageMemoPlant`), copies each of `files`, module `m`'s, into `DIR/<module>/`, unless a
+copy of it is there. -/
+def plantCopy (m : Name) (files : Array FilePath) : IO Unit := do
   let some dir := usageMemoPlant | return
   let into := dir / m.toString
-  if ← into.pathExists then return
   IO.FS.createDirAll into
-  for ext in #["olean"] ++ plantedRecordExts do
-    let file := olean.withExtension ext
-    if ← file.pathExists then
-      IO.FS.writeBinFile (into / (file.fileName.getD ext)) (← IO.FS.readBinFile file)
+  for file in files do
+    let copy := into / (file.fileName.getD "")
+    if (← file.pathExists) && !(← copy.pathExists) then
+      IO.FS.writeBinFile copy (← IO.FS.readBinFile file)
 
 /-- The build's memo (`BuildContext.usageMemo`) as it is now. -/
 def usageMemoSnapshot : JobM UsageBindingMemo := do
@@ -1232,10 +1240,11 @@ public def dropUsageMemo (m : Name) : JobM Unit := do
   unless usageMemoOn do return
   let dropped ← (← getBuildContext).usageMemo.atomically do
     let s ← get
-    let had := s.bindings.contains m
+    let had := s.bindings.contains m || s.arts.contains m
     set {s with
       writes := s.writes.insert m (s.writes.findD m 0 + 1)
       bindings := s.bindings.erase m
+      arts := s.arts.erase m
       verdicts := if had then {} else s.verdicts
       generation := if had then s.generation + 1 else s.generation}
     return had
@@ -1258,8 +1267,30 @@ def keepMemoBinding (before : UsageBindingMemo) (m : Name) (b : MemoBinding) : J
     set {s with bindings := s.bindings.insert m (Dynamic.mk b)}
     return true
   unless kept do return
-  discard <| (plantCopy m b.olean).toBaseIO
+  discard <| (plantCopy m (#[b.olean] ++ plantedRecordExts.map b.olean.withExtension)).toBaseIO
   if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: memo bind {m}"
+
+/-- Keeps the artifact hashes `a` of each `module` file `m` of `arts` for the rest of the build
+(`BuildContext.usageMemo`), as `keepMemoBinding` keeps a binding: if `m` is inside the root package's directory and
+this Lake wrote none of its outputs or records since `before`. -/
+def keepMemoArts (before : UsageBindingMemo) (arts : Array (Name × MemoArts)) : JobM Unit := do
+  let mut inside := #[]
+  for (m, a) in arts do
+    if ← memoInWorkspace? m then inside := inside.push (m, a)
+  if inside.isEmpty then return
+  let kept ← (← getBuildContext).usageMemo.atomically do
+    let mut s ← get
+    let mut kept := #[]
+    for (m, a) in inside do
+      unless s.writes.findD m 0 == before.writes.findD m 0 do continue
+      s := {s with arts := s.arts.insert m (Dynamic.mk a)}
+      kept := kept.push (m, a)
+    set s
+    return kept
+  for (m, a) in kept do
+    discard <| (plantCopy m a.paths).toBaseIO
+  if ← logsUsageCutoffRecords then
+    for (m, _) in kept do logVerbose s!"usage cutoff: memo arts {m}"
 
 /-- What a pass read that the build's later passes may take (`publishFacts`), and how many records it took from
 earlier reads or read again. -/
@@ -1319,15 +1350,16 @@ Takes the artifact hashes of each `module` file of the closure (`importArts`) th
 build's earlier reads (`ArtsFact`): one read of the same paths each of whose files was seen with the recorded stamp
 after the decision started (`observedSince`). The decision then holds those hashes (`ContentHashes.arts`,
 `ContentHashes.taken`) for every later `contentHash` of them. A module of which the decision hashed a file already keeps
-the hashes it read. Returns how many modules it took.
+the hashes it read, and one that `skip` names is left alone. Returns how many modules it took.
 -/
-def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : JobM Nat := do
+def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (skip : Name → Bool := fun _ => false) :
+    JobM Nat := do
   let bound ← hashes.arts.get
   let snap ← usageFactsSnapshot
   let mut cands := #[]
   for (m, arts) in importArts do
     unless arts.oleanServer?.isSome do continue
-    if bound.contains m then continue
+    if bound.contains m || skip m then continue
     let paths := arts.toArrays.flatten
     let some f := snap.artsFact? m paths.size | continue
     unless f.paths == paths do continue
@@ -1355,24 +1387,53 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : J
 A hash of every artifact of every module-system module in an import closure, with its name.
 Module-system files carry no meaning digests (Lean writes them at the private level only), so a
 non-module importer's digest chain cannot see through one; its skip requires these bytes unchanged
-(`contentHash`). A module's hashes come from one earlier read of the build whose files all have their stamps now
-(`bindArts`), or else from `contentHash` of each file; such a read, if each of its stamps stood for its bytes, is
-published for later decisions (`publishFacts`).
+(`contentHash`). A module's hashes come from the build's memo (`MemoArts`, `BuildContext.usageMemo`), for a module
+under the root package's directory that this build hashed since this Lake last wrote its outputs; or from one earlier
+read of the build whose files all have their stamps now (`bindArts`); or else from `contentHash` of each file. A read
+of the last kind, if each of its stamps stood for its bytes, is published for later decisions (`publishFacts`), and
+the hashes of the last two kinds are kept in the memo (`keepMemoArts`). The decision holds the hashes it took from the
+memo (`ContentHashes.taken`), so that a key it writes names the bytes it checked.
 -/
 public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
     JobM ModuleUsage.Digest := do
   let start ← stepClock
-  let artsTaken ← bindArts hashes importArts
+  -- the planted defect of the memo's test reads kept copies of some modules (`usageMemoPlant`)
+  let importArts ← plantedArts importArts
+  -- the memo as it is before this pass reads anything: hashes are kept only if no write came after this
+  let memo ← if usageMemoOn then usageMemoSnapshot else pure {}
+  let mut fromMemo : Std.HashMap Name MemoArts := {}
+  unless memo.arts.isEmpty do
+    let bound ← hashes.arts.get
+    for (m, arts) in importArts do
+      unless arts.oleanServer?.isSome do continue
+      if bound.contains m then continue
+      let some a := (memo.arts.find? m).bind (·.get? MemoArts) | continue
+      unless a.paths == arts.toArrays.flatten do continue
+      -- as for a fact (`bindArts`): a decision that hashed a file of the module itself keeps those hashes
+      if ← a.paths.anyM fun p => return (← hashes.findStamped? p).isSome then continue
+      fromMemo := fromMemo.insert m a
+    unless fromMemo.isEmpty do
+      hashes.taken.modify fun all => fromMemo.fold (init := all) fun t _ a => Id.run do
+        let mut t := t
+        for p in a.paths, d in a.digests do
+          t := t.insert p d
+        return t
+  let artsTaken ← bindArts hashes importArts (skip := fromMemo.contains)
   let bound ← hashes.arts.get
   let mut e : ModuleUsage.Enc := {}
   let mut read := #[]
+  let mut toKeep : Array (Name × MemoArts) := #[]
   for (m, arts) in importArts do
     if arts.oleanServer?.isSome then
       let paths := arts.toArrays.flatten
       e := e.name m |>.nat paths.size
-      if let some f := bound[m]? then
+      if let some a := fromMemo[m]? then
+        for d in a.digests do
+          e := e.digest d
+      else if let some f := bound[m]? then
         for d in f.digests do
           e := e.digest d
+        if usageMemoOn then toKeep := toKeep.push (m, {paths, digests := f.digests})
       else
         -- a module this decision hashed already gives the same hashes again, and was published then
         let fresh := (← paths.anyM fun p => return (← hashes.findStamped? p).isSome) == false
@@ -1384,16 +1445,18 @@ public def modsysHash (hashes : ContentHashes) (importArts : NameMap ImportArtif
           digests := digests.push d
           stamps := stamps.push s?
         if fresh then read := read.push (m, paths, stamps, digests)
+        if usageMemoOn then toKeep := toKeep.push (m, {paths, digests})
   let mut arts := #[]
   for (m, paths, stamps, digests) in read do
     let some stamps := stamps.mapM id | continue
     arts := arts.push ((m, paths.size), ({ paths, stamps, digests, observed := ← ModuleUsage.ObservedAt.new } : ArtsFact))
   publishFacts { artsTaken, artsRead := read.size, arts }
+  unless toKeep.isEmpty do keepMemoArts memo toKeep
   if stepTimesOn then
     let mut modsysCount := 0
     for (_, a) in importArts do
       if a.oleanServer?.isSome then modsysCount := modsysCount + 1
-    noteStepCounts "modsysHash" start [importArts.size, modsysCount, artsTaken, read.size]
+    noteStepCounts "modsysHash" start [importArts.size, modsysCount, artsTaken, read.size, fromMemo.size]
   return e.finish
 
 /--

@@ -164,22 +164,24 @@ public structure UsageFacts where
 /--
 What this build's usage-cutoff checks read of closure modules whose files lie under the root package's directory
 (`Lake.memoInWorkspace?`; `.lake/packages` is under it), kept for the rest of the build, as Lake keeps for the build
-what it read of every other file: by module, its binding (a `Lake.MemoBinding`), the first read of it after this Lake
-last wrote the module's outputs or records, and the verdict on its closure (a `Lake.ClosureVerdict`). Lake drops a
-module's binding whenever it writes the module's outputs or records (`Lake.dropUsageMemo`), and every verdict with it
-(`generation`). A closure module of any other package directory, such as a path dependency outside the root, is read
-by each check as before (`Lake.readImports`). A writer other than this Lake is seen by the next build. The values are
+what it read of every other file: by module, its binding (a `Lake.MemoBinding`) and, for a `module` file, its
+artifact hashes (a `Lake.MemoArts`), each the first read of them after this Lake last wrote the module's outputs or
+records, and the verdict on its closure (a `Lake.ClosureVerdict`). Lake drops a module's entries whenever it writes
+the module's outputs or records (`Lake.dropUsageMemo`), and every verdict with them (`generation`). A closure module of
+any other package directory, such as a path dependency outside the root, is read by each check as before
+(`Lake.readImports`, `Lake.modsysHash`). A writer other than this Lake is seen by the next build. The values are
 `Dynamic` because their types are Lake's usage-cutoff types.
 -/
 public structure UsageBindingMemo where
   bindings : Lean.PHashMap Lean.Name Dynamic := {}
+  arts : Lean.PHashMap Lean.Name Dynamic := {}
   verdicts : Lean.PHashMap Lean.Name Dynamic := {}
   /-- Whether each package's directories lie under the root package's directory, by the package's key name. -/
   packages : Lean.PHashMap Lean.Name Bool := {}
-  /-- How many times this Lake dropped each module's binding around a write (`Lake.dropUsageMemo`): a read that
+  /-- How many times this Lake dropped each module's entries around a write (`Lake.dropUsageMemo`): a read that
   began before a drop is not kept. -/
   writes : Lean.PHashMap Lean.Name Nat := {}
-  /-- Raised each time a binding is dropped: a verdict holds only for the generation it was made in. -/
+  /-- Raised each time a module's entries are dropped: a verdict holds only for the generation it was made in. -/
   generation : Nat := 0
 
 /-- Non-404 failures observed while reading input-hash mappings in one Lake build. -/
