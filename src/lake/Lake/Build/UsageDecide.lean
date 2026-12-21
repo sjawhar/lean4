@@ -240,9 +240,11 @@ public def coversClosure (usage : UsageSidecar) (closure : Array ClosureModule) 
     unless ds[i]?.any (·.1 == cm.name) do return false
   return true
 
-/-- The reason for a changed closure. -/
+/-- The reason for a closure that is not the one the last compile imported: a direct import's closure changed, or a
+direct import has no record that shows its closure (`decide`'s one closure site, `closure-changed`). -/
 def closureChanged : String :=
-  "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+  "its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, \
+    used or referred to may resolve elsewhere"
 
 variable {m : Type → Type} [Monad m]
 
@@ -430,10 +432,12 @@ public def decide (f : Facts m) : m Decision := do
         (if known then "`import all`)" else "an import whose `import all` flag is unknown)")
   if let .error (site, why) ← f.binding then return .compile site why
   if let .error (site, why) ← f.modsys then return .compile site why
+  -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
+  -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
+  -- does not take the shortcut must decide the same
   if ← f.closureChangedFast then return .compile {rule := "closure-changed"} closureChanged
   f.prefetch f.directModules
-  let some closure ← currentClosure f
-    | return .compile {rule := "closure-unrecorded"} "a direct import has no usage record that shows its closure"
+  let some closure ← currentClosure f | return .compile {rule := "closure-changed"} closureChanged
   unless closure == (← f.recordedClosure) do return .compile {rule := "closure-changed"} closureChanged
   let usage ← match ← f.usage with
     | .ok usage => pure usage
@@ -772,11 +776,13 @@ inductive EagerMode where
 
 /--
 `Facts Id` for a decision of `mod` read eagerly from `files` and the closure's files (`importArts`), as the merge-queue
-gate reads its facts: every fact `decide` can ask, read before it decides, from the files' bytes, with no record or
-hash that the build's caches or the lazy decision (`Module.usageFacts`) hold. The binding and the `modsys` pin hash the
-bytes (`ModuleUsage.fileDigest`); each closure module's record is read from its sidecars (`readImportSidecars?`) and
-bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and `.olean`s read, for every module the
-`.usage` names; a module-system file's kernel constants are read from its `.olean` parts. The toolchain modules'
+gate reads its facts: every fact `decide` can ask, read before it decides, from the files' bytes, with no record,
+parse or hash that the build's caches or the lazy decision (`Module.usageFacts`) hold. The module's key and the
+closure's records are read and parsed from their bytes (`readUsageSidecarFresh`, `readImportSidecarsFresh?`), not
+from the build's parse cache; the binding and the `modsys` pin hash the files' bytes (`ModuleUsage.fileDigest`); each
+closure module's record is bound to its `.olean`'s bytes; the kinds are found, and the `extra` records and `.olean`s
+read, for every module the `.usage` names; a module-system file's kernel constants are read from its `.olean` parts,
+which must still have the bytes the pin hashed after the read. The toolchain modules'
 kernel constants come from the build's cache (`Lake.toolchainKernel`), as the Lean githash pins them, and the import
 order from the build's module graph; the edges come from each module's header (`Module.input`). The shortcut
 `closureChangedFast` is not taken. A fact that cannot be read answers a refusal (`eager-unread`). The controls of the
@@ -787,7 +793,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let ws ← getWorkspace
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "eager-unread", check? := fact, module? := mod.name}, s!"the eager read of its fact {fact} failed")
-  let key? ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
+  let key? ← readUsageSidecarFresh UsekeySidecar usekeyVersion files.usekey
   let oleanDigest ← if mode == .perturb then do
       let bytes ← IO.FS.readBinFile files.olean
       let last := bytes.size - 1
@@ -802,14 +808,17 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       else if oleanDigest != key.olean then
         .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
       else .ok ()
-  -- the pin of the closure's module-system files, as `modsysHash` encodes it, from their bytes
+  -- the pin of the closure's module-system files, as `modsysHash` encodes it, from their bytes, and each file's digest
   let mut pin : ModuleUsage.Enc := {}
+  let mut pinned : Std.HashMap FilePath ModuleUsage.Digest := {}
   for (m, arts) in importArts do
     if arts.oleanServer?.isSome then
       let paths := arts.toArrays.flatten
       pin := pin.name m |>.nat paths.size
       for path in paths do
-        pin := pin.digest (← ModuleUsage.fileDigest path)
+        let d ← ModuleUsage.fileDigest path
+        pinned := pinned.insert path d
+        pin := pin.digest d
   let modsys : Except UsageDecide.Refusal Unit := match key? with
     | none => .error (unread "modsys")
     | some key => if pin.finish == key.modsys then .ok () else .error (modsysRefusal mod.name)
@@ -837,7 +846,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let mut views : NameMap UsageImport := {}
   for (m, arts) in importArts do
     let some olean := arts.olean? | continue
-    let some (keyOlean?, imp) ← readImportSidecars? olean arts.oleanServer?.isSome | continue
+    let some (keyOlean?, imp) ← readImportSidecarsFresh? olean arts.oleanServer?.isSome | continue
     if let some keyOlean := keyOlean? then
       unless (← ModuleUsage.fileDigest olean) == keyOlean do continue
     views := views.insert m imp
@@ -876,7 +885,12 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let kernels ← moduleFiles.mapM fun mm => do
     let some arts := importArts.find? mm | return none
     unless githashOk && arts.oleanPrivate?.isSome do return none
-    return (← readKernelProvides (readModuleDataParts (arts.oleanParts false))).map (·.1)
+    let parts := arts.oleanParts false
+    let some (hs, _) ← readKernelProvides (readModuleDataParts parts) | return none
+    -- the parts must still have the bytes the pin hashed: another writer may have replaced them since
+    for p in parts do
+      unless pinned[p]? == some (← ModuleUsage.fileDigest p) do return none
+    return some hs
   let reached ← toolchainKernel presetup (← ContentHashes.new) importArts
   return {
     module := mod.name, eligible := mod.usageEligible presetup, closure
@@ -996,31 +1010,48 @@ inductive ReplayMode where
   | dropClosureFast
   deriving BEq
 
-/-- `Facts Id` that answer every question as `memo` noted it, with the fields of `f` that are not questions: the
-decision of `f`'s module through `decidePure`, from the same answers, held at once. A question the noted decision did
-not ask gets an answer that refuses (rule `replay-unread`) or differs, so that a replay that asks it decides otherwise.
-The controls (`ReplayMode`) change one answer. -/
-def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode) : UsageDecide.Facts Id :=
+/-- Facts in `n` that answer every question as `memo` noted it, with the fields of `f` that are not questions, and
+call `missing` with each question the noted decision did not answer: the replay of the decision (`FactMemo.facts`) and
+its audit (`FactMemo.unrecorded`), which share these answers. An unrecorded question gets a stand-in answer (a refusal
+of rule `replay-unread`, or an ordinary value), which can equal the real one, so only `missing` shows that it was
+asked. The controls (`ReplayMode`) change one answer. -/
+def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode)
+    (missing : String → n Unit) : UsageDecide.Facts n :=
   let memo := if mode == .dropClosureFast then {memo with closureChangedFast? := none} else memo
-  let dropViews := mode == .dropViews
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "replay-unread", check? := fact}, s!"the decision did not read its fact {fact}")
+  let ask {α : Type} (question : String) (answer? : Option α) (standIn : α) : n α :=
+    match answer? with
+    | some a => pure a
+    | none => do missing question; pure standIn
   { module := f.module, eligible := f.eligible, closure := f.closure
     directImports := f.directImports
-    binding := pure (memo.binding?.getD (.error (unread "binding")))
-    modsys := pure (memo.modsys?.getD (.error (unread "modsys")))
-    closureChangedFast := pure (memo.closureChangedFast?.getD true)
-    recordedClosure := pure (memo.recordedClosure?.getD default)
-    usage := pure (memo.usage?.getD (.error (unread "usage")))
-    view := fun mm => pure (if dropViews then none else (memo.views.find? mm).getD none)
-    kind := fun mm => pure ((memo.kinds.find? mm).getD .unknown)
-    extraRecorded := fun mm => pure ((memo.extraRecorded.find? mm).getD none)
-    extraOlean := fun mm => pure ((memo.extraOleans.find? mm).getD false)
+    binding := ask "binding" memo.binding? (.error (unread "binding"))
+    modsys := ask "modsys" memo.modsys? (.error (unread "modsys"))
+    closureChangedFast := ask "closureChangedFast" memo.closureChangedFast? true
+    recordedClosure := ask "recordedClosure" memo.recordedClosure? default
+    usage := ask "usage" memo.usage? (.error (unread "usage"))
+    view := fun mm => if mode == .dropViews then pure none else ask s!"view {mm}" (memo.views.find? mm) none
+    kind := fun mm => ask s!"kind {mm}" (memo.kinds.find? mm) .unknown
+    extraRecorded := fun mm => ask s!"extraRecorded {mm}" (memo.extraRecorded.find? mm) none
+    extraOlean := fun mm => ask s!"extraOlean {mm}" (memo.extraOleans.find? mm) false
     prefetch := fun _ => pure ()
-    importOrder := pure (memo.importOrder?.getD #[])
-    resolved := pure (memo.resolved?.getD none)
-    modsysKernel := fun ms => pure (((memo.modsysKernel.find? (·.1 == ms)).map (·.2)).getD #[])
-    toolchainKernel := pure (memo.toolchainKernel?.getD none) }
+    importOrder := ask "importOrder" memo.importOrder? #[]
+    resolved := ask "resolved" memo.resolved? none
+    modsysKernel := fun ms => ask "modsysKernel" ((memo.modsysKernel.find? (·.1 == ms)).map (·.2)) #[]
+    toolchainKernel := ask "toolchainKernel" memo.toolchainKernel? none }
+
+/-- `Facts Id` for the replay of a decision through `decidePure` (`FactMemo.factsWith`). -/
+def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode) : UsageDecide.Facts Id :=
+  memo.factsWith f mode fun _ => pure ()
+
+/-- The questions the replay of a decision asks that the noted decision did not answer (`FactMemo.factsWith`), in the
+order the replay asks them: a replay that decides the same can still have asked one, with a stand-in that happened to
+equal the real answer. -/
+def FactMemo.unrecorded (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode) : Array String :=
+  let audit : StateM (Array String) UsageDecide.Decision :=
+    UsageDecide.decide (memo.factsWith f mode fun q => modify (·.push q))
+  (audit.run #[]).2
 
 /-- Whether a build replays each usage decision through `decidePure` (`LAKE_USAGE_DECIDE_REPLAY`, for tests), and how
 (`ReplayMode`): `none` if the variable is unset or empty. -/
@@ -1037,14 +1068,15 @@ Decides a stale module from its usage records (`UsageDecide.decide` over `Module
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in `hashes`,
 the module's decision (`ContentHashes`). With `reads?`, notes what the decision read (`UsageDecide.FactReads`) and the
 fact whose read threw, if one did (`Facts.noteThrows`). With `replay? := some mode`, also returns the decision of
-`decidePure` from the answers the decision's facts gave (`FactMemo.facts`). Counted in
+`decidePure` from the answers the decision's facts gave (`FactMemo.facts`), with the questions that replay asked that
+the decision did not answer (`FactMemo.unrecorded`). Counted in
 `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none)
     (replay? : Option ReplayMode := none) :
-    JobM (UsageDecide.Decision × Option UsageDecide.Decision) := countedInFlight do
+    JobM (UsageDecide.Decision × Option (UsageDecide.Decision × Array String)) := countedInFlight do
   let facts ← mod.usageFacts presetup importArts hashes files
   let memo ← IO.mkRef ({} : FactMemo)
   let asked := if replay?.isSome then facts.memoize memo else facts
@@ -1053,7 +1085,9 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     | some (reads, failed) =>
       let note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit := fun g => reads.modify g
       UsageDecide.decide ((asked.noteThrows note failed).recording note)
-  let replayed? ← replay?.mapM fun mode => return UsageDecide.decidePure ((← memo.get).facts facts mode)
+  let replayed? ← replay?.mapM fun mode => do
+    let m ← memo.get
+    return (UsageDecide.decidePure (m.facts facts mode), m.unrecorded facts mode)
   return (decision, replayed?)
 
 /--
@@ -1130,9 +1164,10 @@ of a refusal, and the facts it read (`UsageDecide.FactReads`). A decision whose 
 compile at a `read-error` site that names the fact whose read threw (`Facts.noteThrows`; none if the read was not one of
 the facts) and the module it was read for, with that fact `error`; the exception then goes on as before (the usage
 index's lookup compiles, and the module's own decision fails the job). With `LAKE_USAGE_DECIDE_REPLAY`
-(`decideReplay?`), logs whether `decidePure`, from the same answers, decides the same (`usage decide replay: M: same`),
-or logs an error with both decisions; with `LAKE_USAGE_DECIDE_EAGER` (`decideEager?`), the same for `decidePure` on
-facts read eagerly from the same files (`Module.eagerFacts`, `usage decide eager: M: same`). -/
+(`decideReplay?`), logs whether `decidePure`, from the same answers, decides the same and asks no question the
+decision did not answer (`usage decide replay: M: same`), or logs an error with both decisions and those questions;
+with `LAKE_USAGE_DECIDE_EAGER` (`decideEager?`), the same for `decidePure` on facts read eagerly from the same files
+(`Module.eagerFacts`, `usage decide eager: M: same`). -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (entry? : Option String := none) : JobM UsageVerdict := do
@@ -1166,9 +1201,11 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   let text : UsageDecide.Decision → String
     | .keep => "keep"
     | .compile site reason => s!"compile at {site.rule}: {reason}"
-  if let some again := replayed? then
-    if again == decision then logInfo s!"usage decide replay: {mod.name}: same"
-    else logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}"
+  if let some (again, unrecorded) := replayed? then
+    if again == decision && unrecorded.isEmpty then logInfo s!"usage decide replay: {mod.name}: same"
+    else
+      logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}; \
+        unrecorded questions {unrecorded.toList}"
   if let some mode := eagerMode? then
     let eager? ← id do
       try some <$> mod.eagerFacts presetup importArts files mode

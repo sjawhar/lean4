@@ -666,6 +666,15 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : N
     modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk value))
     return (some value, stamp?)
 
+/-- Reads and parses the usage-cutoff sidecar at `path` from its bytes, as `readUsageSidecar` does but without the
+build's parse cache (`BuildContext.sidecarCache`): for a reader whose facts must not share the lazy decision's parses
+(`Module.eagerFacts`). The bytes, their digest check (`expected?`) and the pack's validation are those of
+`readSidecarBytes?`. -/
+def readUsageSidecarFresh (α : Type) [FromJson α] (version : Nat) (path : FilePath)
+    (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) := do
+  let some (bytes, _, _) ← readSidecarBytes? path expected? | return none
+  parseUsageSidecar α version path bytes
+
 /--
 Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version
 (`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
@@ -1243,6 +1252,14 @@ def readImportSidecarsStamped? (olean : FilePath) (modsys : Bool) :
 def readImportSidecars? (olean : FilePath) (modsys : Bool) :
     JobM (Option (Option ModuleUsage.Digest × UsageImport)) :=
   return (← readImportSidecarsStamped? olean modsys).1
+
+/-- `readImportSidecars?` from the sidecars' bytes, without the build's parse cache (`readUsageSidecarFresh`). -/
+def readImportSidecarsFresh? (olean : FilePath) (modsys : Bool) :
+    JobM (Option (Option ModuleUsage.Digest × UsageImport)) := do
+  if modsys then
+    return (← readUsageSidecarFresh UsageImport ModuleUsage.usageVersion (olean.withExtension "usage")).map (none, ·)
+  let some key ← readUsageSidecarFresh UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
+  return some (some key.olean, key.importer)
 
 /--
 What a build first read of an imported module's sidecars (`readImportSidecars?`), kept in `BuildContext.usageViews`

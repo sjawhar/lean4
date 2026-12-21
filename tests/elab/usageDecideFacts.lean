@@ -66,7 +66,8 @@ def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(
 -- the closure check refuses before any row: Lake's own build answers this way for a provider that left
 #guard decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99 } ==
   .compile {rule := "closure-changed"}
-    "its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+    "its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, \
+      used or referred to may resolve elsewhere"
 
 -- decision records: Lake's reader takes a record of the current format version, and refuses one of another version and
 -- one without a version

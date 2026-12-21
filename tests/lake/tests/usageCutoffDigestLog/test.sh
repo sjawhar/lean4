@@ -148,7 +148,7 @@ case2() {
   test_exp -z "$(opened open.trace "$OUT/D.olean")"
 }
 
-CLOSURE_REASON="its import closure changed, so a name it looked up, used or referred to may resolve elsewhere"
+CLOSURE_REASON="its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, used or referred to may resolve elsewhere"
 
 # 3. A wide module whose direct import's closure changed is compiled without its own `.usage` being read: `P.M` gains a
 # `@[csimp]` lemma (`CSIMP`), which changes its closure digest but nothing `P.R` uses. `P.R` compiles for that reason
@@ -201,8 +201,9 @@ case3() {
 
 # 3b. The early exit looks only at the direct imports whose key is newer than the module's: `P/L1.olean` gets other bytes
 # behind Lake's back (its key no longer describes it), and `P.M` gains the `@[csimp]` lemma. Folding every direct
-# import's closure would find no record for `P.L1` ("a direct import has no usage record that shows its closure");
-# the decision finds `P.M`'s changed closure first, and says so.
+# import's closure would find no record for `P.L1`, where the early exit finds `P.M`'s changed closure first: both
+# refuse at decide's one closure site with one reason (`UsageDecide.closureChanged`), so the reason does not depend on
+# which check found it.
 case3b() {
   mkpkg altl
   printf 'def l1 : Nat := 5\n' > altl/P/L1.lean
@@ -218,7 +219,6 @@ case3b() {
   match_text "Built P.M" produced.out
   match_text "Built P.R" produced.out
   match_text "usage cutoff: decision P.R: compile: $CLOSURE_REASON" produced.out
-  no_match_text "a direct import has no usage record" produced.out
 }
 
 # 4. The usage index's pre-filter rejects a candidate of `P.R` whose key records another closure of `P.M`, the import
