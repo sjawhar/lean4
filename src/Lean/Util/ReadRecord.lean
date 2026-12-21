@@ -154,15 +154,16 @@ less those it leaves out (`keyedByToolchain`), in their order; with a planted de
 def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none) :
     IO (Array (Array String)) := do
   let roots := #[sysroot, libDir].filterMap normalizePath
-  let realRoots ← #[sysroot, libDir].filterMapM fun d =>
-    return (← (IO.FS.realPath d).toBaseIO).toOption.bind fun r => normalizePath r.toString
+  let realRoots ← #[sysroot, libDir].filterMapM fun (d : String) =>
+    return (← (IO.FS.realPath (System.FilePath.mk d)).toBaseIO).toOption.bind fun r => normalizePath r.toString
   let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
   let mut kept := #[]
   for e in reads do
     let spelling := e[0]?.getD ""
     let drop ← match plant with
       | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder · p))
-      | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") && #[sysroot, libDir].any spelling.startsWith)
+      | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
+          #[sysroot, libDir].any fun (d : String) => spelling.startsWith d)
       | _ => keyedByToolchain roots realRoots dirs e
     unless drop do kept := kept.push e
   if plant != .root then return kept
