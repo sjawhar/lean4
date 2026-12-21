@@ -1,5 +1,6 @@
 module
 import all Lake.Build.UsageCutoff
+import all Lake.Build.UsageDecide
 import Lean.Util.ModuleUsage.Basic
 /-!
 `FromJson UsageImport`, which keeps each distinct name and prefix of a parse once (`Lake.intern`), gives what a decoder
@@ -212,7 +213,7 @@ public def main (args : List String) : IO UInt32 := do
     toOwnReadDigests := default, moduleDigest := default, closure := default, imports := default, own := {}
     providesDigest := default, provides := (#[], #[]), indirect := #[], specKeys := #[], table := default }
   let reason (v : ImporterView) : Except String (Option String) :=
-    return sealedReadsReason? (some (← fromJson? (α := UsageImport) (v.importerJson {})))
+    return UsageDecide.sealedReadsReason? (some (← fromJson? (α := UsageImport) (v.importerJson {})))
   let sealChecks := [
     (reason bare matches .ok (some _), "an importer view built without its seal fields does not keep its importers"),
     (reason {bare with sealedReadsComplete := true} matches .ok none,
