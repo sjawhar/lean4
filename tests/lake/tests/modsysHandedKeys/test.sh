@@ -14,15 +14,20 @@
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
 #           that option selects, `.server`. State 0 must show them (`KEYS-LEVEL`, `api_level`): a build that imports
 #           below that level reads `none`
+#   spath   the path reader with `Elab.inServer = true`: at the `.server` level a build hands what the importer's
+#           server trace keys (`ModuleImportInfo.serverTrace`), where the class-1 hand and the server-trace member
+#           meet: the `.olean`, `.olean.server` and IR of a module whose data the loader reads, the IR alone of one it
+#           reaches privately. The reader then requires no `.olean`
 # Cases (CASES, default all): ROUTE-KIND, KIND one of
 #   plain      `module`, `import T.Dep`          public     `module`, `public import T.Dep`
 #   meta       `module`, `meta import T.Dep`     all        `module`, `import all T.Dep`
 #   nonmodule  a plain file, `import T.Dep`
 #   misnamed   (path only) the negative control: `plain`, but the reader looks for an entry T.Missing; its compile
 #              must fail with the reader's message, so the run is INVALID
-#   trans      (api only) `module`, `import T.Mid`; T.Mid imports T.Dep privately, N evaluates T.mid = T.f + 100
-#   transdirect (api only) the same import, but N evaluates T.f by name: the IR of T.Dep, which the setup does not
-#              hand, as the loader reads it from the search path at the `.server` level
+#   trans      (api, spath) `module`, `import T.Mid`; T.Mid imports T.Dep privately (api: N evaluates
+#              T.mid = T.f + 100)
+#   transdirect (api only) the same import, but N evaluates T.f by name: the IR of T.Dep, which N reaches only through
+#              T.Mid's private import, so at the `.server` level the setup hands it alone (as under `spath-trans`)
 #   leanir     `compiler.postponeCompile`: L.B `import all`s L.M, which imports L.N privately; L.B calls L.N's
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
 #              value is the SHA-256 of L.B's `.c`, which `leanir` writes from the signatures it loads.
@@ -40,7 +45,7 @@
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
 # the reader's message, and every KEYS-PARTS and KEYS-LEVEL line OK; it fails on an empty case set.
-: "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect leanir}"
+: "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
 unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
@@ -79,7 +84,7 @@ run_cmd do
         else if p.endsWith ".ir" then "ir"
         else if p.endsWith ".olean" then "olean" else "other"
       parts := parts.push s!"{ext}={hash (← IO.FS.readBinFile p)}"
-  unless parts.any (·.startsWith "olean=") do
+  unless OLEAN_OPTIONAL || parts.any (·.startsWith "olean=") do
     throwError "KEYS-READER: no .olean of ENTRY was read"
   logInfo m!"KEYS-VALUE: {",".intercalate (parts.qsort (· < ·)).toList}"'
 API_READ='open Lean Elab Command in
@@ -116,7 +121,7 @@ mk() {
     return
   fi
   local opts=''
-  [ "$route" = api ] && opts='leanOptions = { Elab.inServer = true }\n'
+  [ "$route" = api ] || [ "$route" = spath ] && opts='leanOptions = { Elab.inServer = true }\n'
   printf 'name = "t"\ndefaultTargets = ["N"]\n\n[[lean_lib]]\nname = "T"\n\n[[lean_lib]]\nname = "N"\n'"$opts" \
     > "$1/lakefile.toml"
   printf '%s' "$DEP_0" > "$1/T/Dep.lean"
@@ -135,7 +140,10 @@ mk() {
   # the negative control `misnamed` looks for an entry the setup does not hand: its reader must fail the compile
   local entry=T.Dep
   [ "$kind" = misnamed ] && entry=T.Missing
-  local body=${PATH_READ//ENTRY/$entry}
+  local body=${PATH_READ//ENTRY/$entry} optional=false
+  # at the `.server` level a module reached privately is handed its IR alone
+  [ "$2" = spath-trans ] && optional=true
+  body=${body//OLEAN_OPTIONAL/$optional}
   if [ "$route" = api ]; then
     # name literals without an existence check: under `trans`, T.g is out of N's scope
     local q='`' f=T.f
@@ -163,6 +171,8 @@ allowed() {
     path-plain|path-public) echo olean ;;
     path-meta) echo ir irsig olean ;;
     path-all|path-nonmodule) echo ir irsig olean private server ;;
+    spath-plain) echo ir irsig olean server ;;
+    spath-trans) echo ir irsig ;;
     leanir) echo M:ir M:irsig M:olean M:private M:server N:irsig N:olean ;;
   esac
 }
