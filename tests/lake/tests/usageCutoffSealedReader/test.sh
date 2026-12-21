@@ -57,6 +57,13 @@
 #   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
 #                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
 #                          declares T.m2
+#   objdigesthdr   NO GAP  (RedUnsafe's unsafe-15) a plain N reaches the private native `ModuleUsage.objDigest` by
+#                          `priv%`, as reflect does, and prints its digest of the whole environment header, whose sealed
+#                          module data holds every import: a native over `@& α`, whose type names no sealed type
+#   specalias      NO GAP  a plain N reaches the private native `ModuleUsage.specCacheEntries` by `priv%` (an alias of
+#                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
+#                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
+#                          the edit adds a call that the compiler specializes
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -64,7 +71,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled customext customdecl findname genericreader genericraw headerproj}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -115,6 +122,7 @@ edit() {
     customdecl)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
+    specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
@@ -133,6 +141,9 @@ mk() {
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.DeclExt .pure ← Lean.Compiler.LCNF.mkDeclExt .base `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    specalias)
+      printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
+        > "$1/T/M.lean" ;;
     *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
@@ -176,6 +187,12 @@ meta import Lean'
       imports=''; count='(env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0' ;;
     reflect)
       imports=''; pre=$PRIV; count="(fun (i : Nat) => $PRIV_COUNT) i.toNat" ;;
+    specalias)
+      imports=''; pre=$PRIV
+      count='((priv% Lean.Util.ModuleUsage Lean.ModuleUsage.specCacheEntries) env (some i)).size' ;;
+    objdigesthdr)
+      imports=''; pre=$PRIV
+      count='(((priv% Lean.Util.ModuleUsage.Basic Lean.ModuleUsage.objDigest) env.header).map (·.hex)).getD "none"' ;;
     evalconst)
       imports=''
       pre="$PRIV
