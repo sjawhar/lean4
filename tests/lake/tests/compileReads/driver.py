@@ -71,22 +71,31 @@ keeps it. Sub-cases, by how it reads:
              the library declares through `needs`; state 1 adds an unrelated declaration to `T.M` and changes nothing
              else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
              (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
-Rule rows (`rule_case`), each one tree built twice with nothing changed, in both ways: the second build must compile
-`T.N` again and warn that the key does not determine the observation (NO KEY), else KEPT; a keyed row must keep it
-with no warning (KEPT), else NO KEY:
-  nokey-read      reads `data/other.txt`, which nothing declares
-  nokey-metadata  the metadata of `data/sel.txt`, which `needs` declares: no key holds a file's metadata
-  nokey-realpath  the real path of `data/sel.txt`, declared
-  nokey-listing   lists `data/`
+Rule rows (`rule_case`, c-seal's layer-1 cases), each one tree built twice, in both ways, with only the path the row
+observes changed between the builds (`RULE_CHANGE`): a no-key row's second build must compile `T.N` again, warn that
+the key does not determine the observation, naming the path, and print the value a fresh build prints (NO KEY), else
+KEPT (stale); a keyed row's second build, after an edit that changes nothing it reads, must keep `T.N` with no warning
+(KEPT), else NO KEY:
+  nokey-read      reads `data/other.txt`, which nothing declares; it changes
+  nokey-tmp       reads a file at a fixed name under /tmp, which the test makes before the compile; it changes
+  nokey-metadata  the metadata (size) of `data/other.txt`; its size changes
+  nokey-realpath  the real path of the link `data/link`; it is pointed at another file
+  nokey-listing   lists `data/`; a file is added to it
   nokey-create    creates `data/made.txt` with `.writeNew` (a fixed name in a directory that existed before: its success
-                  observed the name's absence) and removes it
+                  observed the name's absence) and removes it; the test makes the name before the second build
   nokey-rewind    reads one byte of `data/sel.txt`, declared, rewinds the handle (the only move a handle has besides
-                  reading on) and reads it all: its reads handed back no prefix of one content, so no key
+                  reading on) and reads it all: its reads handed back no prefix of one content, so no key; nothing changes
   keyed-control   reads `data/sel.txt`, declared, sequentially: KEPT (the control: the no-key rows lose their key for
-                  the observation)
-  scratch-keep    writes and reads a file of `IO.FS.withTempFile`: KEPT
+                  the observation); `data/other.txt` changes
+  scratch-keep    writes and reads a file of `IO.FS.withTempFile` (its own `mkstemp` file): KEPT; `data/other.txt`
+                  changes
   scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
-                  directories: KEPT
+                  directories: KEPT; `data/other.txt` changes
+and two held rows, built twice with nothing changed: `renamed`, which lists a directory it made with `IO.FS.createTempDir`
+after a writer outside the compile renamed an entry into it (the runtime holds the compile between the two), must give
+no key (NO KEY), else KEPT; `restored`, which reads `data/sel.txt`, declared, while the test has rewritten it (`b`) and
+puts it back (`a`) before the compile ends, must give no key, so the next build compiles `T.N` again and prints `a`
+(NO GAP), else GAP (the read digest catches a rewrite the hash after the compile misses).
 and `hadkey` (cutoff way): `T.N` reads `data/sel.txt`, declared, and is kept across an unused edit of `T.M`; then it
 also reads `data/other.txt`, undeclared, and builds; after one more unused edit of `T.M` it must compile again
 (NO GAP), not be kept by its earlier key (GAP).
@@ -427,11 +436,13 @@ def case(case, way):
 
 RULE = {
     "nokey-read": ('IO.FS.readFile "data/other.txt"', False),
-    "nokey-metadata": ('pure (toString (← System.FilePath.metadata "data/sel.txt").byteSize)', True),
-    "nokey-realpath": ('pure (toString (← IO.FS.realPath "data/sel.txt"))', True),
+    "nokey-tmp": ('IO.FS.readFile "@TMPFILE@"', False),
+    "nokey-metadata": ('pure (toString (← System.FilePath.metadata "data/other.txt").byteSize)', False),
+    "nokey-realpath": ('pure (System.FilePath.fileName (← IO.FS.realPath "data/link") |>.getD "")', False),
     "nokey-listing": ('pure (toString (← System.FilePath.readDir "data").size)', False),
-    "nokey-create": ('do\n    let h ← IO.FS.Handle.mk "data/made.txt" .writeNew\n    h.putStr "x"\n    h.flush\n'
-                     '    IO.FS.removeFile "data/made.txt"\n    pure "made"', False),
+    "nokey-create": ('do\n    try\n      let h ← IO.FS.Handle.mk "data/made.txt" .writeNew\n      h.putStr "x"\n'
+                     '      h.flush\n      IO.FS.removeFile "data/made.txt"\n      pure "made"\n'
+                     '    catch _ => pure "exists"', False),
     "nokey-rewind": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    discard <| h.read 1\n    h.rewind\n'
                      '    pure (String.fromUTF8! (← h.read 64))', True),
     "keyed-control": ('IO.FS.readFile "data/sel.txt"', True),
@@ -440,6 +451,34 @@ RULE = {
                         '    IO.FS.writeFile (d / "sub" / "f.txt") "a"\n    discard <| d.readDir\n'
                         '    discard <| (d / "sub").readDir\n    IO.FS.readFile (d / "sub" / "f.txt")', False),
 }
+KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep")
+# The part of the observed path that a no-key row's warning must name
+RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
+             "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
+             "nokey-rewind": "data/sel.txt"}
+
+
+def names_path(label, part):
+    """Whether the build's warning that the key does not determine an observation names `part` of its path."""
+    return any(WARNING in l and part in l for l in (ROOT / (label + ".log")).read_text().splitlines())
+
+
+def rule_change(name, t):
+    """The change between a rule row's two builds: only the path the row observes (`RULE`), or, for a keyed row, a
+    file it does not read."""
+    if name in ("nokey-read", "nokey-metadata") or name in KEYED_RULES:
+        put(t / "data/other.txt", "bb\n")
+    elif name == "nokey-tmp":
+        (GATES / f"tmp-{t.name}.txt").write_text("b\n")
+    elif name == "nokey-realpath":
+        (t / "data/link").unlink()
+        (t / "data/link").symlink_to("other.txt")
+    elif name == "nokey-listing":
+        put(t / "data/added.txt", "a\n")
+    elif name == "nokey-create":
+        put(t / "data/made.txt", "x")
+
+
 WARNING = "which its key does not determine"
 
 
@@ -464,21 +503,135 @@ def rule_case(name, way):
     cutoff = way == "cutoff"
     body, declared = RULE[name]
     t = ROOT / f"{name}-{way}"
-    rule_tree(t, body, declared)
+    tmpfile = GATES / f"tmp-{t.name}.txt"
+    tmpfile.write_text("a\n")
+    rule_tree(t, body.replace("@TMPFILE@", str(tmpfile)), declared)
+    (t / "data/link").symlink_to("sel.txt")
     r0 = run(t, f"{name}-{way}-0", cutoff)
+    rule_change(name, t)
     r1 = run(t, f"{name}-{way}-1", cutoff)
-    keyed = name in ("keyed-control", "scratch-keep", "scratchdir-keep")
-    if r0["exit"] or r1["exit"] or r0["value"] is None:
+    # The fresh value after the change: a tree of the second state built from scratch
+    fresh_t = ROOT / f"{name}-{way}-fresh"
+    shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
+    fresh = run(fresh_t, f"{name}-{way}-fresh", cutoff)
+    keyed = name in KEYED_RULES
+    label = f"{name}-{way}-1"
+    if r0["exit"] or r1["exit"] or fresh["exit"] or r0["value"] is None:
         status = "INVALID"
     elif keyed:
-        status = "KEPT" if not r1["built"] and not warned(f"{name}-{way}-1") else "NO KEY"
+        status = "KEPT" if not r1["built"] and not warned(label) else "NO KEY"
+    elif r1["built"] and warned(label) and r1["value"] == fresh["value"] and names_path(label, RULE_PATH[name]):
+        status = "NO KEY"
+    elif not r1["built"]:
+        status = "KEPT"
     else:
-        status = "NO KEY" if r1["built"] and warned(f"{name}-{way}-1") else "KEPT"
-    row = dict(name=f"{name}-{way}", second_built=r1["built"], warned=warned(f"{name}-{way}-1"), status=status,
-               expect="KEPT" if keyed else "NO KEY")
+        status = "INVALID"
+    row = dict(name=f"{name}-{way}", second_built=r1["built"], warned=warned(label), values=[r0["value"], r1["value"]],
+               fresh=fresh["value"], status=status, expect="KEPT" if keyed else "NO KEY")
     row["ok"] = status == row["expect"]
     RESULTS.append(row)
     print(f"LAYER1-RESULT[{name}-{way}]: {status}: {json.dumps(row)}", flush=True)
+
+
+def run_held(p, label, cutoff, holds, extra=None):
+    """A build of `T.N` whose compile the runtime holds at each of `holds` in turn (`(name, action)`: at the probe
+    `lake-test-hold-<name>`), running `action` while it is held."""
+    import time
+    gates = {name: GATES / f"{label}-{name}" for name, _ in holds}
+    for g in gates.values():
+        for f in (g, g.with_name(g.name + ".waiting")):
+            f.unlink(missing_ok=True)
+    hold = ";".join(f"lake-test-hold-{name}={g}" for name, g in gates.items())
+    env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true",
+                 "LAKE_TEST_HOLD_AFTER": hold} | (extra or {})
+    cmd = LAKE + ["build", "-v", "T.N"]
+    print("COMMAND:", p, " ".join(cmd), "(held at", ", ".join(gates), ")", flush=True)
+    proc = subprocess.Popen(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    held_all = True
+    for name, action in holds:
+        g = gates[name]
+        deadline = time.monotonic() + 120
+        while not g.with_name(g.name + ".waiting").exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if g.with_name(g.name + ".waiting").exists():
+            action()
+        else:
+            held_all = False
+        g.touch()
+    out, _ = proc.communicate(timeout=300)
+    (ROOT / (label + ".log")).write_text(out)
+    print(out, end="", flush=True)
+    print("EXIT:", label, proc.returncode, "held at every probe:", held_all, flush=True)
+    vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
+    return dict(exit=proc.returncode if held_all else 1, value=vals[-1] if vals else None,
+                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None)
+
+
+def probe(name):
+    return f'discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-{name}")'
+
+
+def renamed_case(way):
+    cutoff = way == "cutoff"
+    t = ROOT / f"renamed-{way}"
+    tmpdir = GATES / f"tmpdir-{way}"
+    tmpdir.mkdir()
+    rule_tree(t, '"unused"', False)
+    put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
+        '  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
+        f'  {probe("renamed")}\n'
+        '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n'
+        '  IO.println s!"LAYER1-VALUE: {names.toList}"\n  IO.FS.removeDirAll d\n')
+    entry = GATES / f"entry-{way}.txt"
+    entry.write_text("e")
+    def rename_in():
+        made = [d for d in tmpdir.iterdir() if d.is_dir()]
+        if len(made) == 1:
+            entry.rename(made[0] / "entry.txt")
+            print("RENAMED: an entry into", made[0], flush=True)
+    # The compile's temporary directory is under `TMPDIR`, which the compile gets as a declared variable
+    extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir)}
+    r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
+    r1 = run(t, f"renamed-{way}-1", cutoff, extra)
+    label = f"renamed-{way}-1"
+    if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
+        status = "INVALID"
+    elif r1["built"] and warned(label):
+        status = "NO KEY"
+    elif not r1["built"]:
+        status = "KEPT"
+    else:
+        status = "INVALID"
+    row = dict(name=f"renamed-{way}", values=[r0["value"], r1["value"]], status=status, expect="NO KEY")
+    row["ok"] = status == "NO KEY"
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[renamed-{way}]: {status}: {json.dumps(row)}", flush=True)
+
+
+def restored_case(way):
+    cutoff = way == "cutoff"
+    t = ROOT / f"restored-{way}"
+    rule_tree(t, '"unused"', True)
+    put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
+        f'  {probe("before")}\n  let v ← IO.FS.readFile "data/sel.txt"\n  {probe("after")}\n'
+        '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
+    sel = t / "data/sel.txt"
+    r0 = run_held(t, f"restored-{way}-0", cutoff,
+                  [("before", lambda: sel.write_text("b\n")), ("after", lambda: sel.write_text("a\n"))])
+    r1 = run(t, f"restored-{way}-1", cutoff)
+    if r0["exit"] or r1["exit"] or r0["value"] != "b":
+        status = "INVALID"
+    elif r1["built"] and r1["value"] == "a":
+        status = "NO GAP"
+    elif not r1["built"] and r1["value"] == "b":
+        status = "GAP"
+    else:
+        status = "INVALID"
+    row = dict(name=f"restored-{way}", values=[r0["value"], r1["value"]], second_built=r1["built"], status=status,
+               expect="NO GAP")
+    row["ok"] = status == "NO GAP"
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[restored-{way}]: {status}: {json.dumps(row)}", flush=True)
 
 
 def hadkey_case():
@@ -514,12 +667,16 @@ names = sys.argv[1:] or [f"{c}-{w}" for c in
                           "readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine",
                           "loaddynlib", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
-names = (names if sys.argv[1:] else [f"{r}-{w}" for r in RULE for w in ("plain", "cutoff")] + ["hadkey-cutoff"] +
-         names)
+names = (names if sys.argv[1:] else [f"{r}-{w}" for r in list(RULE) + ["renamed", "restored"]
+                                     for w in ("plain", "cutoff")] + ["hadkey-cutoff"] + names)
 for n in names:
     c, w = n.rsplit("-", 1)
     if c in RULE:
         rule_case(c, w)
+    elif c == "renamed":
+        renamed_case(w)
+    elif c == "restored":
+        restored_case(w)
     elif c == "hadkey":
         hadkey_case()
     else:
