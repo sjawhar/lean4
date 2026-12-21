@@ -37,7 +37,17 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       `MODULE [status=S] remove=A,B add=X<A+B,... keep=I/C/WHY[/CONSUMER],... pinned=P,...`, where an absent field
       means empty (the row's status then follows from remove and add) and WHY `*` accepts any. Lists compare as sets.
   fixture.py errors REPORT MODULE TEXT
-      Checks that the read sets or the report at REPORT have an error row of MODULE whose reason contains TEXT.
+      Checks that the read sets or the report at REPORT have an error row of MODULE (`-`: of no module) whose reason
+      contains TEXT.
+  fixture.py set FILE MODULE KEY JSON
+      Sets field KEY (`a.b` for a nested one) of MODULE's row in the manifest or read-sets file FILE to the JSON value.
+  fixture.py settop FILE KEY JSON
+      Sets the top-level field KEY of FILE to the JSON value.
+  fixture.py foreign RS MODULE NEW
+      Adds to the read-sets file RS a copy of MODULE's row named NEW (dotted).
+  fixture.py index RS MODULE WHICH
+      Sets MODULE's `classes` in RS to one index: `first` (0), `last`, `size` (the table's size, out of range), `neg`
+      (-1) or `frac` (0.5); or, for `pair1` and `pair3`, its `scopes` to a malformed pair of one or three indices.
   fixture.py rootread RS MODULE
       Adds the root namespace `[]` to MODULE's `reads` in the read-sets file RS: a module position, which no reader
       may take as a name.
@@ -353,10 +363,36 @@ def main(argv):
     elif cmd == 'errors':
         out = json.load(open(argv[1]))
         assert out['errors'], 'no error rows'
-        hits = [e for e in out['errors'] if e['module'] is not None and dotted(e['module']) == argv[2]
-                and argv[3] in e['reason']]
+        if argv[2] == '-':
+            hits = [e for e in out['errors'] if e['module'] is None and argv[3] in e['reason']]
+        else:
+            hits = [e for e in out['errors'] if e['module'] is not None and dotted(e['module']) == argv[2]
+                    and argv[3] in e['reason']]
         assert hits, f'no error of {argv[2]} with {argv[3]!r}: {out["errors"]}'
         print(f'ok error {argv[2]}: {hits[0]["reason"]}')
+    elif cmd in ('set', 'foreign', 'index'):
+        d = json.load(open(argv[1]))
+        row = next(m for m in d['modules'] if m['name'] == comps(argv[2]))
+        if cmd == 'set':
+            *path, last = argv[3].split('.')
+            target = row
+            for p in path:
+                target = target[p]
+            target[last] = json.loads(argv[4])
+        elif cmd == 'foreign':
+            d['modules'].append(dict(json.loads(json.dumps(row)), name=comps(argv[3])))
+        else:
+            which = argv[3]
+            if which in ('pair1', 'pair3'):
+                row['scopes'] = [[0]] if which == 'pair1' else [[0, 0, 0]]
+            else:
+                row['classes'] = [{'first': 0, 'last': len(d['names']) - 1, 'size': len(d['names']), 'neg': -1,
+                                   'frac': 0.5}[which]]
+        json.dump(d, open(argv[1], 'w'))
+    elif cmd == 'settop':
+        d = json.load(open(argv[1]))
+        d[argv[2]] = json.loads(argv[3])
+        json.dump(d, open(argv[1], 'w'))
     else:
         raise SystemExit(f'unknown command {cmd}')
 

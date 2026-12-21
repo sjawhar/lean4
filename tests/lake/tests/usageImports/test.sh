@@ -205,6 +205,55 @@ test_status 0 usage-imports analyze --manifest unused.json --readsets noskip-rs.
 test_cmd $FIX expect noskip-report.json clean 1 \
   'T.Unused incomplete=yes keep=T.X/T.X/incomplete,T.Y/T.Y/incomplete,Std.Data.HashMap/Std.Data.HashMap/incomplete'
 
+# Malformed evidence is refused, with the module named where there is one, in strict and report-only runs alike
+# (review-usage-imports.md P2, P3). refuse TAG MANIFEST READSETS MODULE TEXT
+refuse() {
+  test_status 2 usage-imports analyze --manifest "$2" --readsets "$3" --readsets rs-xy.json --out "$1-strict.json"
+  test_cmd $FIX errors "$1-strict.json" "$4" "$5"
+  test_status 2 usage-imports analyze --manifest "$2" --readsets "$3" --readsets rs-xy.json --out "$1-ro.json" \
+    --report-only
+  test_cmd $FIX errors "$1-ro.json" "$4" "$5"
+}
+bad() { # bad TAG FILE KEY JSON: a copy of unused.json or rs-unused.json with MODULE T.Unused's KEY set to JSON
+  cp "$2" "$1.json"
+  test_cmd $FIX set "$1.json" T.Unused "$3" "$4"
+}
+bad m-analyze unused.json analyze '"true"'
+refuse m-analyze m-analyze.json rs-unused.json T.Unused 'analyze'
+bad m-keep unused.json keep '{"module":["T","Y"],"reason":"must remain"}'
+refuse m-keep m-keep.json rs-unused.json T.Unused 'keep'
+bad m-exports unused.json exports '[[]]'
+refuse m-exports m-exports.json rs-unused.json T.Unused 'expected a name'
+bad m-imports unused.json imports '"T.X"'
+refuse m-imports m-imports.json rs-unused.json T.Unused 'imports'
+bad m-ismodule unused.json isModule '"false"'
+refuse m-ismodule m-ismodule.json rs-unused.json T.Unused 'isModule'
+bad r-verdict rs-unused.json verdict '"maybe"'
+refuse r-verdict unused.json r-verdict.json T.Unused 'verdict'
+bad r-complete rs-unused.json complete '"yes"'
+refuse r-complete unused.json r-complete.json T.Unused 'complete'
+cp rs-unused.json r-errors.json
+test_cmd $FIX settop r-errors.json errors '{"module":["T","Unused"],"reason":"projection failed"}'
+refuse r-errors unused.json r-errors.json - 'errors'
+cp rs-unused.json r-foreign.json
+test_cmd $FIX foreign r-foreign.json T.Unused T.Foreign
+refuse r-foreign unused.json r-foreign.json T.Foreign 'no module of that name'
+# Index bounds: the first and the last index of the table read; the table's size, a negative or a fractional index,
+# and a pair of one or of three indices are refused
+for which in first last; do
+  cp rs-unused.json "i-$which.json"
+  test_cmd $FIX index "i-$which.json" T.Unused $which
+  test_status 1 usage-imports analyze --manifest unused.json --readsets "i-$which.json" --readsets rs-xy.json \
+    --out "i-$which-report.json"
+  test_cmd $FIX expect "i-$which-report.json" findings 1 \
+    'T.Unused remove=T.Y keep=T.X/T.X/read,Std.Data.HashMap/Std.Data.HashMap/*'
+done
+for which in size neg frac pair1 pair3; do
+  cp rs-unused.json "i-$which.json"
+  test_cmd $FIX index "i-$which.json" T.Unused $which
+  refuse "i-$which" unused.json "i-$which.json" T.Unused 'its read set holds'
+done
+
 # A read set made against another header graph: the manifest gives T.Clean an import its compile did not have
 cp clean.json moved.json
 test_cmd $FIX header moved.json T.Clean T.X T.Y
