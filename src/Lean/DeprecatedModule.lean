@@ -31,6 +31,11 @@ namespace Environment
 def getDeprecatedModuleByIdx? (env : Environment) (idx : ModuleIdx) : Option DeprecatedModuleEntry :=
   deprecatedModuleExt.getStateByIdx? env idx |>.join
 
+/-- `getDeprecatedModuleByIdx?` for the header's deprecation check, a read that the import itself makes
+(`ModuleEnvExtension.getStateByIdxForImport?`). -/
+def getDeprecatedModuleByIdxForImport? (env : Environment) (idx : ModuleIdx) : Option DeprecatedModuleEntry :=
+  deprecatedModuleExt.getStateByIdxForImport? env idx |>.join
+
 def setDeprecatedModule (entry : Option DeprecatedModuleEntry) (env : Environment) : Environment :=
   deprecatedModuleExt.setState env entry
 

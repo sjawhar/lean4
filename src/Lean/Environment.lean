@@ -2437,6 +2437,18 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
   let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
   ext.getModuleEntriesRaw env m level
 
+/--
+`getModuleEntries` for a read that the import of module `m` itself makes, apart from the compile's own code: the
+header's deprecation check and the C emitter's per-import initializer names. It records the read through
+`noteUsageImportBookkeeping`, not `noteUsageModule`; the usage writer still counts it among the module's reads, so no
+cutoff decision changes, and lists it apart as `importBookkeeping` when nothing else read the same pair.
+-/
+@[noinline]
+def getModuleEntriesForImport {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
+  let env := if usageReadsEnabled () then noteUsageImportBookkeeping ext.name env.header.moduleNames[m]! env else env
+  ext.getModuleEntriesRaw env m level
+
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
 `m`'s array as `getModuleEntries` does. -/
 @[noinline]
