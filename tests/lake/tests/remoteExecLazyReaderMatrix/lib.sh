@@ -303,7 +303,8 @@ fault_setup() {
     F18:*) unused_edit "$T"; remote_build "$L-seed" "$T" T.C ;;
     *) remote_build "$L-seed" "$T" T.C ;;
   esac
-  # T.A's input hash of its current source, which names the Lake cache mapping that F13 and F14 must not restore from
+  # T.A's input hash of its current source, which names the mapping that a restore of T.A looks up: in the Lake cache
+  # (F13) or in the mock shared cache (F14)
   case $fault in F13 | F14) mx dep-hash "$T" T.A > "$d/A.input" ;; esac
   # F14's mock shared cache holds what a restore of this T.A takes, which looks it up by that input hash: the mapping
   # that the push of the same source made (`rc-push-<fixture>`, ../remoteExec/restore.sh's plain route, which hashes
@@ -329,7 +330,10 @@ fault_setup() {
             "$T/.lake/build/ir/T/A.c" "$T/.lake/build/ir/T/A.c.hash" ;;
         usepack) rm -f "$T/$OUT/A.usepack" ;;
         native) remote_build "$L-dynlib" "$T" +T.A:dynlib ;;
-      esac ;;
+      esac
+      # Then only the mock shared cache holds F14's T.A, but in `native`, whose precompiled outputs it supplies: their
+      # keys in the Lake cache do not mix in LAKE_REMOTE_CACHE (`mixNativeService`), which the cell's command sets
+      if [ "$fault" = F14 ] && [ "$gvar" != native ]; then mx drop-module "$T" "$d/cache" T.A "$(cat "$d/A.input")"; fi ;;
     F15 | F15u)
       sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$T/T/A.lean"
       if cache_on "$gvar"; then
@@ -450,12 +454,19 @@ keep_build() {
 # keeps_b LABEL: the build LABEL kept T.B (its LAKE_REMOTE_EXEC_LOG) and sent no run of T.B
 keeps_b() { match_text 'kept T.B' <(remote_results "$1") && [ -z "$(module_runs "$1" T.B)" ]; }
 
+# mock_mark FILE: the size of F14's mock shared cache's log (`SERVER_LOG`) in FILE; mock_window FILE DEST: the requests
+# that the log got since that mark, in DEST. F14's cells and starts run one at a time, so that a window holds the requests
+# of one command or one reference's builds.
+mock_mark() { wc -c < "$SERVER_LOG" > "$1"; }
+mock_window() { tail -c "+$(($(cat "$1") + 1))" "$SERVER_LOG" > "$2"; }
+
 # prep_group KEY [rc]: the starts of the group's cells, after the fault, with the setting off (`off`) and on (`on`), and
 # the references of (d), made once for every cell of the group: the builds with the setting off from the same start
 # (F11: of its start, with the setting on, and no command) and F12's and F18's build with the edit kept from the setting
 # on's start. With `rc` (F14 and the `rc` cells), the start if no plain cell made it, and the references with
 # LAKE_REMOTE_CACHE set, as those cells' command and builds run: the setting mixes the service into native outputs' keys
-# (`mixNativeService`), so that a first build after a start made without it builds them again.
+# (`mixNativeService`), so that a first build after a start made without it builds them again; under F14, the requests
+# of those builds to the mock shared cache (`mock_window`).
 prep_group() {
   local key=$1 rc=${2:-} fix fault cut gvar ref=ref
   IFS=. read -r fix fault cut gvar <<< "$key"
@@ -486,7 +497,9 @@ prep_group() {
   fi
   cp -a "$src" "$R"
   revert_sources "$R"
+  if [ "$fault" = F14 ]; then mock_mark "$G/$ref.mock-mark"; fi
   LAKE_CACHE_DIR="$R/cache" FAKE_CAS="$R/cas" LAKE_REMOTE_EXEC_LAZY=$lazy after_builds "g/$key/$ref" "$R/tree"
+  if [ "$fault" = F14 ]; then mock_window "$G/$ref.mock-mark" "$G/$ref.mock"; fi
   mx final "$R/tree" "$G/$ref-final.json" "${MODULES[@]}"
   touch "$G/$ref-ready"
 }
@@ -548,7 +561,8 @@ fault_command() (
 # run_side SIDE: the cell's command on SIDE (`on`: with the setting on, but a `*-off` row's), with the listings of (b)
 # and the records before it; for the build rows, also whether the Lake cache holds T.B's `.olean` entry, under F13
 # and F14 whether it holds T.A's mapping and entries of its current source, and under F14 whether the mock shared cache
-# holds T.A's mapping of that source (`MAPPINGS`, ../remoteExec/restore.sh)
+# holds T.A's mapping of that source (`MAPPINGS`, ../remoteExec/restore.sh), whether nothing else holds T.A
+# (`shared-only`), and the command's requests to the mock (`mock_window`)
 run_side() {
   local side=$1 lazy=1
   local d=$C/$side
@@ -561,8 +575,13 @@ run_side() {
     mx own-entry "$d/tree" "$d/cache" T.B olean "$d/entry.json" > "$d/entry"
   fi
   case $fault in F13 | F14) mx cache-mapping "$d/cache" "$(cat "$d/A.input")" > "$d/A-mapping" ;; esac
-  if [ "$fault" = F14 ]; then mx shared-mapping "$MAPPINGS" "$(cat "$d/A.input")" > "$d/A-shared"; fi
+  if [ "$fault" = F14 ]; then
+    mx shared-mapping "$MAPPINGS" "$(cat "$d/A.input")" > "$d/A-shared"
+    mx shared-only "$d/tree" "$d/cache" "$MAPPINGS" "$(cat "$d/A.input")" T.A > "$d/A-only"
+    mock_mark "$d/mock-mark"
+  fi
   fault_command "$side"
+  if [ "$fault" = F14 ]; then mock_window "$d/mock-mark" "$W/$L/$side-cmd.mock"; fi
   mx list "$d/tree" "$d/cache" "$d/after.json"
 }
 
@@ -692,15 +711,23 @@ assert_command() {
       .lake/build/lib/lean/T/B.olean .lake/build/lib/lean/T/B.olean.hash .lake/build/lib/lean/T/B.ilean \
       .lake/build/lib/lean/T/B.ilean.hash
   fi
-  # F13's and F14's start must hold what a restore would take: without it, "no restore" holds for any Lake
-  case $fault in
-    F13 | F14)
+  # F13's and F14's start must hold what a restore would take: without it, "no restore" holds for any Lake. F14's T.A is
+  # only in the mock shared cache, but in `native` (`fault_setup`), and the mock must answer a restore's read of it.
+  case $fault:$var in
+    F13:* | F14:native)
       check "(a) T.A's Lake cache mapping and entries of its current source are readable before the command" \
         same_value "$(cat "$C/on/A-mapping")" present ;;
+    F14:*)
+      check '(a) only the mock shared cache holds T.A before the command' same_value "$(cat "$C/on/A-only")" only ;;
   esac
   if [ "$fault" = F14 ]; then
     check "(a) the mock shared cache holds T.A's mapping of its current source before the command" \
       same_value "$(cat "$C/on/A-shared")" present
+    check_py "(a) the reference's first build restores T.A from the mock shared cache" shared-restore \
+      "$W/g/$key/$ref-b1.jsonl" T.A
+    check_py "(a) a command of the cell or of its reference reads T.A's mapping from the mock shared cache" \
+      mapping-read "$MAPPINGS" T.A "$(cat "$C/on/A.input")" "$W/$L/on-cmd.mock" "$(cat "$C/off/A.input")" \
+      "$W/$L/off-cmd.mock" "$(cat "$G/off/A.input")" "$G/$ref.mock"
   fi
   case $EXP in
     success)
@@ -768,7 +795,9 @@ assert_command() {
 }
 
 # assert_builds: (d), the build of F12 and F18 with the edit kept, and the recovery of F5, F15, F16 and F17. A `*-off`
-# row, a build with the setting off, is judged by its record at c180a1e4 alone.
+# row, a build with the setting off, is judged by its record at c180a1e4 alone. F14's plain shake and
+# `setup-file-nobuild`, whose commands run outside reader mode and restore T.A from the mock as the setting off's do, are
+# judged against the setting off's builds after that command.
 assert_builds() {
   local tree=$C/on/tree i lb
   if [[ $cmd == *-off ]]; then return; fi
@@ -793,11 +822,17 @@ assert_builds() {
   fi
   revert_sources "$C/on"
   after_builds "$L/on" "$tree"
+  local refb=$G/$ref
+  if [ "$fault" = F14 ] && { [ "$cmd" = shake ] || [ "$cmd" = setup-file-nobuild ]; }; then
+    refb=$W/$L/off
+    LAKE_CACHE_DIR="$C/off/cache" FAKE_CAS="$C/off/cas" LAKE_REMOTE_EXEC_LAZY=0 after_builds "$L/off" "$C/off/tree"
+    mx final "$C/off/tree" "$refb-final.json" "${MODULES[@]}"
+  fi
   for i in 1 2 3; do
-    check_py "(d) build $i" compare "b$i" "$G/$ref-b$i.facts" "$W/$L/on-b$i.facts"
+    check_py "(d) build $i" compare "b$i" "$refb-b$i.facts" "$W/$L/on-b$i.facts"
   done
   mx final "$tree" "$C/on-final.json" "${MODULES[@]}"
-  check_py '(d) the final traces' compare final "$G/$ref-final.json" "$C/on-final.json"
+  check_py '(d) the final traces' compare final "$refb-final.json" "$C/on-final.json"
   if [ "$EXP" = reader ]; then case $fault in F5 | F15 | F16 | F17) recover ;; esac; fi
 }
 

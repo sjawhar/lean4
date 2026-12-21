@@ -1823,17 +1823,16 @@ end
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
 `replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
 blobs of `files`, which a request for several targets got (`materializeTogether`): the first try takes it as the answer
-of its own request. Without `rerunLost`, a lost blob ends the fetch with `false` and runs no producer, while an outage
-still takes the fallback, as with it. Returns `false` only when the `local` fallback must supply the files, or a blob
-is lost without `rerunLost`. -/
+of its own request. Without `rerunLost`, a lost blob ends the fetch at once and runs no producer; an outage takes the
+fallback either way. Returns `false` when the `local` fallback must supply the files, or a blob is lost without
+`rerunLost`. -/
 public def materializeHeldFiles? (s : RemoteSession) (target : String)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (replay? : Option BlobReplay := none)
     (lost? : Option RemoteExec.Error := none) (rerunLost := true) : JobM Bool := do
   if files.isEmpty then return true
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let first ← IO.mkRef (lost?.filter fun e => files.any fun (digest, _, _) => isLostBlob e digest)
-  let lostHere ← IO.mkRef false
-  let fetched ← retryWhileUnavailable (α := Unit) s outcome fun why => do
+  let fetched ← retryWhileUnavailable (α := Bool) s outcome fun why => do
     let pos ← getLogPos
     let digests := files.map (·.1)
     let epoch ← remoteEpoch
@@ -1850,8 +1849,7 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
         else
           files.filter fun (digest, _, _) => isLostBlob e digest
     if !missing.isEmpty && !rerunLost then
-      lostHere.set true
-      return
+      return false
     let (epoch, answer) : Nat × Except RemoteExec.Error RemoteExec.MaterializeResult ←
       if missing.isEmpty then pure (epoch, answer) else do
         if (← getNoBuild) then
@@ -1871,20 +1869,21 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
       if e.code == .unavailable && !digests.any (isLostBlob e) then
         remoteUnavailable s outcome why pos epoch msg
       error msg
-  return fetched.isSome && !(← lostHere.get)
+    return true
+  return fetched == some true
 
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
 against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. Lake tries to
 discard a file that does not have its output's bytes, or that it cannot read (`discardServiceOutputs`), fetches it again
 by its digest and checks it again. If the fetch fails or throws, or the check rejects it again, the job fails with an
-integrity error, after Lake tries to discard each such file still there. The fetch runs the producer of a lost blob
-again (`materializeHeldFiles?`) only with `rerunLost`: a promotion holds its input's lock, under which it may wait for
-no other lock.
+integrity error, after Lake tries to discard each such file still there. In a promotion (`inPromotion`) the fetch is one
+request, which runs no producer of a lost blob again (`materializeHeldFiles?`): a promotion holds its input's lock, under
+which it may wait for no other lock.
 -/
 public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
-    (rerunLost := true) : JobM (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := do
+    (inPromotion := false) : JobM (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := do
   let check (absent : String) := withBuildSlot (m := JobM) do
     let mut hashes : Std.TreeMap String Hash := {}
     let mut kept : Std.TreeMap String ByteArray := {}
@@ -1902,10 +1901,10 @@ public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : Str
   if bad.isEmpty then return (hashes, kept)
   discardServiceOutputs pkg target (bad.map fun (file, out, found) => (file, s!"expected {should out}, {found}"))
   let digests := bad.map fun (file, out, _) => (out.digest, file, out.executable)
-  let fetched ← if rerunLost then
-      try materializeHeldFiles? s target digests catch _ => pure false
-    else
+  let fetched ← if inPromotion then
       try pure ((← materializeFiles s (← remoteEpoch) digests (digests.map (·.1))) matches .ok _) catch _ => pure false
+    else
+      try materializeHeldFiles? s target digests catch _ => pure false
   unless fetched do
     discardUncheckedOutputs pkg target (bad.map (·.1))
     failOutputIntegrity target (bad.map fun (file, out, _) => (file, should out))

@@ -3,7 +3,7 @@
 Each control is a patch file `M<n>.patch` in this directory, applied to Lake (`src/lake/`) and built as a mutant Lake.
 The mutant must fail every cell named below; its record lists every cell that it fails. A mutant runs only the faults
 it targets, across all commands, with `MATRIX_CELLS` set to the regular expression given and `L22_TESTS` naming every
-slice of the matrix (`remoteExecLazyReaderMatrix/s1` … `remoteExecLazyReaderMatrix/s12`; a slice that holds none of the
+slice of the matrix (`remoteExecLazyReaderMatrix/s1` … `remoteExecLazyReaderMatrix/s14`; a slice that holds none of the
 cells passes without running any); a control of another test runs that test's directory (`L22_TESTS`). The required
 cells of a fault are those of the rows that reach a reader-mode
 fetch in it: `env`, `serve`, `pack`, `upload`, `shake-force`, and `shake` except under F7 and F12, where plain shake
@@ -28,6 +28,7 @@ In the table, `\|` stands for `|`.
 | M25 | the decision's fetch keeps no replay but reruns the producer of a lost `.olean` (`(rerunLost := false)` dropped) | as M24 | as M24 |
 | M26 | the reader message without its cause: `Module.logReaderMessages` drops `: {why}`, and the message keeps the module, the file and the build that it names | every cell whose (a) gives a cause: the `reader` cells of F1, F2, F4, F5, F7, F8, F9, F11 `down`, F12, F13, F14, and of F15, F16 and F17 `lost`, and the F10 cells (the reader message after the integrity message) | `^(env\|serve\|pack\|upload\|shake\|shake-force):F([1-9]\|1[0-7]):` |
 | M27 | the usage cutoff's decision fetches with one request and no retry, as a promotion does (`(inPromotion := true)`), so that an outage under `wait` there leaves T.B's `.olean` missing and T.B compiles | `serve:F18:c1` (its builds with the edit kept) | `:F18:` |
+| M28 | a reader restores a module from a cache: in a reader's run (`getHeldReader`), `fetchModuleOutputs` takes a module that has no service record through its build job (`elabArts`), which restores it, under F14 from the mock shared cache alone | the F14 cells of `env` and `shake-force` but `native` (the readers whose walk reaches T.A, which has no trace there; `pack`, `upload` and `serve` walk only traced modules) | `:F14:` |
 
 The inventory guard of `../remoteExecLazyReaders/commands.txt` (a `reader` row that the matrix has no cells for fails
 the matrix) is a guard, not a control. So is F9's `hello-only` check: Lake's client refuses every request after a
