@@ -47,6 +47,11 @@ printf 'module\nimport T.MBase2\n' > T/MPriv.lean
 printf 'import T.MPriv\nimport T.Y\ntheorem usePriv : mbase2 = mbase2 := rfl\n' > T/UsePriv.lean
 # A pinned import (the manifest's `keep`): T.X is unread and pinned, T.Y unread and not
 printf 'import T.X\nimport T.Y\ntheorem pin : True := trivial\n' > T/Pin.lean
+# A module the gate keeps after an upstream import cut: T.Top reads T.Mid; T.Mid will drop its import of T.Extra
+printf 'def base : Nat := 1\n' > T/Base.lean
+printf 'def extra : Nat := 0\n' > T/Extra.lean
+printf 'import T.Base\nimport T.Extra\ndef mid : Nat := base\n' > T/Mid.lean
+printf 'import T.Mid\ntheorem top : mid = mid := rfl\n' > T/Top.lean
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -160,6 +165,45 @@ test_cmd $FIX errors badpin-report.json T.Pin 'keep'
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \
   --out norecord-report.json
 test_cmd $FIX errors norecord-report.json T.Clean 'no read set'
+
+# Kept records (INTERFACE.md Revision 5). T.Top's records as the gate keeps them: the earlier compile's, bound to its
+# DIGESTS, with the gate's usage verdict for them. Then the upstream cut: T.Mid drops its import of T.Extra and
+# compiles again, so T.Top's current closure (T.Mid, T.Base) is smaller than its recorded one (T.Mid, T.Base, T.Extra).
+earlier=$($FIX plain kept T.Top)
+printf 'import T.Base\ndef mid : Nat := base\n' > T/Mid.lean
+test_run build T.Mid
+test_cmd $FIX chunk cut.json T.Base T.Extra T.Mid
+test_status 0 usage-imports project --manifest cut.json --out rs-cut.json
+test_cmd $FIX manifest cut-manifest.json T.Top T.Top T.Base T.Extra T.Mid
+# A keep verdict for these records: the smaller closure is accepted, and the read set stands as recorded
+printf '{"version":1,"modules":[%s]}\n' "$($FIX verdict keep "$earlier" keep)" > kept.json
+test_status 0 usage-imports project --manifest kept.json --out rs-kept.json
+test_status 0 usage-imports analyze --manifest cut-manifest.json --readsets rs-kept.json --readsets rs-cut.json \
+  --out kept-report.json
+test_cmd $FIX expect kept-report.json clean 1 'T.Top keep=T.Mid/T.Mid/read'
+# The same records with no verdict: refused
+printf '{"version":1,"modules":[%s]}\n' "$earlier" > unkept.json
+test_status 0 usage-imports project --manifest unkept.json --out rs-unkept.json
+test_status 2 usage-imports analyze --manifest cut-manifest.json --readsets rs-unkept.json --readsets rs-cut.json \
+  --out unkept-report.json
+test_cmd $FIX errors unkept-report.json T.Top 'closure'
+# A compile verdict certifies nothing: refused as with none
+printf '{"version":1,"modules":[%s]}\n' "$($FIX verdict compiled "$earlier" 'compile: its closure changed')" \
+  > compiled.json
+test_status 0 usage-imports project --manifest compiled.json --out rs-compiled.json
+test_status 2 usage-imports analyze --manifest cut-manifest.json --readsets rs-compiled.json --readsets rs-cut.json \
+  --out compiled-report.json
+test_cmd $FIX errors compiled-report.json T.Top 'closure'
+# A keep verdict for other records: project refuses it
+printf '{"version":1,"modules":[%s]}\n' "$($FIX verdict other "$earlier" keep other)" > other.json
+test_status 2 usage-imports project --manifest other.json --out rs-other.json
+test_cmd $FIX errors rs-other.json T.Top 'verdict'
+# A closure that gained a module (the manifest has T.Mid also import T.Y) is refused even with the keep verdict
+test_cmd $FIX manifest gained.json T.Top T.Top T.Base T.Extra T.Mid T.Y
+test_cmd $FIX header gained.json T.Mid T.Base T.Y
+test_status 2 usage-imports analyze --manifest gained.json --readsets rs-kept.json --readsets rs-cut.json \
+  --readsets rs1.json --out gained-report.json
+test_cmd $FIX errors gained-report.json T.Top 'closure'
 
 # A bad argument is exit 2, never 1 (findings)
 test_status 2 usage-imports analyze --manifest all.json --no-such-option
