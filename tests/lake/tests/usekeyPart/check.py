@@ -3,20 +3,23 @@
 
     check.py [--known=GLOB=REASON]... [--olean-sha-all] PARTS_DIR LEAN ROOT...
 
-PARTS_DIR holds the parts that `lean --usekey` wrote (`wrap-lean.sh` names them `<n>.part`, with `<n>.args` beside
-each). Each ROOT is searched for the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is:
-build directories and artifact caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key
-is matched with the parts whose header names the same `.usage` and `.olean` digests. For each matched key:
+PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 2 (`wrap-lean.sh` names them `<n>.part`), the
+compact records that `lean --usage-compact` wrote beside them (`<n>.compact`), and `<n>.args`. Each ROOT is searched for
+the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is: build directories and artifact
+caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key is matched with the parts whose
+header names the same `.usage` and `.olean` digests. For each matched key:
 
   1. the key that joins the part with Lake's client fields (`closure`, `local`, `input` from the key; the header's
      `extra` entries whose `.olean` is known) equals the key byte for byte;
   2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
      without its `input`; that name is looked up among the usage-index entries found;
-  3. for each compact record found (`<name>.pre`), the compact segment of a part with the same `.usage` digest equals it;
+  3. for each compact record found (`<name>.pre`, `PrefilterUsage.encode` of the `.usage` as the usage index made it),
+     the compact file of a part with the same `.usage` digest equals it; every part has a compact file, empty when the
+     part is refused;
   4. the header's `oleanSha` is the SHA-256 (first 128 bits) of the `.olean` beside the key's pack, for at least one key.
 
 Controls, which must fail the comparison they belong to: one changed byte in the importer segment of a matched part,
-one in a compact segment, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
+one in a compact file, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
 control passes, or a check compared nothing (UNKNOWN is printed for what could not be enumerated).
 """
 import fnmatch
@@ -106,12 +109,14 @@ def elements(b):
 
 
 def read_pack_key(path):
-    """The `.usekey` bytes of the pack at path, or None: also when the pack's header does not give the bytes' digest
-    (Lake reads such a pack as no records; some tests write one on purpose)."""
+    """The `.usekey` bytes of the pack at path (format 2, `doc/dev/usepack.md`, or 1: the key is held, first), or None:
+    also when the pack's header does not give the bytes' digest (Lake reads such a pack as no records; some tests write
+    one on purpose)."""
     with open(path, 'rb') as f:
         head = f.read(256)
         nl = head.find(b'\n')
-        if not head.startswith(b'lake-usepack 1 ') or nl < 0:
+        # format 1 (before `doc/dev/usepack.md`) names the key the same way
+        if not (head.startswith(b'lake-usepack 2 ') or head.startswith(b'lake-usepack 1 ')) or nl < 0:
             return None
         fields = head[:nl].split(b' ')[2:]
         k = fields[0]
@@ -126,18 +131,22 @@ def read_pack_key(path):
 
 
 def parse_part(path):
+    """A part of format version 2 at path, with the compact record beside it (`<n>.compact`; None if there is none)."""
     with open(path, 'rb') as f:
         b = f.read()
     nl = b.index(b'\n')
     h = b[:nl]
     hdr = json.loads(h)
     rest = b[nl + 1:]
-    if hdr.get('version') != 1 or len(rest) != hdr['importer'] + hdr['compact'] or len(hdr['oleanSha']) != 32:
-        raise ValueError(f'{path}: not a part of version 1 with the sizes its header gives')
-    return {
-        'path': path, 'raw': dict(members(h)), 'hdr': hdr,
-        'importer': rest[:hdr['importer']], 'compact': rest[hdr['importer']:],
-    }
+    if (hdr.get('version') != 2 or 'compact' in hdr or len(rest) != hdr['importer'] or
+            len(hdr['oleanSha']) != 32):
+        raise ValueError(f'{path}: not a part of version 2 with the size its header gives')
+    compact_path = path[:-len('.part')] + '.compact'
+    compact = None
+    if os.path.isfile(compact_path):
+        with open(compact_path, 'rb') as f:
+            compact = f.read()
+    return {'path': path, 'raw': dict(members(h)), 'hdr': hdr, 'importer': rest, 'compact': compact}
 
 
 def join(key_members, part, with_input=True, importer=None):
@@ -193,7 +202,12 @@ def main():
     by_usage = {}
     for p in parts:
         by_digests.setdefault((p['hdr']['usage'], p['hdr']['olean']), []).append(p)
-        if p['hdr']['refused'] is None:
+        if p['compact'] is None:
+            fails.append(f'{p["path"]}: no compact record beside it')
+        elif p['hdr']['refused'] is not None:
+            if p['compact'] or p['importer']:
+                fails.append(f'{p["path"]}: refused, but its importer view or compact record is not empty')
+        else:
             by_usage.setdefault(p['hdr']['usage'], []).append(p)
     keys, index_names, pres = {}, set(), []
     for root in roots:
@@ -322,7 +336,7 @@ def main():
             control_done = True
             c = cand[0]['compact']
             if c and flip(c, len(c) - 1) == b:
-                fails.append('control: a compact segment with a changed byte still equals the record')
+                fails.append('control: a compact file with a changed byte still equals the record')
     print(f'compact records compared {compared}, equal {same}')
     # oleanSha: Digest.ofBytes (the first 128 bits of SHA-256) of the `.olean` the compile wrote, compared with the
     # `.olean` beside each matched key's pack in a build directory (a later build or a suite can rewrite that file, so a

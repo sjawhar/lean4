@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# The part of a module's usage key that `lean --usekey` writes (`doc/dev/usekey-part.md`) is what Lake computes of the
-# key today: joined with Lake's client fields it is the key Lake writes, byte for byte, and its compact segment is the
-# usage index's compact record (`check.py`, which also checks that a changed byte fails each comparison). Lake does not
-# pass `--usekey` yet: a wrapper of the toolchain's `lean` adds it next to `--usage` (`wrap-lean.sh`), and Lake
-# writes its keys as before.
+# The part of a module's usage key that `lean --usekey` writes (`doc/dev/usekey-part.md`, format version 2) is what
+# Lake computes of the key today: joined with Lake's client fields it is the key Lake writes, byte for byte, and the
+# compact record that `lean --usage-compact` writes beside it is the usage index's compact record (`check.py`, which also
+# checks that a changed byte fails each comparison). A wrapper of the toolchain's `lean` adds either option that Lake
+# does not pass next to `--usage`, and keeps a copy of each file (`wrap-lean.sh`).
 #
 # The package `p`: `P.M` is a `module` file (a module-system file of its importers' closures), `P.A` declares a macro
 # and a simp lemma, `P.B` imports both and uses the macro and the lemma (so `P.A` is one of its `extra` modules), and
