@@ -1,9 +1,16 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 10, 2026-12-21.
+Revision 11, 2026-12-21.
 
 Changes:
 
+- Revision 11 (the cross-family review, review-usage-imports.md): `.usage` version 22 lists the reads only an import
+  itself made (`importBookkeeping`), and only those leave `reads`, so a body read of an import's deprecation entry or
+  package keeps the import (P1-1). Read sets carry the `headers` a compile read; an analyzed module whose header a
+  module of the manifest read keeps every import (P1-2). The order of the providers of every instance, scoped-entry
+  and whole-state read must be the same before and after the edit, by Lean's own import discovery; an edit that
+  changes one is refused (P1-3). Rows carry `unchanged`, and `why` can be `unchanged`. Every field present must have
+  its type, a read-sets row of a module outside the manifest is refused, and every error names its module (P2, P3).
 - Revision 10: an incomplete record (`complete: false`: `noskip`, unsealed or unrecorded reads) no longer makes
   `analyze` invalid: its module counts as reading its whole closure, and its row says why (`incomplete`, and `why`
   `incomplete` on each kept import). F0 has 7 such compiles in 9313, which made the whole run invalid.
@@ -141,6 +148,7 @@ the records of its compile, and the read set itself. `analyze` takes the binding
    "imports": [6],
    "closure": [1, 6, 7],
    "reads": [1, 6],
+   "headers": [],
    "states": [4],
    "scopes": [[3, 5]],
    "classes": [2],
@@ -164,12 +172,14 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `.usage`'s `digested`).
 - `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
-  and every module of the `.resolved` groups (names whose defining module the compile looked up). Two `readModules`
-  rows that every direct import gets are left out, since they go with the import: `Lean.deprecatedModuleExt`, which the
-  header's deprecation check reads only to warn about that import (`checkDeprecatedImports`,
-  src/Lean/Elab/Import.lean:86-101), and `Lean.modPkgExt`, which the C emitter reads only to call that import's
-  initializer (src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059). A package read for a declaration the module uses (name
-  mangling) comes with a use of that declaration, which `used` records.
+  and every module of the `.resolved` groups (names whose defining module the compile looked up). A `readModules` row
+  whose pair the `.usage` lists in `importBookkeeping` is left out: only the import itself read it (the header's
+  deprecation check, `checkDeprecatedImports`, src/Lean/Elab/Import.lean:92; the C and LLVM emitters' per-import
+  initializer calls, src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059, src/Lean/Compiler/IR/EmitLLVM.lean:1375). The
+  recorder lists a pair there only when nothing else read it (src/Lean/Util/ModuleUsage.lean, `writeUsage`), so a read
+  by the compile's own code of the same entry stays a read.
+- `headers`: the imported modules whose header (their imports, `EnvironmentHeader.moduleData`) the compile read
+  (`readHeaders`).
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).
 - `states`, `scopes`, `classes`: keyed reads of the whole state of an extension (`readStates`), of one namespace's
   scoped entries (`readScopes`), and of one class's instances (`readInstances`). `analyze` resolves each to the modules
@@ -230,7 +240,13 @@ its `public import` does.
 
 ### What `analyze` refuses (exit 2)
 
-- a `module` entry with no read set, or two; a read-sets file with any `errors` row;
+- a field present with the wrong type, in the manifest (`kind`, `isModule`, `analyze`, `imports` and each import's
+  `module`, `all`, `public`, `meta`, `keep` and each pin's `module` and `reason`, `exports`) or in a read-sets file
+  (`names`, `errors`, each row's bindings, `complete`, `incomplete`, `verdict`, `readAll` and each index list); an
+  index that is not a natural number below the size of `names`, a scope that is not a pair of indices: an error row
+  of the module whose entry or row it is, or of no module where the file itself is malformed;
+- a `module` entry with no read set, or two; a read set of a module the manifest does not list, or of a toolchain
+  module; a read-sets file with any `errors` row;
 - a read set whose `imports` are not all among the manifest's imports of that module;
 - for a legacy module, a recorded closure (`closure`, by name) that is not the set of the `module` entries the
   manifest's graph puts in its closure: the record was made against another header graph. With `verdict: "keep"`, the
@@ -267,17 +283,26 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    smallest-reach set covering the rest of `Req(M)`: the members of `Req(M)` that neither another member nor a fixed
    import reaches. An import outside it is a removal; a member that is not an import is an addition, which replaces
    the removed imports through which `M` reached it.
-3. A module that is not analyzed keeps its imports.
+3. A module that is not analyzed keeps its imports, and so does an analyzed module that is `unchanged`: one whose
+   header a module of the manifest read (its `headers`: changing its imports would change what that module read), and
+   one whose edit the order check below refused.
 4. Each member of `Req(M)` that is not itself one of `M`'s final imports is reached through one of them, `a`. When
    `a`'s reach can change (`a` is analyzed, or an analyzed module is in its closure), the member is added to `Prop(a)`,
    so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
    change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
+5. The order check. For every module `N` of the manifest whose closure the plan changes, and every instance, scoped-
+   entry and whole-state read of `N` (`classes`, `scopes`, `states`), the order in which Lean discovers the providers
+   of that key is computed before and after the plan with Lean's own import code (`importModulesCore` over the
+   described headers, `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in
+   name order. Where an order differs, every analyzed module in `N`'s closure, and `N`, whose imports the plan changes
+   becomes `unchanged`, and the plan is made again from step 1.
 
-This terminates after one visit per module: `Prop` flows only from importers to their imports, so a module's `Req` is
-complete when it is visited, and no decision is revisited. Every module's `Need` holds in the final graph: by induction
-from consumers to imports, each member of `Req` is an import or is in the `Req` of the import that carries it. A
-removal is therefore never judged on its own: two imports that each carry a needed module are not both dropped
-without the module staying in reach. Before it reports, `analyze` checks every `Need` again in the final graph.
+One plan visits each module once: `Prop` flows only from importers to their imports, so a module's `Req` is complete
+when it is visited, and no decision is revisited. The order check repeats the plan only after freezing at least one
+more module, so the rounds end. Every module's `Need` holds in the final graph: by induction from consumers to
+imports, each member of `Req` is an import or is in the `Req` of the import that carries it. A removal is therefore
+never judged on its own: two imports that each carry a needed module are not both dropped without the module staying
+in reach. Before it reports, `analyze` checks every `Need` again in the final graph.
 
 ### Output: the report
 
@@ -289,10 +314,11 @@ without the module staying in reach. Before it reports, `analyze` checks every `
    "add": [{"import": ["MachCSL", "Bar"], "replaces": [["MachCSL", "Umbrella"]]}],
    "keep": [{"import": ["Std", "Data", "HashMap"], "carries": ["Std", "Data", "HashMap"],
              "why": "unrecorded", "consumer": null}],
-   "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}], "incomplete": null},
+   "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}], "incomplete": null,
+   "unchanged": null},
   {"name": ["MachCSL", "Baz"], "status": "clean", "remove": [], "add": [], "keep": [
-    {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "read", "consumer": null}],
-   "pinned": [], "incomplete": null}],
+    {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "unchanged", "consumer": null}],
+   "pinned": [], "incomplete": null, "unchanged": "its header is read by MachCSL.Qux"}],
  "errors": []}
 ```
 
@@ -304,10 +330,11 @@ without the module staying in reach. Before it reports, `analyze` checks every `
   through them (`keep`).
 - `incomplete`: why the module's record may miss a read (`noskip` set, `sealedReadsComplete` false, or reads past the
   seal), or `null`. The module then counts as reading its whole closure.
+- `unchanged`: why none of the module's imports may change (step 3), or `null`.
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
   `exported` (the manifest's `exports` names it), `consumer` (the downstream module `consumer` reads it through this
-  import), `unrecorded` (a toolchain module), or `incomplete` (the module's record is incomplete, so it counts as
-  having read everything).
+  import), `unrecorded` (a toolchain module), `incomplete` (the module's record is incomplete, so it counts as having
+  read everything), or `unchanged` (the module is `unchanged`).
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
 ## Limits
@@ -315,9 +342,12 @@ without the module staying in reach. Before it reports, `analyze` checks every `
 The proposals are candidates that the records support, not proofs. Each of these is a way a proposal can be wrong or
 weaker than it could be; the first is why every accepted removal must be confirmed by a real build before it lands.
 
-- Import order. Lean applies extension entries in import order (instance priority ties, notation and attribute order,
-  the last import winning where entries conflict), and removing or replacing an import changes the order of what
-  remains. The records do not say which reads depended on order. Confirm each accepted removal with a build.
+- Import order outside the recorded keys. The order check covers every instance, scoped-entry and whole-state read
+  the records name; a read that depends on import order and that no recorder names is not covered. Confirm each
+  accepted removal with a build.
+- The order check sees the providers that read sets name (`provides`). A toolchain module has no read set, so the
+  order of toolchain providers among themselves and against the tree's is not checked; an edit can move a toolchain
+  module only by removing or adding an import through which it is reached.
 - Toolchain modules carry no usage digests (`State.hasEntries`), so no record shows what a compile read of them: every
   toolchain module of a closure counts as read. An import that is the only path to a toolchain module is kept, or is
   replaced by an import of that toolchain module.
