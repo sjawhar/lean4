@@ -283,7 +283,8 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
       ("verdict", if keeps then .str "keep" else .null),
       ("readAll", .bool (u.foundAll.isSome || u.resolvedAll))]
     lists := [("imports", imports), ("closure", u.digested.map (·.1)), ("reads", reads.toArray),
-      ("states", u.readStates.map (·.1)), ("classes", u.readInstances.map (·.1))]
+      ("headers", u.readHeaders.map (·.1)), ("states", u.readStates.map (·.1)),
+      ("classes", u.readInstances.map (·.1))]
     pairs := [("scopes", u.readScopes.map fun (e, ns, _) => (e, ns))]
     provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1))]
     provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))] }
@@ -477,6 +478,8 @@ structure ReadSet where
   provStates : Array Name
   provScopes : Array (Name × Name)
   provClasses : Array Name
+  /-- The imported modules whose header the compile read (`readHeaders`): their imports must not change. -/
+  headers : Array Name
   deriving Inhabited
 
 /-- A read set of the read-sets file whose `names` table is `names`: each name-valued field holds indices into it. -/
@@ -527,6 +530,7 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     provStates := ← ids provides "states"
     provScopes := ← pairs provides "scopes"
     provClasses := ← ids provides "classes"
+    headers := ← ids j "headers"
   })
 
 /-- The `lib/lean` directory of the toolchain this Lake runs under. -/
@@ -554,6 +558,9 @@ structure ReportRow where
   pinned : Array (Name × String) := #[]
   /-- Why the module's record may miss a read, if it may: the module then counts as reading its whole closure. -/
   incomplete : Option String := none
+  /-- Why none of the module's imports may change, if none may: its header is read, or its edit would change the
+  order of the providers of something a module reads. -/
+  unchanged : Option String := none
   deriving Inhabited
 
 def ReportRow.toJson (r : ReportRow) : Json :=
@@ -565,7 +572,8 @@ def ReportRow.toJson (r : ReportRow) : Json :=
       ("import", nameJson i), ("carries", nameJson c), ("why", .str why),
       ("consumer", consumer?.elim .null nameJson)]),
     ("pinned", .arr <| r.pinned.map fun (i, reason) => Json.mkObj [("import", nameJson i), ("reason", .str reason)]),
-    ("incomplete", r.incomplete.elim .null .str)]
+    ("incomplete", r.incomplete.elim .null .str),
+    ("unchanged", r.unchanged.elim .null .str)]
 
 /-- How the removals of a module are judged against what its imports still reach. `joint` judges the set of all its
 removals together, the rule; `alone` judges each removal against the module's other original imports (only the
@@ -795,72 +803,141 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       covered := (covered.union clo[r]!).set r
     return out
   let initIdx? := index[`Init]?
+  -- The analyzed modules none of whose imports may change, with why (`INTERFACE.md`, Revision 11): one whose header
+  -- a module of the manifest read, and, as the order check below finds them, one whose edit would change the order of
+  -- the providers of something a module reads
+  let mut headerReaders : Std.HashMap Nat (Array Name) := {}
+  for j in [0:n] do
+    let some rs := readSets[j]! | continue
+    for h in rs.headers do
+      if let some k := index[h]? then
+        if analyzed k then headerReaders := headerReaders.insert k (((headerReaders[k]?).getD #[]).push nodes[j]!.name)
+  let mut frozen : Std.HashMap Nat String := headerReaders.fold (init := {}) fun m k rs =>
+    m.insert k s!"its header is read by {", ".intercalate ((rs.qsort nameLt).toList.map toString)}"
+  let toImport (imp : Imp) : Import :=
+    { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
+  -- The order in which Lean discovers the modules that the imports of node `j` reach, given each node's imports: Lean's
+  -- own import code (`importModulesCore`) over headers that `impsOf` describes, at a legacy root's level
+  let discovery (impsOf : Nat → Array Imp) (j : Nat) : IO (Array Name) := do
+    let reader (i : Import) : IO (Array ModuleData) := do
+      let some k := index[i.module]? | return #[]
+      let md : ModuleData := { (default : ModuleData) with
+        isModule := nodes[k]!.isModule, imports := (impsOf k).map toImport }
+      return #[md, md, md]
+    let ((), s) ← (importModulesCore ((impsOf j).map toImport) (globalLevel := .private)
+      (readParts? := some reader)).run
+    return s.discoveryOrder
   let mut props : Array (Option Bits) := Array.replicate n none
   let mut origins : Array (Std.HashMap Nat Nat) := Array.replicate n {}
   let mut finals : Array (Array Nat) := deps
   let mut rows : Std.HashMap Nat ReportRow := {}
   let mut internal : Array Problem := #[]
-  let mut i := n
-  while i > 0 do
-    i := i - 1
-    let some need := needs[i]! | continue
-    let req := match props[i]! with
-      | some p => need.union p
-      | none => need
-    let imps := deps[i]!
-    let mut final := imps
-    if analyzed i then
-      let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
-      let mut fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x
-      let mut target := antichain req (reachOf fixed)
-      if let some init := initIdx? then
-        if target.contains init && !imps.contains init then
-          fixed := fixed ++ imps.filter fun x => clo[x]!.get init
-          target := antichain req (reachOf fixed)
-      let remove := imps.filter fun x => !fixed.contains x && !target.contains x
-      let kept := imps.filter fun x => fixed.contains x || target.contains x
-      let lost := match judge with
-        | .joint => req.diff (reachOf kept)
-        | .alone => remove.foldl (init := Bits.zeros n) fun b x =>
-            b.union (req.diff (reachOf (imps.filter (· != x))))
-      let add := antichain lost (Bits.zeros n)
-      final := kept ++ add
+  repeat
+    props := Array.replicate n none
+    origins := Array.replicate n {}
+    finals := deps
+    rows := {}
+    internal := #[]
+    let mut i := n
+    while i > 0 do
+      i := i - 1
+      let some need := needs[i]! | continue
+      let req := match props[i]! with
+        | some p => need.union p
+        | none => need
+      let imps := deps[i]!
+      let mut final := imps
+      if analyzed i then
+        let frozenWhy? := frozen[i]?
+        let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
+        let mut fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x
+        let mut target := if frozenWhy?.isSome then imps else antichain req (reachOf fixed)
+        if let some init := initIdx? then
+          if frozenWhy?.isNone && target.contains init && !imps.contains init then
+            fixed := fixed ++ imps.filter fun x => clo[x]!.get init
+            target := antichain req (reachOf fixed)
+        let remove := imps.filter fun x => !fixed.contains x && !target.contains x
+        let kept := imps.filter fun x => fixed.contains x || target.contains x
+        let lost := match judge with
+          | .joint => req.diff (reachOf kept)
+          | .alone => remove.foldl (init := Bits.zeros n) fun b x =>
+              b.union (req.diff (reachOf (imps.filter (· != x))))
+        let add := antichain lost (Bits.zeros n)
+        final := kept ++ add
+        let recI := recs[i]!.getD (Bits.zeros n)
+        let incomplete? := readSets[i]!.bind fun rs => if rs.complete then none else some rs.incomplete
+        let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
+          let nm := nodes[a]!.name
+          if frozenWhy?.isSome then (nm, nm, "unchanged", none)
+          else if incomplete?.isSome then (nm, nm, "incomplete", none)
+          else if recI.get a then (nm, nm, "read", none)
+          else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
+          else if (props[i]!.map (·.get a)).getD false then
+            (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
+          else (nm, nm, "unrecorded", none)
+        let addRows := (add.map fun a => (nodes[a]!.name,
+            (remove.filter fun x => clo[x]!.get a).map (nodes[·]!.name))).qsort fun x y => nameLt x.1 y.1
+        rows := rows.insert i {
+          name := nodes[i]!.name
+          status := if remove.isEmpty && add.isEmpty then "clean" else "findings"
+          remove := remove.map (nodes[·]!.name)
+          add := addRows
+          keep
+          pinned := nodes[i]!.pins
+          incomplete := incomplete?
+          unchanged := frozenWhy? }
+      finals := finals.set! i final
+      -- Each member of `req` that is not an import is reached through one; a mutable carrier must keep it
+      let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
       let recI := recs[i]!.getD (Bits.zeros n)
-      let incomplete? := readSets[i]!.bind fun rs => if rs.complete then none else some rs.incomplete
-      let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
-        let nm := nodes[a]!.name
-        if incomplete?.isSome then (nm, nm, "incomplete", none)
-        else if recI.get a then (nm, nm, "read", none)
-        else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
-        else if (props[i]!.map (·.get a)).getD false then
-          (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
-        else (nm, nm, "unrecorded", none)
-      let addRows := (add.map fun a => (nodes[a]!.name,
-          (remove.filter fun x => clo[x]!.get a).map (nodes[·]!.name))).qsort fun x y => nameLt x.1 y.1
-      rows := rows.insert i {
-        name := nodes[i]!.name
-        status := if remove.isEmpty && add.isEmpty then "clean" else "findings"
-        remove := remove.map (nodes[·]!.name)
-        add := addRows
-        keep
-        pinned := nodes[i]!.pins
-        incomplete := incomplete? }
-    finals := finals.set! i final
-    -- Each member of `req` that is not an import is reached through one; a mutable carrier must keep it
-    let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
-    let recI := recs[i]!.getD (Bits.zeros n)
-    for r in req.toArrayDesc do
-      if final.contains r then continue
-      match carriers.find? (clo[·]!.get r) with
-      | none =>
-        internal := internal.push
-          (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
-      | some a =>
-        if mutable[a]! then
-          props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
-          unless nodes[r]!.toolchain || origins[a]!.contains r do
-            let o := if recI.get r then i else (origins[i]![r]?).getD i
-            origins := origins.modify a (·.insert r o)
+      for r in req.toArrayDesc do
+        if final.contains r then continue
+        match carriers.find? (clo[·]!.get r) with
+        | none =>
+          internal := internal.push
+            (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
+        | some a =>
+          if mutable[a]! then
+            props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
+            unless nodes[r]!.toolchain || origins[a]!.contains r do
+              let o := if recI.get r then i else (origins[i]![r]?).getD i
+              origins := origins.modify a (·.insert r o)
+    -- The order of the providers of everything a module reads in order (instances, scoped entries, whole states) must
+    -- be the same in the edited graph as in the original one; an edit that changes one is refused, and the plan made
+    -- again without it. Each round freezes at least one more module, so the rounds end.
+    let changed : Array Bool := (Array.range n).map fun j =>
+      analyzed j && !(finals[j]!.all deps[j]!.contains && deps[j]!.all finals[j]!.contains)
+    unless changed.any id do break
+    let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
+    -- An added import goes after the module's remaining imports, in name order (`INTERFACE.md`, the rule)
+    let finalImps (j : Nat) : Array Imp :=
+      if !changed[j]! then nodes[j]!.imports else
+      let kept := nodes[j]!.imports.filter fun imp => finals[j]!.contains index[imp.module]!
+      let added := (finals[j]!.filter (!deps[j]!.contains ·)).map (nodes[·]!.name) |>.qsort nameLt
+      kept ++ added.map fun m => { module := m, all := false, isPublic := true, isMeta := false }
+    let mut violation : Option (Nat × String) := none
+    for j in [0:n] do
+      let some rs := readSets[j]! | continue
+      unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
+      if rs.states.isEmpty && rs.scopes.isEmpty && rs.classes.isEmpty then continue
+      let before ← discovery (nodes[·]!.imports) j
+      let after ← discovery finalImps j
+      let c := clo[j]!
+      let keyed : Array (String × Option Bits) :=
+        rs.classes.map (fun k => (s!"the instances of {k}", provClasses[k]?)) ++
+        rs.scopes.map (fun (e, ns) => (s!"the entries of {e} scoped to {ns}", provScopes[(e, ns)]?)) ++
+        rs.states.map (fun e => (s!"the state of {e}", provStates[e]?))
+      for (what, p?) in keyed do
+        let some p := p? | continue
+        let inP (m : Name) : Bool := (index[m]?.map fun k => c.get k && p.get k).getD false
+        unless before.filter inP == after.filter inP do
+          violation := some (j, what)
+          break
+      if violation.isSome then break
+    let some (j, what) := violation | break
+    for k in [0:n] do
+      if changed[k]! && (k == j || clo[j]!.get k) && !frozen.contains k then
+        frozen := frozen.insert k s!"its edit would change the order of {what}, which {nodes[j]!.name} reads"
   -- Every need again, in the final graph
   let mut fclo : Array Bits := #[]
   for j in [0:n] do
