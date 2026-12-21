@@ -62,6 +62,9 @@
 #   customext      NO GAP  K registers a compiler signature table of its own (`mkSigDeclExt`); M writes T.m1's entry in
 #                          it; N reads it with the public `getSigCore?`, which records T.m1 alone for a fixed table
 #   customdecl     NO GAP  the same with a declaration table (`mkDeclExt`) read with the public `getDeclCore?`
+#   customextcore  NO GAP  customext's table read with the precise core `getDigestedSigCore?` directly, which records
+#                          T.m1 alone for any table it is passed (V5SealReview's P2 on 489e603fbe)
+#   customdeclcore NO GAP  customdecl's table read with `getDigestedDeclCore?` directly
 #   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
 #                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
 #                          declares T.m2
@@ -81,7 +84,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -126,10 +129,10 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 edit() {
   case "$2" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
-    customext)
+    customext|customextcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
-    customdecl)
+    customdecl|customdeclcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
@@ -143,11 +146,11 @@ mk() {
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   case "$2" in
     inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customext)
+    customext|customextcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.SigExt .impure ← Lean.Compiler.LCNF.mkSigDeclExt .impure `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customdecl)
+    customdecl|customdeclcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.DeclExt .pure ← Lean.Compiler.LCNF.mkDeclExt .base `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
@@ -280,6 +283,10 @@ def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
       imports=''; count='((Lean.Compiler.LCNF.getSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customdecl)
       imports=''; count='((Lean.Compiler.LCNF.getDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+    customextcore)
+      imports=''; count='((Lean.Compiler.LCNF.getDigestedSigCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
+    customdeclcore)
+      imports=''; count='((Lean.Compiler.LCNF.getDigestedDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     genericreader|genericraw)
       { printf 'import Lean\n%s\n' "$PRIV"
         printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'

@@ -70,6 +70,8 @@
 #                             returns; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A,
 #                             which N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the
 #                             lookup finds A (V5SealReview's finding on round 2)
+#   indirecthelperstop NO GAP the reverse: at state 0, A gives `T.foo` the global attribute; the edit removes it, so the
+#                             lookup finds no module (V5SealReview's P1 on 489e603fbe)
 #   entryarray       KEPT     K registers a simple extension through the toolchain helper `registerEntryArrayExtension`
 #                             (push and concatenate, the toolchain's code); M adds an entry, and the edit another; N
 #                             reads nothing of the extension: the registration keeps its precision
@@ -80,7 +82,7 @@
 #                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
 #                             caller's
 #   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy entryarray entryarrayown entryarrayused entryarrayprecomp
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused entryarrayprecomp
   entryarrayprecompown}"
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -523,10 +525,12 @@ open Lean
 EOF
 }
 
-# --- a direct call of the public indirectExtraModUses, from a miss to a hit
+# --- a direct call of the public indirectExtraModUses, from a miss to a hit (indirecthelper) or from a hit to a miss
+# (indirecthelperstop)
 mk_indirect() {
   printf 'theorem T.foo (n : Nat) : n + 0 = n := rfl\n' > "$1/T/M.lean"
   printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean"
+  [ "$2" = indirecthelperstop ] && printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean"
   cat > "$1/T/N.lean" <<'EOF'
 import Lean
 import T.A
@@ -593,7 +597,7 @@ mk() {
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
     keyall*) mk_keyall "$1" "$2" ;;
-    indirecthelper) mk_indirect "$1" ;;
+    indirecthelper*) mk_indirect "$1" "$2" ;;
     entryarray*) mk_entryarray "$1" "$2" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
@@ -614,6 +618,7 @@ edit() {
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
+    indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;
     entryarray*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
   esac
 }
