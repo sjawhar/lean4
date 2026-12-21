@@ -202,6 +202,51 @@ static bool read_record_active() {
         !(g_read_record_suspended > 0 && g_read_record_header > 0);
 }
 
+/* The test hook `LEAN_TEST_HOLD_AFTER=<spelling>=<gate>[;<spelling>=<gate>…]`: after the record holds an observation
+   of `<spelling>` (absolute, as the record spells it), the thread blocks until the file `<gate>` exists, with plain
+   `stat` calls the record does not see, and first writes the file `<gate>.waiting` the same way, so that a test knows
+   the compile is held. The hook only waits: it hides no observation, and the observation before it is recorded
+   already. The runtime reads the variable once, at startup, and removes it from its environment, so that no Lean code
+   reads it (Lake passes it to `lean` from its own `LAKE_TEST_HOLD_AFTER`, outside the module's key). */
+static std::vector<std::pair<std::string, std::string>> & read_record_holds() {
+    static std::vector<std::pair<std::string, std::string>> holds = [] {
+        std::vector<std::pair<std::string, std::string>> r;
+#ifndef LEAN_WINDOWS
+        char const * v = getenv("LEAN_TEST_HOLD_AFTER");
+        if (v) {
+            std::string s(v);
+            size_t start = 0;
+            while (start < s.size()) {
+                size_t end = s.find(';', start);
+                if (end == std::string::npos) end = s.size();
+                std::string item = s.substr(start, end - start);
+                size_t eq = item.find('=');
+                if (eq != std::string::npos) r.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+                start = end + 1;
+            }
+            unsetenv("LEAN_TEST_HOLD_AFTER");
+        }
+#endif
+        return r;
+    }();
+    return holds;
+}
+
+static void read_record_hold(std::string const & spelling) {
+#ifndef LEAN_WINDOWS
+    for (auto const & h : read_record_holds()) {
+        if (h.first != spelling) continue;
+        std::string marker = h.second + ".waiting";
+        int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+        if (fd != -1) ::close(fd);
+        struct stat st;
+        while (::stat(h.second.c_str(), &st) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+#else
+    (void)spelling;
+#endif
+}
+
 /* Records operation `op` on `path`: `st` is the `stat` of the object it reached (null if it failed), `created` whether
    it allocated the object, and `state` (if not null) the state to record in place of `st`'s (a listing's names). */
 extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
@@ -216,12 +261,16 @@ extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const
     }
     bool header = g_read_record_header > 0;
     std::string s = state ? std::string(state) : read_state(st);
-    lock_guard<mutex> lock(read_record_mutex());
-    auto r = read_record().emplace(std::move(k), read_record_entry());
-    read_record_entry & e = r.first->second;
-    if (r.second) e.state = std::move(s);
-    if (header) e.header = true; else e.code = true;
-    if (created) e.created = true;
+    std::string spelling = k.spelling;
+    {
+        lock_guard<mutex> lock(read_record_mutex());
+        auto r = read_record().emplace(std::move(k), read_record_entry());
+        read_record_entry & e = r.first->second;
+        if (r.second) e.state = std::move(s);
+        if (header) e.header = true; else e.code = true;
+        if (created) e.created = true;
+    }
+    if (!read_record_holds().empty()) read_record_hold(spelling);
 }
 
 /* Records `op` on `path` with the object `fd` refers to (from `fstat`). */
@@ -2098,6 +2147,8 @@ extern "C" LEAN_EXPORT obj_res lean_option_get_or_block(obj_arg o_opt) {
 
 void initialize_io() {
     g_io_handle_external_class = lean_register_external_class(io_handle_finalizer, io_handle_foreach);
+    // Read (and removed from the environment) before any Lean code runs
+    read_record_holds();
 #if defined(LEAN_WINDOWS)
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);

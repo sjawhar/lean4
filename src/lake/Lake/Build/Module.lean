@@ -2869,9 +2869,22 @@ def Module.buildLean
       let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]
       let inputs : ReadInputs := {
         raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := abs stage, stageId, cutoff := usage}
-      withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
-        (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
-        (leanEnv := (← getLakeEnv).leanEnv)
+      -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
+      -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
+      -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
+      -- `LEAN_TEST_HOLD_AFTER`, which holds the compile after it observes a path (`lean_io_record_observe`)
+      let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
+      let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (#[("LEAN_TEST_HOLD_AFTER", ·)]) |>.getD #[]
+      withJobBuildSlot do
+        if let some dir := holdDir? then
+          if ← (dir / s!"{mod.name}.hold").pathExists then
+            IO.FS.writeFile (dir / s!"{mod.name}.started") ""
+            repeat
+              if ← (dir / s!"{mod.name}.go").pathExists then break
+              IO.sleep 20
+        compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
+          (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
+          (leanEnv := (← getLakeEnv).leanEnv ++ holdAfter)
       mod.checkSourceUnchanged presetup
       -- A compile whose observations its key does not all determine (`ModuleReads.ofLeanRecord`), or one that reached
       -- a keyed object other than the one at its name, or a keyed file whose bytes changed while it ran, gets no key:
