@@ -1855,9 +1855,10 @@ def modsysKernels (hashes : ContentHashes) (importArts : NameMap ImportArtifacts
   (← parallelRuns todo read).mapM replayRun
 
 /--
-Each toolchain module that a fresh compile of the module imports, with its kernel constants as name hashes
-(`UsageDecide.Facts.toolchainKernel`): those that its direct imports (`presetup`) and the workspace modules of its
-closure (their `ModuleInput.imports`, from the module's cell when the build has one) name outside the workspace, and
+Each toolchain module that a fresh compile of the module imports, with its kernel constants as name hashes and the
+modules its `.olean` imports (`UsageDecide.Facts.toolchainKernel`): those that its direct imports (`presetup`) and the
+workspace modules of its closure (their `ModuleInput.imports`, from the module's cell when the build has one) name
+outside the workspace, and
 their imports (`ModuleData.imports`), transitively, as a non-`module` file imports every module its imports reach. Lean
 finds such a module's `.olean` in the workspace's library directories (`getLeanPath`, which Lake passes as
 `LEAN_PATH`) and then its own (`Lean.initSearchPath`), and reads its parts as an import does
@@ -1866,7 +1867,7 @@ built with, whose data layout the reads assume. A toolchain module's constants a
 (`BuildContext.kernelProviders`), so a walk over modules a check of the build read before reads and logs nothing.
 -/
 def toolchainKernel (presetup : ModulePreSetup) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
-    JobM (Option (Array (Name × Array UInt64))) := do
+    JobM (Option (Array (Name × Array UInt64 × Array Name))) := do
   unless (← getLeanInstall).githash == Lean.githash do return none
   let outside (r : Array Name) (i : ModuleImport) := if i.module?.isNone then r.push i.module else r
   let (view, _) ← boundKeyed hashes importArts
@@ -1902,7 +1903,7 @@ def toolchainKernel (presetup : ModulePreSetup) (hashes : ContentHashes) (import
         kp.atomically (modify fun s => { s with toolchain := s.toolchain.insert m read? })
         pure read?
     let some (hs, imports) := read? | return none
-    reached := reached.push (m, hs)
+    reached := reached.push (m, hs, imports)
     todo := todo ++ imports
   return some reached
 

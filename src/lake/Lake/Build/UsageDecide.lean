@@ -148,11 +148,12 @@ public structure Facts (m : Type → Type) where
   no private part, a part cannot be read or no longer has the bytes the decision hashed, or Lake's Lean is not the
   toolchain's, whose data layout the read assumes; `Lake.modsysKernels`). -/
   modsysKernel : Array Name → m (Array (Option (Array UInt64)))
-  /-- Each toolchain module that a fresh compile of the module imports, with its kernel constants as `Name.hash`: the
-  modules its direct imports and the workspace modules of its closure name outside the workspace, and their imports,
-  transitively, as a non-module file imports every module its imports reach; `none` if one cannot be found or read
-  (Lake: also if Lake's Lean is not the toolchain's; `Lake.toolchainKernel`). -/
-  toolchainKernel : m (Option (Array (Name × Array UInt64)))
+  /-- Each toolchain module that a fresh compile of the module imports, with its kernel constants as `Name.hash` and the
+  modules its `.olean` imports: the modules its direct imports and the workspace modules of its closure name outside
+  the workspace, and their imports, transitively, as a non-module file imports every module its imports reach, except
+  the modules of the closure; `none` if one cannot be found or read (Lake: also if Lake's Lean is not the toolchain's;
+  `Lake.toolchainKernel`). The imports serve the toolchain index (`ToolchainIndex.add`), not the rule. -/
+  toolchainKernel : m (Option (Array (Name × Array UInt64 × Array Name)))
   /-- The caller's toolchain index (`ToolchainIndex`), if it keeps one: memoization only, built by `ToolchainIndex.add`
   from the answers of `toolchainKernel`. With it, `kernelDuplicate?` asks no `toolchainKernel` when every toolchain
   module the headers name (`Facts.toolchainRoots`) is complete in it and no claimed constant is in it; the decision is
@@ -173,14 +174,39 @@ public def Facts.toolchainRoots (f : Facts m) : Array Name :=
   (f.directImports ++ f.closure.flatMap (fun c => if c.workspace then c.imports else #[]))
     |>.filter (fun e => !e.workspace && !inClosure.contains e.module) |>.map (·.module)
 
-/-- `ix` with the modules of `reached`, an answer of `Facts.toolchainKernel` (a walk's every module with its kernel
-constants as `Name.hash`), each complete: the walk read every module each of them imports. A module the index holds
-already is skipped. -/
-public def ToolchainIndex.add (ix : ToolchainIndex) (reached : Array (Name × Array UInt64)) : ToolchainIndex :=
-  reached.foldl (init := ix) fun ix (m, hs) =>
-    if ix.complete.contains m then ix else
-    { declarers := hs.foldl (init := ix.declarers) fun d h => d.insert h (((d.find? h).getD #[]).push m)
-      complete := ix.complete.insert m }
+/--
+`ix` with the modules of `reached`, an answer of `Facts.toolchainKernel` (a walk's modules, each with its kernel
+constants as `Name.hash` and the modules its `.olean` imports), except those that `workspace` says the caller's
+workspace has (whose `.olean` a later build step can replace), and with every module complete whose every import,
+transitively, is now in the index. A walk skips the modules of its decision's closure, so an answer alone does not show
+that a module's imports were read: completeness is taken from the imports the index holds, never from the answer. A
+module the index holds already is skipped.
+-/
+public def ToolchainIndex.add (ix : ToolchainIndex) (reached : Array (Name × Array UInt64 × Array Name))
+    (workspace : Name → Bool) : ToolchainIndex := Id.run do
+  let mut ix := ix
+  for (m, hs, imps) in reached do
+    if workspace m || ix.imports.contains m then continue
+    ix := { ix with
+      imports := ix.imports.insert m imps
+      declarers := hs.foldl (init := ix.declarers) fun d h => d.insert h (((d.find? h).getD #[]).push m) }
+  -- complete: in the index, and every import complete; `fuel` bounds the depth (imports have no cycle)
+  let rec isComplete (fuel : Nat) (done : NameSet) (m : Name) : Bool × NameSet :=
+    match fuel with
+    | 0 => (false, done)
+    | fuel + 1 =>
+      if done.contains m then (true, done) else
+      match ix.imports.find? m with
+      | none => (false, done)
+      | some imps =>
+        let (ok, done) := imps.foldl (init := (true, done)) fun (ok, done) i =>
+          if ok then isComplete fuel done i else (false, done)
+        (ok, if ok then done.insert m else done)
+  let fuel := ix.imports.foldl (init := 1) fun n _ _ => n + 1
+  let mut done := ix.complete
+  for (m, _, _) in reached do
+    done := (isComplete fuel done m).2
+  return { ix with complete := done }
 
 /--
 The seal walk of `sealBreach?` (`sealBreach?`'s doc), from `memo`: `memo` with, for the decided module and each
@@ -399,7 +425,7 @@ public def kernelDuplicate? (f : Facts m) (usage : UsageSidecar) (changed : Arra
       return none
   let some reached ← f.toolchainKernel
     | return some ({rule := "kernel-unread"}, "the kernel constants of the toolchain modules it imports cannot be read")
-  for (t, hs) in reached do
+  for (t, hs, _) in reached do
     if let some mm := hs.findSome? (claimer? t) then return some (duplicate mm t)
   return none
 
@@ -803,7 +829,8 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     toolchainKernel := do
       let r ← toolchainKernel presetup hashes importArts
       if let some reached := r then
-        ctx.kernelProviders.atomically (modify fun s => {s with index := s.index.add reached})
+        let inWorkspace (n : Name) := (ws.findModule? n).isSome
+        ctx.kernelProviders.atomically (modify fun s => {s with index := s.index.add reached inWorkspace})
       return r
   }
   -- the build's memoization: the seal reach map with this decision's modules, and the toolchain index so far
@@ -1031,7 +1058,7 @@ structure FactMemo where
   resolved? : Option (Option ModuleUsage.ResolvedTable) := none
   /-- Each `modsysKernel` question, by the modules it was asked for, with its answer. -/
   modsysKernel : Array (Array Name × Array (Option (Array UInt64))) := #[]
-  toolchainKernel? : Option (Option (Array (Name × Array UInt64))) := none
+  toolchainKernel? : Option (Option (Array (Name × Array UInt64 × Array Name))) := none
 
 /-- `f` with each answer noted in `memo` (`FactMemo`), unchanged. -/
 def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMemo) : UsageDecide.Facts JobM :=

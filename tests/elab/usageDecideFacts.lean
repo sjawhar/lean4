@@ -74,6 +74,9 @@ def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(
 -- imports. Decision B's closure does not hold `Fix.W`, so its walk reads it, and `Fix.W` declares `Fix.w`, which `Fix.C`
 -- now declares too. The index built from A's walk must not let B skip its walk: B decides with the index as without it.
 def impC : UsageImport := {impA with provides := (#[`Fix.w], #[]), providesDigest := d 30}
+/-- Decision B's walk: the root `Fix.T`, and `Fix.W`, which it imports. -/
+def walkB : Array (Name × Array UInt64 × Array Name) :=
+  #[(`Fix.T, #[(`Fix.t).hash], #[`Fix.W]), (`Fix.W, #[(`Fix.w).hash], #[])]
 def factsB (ix? : Option ToolchainIndex) : Facts Id := {
   module := `Fix.R, eligible := .ok ()
   closure := #[{name := `Fix.C, isModuleFile := false, workspace := true}]
@@ -84,15 +87,37 @@ def factsB (ix? : Option ToolchainIndex) : Facts Id := {
   view := fun m => if m == `Fix.C then some impC else none
   kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
   importOrder := #[`Fix.T, `Fix.C], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
-  toolchainKernel := some #[(`Fix.T, #[(`Fix.t).hash]), (`Fix.W, #[(`Fix.w).hash])]
+  toolchainKernel := some walkB
   toolchainIndex? := ix? }
-/-- The index after decision A's walk, which skipped `Fix.W`, a module of A's closure. -/
-def ixA : ToolchainIndex := ToolchainIndex.add {} #[(`Fix.T, #[(`Fix.t).hash])]
+/-- The index after decision A's walk, which skipped `Fix.W`, a module of A's closure (and no workspace module). -/
+def ixA : ToolchainIndex := ToolchainIndex.add {} #[(`Fix.T, #[(`Fix.t).hash], #[`Fix.W])] (fun _ => false)
 #guard Id.run (kernelDuplicate? (factsB none) (usageOf #[]) #[(`Fix.C, impC)]) ==
   some ({rule := "kernel-duplicate", module? := `Fix.C},
     "Fix.C, whose provides changed, declares a kernel constant that Fix.W declares")
 #guard Id.run (kernelDuplicate? (factsB (some ixA)) (usageOf #[]) #[(`Fix.C, impC)]) ==
   Id.run (kernelDuplicate? (factsB none) (usageOf #[]) #[(`Fix.C, impC)])
+-- `Fix.T` is not complete in A's index, as its import `Fix.W` was not read; once B's walk joins the index it is
+#guard !ixA.complete.contains `Fix.T
+def ixAB : ToolchainIndex := ixA.add walkB (fun _ => false)
+#guard ixAB.complete.contains `Fix.T && ixAB.complete.contains `Fix.W
+-- a module the workspace has is never in the index, so a root that imports it is never complete
+#guard !((ToolchainIndex.add {} walkB (· == `Fix.W)).complete.contains `Fix.T)
+-- with B's walk in the index, the claim of `Fix.w` still finds `Fix.W`, with the index as without it
+#guard Id.run (kernelDuplicate? (factsB (some ixAB)) (usageOf #[]) #[(`Fix.C, impC)]) ==
+  Id.run (kernelDuplicate? (factsB none) (usageOf #[]) #[(`Fix.C, impC)])
+-- and a claim that no indexed module declares keeps without the walk: the index is used. The facts count the walks.
+def impX : UsageImport := {impA with provides := (#[`Fix.x], #[]), providesDigest := d 31}
+def counting (f : Facts Id) : Facts (StateM Nat) := {
+  module := f.module, eligible := f.eligible, closure := f.closure, directImports := f.directImports
+  binding := pure f.binding, modsys := pure f.modsys, closureChangedFast := pure f.closureChangedFast
+  recordedClosure := pure f.recordedClosure, usage := pure f.usage, view := fun m => pure (f.view m)
+  kind := fun m => pure (f.kind m), extraRecorded := fun m => pure (f.extraRecorded m)
+  extraOlean := fun m => pure (f.extraOlean m), prefetch := fun _ => pure (), importOrder := pure f.importOrder
+  resolved := pure f.resolved, modsysKernel := fun ms => pure (f.modsysKernel ms)
+  toolchainKernel := do modify (· + 1); pure f.toolchainKernel
+  toolchainIndex? := f.toolchainIndex?, sealReach? := f.sealReach? }
+#guard Id.run ((kernelDuplicate? (counting (factsB (some ixAB))) (usageOf #[]) #[(`Fix.C, impX)]).run 0) == (none, 0)
+#guard Id.run ((kernelDuplicate? (counting (factsB none)) (usageOf #[]) #[(`Fix.C, impX)]).run 0) == (none, 1)
 
 -- decision records: Lake's reader takes a record of the current format version, and refuses one of another version and
 -- one without a version

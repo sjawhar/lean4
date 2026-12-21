@@ -122,13 +122,16 @@ bits. -/
   s.shards[Shards.index n h]
 
 /--
-Memoization of the usage cutoff's toolchain rule (`Lake.UsageDecide.kernelDuplicate?`) across decisions: the kernel
-constants of the toolchain modules a caller read, as name hashes, by the modules that declare each, and the modules read
-with every module they import, transitively (`complete`). Built only by `Lake.UsageDecide.ToolchainIndex.add` from the
-answers of `Facts.toolchainKernel`, so a decision with it is the decision without it. Its maps are persistent, as the
-checks of concurrent jobs share it.
+Memoization of the usage cutoff's toolchain rule (`Lake.UsageDecide.kernelDuplicate?`) across decisions, built only
+by `Lake.UsageDecide.ToolchainIndex.add` from the answers of `Facts.toolchainKernel`: the modules read that are no
+workspace module, each with the modules its `.olean` imports (`imports`), their kernel constants as name hashes by the
+modules that declare each (`declarers`), and the modules whose every import, transitively, is in it (`complete`). A
+complete module reaches only modules of the index whatever closure a decision has, so a decision with it is the
+decision without it.
+Its maps are persistent, as the checks of concurrent jobs share it.
 -/
 public structure UsageDecide.ToolchainIndex where
+  imports : Lean.PHashMap Lean.Name (Array Lean.Name) := {}
   declarers : Lean.PHashMap UInt64 (Array Lean.Name) := {}
   complete : Lean.NameSet := {}
 
